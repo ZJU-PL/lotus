@@ -56,7 +56,7 @@ static cl::opt<unsigned> AffineMaxTrackedOpt(
 static cl::opt<std::string> OrderingOpt(
     "ordering",
     cl::desc("Pivot order: "
-             "default|cost-aware|structural|expr-aware|star-risk|hybrid|"
+             "default|cost-aware|structural|expr-aware|star-risk|hybrid|hybrid-no-star|"
              "rpo|random|min-degree|min-fill|explicit"),
     cl::init("default"));
 static cl::opt<double>
@@ -141,6 +141,15 @@ static cl::opt<bool> MemoInterpOpt(
     cl::desc("Affine client only: memoizing transformer interpreter "
              "(eval cost proportional to unique DAG nodes, not tree size)"),
     cl::init(false));
+static cl::opt<bool> MemoizeInterpretationOpt(
+    "memoize-interpretation",
+    cl::desc("Memoize generic interpretation by expression and input fact"),
+    cl::init(false));
+static cl::opt<unsigned> InterpretationMemoBudgetOpt(
+    "interpretation-memo-budget",
+    cl::desc("Maximum generic interpretation memo entries "
+             "(>0 when memoization is enabled)"),
+    cl::init(4096));
 static cl::opt<std::string> InterpOpt(
     "interp",
     cl::desc(
@@ -187,6 +196,12 @@ int main(int argc, char **argv) {
   Opts.InterpRepeat = InterpRepeat;
   Opts.InterEngine = InterEngineOpt;
   Opts.MemoInterp = MemoInterpOpt;
+  Opts.MemoizeInterpretation = MemoizeInterpretationOpt;
+  Opts.InterpretationMemoBudget = InterpretationMemoBudgetOpt;
+  Opts.MemoizeInterpretationSpecified =
+      MemoizeInterpretationOpt.getNumOccurrences() != 0;
+  Opts.InterpretationMemoBudgetSpecified =
+      InterpretationMemoBudgetOpt.getNumOccurrences() != 0;
   Opts.Interp = InterpOpt;
 
   try {

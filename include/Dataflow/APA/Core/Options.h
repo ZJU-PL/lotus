@@ -41,6 +41,8 @@ enum class OrderingPolicy {
   MinDegree,
   MinFill,
   Explicit,
+  // Append the research ablation to preserve existing policy enum values.
+  HybridNoStar,
 };
 
 inline bool usesOnlineElimination(OrderingPolicy Policy) {

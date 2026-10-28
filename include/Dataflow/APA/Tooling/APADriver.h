@@ -51,6 +51,12 @@ struct APADriverOptions {
   std::string InterEngine = "context";
   bool MemoInterp = false;
   std::string Interp = "generic";
+  // Append fields so existing positional aggregate initializers keep working.
+  bool MemoizeInterpretation = false;
+  unsigned InterpretationMemoBudget = 4096;
+  // Preserve the distinction between omission and an explicit false flag.
+  bool MemoizeInterpretationSpecified = false;
+  bool InterpretationMemoBudgetSpecified = false;
 };
 
 struct APADriverState {

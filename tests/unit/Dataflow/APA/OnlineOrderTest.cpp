@@ -19,7 +19,7 @@ using Language = std::set<std::string>;
 
 const std::vector<OrderingPolicy> POLICIES = {
     OrderingPolicy::Structural, OrderingPolicy::ExpressionAware,
-    OrderingPolicy::StarRisk, OrderingPolicy::Hybrid};
+    OrderingPolicy::StarRisk, OrderingPolicy::Hybrid, OrderingPolicy::HybridNoStar};
 
 Language concat(const Language &A, const Language &B, std::size_t Bound) {
   Language Result;
@@ -142,8 +142,11 @@ TEST(APAOnlineOrder, WorkedPolicyScoresMatchDraft) {
       4.0 / 3);
   EXPECT_NEAR(elimination::order::policyScore(OrderingPolicy::Hybrid, C, Opts),
               1.0 / 3 + 28.0 / 48 + 1, 1e-12);
+  EXPECT_NEAR(
+      elimination::order::policyScore(OrderingPolicy::HybridNoStar, C, Opts),
+      1.0 / 3 + 28.0 / 48, 1e-12);
   const std::vector<OrderSignals> Signals{A, B, C};
-  const std::vector<std::size_t> Expected{1, 2, 1, 1};
+  const std::vector<std::size_t> Expected{1, 2, 1, 1, 2};
   for (std::size_t I = 0; I < POLICIES.size(); ++I) {
     elimination::OrderingDiagnostics Diag;
     elimination::order::OnlineOrderSelector Selector(POLICIES[I], Opts,
@@ -152,6 +155,20 @@ TEST(APAOnlineOrder, WorkedPolicyScoresMatchDraft) {
                                   [](std::size_t) { return 0; }),
               Expected[I]);
   }
+}
+
+TEST(APAOnlineOrder, HybridNoStarDoesNotRequestOrScoreStarRisk) {
+  OrderPolicyOptions Opts;
+  const auto Requirements =
+      elimination::order::requirements(OrderingPolicy::HybridNoStar);
+  EXPECT_TRUE(Requirements.expression_growth);
+  EXPECT_FALSE(Requirements.star_exposure);
+  EXPECT_FALSE(Requirements.new_fill);
+
+  const OrderSignals Signals{32, 2048, 256};
+  EXPECT_DOUBLE_EQ(elimination::order::policyScore(
+                       OrderingPolicy::HybridNoStar, Signals, Opts),
+                   1.0);
 }
 
 TEST(APAOnlineOrder, ScoresAlwaysUseAllTermsOfTheRequestedPolicy) {
@@ -337,6 +354,18 @@ TEST(APAOnlineOrder, RejectsInvalidCapsAndExplicitPermutations) {
   EXPECT_THROW(
       SparseSolver(E, {E.one(), E.zero()}, OrderingPolicy::Explicit, Opts),
       std::invalid_argument);
+}
+
+TEST(APAOnlineOrder, ExplicitConfigurationPreflightDoesNotAssumeSize) {
+  OrderPolicyOptions Opts;
+  Opts.ExplicitOrder = {0, 1};
+  EXPECT_NO_THROW(elimination::order::validateOrderConfiguration(
+      Opts, OrderingPolicy::Explicit));
+  EXPECT_NO_THROW(elimination::order::validateOrderOptions(
+      Opts, OrderingPolicy::Explicit, 2));
+  EXPECT_THROW(elimination::order::validateOrderOptions(
+                   Opts, OrderingPolicy::Explicit, 0),
+               std::invalid_argument);
 }
 
 TEST(APAOnlineOrder, SeededRandomOrderingIsReproducible) {

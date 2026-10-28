@@ -49,6 +49,7 @@ elimination::OrderingPolicy parseOrderingPolicy(StringRef OrderingOpt) {
       {"expression-aware", P::ExpressionAware},
       {"star-risk", P::StarRisk},
       {"hybrid", P::Hybrid},
+      {"hybrid-no-star", P::HybridNoStar},
       {"rpo", P::ReversePostOrder},
       {"random", P::Random},
       {"min-degree", P::MinDegree},
@@ -116,6 +117,8 @@ elimination::EliminationOptions buildElimOpts(const APADriverOptions &Opts) {
   ElimOpts.EANMonotone = Opts.EanMonotone;
   ElimOpts.InterpRepeat = Opts.InterpRepeat ? Opts.InterpRepeat : 1;
   ElimOpts.InterpMemo = Opts.MemoInterp;
+  ElimOpts.MemoizeInterpretation = Opts.MemoizeInterpretation;
+  ElimOpts.InterpretationMemoBudget = Opts.InterpretationMemoBudget;
   return ElimOpts;
 }
 
@@ -146,9 +149,30 @@ elimination::PathSummaryEquationOptions buildInterSummaryOpts(const APADriverOpt
 }
 
 void validateDriverOptions(APADriverOptions &Opts) {
-  (void)parseOrderingPolicy(Opts.Ordering);
-  elimination::order::validateOrderOptions(
-      buildOrderOpts(Opts), elimination::OrderingPolicy::Default, 0);
+  if (Opts.Interp != "generic" && Opts.Interp != "translapa") {
+    throw std::invalid_argument("unknown interpreter: " + Opts.Interp);
+  }
+  if (Opts.Interp == "translapa" &&
+      (Opts.MemoizeInterpretation || Opts.MemoizeInterpretationSpecified ||
+       Opts.InterpretationMemoBudgetSpecified)) {
+    throw std::invalid_argument(
+        "generic memo options cannot be used with --interp=translapa");
+  }
+  if (Opts.MemoizeInterpretation && Opts.InterpretationMemoBudget == 0) {
+    throw std::invalid_argument(
+        "--interpretation-memo-budget must be greater than zero when "
+        "memoization is enabled");
+  }
+  if (!Opts.MemoizeInterpretation && Opts.InterpretationMemoBudgetSpecified) {
+    throw std::invalid_argument(
+        "--interpretation-memo-budget requires --memoize-interpretation");
+  }
+  if (Opts.MemoInterp && Opts.MemoizeInterpretation) {
+    throw std::invalid_argument(
+        "--memo-interp and --memoize-interpretation are mutually exclusive");
+  }
+  elimination::order::validateOrderConfiguration(
+      buildOrderOpts(Opts), parseOrderingPolicy(Opts.Ordering));
   if (Opts.InterEngine != "context" && Opts.InterEngine != "expanded" &&
       Opts.InterEngine != "modular") {
     throw std::invalid_argument("unknown interprocedural engine: " +
@@ -158,12 +182,37 @@ void validateDriverOptions(APADriverOptions &Opts) {
     throw std::invalid_argument(
         "the modular CLI currently supports inter_reachable only");
   }
+  if (Opts.MemoInterp) {
+    std::stringstream Names(Opts.Analysis);
+    std::string Name;
+    std::size_t Count = 0;
+    bool OnlyAffine = true;
+    while (std::getline(Names, Name, ',')) {
+      if (Name.empty())
+        continue;
+      ++Count;
+      OnlyAffine = OnlyAffine && Name == "affine";
+    }
+    if (Count != 1 || !OnlyAffine) {
+      throw std::invalid_argument(
+          "--memo-interp is only supported for --analysis=affine");
+    }
+  }
   if (Opts.OrderTrace) {
     Opts.DumpProfile = true;
   }
 }
 
 namespace {
+
+void emitInterpreterMode(raw_ostream &OS, bool TranslApa,
+                         const elimination::EliminationOptions &Opts) {
+  OS << "  [interp] mode=" << (TranslApa ? "translapa" : "generic");
+  if (!TranslApa && Opts.MemoizeInterpretation) {
+    OS << " memoize=true memo-budget=" << Opts.InterpretationMemoBudget;
+  }
+  OS << "\n";
+}
 
 template <typename ResultT, typename Printer>
 void dumpAnalysisResult(raw_ostream &OS, const FunctionView &View, ResultT &Result,
@@ -455,8 +504,9 @@ void runReachingDefinitions(raw_ostream &OS, const FunctionView &View,
                             const APADriverOptions &Opts,
                             APADriverState &State) {
   const bool TranslApa = (Opts.Interp == "translapa");
-  if (Opts.DumpProfile)
-    OS << "  [interp] mode=" << (TranslApa ? "translapa" : "generic") << "\n";
+  if (Opts.DumpProfile || Opts.MemoizeInterpretation ||
+      Opts.MemoizeInterpretationSpecified)
+    emitInterpreterMode(OS, TranslApa, ElimOpts);
   runSetIntraAnalysis(
       OS, View, ElimOpts, Opts, State,
       [TranslApa](Function &F, const elimination::EliminationOptions &EliminationOpts) {
@@ -571,8 +621,9 @@ void runReachable(raw_ostream &OS, const FunctionView &View,
                   const elimination::EliminationOptions &ElimOpts,
                   const APADriverOptions &Opts, APADriverState &State) {
   const bool TranslApa = (Opts.Interp == "translapa");
-  if (Opts.DumpProfile)
-    OS << "  [interp] mode=" << (TranslApa ? "translapa" : "generic") << "\n";
+  if (Opts.DumpProfile || Opts.MemoizeInterpretation ||
+      Opts.MemoizeInterpretationSpecified)
+    emitInterpreterMode(OS, TranslApa, ElimOpts);
   runBoolIntraAnalysis(
       OS, View, ElimOpts, Opts, State,
       [TranslApa](Function &F, const elimination::EliminationOptions &EliminationOpts) {
