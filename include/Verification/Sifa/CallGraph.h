@@ -69,9 +69,14 @@ public:
   std::vector<const llvm::Function *>
   successorsOfInterest(const llvm::Function &procedure) const;
 
-  /// Relevant procedures in topological order (caller before callee).
+  /// Relevant procedures in SCC condensation topological order (caller SCCs
+  /// before callee SCCs).
   const std::vector<const llvm::Function *> &
   relevantProceduresTopsorted() const;
+
+  /// True iff the relevant call closure contains a cycle (direct or mutual
+  /// recursion).
+  bool hasRecursion() const { return hasRecursion_; }
 
 private:
   bool hasLoiOrSuccessorWithLoi(const llvm::Function *F) const;
@@ -79,6 +84,7 @@ private:
   callClosure(const std::vector<const llvm::Function *> &procedures) const;
 
   const llvm::Module *M_ = nullptr;
+  bool hasRecursion_ = false;
   std::vector<const llvm::Function *> initialProcedures_;
   /// LOIs inside each procedure (procedure -> LOI blocks).
   std::unordered_map<const llvm::Function *,

@@ -4,17 +4,28 @@
 
 #include "Verification/Sifa/Sifa.h"
 
+#include "Verification/Sifa/CallGraph.h"
 #include "Verification/Sifa/Domain/EqDomain.h"
 #include "Verification/Sifa/Domain/ExplicitValueDomain.h"
+#include "Verification/Sifa/Domain/ReachabilityDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
+#include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 #include "Verification/Sifa/Procedure/ProcedureResources.h"
 #include "Verification/Sifa/SifaSymAbs.h"
 #include "Verification/Sifa/Statistics/SifaStats.h"
+#include "Verification/Sifa/Storage/MapBasedStorage.h"
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
+#include "Verification/Sifa/Summarizers/ICallSummarizer.h"
+#include "Verification/Sifa/SymAbs/SifaSymAbsDomain.h"
+#include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/AbstractValue.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
+#include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
+#include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
+#include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
+#include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
 
 #include <memory>
@@ -88,6 +99,24 @@ static cl::opt<bool> ReachabilityOnly("reachability",
                                       cl::desc("Only check reachability"),
                                       cl::init(false));
 
+static cl::opt<bool>
+    Interprocedural("interprocedural",
+                    cl::desc("Enable interprocedural analysis across direct "
+                             "calls (ICFG interpreter)"),
+                    cl::init(false));
+
+static cl::opt<std::string> EntryNames(
+    "entry",
+    cl::desc("Entry function(s) for --interprocedural, comma-separated "
+             "(default: --function or 'main')"),
+    cl::value_desc("names"));
+
+static cl::opt<bool> ErrorLocations(
+    "error-locations",
+    cl::desc("With --interprocedural, check all error locations in the module "
+             "(__VERIFIER_error, abort, __assert_fail, llvm.trap, etc.)"),
+    cl::init(false));
+
 static cl::opt<bool> NoValidateSubset("no-validate-subset",
                                       cl::desc("Disable IR subset validation"),
                                       cl::init(false));
@@ -158,10 +187,8 @@ static bool materializeFunction(Function &F, const char *argv0) {
   return true;
 }
 
-static bool materializeSymAbsClosure(Module &M, Function &root, bool recursive,
-                                     const char *argv0) {
-  if (!materializeFunction(root, argv0))
-    return false;
+static bool materializeClosure(Module &M, ArrayRef<Function *> roots,
+                               bool recursive, const char *argv0) {
   for (GlobalVariable &gv : M.globals()) {
     if (gv.isMaterializable()) {
       if (llvm::Error err = gv.materialize()) {
@@ -171,12 +198,18 @@ static bool materializeSymAbsClosure(Module &M, Function &root, bool recursive,
       }
     }
   }
+  std::unordered_set<Function *> seen;
+  std::queue<Function *> work;
+  for (Function *root : roots) {
+    if (!root || root->isDeclaration())
+      continue;
+    if (!materializeFunction(*root, argv0))
+      return false;
+    if (!root->empty() && seen.insert(root).second)
+      work.push(root);
+  }
   if (!recursive)
     return true;
-  std::unordered_set<Function *> seen;
-  seen.insert(&root);
-  std::queue<Function *> work;
-  work.push(&root);
   while (!work.empty()) {
     Function *cur = work.front();
     work.pop();
@@ -198,6 +231,32 @@ static bool materializeSymAbsClosure(Module &M, Function &root, bool recursive,
   return true;
 }
 
+static bool materializeAllModule(Module &M, const char *argv0) {
+  for (GlobalVariable &gv : M.globals()) {
+    if (gv.isMaterializable()) {
+      if (llvm::Error err = gv.materialize()) {
+        errs() << argv0 << ": error materializing global '" << gv.getName()
+               << "': " << toString(std::move(err)) << "\n";
+        return false;
+      }
+    }
+  }
+  for (Function &F : M) {
+    if (!F.isDeclaration() && !materializeFunction(F, argv0))
+      return false;
+  }
+  return true;
+}
+
+class PassthroughSymAbsCallSummarizer final
+    : public ICallSummarizer<SymAbsState> {
+public:
+  SymAbsState summarize(const std::string &,
+                        const SymAbsState &stateAfterCall) override {
+    return stateAfterCall;
+  }
+};
+
 template <typename DomainT, typename StateT>
 static StateT analyzeToReturnGeneric(const llvm::Function &F,
                                      const StateT &initial,
@@ -210,6 +269,87 @@ static StateT analyzeToReturnGeneric(const llvm::Function &F,
   ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
   return ipr.interpretForSingleMarker(res.getRegexDag(),
                                       res.getDagOverlayPathToReturn(), initial);
+}
+
+static std::string formatLoiLabel(const CallGraph::LOI &loi) {
+  std::string fName =
+      loi.first ? loi.first->getName().str() : std::string("<unknown>");
+  std::string bbName =
+      (loi.second && loi.second->hasName()) ? loi.second->getName().str()
+                                            : std::string("(block)");
+  return fName + "::" + bbName;
+}
+
+static void reportEqState(const std::string &label, const EqDomain &dom,
+                          const EqState &state, bool reachabilityOnly) {
+  if (reachabilityOnly) {
+    outs() << label
+           << (dom.isBottom(state) ? " is not reachable\n" : " is reachable\n");
+  } else if (dom.isBottom(state)) {
+    outs() << label << ": unreachable (bottom)\n";
+  } else {
+    outs() << label << ": state (eq domain)\n"
+           << "  tracked values: " << state.keys().size();
+    if (!state.memory().empty())
+      outs() << ", memory regions: " << state.memory().size();
+    outs() << "\n";
+  }
+}
+
+static void reportExplicitState(const std::string &label,
+                                const ExplicitValueDomain &dom,
+                                const ExplicitValueState &state,
+                                bool reachabilityOnly) {
+  if (reachabilityOnly) {
+    outs() << label
+           << (dom.isBottom(state) ? " is not reachable\n" : " is reachable\n");
+  } else if (dom.isBottom(state)) {
+    outs() << label << ": unreachable (bottom)\n";
+  } else {
+    outs() << label << ": state (explicit value domain)\n"
+           << "  constants: " << state.map_.size();
+    if (!state.memory_.empty())
+      outs() << ", memory regions: " << state.memory_.size();
+    outs() << "\n";
+  }
+}
+
+template <typename DomainT, typename StateT>
+static void runInterproceduralErrorLocations(
+    const Module &M, ArrayRef<const Function *> entryFuncs,
+    const std::vector<CallGraph::LOI> &lois, const DomainT &dom,
+    const StateT &initial, const char *domName, bool reachabilityOnly,
+    SifaLogLevel logLevel, const std::function<void(const std::string &, const StateT &)> &printer) {
+  SifaLogger::setLevel(logLevel);
+  if (lois.empty()) {
+    outs() << "No error locations found.\n";
+    return;
+  }
+  SifaStats stats;
+  NeverFluid<StateT> fluid;
+  IcfgInterpreter<StateT> icfg(M, entryFuncs, lois, stats, dom, fluid, initial);
+  MapBasedStorage<const BasicBlock *, StateT> storage;
+  icfg.interpret(storage);
+
+  std::size_t reachableCount = 0;
+  for (const auto &loi : lois) {
+    auto it = storage.getMap().find(loi.second);
+    const StateT &st =
+        (it != storage.getMap().end()) ? it->second : dom.bottom();
+    const bool isBot = dom.isBottom(st);
+    if (!isBot)
+      ++reachableCount;
+    const std::string lbl = "Error location " + formatLoiLabel(loi);
+    if (reachabilityOnly) {
+      outs() << lbl << (isBot ? " is not reachable\n" : " is reachable\n");
+    } else if (isBot) {
+      outs() << lbl << ": unreachable (bottom)\n";
+    } else {
+      printer(lbl, st);
+    }
+  }
+  outs() << "Reachable error locations (" << domName << "): " << reachableCount
+         << " / " << lois.size() << "\n";
 }
 
 static bool validateSymAbsDomainSpec(const std::string &spec,
@@ -293,6 +433,45 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if ((ErrorLocations || !EntryNames.empty()) && !Interprocedural) {
+    errs() << "Error: --entry and --error-locations require --interprocedural\n";
+    return 1;
+  }
+  if (ErrorLocations && !BlockLabel.empty()) {
+    errs() << "Error: --error-locations cannot be combined with --block\n";
+    return 1;
+  }
+
+  std::vector<Function *> entryMutFuncs;
+  std::vector<const Function *> entryFuncs;
+  if (Interprocedural && !EntryNames.empty()) {
+    SmallVector<StringRef, 4> names;
+    StringRef(EntryNames.getValue()).split(names, ',');
+    for (StringRef raw : names) {
+      StringRef name = raw.trim();
+      if (name.empty())
+        continue;
+      Function *EF = module->getFunction(name);
+      if (!EF) {
+        errs() << "Error: Entry function '" << name << "' not found\n";
+        return 1;
+      }
+      if (!EF->isDeclaration() && !materializeFunction(*EF, argv[0]))
+        return 1;
+      if (EF->isDeclaration() || EF->empty()) {
+        errs() << "Error: Entry function '" << name
+               << "' has no body (declaration or empty)\n";
+        return 1;
+      }
+      entryMutFuncs.push_back(EF);
+      entryFuncs.push_back(EF);
+    }
+    if (entryFuncs.empty()) {
+      errs() << "Error: --entry did not specify any valid entry function\n";
+      return 1;
+    }
+  }
+
   Function *targetFunc = nullptr;
   if (!FunctionName.empty()) {
     targetFunc = module->getFunction(FunctionName);
@@ -305,6 +484,8 @@ int main(int argc, char **argv) {
         !materializeFunction(*targetFunc, argv[0])) {
       return 1;
     }
+  } else if (!entryMutFuncs.empty()) {
+    targetFunc = entryMutFuncs.front();
   } else {
     targetFunc = module->getFunction("main");
     if (targetFunc && !targetFunc->isDeclaration()) {
@@ -330,6 +511,11 @@ int main(int argc, char **argv) {
     }
   }
 
+  if (Interprocedural && entryFuncs.empty()) {
+    entryMutFuncs.push_back(targetFunc);
+    entryFuncs.push_back(targetFunc);
+  }
+
   if (ListBlocks) {
     if (targetFunc->isDeclaration()) {
       outs() << "  (declaration - no basic blocks)\n";
@@ -343,13 +529,14 @@ int main(int argc, char **argv) {
     return 0;
   }
 
-  if (targetFunc->isDeclaration() || targetFunc->empty()) {
+  if (!ErrorLocations && (targetFunc->isDeclaration() || targetFunc->empty())) {
     errs() << "Error: Function '" << targetFunc->getName()
            << "' has no body (declaration or empty)\n";
     return 1;
   }
 
   SifaOptions sifaOpts;
+  sifaOpts.logLevel = logLevel;
   try {
     if (UseSymAbs) {
       std::string domainErr;
@@ -375,19 +562,16 @@ int main(int argc, char **argv) {
       if (logLevel >= SifaLogLevel::Progress)
         options.progressStream = &errs();
 
-      if (!materializeSymAbsClosure(*module, *targetFunc, options.recursive,
-                                    argv[0])) {
-        return 1;
+      if (Interprocedural && ErrorLocations) {
+        if (!materializeAllModule(*module, argv[0]))
+          return 1;
+      } else {
+        std::vector<Function *> roots =
+            Interprocedural ? entryMutFuncs : std::vector<Function *>{targetFunc};
+        if (!materializeClosure(*module, roots, options.recursive, argv[0])) {
+          return 1;
+        }
       }
-
-      unsigned nBlocks = 0;
-      for (auto &BB : *targetFunc)
-        (void)BB, ++nBlocks;
-      outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
-      SifaLogger::progress("Analyzing (SymAbs/SMT) function '" +
-                           targetFunc->getName().str() + "' (" +
-                           std::to_string(nBlocks) +
-                           " blocks, domain: " + options.abstractDomain + ")");
 
       auto reportSymAbs = [&](const std::string &label, SymAbsState state) {
         if (ReachabilityOnly) {
@@ -408,33 +592,150 @@ int main(int argc, char **argv) {
         outs() << pp.str() << "\n";
       };
 
-      if (!BlockLabel.empty()) {
-        BasicBlock *targetBlock = findBlock(*targetFunc, BlockLabel.getValue());
-        if (!targetBlock) {
-          errs() << "Error: block '" << BlockLabel.getValue()
-                 << "' not found\n";
-          return 1;
+      const bool useIcfgSymAbs =
+          Interprocedural &&
+          (ErrorLocations || entryFuncs.size() != 1 ||
+           entryFuncs.front() != targetFunc);
+      if (useIcfgSymAbs) {
+        std::vector<CallGraph::LOI> lois;
+        if (ErrorLocations) {
+          lois = CallGraph::gatherErrorLocations(*module);
+          if (lois.empty()) {
+            outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
+            outs() << "No error locations found.\n";
+            outs() << "Sifa analysis completed successfully.\n";
+            return 0;
+          }
+        } else {
+          BasicBlock *targetBlock =
+              BlockLabel.empty()
+                  ? &targetFunc->getEntryBlock()
+                  : findBlock(*targetFunc, BlockLabel.getValue());
+          if (!targetBlock) {
+            errs() << "Error: block '" << BlockLabel.getValue()
+                   << "' not found\n";
+            return 1;
+          }
+          lois.emplace_back(targetFunc, targetBlock);
         }
-        SymAbsState state =
-            analyzeSymAbsTo(*module, *targetFunc, *targetBlock, options);
-        reportSymAbs("Block " + BlockLabel.getValue(), std::move(state));
+
+        symabs_ai::configparser::Config cfg;
+        cfg.set("ModuleContext", "Recursive", options.recursive);
+        cfg.set("Analyzer", "Variant", options.analyzerVariant);
+        cfg.set("AbstractDomain", "Variant", options.abstractDomain);
+        cfg.set("FunctionContext", "RepresentAllInstructions",
+                options.representAllInstructions);
+        {
+          llvm::SmallVector<llvm::StringRef, 8> domParts;
+          llvm::StringRef(options.abstractDomain).split(domParts, ',');
+          for (llvm::StringRef part : domParts) {
+            llvm::StringRef trimmed = part.trim();
+            if (trimmed == "ValidRegion" || trimmed == "ConstRegion" ||
+                trimmed == "VarRegion" || trimmed == "MemRegion" ||
+                trimmed == "NoAlias") {
+              cfg.set("MemoryModel", "Variant", llvm::StringRef("BlockModel"));
+              break;
+            }
+          }
+        }
+        if (options.wideningDelay >= 0)
+          cfg.set("Analyzer", "WideningDelay", options.wideningDelay);
+        if (options.wideningFrequency >= 1)
+          cfg.set("Analyzer", "WideningFrequency", options.wideningFrequency);
+        cfg.set("Analyzer", "SolverTimeoutMs", options.solverTimeoutMs);
+        cfg.set("Analyzer", "TransfCacheSize", options.transfCacheSize);
+
+        symabs_ai::ModuleContext mctx(module.get(), cfg);
+        auto rootFctx = mctx.createFunctionContext(entryMutFuncs.front());
+        auto fragDecomp =
+            symabs_ai::FragmentDecomposition::For(*rootFctx);
+        symabs_ai::DomainConstructor domCtor(rootFctx->getConfig());
+        auto analyzer =
+            symabs_ai::Analyzer::New(*rootFctx, fragDecomp, domCtor);
+        SifaSymAbsDomain symDom(*rootFctx, domCtor, *analyzer);
+        NeverFluid<SymAbsState> fluid;
+        SifaStats stats;
+        IcfgInterpreter<SymAbsState> icfg(*module, entryFuncs, lois, stats,
+                                          symDom, fluid, symDom.top());
+        icfg.setCallSummarizerFactory(
+            [](DagInterpreter<Transition, SymAbsState> &) {
+              return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+                  new PassthroughSymAbsCallSummarizer());
+            });
+        MapBasedStorage<const BasicBlock *, SymAbsState> storage;
+        icfg.interpret(storage);
+        outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
+        for (const auto &loi : lois) {
+          auto it = storage.getMap().find(loi.second);
+          SymAbsState st =
+              (it != storage.getMap().end()) ? it->second : symDom.bottom();
+          const std::string lbl =
+              ErrorLocations
+                  ? ("Error location " + formatLoiLabel(loi))
+                  : (BlockLabel.empty()
+                         ? ("Function " + targetFunc->getName().str() +
+                            " entry")
+                         : ("Block " + BlockLabel.getValue()));
+          reportSymAbs(lbl, std::move(st));
+        }
       } else {
-        reportSymAbs("Return",
-                     analyzeSymAbsToReturn(*module, *targetFunc, options));
+        unsigned nBlocks = 0;
+        for (auto &BB : *targetFunc)
+          (void)BB, ++nBlocks;
+        outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
+        SifaLogger::progress("Analyzing (SymAbs/SMT) function '" +
+                             targetFunc->getName().str() + "' (" +
+                             std::to_string(nBlocks) +
+                             " blocks, domain: " + options.abstractDomain +
+                             ")");
+
+        if (!BlockLabel.empty()) {
+          BasicBlock *targetBlock =
+              findBlock(*targetFunc, BlockLabel.getValue());
+          if (!targetBlock) {
+            errs() << "Error: block '" << BlockLabel.getValue()
+                   << "' not found\n";
+            return 1;
+          }
+          SymAbsState state =
+              analyzeSymAbsTo(*module, *targetFunc, *targetBlock, options);
+          reportSymAbs("Block " + BlockLabel.getValue(), std::move(state));
+        } else {
+          reportSymAbs("Return",
+                       analyzeSymAbsToReturn(*module, *targetFunc, options));
+        }
       }
     } else {
       StringRef domSpec = StringRef(DomainOpt.getValue()).trim();
+      const bool isPureReachability =
+          ReachabilityOnly && DomainOpt.getNumOccurrences() == 0;
       const bool isInterval =
-          domSpec.empty() || domSpec.equals_insensitive("Interval");
-      const bool isOctagon = domSpec.equals_insensitive("Octagon");
-      const bool isEq = domSpec.equals_insensitive("Eq");
-      const bool isExplicit = domSpec.equals_insensitive("ExplicitValue");
-      const bool isBoth = domSpec.equals_insensitive("both");
+          !isPureReachability &&
+          (domSpec.empty() || domSpec.equals_insensitive("Interval"));
+      const bool isOctagon =
+          !isPureReachability && domSpec.equals_insensitive("Octagon");
+      const bool isEq = !isPureReachability && domSpec.equals_insensitive("Eq");
+      const bool isExplicit =
+          !isPureReachability && domSpec.equals_insensitive("ExplicitValue");
+      const bool isBoth =
+          !isPureReachability && domSpec.equals_insensitive("both");
 
-      if (!isInterval && !isOctagon && !isEq && !isExplicit && !isBoth) {
+      if (!isPureReachability && !isInterval && !isOctagon && !isEq &&
+          !isExplicit && !isBoth) {
         errs() << "Error: unknown native abstract domain '" << DomainOpt.getValue()
                << "'. Supported: Interval, Octagon, Eq, ExplicitValue, both\n";
         return 1;
+      }
+
+      if (Interprocedural) {
+        if (ErrorLocations) {
+          if (!materializeAllModule(*module, argv[0]))
+            return 1;
+        } else {
+          if (!materializeClosure(*module, entryMutFuncs, /*recursive=*/true,
+                                  argv[0]))
+            return 1;
+        }
       }
 
       BasicBlock *targetBlock = nullptr;
@@ -451,88 +752,189 @@ int main(int argc, char **argv) {
       for (auto &BB : *targetFunc)
         (void)BB, ++nBlocks;
       SifaLogger::progress(
-          "Analyzing (instruction transfer, no SMT) function '" +
-          targetFunc->getName().str() + "' (" + std::to_string(nBlocks) +
-          " blocks, domain: " + domSpec.str() + ")");
+          std::string(Interprocedural ? "Analyzing interprocedurally"
+                                      : "Analyzing (instruction transfer, no SMT)") +
+          " function '" + targetFunc->getName().str() + "' (" +
+          std::to_string(nBlocks) + " blocks, domain: " +
+          (isPureReachability ? "Reachability" : domSpec.str()) + ")");
 
       auto label = BlockLabel.empty() ? std::string("Return")
                                       : "Block " + BlockLabel.getValue();
-      auto reportNative = [&](bool bottom, auto &state, const char *dom) {
+      auto reportNative = [&](const std::string &lbl, bool bottom, auto &state,
+                              const char *dom) {
         if (ReachabilityOnly) {
-          outs() << label
+          outs() << lbl
                  << (bottom ? " is not reachable\n" : " is reachable\n");
           return;
         }
         if (bottom) {
-          outs() << label << ": unreachable (bottom)\n";
+          outs() << lbl << ": unreachable (bottom)\n";
           return;
         }
-        outs() << label << ": state (" << dom << " domain)\n";
+        outs() << lbl << ": state (" << dom << " domain)\n";
         state.print(outs());
       };
 
-      if (isInterval || isBoth) {
-        IntervalState state =
-            targetBlock ? analyzeToWithIntervalDomain(
-                              *targetFunc, *targetBlock, IntervalState(false),
-                              sifaOpts)
-                        : analyzeToReturnWithIntervalDomain(
-                              *targetFunc, IntervalState(false), sifaOpts);
-        IntervalDomain dom(nullptr, nullptr);
-        reportNative(dom.isBottom(state), state, "interval");
-      }
-      if (isOctagon || isBoth) {
-        OctagonState state =
-            targetBlock
-                ? analyzeToWithOctagonDomain(*targetFunc, *targetBlock,
-                                             OctagonState(false), sifaOpts)
-                : analyzeToReturnWithOctagonDomain(
-                      *targetFunc, OctagonState(false), sifaOpts);
-        OctagonDomain dom(nullptr, nullptr);
-        reportNative(dom.isBottom(state), state, "octagon");
-      }
-      if (isEq) {
-        EqDomain dom(nullptr, nullptr);
-        EqState state =
-            targetBlock ? analyzeToWithEqDomain(*targetFunc, *targetBlock,
-                                                EqState(false), sifaOpts)
-                        : analyzeToReturnGeneric(*targetFunc, EqState(false),
-                                                 dom);
-        if (ReachabilityOnly) {
-          outs() << label
-                 << (dom.isBottom(state) ? " is not reachable\n"
-                                         : " is reachable\n");
-        } else if (dom.isBottom(state)) {
-          outs() << label << ": unreachable (bottom)\n";
-        } else {
-          outs() << label << ": state (eq domain)\n"
-                 << "  tracked values: " << state.keys().size();
-          if (!state.memory().empty())
-            outs() << ", memory regions: " << state.memory().size();
-          outs() << "\n";
+      if (Interprocedural && ErrorLocations) {
+        std::vector<CallGraph::LOI> lois =
+            CallGraph::gatherErrorLocations(*module);
+        if (isPureReachability) {
+          ReachabilityDomain<Transition> dom;
+          runInterproceduralErrorLocations<ReachabilityDomain<Transition>,
+                                           bool>(
+              *module, entryFuncs, lois, dom, true, "reachability", true,
+              logLevel, [](const std::string &lbl, const bool &r) {
+                outs() << lbl << (r ? " is reachable\n" : " is not reachable\n");
+              });
         }
-      }
-      if (isExplicit) {
-        ExplicitValueDomain dom(nullptr, nullptr);
-        ExplicitValueState state =
-            targetBlock
-                ? analyzeToWithExplicitValueDomain(
-                      *targetFunc, *targetBlock, ExplicitValueState(false),
-                      sifaOpts)
-                : analyzeToReturnGeneric(*targetFunc, ExplicitValueState(false),
-                                         dom);
-        if (ReachabilityOnly) {
+        if (isInterval || isBoth) {
+          IntervalDomain dom(nullptr, nullptr);
+          runInterproceduralErrorLocations<IntervalDomain, IntervalState>(
+              *module, entryFuncs, lois, dom, IntervalState(false), "interval",
+              ReachabilityOnly, logLevel,
+              [&](const std::string &lbl, const IntervalState &st) {
+                reportNative(lbl, dom.isBottom(st), st, "interval");
+              });
+        }
+        if (isOctagon || isBoth) {
+          OctagonDomain dom(nullptr, nullptr);
+          runInterproceduralErrorLocations<OctagonDomain, OctagonState>(
+              *module, entryFuncs, lois, dom, OctagonState(false), "octagon",
+              ReachabilityOnly, logLevel,
+              [&](const std::string &lbl, const OctagonState &st) {
+                reportNative(lbl, dom.isBottom(st), st, "octagon");
+              });
+        }
+        if (isEq) {
+          EqDomain dom(nullptr, nullptr);
+          runInterproceduralErrorLocations<EqDomain, EqState>(
+              *module, entryFuncs, lois, dom, EqState(false), "eq",
+              ReachabilityOnly, logLevel,
+              [&](const std::string &lbl, const EqState &st) {
+                reportEqState(lbl, dom, st, ReachabilityOnly);
+              });
+        }
+        if (isExplicit) {
+          ExplicitValueDomain dom(nullptr, nullptr);
+          runInterproceduralErrorLocations<ExplicitValueDomain,
+                                           ExplicitValueState>(
+              *module, entryFuncs, lois, dom, ExplicitValueState(false),
+              "explicit value", ReachabilityOnly, logLevel,
+              [&](const std::string &lbl, const ExplicitValueState &st) {
+                reportExplicitState(lbl, dom, st, ReachabilityOnly);
+              });
+        }
+      } else if (Interprocedural) {
+        if (isPureReachability) {
+          ReachabilityDomain<Transition> dom;
+          bool reachable =
+              targetBlock
+                  ? isReachableInterprocedural(*module, entryFuncs, *targetFunc,
+                                               *targetBlock, sifaOpts)
+                  : analyzeInterproceduralToReturn<bool>(
+                        *module, entryFuncs, *targetFunc, true, dom, sifaOpts);
           outs() << label
-                 << (dom.isBottom(state) ? " is not reachable\n"
-                                         : " is reachable\n");
-        } else if (dom.isBottom(state)) {
-          outs() << label << ": unreachable (bottom)\n";
-        } else {
-          outs() << label << ": state (explicit value domain)\n"
-                 << "  constants: " << state.map_.size();
-          if (!state.memory_.empty())
-            outs() << ", memory regions: " << state.memory_.size();
-          outs() << "\n";
+                 << (reachable ? " is reachable\n" : " is not reachable\n");
+        }
+        if (isInterval || isBoth) {
+          IntervalDomain dom(nullptr, nullptr);
+          IntervalState state =
+              targetBlock
+                  ? analyzeInterproceduralTo<IntervalState>(
+                        *module, entryFuncs, *targetFunc, *targetBlock,
+                        IntervalState(false), dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<IntervalState>(
+                        *module, entryFuncs, *targetFunc, IntervalState(false),
+                        dom, sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "interval");
+        }
+        if (isOctagon || isBoth) {
+          OctagonDomain dom(nullptr, nullptr);
+          OctagonState state =
+              targetBlock
+                  ? analyzeInterproceduralTo<OctagonState>(
+                        *module, entryFuncs, *targetFunc, *targetBlock,
+                        OctagonState(false), dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<OctagonState>(
+                        *module, entryFuncs, *targetFunc, OctagonState(false),
+                        dom, sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "octagon");
+        }
+        if (isEq) {
+          EqDomain dom(nullptr, nullptr);
+          EqState state =
+              targetBlock
+                  ? analyzeInterproceduralTo<EqState>(
+                        *module, entryFuncs, *targetFunc, *targetBlock,
+                        EqState(false), dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<EqState>(
+                        *module, entryFuncs, *targetFunc, EqState(false), dom,
+                        sifaOpts);
+          reportEqState(label, dom, state, ReachabilityOnly);
+        }
+        if (isExplicit) {
+          ExplicitValueDomain dom(nullptr, nullptr);
+          ExplicitValueState state =
+              targetBlock
+                  ? analyzeInterproceduralTo<ExplicitValueState>(
+                        *module, entryFuncs, *targetFunc, *targetBlock,
+                        ExplicitValueState(false), dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<ExplicitValueState>(
+                        *module, entryFuncs, *targetFunc,
+                        ExplicitValueState(false), dom, sifaOpts);
+          reportExplicitState(label, dom, state, ReachabilityOnly);
+        }
+      } else {
+        if (isPureReachability) {
+          bool reachable = false;
+          if (targetBlock) {
+            reachable = isReachable(*targetFunc, *targetBlock, sifaOpts);
+          } else {
+            ReachabilityDomain<Transition> dom;
+            reachable = analyzeToReturnGeneric(*targetFunc, true, dom);
+          }
+          outs() << label
+                 << (reachable ? " is reachable\n" : " is not reachable\n");
+        }
+        if (isInterval || isBoth) {
+          IntervalState state =
+              targetBlock ? analyzeToWithIntervalDomain(
+                                *targetFunc, *targetBlock, IntervalState(false),
+                                sifaOpts)
+                          : analyzeToReturnWithIntervalDomain(
+                                *targetFunc, IntervalState(false), sifaOpts);
+          IntervalDomain dom(nullptr, nullptr);
+          reportNative(label, dom.isBottom(state), state, "interval");
+        }
+        if (isOctagon || isBoth) {
+          OctagonState state =
+              targetBlock
+                  ? analyzeToWithOctagonDomain(*targetFunc, *targetBlock,
+                                               OctagonState(false), sifaOpts)
+                  : analyzeToReturnWithOctagonDomain(
+                        *targetFunc, OctagonState(false), sifaOpts);
+          OctagonDomain dom(nullptr, nullptr);
+          reportNative(label, dom.isBottom(state), state, "octagon");
+        }
+        if (isEq) {
+          EqDomain dom(nullptr, nullptr);
+          EqState state =
+              targetBlock ? analyzeToWithEqDomain(*targetFunc, *targetBlock,
+                                                  EqState(false), sifaOpts)
+                          : analyzeToReturnGeneric(*targetFunc, EqState(false),
+                                                   dom);
+          reportEqState(label, dom, state, ReachabilityOnly);
+        }
+        if (isExplicit) {
+          ExplicitValueDomain dom(nullptr, nullptr);
+          ExplicitValueState state =
+              targetBlock
+                  ? analyzeToWithExplicitValueDomain(
+                        *targetFunc, *targetBlock, ExplicitValueState(false),
+                        sifaOpts)
+                  : analyzeToReturnGeneric(*targetFunc,
+                                           ExplicitValueState(false), dom);
+          reportExplicitState(label, dom, state, ReachabilityOnly);
         }
       }
     }

@@ -302,10 +302,13 @@ void tightenWorkingInterval(WorkingOctagon &w, const llvm::Value *value,
 }
 
 /// Get constant from \p V if ConstantInt (fits in 64 bits), else None.
+/// Canonicalize i1 booleans to {0, 1} so ret i1 true agrees with ICmp/br i1.
 std::optional<int64_t> getConstant(const llvm::Value *V) {
   const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V);
   if (!C || C->getBitWidth() > 64)
     return std::nullopt;
+  if (C->getBitWidth() == 1)
+    return C->isZero() ? int64_t{0} : int64_t{1};
   return C->getSExtValue();
 }
 
@@ -437,6 +440,16 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
   llvm::CmpInst::Predicate predicate = cmp.getPredicate();
   if (!truthy)
     predicate = cmp.getInversePredicate();
+  if (lhsValue->getType()->isIntegerTy(1) &&
+      llvm::CmpInst::isSigned(predicate)) {
+    if (lhs.isPoint() && rhs.isPoint()) {
+      const int64_t lSigned = (*lhs.lo & 1) ? int64_t{-1} : int64_t{0};
+      const int64_t rSigned = (*rhs.lo & 1) ? int64_t{-1} : int64_t{0};
+      if (!evaluatePredicate(predicate, lSigned, rSigned))
+        w.isBottom = true;
+    }
+    return;
+  }
   if (llvm::CmpInst::isUnsigned(predicate) &&
       ((!lhs.lo.has_value() || *lhs.lo < 0) ||
        (!rhs.lo.has_value() || *rhs.lo < 0))) {
@@ -577,9 +590,10 @@ void refineForSwitchInto(const Transition &t, WorkingOctagon &w,
       for (const auto &caseHandle : switchInst.cases()) {
         if (caseHandle.getCaseSuccessor() == target)
           continue;
-        if (caseHandle.getCaseValue()->getBitWidth() > 64)
+        const auto val = getConstant(caseHandle.getCaseValue());
+        if (!val.has_value())
           continue;
-        if (*condition.lo == caseHandle.getCaseValue()->getSExtValue()) {
+        if (*condition.lo == *val) {
           w.isBottom = true;
           return;
         }
@@ -595,11 +609,11 @@ void refineForSwitchInto(const Transition &t, WorkingOctagon &w,
     if (caseHandle.getCaseSuccessor() != target)
       continue;
     targetIsCase = true;
-    if (caseHandle.getCaseValue()->getBitWidth() > 64)
+    const auto val = getConstant(caseHandle.getCaseValue());
+    if (!val.has_value())
       return;
-    const int64_t val = caseHandle.getCaseValue()->getSExtValue();
-    hull = hull.join(Interval::point(val));
-    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == val)
+    hull = hull.join(Interval::point(*val));
+    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == *val)
       hasPointMatch = true;
   }
 
@@ -618,7 +632,8 @@ void refineForSwitchInto(const Transition &t, WorkingOctagon &w,
 }
 
 void refineForTakenEdgeInto(const Transition &t, WorkingOctagon &w) {
-  if (w.isBottom || !t.source)
+  if (w.isBottom || !t.source || t.stopBefore != nullptr ||
+      !t.landsAtBlockEntry())
     return;
   const llvm::Instruction *terminator = t.source->getTerminator();
   if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
@@ -698,8 +713,11 @@ OctagonState mergeReturnState(const Transition &t,
       assignWorkingInterval(out, kv.first,
                             intervalForValue(calleeSummary, kv.first));
   }
-  for (const auto &kv : calleeSummary.memory())
-    out.memory[kv.first] = kv.second;
+  out.memory.clear();
+  for (const auto &kv : calleeSummary.memory()) {
+    if (!isFunctionLocalValue(callee, kv.first) && !kv.second.isTop())
+      out.memory[kv.first] = kv.second;
+  }
   if (t.call && !t.call->getType()->isVoidTy())
     assignWorkingInterval(out, t.call,
                           returnedInterval(*callee, calleeSummary));
@@ -739,8 +757,12 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
         resolvePointerToRegions(AA, ptr, regions, resolved);
         for (const llvm::Value *r : resolved) {
           auto curIt = out.memory.find(r);
-          out.memory[r] =
+          Interval joined =
               curIt != out.memory.end() ? curIt->second.join(val) : val;
+          if (joined.isTop())
+            out.memory.erase(r);
+          else
+            out.memory[r] = joined;
         }
       }
       continue;
@@ -791,7 +813,9 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
         if (__builtin_add_overflow(*c0, *c1, &sum)) {
           havocWorkingVar(out, res);
         } else {
-          if (bw < 64 && bw >= 1) {
+          if (bw == 1) {
+            sum = static_cast<int64_t>(static_cast<uint64_t>(sum) & 1);
+          } else if (bw < 64 && bw > 1) {
             uint64_t mask = (uint64_t{1} << bw) - 1;
             uint64_t u = static_cast<uint64_t>(sum) & mask;
             if (u & (uint64_t{1} << (bw - 1)))
@@ -828,7 +852,9 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
         if (__builtin_sub_overflow(*c0, *c1, &diff)) {
           havocWorkingVar(out, res);
         } else {
-          if (bw < 64 && bw >= 1) {
+          if (bw == 1) {
+            diff = static_cast<int64_t>(static_cast<uint64_t>(diff) & 1);
+          } else if (bw < 64 && bw > 1) {
             uint64_t mask = (uint64_t{1} << bw) - 1;
             uint64_t u = static_cast<uint64_t>(diff) & mask;
             if (u & (uint64_t{1} << (bw - 1)))
@@ -863,27 +889,50 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
         havocWorkingVar(out, res);
         break;
       }
+      auto truncateToValueDomain = [&](int64_t val) -> int64_t {
+        if (w == 1)
+          return static_cast<int64_t>(static_cast<uint64_t>(val) & 1);
+        if (w >= 64)
+          return val;
+        uint64_t mask = (uint64_t{1} << w) - 1;
+        uint64_t u = static_cast<uint64_t>(val) & mask;
+        if (u & (uint64_t{1} << (w - 1)))
+          u |= ~mask;
+        return static_cast<int64_t>(u);
+      };
       if (auto c = getConstant(op0)) {
-        if (w < 64) {
-          uint64_t mask = (uint64_t{1} << w) - 1;
-          assignWorkingConstant(
-              out, res, static_cast<int64_t>(static_cast<uint64_t>(*c) & mask));
-        } else {
-          assignWorkingConstant(out, res, *c);
-        }
+        assignWorkingConstant(out, res, truncateToValueDomain(*c));
         break;
       }
-      if (w < 64) {
-        const int64_t maxVal = static_cast<int64_t>((uint64_t{1} << w) - 1);
+      if (w == 1) {
         const Interval iv = intervalForWorkingValue(out, op0);
         if (iv.isBottom() || out.isBottom) {
           out.isBottom = true;
           return;
         }
-        if (iv.lo && iv.hi && *iv.lo >= 0 && *iv.hi <= maxVal) {
+        if (iv.lo && iv.hi && *iv.lo >= 0 && *iv.hi <= 1) {
           assignWorkingCopy(out, res, op0);
+        } else if (iv.isPoint() && iv.lo) {
+          assignWorkingConstant(out, res, truncateToValueDomain(*iv.lo));
         } else {
-          assignWorkingInterval(out, res, Interval{0, maxVal, false});
+          assignWorkingInterval(out, res, Interval{0, 1, false});
+        }
+      } else if (w < 64) {
+        const int64_t minSigned = -static_cast<int64_t>(uint64_t{1} << (w - 1));
+        const int64_t maxSigned =
+            static_cast<int64_t>((uint64_t{1} << (w - 1)) - 1);
+        const Interval iv = intervalForWorkingValue(out, op0);
+        if (iv.isBottom() || out.isBottom) {
+          out.isBottom = true;
+          return;
+        }
+        if (iv.lo && iv.hi && *iv.lo >= minSigned && *iv.hi <= maxSigned) {
+          assignWorkingCopy(out, res, op0);
+        } else if (iv.isPoint() && iv.lo) {
+          assignWorkingConstant(out, res, truncateToValueDomain(*iv.lo));
+        } else {
+          assignWorkingInterval(out, res,
+                                Interval{minSigned, maxSigned, false});
         }
       } else {
         assignWorkingCopy(out, res, op0);
@@ -916,8 +965,13 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
           out.isBottom = true;
           return;
         }
-        if (iv.lo && *iv.lo >= 0 && (!iv.hi || *iv.hi <= maxIn)) {
+        if (iv.lo && iv.hi && *iv.lo >= 0 && *iv.hi <= maxIn) {
           assignWorkingCopy(out, res, op0);
+        } else if (iv.isPoint() && iv.lo) {
+          uint64_t mask = (uint64_t{1} << wIn) - 1;
+          assignWorkingConstant(
+              out, res,
+              static_cast<int64_t>(static_cast<uint64_t>(*iv.lo) & mask));
         } else {
           assignWorkingInterval(out, res, Interval{0, maxIn, false});
         }
@@ -926,7 +980,63 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
       }
       break;
     }
-    case llvm::Instruction::SExt:
+    case llvm::Instruction::SExt: {
+      const llvm::Value *op0 = I.getOperand(0);
+      if (!op0->getType()->isIntegerTy() || !I.getType()->isIntegerTy() ||
+          op0->getType()->getIntegerBitWidth() > 64 ||
+          I.getType()->getIntegerBitWidth() > 64) {
+        havocWorkingVar(out, res);
+        break;
+      }
+      const unsigned wIn = op0->getType()->getIntegerBitWidth();
+      auto signExtendFrom = [&](int64_t val) -> int64_t {
+        if (wIn >= 64)
+          return val;
+        uint64_t mask = (uint64_t{1} << wIn) - 1;
+        uint64_t u = static_cast<uint64_t>(val) & mask;
+        if (u & (uint64_t{1} << (wIn - 1)))
+          u |= ~mask;
+        return static_cast<int64_t>(u);
+      };
+      if (auto c = getConstant(op0)) {
+        assignWorkingConstant(out, res, signExtendFrom(*c));
+        break;
+      }
+      if (wIn == 1) {
+        const Interval iv = intervalForWorkingValue(out, op0);
+        if (iv.isBottom() || out.isBottom) {
+          out.isBottom = true;
+          return;
+        }
+        if (iv.isPoint() && iv.lo) {
+          assignWorkingConstant(out, res, signExtendFrom(*iv.lo));
+        } else {
+          assignWorkingInterval(out, res, Interval{-1, 0, false});
+        }
+      } else if (wIn < 64) {
+        const int64_t minSigned =
+            -static_cast<int64_t>(uint64_t{1} << (wIn - 1));
+        const int64_t maxSigned =
+            static_cast<int64_t>((uint64_t{1} << (wIn - 1)) - 1);
+        const Interval iv = intervalForWorkingValue(out, op0);
+        if (iv.isBottom() || out.isBottom) {
+          out.isBottom = true;
+          return;
+        }
+        if (iv.isPoint() && iv.lo) {
+          assignWorkingConstant(out, res, signExtendFrom(*iv.lo));
+        } else if (iv.lo && iv.hi && *iv.lo >= minSigned &&
+                   *iv.hi <= maxSigned) {
+          assignWorkingCopy(out, res, op0);
+        } else {
+          assignWorkingInterval(out, res,
+                                Interval{minSigned, maxSigned, false});
+        }
+      } else {
+        assignWorkingCopy(out, res, op0);
+      }
+      break;
+    }
     case llvm::Instruction::BitCast: {
       const llvm::Value *op0 = I.getOperand(0);
       if (auto c = getConstant(op0))

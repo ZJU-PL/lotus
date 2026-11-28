@@ -1343,4 +1343,117 @@ TEST(SifaDagInterpreter, SwitchMultiCaseAndCaseDefaultRefinementIsSoundAcrossDom
                    .isBottom());
 }
 
+TEST(SifaDagInterpreter, BitwiseAndXorSignedTruncationAndI1SignedCmpSoundness) {
+  const char *ir = R"IR(
+    define i32 @bitwise_and_range(i32 %a, i32 %b) {
+    entry:
+      %ca = icmp sge i32 %a, 0
+      %ca2 = icmp sle i32 %a, 8
+      %cb = icmp sge i32 %b, 0
+      %cb2 = icmp sle i32 %b, 7
+      %c1 = and i1 %ca, %ca2
+      %c2 = and i1 %cb, %cb2
+      br i1 %ca, label %s1, label %dead
+    s1:
+      br i1 %ca2, label %s2, label %dead
+    s2:
+      br i1 %cb, label %s3, label %dead
+    s3:
+      br i1 %cb2, label %s4, label %dead
+    s4:
+      %m = and i32 %a, %b
+      %isSeven = icmp eq i32 %m, 7
+      br i1 %isSeven, label %ok, label %dead
+    ok:
+      ret i32 %m
+    dead:
+      ret i32 0
+    }
+
+    define i32 @xor_negative_and_trunc_signed(i32 %x) {
+    entry:
+      %notx = xor i32 %x, -1
+      %isNeg = icmp slt i32 %notx, 0
+      br i1 %isNeg, label %check_trunc, label %dead
+    check_trunc:
+      %t = trunc i32 255 to i8
+      %isMinusOne = icmp eq i8 %t, -1
+      br i1 %isMinusOne, label %check_select, label %dead
+    check_select:
+      %sel = select i1 true, i32 42, i32 99
+      %cmpSel = icmp eq i32 %sel, 42
+      br i1 %cmpSel, label %ok, label %dead
+    ok:
+      ret i32 %sel
+    dead:
+      ret i32 0
+    }
+
+    define i32 @i1_signed_cmp() {
+    entry:
+      %slt = icmp slt i1 true, false
+      br i1 %slt, label %ok, label %dead
+    ok:
+      ret i32 1
+    dead:
+      ret i32 0
+    }
+  )IR";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "BitwiseAndI1SignedCmp");
+
+  llvm::Function *andFn = getFunctionChecked(*M, "bitwise_and_range");
+  const llvm::BasicBlock *andOk = getBlockByName(*andFn, "ok");
+  ASSERT_NE(andOk, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeToWithIntervalDomain(
+                   *andFn, *andOk, lotus::sifa::IntervalState(false))
+                   .isBottom());
+
+  llvm::Function *xorFn = getFunctionChecked(*M, "xor_negative_and_trunc_signed");
+  const llvm::BasicBlock *xorOk = getBlockByName(*xorFn, "ok");
+  const llvm::BasicBlock *xorDead = getBlockByName(*xorFn, "dead");
+  ASSERT_NE(xorOk, nullptr);
+  ASSERT_NE(xorDead, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeToWithIntervalDomain(
+                   *xorFn, *xorOk, lotus::sifa::IntervalState(false))
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithOctagonDomain(
+                   *xorFn, *xorOk, lotus::sifa::OctagonState(false))
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithExplicitValueDomain(
+                   *xorFn, *xorOk, lotus::sifa::ExplicitValueState(false))
+                   .isBottom());
+
+  llvm::Function *signedI1Fn = getFunctionChecked(*M, "i1_signed_cmp");
+  const llvm::BasicBlock *sOk = getBlockByName(*signedI1Fn, "ok");
+  const llvm::BasicBlock *sDead = getBlockByName(*signedI1Fn, "dead");
+  ASSERT_NE(sOk, nullptr);
+  ASSERT_NE(sDead, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeToWithIntervalDomain(
+                   *signedI1Fn, *sOk, lotus::sifa::IntervalState(false))
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeToWithIntervalDomain(
+                  *signedI1Fn, *sDead, lotus::sifa::IntervalState(false))
+                  .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithOctagonDomain(
+                   *signedI1Fn, *sOk, lotus::sifa::OctagonState(false))
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeToWithOctagonDomain(
+                  *signedI1Fn, *sDead, lotus::sifa::OctagonState(false))
+                  .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithExplicitValueDomain(
+                   *signedI1Fn, *sOk, lotus::sifa::ExplicitValueState(false))
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeToWithExplicitValueDomain(
+                  *signedI1Fn, *sDead, lotus::sifa::ExplicitValueState(false))
+                  .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithEqDomain(
+                   *signedI1Fn, *sOk, lotus::sifa::EqState(false))
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeToWithEqDomain(
+                  *signedI1Fn, *sDead, lotus::sifa::EqState(false))
+                  .isBottom());
+}
+
 } // namespace

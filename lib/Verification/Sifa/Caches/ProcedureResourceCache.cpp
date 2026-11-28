@@ -3,6 +3,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <stdexcept>
 
@@ -52,9 +53,11 @@ ProcedureResourceCache::resourcesOf(const llvm::Function &F) {
     std::vector<llvm::BasicBlock *> lois;
     for (const llvm::BasicBlock *bb : callGraph_->locationsOfInterest(F))
       lois.push_back(const_cast<llvm::BasicBlock *>(bb));
+    std::sort(lois.begin(), lois.end());
     std::vector<const llvm::Function *> enterCalls;
     for (const llvm::Function *callee : callGraph_->successorsOfInterest(F))
       enterCalls.push_back(callee);
+    std::sort(enterCalls.begin(), enterCalls.end());
     Key k;
     k.F = &F;
     k.LOIs = lois;

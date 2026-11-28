@@ -37,6 +37,8 @@ public:
     const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V);
     if (!C || C->getBitWidth() > 64)
       return std::nullopt;
+    if (C->getBitWidth() == 1)
+      return C->isZero() ? int64_t{0} : int64_t{1};
     return C->getSExtValue();
   }
 

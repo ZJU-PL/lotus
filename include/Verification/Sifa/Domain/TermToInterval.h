@@ -38,7 +38,8 @@ struct TermToInterval {
     if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V)) {
       if (C->getBitWidth() > 64)
         return Interval::top();
-      int64_t val = C->getSExtValue();
+      int64_t val =
+          C->getBitWidth() == 1 ? (C->isZero() ? 0 : 1) : C->getSExtValue();
       Interval i;
       i.lo = val;
       i.hi = val;

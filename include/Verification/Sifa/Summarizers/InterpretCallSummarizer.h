@@ -26,6 +26,7 @@
 
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace lotus {
@@ -50,6 +51,9 @@ public:
       : stats_(stats), M_(M), cache_(cache), dagInterpreter_(dagInterpreter),
         domain_(nullptr) {}
 
+  static constexpr std::size_t kMaxCacheEntriesPerCallee = 8;
+  static constexpr unsigned kMaxCallDepth = 16;
+
   StateT summarize(const std::string &calleeName,
                    const StateT &inputAfterCall) override {
     const llvm::Function *callee = M_.getFunction(calleeName);
@@ -60,8 +64,7 @@ public:
 
     stats_.increment(SifaStats::Key::CALL_SUMMARIZER_APPLICATIONS);
 
-    // Check result cache: avoid re-interpreting the same callee with the same
-    // input state. Cache is keyed by (callee pointer, input state index).
+    // Check exact context-sensitive cache first.
     auto &entries = resultCache_[callee];
     for (auto &e : entries) {
       if (statesEqual(e.first, inputAfterCall)) {
@@ -69,21 +72,60 @@ public:
       }
     }
 
+    // Break direct/mutual recursion and excessive call depth soundly via top().
+    if (inProgress_.count(callee) > 0 || callDepth_ >= kMaxCallDepth) {
+      return domain_ ? domain_->top() : inputAfterCall;
+    }
+
+    // If a callee exceeds the bounded context-sensitive entry budget, compute
+    // and reuse one sound context-insensitive top() summary for further calls.
+    if (domain_ && entries.size() >= kMaxCacheEntriesPerCallee) {
+      auto topIt = topSummaryCache_.find(callee);
+      if (topIt != topSummaryCache_.end()) {
+        return topIt->second;
+      }
+      stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
+      stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+      ActiveGuard guard(inProgress_, callDepth_, callee);
+      const ProcedureResources &res = cache_.resourcesOf(*callee);
+      StateT summary = dagInterpreter_.interpretForSingleMarker(
+          res.getRegexDag(), res.getDagOverlayPathToReturn(), domain_->top());
+      stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+      topSummaryCache_.emplace(callee, summary);
+      return summary;
+    }
+
     stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
     stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
 
+    ActiveGuard guard(inProgress_, callDepth_, callee);
     const ProcedureResources &res = cache_.resourcesOf(*callee);
     StateT result = dagInterpreter_.interpretForSingleMarker(
         res.getRegexDag(), res.getDagOverlayPathToReturn(), inputAfterCall);
 
     stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
 
-    // Store in cache.
-    entries.emplace_back(inputAfterCall, result);
+    resultCache_[callee].emplace_back(inputAfterCall, result);
     return result;
   }
 
 private:
+  struct ActiveGuard {
+    std::unordered_set<const llvm::Function *> &inProgress;
+    unsigned &depth;
+    const llvm::Function *fn;
+    ActiveGuard(std::unordered_set<const llvm::Function *> &s, unsigned &d,
+                const llvm::Function *f)
+        : inProgress(s), depth(d), fn(f) {
+      inProgress.insert(fn);
+      ++depth;
+    }
+    ~ActiveGuard() {
+      --depth;
+      inProgress.erase(fn);
+    }
+  };
+
   bool statesEqual(const StateT &a, const StateT &b) const {
     if (domain_)
       return domain_->equal(a, b);
@@ -97,12 +139,12 @@ private:
   DagInterpreter<Transition, StateT> &dagInterpreter_;
   const Domain *domain_ = nullptr;
 
-  // Per-callee result cache: vector of (input, result) pairs.
-  // Linear scan is acceptable because the number of distinct inputs per callee
-  // is typically small (bounded by the number of call sites).
+  std::unordered_set<const llvm::Function *> inProgress_;
+  unsigned callDepth_ = 0;
   std::unordered_map<const llvm::Function *,
                      std::vector<std::pair<StateT, StateT>>>
       resultCache_;
+  std::unordered_map<const llvm::Function *, StateT> topSummaryCache_;
 };
 
 } // namespace sifa

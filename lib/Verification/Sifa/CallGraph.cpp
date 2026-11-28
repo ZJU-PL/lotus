@@ -118,61 +118,117 @@ void buildCalls(
   }
 }
 
-bool hasCycle(
-    const std::unordered_map<const llvm::Function *,
-                             std::unordered_set<const llvm::Function *>>
-        &mCalls,
-    const std::unordered_set<const llvm::Function *> &closure) {
-  std::unordered_set<const llvm::Function *> visited, stack;
-  std::function<bool(const llvm::Function *)> dfs =
-      [&](const llvm::Function *F) {
-        if (stack.count(F))
-          return true;
-        if (visited.count(F))
-          return false;
-        visited.insert(F);
-        stack.insert(F);
-        auto it = mCalls.find(F);
-        if (it != mCalls.end()) {
-          for (const llvm::Function *callee : it->second) {
-            if (closure.count(callee) && dfs(callee))
-              return true;
-          }
-        }
-        stack.erase(F);
-        return false;
-      };
-  for (const llvm::Function *F : closure) {
-    if (dfs(F))
-      return true;
-  }
-  return false;
-}
-
-void topsortCallersFirst(
+void topsortSccsCallersFirst(
     const std::unordered_set<const llvm::Function *> &closure,
     const std::unordered_map<const llvm::Function *,
                              std::unordered_set<const llvm::Function *>>
         &mCalls,
-    std::vector<const llvm::Function *> &out) {
-  std::unordered_set<const llvm::Function *> visited;
-  std::function<void(const llvm::Function *)> dfs =
-      [&](const llvm::Function *F) {
-        if (!closure.count(F) || !visited.insert(F).second)
-          return;
-        auto it = mCalls.find(F);
-        if (it != mCalls.end()) {
-          for (const llvm::Function *callee : it->second) {
-            if (closure.count(callee))
-              dfs(callee);
-          }
-        }
-        out.push_back(F);
-      };
-  for (const llvm::Function *F : closure) {
-    dfs(F);
+    std::vector<const llvm::Function *> &out, bool &hasRecursion) {
+  out.clear();
+  hasRecursion = false;
+  if (closure.empty()) {
+    return;
   }
-  std::reverse(out.begin(), out.end());
+
+  std::vector<const llvm::Function *> nodes(closure.begin(), closure.end());
+  std::sort(nodes.begin(), nodes.end());
+  const std::size_t N = nodes.size();
+  std::unordered_map<const llvm::Function *, std::size_t> nodeToIdx;
+  nodeToIdx.reserve(N);
+  for (std::size_t i = 0; i < N; ++i) {
+    nodeToIdx.emplace(nodes[i], i);
+  }
+
+  std::vector<std::vector<std::size_t>> adj(N);
+  for (std::size_t i = 0; i < N; ++i) {
+    auto it = mCalls.find(nodes[i]);
+    if (it == mCalls.end()) {
+      continue;
+    }
+    adj[i].reserve(it->second.size());
+    for (const llvm::Function *callee : it->second) {
+      auto cIt = nodeToIdx.find(callee);
+      if (cIt != nodeToIdx.end()) {
+        if (cIt->second == i) {
+          hasRecursion = true;
+        }
+        adj[i].push_back(cIt->second);
+      }
+    }
+  }
+
+  // Iterative Tarjan SCC decomposition; emits SCCs in reverse topological
+  // order (callees first), so iterating revSccs in reverse puts caller SCCs
+  // before callee SCCs.
+  std::vector<int> dfn(N, -1);
+  std::vector<int> low(N, 0);
+  std::vector<std::uint8_t> onStack(N, 0);
+  std::vector<std::size_t> tarjanStack;
+  tarjanStack.reserve(N);
+  std::vector<std::vector<std::size_t>> revSccs;
+  int nextDfn = 0;
+
+  struct Frame {
+    std::size_t u;
+    std::size_t edgeIdx;
+  };
+  std::vector<Frame> callStack;
+  callStack.reserve(N);
+
+  for (std::size_t start = 0; start < N; ++start) {
+    if (dfn[start] != -1) {
+      continue;
+    }
+    dfn[start] = low[start] = nextDfn++;
+    tarjanStack.push_back(start);
+    onStack[start] = 1;
+    callStack.push_back({start, 0});
+
+    while (!callStack.empty()) {
+      Frame &top = callStack.back();
+      const std::size_t u = top.u;
+      if (top.edgeIdx < adj[u].size()) {
+        const std::size_t v = adj[u][top.edgeIdx++];
+        if (dfn[v] == -1) {
+          dfn[v] = low[v] = nextDfn++;
+          tarjanStack.push_back(v);
+          onStack[v] = 1;
+          callStack.push_back({v, 0});
+        } else if (onStack[v]) {
+          low[u] = std::min(low[u], dfn[v]);
+        }
+      } else {
+        callStack.pop_back();
+        if (!callStack.empty()) {
+          const std::size_t parent = callStack.back().u;
+          low[parent] = std::min(low[parent], low[u]);
+        }
+        if (low[u] == dfn[u]) {
+          std::vector<std::size_t> scc;
+          while (true) {
+            const std::size_t w = tarjanStack.back();
+            tarjanStack.pop_back();
+            onStack[w] = 0;
+            scc.push_back(w);
+            if (w == u) {
+              break;
+            }
+          }
+          if (scc.size() > 1) {
+            hasRecursion = true;
+          }
+          revSccs.push_back(std::move(scc));
+        }
+      }
+    }
+  }
+
+  out.reserve(N);
+  for (auto it = revSccs.rbegin(); it != revSccs.rend(); ++it) {
+    for (std::size_t idx : *it) {
+      out.push_back(nodes[idx]);
+    }
+  }
 }
 
 } // namespace
@@ -198,31 +254,30 @@ CallGraph::CallGraph(const llvm::Module &M,
 
   buildCalls(M, mCalls_, mCalledBy_);
 
-  // computeSuccOfInterest: for each procedure with LOI, markPredecessors.
+  // computeSuccOfInterest: iterative backward propagation from procedures with LOIs.
+  std::deque<const llvm::Function *> predQueue;
   for (const auto &it : loisInsideProcedure_) {
     const llvm::Function *proc = it.first;
-    const std::vector<const llvm::BasicBlock *> &lois = it.second;
-    if (lois.empty())
+    if (!it.second.empty()) {
+      predQueue.push_back(proc);
+    }
+  }
+  while (!predQueue.empty()) {
+    const llvm::Function *current = predQueue.front();
+    predQueue.pop_front();
+    auto cbIt = mCalledBy_.find(current);
+    if (cbIt == mCalledBy_.end())
       continue;
-    std::function<void(const llvm::Function *)> markPredecessors =
-        [&](const llvm::Function *current) {
-          auto it = mCalledBy_.find(current);
-          if (it == mCalledBy_.end())
-            return;
-          for (const llvm::Function *caller : it->second) {
-            if (successorsOfInterest_[caller].insert(current).second)
-              markPredecessors(caller);
-          }
-        };
-    markPredecessors(proc);
+    for (const llvm::Function *caller : cbIt->second) {
+      if (successorsOfInterest_[caller].insert(current).second) {
+        predQueue.push_back(caller);
+      }
+    }
   }
 
   std::vector<const llvm::Function *> initial = initialProceduresOfInterest();
   std::unordered_set<const llvm::Function *> closure = callClosure(initial);
-  if (hasCycle(mCalls_, closure)) {
-    throw std::invalid_argument("Recursive programs are not supported.");
-  }
-  topsortCallersFirst(closure, mCalls_, topsorted_);
+  topsortSccsCallersFirst(closure, mCalls_, topsorted_, hasRecursion_);
 }
 
 std::vector<const llvm::Function *>

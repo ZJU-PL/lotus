@@ -15,6 +15,7 @@
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
+#include <vector>
 
 namespace lotus {
 namespace sifa {
@@ -38,11 +39,22 @@ public:
     if (!targetNodeInclusive) {
       return;
     }
-
-    if (successors_[targetNodeInclusive].empty()) {
-      sinks_.insert(targetNodeInclusive);
+    std::vector<Node *> work;
+    work.push_back(targetNodeInclusive);
+    while (!work.empty()) {
+      Node *cur = work.back();
+      work.pop_back();
+      if (successors_[cur].empty()) {
+        sinks_.insert(cur);
+      }
+      for (Node *pred : cur->getIncomingNodes()) {
+        if (addPair(successors_, pred, cur)) {
+          addPair(predecessors_, cur, pred);
+          sinks_.erase(pred);
+          work.push_back(pred);
+        }
+      }
     }
-    addInclusiveIntern(targetNodeInclusive);
   }
 
   std::vector<Node *> successorsOf(Node *node) const override {
@@ -76,16 +88,6 @@ private:
   bool addPair(std::unordered_map<Node *, std::unordered_set<Node *>> &rel,
                Node *a, Node *b) {
     return rel[a].insert(b).second;
-  }
-
-  void addInclusiveIntern(Node *target) {
-    for (Node *pred : target->getIncomingNodes()) {
-      if (addPair(successors_, pred, target)) {
-        addPair(predecessors_, target, pred);
-        sinks_.erase(pred);
-        addInclusive(pred);
-      }
-    }
   }
 
   std::unordered_map<Node *, std::unordered_set<Node *>> predecessors_;

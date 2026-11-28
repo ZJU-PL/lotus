@@ -564,3 +564,12 @@ SymAbsState SifaSymAbsDomain::postCall(const Label &t,
   }
   return callerState;
 }
+
+SymAbsState SifaSymAbsDomain::postReturn(const Label &t,
+                                         const State &callerState,
+                                         const State &calleeSummary) const {
+  if (isBottom(callerState) || isBottom(calleeSummary))
+    return bottom();
+  (void)t;
+  return calleeSummary;
+}

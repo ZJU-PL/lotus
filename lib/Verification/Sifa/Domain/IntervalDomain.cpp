@@ -85,6 +85,17 @@ IntervalState applyIncomingPhis(const Transition &t, IntervalState out) {
   return out;
 }
 
+std::optional<int64_t> constantIntValue(const llvm::ConstantInt *C) {
+  if (!C || C->getBitWidth() > 64)
+    return std::nullopt;
+  // Canonicalize 1-bit booleans to {0, 1} so ret i1 true, ICmp, and br i1
+  // agree on true == 1 and false == 0. Wider integers use signed two's
+  // complement via getSExtValue().
+  if (C->getBitWidth() == 1)
+    return C->isZero() ? int64_t{0} : int64_t{1};
+  return C->getSExtValue();
+}
+
 /// Return the interval for \p V from \p state, or Interval::top() if unknown.
 Interval getInterval(const IntervalState &state, const llvm::Value *V) {
   if (!V)
@@ -93,10 +104,9 @@ Interval getInterval(const IntervalState &state, const llvm::Value *V) {
   if (opt.has_value())
     return *opt;
   if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V)) {
-    if (C->getBitWidth() > 64)
-      return Interval::top();
-    int64_t val = C->getSExtValue();
-    return Interval::point(val);
+    if (const auto val = constantIntValue(C))
+      return Interval::point(*val);
+    return Interval::top();
   }
   return Interval::top();
 }
@@ -224,6 +234,18 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
   if (!truthy)
     predicate = cmp.getInversePredicate();
 
+  if (lhsValue->getType()->isIntegerTy(1) &&
+      llvm::CmpInst::isSigned(predicate)) {
+    if (lhs.isPoint() && rhs.isPoint()) {
+      const int64_t lSigned = (*lhs.lo & 1) ? int64_t{-1} : int64_t{0};
+      const int64_t rSigned = (*rhs.lo & 1) ? int64_t{-1} : int64_t{0};
+      return evaluateSignedPredicate(predicate, lSigned, rSigned)
+                 ? out
+                 : bottomState();
+    }
+    return out;
+  }
+
   if (llvm::CmpInst::isUnsigned(predicate)) {
     if (!isDefinitelyNonNegative(lhs) || !isDefinitelyNonNegative(rhs))
       return out;
@@ -346,9 +368,10 @@ IntervalState refineForSwitch(const Transition &t, IntervalState out,
       for (const auto &caseHandle : switchInst.cases()) {
         if (caseHandle.getCaseSuccessor() == target)
           continue;
-        if (caseHandle.getCaseValue()->getBitWidth() > 64)
+        const auto val = constantIntValue(caseHandle.getCaseValue());
+        if (!val.has_value())
           continue;
-        if (*condition.lo == caseHandle.getCaseValue()->getSExtValue())
+        if (*condition.lo == *val)
           return bottomState();
       }
     }
@@ -362,11 +385,11 @@ IntervalState refineForSwitch(const Transition &t, IntervalState out,
     if (caseHandle.getCaseSuccessor() != target)
       continue;
     targetIsCase = true;
-    if (caseHandle.getCaseValue()->getBitWidth() > 64)
+    const auto val = constantIntValue(caseHandle.getCaseValue());
+    if (!val.has_value())
       return out;
-    const int64_t val = caseHandle.getCaseValue()->getSExtValue();
-    hull = hull.join(Interval::point(val));
-    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == val)
+    hull = hull.join(Interval::point(*val));
+    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == *val)
       hasPointMatch = true;
   }
 
@@ -381,7 +404,8 @@ IntervalState refineForSwitch(const Transition &t, IntervalState out,
 }
 
 IntervalState refineForTakenEdge(const Transition &t, IntervalState out) {
-  if (out.isBottom() || !t.source)
+  if (out.isBottom() || !t.source || t.stopBefore != nullptr ||
+      !t.landsAtBlockEntry())
     return out;
   const llvm::Instruction *terminator = t.source->getTerminator();
   const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator);
@@ -455,8 +479,13 @@ IntervalState mergeReturnState(const Transition &t,
     if (!isFunctionLocalValue(callee, kv.first))
       out.set(kv.first, kv.second);
   }
-  for (const auto &kv : calleeSummary.memory())
-    out.setMemory(kv.first, kv.second);
+  // postCall passed callerState.memory() into callee, so calleeSummary.memory()
+  // captures all surviving (non-top) memory facts after the call.
+  out.clearMemory();
+  for (const auto &kv : calleeSummary.memory()) {
+    if (!isFunctionLocalValue(callee, kv.first))
+      out.setMemory(kv.first, kv.second);
+  }
   if (t.call && !t.call->getType()->isVoidTy())
     out.set(t.call, returnedInterval(*callee, calleeSummary));
   return out;
@@ -509,6 +538,12 @@ Interval restrictToUnsigned(const Interval &i, unsigned bits) {
   return Interval{int64_t{0}, maxVal, false};
 }
 
+Interval restrictToValueRange(const Interval &i, unsigned bits) {
+  if (bits == 1)
+    return restrictToUnsigned(i, 1);
+  return restrictToSigned(i, bits);
+}
+
 unsigned getBitWidth(const llvm::Value *V) {
   if (!V)
     return 64;
@@ -522,144 +557,129 @@ unsigned getBitWidth(const llvm::Value *V) {
 Interval transferInstruction(const llvm::Instruction &I,
                              const IntervalState &state) {
   if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(&I)) {
-    if (C->getBitWidth() > 64)
-      return Interval::top();
-    return Interval::point(C->getSExtValue());
+    if (const auto val = constantIntValue(C))
+      return Interval::point(*val);
+    return Interval::top();
   }
 
   switch (I.getOpcode()) {
   case llvm::Instruction::Add: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
-    return restrictToSigned(L.add(R), getBitWidth(&I));
+    return restrictToValueRange(L.add(R), getBitWidth(&I));
   }
   case llvm::Instruction::Sub: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
-    return restrictToSigned(L.subtract(R), getBitWidth(&I));
+    return restrictToValueRange(L.subtract(R), getBitWidth(&I));
   }
   case llvm::Instruction::Mul: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
-    return restrictToSigned(L.multiply(R), getBitWidth(&I));
+    return restrictToValueRange(L.multiply(R), getBitWidth(&I));
   }
   case llvm::Instruction::SDiv: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
-    return restrictToSigned(L.divide(R), getBitWidth(&I));
+    return restrictToValueRange(L.divide(R), getBitWidth(&I));
   }
   case llvm::Instruction::UDiv: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
-    if (R.containsZero())
-      return restrictToUnsigned(Interval::top(), getBitWidth(&I));
+    unsigned w = getBitWidth(&I);
     if (L.isBottom() || R.isBottom())
       return Interval::bottom();
-    if (!L.lo || !L.hi || !R.lo || !R.hi)
-      return restrictToUnsigned(Interval::top(), getBitWidth(&I));
-    // UDiv treats both operands as unsigned. Negative signed values are invalid
-    // inputs for unsigned division; return top conservatively.
-    if (*L.lo < 0 || *R.lo < 0)
-      return restrictToUnsigned(Interval::top(), getBitWidth(&I));
+    if (R.containsZero() || !L.lo || !L.hi || !R.lo || !R.hi ||
+        *L.lo < 0 || *R.lo < 0)
+      return restrictToValueRange(Interval::top(), w);
     uint64_t u00 = static_cast<uint64_t>(*L.lo) / static_cast<uint64_t>(*R.hi);
     uint64_t u10 = static_cast<uint64_t>(*L.hi) / static_cast<uint64_t>(*R.lo);
     int64_t lo = static_cast<int64_t>(u00);
     int64_t hi = static_cast<int64_t>(u10);
-    return restrictToUnsigned(Interval{lo, hi, false}, getBitWidth(&I));
+    return restrictToValueRange(Interval{lo, hi, false}, w);
   }
   case llvm::Instruction::SRem: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
+    unsigned w = getBitWidth(&I);
     if (L.isBottom() || R.isBottom())
       return Interval::bottom();
     if (R.containsZero() || !R.lo || !R.hi)
-      return restrictToSigned(Interval::top(), getBitWidth(&I));
+      return restrictToValueRange(Interval::top(), w);
     auto absU64 = [](int64_t v) -> uint64_t {
       return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
                    : static_cast<uint64_t>(v);
     };
     uint64_t maxAbs = std::max(absU64(*R.lo), absU64(*R.hi));
     if (maxAbs == 0)
-      return restrictToSigned(Interval::top(), getBitWidth(&I));
+      return restrictToValueRange(Interval::top(), w);
     uint64_t bound = maxAbs - 1;
     if (bound > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
-      return restrictToSigned(Interval::top(), getBitWidth(&I));
+      return restrictToValueRange(Interval::top(), w);
     int64_t b = static_cast<int64_t>(bound);
-    return restrictToSigned(Interval{-b, b, false}, getBitWidth(&I));
+    return restrictToValueRange(Interval{-b, b, false}, w);
   }
   case llvm::Instruction::URem: {
+    auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
-    if (R.containsZero())
-      return restrictToUnsigned(Interval::top(), getBitWidth(&I));
     unsigned w = getBitWidth(&I);
-    int64_t maxVal = (w >= 64) ? INT64_MAX : ((1LL << w) - 1);
-    return restrictToUnsigned(Interval{0, maxVal, false}, w);
+    if (L.isBottom() || R.isBottom())
+      return Interval::bottom();
+    if (!R.containsZero() && R.lo && R.hi && *R.lo > 0)
+      return restrictToValueRange(Interval{int64_t{0}, *R.hi - 1, false}, w);
+    return restrictToValueRange(Interval::top(), w);
   }
   case llvm::Instruction::Shl: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
+    unsigned w = getBitWidth(&I);
     if (L.isBottom() || R.isBottom())
       return Interval::bottom();
-    if (!L.lo || !L.hi || !R.lo || !R.hi)
-      return restrictToSigned(Interval::top(), getBitWidth(&I));
-    // Shift amount must be in [0, 63]; negative or out-of-range => top.
-    if (*R.lo < 0 || *R.hi > 63)
-      return restrictToSigned(Interval::top(), getBitWidth(&I));
-    // Use unsigned arithmetic to avoid signed-shift UB.
-    unsigned w = getBitWidth(&I);
-    int64_t shAmtLo = *R.lo, shAmtHi = *R.hi;
-    // Compute all four corner products using unsigned shift, then re-interpret.
-    auto ushl = [&](int64_t val, int64_t amt) -> int64_t {
-      return static_cast<int64_t>(static_cast<uint64_t>(val)
-                                  << static_cast<unsigned>(amt));
-    };
-    int64_t v00 = ushl(*L.lo, shAmtLo), v01 = ushl(*L.lo, shAmtHi);
-    int64_t v10 = ushl(*L.hi, shAmtLo), v11 = ushl(*L.hi, shAmtHi);
-    return restrictToSigned(Interval{std::min({v00, v01, v10, v11}),
-                                     std::max({v00, v01, v10, v11}), false},
-                            w);
+    if (!L.lo || !L.hi || !R.lo || !R.hi || *R.lo < 0 || *R.hi > 63 ||
+        (w < 64 && static_cast<unsigned>(*R.hi) >= w))
+      return restrictToValueRange(Interval::top(), w);
+    if (L.isPoint() && R.isPoint()) {
+      uint64_t uv =
+          static_cast<uint64_t>(*L.lo) << static_cast<unsigned>(*R.lo);
+      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
+                                  w);
+    }
+    if (*R.hi == 63)
+      return restrictToValueRange(Interval::top(), w);
+    Interval scale{
+        static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(*R.lo)),
+        static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(*R.hi)),
+        false};
+    return restrictToValueRange(L.multiply(scale), w);
   }
   case llvm::Instruction::LShr: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
+    unsigned w = getBitWidth(&I);
     if (L.isBottom() || R.isBottom())
       return Interval::bottom();
-    if (!L.lo || !L.hi || !R.lo || !R.hi)
-      return restrictToUnsigned(Interval::top(), getBitWidth(&I));
-    // Shift amount must be in [0, 63].
-    if (*R.lo < 0 || *R.hi > 63)
-      return restrictToUnsigned(Interval::top(), getBitWidth(&I));
-    unsigned w = getBitWidth(&I);
-    // LShr treats the value as unsigned. If the interval straddles the sign
-    // boundary (lo < 0 <= hi), the unsigned representation is non-contiguous
-    // ([lo_unsigned, UINT_MAX] ∪ [0, hi_unsigned]), so we cannot represent the
-    // result precisely. Return top conservatively.
-    if (*L.lo < 0)
-      return restrictToUnsigned(Interval::top(), w);
-    // Both bounds are non-negative: safe to treat as unsigned.
+    if (!L.lo || !L.hi || !R.lo || !R.hi || *R.lo < 0 || *R.hi > 63 ||
+        (w < 64 && static_cast<unsigned>(*R.hi) >= w) || *L.lo < 0)
+      return restrictToValueRange(Interval::top(), w);
     uint64_t uLo = static_cast<uint64_t>(*L.lo);
     uint64_t uHi = static_cast<uint64_t>(*L.hi);
-    // Minimum shift gives maximum result; maximum shift gives minimum result.
-    uint64_t shAmtLo = static_cast<uint64_t>(*R.lo);
-    uint64_t shAmtHi = static_cast<uint64_t>(*R.hi);
-    uint64_t rLo = uHi >> shAmtHi; // smallest: largest value >> largest shift
-    uint64_t rHi = uLo >> shAmtLo; // largest: smallest value >> smallest shift
-    // Correct ordering: uLo <= uHi and shAmtLo <= shAmtHi, so rLo <= rHi.
+    uint64_t rLo = uLo >> static_cast<unsigned>(*R.hi);
+    uint64_t rHi = uHi >> static_cast<unsigned>(*R.lo);
     if (rLo > rHi)
       std::swap(rLo, rHi);
-    return restrictToUnsigned(
+    return restrictToValueRange(
         Interval{static_cast<int64_t>(rLo), static_cast<int64_t>(rHi), false},
         w);
   }
   case llvm::Instruction::AShr: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
+    unsigned w = getBitWidth(&I);
     if (L.isBottom() || R.isBottom())
       return Interval::bottom();
-    if (!L.lo || !L.hi || !R.lo || !R.hi)
-      return restrictToSigned(Interval::top(), getBitWidth(&I));
-    if (*R.lo < 0 || *R.hi > 63)
-      return restrictToSigned(Interval::top(), getBitWidth(&I));
+    if (!L.lo || !L.hi || !R.lo || !R.hi || *R.lo < 0 || *R.hi > 63 ||
+        (w < 64 && static_cast<unsigned>(*R.hi) >= w))
+      return restrictToValueRange(Interval::top(), w);
     auto safeAShr = [](int64_t val, int64_t amt) -> int64_t {
       unsigned s = static_cast<unsigned>(amt);
       if (s == 0)
@@ -672,9 +692,9 @@ Interval transferInstruction(const llvm::Instruction &I,
     int64_t shAmtLo = *R.lo, shAmtHi = *R.hi;
     int64_t v00 = safeAShr(*L.lo, shAmtLo), v01 = safeAShr(*L.lo, shAmtHi);
     int64_t v10 = safeAShr(*L.hi, shAmtLo), v11 = safeAShr(*L.hi, shAmtHi);
-    return restrictToSigned(Interval{std::min({v00, v01, v10, v11}),
-                                     std::max({v00, v01, v10, v11}), false},
-                            getBitWidth(&I));
+    return restrictToValueRange(Interval{std::min({v00, v01, v10, v11}),
+                                         std::max({v00, v01, v10, v11}), false},
+                                w);
   }
   case llvm::Instruction::And: {
     auto L = getInterval(state, I.getOperand(0));
@@ -684,52 +704,67 @@ Interval transferInstruction(const llvm::Instruction &I,
     unsigned w = getBitWidth(&I);
     if (w > 64)
       return Interval::top();
-    int64_t maxVal = (w == 64) ? INT64_MAX : ((1LL << w) - 1);
-    if (!L.lo || !L.hi || !R.lo || !R.hi)
-      return restrictToUnsigned(Interval{0, maxVal, false}, w);
-    int64_t lo = 0, hi = maxVal;
-    if (*L.lo >= 0 && *L.hi >= 0 && *R.lo >= 0 && *R.hi >= 0) {
-      uint64_t u = static_cast<uint64_t>(*L.hi) & static_cast<uint64_t>(*R.hi);
-      hi = static_cast<int64_t>(std::min(u, static_cast<uint64_t>(maxVal)));
+    if (L.isPoint() && R.isPoint()) {
+      uint64_t uv = static_cast<uint64_t>(*L.lo) & static_cast<uint64_t>(*R.lo);
+      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
+                                  w);
     }
-    return restrictToUnsigned(Interval{lo, hi, false}, w);
+    if (w == 1)
+      return Interval{0, 1, false};
+    std::optional<int64_t> upper;
+    if (L.lo && L.hi && *L.lo >= 0 && *L.hi >= 0)
+      upper = *L.hi;
+    if (R.lo && R.hi && *R.lo >= 0 && *R.hi >= 0)
+      upper = upper ? std::min(*upper, *R.hi) : *R.hi;
+    if (upper.has_value())
+      return restrictToValueRange(Interval{int64_t{0}, *upper, false}, w);
+    return restrictToValueRange(Interval::top(), w);
   }
-  case llvm::Instruction::Or:
+  case llvm::Instruction::Or: {
+    auto L = getInterval(state, I.getOperand(0));
+    auto R = getInterval(state, I.getOperand(1));
+    if (L.isBottom() || R.isBottom())
+      return Interval::bottom();
+    unsigned w = getBitWidth(&I);
+    if (L.isPoint() && R.isPoint() && w <= 64) {
+      uint64_t uv = static_cast<uint64_t>(*L.lo) | static_cast<uint64_t>(*R.lo);
+      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
+                                  w);
+    }
+    return restrictToValueRange(Interval::top(), w);
+  }
   case llvm::Instruction::Xor: {
     auto L = getInterval(state, I.getOperand(0));
     auto R = getInterval(state, I.getOperand(1));
     if (L.isBottom() || R.isBottom())
       return Interval::bottom();
     unsigned w = getBitWidth(&I);
-    return restrictToUnsigned(Interval::top(), w);
+    if (L.isPoint() && R.isPoint() && w <= 64) {
+      uint64_t uv = static_cast<uint64_t>(*L.lo) ^ static_cast<uint64_t>(*R.lo);
+      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
+                                  w);
+    }
+    return restrictToValueRange(Interval::top(), w);
   }
   case llvm::Instruction::Trunc: {
     auto Op = getInterval(state, I.getOperand(0));
-    unsigned w = I.getType()->getIntegerBitWidth();
-    return restrictToUnsigned(Op, w);
+    return restrictToValueRange(Op, getBitWidth(&I));
   }
   case llvm::Instruction::ZExt: {
     auto Op = getInterval(state, I.getOperand(0));
-    unsigned wIn = I.getOperand(0)->getType()->getIntegerBitWidth();
-    unsigned wOut = getBitWidth(&I);
-    if (Op.isBottom())
-      return Interval::bottom();
-    if (!Op.lo || !Op.hi)
-      return restrictToUnsigned(Interval::top(), wOut);
-    if (*Op.lo >= 0 && *Op.hi >= 0)
-      return restrictToUnsigned(Interval{*Op.lo, *Op.hi, false}, wOut);
-    int64_t maxIn = (wIn >= 64) ? INT64_MAX : ((1LL << wIn) - 1);
-    return restrictToUnsigned(Interval{0, maxIn, false}, wOut);
+    unsigned wIn = getBitWidth(I.getOperand(0));
+    return restrictToUnsigned(Op, wIn);
   }
   case llvm::Instruction::SExt: {
     auto Op = getInterval(state, I.getOperand(0));
-    return restrictToSigned(Op, getBitWidth(&I));
+    unsigned wIn = getBitWidth(I.getOperand(0));
+    return restrictToSigned(Op, wIn);
   }
   case llvm::Instruction::PtrToInt:
   case llvm::Instruction::IntToPtr:
   case llvm::Instruction::BitCast:
-    return restrictToSigned(getInterval(state, I.getOperand(0)),
-                            getBitWidth(&I));
+    return restrictToValueRange(getInterval(state, I.getOperand(0)),
+                                getBitWidth(&I));
 
   case llvm::Instruction::ICmp: {
     auto L = getInterval(state, I.getOperand(0));
@@ -737,7 +772,6 @@ Interval transferInstruction(const llvm::Instruction &I,
     if (L.isBottom() || R.isBottom())
       return Interval::bottom();
     auto *Cmp = llvm::cast<llvm::CmpInst>(&I);
-    bool isSigned = Cmp->isSigned();
     switch (Cmp->getPredicate()) {
     case llvm::CmpInst::ICMP_EQ:
       if (L.isPoint() && R.isPoint() && *L.lo == *R.lo)
@@ -770,9 +804,9 @@ Interval transferInstruction(const llvm::Instruction &I,
     auto FalseVal = getInterval(state, I.getOperand(2));
     if (TrueVal.isBottom() && FalseVal.isBottom())
       return Interval::bottom();
-    if (Cond.containsZero() && Cond.isPoint() && Cond.lo && *Cond.lo != 0)
+    if (!Cond.isBottom() && !Cond.containsZero())
       return TrueVal;
-    if (Cond.containsZero() && Cond.isPoint() && Cond.lo && *Cond.lo == 0)
+    if (Cond.isPoint() && Cond.lo && *Cond.lo == 0)
       return FalseVal;
     return TrueVal.join(FalseVal);
   }

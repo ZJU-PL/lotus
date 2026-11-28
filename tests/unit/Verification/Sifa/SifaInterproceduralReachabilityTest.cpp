@@ -1,5 +1,8 @@
 #include "Verification/Sifa/CallGraph.h"
+#include "Verification/Sifa/Domain/EqDomain.h"
+#include "Verification/Sifa/Domain/ExplicitValueDomain.h"
 #include "Verification/Sifa/Domain/IntervalDomain.h"
+#include "Verification/Sifa/Domain/OctagonDomain.h"
 #include "Verification/Sifa/Domain/ReachabilityDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
@@ -495,6 +498,387 @@ TEST(SifaInterproceduralReachability,
   ASSERT_NE(it, storage.getMap().end());
   EXPECT_TRUE(it->second);
   EXPECT_GE(callSummaryApplications, 1);
+}
+
+TEST(SifaInterproceduralReachability,
+     AnalyzeInterproceduralToReturnAndDomainPostReturnSoundness) {
+  const char *ir = R"IR(
+    @g = global i32 5
+
+    define i32 @leaf(i32 %x) {
+    entry:
+      %t = add i32 %x, 1
+      ret i32 %t
+    }
+
+    define i32 @mid(i32 %a) {
+    entry:
+      %r = call i32 @leaf(i32 %a)
+      %u = add i32 %r, 2
+      ret i32 %u
+    }
+
+    define i32 @main() {
+    entry:
+      %m = call i32 @mid(i32 10)
+      ret i32 %m
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "InterprocReturnAndSoundness");
+  llvm::Function *mainFn = getFunctionChecked(*M, "main");
+  llvm::Function *midFn = getFunctionChecked(*M, "mid");
+  llvm::GlobalVariable *gVar = M->getGlobalVariable("g");
+  ASSERT_NE(gVar, nullptr);
+
+  // Nested call summary propagation through mid -> leaf -> main return.
+  lotus::sifa::IntervalDomain ivDom(nullptr, nullptr);
+  auto ivOut = lotus::sifa::analyzeInterproceduralToReturn<
+      lotus::sifa::IntervalState>(*M, mainFn, *mainFn,
+                                  lotus::sifa::IntervalState(false), ivDom);
+  EXPECT_FALSE(ivOut.isBottom());
+  const llvm::Instruction *callInMain = &*mainFn->getEntryBlock().begin();
+  EXPECT_EQ(ivOut.get(callInMain), lotus::sifa::Interval::point(13));
+
+  lotus::sifa::OctagonDomain octDom(nullptr, nullptr);
+  auto octOut = lotus::sifa::analyzeInterproceduralToReturn<
+      lotus::sifa::OctagonState>(*M, mainFn, *mainFn,
+                                 lotus::sifa::OctagonState(false), octDom);
+  EXPECT_FALSE(octOut.isBottom());
+  expectOctagonPoint(octOut, callInMain, 13);
+
+  lotus::sifa::ExplicitValueDomain expDom(nullptr, nullptr);
+  auto expOut = lotus::sifa::analyzeInterproceduralToReturn<
+      lotus::sifa::ExplicitValueState>(
+      *M, mainFn, *mainFn, lotus::sifa::ExplicitValueState(false), expDom);
+  EXPECT_FALSE(expOut.isBottom());
+  EXPECT_EQ(expOut.get(callInMain)->value, std::optional<int64_t>(13));
+
+  // Unreachable callee target returns bottom.
+  auto unreachableMid = lotus::sifa::analyzeInterproceduralToReturn<
+      lotus::sifa::IntervalState>(*M, midFn, *mainFn,
+                                  lotus::sifa::IntervalState(false), ivDom);
+  EXPECT_TRUE(unreachableMid.isBottom());
+
+  // postReturn overwrites stale caller memory when callee clears memory to top.
+  const llvm::Value *midArg = midFn->getArg(0);
+  const llvm::Instruction *midCall = &*midFn->getEntryBlock().begin();
+  lotus::sifa::Transition retTrans =
+      lotus::sifa::Transition::makeReturnSummary(
+          0, nullptr, nullptr, 0, 0, midFn,
+          llvm::cast<llvm::CallBase>(callInMain));
+
+  lotus::sifa::IntervalState ivCaller(false);
+  ivCaller.setMemory(gVar, lotus::sifa::Interval::point(5));
+  lotus::sifa::IntervalState ivCalleeSummary(false); // gVar overwritten to top -> omitted
+  auto ivPostRet = ivDom.postReturn(retTrans, ivCaller, ivCalleeSummary);
+  EXPECT_FALSE(ivPostRet.getMemory(gVar).has_value());
+
+  lotus::sifa::ExplicitValueState expCaller(false);
+  expCaller.setMemory(gVar, lotus::sifa::ExplicitValue::constant(5));
+  lotus::sifa::ExplicitValueState expCalleeSummary(false);
+  auto expPostRet = expDom.postReturn(retTrans, expCaller, expCalleeSummary);
+  EXPECT_TRUE(expPostRet.getMemory(gVar)->isTop());
+
+  // ExplicitValueDomain join soundness: key only in lhs or only in rhs becomes top.
+  lotus::sifa::ExplicitValueState sOnlyA(false), sOnlyB(false);
+  sOnlyA.set(callInMain, lotus::sifa::ExplicitValue::constant(7));
+  sOnlyB.set(midCall, lotus::sifa::ExplicitValue::constant(9));
+  auto expJoined = expDom.join(sOnlyA, sOnlyB);
+  EXPECT_TRUE(expJoined.get(callInMain)->isTop());
+  EXPECT_TRUE(expJoined.get(midCall)->isTop());
+
+  // EqDomain::postReturn isolates callee-local roots and clears stale memory.
+  lotus::sifa::EqDomain eqDom(nullptr, nullptr);
+  lotus::sifa::EqState eqCaller(false);
+  eqCaller.setMemory(gVar, llvm::ConstantInt::get(
+                               llvm::Type::getInt32Ty(ctx), 5, true));
+  lotus::sifa::EqState eqCallee(false);
+  llvm::Value *c42 = llvm::ConstantInt::get(llvm::Type::getInt32Ty(ctx), 42, true);
+  // Make callee-local %r the union-find root of {%r, %u, @g, 42}
+  eqCallee.unite(midArg, c42);
+  eqCallee.unite(gVar, midArg);
+  auto eqPostRet = eqDom.postReturn(retTrans, eqCaller, eqCallee);
+  EXPECT_EQ(eqPostRet.getMemory(gVar), nullptr);
+  EXPECT_EQ(eqPostRet.keys().count(midArg), 0u);
+  EXPECT_EQ(eqPostRet.find(gVar), eqPostRet.find(c42));
+}
+
+TEST(SifaInterproceduralReachability,
+     SupportsDirectAndMutualRecursionSoundlyWithoutCrash) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_error()
+
+    define i32 @ping(i32 %n) {
+    entry:
+      %c = icmp sgt i32 %n, 0
+      br i1 %c, label %rec, label %base
+    rec:
+      %n1 = sub i32 %n, 1
+      %r = call i32 @pong(i32 %n1)
+      ret i32 %r
+    base:
+      call void @__VERIFIER_error()
+      ret i32 7
+    }
+
+    define i32 @pong(i32 %m) {
+    entry:
+      %c = icmp sgt i32 %m, 0
+      br i1 %c, label %rec, label %done
+    rec:
+      %m1 = sub i32 %m, 1
+      %r = call i32 @ping(i32 %m1)
+      ret i32 %r
+    done:
+      ret i32 0
+    }
+
+    define i32 @main(i32 %k) {
+    entry:
+      %ans = call i32 @ping(i32 4)
+      ret i32 %ans
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "InterprocRecursion");
+  llvm::Function *mainFn = getFunctionChecked(*M, "main");
+  llvm::Function *pingFn = getFunctionChecked(*M, "ping");
+  llvm::Function *pongFn = getFunctionChecked(*M, "pong");
+  llvm::BasicBlock *pingBase = getBlockByName(*pingFn, "base");
+  ASSERT_NE(pingBase, nullptr);
+
+  lotus::sifa::SifaStats stats;
+  lotus::sifa::CallGraph cg(*M, mainFn, {{pingFn, pingBase}});
+  EXPECT_TRUE(cg.hasRecursion());
+  EXPECT_GE(cg.relevantProceduresTopsorted().size(), 2u);
+
+  // Reachable base block inside mutually recursive cycle (ping -> pong -> ping).
+  EXPECT_TRUE(lotus::sifa::isReachableInterprocedural(*M, mainFn, *pingFn, *pingBase));
+
+  lotus::sifa::IntervalDomain ivDom(nullptr, nullptr);
+  auto ivAtBase = lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+      *M, mainFn, *pingFn, *pingBase, lotus::sifa::IntervalState(false), ivDom);
+  EXPECT_FALSE(ivAtBase.isBottom());
+
+  // Recursive return summary terminates soundly via top() fallback.
+  auto ivRet = lotus::sifa::analyzeInterproceduralToReturn<lotus::sifa::IntervalState>(
+      *M, mainFn, *mainFn, lotus::sifa::IntervalState(false), ivDom);
+  EXPECT_FALSE(ivRet.isBottom());
+  (void)pongFn;
+}
+
+TEST(SifaInterproceduralReachability,
+     SplitConditionalBlockAtCallSitePreservesBranchReachability) {
+  const char *ir = R"IR(
+    define void @helper() {
+    entry:
+      ret void
+    }
+
+    define i32 @caller(i32 %x, i1 %cond) {
+    entry:
+      %a = add i32 %x, 1
+      call void @helper()
+      br i1 %cond, label %thenBB, label %elseBB
+    thenBB:
+      ret i32 %a
+    elseBB:
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "SplitCondCall");
+  llvm::Function *callerFn = getFunctionChecked(*M, "caller");
+  llvm::BasicBlock *thenBB = getBlockByName(*callerFn, "thenBB");
+  llvm::BasicBlock *elseBB = getBlockByName(*callerFn, "elseBB");
+  ASSERT_NE(thenBB, nullptr);
+  ASSERT_NE(elseBB, nullptr);
+
+  lotus::sifa::IntervalDomain ivDom(nullptr, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                   *M, callerFn, *callerFn, *thenBB,
+                   lotus::sifa::IntervalState(false), ivDom)
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                   *M, callerFn, *callerFn, *elseBB,
+                   lotus::sifa::IntervalState(false), ivDom)
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralToReturn<
+                   lotus::sifa::IntervalState>(
+                   *M, callerFn, *callerFn, lotus::sifa::IntervalState(false),
+                   ivDom)
+                   .isBottom());
+
+  lotus::sifa::OctagonDomain octDom(nullptr, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::OctagonState>(
+                   *M, callerFn, *callerFn, *thenBB,
+                   lotus::sifa::OctagonState(false), octDom)
+                   .isBottom());
+
+  lotus::sifa::EqDomain eqDom(nullptr, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::EqState>(
+                   *M, callerFn, *callerFn, *thenBB,
+                   lotus::sifa::EqState(false), eqDom)
+                   .isBottom());
+
+  lotus::sifa::ExplicitValueDomain expDom(nullptr, nullptr);
+  EXPECT_FALSE(
+      lotus::sifa::analyzeInterproceduralTo<lotus::sifa::ExplicitValueState>(
+          *M, callerFn, *callerFn, *thenBB,
+          lotus::sifa::ExplicitValueState(false), expDom)
+          .isBottom());
+}
+
+TEST(SifaInterproceduralReachability,
+     BooleanReturnAndCastsPreserveReachabilityAcrossDomains) {
+  const char *ir = R"IR(
+    define i1 @always_true() {
+    entry:
+      ret i1 true
+    }
+
+    define i1 @either_bool(i32 %x) {
+    entry:
+      %c = icmp eq i32 %x, 0
+      br i1 %c, label %t, label %f
+    t:
+      br label %join
+    f:
+      br label %join
+    join:
+      %res = phi i1 [ true, %t ], [ false, %f ]
+      ret i1 %res
+    }
+
+    define i32 @caller(i32 %x) {
+    entry:
+      %ok = call i1 @always_true()
+      br i1 %ok, label %after_true, label %dead_false
+
+    after_true:
+      %z = zext i1 %ok to i32
+      %s = sext i1 %ok to i32
+      %z_ok = icmp eq i32 %z, 1
+      br i1 %z_ok, label %check_sext, label %dead_zext
+
+    check_sext:
+      %s_ok = icmp eq i32 %s, -1
+      br i1 %s_ok, label %check_either, label %dead_sext
+
+    check_either:
+      %eb = call i1 @either_bool(i32 %x)
+      br i1 %eb, label %either_true, label %either_false
+
+    either_true:
+      ret i32 %z
+
+    either_false:
+      ret i32 %s
+
+    dead_false:
+      ret i32 -10
+
+    dead_zext:
+      ret i32 -20
+
+    dead_sext:
+      ret i32 -30
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "InterprocBoolReturnAndCasts");
+  llvm::Function *callerFn = getFunctionChecked(*M, "caller");
+  const llvm::BasicBlock *afterTrue = getBlockByName(*callerFn, "after_true");
+  const llvm::BasicBlock *checkSext = getBlockByName(*callerFn, "check_sext");
+  const llvm::BasicBlock *eitherTrue = getBlockByName(*callerFn, "either_true");
+  const llvm::BasicBlock *eitherFalse =
+      getBlockByName(*callerFn, "either_false");
+  const llvm::BasicBlock *deadFalse = getBlockByName(*callerFn, "dead_false");
+  const llvm::BasicBlock *deadZext = getBlockByName(*callerFn, "dead_zext");
+  const llvm::BasicBlock *deadSext = getBlockByName(*callerFn, "dead_sext");
+  ASSERT_NE(afterTrue, nullptr);
+  ASSERT_NE(checkSext, nullptr);
+  ASSERT_NE(eitherTrue, nullptr);
+  ASSERT_NE(eitherFalse, nullptr);
+  ASSERT_NE(deadFalse, nullptr);
+  ASSERT_NE(deadZext, nullptr);
+  ASSERT_NE(deadSext, nullptr);
+
+  lotus::sifa::IntervalDomain ivDom(nullptr, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                   *M, callerFn, *callerFn, *afterTrue,
+                   lotus::sifa::IntervalState(false), ivDom)
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                  *M, callerFn, *callerFn, *deadFalse,
+                  lotus::sifa::IntervalState(false), ivDom)
+                  .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                   *M, callerFn, *callerFn, *checkSext,
+                   lotus::sifa::IntervalState(false), ivDom)
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                  *M, callerFn, *callerFn, *deadZext,
+                  lotus::sifa::IntervalState(false), ivDom)
+                  .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                   *M, callerFn, *callerFn, *eitherTrue,
+                   lotus::sifa::IntervalState(false), ivDom)
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                   *M, callerFn, *callerFn, *eitherFalse,
+                   lotus::sifa::IntervalState(false), ivDom)
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+                  *M, callerFn, *callerFn, *deadSext,
+                  lotus::sifa::IntervalState(false), ivDom)
+                  .isBottom());
+
+  lotus::sifa::OctagonDomain octDom(nullptr, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::OctagonState>(
+                   *M, callerFn, *callerFn, *eitherTrue,
+                   lotus::sifa::OctagonState(false), octDom)
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::OctagonState>(
+                   *M, callerFn, *callerFn, *eitherFalse,
+                   lotus::sifa::OctagonState(false), octDom)
+                   .isBottom());
+  EXPECT_TRUE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::OctagonState>(
+                  *M, callerFn, *callerFn, *deadSext,
+                  lotus::sifa::OctagonState(false), octDom)
+                  .isBottom());
+
+  lotus::sifa::EqDomain eqDom(nullptr, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::EqState>(
+                   *M, callerFn, *callerFn, *eitherTrue,
+                   lotus::sifa::EqState(false), eqDom)
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeInterproceduralTo<lotus::sifa::EqState>(
+                   *M, callerFn, *callerFn, *eitherFalse,
+                   lotus::sifa::EqState(false), eqDom)
+                   .isBottom());
+
+  lotus::sifa::ExplicitValueDomain expDom(nullptr, nullptr);
+  EXPECT_FALSE(
+      lotus::sifa::analyzeInterproceduralTo<lotus::sifa::ExplicitValueState>(
+          *M, callerFn, *callerFn, *eitherTrue,
+          lotus::sifa::ExplicitValueState(false), expDom)
+          .isBottom());
+  EXPECT_FALSE(
+      lotus::sifa::analyzeInterproceduralTo<lotus::sifa::ExplicitValueState>(
+          *M, callerFn, *callerFn, *eitherFalse,
+          lotus::sifa::ExplicitValueState(false), expDom)
+          .isBottom());
+  EXPECT_TRUE(
+      lotus::sifa::analyzeInterproceduralTo<lotus::sifa::ExplicitValueState>(
+          *M, callerFn, *callerFn, *deadSext,
+          lotus::sifa::ExplicitValueState(false), expDom)
+          .isBottom());
 }
 
 } // namespace

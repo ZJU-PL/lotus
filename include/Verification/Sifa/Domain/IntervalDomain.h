@@ -300,6 +300,7 @@ public:
   const std::unordered_map<const llvm::Value *, Interval> &memory() const {
     return memory_;
   }
+  void clearMemory() { memory_.clear(); }
 
   bool operator==(const IntervalState &o) const {
     return isBottom_ == o.isBottom_ && intervals_ == o.intervals_ &&

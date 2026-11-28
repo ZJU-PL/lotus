@@ -106,6 +106,7 @@ public:
   const ProcedureResourceCache &procedureResourceCache() const {
     return procResCache_;
   }
+  ProcedureResourceCache &procedureResourceCache() { return procResCache_; }
 
   /// Run interprocedural interpretation; fill \p storage with states at LOIs.
   /// Ultimate-aligned: OVERALL_TIME start/stop,
@@ -136,25 +137,67 @@ public:
     PriorityWorklist<const llvm::Function *, StateT> worklist(
         order,
         [&](const StateT &a, const StateT &b) { return domain_.join(a, b); });
-    IcfgEnterCallRegistrar enterCallRegistrar(&M_, &worklist);
+    std::unordered_map<const llvm::Function *, StateT> committedInput;
+    std::unordered_map<const llvm::Function *, unsigned> visitCount;
+    std::unordered_map<const llvm::BasicBlock *, StateT> accumulatedStorage;
+    IcfgEnterCallRegistrar enterCallRegistrar(&M_, &worklist, &domain_,
+                                              &committedInput, &visitCount);
     dagInterpreter.setEnterCallRegistrar(&enterCallRegistrar);
 
     for (const llvm::Function *proc : cg_.initialProceduresOfInterest()) {
       worklist.add(proc, initialState_);
     }
 
+    constexpr unsigned kMaxProcVisits = 8;
     while (worklist.advance()) {
       const llvm::Function *F = worklist.getWork();
-      const StateT input = worklist.getInput();
+      StateT input = worklist.getInput();
+      if (domain_.isBottom(input)) {
+        continue;
+      }
+
+      auto cIt = committedInput.find(F);
+      if (cIt != committedInput.end()) {
+        if (domain_.leq(input, cIt->second)) {
+          continue;
+        }
+        unsigned &visits = visitCount[F];
+        if (visits >= kMaxProcVisits) {
+          continue;
+        }
+        ++visits;
+        const StateT joined = domain_.join(cIt->second, input);
+        input = (visits >= 2) ? domain_.widen(cIt->second, joined) : joined;
+        if (domain_.leq(input, cIt->second)) {
+          continue;
+        }
+        cIt->second = input;
+      } else {
+        committedInput.emplace(F, input);
+        visitCount.emplace(F, 1u);
+      }
 
       stats_.increment(SifaStats::Key::ICFG_INTERPRETER_ENTERED_PROCEDURES);
       if (onEnterProcedure_)
         onEnterProcedure_(F, input);
 
       const ProcedureResources &res = procResCache_.resourcesOf(*F);
+      MapBasedStorage<const llvm::BasicBlock *, StateT> procStorage;
       dagInterpreter.interpretWithCalls(
           res.getRegexDag(), res.getDagOverlayPathToLoisAndEnterCalls(), input,
-          storage, enterCallRegistrar);
+          procStorage, enterCallRegistrar);
+      for (const auto &kv : procStorage.getMap()) {
+        auto accIt = accumulatedStorage.find(kv.first);
+        if (accIt == accumulatedStorage.end()) {
+          accumulatedStorage.emplace(kv.first, kv.second);
+        } else {
+          accIt->second = domain_.join(accIt->second, kv.second);
+        }
+      }
+    }
+
+    for (const auto &kv : accumulatedStorage) {
+      storage.store(kv.first, kv.second);
     }
 
     std::vector<const llvm::BasicBlock *> loiBlocks;
@@ -192,22 +235,51 @@ private:
   /// Worklist registrar: adds (callee, state) to the procedure worklist.
   class IcfgEnterCallRegistrar final : public IEnterCallRegistrar<StateT> {
   public:
-    IcfgEnterCallRegistrar(const llvm::Module *M,
-                           PriorityWorklist<const llvm::Function *, StateT> *wl)
-        : M_(M), worklist_(wl) {}
+    static constexpr unsigned kMaxQueuedProcVisits = 8;
+
+    IcfgEnterCallRegistrar(
+        const llvm::Module *M,
+        PriorityWorklist<const llvm::Function *, StateT> *wl,
+        const Domain *domain,
+        const std::unordered_map<const llvm::Function *, StateT>
+            *committedInput,
+        const std::unordered_map<const llvm::Function *, unsigned> *visitCount)
+        : M_(M), worklist_(wl), domain_(domain),
+          committedInput_(committedInput), visitCount_(visitCount) {}
 
     void registerEnterCall(const std::string &calleeName,
                            const StateT &calleeInput) override {
       if (!worklist_ || !M_)
         return;
+      if (domain_ && domain_->isBottom(calleeInput))
+        return;
       const llvm::Function *callee = M_->getFunction(calleeName);
-      if (callee && !callee->isDeclaration())
+      if (callee && !callee->isDeclaration()) {
+        if (committedInput_ && domain_) {
+          auto cIt = committedInput_->find(callee);
+          if (cIt != committedInput_->end()) {
+            if (domain_->leq(calleeInput, cIt->second))
+              return;
+            if (visitCount_) {
+              auto vIt = visitCount_->find(callee);
+              if (vIt != visitCount_->end() &&
+                  vIt->second >= kMaxQueuedProcVisits)
+                return;
+            }
+          }
+        }
         worklist_->add(callee, calleeInput);
+      }
     }
 
   private:
     const llvm::Module *M_ = nullptr;
     PriorityWorklist<const llvm::Function *, StateT> *worklist_ = nullptr;
+    const Domain *domain_ = nullptr;
+    const std::unordered_map<const llvm::Function *, StateT>
+        *committedInput_ = nullptr;
+    const std::unordered_map<const llvm::Function *, unsigned> *visitCount_ =
+        nullptr;
   };
 
   const llvm::Module &M_;

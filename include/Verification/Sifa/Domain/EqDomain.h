@@ -155,6 +155,7 @@ public:
   memory() const {
     return memory_;
   }
+  void clearMemory() { memory_.clear(); }
 
   EqState join(const EqState &other) const {
     if (isBottom_)
@@ -356,12 +357,42 @@ public:
         } else if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
           const llvm::Value *src = Cast->getOperand(0);
           out.isolate(&I);
-          out.unite(&I, src);
+          if (llvm::isa<llvm::BitCastInst>(Cast) &&
+              ((src->getType()->isPointerTy() && I.getType()->isPointerTy()) ||
+               (src->getType()->isIntegerTy() && I.getType()->isIntegerTy() &&
+                src->getType()->getIntegerBitWidth() ==
+                    I.getType()->getIntegerBitWidth()))) {
+            out.unite(&I, src);
+          } else if (const auto *CI = knownConstant(out, src)) {
+            if (I.getType()->isIntegerTy() &&
+                CI->getBitWidth() <= 64 &&
+                I.getType()->getIntegerBitWidth() <= 64) {
+              const unsigned dstW = I.getType()->getIntegerBitWidth();
+              llvm::Constant *dstConst = nullptr;
+              if (llvm::isa<llvm::ZExtInst>(Cast)) {
+                dstConst = llvm::ConstantInt::get(
+                    I.getType(), CI->getValue().zext(dstW));
+              } else if (llvm::isa<llvm::SExtInst>(Cast)) {
+                dstConst = llvm::ConstantInt::get(
+                    I.getType(), CI->getValue().sext(dstW));
+              } else if (llvm::isa<llvm::TruncInst>(Cast)) {
+                dstConst = llvm::ConstantInt::get(
+                    I.getType(), CI->getValue().trunc(dstW));
+              }
+              if (dstConst)
+                out.unite(&I, dstConst);
+            }
+          }
         } else if (auto *Sel = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+          const llvm::ConstantInt *condC =
+              knownConstant(out, Sel->getCondition());
           const llvm::Value *rt = out.find(Sel->getTrueValue());
           const llvm::Value *rf = out.find(Sel->getFalseValue());
           out.isolate(&I);
-          if (rt && rt == rf)
+          if (condC)
+            out.unite(&I, condC->isZero() ? Sel->getFalseValue()
+                                          : Sel->getTrueValue());
+          else if (rt && rt == rf)
             out.unite(&I, rt);
         } else {
           out.isolate(&I);
@@ -377,22 +408,51 @@ public:
       return callerState;
     EqState projected;
     const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
-    for (const llvm::Value *value : callerState.keys()) {
-      if (!isFunctionLocalValue(caller, value))
-        copyEquality(projected, callerState, value);
-    }
+    std::unordered_map<const llvm::Value *, const llvm::Value *> canonByRoot;
+    auto bindNonLocal = [&](const llvm::Value *value) {
+      if (!value || isFunctionLocalValue(caller, value))
+        return;
+      const llvm::Value *root = callerState.find(value);
+      auto it = canonByRoot.find(root);
+      if (it == canonByRoot.end()) {
+        canonByRoot.emplace(root, value);
+      } else {
+        projected.ensure(it->second);
+        projected.ensure(value);
+        projected.unite(value, it->second);
+      }
+    };
+    for (const llvm::Value *value : callerState.keys())
+      bindNonLocal(value);
     for (const auto &kv : callerState.memory()) {
-      projected.ensure(kv.second);
-      projected.setMemory(kv.first, kv.second);
+      const llvm::Value *root = callerState.find(kv.second);
+      auto it = canonByRoot.find(root);
+      const llvm::Value *rep =
+          (it != canonByRoot.end())
+              ? it->second
+              : (!isFunctionLocalValue(caller, root) ? root : nullptr);
+      if (rep) {
+        projected.ensure(rep);
+        projected.setMemory(kv.first, rep);
+        canonByRoot.emplace(root, rep);
+      }
     }
     unsigned actualIndex = 0;
     for (const llvm::Argument &formal : t.callee->args()) {
       if (actualIndex >= t.call->arg_size())
         break;
-      projected.ensure(&formal);
       const llvm::Value *actual = t.call->getArgOperand(actualIndex);
-      projected.ensure(callerState.find(actual));
-      projected.unite(&formal, callerState.find(actual));
+      if (actual && !isFunctionLocalValue(caller, actual))
+        bindNonLocal(actual);
+      const llvm::Value *root = callerState.find(actual);
+      auto it = canonByRoot.find(root);
+      if (it != canonByRoot.end()) {
+        projected.ensure(&formal);
+        projected.ensure(it->second);
+        projected.unite(&formal, it->second);
+      } else {
+        canonByRoot.emplace(root, &formal);
+      }
       ++actualIndex;
     }
     return projected;
@@ -403,19 +463,42 @@ public:
       return bottom();
     EqState out = callerState;
     const llvm::Function *callee = t.callee;
+    std::unordered_map<const llvm::Value *, const llvm::Value *> canonByRoot;
     for (const llvm::Value *value : calleeSummary.keys()) {
-      if (!isFunctionLocalValue(callee, value))
-        copyEquality(out, calleeSummary, value);
+      if (!value || isFunctionLocalValue(callee, value))
+        continue;
+      const llvm::Value *root = calleeSummary.find(value);
+      auto it = canonByRoot.find(root);
+      if (it == canonByRoot.end()) {
+        canonByRoot.emplace(root, value);
+      } else {
+        out.ensure(it->second);
+        out.ensure(value);
+        out.unite(value, it->second);
+      }
     }
+    out.clearMemory();
     for (const auto &kv : calleeSummary.memory()) {
-      out.ensure(kv.second);
-      out.setMemory(kv.first, kv.second);
+      if (isFunctionLocalValue(callee, kv.first))
+        continue;
+      const llvm::Value *root = calleeSummary.find(kv.second);
+      auto it = canonByRoot.find(root);
+      const llvm::Value *rep =
+          (it != canonByRoot.end())
+              ? it->second
+              : (!isFunctionLocalValue(callee, root) ? root : nullptr);
+      if (rep) {
+        out.ensure(rep);
+        out.setMemory(kv.first, rep);
+      }
     }
     if (t.call && !t.call->getType()->isVoidTy()) {
       out.ensure(t.call);
       if (const llvm::Value *rep =
-              returnedRepresentative(*callee, calleeSummary))
+              returnedRepresentative(*callee, calleeSummary, canonByRoot)) {
+        out.ensure(rep);
         out.unite(t.call, rep);
+      }
     }
     return out;
   }
@@ -455,29 +538,30 @@ private:
     return llvm::dyn_cast<llvm::ConstantInt>(state.find(value));
   }
 
-  static bool evaluatePredicate(llvm::CmpInst::Predicate predicate, int64_t lhs,
-                                int64_t rhs) {
+  static bool evaluateAPIntPredicate(llvm::CmpInst::Predicate predicate,
+                                       const llvm::APInt &lhs,
+                                       const llvm::APInt &rhs) {
     switch (predicate) {
     case llvm::CmpInst::ICMP_EQ:
-      return lhs == rhs;
+      return lhs.eq(rhs);
     case llvm::CmpInst::ICMP_NE:
-      return lhs != rhs;
+      return lhs.ne(rhs);
     case llvm::CmpInst::ICMP_SLT:
-      return lhs < rhs;
+      return lhs.slt(rhs);
     case llvm::CmpInst::ICMP_SLE:
-      return lhs <= rhs;
+      return lhs.sle(rhs);
     case llvm::CmpInst::ICMP_SGT:
-      return lhs > rhs;
+      return lhs.sgt(rhs);
     case llvm::CmpInst::ICMP_SGE:
-      return lhs >= rhs;
+      return lhs.sge(rhs);
     case llvm::CmpInst::ICMP_ULT:
-      return static_cast<uint64_t>(lhs) < static_cast<uint64_t>(rhs);
+      return lhs.ult(rhs);
     case llvm::CmpInst::ICMP_ULE:
-      return static_cast<uint64_t>(lhs) <= static_cast<uint64_t>(rhs);
+      return lhs.ule(rhs);
     case llvm::CmpInst::ICMP_UGT:
-      return static_cast<uint64_t>(lhs) > static_cast<uint64_t>(rhs);
+      return lhs.ugt(rhs);
     case llvm::CmpInst::ICMP_UGE:
-      return static_cast<uint64_t>(lhs) >= static_cast<uint64_t>(rhs);
+      return lhs.uge(rhs);
     default:
       return false;
     }
@@ -494,10 +578,10 @@ private:
       predicate = cmp.getInversePredicate();
 
     if (lhsConst && rhsConst) {
-      if (lhsConst->getBitWidth() > 64 || rhsConst->getBitWidth() > 64)
+      if (lhsConst->getBitWidth() != rhsConst->getBitWidth())
         return out;
-      return evaluatePredicate(predicate, lhsConst->getSExtValue(),
-                               rhsConst->getSExtValue())
+      return evaluateAPIntPredicate(predicate, lhsConst->getValue(),
+                                    rhsConst->getValue())
                  ? out
                  : bottomState();
     }
@@ -545,48 +629,48 @@ private:
         knownConstant(out, switchInst.getCondition());
 
     if (switchInst.getDefaultDest() == target) {
-      if (known && known->getBitWidth() <= 64) {
+      if (known) {
         for (const auto &caseHandle : switchInst.cases()) {
           if (caseHandle.getCaseSuccessor() == target)
             continue;
-          if (caseHandle.getCaseValue()->getBitWidth() > 64)
-            continue;
-          if (known->getSExtValue() == caseHandle.getCaseValue()->getSExtValue())
+          const llvm::ConstantInt *caseVal = caseHandle.getCaseValue();
+          if (known->getBitWidth() == caseVal->getBitWidth() &&
+              known->getValue().eq(caseVal->getValue()))
             return bottomState();
         }
       }
       return out;
     }
 
-    std::vector<int64_t> matchedCases;
+    std::vector<const llvm::ConstantInt *> matchedCases;
     for (const auto &caseHandle : switchInst.cases()) {
       if (caseHandle.getCaseSuccessor() != target)
         continue;
-      if (caseHandle.getCaseValue()->getBitWidth() > 64)
-        return out;
-      matchedCases.push_back(caseHandle.getCaseValue()->getSExtValue());
+      matchedCases.push_back(caseHandle.getCaseValue());
     }
 
     if (matchedCases.empty())
       return out;
-    if (known && known->getBitWidth() <= 64) {
-      const int64_t kval = known->getSExtValue();
-      if (std::find(matchedCases.begin(), matchedCases.end(), kval) ==
-          matchedCases.end())
+    if (known) {
+      for (const llvm::ConstantInt *caseVal : matchedCases) {
+        if (known->getBitWidth() == caseVal->getBitWidth() &&
+            known->getValue().eq(caseVal->getValue()))
+          return out;
+      }
+      if (known->getBitWidth() == matchedCases.front()->getBitWidth())
         return bottomState();
       return out;
     }
     if (matchedCases.size() == 1) {
       out.ensure(switchInst.getCondition());
-      out.unite(switchInst.getCondition(),
-                llvm::ConstantInt::get(switchInst.getCondition()->getType(),
-                                       matchedCases.front(), true));
+      out.unite(switchInst.getCondition(), matchedCases.front());
     }
     return out;
   }
 
   static EqState refineForTakenEdge(const Transition &t, EqState out) {
-    if (out.isBottom() || !t.source)
+    if (out.isBottom() || !t.source || t.stopBefore != nullptr ||
+        !t.landsAtBlockEntry())
       return out;
     const llvm::Instruction *terminator = t.source->getTerminator();
     if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
@@ -606,24 +690,37 @@ private:
     return out;
   }
 
-  static const llvm::Value *returnedRepresentative(const llvm::Function &callee,
-                                                   const EqState &summary) {
-    const llvm::Value *result = nullptr;
+  static const llvm::Value *returnedRepresentative(
+      const llvm::Function &callee, const EqState &summary,
+      const std::unordered_map<const llvm::Value *, const llvm::Value *>
+          &canonByRoot) {
+    const llvm::Value *commonRoot = nullptr;
+    const llvm::Value *fallbackNonLocal = nullptr;
     bool sawReturn = false;
     for (const llvm::BasicBlock &bb : callee) {
       const auto *ret = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
       if (!ret || ret->getNumOperands() == 0)
         continue;
-      const llvm::Value *rep = summary.find(ret->getReturnValue());
+      const llvm::Value *rv = ret->getReturnValue();
+      const llvm::Value *root = summary.find(rv);
       if (!sawReturn) {
-        result = rep;
+        commonRoot = root;
+        if (!isFunctionLocalValue(&callee, rv))
+          fallbackNonLocal = rv;
         sawReturn = true;
         continue;
       }
-      if (result != rep)
+      if (commonRoot != root)
         return nullptr;
     }
-    return sawReturn ? result : nullptr;
+    if (!sawReturn)
+      return nullptr;
+    auto it = canonByRoot.find(commonRoot);
+    if (it != canonByRoot.end())
+      return it->second;
+    if (!isFunctionLocalValue(&callee, commonRoot))
+      return commonRoot;
+    return fallbackNonLocal;
   }
 
   static const llvm::Value *

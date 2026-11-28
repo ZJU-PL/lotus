@@ -35,6 +35,7 @@
 #include "Verification/Sifa/Statistics/SifaStats.h"
 #include "Verification/Sifa/Storage/MapBasedStorage.h"
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
+#include "Verification/Sifa/Summarizers/InterpretCallSummarizer.h"
 
 #include <cstddef>
 #include <optional>
@@ -179,6 +180,86 @@ StateT analyzeInterproceduralTo(
   NeverFluid<StateT> fluid;
   return analyzeInterproceduralTo(M, entry, targetFunc, targetBlock, initial,
                                   domain, fluid, options);
+}
+
+/// Analyze an interprocedural query from \p entries to the return of
+/// \p targetFunc (joining all return paths of \p targetFunc and summarizing
+/// callees).
+template <typename StateT>
+StateT analyzeInterproceduralToReturn(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const llvm::Function &targetFunc, const StateT &initial,
+    const AbstractDomain<Transition, StateT> &domain,
+    const IFluid<StateT> &fluid, const SifaOptions &options = {}) {
+  SifaLogger::setLevel(options.logLevel);
+
+  if (targetFunc.isDeclaration() || targetFunc.empty()) {
+    return domain.bottom();
+  }
+  auto *targetEntry =
+      const_cast<llvm::BasicBlock *>(&targetFunc.getEntryBlock());
+  SifaStats stats;
+  std::vector<CallGraph::LOI> lois = {{&targetFunc, targetEntry}};
+  IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial);
+  MapBasedStorage<const llvm::BasicBlock *, StateT> storage;
+  icfg.interpret(storage);
+
+  auto it = storage.getMap().find(targetEntry);
+  if (it == storage.getMap().end() || domain.isBottom(it->second)) {
+    return domain.bottom();
+  }
+
+  DagInterpreter<Transition, StateT> ipr(stats, domain, fluid);
+  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr);
+  ipr.setLoopSummarizer(loopSum);
+  InterpretCallSummarizer<StateT> callSum(
+      stats, M, icfg.procedureResourceCache(), ipr, domain);
+  ipr.setCallSummarizer(&callSum);
+
+  const ProcedureResources res(stats, targetFunc,
+                               std::vector<llvm::BasicBlock *>{},
+                               std::vector<const llvm::Function *>{});
+  return ipr.interpretForSingleMarker(
+      res.getRegexDag(), res.getDagOverlayPathToReturn(), it->second);
+}
+
+template <typename StateT>
+StateT analyzeInterproceduralToReturn(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const llvm::Function &targetFunc, const StateT &initial,
+    const AbstractDomain<Transition, StateT> &domain,
+    const SifaOptions &options = {}) {
+  NeverFluid<StateT> fluid;
+  return analyzeInterproceduralToReturn(M, entries, targetFunc, initial, domain,
+                                        fluid, options);
+}
+
+template <typename StateT>
+StateT analyzeInterproceduralToReturn(
+    const llvm::Module &M, const llvm::Function *entry,
+    const llvm::Function &targetFunc, const StateT &initial,
+    const AbstractDomain<Transition, StateT> &domain,
+    const IFluid<StateT> &fluid, const SifaOptions &options = {}) {
+  if (!entry) {
+    return analyzeInterproceduralToReturn(
+        M, llvm::ArrayRef<const llvm::Function *>{}, targetFunc, initial,
+        domain, fluid, options);
+  }
+  const llvm::Function *entries[] = {entry};
+  return analyzeInterproceduralToReturn(
+      M, llvm::ArrayRef<const llvm::Function *>(entries), targetFunc, initial,
+      domain, fluid, options);
+}
+
+template <typename StateT>
+StateT analyzeInterproceduralToReturn(
+    const llvm::Module &M, const llvm::Function *entry,
+    const llvm::Function &targetFunc, const StateT &initial,
+    const AbstractDomain<Transition, StateT> &domain,
+    const SifaOptions &options = {}) {
+  NeverFluid<StateT> fluid;
+  return analyzeInterproceduralToReturn(M, entry, targetFunc, initial, domain,
+                                        fluid, options);
 }
 
 /// Interprocedural reachability: \p targetBlock in \p targetFunc reachable from

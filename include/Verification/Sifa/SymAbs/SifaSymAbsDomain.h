@@ -84,6 +84,8 @@ public:
 
   State post(const Label &t, const State &in) const override;
   State postCall(const Label &t, const State &callerState) const override;
+  State postReturn(const Label &t, const State &callerState,
+                   const State &calleeSummary) const override;
 
   /// Create a location-appropriate bottom value (SymAbsAI makeBottom).
   State makeBottomAt(llvm::BasicBlock *bb, bool after) const;
