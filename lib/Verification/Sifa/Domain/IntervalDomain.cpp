@@ -13,7 +13,9 @@
 #include <optional>
 
 #include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
@@ -338,39 +340,44 @@ IntervalState refineForSwitch(const Transition &t, IntervalState out,
   if (!target)
     return out;
 
-  std::optional<int64_t> matchedCase;
+  const bool targetIsDefault = (switchInst.getDefaultDest() == target);
+  if (targetIsDefault) {
+    if (condition.isPoint() && condition.lo.has_value()) {
+      for (const auto &caseHandle : switchInst.cases()) {
+        if (caseHandle.getCaseSuccessor() == target)
+          continue;
+        if (caseHandle.getCaseValue()->getBitWidth() > 64)
+          continue;
+        if (*condition.lo == caseHandle.getCaseValue()->getSExtValue())
+          return bottomState();
+      }
+    }
+    return out;
+  }
+
+  Interval hull = Interval::bottom();
   bool targetIsCase = false;
+  bool hasPointMatch = false;
   for (const auto &caseHandle : switchInst.cases()) {
     if (caseHandle.getCaseSuccessor() != target)
       continue;
     targetIsCase = true;
     if (caseHandle.getCaseValue()->getBitWidth() > 64)
       return out;
-    matchedCase = caseHandle.getCaseValue()->getSExtValue();
-    break;
+    const int64_t val = caseHandle.getCaseValue()->getSExtValue();
+    hull = hull.join(Interval::point(val));
+    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == val)
+      hasPointMatch = true;
   }
 
-  if (targetIsCase) {
-    if (!matchedCase.has_value())
-      return out;
-    const Interval refined = condition.intersect(Interval::point(*matchedCase));
-    if (refined.isBottom())
-      return bottomState();
-    return setOperandInterval(std::move(out), switchInst.getCondition(),
-                              refined);
-  }
-
-  if (switchInst.getDefaultDest() != target)
+  if (!targetIsCase)
     return out;
-  if (condition.isPoint() && condition.lo.has_value()) {
-    for (const auto &caseHandle : switchInst.cases()) {
-      if (caseHandle.getCaseValue()->getBitWidth() > 64)
-        continue;
-      if (*condition.lo == caseHandle.getCaseValue()->getSExtValue())
-        return bottomState();
-    }
-  }
-  return out;
+  if (condition.isPoint() && condition.lo.has_value() && !hasPointMatch)
+    return bottomState();
+  const Interval refined = condition.intersect(hull);
+  if (refined.isBottom())
+    return bottomState();
+  return setOperandInterval(std::move(out), switchInst.getCondition(), refined);
 }
 
 IntervalState refineForTakenEdge(const Transition &t, IntervalState out) {
@@ -379,6 +386,8 @@ IntervalState refineForTakenEdge(const Transition &t, IntervalState out) {
   const llvm::Instruction *terminator = t.source->getTerminator();
   const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator);
   if (branch && branch->isConditional()) {
+    if (branch->getSuccessor(0) == branch->getSuccessor(1))
+      return branch->getSuccessor(0) == t.target ? out : bottomState();
     if (branch->getSuccessor(0) == t.target)
       return refineForCondition(std::move(out), branch->getCondition(), true);
     if (branch->getSuccessor(1) == t.target)
@@ -926,20 +935,60 @@ IntervalDomain::postReturn(const Transition &t,
   return mergeReturnState(t, callerState, calleeSummary);
 }
 
+namespace {
+
+const llvm::Module *getModuleForValue(const llvm::Value *V) {
+  if (!V)
+    return nullptr;
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V))
+    return Arg->getParent() ? Arg->getParent()->getParent() : nullptr;
+  if (const auto *BB = llvm::dyn_cast<llvm::BasicBlock>(V))
+    return BB->getModule();
+  if (const auto *I = llvm::dyn_cast<llvm::Instruction>(V))
+    return I->getFunction() ? I->getFunction()->getParent() : nullptr;
+  if (const auto *GV = llvm::dyn_cast<llvm::GlobalValue>(V))
+    return GV->getParent();
+  return nullptr;
+}
+
+std::string formatIntervalValueName(
+    const llvm::Value *V, const llvm::Module *&cachedModule,
+    std::unique_ptr<llvm::ModuleSlotTracker> &mst) {
+  if (!V)
+    return "<null>";
+  std::string name = V->getName().str();
+  if (!name.empty())
+    return name;
+
+  llvm::raw_string_ostream os(name);
+  const llvm::Module *M = getModuleForValue(V);
+  if (M) {
+    if (M != cachedModule) {
+      cachedModule = M;
+      mst = std::make_unique<llvm::ModuleSlotTracker>(
+          M, /*ShouldInitializeAllMetadata=*/false);
+    }
+    V->print(os, *mst);
+  } else {
+    V->print(os);
+  }
+  if (name.size() > 40)
+    name = name.substr(0, 37) + "...";
+  return name;
+}
+
+} // namespace
+
 void IntervalState::print(llvm::raw_ostream &out) const {
   if (isBottom_) {
     out << "  (bottom)\n";
     return;
   }
+  const llvm::Module *cachedModule = nullptr;
+  std::unique_ptr<llvm::ModuleSlotTracker> mst;
   for (const auto &kv : intervals_) {
-    const llvm::Value *V = kv.first;
-    std::string name = V->getName().str();
-    if (name.empty()) {
-      llvm::raw_string_ostream os(name);
-      V->print(os);
-      if (name.size() > 40)
-        name = name.substr(0, 37) + "...";
-    }
+    const std::string name =
+        formatIntervalValueName(kv.first, cachedModule, mst);
     const Interval &i = kv.second;
     if (i.isBottom())
       out << "  " << name << " : bottom\n";
@@ -960,14 +1009,8 @@ void IntervalState::print(llvm::raw_ostream &out) const {
     }
   }
   for (const auto &kv : memory_) {
-    const llvm::Value *R = kv.first;
-    std::string regName = R->getName().str();
-    if (regName.empty()) {
-      llvm::raw_string_ostream os(regName);
-      R->print(os);
-      if (regName.size() > 40)
-        regName = regName.substr(0, 37) + "...";
-    }
+    const std::string regName =
+        formatIntervalValueName(kv.first, cachedModule, mst);
     const Interval &i = kv.second;
     out << "  mem(" << regName << ") : ";
     if (i.isBottom())

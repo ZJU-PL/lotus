@@ -137,5 +137,12 @@ void Config::set(const char *module, const char *key, bool value) {
   set(module, key, llvm::StringRef(value ? "true" : "false"));
 }
 
+Config Config::clone() const {
+  Config copy(llvm::StringRef(""));
+  if (ConfigDict_)
+    *copy.ConfigDict_ = *ConfigDict_;
+  return copy;
+}
+
 } // namespace configparser
 } // namespace symabs_ai

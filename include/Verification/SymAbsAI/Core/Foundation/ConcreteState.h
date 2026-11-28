@@ -280,7 +280,7 @@ private:
   std::unique_ptr<const ValueMapping> VMap_;
   std::unique_ptr<const z3::model> Model_;
   Value *Values_;
-  std::vector<Value> ManagedValues_;
+  mutable std::vector<Value> ManagedValues_;
 
 public:
   /**
@@ -302,6 +302,9 @@ public:
   ConcreteState(const ConcreteState &other)
       : FunctionContext_(other.FunctionContext_), Values_(other.Values_),
         ManagedValues_(other.ManagedValues_) {
+    if (!ManagedValues_.empty())
+      Values_ = ManagedValues_.data();
+
     if (other.Model_ != nullptr)
       Model_.reset(new z3::model(*other.Model_));
 
@@ -317,13 +320,17 @@ public:
   }
 
   const Value &operator[](const RepresentedValue &rvalue) const {
-    return Values_[rvalue.id()];
+    const unsigned id = rvalue.id();
+    if (Values_[id].empty() && Model_ != nullptr && VMap_ != nullptr) {
+      ManagedValues_[id] = Value(Model_->eval((*VMap_)[rvalue], true));
+    }
+    return Values_[id];
   }
 
   const Value &operator[](const llvm::Value *value) const {
     auto *rv = FunctionContext_.findRepresentedValue(value);
     assert(rv != nullptr);
-    return Values_[rv->id()];
+    return (*this)[*rv];
   }
 
   friend std::ostream &operator<<(std::ostream &out,

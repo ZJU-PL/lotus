@@ -6,6 +6,7 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Verification/Sifa/Log/SifaLogger.h"
+#include "Verification/SymAbsAI/Core/Foundation/FloatingPointModel.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Foundation/InstructionSemantics.h"
 #include "Verification/SymAbsAI/Core/Foundation/MemoryModel.h"
@@ -47,9 +48,19 @@ const llvm::Function *owningFunction(llvm::BasicBlock *bb) {
   return bb->getParent();
 }
 
+bool isRepresentableSortType(const symabs_ai::FunctionContext &fctx,
+                             llvm::Type *type) {
+  if (!type)
+    return false;
+  if (type->isIntegerTy() || type->isPointerTy())
+    return true;
+  return type->isFloatingPointTy() &&
+         fctx.getFloatingPointModel().supportsType(type);
+}
+
 z3::expr valueExprAtCall(const symabs_ai::FunctionContext &fctx,
-                        const symabs_ai::ValueMapping &vm,
-                        llvm::Value *value) {
+                         const symabs_ai::ValueMapping &vm,
+                         llvm::Value *value) {
   if (fctx.isRepresentedValue(value)) {
     return vm.getFullRepresentation(value);
   }
@@ -80,23 +91,54 @@ z3::expr directCallSummaryFormula(const symabs_ai::FunctionContext &fctx,
   auto *formalEnd = callee->arg_end();
   const auto *actualIt = call.arg_begin();
   const auto *actualEnd = call.arg_end();
+  const std::string callTag =
+      std::to_string(reinterpret_cast<std::uintptr_t>(&call));
+  unsigned argIdx = 0;
   for (; formalIt != formalEnd && actualIt != actualEnd;
-       ++formalIt, ++actualIt) {
+       ++formalIt, ++actualIt, ++argIdx) {
     llvm::Value *actual = *actualIt;
     if (actual->getType()->isMetadataTy() || !formalIt->hasName()) {
       continue;
     }
-    z3::expr actualExpr = vmBefore.getFullRepresentation(actual);
-    src.push_back(
-        z3.constant(formalIt->getName().str().c_str(), actualExpr.get_sort()));
-    dst.push_back(actualExpr);
+    if (!isRepresentableSortType(fctx, formalIt->getType())) {
+      continue;
+    }
+    z3::sort formalSort = fctx.sortForType(formalIt->getType());
+    const std::string formalName = formalIt->getName().str();
+    if (isRepresentableSortType(fctx, actual->getType())) {
+      z3::expr actualExpr = valueExprAtCall(fctx, vmBefore, actual);
+      if (Z3_get_sort(z3, actualExpr.get_sort()) ==
+          Z3_get_sort(z3, formalSort)) {
+        src.push_back(z3.constant(formalName.c_str(), formalSort));
+        dst.push_back(actualExpr);
+        continue;
+      }
+    }
+    const std::string freshArg = "__UNMATCHED_ARG_" + callTag + "_" +
+                                 std::to_string(argIdx);
+    src.push_back(z3.constant(formalName.c_str(), formalSort));
+    dst.push_back(z3.constant(freshArg.c_str(), formalSort));
   }
 
-  if (!call.getType()->isVoidTy()) {
-    z3::expr resultExpr =
-        vmAfter.getFullRepresentation(const_cast<llvm::CallBase *>(&call));
-    src.push_back(z3.constant(mctx.getReturnSymbol(), resultExpr.get_sort()));
-    dst.push_back(resultExpr);
+  if (isRepresentableSortType(fctx, callee->getReturnType())) {
+    z3::sort retSort = fctx.sortForType(callee->getReturnType());
+    if (!call.getType()->isVoidTy() &&
+        isRepresentableSortType(fctx, call.getType())) {
+      z3::expr resultExpr =
+          vmAfter.getFullRepresentation(const_cast<llvm::CallBase *>(&call));
+      if (Z3_get_sort(z3, resultExpr.get_sort()) == Z3_get_sort(z3, retSort)) {
+        src.push_back(z3.constant(mctx.getReturnSymbol(), retSort));
+        dst.push_back(resultExpr);
+      } else {
+        const std::string freshRet = "__UNMATCHED_RET_" + callTag;
+        src.push_back(z3.constant(mctx.getReturnSymbol(), retSort));
+        dst.push_back(z3.constant(freshRet.c_str(), retSort));
+      }
+    } else {
+      const std::string freshRet = "__UNMATCHED_RET_" + callTag;
+      src.push_back(z3.constant(mctx.getReturnSymbol(), retSort));
+      dst.push_back(z3.constant(freshRet.c_str(), retSort));
+    }
   }
 
   z3::expr result = rawExpr.substitute(src, dst);
@@ -340,9 +382,16 @@ SymAbsState SifaSymAbsDomain::projectEnterCall(const Label &t,
       break;
     }
     llvm::Value *actual = t.call->getArgOperand(actualIndex);
-    phi = phi && (calleeVm.getFullRepresentation(
-                      const_cast<llvm::Argument *>(&formal)) ==
-                  valueExprAtCall(callerFctx, callerVm, actual));
+    if (isRepresentableSortType(calleeFctx, formal.getType()) &&
+        isRepresentableSortType(callerFctx, actual->getType())) {
+      z3::expr formalExpr =
+          calleeVm.getFullRepresentation(const_cast<llvm::Argument *>(&formal));
+      z3::expr actualExpr = valueExprAtCall(callerFctx, callerVm, actual);
+      if (Z3_get_sort(callerFctx.getZ3(), formalExpr.get_sort()) ==
+          Z3_get_sort(callerFctx.getZ3(), actualExpr.get_sort())) {
+        phi = phi && (formalExpr == actualExpr);
+      }
+    }
     ++actualIndex;
   }
 
@@ -352,8 +401,12 @@ SymAbsState SifaSymAbsDomain::projectEnterCall(const Label &t,
       continue;
     }
     if (callerFctx.isRepresentedValue(value)) {
-      phi = phi && (calleeVm.getFullRepresentation(value) ==
-                    callerVm.getFullRepresentation(value));
+      z3::expr calleeExpr = calleeVm.getFullRepresentation(value);
+      z3::expr callerExpr = callerVm.getFullRepresentation(value);
+      if (Z3_get_sort(callerFctx.getZ3(), calleeExpr.get_sort()) ==
+          Z3_get_sort(callerFctx.getZ3(), callerExpr.get_sort())) {
+        phi = phi && (calleeExpr == callerExpr);
+      }
     }
   }
 
@@ -373,7 +426,8 @@ SymAbsState SifaSymAbsDomain::fallbackPost(const Label &t,
   const symabs_ai::Analyzer &analyzer = bundle.analyzer ? *bundle.analyzer
                                                         : analyzer_;
 
-  const bool crossesEdge = transitionTarget(t) != t.source;
+  const bool crossesEdge =
+      t.stopBefore == nullptr && (!t.target || t.landsAtBlockEntry());
   std::vector<symabs_ai::Fragment::edge> edges;
   if (crossesEdge) {
     edges.push_back({t.source, transitionTarget(t)});
@@ -386,7 +440,9 @@ SymAbsState SifaSymAbsDomain::fallbackPost(const Label &t,
   const llvm::Instruction *segmentStart =
       t.segmentStart ? t.segmentStart : firstNonPhi(t.source);
   if (!segmentStart) {
-    return makeTopAt(bundle, transitionTarget(t), /*after=*/false);
+    return makeTopAt(bundle,
+                     crossesEdge ? transitionTarget(t) : t.source,
+                     /*after=*/!crossesEdge);
   }
   if (t.stopBefore == segmentStart) {
     return in;

@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
 #include <functional>
 #include <memory>
@@ -20,6 +21,7 @@
 #include <type_traits>
 #include <typeindex>
 #include <utility>
+#include <vector>
 
 namespace lotus {
 namespace pathexpressions {
@@ -276,22 +278,173 @@ template <typename L> struct Regex {
     if (a->equals(*b)) {
       return a;
     }
-    // Distribute common prefix/suffix out of unions to prevent exponential
-    // blowup in RegexToDag across sequential diamond paths.
-    if (const auto *ca = dynamic_cast<const Concatenation<L> *>(a.get())) {
-      if (const auto *cb = dynamic_cast<const Concatenation<L> *>(b.get())) {
-        if (ca->getFirst()->equals(*cb->getFirst())) {
-          return simplifiedConcatenation(
-              ca->getFirst(), simplifiedUnion(ca->getSecond(), cb->getSecond()));
+    // Distribute common prefix/suffix out of unions (including across nested
+    // associative Concatenation chains and prefix/suffix absorption like
+    // P ∪ (P · A)) to prevent exponential blowup in RegexToDag across
+    // sequential diamonds.
+    if (auto factored = tryFactorPair(a, b)) {
+      return factored;
+    }
+    // If either operand is already a Union, flatten top-level disjuncts up to
+    // a small bound and factor any matching pairs sharing a common prefix or
+    // suffix.
+    if (dynamic_cast<const Union<L> *>(a.get()) ||
+        dynamic_cast<const Union<L> *>(b.get())) {
+      std::vector<RegexRef<L>> arms;
+      constexpr std::size_t kMaxMultiArms = 32;
+      if (collectUnionArms(a, arms, kMaxMultiArms) &&
+          collectUnionArms(b, arms, kMaxMultiArms)) {
+        bool changed = false;
+        bool mergedAny = true;
+        while (mergedAny) {
+          mergedAny = false;
+          for (std::size_t i = 0; i < arms.size() && !mergedAny; ++i) {
+            if (arms[i]->isEmptySet()) {
+              arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(i));
+              changed = true;
+              mergedAny = true;
+              break;
+            }
+            for (std::size_t j = i + 1; j < arms.size(); ++j) {
+              if (arms[j]->isEmptySet()) {
+                arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(j));
+                changed = true;
+                mergedAny = true;
+                break;
+              }
+              if (arms[i]->equals(*arms[j])) {
+                arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(j));
+                changed = true;
+                mergedAny = true;
+                break;
+              }
+              if (auto merged = tryFactorPair(arms[i], arms[j])) {
+                arms[i] = std::move(merged);
+                arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(j));
+                changed = true;
+                mergedAny = true;
+                break;
+              }
+            }
+          }
         }
-        if (ca->getSecond()->equals(*cb->getSecond())) {
-          return simplifiedConcatenation(
-              simplifiedUnion(ca->getFirst(), cb->getFirst()), ca->getSecond());
+        if (arms.empty()) {
+          return emptySet();
+        }
+        if (changed) {
+          RegexRef<L> acc = std::move(arms[0]);
+          for (std::size_t i = 1; i < arms.size(); ++i) {
+            acc = union_(std::move(acc), std::move(arms[i]));
+          }
+          return acc;
         }
       }
     }
     return union_(std::move(a), std::move(b));
   }
+
+private:
+  static bool collectConcatFactors(const RegexRef<L> &r,
+                                   std::vector<RegexRef<L>> &out,
+                                   std::size_t maxFactors) {
+    if (out.size() > maxFactors) {
+      return false;
+    }
+    if (const auto *c = dynamic_cast<const Concatenation<L> *>(r.get())) {
+      return collectConcatFactors(c->getFirst(), out, maxFactors) &&
+             collectConcatFactors(c->getSecond(), out, maxFactors);
+    }
+    if (!r->isEpsilon()) {
+      out.push_back(r);
+    }
+    return out.size() <= maxFactors;
+  }
+
+  static bool collectUnionArms(const RegexRef<L> &r,
+                               std::vector<RegexRef<L>> &out,
+                               std::size_t maxArms) {
+    if (out.size() > maxArms) {
+      return false;
+    }
+    if (const auto *u = dynamic_cast<const Union<L> *>(r.get())) {
+      return collectUnionArms(u->getFirst(), out, maxArms) &&
+             collectUnionArms(u->getSecond(), out, maxArms);
+    }
+    out.push_back(r);
+    return out.size() <= maxArms;
+  }
+
+  static RegexRef<L> concatFromSlice(const std::vector<RegexRef<L>> &vec,
+                                     std::size_t begin, std::size_t end) {
+    if (begin >= end) {
+      return epsilon();
+    }
+    RegexRef<L> acc = vec[begin];
+    for (std::size_t i = begin + 1; i < end; ++i) {
+      acc = simplifiedConcatenation(std::move(acc), vec[i]);
+    }
+    return acc;
+  }
+
+  static RegexRef<L> tryFactorPair(const RegexRef<L> &a, const RegexRef<L> &b) {
+    std::vector<RegexRef<L>> va;
+    std::vector<RegexRef<L>> vb;
+    constexpr std::size_t kMaxFactors = 512;
+    if (!collectConcatFactors(a, va, kMaxFactors) ||
+        !collectConcatFactors(b, vb, kMaxFactors)) {
+      // Fallback to O(1) immediate-child check on giant spines.
+      if (const auto *ca = dynamic_cast<const Concatenation<L> *>(a.get())) {
+        if (const auto *cb = dynamic_cast<const Concatenation<L> *>(b.get())) {
+          if (ca->getFirst()->equals(*cb->getFirst())) {
+            return simplifiedConcatenation(
+                ca->getFirst(),
+                simplifiedUnion(ca->getSecond(), cb->getSecond()));
+          }
+          if (ca->getSecond()->equals(*cb->getSecond())) {
+            return simplifiedConcatenation(
+                simplifiedUnion(ca->getFirst(), cb->getFirst()),
+                ca->getSecond());
+          }
+        }
+      }
+      return nullptr;
+    }
+
+    const std::size_t minLen = std::min(va.size(), vb.size());
+    if (minLen == 0) {
+      return nullptr;
+    }
+
+    std::size_t pref = 0;
+    while (pref < minLen && va[pref]->equals(*vb[pref])) {
+      ++pref;
+    }
+    if (pref > 0) {
+      RegexRef<L> prefix = concatFromSlice(va, 0, pref);
+      RegexRef<L> remA = concatFromSlice(va, pref, va.size());
+      RegexRef<L> remB = concatFromSlice(vb, pref, vb.size());
+      return simplifiedConcatenation(
+          std::move(prefix),
+          simplifiedUnion(std::move(remA), std::move(remB)));
+    }
+
+    std::size_t suf = 0;
+    while (suf < minLen &&
+           va[va.size() - 1 - suf]->equals(*vb[vb.size() - 1 - suf])) {
+      ++suf;
+    }
+    if (suf > 0) {
+      RegexRef<L> remA = concatFromSlice(va, 0, va.size() - suf);
+      RegexRef<L> remB = concatFromSlice(vb, 0, vb.size() - suf);
+      RegexRef<L> suffix = concatFromSlice(va, va.size() - suf, va.size());
+      return simplifiedConcatenation(
+          simplifiedUnion(std::move(remA), std::move(remB)),
+          std::move(suffix));
+    }
+    return nullptr;
+  }
+
+public:
 
   static RegexRef<L> simplifiedConcatenation(RegexRef<L> a, RegexRef<L> b) {
     if (a->isEmptySet() || b->isEmptySet()) {

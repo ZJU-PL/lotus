@@ -274,7 +274,12 @@ public:
       return std::nullopt;
     return it->second;
   }
-  void set(const llvm::Value *v, Interval i) { intervals_[v] = std::move(i); }
+  void set(const llvm::Value *v, Interval i) {
+    if (i.isTop())
+      intervals_.erase(v);
+    else
+      intervals_[v] = std::move(i);
+  }
   const std::unordered_map<const llvm::Value *, Interval> &intervals() const {
     return intervals_;
   }
@@ -287,7 +292,10 @@ public:
     return it->second;
   }
   void setMemory(const llvm::Value *region, Interval i) {
-    memory_[region] = std::move(i);
+    if (i.isTop())
+      memory_.erase(region);
+    else
+      memory_[region] = std::move(i);
   }
   const std::unordered_map<const llvm::Value *, Interval> &memory() const {
     return memory_;

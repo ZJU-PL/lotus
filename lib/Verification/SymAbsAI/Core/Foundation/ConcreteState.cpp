@@ -31,11 +31,10 @@ namespace symabs_ai {
 ConcreteState::ConcreteState(const ValueMapping &vmap, z3::model model)
     : FunctionContext_(vmap.fctx()), VMap_(new ValueMapping(vmap)),
       Model_(new z3::model(model)) {
-  ManagedValues_.reserve(FunctionContext_.representedValues().size());
-  for (llvm::Value *value : FunctionContext_.representedValues()) {
-    z3::expr e = model.eval(vmap[value], true);
-    ManagedValues_.push_back(e);
-  }
+  // Evaluate values lazily on demand in operator[] so pointer-only domains
+  // (e.g. ValidRegion under BlockModel) never trigger unnecessary pointer
+  // coercions or Z3 constant creation.
+  ManagedValues_.resize(FunctionContext_.representedValues().size());
   Values_ = ManagedValues_.empty() ? nullptr : ManagedValues_.data();
 }
 
@@ -79,7 +78,7 @@ std::ostream &operator<<(std::ostream &out, const ConcreteState &cstate) {
     else
       needs_comma = true;
 
-    out << repr(rvals[i]) << ": " << repr(cstate.Values_[i]);
+    out << repr(rvals[i]) << ": " << repr(cstate[rvals[i]]);
   }
   out << "}";
 

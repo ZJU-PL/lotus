@@ -43,6 +43,8 @@ public:
   template <typename T>
   T get(const char *module, const char *key, T default_value) const;
 
+  Config clone() const;
+
   void set(const char *module, const char *key, llvm::StringRef value);
   void set(const char *module, const char *key, int value);
   void set(const char *module, const char *key, bool value);

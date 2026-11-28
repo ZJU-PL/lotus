@@ -162,3 +162,38 @@ TEST(PathExpressionsTest, SequentialDiamondsRemainCompactAndDeterministic) {
   // produce >= 2^20 nodes.
   EXPECT_LT(re1->toString().size(), 4096u);
 }
+
+TEST(PathExpressionsTest, FactorsDeepAssociativeConcatsAbsorptionAndMultiArm) {
+  auto a = Regex<char>::literal('a');
+  auto b = Regex<char>::literal('b');
+  auto c = Regex<char>::literal('c');
+  auto d = Regex<char>::literal('d');
+
+  // Deep left-associated concatenation prefix absorption:
+  // ((a·b)·c) ∪ (((a·b)·c)·d)  ==>  ((a·b)·c) · (ε ∪ d)
+  auto abc = Regex<char>::concat(Regex<char>::concat(a, b), c);
+  auto abcd = Regex<char>::concat(abc, d);
+  auto absorbedPrefix = Regex<char>::simplifiedUnion(abc, abcd);
+  auto expectedPrefix =
+      Regex<char>::concat(abc, Regex<char>::union_(Regex<char>::epsilon(), d));
+  EXPECT_TRUE(absorbedPrefix->equals(*expectedPrefix));
+
+  // Deep suffix factoring across differently associated chains:
+  // (a·(b·c)) ∪ ((d·b)·c)  ==>  (a ∪ d)·(b·c)
+  auto rightAssoc = Regex<char>::concat(a, Regex<char>::concat(b, c));
+  auto leftAssoc = Regex<char>::concat(Regex<char>::concat(d, b), c);
+  auto factoredSuffix = Regex<char>::simplifiedUnion(rightAssoc, leftAssoc);
+  auto expectedSuffix =
+      Regex<char>::concat(Regex<char>::union_(a, d), Regex<char>::concat(b, c));
+  EXPECT_TRUE(factoredSuffix->equals(*expectedSuffix));
+
+  // Multi-arm Union common prefix factoring:
+  // ((a·b) ∪ d) ∪ (a·c) should factor (a·b) and (a·c) into (a·(b ∪ c)).
+  auto ab = Regex<char>::concat(a, b);
+  auto ac = Regex<char>::concat(a, c);
+  auto u1 = Regex<char>::simplifiedUnion(ab, d);
+  auto u2 = Regex<char>::simplifiedUnion(u1, ac);
+  auto expectedArm = Regex<char>::union_(
+      Regex<char>::concat(a, Regex<char>::union_(b, c)), d);
+  EXPECT_TRUE(u2->equals(*expectedArm));
+}

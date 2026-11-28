@@ -82,6 +82,8 @@ public:
   FunctionContext &operator=(FunctionContext &&other);
 
   FunctionContext(llvm::Function *func, const ModuleContext *mctx);
+  FunctionContext(llvm::Function *func, const ModuleContext *mctx,
+                  configparser::Config config);
 
   // Two-phase initialization required since memory models need reference
   // to FunctionContext.

@@ -39,9 +39,10 @@ public:
 
   /// Build state from explicit varToIndex and matrix (for block transfer).
   OctagonState(std::unordered_map<const llvm::Value *, std::size_t> varToIndex,
-               OctagonMatrix matrix, bool isBottom = false)
-      : isBottom_(isBottom), varToIndex_(std::move(varToIndex)),
-        matrix_(std::move(matrix)) {}
+               OctagonMatrix matrix, bool isBottom = false,
+               bool isClosed = false)
+      : isBottom_(isBottom), isMatrixClosed_(isClosed),
+        varToIndex_(std::move(varToIndex)), matrix_(std::move(matrix)) {}
 
   bool isBottom() const { return isBottom_; }
   void setBottom(bool b) { isBottom_ = b; }
@@ -59,7 +60,10 @@ public:
     return it->second;
   }
   void setMemory(const llvm::Value *region, Interval i) {
-    memory_[region] = std::move(i);
+    if (i.isTop())
+      memory_.erase(region);
+    else
+      memory_[region] = std::move(i);
   }
   const std::unordered_map<const llvm::Value *, Interval> &memory() const {
     return memory_;
@@ -71,65 +75,50 @@ public:
     if (other.isBottom_ || other.hasNegativeSelfLoop())
       return *this;
 
-    std::vector<const llvm::Value *> thisOrdered(varToIndex_.size(), nullptr);
-    for (const auto &p : varToIndex_) {
-      if (p.second < thisOrdered.size())
-        thisOrdered[p.second] = p.first;
+    // Absent variables denote +inf (top). Element-wise max with +inf leaves
+    // a variable completely unconstrained, so only variables present in BOTH
+    // states can retain finite bounds after join.
+    std::vector<const llvm::Value *> sharedVars;
+    std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
+    const std::size_t limit =
+        std::min(varToIndex_.size(), other.varToIndex_.size());
+    sharedVars.reserve(limit);
+    sharedPairs.reserve(limit);
+    const auto &smaller = (varToIndex_.size() <= other.varToIndex_.size())
+                              ? varToIndex_
+                              : other.varToIndex_;
+    const auto &larger = (varToIndex_.size() <= other.varToIndex_.size())
+                             ? other.varToIndex_
+                             : varToIndex_;
+    const bool thisSmaller = (varToIndex_.size() <= other.varToIndex_.size());
+    for (const auto &kv : smaller) {
+      auto it = larger.find(kv.first);
+      if (it == larger.end())
+        continue;
+      sharedVars.push_back(kv.first);
+      sharedPairs.emplace_back(thisSmaller ? kv.second : it->second,
+                               thisSmaller ? it->second : kv.second);
     }
-    std::vector<const llvm::Value *> otherOrdered(other.varToIndex_.size(),
-                                                  nullptr);
-    for (const auto &p : other.varToIndex_) {
-      if (p.second < otherOrdered.size())
-        otherOrdered[p.second] = p.first;
-    }
-
-    std::vector<const llvm::Value *> allVars;
-    allVars.reserve(thisOrdered.size() + otherOrdered.size());
-    for (const llvm::Value *v : thisOrdered) {
-      if (v)
-        allVars.push_back(v);
-    }
-    for (const llvm::Value *v : otherOrdered) {
-      if (v && !varToIndex_.count(v))
-        allVars.push_back(v);
-    }
-
-    const std::size_t n = allVars.size();
-    std::unordered_map<const llvm::Value *, std::size_t> newVarToIndex;
-    newVarToIndex.reserve(n);
-    for (std::size_t i = 0; i < n; ++i)
-      newVarToIndex[allVars[i]] = i;
 
     const OctagonMatrix &c1 = closedMatrix();
     const OctagonMatrix &c2 = other.closedMatrix();
-
-    std::vector<std::size_t> copy1(2 * n, c1.dim());
-    std::vector<std::size_t> copy2(2 * n, c2.dim());
-    for (std::size_t i = 0; i < n; ++i) {
-      auto it1 = varToIndex_.find(allVars[i]);
-      auto it2 = other.varToIndex_.find(allVars[i]);
-      if (it1 != varToIndex_.end()) {
-        copy1[2 * i] = 2 * it1->second;
-        copy1[2 * i + 1] = 2 * it1->second + 1;
-      }
-      if (it2 != other.varToIndex_.end()) {
-        copy2[2 * i] = 2 * it2->second;
-        copy2[2 * i + 1] = 2 * it2->second + 1;
-      }
-    }
-    OctagonMatrix m1 = c1.rearrange(copy1);
-    OctagonMatrix m2 = c2.rearrange(copy2);
+    std::vector<std::size_t> keptPositions;
+    OctagonMatrix joinedMat =
+        OctagonMatrix::fusedJoin(c1, c2, sharedPairs, keptPositions);
 
     OctagonState out;
-    out.varToIndex_ = std::move(newVarToIndex);
-    out.matrix_ = m1.max(m2);
+    out.varToIndex_.reserve(keptPositions.size());
+    for (std::size_t a = 0; a < keptPositions.size(); ++a) {
+      out.varToIndex_[sharedVars[keptPositions[a]]] = a;
+    }
+    out.matrix_ = std::move(joinedMat);
     // Absent memory region denotes top; join only intersects regions present in
     // both states.
     for (const auto &kv : memory_) {
       auto it = other.memory_.find(kv.first);
       if (it == other.memory_.end())
         continue;
-      out.memory_[kv.first] = kv.second.join(it->second);
+      out.setMemory(kv.first, kv.second.join(it->second));
     }
     return out;
   }
@@ -140,27 +129,35 @@ public:
     if (other.isBottom_ || other.hasNegativeSelfLoop())
       return *this;
 
-    const std::size_t n = varToIndex_.size();
     const OctagonMatrix &otherClosed = other.closedMatrix();
-    std::vector<std::size_t> copy2(2 * n, otherClosed.dim());
+    std::vector<const llvm::Value *> sharedVars;
+    std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
+    sharedVars.reserve(varToIndex_.size());
+    sharedPairs.reserve(varToIndex_.size());
     for (const auto &kv : varToIndex_) {
       auto it = other.varToIndex_.find(kv.first);
       if (it != other.varToIndex_.end()) {
-        copy2[2 * kv.second] = 2 * it->second;
-        copy2[2 * kv.second + 1] = 2 * it->second + 1;
+        sharedVars.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
       }
     }
-    OctagonMatrix m2 = otherClosed.rearrange(copy2);
+
+    // Keep LHS unclosed per Miné's octagon widening to ensure termination.
+    std::vector<std::size_t> keptPositions;
+    OctagonMatrix widenedMat =
+        OctagonMatrix::fusedWiden(matrix_, otherClosed, sharedPairs, keptPositions);
 
     OctagonState out;
-    out.varToIndex_ = varToIndex_;
-    // Keep LHS unclosed per Miné's octagon widening to ensure termination.
-    out.matrix_ = matrix_.widenSimple(m2);
+    out.varToIndex_.reserve(keptPositions.size());
+    for (std::size_t a = 0; a < keptPositions.size(); ++a) {
+      out.varToIndex_[sharedVars[keptPositions[a]]] = a;
+    }
+    out.matrix_ = std::move(widenedMat);
     for (const auto &kv : memory_) {
       auto it = other.memory_.find(kv.first);
       if (it == other.memory_.end())
         continue;
-      out.memory_[kv.first] = kv.second.widen(it->second);
+      out.setMemory(kv.first, kv.second.widen(it->second));
     }
     return out;
   }
@@ -220,6 +217,9 @@ public:
   void print(llvm::raw_ostream &out) const;
 
   const OctagonMatrix &closedMatrix() const {
+    if (isMatrixClosed_) {
+      return matrix_;
+    }
     if (!closureCache_) {
       closureCache_ = matrix_.strongClosure();
     }
@@ -231,11 +231,56 @@ public:
   /// recomputation on every isBottom() call in the hot path of the DAG
   /// interpreter.
   bool hasNegativeSelfLoop() const {
+    if (matrix_.dim() == 0)
+      return false;
+    if (isMatrixClosed_)
+      return matrix_.hasNegativeSelfLoop();
+    if (!closureCache_ && !matrix_.hasAnyNegativeEntry())
+      return false;
     return closedMatrix().hasNegativeSelfLoop();
   }
 
+  /// Drop variables that carry no finite off-diagonal constraints (or negative
+  /// self-loops) so unconstrained SSA temporaries do not bloat matrix_ dim.
+  void compactUnconstrainedVars() {
+    if (isBottom_ || varToIndex_.empty())
+      return;
+    std::vector<const llvm::Value *> idxToVar(varToIndex_.size(), nullptr);
+    for (const auto &kv : varToIndex_) {
+      if (kv.second < idxToVar.size())
+        idxToVar[kv.second] = kv.first;
+    }
+    std::vector<const llvm::Value *> kept;
+    kept.reserve(idxToVar.size());
+    for (std::size_t i = 0; i < idxToVar.size(); ++i) {
+      if (idxToVar[i] && matrix_.hasAnyConstraintOnVar(i))
+        kept.push_back(idxToVar[i]);
+    }
+    if (kept.size() == varToIndex_.size()) {
+      matrix_.shrinkToFit();
+      return;
+    }
+    std::vector<std::size_t> copy(2 * kept.size(), matrix_.dim());
+    std::unordered_map<const llvm::Value *, std::size_t> nextMap;
+    nextMap.reserve(kept.size());
+    for (std::size_t i = 0; i < kept.size(); ++i) {
+      const std::size_t oldIdx = varToIndex_.at(kept[i]);
+      nextMap[kept[i]] = i;
+      copy[2 * i] = 2 * oldIdx;
+      copy[2 * i + 1] = 2 * oldIdx + 1;
+    }
+    matrix_ = matrix_.rearrange(copy);
+    varToIndex_ = std::move(nextMap);
+    if (closureCache_) {
+      closureCache_ = closureCache_->rearrange(copy);
+    }
+  }
+
   /// Invalidate the cached strong closure (call after mutating matrix_).
-  void invalidateClosureCache() { closureCache_ = std::nullopt; }
+  void invalidateClosureCache() {
+    isMatrixClosed_ = false;
+    closureCache_ = std::nullopt;
+  }
 
 private:
   static OctagonMatrix expandAndRearrange(const OctagonMatrix &m,
@@ -256,6 +301,7 @@ private:
   }
 
   bool isBottom_ = false;
+  bool isMatrixClosed_ = false;
   std::unordered_map<const llvm::Value *, std::size_t> varToIndex_;
   OctagonMatrix matrix_;
   std::unordered_map<const llvm::Value *, Interval> memory_;

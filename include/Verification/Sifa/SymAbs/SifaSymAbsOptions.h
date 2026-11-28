@@ -60,6 +60,13 @@ struct SifaSymAbsOptions {
   /// Frequency of widening after the delay. Set to -1 to use default.
   int wideningFrequency = -1;
 
+  /// Per-query Z3 solver timeout in milliseconds (<= 0 disables timeout).
+  int solverTimeoutMs = 1000;
+
+  /// Max number of live per-fragment incremental Z3 solvers in
+  /// UnilateralAnalyzer LRU cache (0 disables caching).
+  int transfCacheSize = 16;
+
   /// When non-null, progress messages are written here during analysis.
   /// Also configures SifaLogger output when provided.
   llvm::raw_ostream *progressStream = nullptr;

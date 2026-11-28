@@ -241,16 +241,85 @@ FragmentDecomposition FragmentDecomposition::ForAbstractionPoints(
          abstraction_points.end());
   assert(abstraction_points.find(Fragment::EXIT) != abstraction_points.end());
 
-  vout << "Abstraction points: " << repr(abstraction_points) << '\n';
+  if (VerboseEnable)
+    vout << "Abstraction points: " << repr(abstraction_points) << '\n';
 
   FragmentDecomposition fdec(fctx);
 
   for (llvm::BasicBlock *start : abstraction_points) {
-    for (llvm::BasicBlock *end : abstraction_points) {
-      auto edges =
-          find_edges(start, end, fctx.getFunction(), abstraction_points);
+    if (start == Fragment::EXIT)
+      continue;
 
-      if (edges.size() > 0) {
+    // Single forward BFS from `start` stopping at any abstraction point.
+    std::set<Fragment::edge> forwardEdges;
+    std::set<llvm::BasicBlock *> reachedEnds;
+    std::set<llvm::BasicBlock *> expanded;
+    std::queue<llvm::BasicBlock *> q;
+    expanded.insert(start);
+    q.push(start);
+    bool hasNonApInternal = false;
+
+    while (!q.empty()) {
+      llvm::BasicBlock *u = q.front();
+      q.pop();
+      for (const auto &edge : out_edges(u)) {
+        forwardEdges.insert(edge);
+        llvm::BasicBlock *v = edge.second;
+        if (abstraction_points.count(v)) {
+          reachedEnds.insert(v);
+        } else {
+          hasNonApInternal = true;
+          if (expanded.insert(v).second)
+            q.push(v);
+        }
+      }
+    }
+
+    if (reachedEnds.empty())
+      continue;
+
+    // Fast path (covers 100% of blocks under the default `Edges` strategy):
+    // every outgoing transition lands immediately on an abstraction point.
+    if (!hasNonApInternal) {
+      for (llvm::BasicBlock *end : reachedEnds) {
+        std::vector<Fragment::edge> edges;
+        edges.emplace_back(start, end);
+        fdec.Fragments_.push_back(Fragment(fctx, start, end, edges));
+      }
+      continue;
+    }
+
+    // Build reverse adjacency restricted to `forwardEdges`, avoiding O(|V|)
+    // scans on Fragment::EXIT and limiting backward traversal to the subgraph
+    // between `start` and its reachable abstraction-point endpoints.
+    std::map<llvm::BasicBlock *, std::vector<llvm::BasicBlock *>> revAdj;
+    for (const auto &edge : forwardEdges) {
+      revAdj[edge.second].push_back(edge.first);
+    }
+
+    for (llvm::BasicBlock *end : reachedEnds) {
+      std::set<Fragment::edge> edges;
+      std::set<llvm::BasicBlock *> backExpanded;
+      std::queue<llvm::BasicBlock *> bq;
+      backExpanded.insert(end);
+      bq.push(end);
+
+      while (!bq.empty()) {
+        llvm::BasicBlock *v = bq.front();
+        bq.pop();
+        auto revIt = revAdj.find(v);
+        if (revIt == revAdj.end())
+          continue;
+        for (llvm::BasicBlock *u : revIt->second) {
+          edges.insert({u, v});
+          if (u != start && !abstraction_points.count(u) &&
+              backExpanded.insert(u).second) {
+            bq.push(u);
+          }
+        }
+      }
+
+      if (!edges.empty()) {
         fdec.Fragments_.push_back(Fragment(fctx, start, end, edges));
       }
     }

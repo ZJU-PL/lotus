@@ -482,36 +482,40 @@ private:
     if (!target)
       return out;
 
-    std::optional<int64_t> matchedCase;
-    bool targetIsCase = false;
+    if (switchInst.getDefaultDest() == target) {
+      if (!current.isTop()) {
+        for (const auto &caseHandle : switchInst.cases()) {
+          if (caseHandle.getCaseSuccessor() == target)
+            continue;
+          if (caseHandle.getCaseValue()->getBitWidth() > 64)
+            continue;
+          if (*current.value == caseHandle.getCaseValue()->getSExtValue())
+            return bottomState();
+        }
+      }
+      return out;
+    }
+
+    std::vector<int64_t> matchedCases;
     for (const auto &caseHandle : switchInst.cases()) {
       if (caseHandle.getCaseSuccessor() != target)
         continue;
-      targetIsCase = true;
       if (caseHandle.getCaseValue()->getBitWidth() > 64)
         return out;
-      matchedCase = caseHandle.getCaseValue()->getSExtValue();
-      break;
+      matchedCases.push_back(caseHandle.getCaseValue()->getSExtValue());
     }
 
-    if (targetIsCase) {
-      if (!matchedCase.has_value())
-        return out;
-      if (!current.isTop() && *current.value != *matchedCase)
-        return bottomState();
-      return setValue(std::move(out), switchInst.getCondition(),
-                      ExplicitValue::constant(*matchedCase));
-    }
-
-    if (switchInst.getDefaultDest() != target)
+    if (matchedCases.empty())
       return out;
     if (!current.isTop()) {
-      for (const auto &caseHandle : switchInst.cases()) {
-        if (caseHandle.getCaseValue()->getBitWidth() > 64)
-          continue;
-        if (*current.value == caseHandle.getCaseValue()->getSExtValue())
-          return bottomState();
-      }
+      if (std::find(matchedCases.begin(), matchedCases.end(), *current.value) ==
+          matchedCases.end())
+        return bottomState();
+      return out;
+    }
+    if (matchedCases.size() == 1) {
+      return setValue(std::move(out), switchInst.getCondition(),
+                      ExplicitValue::constant(matchedCases.front()));
     }
     return out;
   }
@@ -523,6 +527,8 @@ private:
     if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
       if (!branch->isConditional())
         return out;
+      if (branch->getSuccessor(0) == branch->getSuccessor(1))
+        return branch->getSuccessor(0) == t.target ? out : bottomState();
       if (branch->getSuccessor(0) == t.target)
         return refineForCondition(std::move(out), branch->getCondition(), true);
       if (branch->getSuccessor(1) == t.target)

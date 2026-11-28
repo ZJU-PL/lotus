@@ -195,7 +195,7 @@ private:
       if (!loopSummarizer_) {
         throw std::logic_error("DagInterpreter missing loop summarizer");
       }
-      return loopSummarizer_->summarize(*star, input);
+      return loopSummarizer_->summarize(*star, node.getSubDag().get(), input);
     }
     throw std::logic_error("Unexpected node content in RegexDag");
   }

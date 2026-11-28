@@ -20,10 +20,13 @@
 #include "Utils/Algorithms/PathExpressions/Regex.h"
 
 #include <algorithm>
+#include <memory>
 #include <vector>
 
 namespace lotus {
 namespace sifa {
+
+template <typename L> class RegexDag;
 
 template <typename L> class RegexDagNode final {
 public:
@@ -33,6 +36,13 @@ public:
   explicit RegexDagNode(RegexRef content) : content_(std::move(content)) {}
 
   const RegexRef &getContent() const { return content_; }
+
+  void setSubDag(std::shared_ptr<const RegexDag<L>> subDag) {
+    subDag_ = std::move(subDag);
+  }
+  const std::shared_ptr<const RegexDag<L>> &getSubDag() const {
+    return subDag_;
+  }
 
   bool isEpsilon() const { return content_ && content_->isEpsilon(); }
 
@@ -130,6 +140,7 @@ private:
   }
 
   RegexRef content_;
+  std::shared_ptr<const RegexDag<L>> subDag_;
   std::vector<RegexDagNode<L> *> outgoing_;
   std::vector<RegexDagNode<L> *> incoming_;
 };

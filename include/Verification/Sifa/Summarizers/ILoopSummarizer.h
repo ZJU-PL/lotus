@@ -15,11 +15,20 @@
 namespace lotus {
 namespace sifa {
 
+template <typename L> class RegexDag;
+
 template <typename L, typename StateT> class ILoopSummarizer {
 public:
   virtual ~ILoopSummarizer() = default;
   virtual StateT summarize(const lotus::pathexpressions::Star<L> &star,
                            const StateT &input) = 0;
+
+  virtual StateT summarize(const lotus::pathexpressions::Star<L> &star,
+                           const RegexDag<L> *prebuiltDag,
+                           const StateT &input) {
+    (void)prebuiltDag;
+    return summarize(star, input);
+  }
 };
 
 } // namespace sifa

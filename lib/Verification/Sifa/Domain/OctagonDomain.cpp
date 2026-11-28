@@ -19,6 +19,7 @@
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/RegionMemory.h"
 
+#include <algorithm>
 #include <limits>
 #include <unordered_map>
 
@@ -31,27 +32,46 @@ bool isFunctionLocalValue(const llvm::Function *F, const llvm::Value *v);
 
 struct WorkingOctagon {
   bool isBottom = false;
+  bool isClosed = false;
   std::unordered_map<const llvm::Value *, std::size_t> varToIndex;
   OctagonMatrix matrix;
   std::unordered_map<const llvm::Value *, Interval> memory;
 
   explicit WorkingOctagon(const OctagonState &s)
-      : isBottom(s.isBottom() || s.hasNegativeSelfLoop()),
-        varToIndex(s.varToIndex()), matrix(s.matrix()), memory(s.memory()) {}
+      : isBottom(s.isBottom() || s.hasNegativeSelfLoop()), isClosed(!isBottom),
+        varToIndex(s.varToIndex()),
+        matrix(isBottom ? OctagonMatrix() : s.closedMatrix()),
+        memory(s.memory()) {}
+
+  void ensureClosed() {
+    if (isBottom || isClosed)
+      return;
+    if (matrix.dim() == 0) {
+      isClosed = true;
+      return;
+    }
+    if (!matrix.hasAnyNegativeEntry()) {
+      matrix.strongClosureInPlace();
+      isClosed = true;
+      return;
+    }
+    matrix.strongClosureInPlace();
+    isClosed = true;
+    if (matrix.hasNegativeSelfLoop())
+      isBottom = true;
+  }
 
   OctagonState toState(bool closeAndCheck = true) && {
     if (isBottom)
       return OctagonState(true);
     if (closeAndCheck) {
-      OctagonMatrix closed = matrix.strongClosure();
-      if (closed.hasNegativeSelfLoop())
+      ensureClosed();
+      if (isBottom)
         return OctagonState(true);
-      OctagonState out(std::move(varToIndex), std::move(closed), false);
-      for (const auto &kv : memory)
-        out.setMemory(kv.first, kv.second);
-      return out;
     }
-    OctagonState out(std::move(varToIndex), std::move(matrix), false);
+    OctagonState out(std::move(varToIndex), std::move(matrix), false,
+                     isClosed);
+    out.compactUnconstrainedVars();
     for (const auto &kv : memory)
       out.setMemory(kv.first, kv.second);
     return out;
@@ -66,16 +86,7 @@ std::optional<std::size_t> ensureVar(WorkingOctagon &w, const llvm::Value *v) {
     return it->second;
   const std::size_t n = w.varToIndex.size();
   w.varToIndex[v] = n;
-  OctagonMatrix next(n + 1);
-  const std::size_t oldDim = w.matrix.dim();
-  for (std::size_t i = 0; i < oldDim; ++i) {
-    for (std::size_t j = 0; j < oldDim; ++j) {
-      auto c = w.matrix.get(i, j);
-      if (c)
-        next.set(i, j, *c);
-    }
-  }
-  w.matrix = std::move(next);
+  w.matrix.appendVarInPlace();
   return n;
 }
 
@@ -123,8 +134,7 @@ Interval intervalForValue(const OctagonState &s, const llvm::Value *v) {
   return intervalForClosedVar(closed, it->second);
 }
 
-Interval intervalForWorkingValue(const WorkingOctagon &w,
-                                 const llvm::Value *v) {
+Interval intervalForWorkingValue(WorkingOctagon &w, const llvm::Value *v) {
   if (!v)
     return Interval::top();
   if (const auto constant = getConstant(v))
@@ -134,10 +144,10 @@ Interval intervalForWorkingValue(const WorkingOctagon &w,
   auto idx = getVarIndex(w, v);
   if (!idx)
     return Interval::top();
-  const OctagonMatrix closed = w.matrix.strongClosure();
-  if (closed.hasNegativeSelfLoop())
+  w.ensureClosed();
+  if (w.isBottom)
     return Interval::bottom();
-  return intervalForClosedVar(closed, *idx);
+  return intervalForClosedVar(w.matrix, *idx);
 }
 
 /// Difference constraint v_lhs - v_rhs <= bound in DBM form:
@@ -193,6 +203,7 @@ void assignWorkingCopy(WorkingOctagon &w, const llvm::Value *res,
     return;
   setDifferenceMin(w.matrix, *ri, *si, 0);
   setDifferenceMin(w.matrix, *si, *ri, 0);
+  w.isClosed = false;
 }
 
 void assignWorkingAffine(WorkingOctagon &w, const llvm::Value *res,
@@ -224,6 +235,7 @@ void assignWorkingAffine(WorkingOctagon &w, const llvm::Value *res,
     return;
   setDifferenceMin(w.matrix, *ri, *si, k);
   setDifferenceMin(w.matrix, *si, *ri, negK);
+  w.isClosed = false;
 }
 
 void assignWorkingInterval(WorkingOctagon &w, const llvm::Value *res,
@@ -274,14 +286,18 @@ void tightenWorkingInterval(WorkingOctagon &w, const llvm::Value *value,
   std::size_t r = *ri;
   if (interval.hi) {
     int64_t twoHi;
-    if (!__builtin_mul_overflow(*interval.hi, int64_t{2}, &twoHi))
+    if (!__builtin_mul_overflow(*interval.hi, int64_t{2}, &twoHi)) {
       w.matrix.setMin(2 * r + 1, 2 * r, twoHi);
+      w.isClosed = false;
+    }
   }
   if (interval.lo) {
     int64_t twoLo, negTwoLo;
     if (!__builtin_mul_overflow(*interval.lo, int64_t{2}, &twoLo) &&
-        !__builtin_sub_overflow(int64_t{0}, twoLo, &negTwoLo))
+        !__builtin_sub_overflow(int64_t{0}, twoLo, &negTwoLo)) {
       w.matrix.setMin(2 * r, 2 * r + 1, negTwoLo);
+      w.isClosed = false;
+    }
   }
 }
 
@@ -327,11 +343,9 @@ const llvm::Value *incomingValueForPredecessor(const llvm::PHINode &phi,
   return phi.getIncomingValue(static_cast<unsigned>(index));
 }
 
-OctagonState applyIncomingPhis(const Transition &t, OctagonState out) {
-  if (out.isBottom() || out.hasNegativeSelfLoop())
-    return OctagonState(true);
-  if (!t.source || !t.target || !t.landsAtBlockEntry())
-    return out;
+void applyIncomingPhisInto(const Transition &t, WorkingOctagon &w) {
+  if (w.isBottom || !t.source || !t.target || !t.landsAtBlockEntry())
+    return;
 
   struct PhiUpdate {
     const llvm::PHINode *phi;
@@ -345,18 +359,19 @@ OctagonState applyIncomingPhis(const Transition &t, OctagonState out) {
     if (!phi)
       break;
     const llvm::Value *incoming = incomingValueForPredecessor(*phi, t.source);
-    const Interval incomingInterval = intervalForValue(out, incoming);
-    if (incomingInterval.isBottom())
-      return OctagonState(true);
+    const Interval incomingInterval = intervalForWorkingValue(w, incoming);
+    if (incomingInterval.isBottom() || w.isBottom) {
+      w.isBottom = true;
+      return;
+    }
     updates.push_back(PhiUpdate{
         phi, incoming, incomingInterval,
         incoming && !llvm::isa<llvm::Constant>(incoming) &&
-            out.varToIndex().count(incoming) > 0});
+            w.varToIndex.count(incoming) > 0});
   }
   if (updates.empty())
-    return out;
+    return;
 
-  WorkingOctagon w(out);
   for (const auto &upd : updates) {
     if (!upd.interval.isTop()) {
       assignWorkingInterval(w, upd.phi, upd.interval);
@@ -366,9 +381,8 @@ OctagonState applyIncomingPhis(const Transition &t, OctagonState out) {
       havocWorkingVar(w, upd.phi);
     }
     if (w.isBottom)
-      return OctagonState(true);
+      return;
   }
-  return std::move(w).toState(/*closeAndCheck=*/true);
 }
 
 bool evaluatePredicate(llvm::CmpInst::Predicate predicate, int64_t lhs,
@@ -399,35 +413,26 @@ bool evaluatePredicate(llvm::CmpInst::Predicate predicate, int64_t lhs,
   }
 }
 
-OctagonState addDifferenceConstraint(const OctagonState &s,
-                                     const llvm::Value *lhs,
-                                     const llvm::Value *rhs, int64_t bound) {
-  WorkingOctagon w(s);
+void addDifferenceConstraintInto(WorkingOctagon &w, const llvm::Value *lhs,
+                                 const llvm::Value *rhs, int64_t bound) {
   auto lhsIndex = ensureVar(w, lhs);
   auto rhsIndex = ensureVar(w, rhs);
   if (!lhsIndex || !rhsIndex)
-    return s;
+    return;
   setDifferenceMin(w.matrix, *lhsIndex, *rhsIndex, bound);
-  return std::move(w).toState(/*closeAndCheck=*/true);
+  w.isClosed = false;
 }
 
-OctagonState constrainToInterval(OctagonState state, const llvm::Value *value,
-                                 const Interval &interval) {
-  if (!value || llvm::isa<llvm::Constant>(value))
-    return state;
-  WorkingOctagon w(state);
-  tightenWorkingInterval(w, value, interval);
-  return std::move(w).toState(/*closeAndCheck=*/true);
-}
-
-OctagonState refineForPredicate(OctagonState out, const llvm::ICmpInst &cmp,
-                                bool truthy) {
+void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
+                            bool truthy) {
   const llvm::Value *lhsValue = cmp.getOperand(0);
   const llvm::Value *rhsValue = cmp.getOperand(1);
-  const Interval lhs = intervalForValue(out, lhsValue);
-  const Interval rhs = intervalForValue(out, rhsValue);
-  if (lhs.isBottom() || rhs.isBottom())
-    return OctagonState(true);
+  const Interval lhs = intervalForWorkingValue(w, lhsValue);
+  const Interval rhs = intervalForWorkingValue(w, rhsValue);
+  if (lhs.isBottom() || rhs.isBottom() || w.isBottom) {
+    w.isBottom = true;
+    return;
+  }
 
   llvm::CmpInst::Predicate predicate = cmp.getPredicate();
   if (!truthy)
@@ -435,157 +440,205 @@ OctagonState refineForPredicate(OctagonState out, const llvm::ICmpInst &cmp,
   if (llvm::CmpInst::isUnsigned(predicate) &&
       ((!lhs.lo.has_value() || *lhs.lo < 0) ||
        (!rhs.lo.has_value() || *rhs.lo < 0))) {
-    return out;
+    return;
   }
 
   if (lhs.isPoint() && rhs.isPoint()) {
-    return evaluatePredicate(predicate, *lhs.lo, *rhs.lo) ? out
-                                                          : OctagonState(true);
+    if (!evaluatePredicate(predicate, *lhs.lo, *rhs.lo))
+      w.isBottom = true;
+    return;
   }
 
   switch (predicate) {
   case llvm::CmpInst::ICMP_EQ:
-    if (const auto c = getConstant(lhsValue))
-      return constrainToInterval(std::move(out), rhsValue, Interval::point(*c));
-    if (const auto c = getConstant(rhsValue))
-      return constrainToInterval(std::move(out), lhsValue, Interval::point(*c));
+    if (const auto c = getConstant(lhsValue)) {
+      tightenWorkingInterval(w, rhsValue, Interval::point(*c));
+      return;
+    }
+    if (const auto c = getConstant(rhsValue)) {
+      tightenWorkingInterval(w, lhsValue, Interval::point(*c));
+      return;
+    }
     {
-      WorkingOctagon w(out);
       auto l = ensureVar(w, lhsValue);
       auto r = ensureVar(w, rhsValue);
       if (l && r) {
         setDifferenceMin(w.matrix, *l, *r, 0);
         setDifferenceMin(w.matrix, *r, *l, 0);
+        w.isClosed = false;
       }
-      return std::move(w).toState(/*closeAndCheck=*/true);
+      return;
     }
   case llvm::CmpInst::ICMP_NE:
     if (lhs.isPoint() && rhs.isPoint() && lhs.lo == rhs.lo)
-      return OctagonState(true);
-    return out;
+      w.isBottom = true;
+    return;
   case llvm::CmpInst::ICMP_SLT:
   case llvm::CmpInst::ICMP_ULT:
     if (const auto c = getConstant(rhsValue)) {
-      if (*c == std::numeric_limits<int64_t>::min())
-        return OctagonState(true);
-      return constrainToInterval(std::move(out), lhsValue,
-                                 Interval{std::nullopt, *c - 1, false});
+      if (*c == std::numeric_limits<int64_t>::min()) {
+        w.isBottom = true;
+        return;
+      }
+      tightenWorkingInterval(w, lhsValue,
+                             Interval{std::nullopt, *c - 1, false});
+      return;
     }
     if (const auto c = getConstant(lhsValue)) {
-      if (*c == std::numeric_limits<int64_t>::max())
-        return OctagonState(true);
-      return constrainToInterval(std::move(out), rhsValue,
-                                 Interval{*c + 1, std::nullopt, false});
+      if (*c == std::numeric_limits<int64_t>::max()) {
+        w.isBottom = true;
+        return;
+      }
+      tightenWorkingInterval(w, rhsValue,
+                             Interval{*c + 1, std::nullopt, false});
+      return;
     }
-    return addDifferenceConstraint(std::move(out), lhsValue, rhsValue, -1);
+    addDifferenceConstraintInto(w, lhsValue, rhsValue, -1);
+    return;
   case llvm::CmpInst::ICMP_SLE:
   case llvm::CmpInst::ICMP_ULE:
-    if (const auto c = getConstant(rhsValue))
-      return constrainToInterval(std::move(out), lhsValue,
-                                 Interval{std::nullopt, *c, false});
-    if (const auto c = getConstant(lhsValue))
-      return constrainToInterval(std::move(out), rhsValue,
-                                 Interval{*c, std::nullopt, false});
-    return addDifferenceConstraint(std::move(out), lhsValue, rhsValue, 0);
+    if (const auto c = getConstant(rhsValue)) {
+      tightenWorkingInterval(w, lhsValue, Interval{std::nullopt, *c, false});
+      return;
+    }
+    if (const auto c = getConstant(lhsValue)) {
+      tightenWorkingInterval(w, rhsValue, Interval{*c, std::nullopt, false});
+      return;
+    }
+    addDifferenceConstraintInto(w, lhsValue, rhsValue, 0);
+    return;
   case llvm::CmpInst::ICMP_SGT:
   case llvm::CmpInst::ICMP_UGT:
     if (const auto c = getConstant(rhsValue)) {
-      if (*c == std::numeric_limits<int64_t>::max())
-        return OctagonState(true);
-      return constrainToInterval(std::move(out), lhsValue,
-                                 Interval{*c + 1, std::nullopt, false});
+      if (*c == std::numeric_limits<int64_t>::max()) {
+        w.isBottom = true;
+        return;
+      }
+      tightenWorkingInterval(w, lhsValue,
+                             Interval{*c + 1, std::nullopt, false});
+      return;
     }
     if (const auto c = getConstant(lhsValue)) {
-      if (*c == std::numeric_limits<int64_t>::min())
-        return OctagonState(true);
-      return constrainToInterval(std::move(out), rhsValue,
-                                 Interval{std::nullopt, *c - 1, false});
+      if (*c == std::numeric_limits<int64_t>::min()) {
+        w.isBottom = true;
+        return;
+      }
+      tightenWorkingInterval(w, rhsValue,
+                             Interval{std::nullopt, *c - 1, false});
+      return;
     }
-    return addDifferenceConstraint(std::move(out), rhsValue, lhsValue, -1);
+    addDifferenceConstraintInto(w, rhsValue, lhsValue, -1);
+    return;
   case llvm::CmpInst::ICMP_SGE:
   case llvm::CmpInst::ICMP_UGE:
-    if (const auto c = getConstant(rhsValue))
-      return constrainToInterval(std::move(out), lhsValue,
-                                 Interval{*c, std::nullopt, false});
-    if (const auto c = getConstant(lhsValue))
-      return constrainToInterval(std::move(out), rhsValue,
-                                 Interval{std::nullopt, *c, false});
-    return addDifferenceConstraint(std::move(out), rhsValue, lhsValue, 0);
+    if (const auto c = getConstant(rhsValue)) {
+      tightenWorkingInterval(w, lhsValue, Interval{*c, std::nullopt, false});
+      return;
+    }
+    if (const auto c = getConstant(lhsValue)) {
+      tightenWorkingInterval(w, rhsValue, Interval{std::nullopt, *c, false});
+      return;
+    }
+    addDifferenceConstraintInto(w, rhsValue, lhsValue, 0);
+    return;
   default:
-    return out;
+    return;
   }
 }
 
-OctagonState refineForCondition(OctagonState out, const llvm::Value *condition,
-                                bool truthy) {
-  if (out.isBottom() || !condition)
-    return out;
-  if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(condition))
-    return (!constant->isZero() == truthy) ? out : OctagonState(true);
-  if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition))
-    return refineForPredicate(std::move(out), *cmp, truthy);
-  return constrainToInterval(std::move(out), condition,
-                             Interval::point(truthy ? 1 : 0));
+void refineForConditionInto(WorkingOctagon &w, const llvm::Value *condition,
+                            bool truthy) {
+  if (w.isBottom || !condition)
+    return;
+  if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
+    if ((!constant->isZero()) != truthy)
+      w.isBottom = true;
+    return;
+  }
+  if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+    refineForPredicateInto(w, *cmp, truthy);
+    return;
+  }
+  tightenWorkingInterval(w, condition, Interval::point(truthy ? 1 : 0));
 }
 
-OctagonState refineForSwitch(const Transition &t, OctagonState out,
-                             const llvm::SwitchInst &switchInst) {
-  const Interval condition = intervalForValue(out, switchInst.getCondition());
+void refineForSwitchInto(const Transition &t, WorkingOctagon &w,
+                         const llvm::SwitchInst &switchInst) {
+  const Interval condition =
+      intervalForWorkingValue(w, switchInst.getCondition());
+  if (w.isBottom)
+    return;
   const llvm::BasicBlock *target = t.target;
   if (!target)
-    return out;
+    return;
 
-  std::optional<int64_t> matchedCase;
+  if (switchInst.getDefaultDest() == target) {
+    if (condition.isPoint() && condition.lo.has_value()) {
+      for (const auto &caseHandle : switchInst.cases()) {
+        if (caseHandle.getCaseSuccessor() == target)
+          continue;
+        if (caseHandle.getCaseValue()->getBitWidth() > 64)
+          continue;
+        if (*condition.lo == caseHandle.getCaseValue()->getSExtValue()) {
+          w.isBottom = true;
+          return;
+        }
+      }
+    }
+    return;
+  }
+
+  Interval hull = Interval::bottom();
   bool targetIsCase = false;
+  bool hasPointMatch = false;
   for (const auto &caseHandle : switchInst.cases()) {
     if (caseHandle.getCaseSuccessor() != target)
       continue;
     targetIsCase = true;
     if (caseHandle.getCaseValue()->getBitWidth() > 64)
-      return out;
-    matchedCase = caseHandle.getCaseValue()->getSExtValue();
-    break;
+      return;
+    const int64_t val = caseHandle.getCaseValue()->getSExtValue();
+    hull = hull.join(Interval::point(val));
+    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == val)
+      hasPointMatch = true;
   }
 
-  if (targetIsCase) {
-    if (!matchedCase.has_value())
-      return out;
-    if (condition.isPoint() && condition.lo.has_value() &&
-        *condition.lo != *matchedCase)
-      return OctagonState(true);
-    return constrainToInterval(std::move(out), switchInst.getCondition(),
-                               Interval::point(*matchedCase));
+  if (!targetIsCase)
+    return;
+  if (condition.isPoint() && condition.lo.has_value() && !hasPointMatch) {
+    w.isBottom = true;
+    return;
   }
-
-  if (switchInst.getDefaultDest() != target)
-    return out;
-  if (condition.isPoint() && condition.lo.has_value()) {
-    for (const auto &caseHandle : switchInst.cases()) {
-      if (caseHandle.getCaseValue()->getBitWidth() > 64)
-        continue;
-      if (*condition.lo == caseHandle.getCaseValue()->getSExtValue())
-        return OctagonState(true);
-    }
+  const Interval refined = condition.intersect(hull);
+  if (refined.isBottom()) {
+    w.isBottom = true;
+    return;
   }
-  return out;
+  tightenWorkingInterval(w, switchInst.getCondition(), refined);
 }
 
-OctagonState refineForTakenEdge(const Transition &t, OctagonState out) {
-  if (out.isBottom() || !t.source)
-    return out;
+void refineForTakenEdgeInto(const Transition &t, WorkingOctagon &w) {
+  if (w.isBottom || !t.source)
+    return;
   const llvm::Instruction *terminator = t.source->getTerminator();
   if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
     if (!branch->isConditional())
-      return out;
+      return;
+    if (branch->getSuccessor(0) == branch->getSuccessor(1)) {
+      if (branch->getSuccessor(0) != t.target)
+        w.isBottom = true;
+      return;
+    }
     if (branch->getSuccessor(0) == t.target)
-      return refineForCondition(std::move(out), branch->getCondition(), true);
-    if (branch->getSuccessor(1) == t.target)
-      return refineForCondition(std::move(out), branch->getCondition(), false);
-    return OctagonState(true);
+      refineForConditionInto(w, branch->getCondition(), true);
+    else if (branch->getSuccessor(1) == t.target)
+      refineForConditionInto(w, branch->getCondition(), false);
+    else
+      w.isBottom = true;
+    return;
   }
   if (const auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(terminator))
-    return refineForSwitch(t, std::move(out), *switchInst);
-  return out;
+    refineForSwitchInto(t, w, *switchInst);
 }
 
 OctagonState projectCallState(const Transition &t,
@@ -660,15 +713,13 @@ OctagonState OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb,
   return applyBlockTransfer(bb, in, nullptr, nullptr);
 }
 
-OctagonState
-OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb, const OctagonState &in,
-                                  const llvm::Instruction *segmentStart,
-                                  const llvm::Instruction *stopBefore) const {
-  if (in.isBottom() || in.hasNegativeSelfLoop())
-    return OctagonState(true);
-  WorkingOctagon out(in);
+void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
+                            const llvm::Instruction *segmentStart,
+                            const llvm::Instruction *stopBefore,
+                            lotus::AliasAnalysisWrapper *AA) {
+  if (out.isBottom)
+    return;
 
-  lotus::AliasAnalysisWrapper *AA = getAliasAnalysis();
   std::vector<const llvm::Value *> regions;
   std::vector<const llvm::Value *> resolved;
   if (AA)
@@ -717,7 +768,7 @@ OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb, const OctagonState &in,
         loadVal = Interval::top();
       assignWorkingInterval(out, res, loadVal);
       if (out.isBottom)
-        return OctagonState(true);
+        return;
       continue;
     }
     if (AA && llvm::isa<llvm::GetElementPtrInst>(&I)) {
@@ -825,8 +876,10 @@ OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb, const OctagonState &in,
       if (w < 64) {
         const int64_t maxVal = static_cast<int64_t>((uint64_t{1} << w) - 1);
         const Interval iv = intervalForWorkingValue(out, op0);
-        if (iv.isBottom())
-          return OctagonState(true);
+        if (iv.isBottom() || out.isBottom) {
+          out.isBottom = true;
+          return;
+        }
         if (iv.lo && iv.hi && *iv.lo >= 0 && *iv.hi <= maxVal) {
           assignWorkingCopy(out, res, op0);
         } else {
@@ -859,8 +912,10 @@ OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb, const OctagonState &in,
       if (wIn < 64) {
         const int64_t maxIn = static_cast<int64_t>((uint64_t{1} << wIn) - 1);
         const Interval iv = intervalForWorkingValue(out, op0);
-        if (iv.isBottom())
-          return OctagonState(true);
+        if (iv.isBottom() || out.isBottom) {
+          out.isBottom = true;
+          return;
+        }
         if (iv.lo && *iv.lo >= 0 && (!iv.hi || *iv.hi <= maxIn)) {
           assignWorkingCopy(out, res, op0);
         } else {
@@ -891,6 +946,34 @@ OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb, const OctagonState &in,
       break;
     }
   }
+}
+
+void applyBlockWiseHavocInto(WorkingOctagon &out, llvm::BasicBlock *bb,
+                             const llvm::Instruction *segmentStart,
+                             const llvm::Instruction *stopBefore) {
+  if (out.isBottom)
+    return;
+  for (llvm::BasicBlock::const_iterator it = segmentBegin(bb, segmentStart),
+                                        end = bb->end();
+       it != end; ++it) {
+    const llvm::Instruction &I = *it;
+    if (&I == stopBefore || I.isTerminator())
+      break;
+    if (I.getType()->isVoidTy())
+      continue;
+    if (I.getType()->isIntegerTy() || I.getType()->isPointerTy())
+      havocWorkingVar(out, &I);
+  }
+}
+
+OctagonState
+OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb, const OctagonState &in,
+                                  const llvm::Instruction *segmentStart,
+                                  const llvm::Instruction *stopBefore) const {
+  if (in.isBottom() || in.hasNegativeSelfLoop())
+    return OctagonState(true);
+  WorkingOctagon out(in);
+  applyBlockTransferInto(out, bb, segmentStart, stopBefore, getAliasAnalysis());
   return std::move(out).toState(/*closeAndCheck=*/true);
 }
 
@@ -906,17 +989,7 @@ OctagonDomain::applyBlockWiseHavoc(llvm::BasicBlock *bb, const OctagonState &in,
   if (in.isBottom() || in.hasNegativeSelfLoop())
     return OctagonState(true);
   WorkingOctagon out(in);
-  for (llvm::BasicBlock::const_iterator it = segmentBegin(bb, segmentStart),
-                                        end = bb->end();
-       it != end; ++it) {
-    const llvm::Instruction &I = *it;
-    if (&I == stopBefore || I.isTerminator())
-      break;
-    if (I.getType()->isVoidTy())
-      continue;
-    if (I.getType()->isIntegerTy() || I.getType()->isPointerTy())
-      havocWorkingVar(out, &I);
-  }
+  applyBlockWiseHavocInto(out, bb, segmentStart, stopBefore);
   return std::move(out).toState(/*closeAndCheck=*/false);
 }
 
@@ -932,12 +1005,15 @@ OctagonState OctagonDomain::post(const Transition &t,
     return in;
   if (t.kind != TransitionKind::Edge || !t.source)
     return in;
-  OctagonState out =
-      blockTransferPolicy_ && blockTransferPolicy_->useBlockWise(t.source)
-          ? applyBlockWiseHavoc(t.source, in, t.segmentStart, t.stopBefore)
-          : applyBlockTransfer(t.source, in, t.segmentStart, t.stopBefore);
-  out = refineForTakenEdge(t, std::move(out));
-  return applyIncomingPhis(t, std::move(out));
+  WorkingOctagon out(in);
+  if (blockTransferPolicy_ && blockTransferPolicy_->useBlockWise(t.source))
+    applyBlockWiseHavocInto(out, t.source, t.segmentStart, t.stopBefore);
+  else
+    applyBlockTransferInto(out, t.source, t.segmentStart, t.stopBefore,
+                           getAliasAnalysis());
+  refineForTakenEdgeInto(t, out);
+  applyIncomingPhisInto(t, out);
+  return std::move(out).toState(/*closeAndCheck=*/true);
 }
 
 OctagonState OctagonDomain::postCall(const Transition &t,

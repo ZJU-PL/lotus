@@ -79,7 +79,7 @@ z3::expr ModuleContext::substituteReturn(z3::expr formula, ValueMapping vmap,
       ret_expr = ConcreteState::Value(Z3Context_.get(),
                                       as_const->getZExtValue(), bits);
     } else if (as_rv != nullptr) {
-      ret_expr = vmap[*as_rv];
+      ret_expr = vmap.getFullRepresentation(*as_rv);
     } else {
       return formula;
     }
@@ -137,80 +137,136 @@ z3::expr ModuleContext::formulaFor(llvm::Function *function) const {
   if (cached != FormulaCache_.end())
     return cached->second;
 
-  // avoid infinite recursion if we're already generating a formula for this
-  // function
-  if (RecurFuncs_.find(function) != RecurFuncs_.end()) {
-    CycleHit_ = true;
+  // Avoid infinite recursion if we're already generating a formula for this
+  // function.
+  if (RecurFuncs_.find(function) != RecurFuncs_.end())
     return Z3Context_->bool_val(true);
+
+  if (function->begin() == function->end()) {
+    z3::expr result = formulaForBuiltin(function);
+    FormulaCache_.emplace(function, result);
+    return result;
   }
 
-  const bool savedCycle = CycleHit_;
-  CycleHit_ = false;
-  RecurFuncs_.insert(function);
-  z3::expr result = Z3Context_->bool_val(true);
+  if (!recursive) {
+    z3::expr result = Z3Context_->bool_val(true);
+    FormulaCache_.emplace(function, result);
+    return result;
+  }
 
-  if (function->begin() == function->end())
-    result = formulaForBuiltin(function);
-  else if (recursive) {
-    VOutBlock vb("Recursively analyzing callee");
+  bool hasReturn = false;
+  for (const auto &bb : *function) {
+    if (llvm::isa<llvm::ReturnInst>(bb.getTerminator())) {
+      hasReturn = true;
+      break;
+    }
+  }
+  if (!hasReturn) {
+    z3::expr result = Z3Context_->bool_val(false);
+    FormulaCache_.emplace(function, result);
+    return result;
+  }
+
+  const int maxSummaryBlocks =
+      Config_.get<int>("ModuleContext", "MaxSummaryBlocks", 64);
+  if (maxSummaryBlocks > 0 &&
+      static_cast<int>(function->size()) > maxSummaryBlocks) {
+    z3::expr result = Z3Context_->bool_val(true);
+    FormulaCache_.emplace(function, result);
+    return result;
+  }
+
+  const int maxDepth = Config_.get<int>("ModuleContext", "MaxRecursionDepth", 2);
+  if (maxDepth >= 0 && RecurDepth_ >= maxDepth)
+    return Z3Context_->bool_val(true);
+
+  struct DepthGuard {
+    int &depth;
+    std::set<llvm::Function *> &recur;
+    llvm::Function *fn;
+    DepthGuard(int &d, std::set<llvm::Function *> &r, llvm::Function *f)
+        : depth(d), recur(r), fn(f) {
+      ++depth;
+      recur.insert(fn);
+    }
+    ~DepthGuard() {
+      recur.erase(fn);
+      --depth;
+    }
+  } guard(RecurDepth_, RecurFuncs_, function);
+
+  VOutBlock vb(VerboseEnable ? "Recursively analyzing callee" : std::string());
+  if (VerboseEnable)
     vout << "Function name: " << function->getName().str() << '\n';
 
-    FunctionContext fctx(function, this);
-    auto fragment_decomp = FragmentDecomposition::For(fctx);
-    DomainConstructor domain(fctx.getConfig());
-    auto analyzer = Analyzer::New(fctx, fragment_decomp, domain);
+  auto summaryCfg = Config_.clone();
+  const int summaryWidenDelay =
+      Config_.get<int>("ModuleContext", "SummaryWideningDelay", 4);
+  const int curWidenDelay = summaryCfg.get<int>("Analyzer", "WideningDelay", 20);
+  if (summaryWidenDelay >= 0 && curWidenDelay > summaryWidenDelay)
+    summaryCfg.set("Analyzer", "WideningDelay", summaryWidenDelay);
+  const int curWidenFreq =
+      summaryCfg.get<int>("Analyzer", "WideningFrequency", 10);
+  if (curWidenFreq > 2)
+    summaryCfg.set("Analyzer", "WideningFrequency", 2);
+
+  FunctionContext fctx(function, this, summaryCfg);
+  auto fragment_decomp = FragmentDecomposition::For(fctx);
+  DomainConstructor domain(fctx.getConfig());
+  auto analyzer = Analyzer::New(fctx, fragment_decomp, domain);
+  if (VerboseEnable)
     vout << "Fragment decomposition: " << fragment_decomp << '\n';
-    auto symbs = getSharedSymbols(&fctx);
+  auto symbs = getSharedSymbols(&fctx);
 
-    // `result` will be a disjunction of formulas for different exit BBs
-    // and fragments
-    result = Z3Context_->bool_val(false);
+  // `result` will be a disjunction of formulas for different exit BBs
+  // and fragments
+  z3::expr result = Z3Context_->bool_val(false);
 
-    for (auto &bb : *function) {
-      auto *ret = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
-      if (ret == nullptr)
+  for (auto &bb : *function) {
+    auto *ret = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
+    if (ret == nullptr)
+      continue;
+
+    std::vector<const AbstractValue *> sub_comp;
+    analyzer->after(&bb)->gatherFlattenedSubcomponents(&sub_comp);
+
+    for (auto &frag : fragment_decomp) {
+      if (frag.locations().find(&bb) == frag.locations().end())
         continue;
 
-      std::vector<const AbstractValue *> sub_comp;
-      analyzer->after(&bb)->gatherFlattenedSubcomponents(&sub_comp);
+      auto vmap = ValueMapping::before(fctx, frag, ret);
 
-      for (auto &frag : fragment_decomp) {
-        if (frag.locations().find(&bb) == frag.locations().end())
-          continue;
+      // `conj` is a conjunction of formulas for different
+      // subcomponents of `avalue`
+      z3::expr conj = Z3Context_->bool_val(true);
+      for (auto *avalue : sub_comp) {
+        auto formula = avalue->toFormula(vmap, getZ3());
+        formula = substituteReturn(formula, vmap, ret);
 
-        auto vmap = ValueMapping::before(fctx, frag, ret);
-
-        // `conj` is a conjunction of formulas for different
-        // subcomponents of `avalue`
-        z3::expr conj = Z3Context_->bool_val(true);
-        for (auto *avalue : sub_comp) {
-          auto formula = avalue->toFormula(vmap, getZ3());
-          formula = substituteReturn(formula, vmap, ret);
-
-          // skip if the expression contains disallowed symbols
-          bool is_allowed = true;
-          for (auto &x : expr_constants(formula)) {
-            if (symbs.find(x.decl().name()) == symbs.end()) {
-              is_allowed = false;
-              break;
-            }
+        // skip if the expression contains disallowed symbols
+        bool is_allowed = true;
+        for (auto &x : expr_constants(formula)) {
+          if (symbs.find(x.decl().name()) == symbs.end()) {
+            is_allowed = false;
+            break;
           }
-
-          if (is_allowed)
-            conj = conj && formula;
         }
 
-        result = result || conj;
+        if (is_allowed)
+          conj = conj && formula;
       }
-    }
 
-    vout << "Function summary: " << repr(result) << '\n';
+      result = result || conj;
+    }
   }
 
-  RecurFuncs_.erase(function);
-  if (!CycleHit_)
-    FormulaCache_.emplace(function, result);
-  CycleHit_ = CycleHit_ || savedCycle;
+  if (VerboseEnable)
+    vout << "Function summary: " << repr(result) << '\n';
+
+  // Even when a recursion back-edge was broken with `true`, the resulting
+  // summary is a sound over-approximation and safe to memoize so cyclic call
+  // graphs do not re-expand exponentially.
+  FormulaCache_.emplace(function, result);
   return result;
 }
 } // namespace symabs_ai

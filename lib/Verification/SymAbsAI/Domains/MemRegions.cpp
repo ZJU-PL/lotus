@@ -5,6 +5,7 @@
 #include "Verification/SymAbsAI/Core/Foundation/MemoryModel.h"
 #include "Verification/SymAbsAI/Core/Foundation/ParamStrategy.h"
 
+#include <limits>
 #include <stdexcept>
 #include <string>
 // #include "Verification/SymAbsAI/Domains/Combinators.h"
@@ -29,8 +30,17 @@ unique_ptr<AbstractValue> ForPointerSizePairs(const FunctionContext &fctx,
     if (!vars[i]->getType()->isPointerTy())
       continue;
     llvm::Type *pointee_type = vars[i]->getType()->getPointerElementType();
+    if (!pointee_type || !pointee_type->isSized())
+      continue;
 
-    int bytes = mctx.getDataLayout()->getTypeAllocSize(pointee_type);
+    const llvm::TypeSize allocTs =
+        mctx.getDataLayout()->getTypeAllocSize(pointee_type);
+    if (allocTs.isScalable())
+      continue;
+    const uint64_t allocSize = allocTs.getFixedSize();
+    if (allocSize > static_cast<uint64_t>(std::numeric_limits<int>::max()))
+      continue;
+    int bytes = static_cast<int>(allocSize);
     Expression byte_factor =
         ConcreteState::Value(&fctx.getZ3(), bytes, fctx.getPointerSize());
 
@@ -302,18 +312,25 @@ unique_ptr<AbstractValue> MemoryRegion::Create(const FunctionContext &fctx,
     temp->add(std::make_unique<ConstantRegion>(fctx, vars[i]));
 
     llvm::Type *pointee_type = vars[i]->getType()->getPointerElementType();
+    if (pointee_type && pointee_type->isSized()) {
+      const llvm::TypeSize allocTs =
+          mctx.getDataLayout()->getTypeAllocSize(pointee_type);
+      if (!allocTs.isScalable() &&
+          allocTs.getFixedSize() <=
+              static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        int bytes = static_cast<int>(allocTs.getFixedSize());
+        Expression byte_factor =
+            ConcreteState::Value(&fctx.getZ3(), bytes, fctx.getPointerSize());
 
-    int bytes = mctx.getDataLayout()->getTypeAllocSize(pointee_type);
-    Expression byte_factor =
-        ConcreteState::Value(&fctx.getZ3(), bytes, fctx.getPointerSize());
-
-    for (int j = 0; j < (int)vars.size(); j++) {
-      z3::sort sort = fctx.sortForType(vars[j]->getType());
-      if (!(sort.is_bv() && (int)sort.bv_size() == fctx.getPointerSize()))
-        continue;
-      Expression rhs = vars[j];
-      auto *ptr = new RestrictedVarRegion(fctx, vars[i], rhs, byte_factor);
-      temp->add(unique_ptr<AbstractValue>(ptr));
+        for (int j = 0; j < (int)vars.size(); j++) {
+          z3::sort sort = fctx.sortForType(vars[j]->getType());
+          if (!(sort.is_bv() && (int)sort.bv_size() == fctx.getPointerSize()))
+            continue;
+          Expression rhs = vars[j];
+          auto *ptr = new RestrictedVarRegion(fctx, vars[i], rhs, byte_factor);
+          temp->add(unique_ptr<AbstractValue>(ptr));
+        }
+      }
     }
     temp->finalize();
     result->add(unique_ptr<AbstractValue>(temp));

@@ -243,11 +243,13 @@ z3::expr BlockModel::make_nullptr() const {
   return MkPtr_(idx, block);
 }
 
-z3::expr BlockModel::get_ptr_value(z3::expr) const {
-  // This might cause non-termination issues, but shouldn't be used anyway.
-  // (However, it is used in the ConcreteState constructor.)
-  // TODO maybe return pointer index instead.
-  return makeDummyBVConst(Fctx_.getZ3(), Fctx_.getPointerSize());
+z3::expr BlockModel::get_ptr_value(z3::expr x) const {
+  // Derive the unconstrained BV symbol deterministically from the Z3 AST id
+  // rather than a monotonically increasing counter, avoiding unbounded symbol
+  // leaks into z3::context across solver iterations.
+  const unsigned astId = Z3_get_ast_id(Fctx_.getZ3(), x);
+  const std::string name = "__MM_Dummy_BV_Variable_" + std::to_string(astId);
+  return Fctx_.getZ3().bv_const(name.c_str(), Fctx_.getPointerSize());
 }
 
 z3::expr BlockModel::no_alias(z3::expr p, z3::expr q) const {

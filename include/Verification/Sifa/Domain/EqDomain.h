@@ -75,11 +75,22 @@ public:
       parent_[v] = v;
   }
 
-  /// Remove \p v from its equivalence class (making {v} a singleton) while
-  /// preserving equivalences among all other members and memory regions.
+  /// Remove \p v from its equivalence class while preserving equivalences among
+  /// all other members and memory regions. Singletons do not need an explicit
+  /// entry in `parent_` since find() already returns `v` for unseen keys.
   void isolate(const llvm::Value *v) {
     if (!v)
       return;
+    auto itV = parent_.find(v);
+    if (itV == parent_.end()) {
+      for (auto it = memory_.begin(); it != memory_.end();) {
+        if (it->second == v)
+          it = memory_.erase(it);
+        else
+          ++it;
+      }
+      return;
+    }
     const llvm::Value *oldRoot = find(v);
     for (auto &kv : parent_) {
       find(kv.first);
@@ -116,7 +127,7 @@ public:
           kv.second = oldRoot;
       }
     }
-    parent_[v] = v;
+    parent_.erase(v);
   }
 
   /// All keys (values that have been seen).
@@ -169,8 +180,8 @@ public:
       auto it = repByPair.find(key);
       if (it == repByPair.end()) {
         repByPair.emplace(key, v);
-        out.ensure(v);
       } else {
+        out.ensure(it->second);
         out.ensure(v);
         out.unite(v, it->second);
       }
@@ -184,7 +195,6 @@ public:
       if (repIt != repByPair.end()) {
         out.setMemory(kv.first, repIt->second);
       } else if (key.first == key.second && key.first) {
-        out.ensure(key.first);
         out.setMemory(kv.first, key.first);
       }
     }
@@ -427,6 +437,8 @@ private:
     if (!value)
       return;
     const llvm::Value *rep = in.find(value);
+    if (rep == value)
+      return;
     out.ensure(value);
     out.ensure(rep);
     out.unite(value, rep);
@@ -532,39 +544,43 @@ private:
     const llvm::ConstantInt *known =
         knownConstant(out, switchInst.getCondition());
 
-    std::optional<int64_t> matchedCase;
-    bool targetIsCase = false;
+    if (switchInst.getDefaultDest() == target) {
+      if (known && known->getBitWidth() <= 64) {
+        for (const auto &caseHandle : switchInst.cases()) {
+          if (caseHandle.getCaseSuccessor() == target)
+            continue;
+          if (caseHandle.getCaseValue()->getBitWidth() > 64)
+            continue;
+          if (known->getSExtValue() == caseHandle.getCaseValue()->getSExtValue())
+            return bottomState();
+        }
+      }
+      return out;
+    }
+
+    std::vector<int64_t> matchedCases;
     for (const auto &caseHandle : switchInst.cases()) {
       if (caseHandle.getCaseSuccessor() != target)
         continue;
-      targetIsCase = true;
       if (caseHandle.getCaseValue()->getBitWidth() > 64)
         return out;
-      matchedCase = caseHandle.getCaseValue()->getSExtValue();
-      break;
+      matchedCases.push_back(caseHandle.getCaseValue()->getSExtValue());
     }
 
-    if (targetIsCase) {
-      if (!matchedCase.has_value())
-        return out;
-      if (known && known->getSExtValue() != *matchedCase)
+    if (matchedCases.empty())
+      return out;
+    if (known && known->getBitWidth() <= 64) {
+      const int64_t kval = known->getSExtValue();
+      if (std::find(matchedCases.begin(), matchedCases.end(), kval) ==
+          matchedCases.end())
         return bottomState();
+      return out;
+    }
+    if (matchedCases.size() == 1) {
       out.ensure(switchInst.getCondition());
       out.unite(switchInst.getCondition(),
                 llvm::ConstantInt::get(switchInst.getCondition()->getType(),
-                                       *matchedCase, true));
-      return out;
-    }
-
-    if (switchInst.getDefaultDest() != target)
-      return out;
-    if (known && known->getBitWidth() <= 64) {
-      for (const auto &caseHandle : switchInst.cases()) {
-        if (caseHandle.getCaseValue()->getBitWidth() > 64)
-          continue;
-        if (known->getSExtValue() == caseHandle.getCaseValue()->getSExtValue())
-          return bottomState();
-      }
+                                       matchedCases.front(), true));
     }
     return out;
   }
@@ -576,6 +592,8 @@ private:
     if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
       if (!branch->isConditional())
         return out;
+      if (branch->getSuccessor(0) == branch->getSuccessor(1))
+        return branch->getSuccessor(0) == t.target ? out : bottomState();
       if (branch->getSuccessor(0) == t.target)
         return refineForCondition(std::move(out), branch->getCondition(), true);
       if (branch->getSuccessor(1) == t.target)
@@ -661,11 +679,11 @@ private:
     for (const auto &entry : phis)
       out.isolate(entry.first);
     for (const auto &kv : assignments) {
-      out.ensure(kv.first);
       if (!kv.second)
         continue;
       auto repIt = nonPhiRep.find(kv.second);
       if (repIt != nonPhiRep.end()) {
+        out.ensure(kv.first);
         out.ensure(repIt->second);
         out.unite(kv.first, repIt->second);
       } else {

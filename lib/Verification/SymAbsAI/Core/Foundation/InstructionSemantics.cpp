@@ -56,6 +56,15 @@ z3::expr getShrExactCondition(z3::context *const ctx, const z3::expr in0,
   // the shifted-out bits have to be all zeros
 }
 
+bool isRepresentableSortType(const symabs_ai::FunctionContext &fctx,
+                             llvm::Type *type) {
+  if (!type)
+    return false;
+  if (type->isIntegerTy() || type->isPointerTy())
+    return true;
+  return type->isFloatingPointTy() &&
+         fctx.getFloatingPointModel().supportsType(type);
+}
 } // namespace
 
 namespace symabs_ai {
@@ -101,14 +110,17 @@ bool InstructionSemantics::hasSupportedType(llvm::Value *val) {
  */
 bool InstructionSemantics::hasValidOperands(llvm::Instruction &instr) {
   if (!hasSupportedType(&instr)) {
-    vout << "Instruction " << repr(instr) << " has unsupported type." << '\n';
+    if (VerboseEnable)
+      vout << "Instruction " << repr(instr) << " has unsupported type." << '\n';
     return false;
   }
 
   for (auto &op : instr.operands()) {
     if (!hasSupportedType(op.get())) {
-      vout << "Instruction '" << repr(instr)
-           << "' uses arguments with unsupported type." << '\n';
+      if (VerboseEnable) {
+        vout << "Instruction '" << repr(instr)
+             << "' uses arguments with unsupported type." << '\n';
+      }
       return false;
     }
   }
@@ -667,21 +679,38 @@ z3::expr InstructionSemantics::allocationFormula(z3::expr size) {
 
 z3::expr InstructionSemantics::visitAlloca(llvm::AllocaInst &I) {
   llvm::Type *type = I.getAllocatedType();
+  llvm::Value *arraySizeVal = I.getArraySize();
+  if (!type || !type->isSized() || !arraySizeVal ||
+      !arraySizeVal->getType()->isIntegerTy()) {
+    return Z3Context_->bool_val(true);
+  }
 
   llvm::DataLayout *dl = FunctionContext_.getModuleContext().getDataLayout();
-  int bytes = dl->getTypeAllocSize(type);
+  const llvm::TypeSize allocTs = dl->getTypeAllocSize(type);
+  if (allocTs.isScalable()) {
+    return Z3Context_->bool_val(true);
+  }
+  const uint64_t bytes = allocTs.getFixedSize();
+  z3::expr rawNumObj = rValue(arraySizeVal);
+  if (!rawNumObj.is_bv()) {
+    return Z3Context_->bool_val(true);
+  }
 
-  z3::expr num_obj = adjustBitwidth(rValue(I.getArraySize()),
-                                    FunctionContext_.getPointerSize());
-
-  z3::expr size = num_obj * bytes;
+  const unsigned ptrBits =
+      static_cast<unsigned>(FunctionContext_.getPointerSize());
+  z3::expr num_obj = adjustBitwidth(rawNumObj, ptrBits);
+  z3::expr size = num_obj * Z3Context_->bv_val(bytes, ptrBits);
 
   return allocationFormula(size);
 }
 
 z3::expr InstructionSemantics::visitLoad(llvm::LoadInst &I) {
-  if (I.isVolatile()) {
-    // Nothing can be assumed about results of volatile loads.
+  if (I.isVolatile() ||
+      !isRepresentableSortType(FunctionContext_, I.getType()) ||
+      !isRepresentableSortType(FunctionContext_,
+                               I.getPointerOperand()->getType())) {
+    // Nothing can be assumed about volatile loads or aggregate/unsupported
+    // types without an SMT sort.
     return Z3Context_->bool_val(true);
   }
 
@@ -691,10 +720,13 @@ z3::expr InstructionSemantics::visitLoad(llvm::LoadInst &I) {
 }
 
 z3::expr InstructionSemantics::visitStore(llvm::StoreInst &I) {
-  if (I.isVolatile()) {
-    // Result of a volatile store can be only read with a volatile loads
-    // which is allowed to return anything. No need to really keep track
-    // of the stored value.
+  if (I.isVolatile() ||
+      !isRepresentableSortType(FunctionContext_,
+                               I.getValueOperand()->getType()) ||
+      !isRepresentableSortType(FunctionContext_,
+                               I.getPointerOperand()->getType())) {
+    // Result of a volatile store can be only read with volatile loads, and
+    // aggregate/unsupported types have no scalar SMT sort.
     return Z3Context_->bool_val(true);
   }
 
@@ -719,6 +751,9 @@ z3::expr InstructionSemantics::visitGetElementPtr(llvm::GetElementPtrInst &I) {
 
   for (auto *itr = I.op_begin() + 1; itr != I.op_end(); ++itr) {
     if (StructType *type_st = dyn_cast<StructType>(type)) {
+      if (!type_st->isSized()) {
+        return Z3Context_->bool_val(true);
+      }
       uint64_t field_id = cast<ConstantInt>(*itr)->getZExtValue();
       type = type_st->getElementType(field_id);
       uint64_t offset =
@@ -734,9 +769,19 @@ z3::expr InstructionSemantics::visitGetElementPtr(llvm::GetElementPtrInst &I) {
       else if (type->isVectorTy())
         type = llvm::cast<llvm::VectorType>(type)->getElementType();
 
-      uint64_t element_size = dl->getTypeAllocSize(type);
+      if (!type || !type->isSized()) {
+        return Z3Context_->bool_val(true);
+      }
+      const llvm::TypeSize elemTs = dl->getTypeAllocSize(type);
+      if (elemTs.isScalable()) {
+        return Z3Context_->bool_val(true);
+      }
+      uint64_t element_size = elemTs.getFixedSize();
 
       z3::expr idx = rValue(*itr);
+      if (!idx.is_bv()) {
+        return Z3Context_->bool_val(true);
+      }
       int idx_bv = idx.get_sort().bv_size();
       z3::expr offset =
           idx * Z3Context_->bv_val((uint64_t)element_size, idx_bv);
@@ -744,7 +789,7 @@ z3::expr InstructionSemantics::visitGetElementPtr(llvm::GetElementPtrInst &I) {
       if (idx_bv < ptr_size) {
         offset_expr = offset_expr + z3_ext::zext(ptr_size - idx_bv, offset);
       } else if (idx_bv > ptr_size) {
-        llvm_unreachable("not implemented"); // FIXME
+        offset_expr = offset_expr + z3_ext::extract(ptr_size - 1, 0, offset);
       } else {
         offset_expr = offset_expr + offset;
       }
@@ -937,6 +982,9 @@ z3::expr InstructionSemantics::visitFCmp(llvm::FCmpInst &I) {
 }
 
 z3::expr InstructionSemantics::visitPHI(llvm::PHINode &I) {
+  if (!isRepresentableSortType(FunctionContext_, I.getType())) {
+    return Z3Context_->bool_val(true);
+  }
   z3::expr result = Z3Context_->bool_val(true);
 
   for (int i = 0; i < (int)I.getNumIncomingValues(); i++) {
@@ -960,17 +1008,44 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
     return Z3Context_->bool_val(true);
 
   auto *tli = FunctionContext_.getModuleContext().getTargetLibraryInfo();
-  // Check for malloc-like functions manually since isMallocLikeFn was removed
-  // in LLVM 12
-  bool is_malloc = callee && (callee->getName() == "malloc" ||
-                              callee->getName() == "calloc" ||
-                              callee->getName() == "realloc");
-  if (is_malloc) {
-    auto size = adjustBitwidth(rValue(I.getArgOperand(0)),
-                               FunctionContext_.getPointerSize());
-    return allocationFormula(size);
+  const llvm::StringRef calleeName = callee->getName();
+  if (calleeName == "malloc") {
+    if (I.arg_size() < 1 || !I.getArgOperand(0)->getType()->isIntegerTy())
+      return Z3Context_->bool_val(true);
+    z3::expr rawSize = rValue(I.getArgOperand(0));
+    if (!rawSize.is_bv())
+      return Z3Context_->bool_val(true);
+    return allocationFormula(
+        adjustBitwidth(rawSize, FunctionContext_.getPointerSize()));
+  }
+  if (calleeName == "realloc") {
+    // realloc(void *ptr, size_t size): operand 1 is the new allocation size.
+    if (I.arg_size() < 2 || !I.getArgOperand(1)->getType()->isIntegerTy())
+      return Z3Context_->bool_val(true);
+    z3::expr rawSize = rValue(I.getArgOperand(1));
+    if (!rawSize.is_bv())
+      return Z3Context_->bool_val(true);
+    return allocationFormula(
+        adjustBitwidth(rawSize, FunctionContext_.getPointerSize()));
+  }
+  if (calleeName == "calloc") {
+    if (I.arg_size() < 2 || !I.getArgOperand(0)->getType()->isIntegerTy() ||
+        !I.getArgOperand(1)->getType()->isIntegerTy())
+      return Z3Context_->bool_val(true);
+    z3::expr rawCount = rValue(I.getArgOperand(0));
+    z3::expr rawElem = rValue(I.getArgOperand(1));
+    if (!rawCount.is_bv() || !rawElem.is_bv())
+      return Z3Context_->bool_val(true);
+    const unsigned ptrBits =
+        static_cast<unsigned>(FunctionContext_.getPointerSize());
+    z3::expr count = adjustBitwidth(rawCount, ptrBits);
+    z3::expr elem = adjustBitwidth(rawElem, ptrBits);
+    return implies(z3_ext::mul_nof(count, elem, false),
+                   allocationFormula(count * elem));
   }
   if (llvm::isFreeCall(&I, tli)) {
+    if (I.arg_size() < 1 || !I.getArgOperand(0)->getType()->isPointerTy())
+      return Z3Context_->bool_val(true);
     const MemoryModel &mm(FunctionContext_.getMemoryModel());
 
     auto vm_before =
@@ -986,15 +1061,18 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
   auto &mctx = FunctionContext_.getModuleContext();
   z3::expr raw_expr = mctx.formulaFor(callee);
   z3::expr_vector src(*Z3Context_), dst(*Z3Context_);
+  const std::string callTag =
+      std::to_string(reinterpret_cast<std::uintptr_t>(&I));
 
   // substitute arguments
   auto *formal_itr = callee->arg_begin();
   auto *formal_end = callee->arg_end();
   auto *actual_itr = I.operands().begin();
   auto *actual_end = I.operands().end();
+  unsigned argIdx = 0;
 
   for (; formal_itr != formal_end && actual_itr != actual_end;
-       ++formal_itr, ++actual_itr) {
+       ++formal_itr, ++actual_itr, ++argIdx) {
 
     // skip metadata arguments
     if ((*actual_itr)->getType()->isMetadataTy())
@@ -1002,17 +1080,45 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
 
     if (!formal_itr->hasName())
       continue;
-    auto actual_rval = rValue(*actual_itr);
-    src.push_back(Z3Context_->constant(formal_itr->getName().str().c_str(),
-                                       actual_rval.get_sort()));
-    dst.push_back(actual_rval);
+    if (!isRepresentableSortType(FunctionContext_, formal_itr->getType()))
+      continue;
+    z3::sort formalSort = FunctionContext_.sortForType(formal_itr->getType());
+    const std::string formalName = formal_itr->getName().str();
+    if (isRepresentableSortType(FunctionContext_, (*actual_itr)->getType())) {
+      auto actual_rval = rValue(*actual_itr);
+      if (Z3_get_sort(*Z3Context_, actual_rval.get_sort()) ==
+          Z3_get_sort(*Z3Context_, formalSort)) {
+        src.push_back(Z3Context_->constant(formalName.c_str(), formalSort));
+        dst.push_back(actual_rval);
+        continue;
+      }
+    }
+    const std::string freshArg = "__UNMATCHED_ARG_" + callTag + "_" +
+                                 std::to_string(argIdx);
+    src.push_back(Z3Context_->constant(formalName.c_str(), formalSort));
+    dst.push_back(Z3Context_->constant(freshArg.c_str(), formalSort));
   }
 
-  // substitute return value
-  if (!I.getType()->isVoidTy()) {
-    src.push_back(
-        Z3Context_->constant(mctx.getReturnSymbol(), rValue(&I).get_sort()));
-    dst.push_back(lValue());
+  // substitute return value (or rename __RETURN__ away on sort/type mismatch)
+  if (isRepresentableSortType(FunctionContext_, callee->getReturnType())) {
+    z3::sort retSort = FunctionContext_.sortForType(callee->getReturnType());
+    if (!I.getType()->isVoidTy() &&
+        isRepresentableSortType(FunctionContext_, I.getType())) {
+      z3::expr out_var = lValue();
+      if (Z3_get_sort(*Z3Context_, out_var.get_sort()) ==
+          Z3_get_sort(*Z3Context_, retSort)) {
+        src.push_back(Z3Context_->constant(mctx.getReturnSymbol(), retSort));
+        dst.push_back(out_var);
+      } else {
+        const std::string freshRet = "__UNMATCHED_RET_" + callTag;
+        src.push_back(Z3Context_->constant(mctx.getReturnSymbol(), retSort));
+        dst.push_back(Z3Context_->constant(freshRet.c_str(), retSort));
+      }
+    } else {
+      const std::string freshRet = "__UNMATCHED_RET_" + callTag;
+      src.push_back(Z3Context_->constant(mctx.getReturnSymbol(), retSort));
+      dst.push_back(Z3Context_->constant(freshRet.c_str(), retSort));
+    }
   }
 
   z3::expr result = raw_expr.substitute(src, dst);
@@ -1031,6 +1137,10 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
 }
 
 z3::expr InstructionSemantics::visitSelect(llvm::SelectInst &I) {
+  if (!I.getCondition()->getType()->isIntegerTy(1) ||
+      !isRepresentableSortType(FunctionContext_, I.getType())) {
+    return Z3Context_->bool_val(true);
+  }
   z3::expr cond = rValue(I.getCondition());
   z3::expr true_val = rValue(I.getTrueValue());
   z3::expr false_val = rValue(I.getFalseValue());

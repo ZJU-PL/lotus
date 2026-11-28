@@ -30,7 +30,8 @@ bool BilateralAnalyzer::strongestConsequence(AbstractValue *result,
                                              const ValueMapping &vmap) const {
   using std::unique_ptr;
   bool changed = false;
-  z3::solver solver(phi.ctx());
+  z3::solver solver(phi.ctx(), z3::solver::simple());
+  applySolverTimeout(solver);
   solver.add(phi);
   unsigned int loop_count = 0;
 
@@ -40,9 +41,12 @@ bool BilateralAnalyzer::strongestConsequence(AbstractValue *result,
 
   // TODO resource management and timeouts
   while (!((*result) <= (*lower))) {
-    vout << "*** lower ***\n" << *lower << "\n";
-    vout << "*** upper ***\n" << *result << "\n";
-    vout << "loop iteration: " << ++loop_count << "\n";
+    ++loop_count;
+    if (VerboseEnable) {
+      vout << "*** lower ***\n" << *lower << "\n";
+      vout << "*** upper ***\n" << *result << "\n";
+      vout << "loop iteration: " << loop_count << "\n";
+    }
 
     // `abstractConsequence` is an optional accelerator. The base
     // implementation is a sound no-op (`p == lower`), while domains with a
@@ -63,14 +67,18 @@ bool BilateralAnalyzer::strongestConsequence(AbstractValue *result,
     }
 
     if (z3_answer == z3::unsat) {
-      vout << "unsat\n"
-           << "p {{{\n"
-           << *p << "}}}\n";
+      if (VerboseEnable) {
+        vout << "unsat\n"
+             << "p {{{\n"
+             << *p << "}}}\n";
+      }
       result->meetWith(*p);
     } else {
-      vout << "sat\n"
-           << "model {{{\n"
-           << solver.get_model() << "}}}\n";
+      if (VerboseEnable) {
+        vout << "sat\n"
+             << "model {{{\n"
+             << solver.get_model() << "}}}\n";
+      }
 
       auto cstate = ConcreteState(vmap, solver.get_model());
       if (lower->updateWith(cstate))

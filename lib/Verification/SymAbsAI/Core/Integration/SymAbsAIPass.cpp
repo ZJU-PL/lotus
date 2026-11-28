@@ -159,7 +159,8 @@ SymAbsAIPass::getAugmentedDomain(symabs_ai::FunctionContext &smtsem) {
   bool needs_eqres = Config_.RedundantComputationRemoval && !contains_eqres;
 
   if (needs_cp && needs_eqres) {
-    vout << "Adding SimpleConstProp and EqRes to domain." << '\n';
+    if (VerboseEnable)
+      vout << "Adding SimpleConstProp and EqRes to domain." << '\n';
     return DomainConstructor(
         domain.name() + "+consts", "",
         [=](const FunctionContext &fctx, BasicBlock *for_bb, bool after) {
@@ -173,7 +174,8 @@ SymAbsAIPass::getAugmentedDomain(symabs_ai::FunctionContext &smtsem) {
         });
   }
   if (needs_cp) {
-    vout << "Adding SimpleConstProp to domain." << '\n';
+    if (VerboseEnable)
+      vout << "Adding SimpleConstProp to domain." << '\n';
     return DomainConstructor(
         domain.name() + "+consts", "",
         [=](const FunctionContext &fctx, BasicBlock *for_bb, bool after) {
@@ -185,7 +187,8 @@ SymAbsAIPass::getAugmentedDomain(symabs_ai::FunctionContext &smtsem) {
         });
   }
   if (needs_eqres) {
-    vout << "Adding EqRes to domain." << '\n';
+    if (VerboseEnable)
+      vout << "Adding EqRes to domain." << '\n';
     return DomainConstructor(
         domain.name() + "+consts", "",
         [=](const FunctionContext &fctx, BasicBlock *for_bb, bool after) {
@@ -231,9 +234,11 @@ bool SymAbsAIPass::replaceUsesOfWithInBBAndPHISuccs(BasicBlock &bb, Value *from,
       // we found a use. This is relevant for the value of changed
       inst.replaceUsesOfWith(from, to);
       changed = true;
-      vout << "  Replaced use of `" << from->getName().str() << "` by value "
-           << getText(to) << " in `" << inst.getName().str() << "` (bb: `"
-           << bb.getName().str() << "`)" << '\n';
+      if (VerboseEnable) {
+        vout << "  Replaced use of `" << from->getName().str() << "` by value "
+             << getText(to) << " in `" << inst.getName().str() << "` (bb: `"
+             << bb.getName().str() << "`)" << '\n';
+      }
     }
   }
 
@@ -248,10 +253,12 @@ bool SymAbsAIPass::replaceUsesOfWithInBBAndPHISuccs(BasicBlock &bb, Value *from,
           phi->setIncomingValue(idx, to);
           changed = true;
           ++NumReplacedUses;
-          vout << "  Replaced PHI use of `" << from->getName().str()
-               << "` by value " << getText(to) << " in `"
-               << inst.getName().str() << "` (bb: `" << bb.getName().str()
-               << "`)" << '\n';
+          if (VerboseEnable) {
+            vout << "  Replaced PHI use of `" << from->getName().str()
+                 << "` by value " << getText(to) << " in `"
+                 << inst.getName().str() << "` (bb: `" << bb.getName().str()
+                 << "`)" << '\n';
+          }
         }
       } else {
         break;
@@ -363,21 +370,29 @@ bool SymAbsAIPass::performRedundancyReplForBB(const equals_t &eqs,
   bool changed = false;
 
   // Try to compute for each value another value which we can replace it with
-  vout << "  equalities for " << bb.getName().str() << ": [" << '\n';
-  for (auto &eq : eqs) {
-    vout << "    [";
-    bool first = true;
-    for (auto *val : eq) {
-      if (!first)
-        vout << ", ";
-      first = false;
-      vout << val->getName().str();
-      repl[val] = getReplacementCanditdate(eqs, val);
-      vout << " -> " << (repl[val] ? repl[val]->getName().str() : "NONE");
+  if (VerboseEnable) {
+    vout << "  equalities for " << bb.getName().str() << ": [" << '\n';
+    for (auto &eq : eqs) {
+      vout << "    [";
+      bool first = true;
+      for (auto *val : eq) {
+        if (!first)
+          vout << ", ";
+        first = false;
+        vout << val->getName().str();
+        repl[val] = getReplacementCanditdate(eqs, val);
+        vout << " -> " << (repl[val] ? repl[val]->getName().str() : "NONE");
+      }
+      vout << "]" << '\n';
     }
-    vout << "]" << '\n';
+    vout << "  ]" << '\n';
+  } else {
+    for (auto &eq : eqs) {
+      for (auto *val : eq) {
+        repl[val] = getReplacementCanditdate(eqs, val);
+      }
+    }
   }
-  vout << "  ]" << '\n';
 
   // Perform the replacements with the values that we found
   for (auto &eq : eqs) {
@@ -403,10 +418,12 @@ bool SymAbsAIPass::performRedundancyReplForBB(const equals_t &eqs,
  *    based on the abstract results for each basic block.
  */
 bool SymAbsAIPass::runOnFunction(llvm::Function &function) {
-  vout << "Perform SymAbsAIPass on function `" << function.getName().str()
-       << "'." << '\n'
-       << "¸.·´¯`·.´¯`·.¸¸.·´¯`·.¸><(((º>" << '\n'
-       << '\n';
+  if (VerboseEnable) {
+    vout << "Perform SymAbsAIPass on function `" << function.getName().str()
+         << "'." << '\n'
+         << "¸.·´¯`·.´¯`·.¸¸.·´¯`·.¸><(((º>" << '\n'
+         << '\n';
+  }
   bool changed = false;
 
   using namespace symabs_ai;
@@ -422,7 +439,8 @@ bool SymAbsAIPass::runOnFunction(llvm::Function &function) {
   // Generate the FragmentDecomposition that is specified by the Config_ field
   // of the FunctionContext
   auto fragment_decomp = FragmentDecomposition::For(*fctx.get());
-  vout << "Fragment decomposition: " << fragment_decomp << '\n';
+  if (VerboseEnable)
+    vout << "Fragment decomposition: " << fragment_decomp << '\n';
 
   // add necessary components to domain if not yet contained
   DomainConstructor domain = getAugmentedDomain(*fctx.get());
@@ -431,7 +449,8 @@ bool SymAbsAIPass::runOnFunction(llvm::Function &function) {
   std::vector<const AbstractValue *> results;
   equals_t equalities;
 
-  vout << "Analysis Results {{{" << '\n';
+  if (VerboseEnable)
+    vout << "Analysis Results {{{" << '\n';
   for (llvm::BasicBlock &bb : function) {
     results.clear();
     equalities.clear();
@@ -466,7 +485,8 @@ bool SymAbsAIPass::runOnFunction(llvm::Function &function) {
     }
   }
 
-  vout << "}}}" << '\n' << "DONE." << '\n';
+  if (VerboseEnable)
+    vout << "}}}" << '\n' << "DONE." << '\n';
   return changed;
 }
 } // namespace symabs_ai

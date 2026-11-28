@@ -33,7 +33,9 @@
 #include "Verification/SymAbsAI/Utils/Utils.h"
 
 #include <cstdint>
+#include <list>
 #include <map>
+#include <unordered_map>
 
 namespace symabs_ai {
 class ResultStore;
@@ -85,12 +87,14 @@ protected:
 
   void stabilizeAll();
 
-  /**
-   * Wraps a call to z3::solver::check() with time measurements and records
-   * some SMT statistics.
-   *
-   * Emits a CSV record to the verbose output.
-   */
+  /// Applies configured per-query Z3 timeout (Analyzer.SolverTimeoutMs, in ms)
+  /// to \p solver when positive.
+  void applySolverTimeout(z3::solver &solver) const;
+
+  /// Wraps a call to z3::solver::check() with time measurements and records
+  /// some SMT statistics.
+  ///
+  /// Emits a CSV record to the verbose output.
   z3::check_result
   checkWithStats(z3::solver *solver,
                  std::vector<z3::expr> *assumptions = nullptr) const;
@@ -199,10 +203,16 @@ private:
     z3::solver solver;
     std::vector<z3::expr> ind_vars;
 
-    TransfCacheData(z3::context &ctx) : solver(ctx) {}
+    TransfCacheData(z3::context &ctx) : solver(ctx, z3::solver::simple()) {}
   };
 
-  mutable std::map<const Fragment *, unique_ptr<TransfCacheData>> TransfCache_;
+  struct TransfCacheEntry {
+    unique_ptr<TransfCacheData> data;
+    std::list<const Fragment *>::iterator lruIt;
+  };
+
+  mutable std::list<const Fragment *> TransfCacheLru_;
+  mutable std::unordered_map<const Fragment *, TransfCacheEntry> TransfCache_;
 
   // variable used to enable or disable old inputs of an abstract transformer
   static constexpr const char *INPUT_VAR_PREFIX = "__INPUT_ACTIVE_";
@@ -222,7 +232,8 @@ public:
 
   virtual bool strongestConsequence(AbstractValue *result, z3::expr phi,
                                     const ValueMapping &vmap) const override {
-    z3::solver solver(phi.ctx());
+    z3::solver solver(phi.ctx(), z3::solver::simple());
+    applySolverTimeout(solver);
     solver.add(phi);
     std::vector<z3::expr> assumptions;
     return strongestConsequence(result, vmap, &solver, &assumptions);

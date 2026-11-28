@@ -59,9 +59,14 @@ const std::string EDGE_VAR_PREFIX = "__FROM_";
 
 FunctionContext::FunctionContext(llvm::Function *func,
                                  const ModuleContext *mctx)
+    : FunctionContext(func, mctx, mctx->getConfig()) {}
+
+FunctionContext::FunctionContext(llvm::Function *func,
+                                 const ModuleContext *mctx,
+                                 configparser::Config config)
     : ModuleContext_(mctx), Function_(func),
       UndefinedBehaviorFlag_(getZ3().bool_const("__UNDEF_BEHAVIOR__")),
-      Config_(ModuleContext_->getConfig()), DominatorTreePass_(nullptr) {
+      Config_(std::move(config)), DominatorTreePass_(nullptr) {
   using namespace llvm;
   MemoryModel_ = MemoryModel::New(*this);
   FloatingPointModel_ = FloatingPointModel::New(*this);
@@ -388,31 +393,33 @@ z3::expr FunctionContext::formulaFor(const Fragment &frag) const {
   }
 
 #ifndef NDEBUG
-  vout << "FunctionContext::formulaFor code_formula {{{" << '\n'
-       << code_formula << '\n'
-       << "}}}" << '\n';
-  if (is_unsat(code_formula))
-    vout << "code_formula is UNSATISFIABLE" << '\n';
+  if (VerboseEnable) {
+    vout << "FunctionContext::formulaFor code_formula {{{" << '\n'
+         << code_formula << '\n'
+         << "}}}" << '\n';
+    if (is_unsat(code_formula))
+      vout << "code_formula is UNSATISFIABLE" << '\n';
 
-  vout << "FunctionContext::formulaFor preservation_formula {{{" << '\n'
-       << preservation_formula << '\n'
-       << "}}}" << '\n';
-  if (is_unsat(preservation_formula))
-    vout << "preservation_formula is UNSATISFIABLE" << '\n';
+    vout << "FunctionContext::formulaFor preservation_formula {{{" << '\n'
+         << preservation_formula << '\n'
+         << "}}}" << '\n';
+    if (is_unsat(preservation_formula))
+      vout << "preservation_formula is UNSATISFIABLE" << '\n';
 
-  vout << "FunctionContext::formulaFor mem_transfer {{{" << '\n'
-       << mem_transfer << '\n'
-       << "}}}" << '\n';
+    vout << "FunctionContext::formulaFor mem_transfer {{{" << '\n'
+         << mem_transfer << '\n'
+         << "}}}" << '\n';
 
-  vout << "FunctionContext::formulaFor cfg_formula {{{" << '\n'
-       << cfg_formula << '\n'
-       << "}}}" << '\n';
-  if (is_unsat(cfg_formula))
-    vout << "cfg_formula is UNSATISFIABLE" << '\n';
+    vout << "FunctionContext::formulaFor cfg_formula {{{" << '\n'
+         << cfg_formula << '\n'
+         << "}}}" << '\n';
+    if (is_unsat(cfg_formula))
+      vout << "cfg_formula is UNSATISFIABLE" << '\n';
 
-  vout << "FunctionContext::formulaFor undef_formula {{{" << '\n'
-       << undef_formula << '\n'
-       << "}}}" << '\n';
+    vout << "FunctionContext::formulaFor undef_formula {{{" << '\n'
+         << undef_formula << '\n'
+         << "}}}" << '\n';
+  }
 #endif
 
   return code_formula && preservation_formula && mem_transfer && cfg_formula &&

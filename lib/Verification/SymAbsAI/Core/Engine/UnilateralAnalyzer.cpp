@@ -16,6 +16,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <iostream>
+#include <optional>
 
 namespace symabs_ai {
 /**
@@ -39,46 +40,68 @@ bool UnilateralAnalyzer::bestTransformer(const AbstractValue *input,
     std::cerr << "  [UnilateralAnalyzer::bestTransformer entered #"
               << Analyzer::getBestTransformerCallCount() << "]\n";
   }
-  VOutBlock vout_block("best transformer for " + repr(fragment));
+  std::optional<VOutBlock> vout_block;
+  if (VerboseEnable)
+    vout_block.emplace("best transformer for " + repr(fragment));
   CurrentFragment_ = &fragment;
   z3::context &ctx = FunctionContext_.getZ3();
   bool incremental =
       FunctionContext_.getConfig().get<bool>("Analyzer", "Incremental", true);
+  int cacheLimit =
+      FunctionContext_.getConfig().get<int>("Analyzer", "TransfCacheSize", 16);
   std::vector<z3::expr> assumptions;
 
-  {
+  if (VerboseEnable) {
     VOutBlock vb("input");
     vout << *input;
   }
 
-  // find an appropriate cache entry or create a new one
-  unique_ptr<TransfCacheData> temp_entry; // lives through whole function
-  TransfCacheData *cache_entry;
-  if (incremental && TransfCache_.find(&fragment) != TransfCache_.end()) {
-    cache_entry = TransfCache_[&fragment].get();
+  // Find an appropriate LRU-cached entry or allocate a fresh solver entry.
+  // Bounding TransfCache_ avoids keeping hundreds of live Z3 solver arenas in
+  // memory on large functions while retaining incremental reuse inside loops.
+  unique_ptr<TransfCacheData> temp_entry; // lives through whole call
+  TransfCacheData *cache_entry = nullptr;
+  auto cacheIt =
+      (incremental && cacheLimit > 0) ? TransfCache_.find(&fragment) : TransfCache_.end();
+  if (cacheIt != TransfCache_.end()) {
+    TransfCacheLru_.splice(TransfCacheLru_.begin(), TransfCacheLru_,
+                           cacheIt->second.lruIt);
+    cache_entry = cacheIt->second.data.get();
   } else {
     // Determine whether it's a temporary fragment (in which case we must
-    // not store a cache entry for it). If incremental SMT is disabled, we
-    // treat everything like a temporary fragment.
+    // not store a cache entry for it). If incremental SMT is disabled or
+    // cacheLimit <= 0, treat everything like a temporary fragment.
     bool temp_frag = true;
-    if (incremental) {
+    if (incremental && cacheLimit > 0) {
       for (auto &frag : Fragments_) {
-        if (&frag == &fragment)
+        if (&frag == &fragment) {
           temp_frag = false;
+          break;
+        }
       }
     }
 
-    // allocate either persistent cache entry or temporary entry
+    // Allocate either LRU-cached entry or temporary entry.
     if (temp_frag) {
       temp_entry.reset(new TransfCacheData(ctx));
       cache_entry = temp_entry.get();
     } else {
-      auto &up_ref = TransfCache_[&fragment];
-      up_ref.reset(new TransfCacheData(ctx));
-      cache_entry = up_ref.get();
+      while (TransfCache_.size() >= static_cast<std::size_t>(cacheLimit) &&
+             !TransfCacheLru_.empty()) {
+        const Fragment *victim = TransfCacheLru_.back();
+        TransfCacheLru_.pop_back();
+        TransfCache_.erase(victim);
+      }
+      TransfCacheLru_.push_front(&fragment);
+      auto data = make_unique<TransfCacheData>(ctx);
+      cache_entry = data.get();
+      TransfCache_.emplace(
+          &fragment,
+          TransfCacheEntry{std::move(data), TransfCacheLru_.begin()});
     }
 
-    // initialize the entry
+    // Initialize the solver entry with timeout and fragment semantics.
+    applySolverTimeout(cache_entry->solver);
     cache_entry->solver.add(FunctionContext_.formulaFor(fragment));
   }
 
@@ -110,7 +133,7 @@ bool UnilateralAnalyzer::bestTransformer(const AbstractValue *input,
   bool res = strongestConsequence(result, vm_after, &cache_entry->solver,
                                   &assumptions);
 
-  {
+  if (VerboseEnable) {
     VOutBlock vb("result");
     vout << *result;
   }
@@ -152,9 +175,100 @@ bool UnilateralAnalyzer::strongestConsequence(
     }
   } pushGuard(solver);
 
+  bool batchDone = false;
+  auto applyBatchFalsify = [&](auto &self,
+                               const std::vector<const AbstractValue *> &active,
+                               size_t lo, size_t hi, int &budget,
+                               bool &timedOut) -> bool {
+    if (lo >= hi || budget <= 0)
+      return false;
+    // Cap each conjunction chunk at 32 predicates to prevent quadratic array /
+    // BV relevancy-watch growth inside Z3 on functions with 100+ globals.
+    if (hi - lo > 32) {
+      bool anyChanged = false;
+      for (size_t s = lo; s < hi && budget > 0 && !timedOut; s += 32) {
+        size_t e = std::min(hi, s + 32);
+        if (self(self, active, s, e, budget, timedOut))
+          anyChanged = true;
+      }
+      return anyChanged;
+    }
+
+    z3::expr conj = solver->ctx().bool_val(true);
+    size_t nonTopInSlice = 0;
+    for (size_t i = lo; i < hi; ++i) {
+      if (!active[i]->isTop() && !active[i]->isBottom()) {
+        conj = conj && !active[i]->toFormula(vmap, solver->ctx());
+        ++nonTopInSlice;
+      }
+    }
+    if (nonTopInSlice == 0)
+      return false;
+
+    --budget;
+    solver->push();
+    solver->add(conj);
+    auto ans = checkWithStats(solver, assumptions);
+    if (ans == z3::unknown) {
+      solver->pop();
+      timedOut = true;
+      return false;
+    }
+    if (ans == z3::sat) {
+      z3::model model = solver->get_model();
+      solver->pop();
+      auto cstate = ConcreteState(vmap, model);
+      return result->updateWith(cstate);
+    }
+    solver->pop();
+    if (nonTopInSlice < 16 || budget <= 0)
+      return false;
+    const size_t mid = lo + (hi - lo) / 2;
+    bool leftChanged = self(self, active, lo, mid, budget, timedOut);
+    if (timedOut)
+      return leftChanged;
+    bool rightChanged = self(self, active, mid, hi, budget, timedOut);
+    return leftChanged || rightChanged;
+  };
+
   while (true) {
-    vout << "loop iteration: " << ++loop_count << "\n";
-    {
+    if (!batchDone && !result->isBottom() && !result->isTop()) {
+      std::vector<const AbstractValue *> allComps;
+      result->gatherFlattenedSubcomponents(&allComps);
+      std::vector<const AbstractValue *> active;
+      active.reserve(allComps.size());
+      for (const AbstractValue *c : allComps) {
+        if (c && !c->isBottom() && !c->isTop())
+          active.push_back(c);
+      }
+      if (active.size() >= 8) {
+        int budget = 16;
+        bool timedOut = false;
+        bool batchChanged = applyBatchFalsify(applyBatchFalsify, active, 0,
+                                              active.size(), budget, timedOut);
+        if (timedOut) {
+          bool wasTop = result->isTop();
+          result->havoc();
+          return changed || !wasTop;
+        }
+        if (batchChanged) {
+          changed = true;
+          ++loop_count;
+          int widen_n = static_cast<int>(loop_count) - widen_delay;
+          if (widen_n >= 0 && (widen_n % widen_frequency) == 0) {
+            if (VerboseEnable)
+              vout << "widening!\n";
+            result->widen();
+          }
+          continue;
+        }
+      }
+      batchDone = true;
+    }
+
+    ++loop_count;
+    if (VerboseEnable) {
+      vout << "loop iteration: " << loop_count << "\n";
       VOutBlock vob("candidate result");
       vout << *result;
     }
@@ -162,7 +276,7 @@ bool UnilateralAnalyzer::strongestConsequence(
     z3::expr constraint = !result->toFormula(vmap, solver->ctx());
     solver->add(constraint);
 
-    {
+    if (VerboseEnable) {
       VOutBlock vob("candidate result constraint");
       vout << constraint;
     }
@@ -177,14 +291,16 @@ bool UnilateralAnalyzer::strongestConsequence(
     if (z3_answer == z3::unsat)
       break;
 
-    vout << "model {{{\n" << solver->get_model() << "}}}\n";
+    z3::model model = solver->get_model();
+    if (VerboseEnable)
+      vout << "model {{{\n" << model << "}}}\n";
 
-    auto cstate = ConcreteState(vmap, solver->get_model());
+    auto cstate = ConcreteState(vmap, model);
     bool here_changed = result->updateWith(cstate);
 
     if (!here_changed) {
-      vout << "ERROR: updateWith() returned false\n";
-      {
+      if (VerboseEnable) {
+        vout << "ERROR: updateWith() returned false\n";
         VOutBlock vob("faulty abstract value");
         vout << *result;
       }
@@ -194,7 +310,8 @@ bool UnilateralAnalyzer::strongestConsequence(
 
     int widen_n = static_cast<int>(loop_count) - widen_delay;
     if (widen_n >= 0 && (widen_n % widen_frequency) == 0) {
-      vout << "widening!\n";
+      if (VerboseEnable)
+        vout << "widening!\n";
       result->widen();
     }
 

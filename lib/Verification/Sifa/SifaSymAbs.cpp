@@ -277,6 +277,8 @@ makeConfig(const SifaSymAbsOptions &opt) {
     cfg.set("Analyzer", "WideningDelay", opt.wideningDelay);
   if (opt.wideningFrequency >= 1)
     cfg.set("Analyzer", "WideningFrequency", opt.wideningFrequency);
+  cfg.set("Analyzer", "SolverTimeoutMs", opt.solverTimeoutMs);
+  cfg.set("Analyzer", "TransfCacheSize", opt.transfCacheSize);
   return cfg;
 }
 

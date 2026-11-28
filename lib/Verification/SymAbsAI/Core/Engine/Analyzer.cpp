@@ -21,6 +21,7 @@
 #include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
 
 #include <atomic>
+#include <optional>
 #include <queue>
 #include <unordered_set>
 
@@ -72,7 +73,8 @@ Analyzer::Analyzer(const FunctionContext &fctx, const FragmentDecomposition &fd,
   // Emit a CSV header in verbose output. Must match rows printed in
   // checkWithStats(). First column always contains "STATS" to make it
   // easy to filter out statistics using grep.
-  vout << "STATS,function,fragment,result,time,conflicts,added_eqs\n";
+  if (VerboseEnable)
+    vout << "STATS,function,fragment,result,time,conflicts,added_eqs\n";
 }
 
 std::unique_ptr<Analyzer> Analyzer::New(const FunctionContext &fctx,
@@ -107,9 +109,11 @@ bool Analyzer::bestTransformer(const AbstractValue *input,
     return false;
   countBestTransformerCall();
 
-  VOutBlock vout_block("best transformer for " + repr(fragment));
+  std::optional<VOutBlock> vout_block;
+  if (VerboseEnable)
+    vout_block.emplace("best transformer for " + repr(fragment));
   CurrentFragment_ = &fragment;
-  {
+  if (VerboseEnable) {
     VOutBlock vb("input");
     vout << *input;
   }
@@ -121,19 +125,21 @@ bool Analyzer::bestTransformer(const AbstractValue *input,
   z3::expr av_formula = input->toFormula(vm_before, FunctionContext_.getZ3());
 
 #ifndef NDEBUG
-  vout << "Analyzer::bestTransformer input->toFormula {{{\n"
-       << av_formula << "\n"
-       << "}}}\n";
+  if (VerboseEnable) {
+    vout << "Analyzer::bestTransformer input->toFormula {{{\n"
+         << av_formula << "\n"
+         << "}}}\n";
 
-  if (is_unsat(formula && av_formula)) {
-    vout << "Analyzer::bestTransformer input->toFormula is UNSATISFIABLE\n";
+    if (is_unsat(formula && av_formula)) {
+      vout << "Analyzer::bestTransformer input->toFormula is UNSATISFIABLE\n";
+    }
   }
 #endif
 
   ValueMapping vm_after = ValueMapping::atEnd(FunctionContext_, fragment);
   bool res = strongestConsequence(result, formula && av_formula, vm_after);
 
-  {
+  if (VerboseEnable) {
     VOutBlock vb("result");
     vout << *result;
   }
@@ -276,8 +282,10 @@ AbstractValue *Analyzer::at(llvm::BasicBlock *location) {
         Results_[location] = createInitialValue(Domain_, location, false);
 
       if (Mode_ == ONLY_DYNAMIC) {
-        vout << "Results for non-abstraction point " << repr(location)
-             << " are not being computed in the ONLY_DYNAMIC mode\n";
+        if (VerboseEnable) {
+          vout << "Results for non-abstraction point " << repr(location)
+               << " are not being computed in the ONLY_DYNAMIC mode\n";
+        }
         goto end;
       }
 
@@ -286,8 +294,11 @@ AbstractValue *Analyzer::at(llvm::BasicBlock *location) {
         auto sub_frag = FragmentDecomposition::SubFragment(
             *parent_frag, parent_frag->getStart(), location);
 
-        VOutBlock vb("Computing result for non-abstraction point: " +
+        std::optional<VOutBlock> vb;
+        if (VerboseEnable) {
+          vb.emplace("Computing result for non-abstraction point: " +
                      repr(sub_frag));
+        }
 
         AbstractValue *input = Results_[sub_frag.getStart()].get();
         bestTransformer(input, sub_frag, Results_[location].get());
@@ -303,9 +314,9 @@ AbstractValue *Analyzer::at(llvm::BasicBlock *location) {
       Results_[location] = createInitialValue(Domain_, location, false);
 
     if (Mode_ != FULL) {
-      vout << "Result at abstraction point " << repr(location)
-           << " will not be computed in unsound mode.\n";
-      {
+      if (VerboseEnable) {
+        vout << "Result at abstraction point " << repr(location)
+             << " will not be computed in unsound mode.\n";
         VOutBlock vo("Already-present result");
         vout << repr(*Results_[location].get()) << "\n";
       }
@@ -347,7 +358,9 @@ AbstractValue *Analyzer::after(llvm::BasicBlock *location) {
     // compute a single transformer just for the body of this BB
     auto frag =
         FragmentDecomposition::FragmentForBody(FunctionContext_, location);
-    VOutBlock vb("Computing result for the body of " + repr(location));
+    std::optional<VOutBlock> vb;
+    if (VerboseEnable)
+      vb.emplace("Computing result for the body of " + repr(location));
     AbstractValue *input = at(location);
     bestTransformer(input, frag, output);
   } else {
@@ -355,7 +368,9 @@ AbstractValue *Analyzer::after(llvm::BasicBlock *location) {
       auto sub_frag = FragmentDecomposition::SubFragment(
           *parent_frag, parent_frag->getStart(), location, true);
 
-      VOutBlock vb("Computing result for BB end: " + repr(sub_frag));
+      std::optional<VOutBlock> vb;
+      if (VerboseEnable)
+        vb.emplace("Computing result for BB end: " + repr(sub_frag));
       AbstractValue *input = at(sub_frag.getStart());
       bestTransformer(input, sub_frag, output);
     }
@@ -364,10 +379,26 @@ AbstractValue *Analyzer::after(llvm::BasicBlock *location) {
   return output;
 }
 
+void Analyzer::applySolverTimeout(z3::solver &solver) const {
+  const int timeoutMs =
+      FunctionContext_.getConfig().get<int>("Analyzer", "SolverTimeoutMs", 1000);
+  if (timeoutMs > 0) {
+    z3::params p(solver.ctx());
+    p.set("timeout", static_cast<unsigned>(timeoutMs));
+    solver.set(p);
+  }
+}
+
 z3::check_result
 Analyzer::checkWithStats(z3::solver *solver,
                          std::vector<z3::expr> *assumptions) const {
   countSmtSolverCall();
+  if (!VerboseEnable) {
+    return (assumptions == nullptr || assumptions->empty())
+               ? solver->check()
+               : solver->check(assumptions->size(), &(*assumptions)[0]);
+  }
+
   z3::check_result z3_answer;
 
   // wrap the solver inside time measurements

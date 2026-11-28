@@ -62,9 +62,16 @@ extern bool VerboseEnable;
 
 /** @brief RAII helper that emits a named block delimiter to the verbose output stream. */
 struct VOutBlock {
-  VOutBlock(const std::string &name) { vout << name << " {{{" << '\n'; }
+  bool Active_;
+  explicit VOutBlock(const std::string &name) : Active_(VerboseEnable) {
+    if (Active_)
+      vout << name << " {{{" << '\n';
+  }
 
-  ~VOutBlock() { vout << '\n' << "}}}" << '\n'; }
+  ~VOutBlock() {
+    if (Active_)
+      vout << '\n' << "}}}" << '\n';
+  }
 };
 
 [[noreturn]] void panic(const std::string &in);

@@ -546,4 +546,249 @@ TEST(SifaSymAbs, DomainConstructorRejectsInvalidVariantAndX87CmpWorks) {
   EXPECT_NO_THROW((void)fctx->formulaFor(*fragDecomp.begin()));
 }
 
+TEST(SifaSymAbs, HandlesReallocCallocAndReturnPtrUnderBlockModel) {
+  const char *ir = R"IR(
+    declare noalias i8* @malloc(i64)
+    declare noalias i8* @calloc(i64, i64)
+    declare noalias i8* @realloc(i8*, i64)
+
+    define i8* @id_ptr(i8* %p) {
+    entry:
+      ret i8* %p
+    }
+
+    define i8* @alloc_user(i8* %in_p, i64 %n) {
+    entry:
+      %m = call i8* @malloc(i64 16)
+      %c = call i8* @calloc(i64 4, i64 8)
+      %r = call i8* @realloc(i8* %in_p, i64 %n)
+      %q = call i8* @id_ptr(i8* %m)
+      %cmp = icmp eq i8* %r, %q
+      br i1 %cmp, label %same, label %diff
+    same:
+      ret i8* %q
+    diff:
+      ret i8* %c
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "BlockModelReallocCalloc");
+  Function *F = getFunctionChecked(*M, "alloc_user");
+
+  for (const char *dom : {"ValidRegion", "Interval, ValidRegion"}) {
+    lotus::sifa::SifaSymAbsOptions opt;
+    opt.abstractDomain = dom;
+    opt.representAllInstructions = true;
+    opt.recursive = true;
+    lotus::sifa::SymAbsState st;
+    EXPECT_NO_THROW(st = lotus::sifa::analyzeSymAbsToReturn(*M, *F, opt)) << dom;
+    ASSERT_NE(st, nullptr) << dom;
+    EXPECT_FALSE(st->isBottom()) << dom;
+  }
+}
+
+TEST(SifaSymAbs, HandlesMismatchedCallsAndAggregatesWithoutCrash) {
+  const char *ir = R"IR(
+    %struct.Pair = type { i32, i32 }
+
+    define i32 @ret_zero(i32 %x) {
+    entry:
+      ret i32 0
+    }
+
+    define i32 @ret_one(i32 %x) {
+    entry:
+      ret i32 1
+    }
+
+    define %struct.Pair @make_pair(i32 %a, i32 %b) {
+    entry:
+      %p0 = insertvalue %struct.Pair undef, i32 %a, 0
+      %p1 = insertvalue %struct.Pair %p0, i32 %b, 1
+      ret %struct.Pair %p1
+    }
+
+    define i32 @caller(i1 %cond, i8* %p, %struct.Pair* %sp) {
+    entry:
+      %f0 = bitcast i32 (i32)* @ret_zero to i8* (i8*)*
+      %f1 = bitcast i32 (i32)* @ret_one to i64 (i8*)*
+      %r0 = call i8* %f0(i8* %p)
+      %r1 = call i64 %f1(i8* %p)
+      %ld = load %struct.Pair, %struct.Pair* %sp
+      %pr = call %struct.Pair @make_pair(i32 1, i32 2)
+      %sel = select i1 %cond, %struct.Pair %ld, %struct.Pair %pr
+      store %struct.Pair %sel, %struct.Pair* %sp
+      br i1 %cond, label %left, label %right
+    left:
+      br label %merge
+    right:
+      br label %merge
+    merge:
+      %phi = phi %struct.Pair [ %ld, %left ], [ %pr, %right ]
+      %v = extractvalue %struct.Pair %phi, 0
+      ret i32 %v
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "MismatchedAndAggregates");
+  Function *F = getFunctionChecked(*M, "caller");
+
+  lotus::sifa::SifaSymAbsOptions opt;
+  opt.abstractDomain = "Interval";
+  opt.validateLlvmSubset = false;
+  opt.recursive = true;
+  opt.representAllInstructions = true;
+  lotus::sifa::SymAbsState st;
+  EXPECT_NO_THROW(st = lotus::sifa::analyzeSymAbsToReturn(*M, *F, opt));
+  ASSERT_NE(st, nullptr);
+  EXPECT_FALSE(st->isBottom());
+}
+
+TEST(SifaSymAbs, SelfLoopSplitAtCallPreservesPhiAndBranchRefinement) {
+  const char *ir = R"IR(
+    define void @noop() {
+    entry:
+      ret void
+    }
+
+    define i32 @loop_with_call() {
+    entry:
+      br label %loop
+
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+      call void @noop()
+      %next = add i32 %i, 1
+      %cond = icmp slt i32 %next, 3
+      br i1 %cond, label %loop, label %exit
+
+    exit:
+      ret i32 %next
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "SelfLoopSplitCall");
+  Function *F = getFunctionChecked(*M, "loop_with_call");
+  BasicBlock *exitBB = getBlockChecked(*F, "exit");
+
+  lotus::sifa::SifaSymAbsOptions opt;
+  opt.abstractDomain = "Interval";
+  opt.representAllInstructions = true;
+  opt.wideningDelay = 10;
+  auto exitState = lotus::sifa::analyzeSymAbsTo(*M, *F, *exitBB, opt);
+  ASSERT_NE(exitState, nullptr);
+  EXPECT_FALSE(exitState->isBottom());
+}
+
+TEST(SifaSymAbs, HandlesOpaqueStructPointersInVarAndMemRegion) {
+  const char *ir = R"IR(
+    %struct.Opaque = type opaque
+
+    define i32 @use_opaque(%struct.Opaque* %p) {
+    entry:
+      %is_null = icmp eq %struct.Opaque* %p, null
+      %res = select i1 %is_null, i32 0, i32 1
+      ret i32 %res
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "OpaqueStructPtr");
+  Function *F = getFunctionChecked(*M, "use_opaque");
+
+  for (const char *dom : {"VarRegion", "MemRegion"}) {
+    lotus::sifa::SifaSymAbsOptions opt;
+    opt.abstractDomain = dom;
+    opt.representAllInstructions = true;
+    lotus::sifa::SymAbsState st;
+    EXPECT_NO_THROW(st = lotus::sifa::analyzeSymAbsToReturn(*M, *F, opt)) << dom;
+    ASSERT_NE(st, nullptr) << dom;
+    EXPECT_FALSE(st->isBottom()) << dom;
+  }
+}
+
+TEST(SifaSymAbs, MutualRecursionCacheHeadersDecompAndBatchValidRegion) {
+  const char *ir = R"IR(
+    @g0 = global i32 0
+    @g1 = global i32 1
+    @g2 = global i32 2
+    @g3 = global i32 3
+    @g4 = global i32 4
+    @g5 = global i32 5
+    @g6 = global i32 6
+    @g7 = global i32 7
+    @g8 = global i32 8
+    @g9 = global i32 9
+
+    define i32 @pong(i32 %x) {
+    entry:
+      %c = icmp sgt i32 %x, 0
+      br i1 %c, label %rec, label %base
+    rec:
+      %d = sub i32 %x, 1
+      %r = call i32 @ping(i32 %d)
+      ret i32 %r
+    base:
+      ret i32 0
+    }
+
+    define i32 @ping(i32 %x) {
+    entry:
+      %c = icmp sgt i32 %x, 0
+      br i1 %c, label %rec, label %base
+    rec:
+      %d = sub i32 %x, 1
+      %r = call i32 @pong(i32 %d)
+      ret i32 %r
+    base:
+      ret i32 1
+    }
+
+    define i32 @batch_globals(i32 %k) {
+    entry:
+      %local = alloca i32
+      store i32 %k, i32* @g0
+      store i32 %k, i32* @g1
+      store i32 %k, i32* @g2
+      store i32 %k, i32* @g3
+      store i32 %k, i32* @g4
+      store i32 %k, i32* @g5
+      store i32 %k, i32* @g6
+      store i32 %k, i32* @g7
+      store i32 %k, i32* @g8
+      store i32 %k, i32* @g9
+      store i32 42, i32* %local
+      %p = call i32 @ping(i32 %k)
+      br label %next
+    next:
+      %v = load i32, i32* %local
+      %s = add i32 %v, %p
+      ret i32 %s
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "MutualRecAndBatch");
+  Function *F = getFunctionChecked(*M, "batch_globals");
+
+  symabs_ai::ModuleContext mctx(M.get(), makeSymAbsConfig());
+  auto fctx = mctx.createFunctionContext(F);
+  auto headersDecomp = symabs_ai::FragmentDecomposition::For(
+      *fctx, symabs_ai::FragmentDecomposition::Headers);
+  EXPECT_NE(headersDecomp.begin(), headersDecomp.end());
+
+  lotus::sifa::SifaSymAbsOptions opt;
+  opt.abstractDomain = "ValidRegion";
+  opt.recursive = true;
+  opt.representAllInstructions = true;
+  opt.transfCacheSize = 1;
+  opt.solverTimeoutMs = 500;
+  auto st = lotus::sifa::analyzeSymAbsToReturn(*M, *F, opt);
+  ASSERT_NE(st, nullptr);
+  EXPECT_FALSE(st->isBottom());
+}
+
 } // namespace

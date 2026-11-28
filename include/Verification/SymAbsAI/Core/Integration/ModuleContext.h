@@ -41,7 +41,7 @@ private:
   unique_ptr<ResultStore> Store_;
   mutable std::set<llvm::Function *> RecurFuncs_;
   mutable std::map<llvm::Function *, z3::expr> FormulaCache_;
-  mutable bool CycleHit_ = false;
+  mutable int RecurDepth_ = 0;
   unique_ptr<llvm::DataLayout> DataLayout_;
   unique_ptr<llvm::TargetLibraryInfo> TLI_;
 

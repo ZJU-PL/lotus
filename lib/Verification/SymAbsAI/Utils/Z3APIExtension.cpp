@@ -138,7 +138,7 @@ bool model_defines(const z3::model &model, const z3::symbol &sym) {
 }
 
 bool is_unsat(z3::expr e) {
-  z3::solver solver(e.ctx());
+  z3::solver solver(e.ctx(), z3::solver::simple());
   solver.add(e);
   return solver.check() == z3::unsat;
 }

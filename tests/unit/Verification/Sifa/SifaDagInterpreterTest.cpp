@@ -27,6 +27,7 @@
 #include <llvm/AsmParser/Parser.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/Support/SourceMgr.h>
+#include <llvm/Support/raw_ostream.h>
 
 #include "gtest/gtest.h"
 
@@ -989,6 +990,357 @@ TEST(SifaDagInterpreter, EqDomainJoinPartitionAndExplicitValueLeq) {
   constState.set(a, lotus::sifa::ExplicitValue::constant(7));
   EXPECT_FALSE(expDom.leq(topState, constState));
   EXPECT_TRUE(expDom.leq(constState, topState));
+}
+
+TEST(SifaDagInterpreter, HandlesDeepIrreducibleMultiEntrySccAndDenseClique) {
+  const char *ir = R"IR(
+    define void @irreducible_nested(i32 %sel) {
+    entry:
+      switch i32 %sel, label %h1 [
+        i32 0, label %h1
+        i32 1, label %h2
+      ]
+    h1:
+      %c1 = icmp eq i32 %sel, 0
+      br i1 %c1, label %a, label %b
+    h2:
+      switch i32 %sel, label %exit [
+        i32 1, label %a
+        i32 2, label %b
+        i32 3, label %h1
+      ]
+    a:
+      %ca = icmp sgt i32 %sel, 1
+      br i1 %ca, label %b, label %h1
+    b:
+      switch i32 %sel, label %h1 [
+        i32 0, label %a
+        i32 1, label %h2
+        i32 2, label %exit
+      ]
+    exit:
+      ret void
+    }
+
+    define void @dense_clique(i32 %sel) {
+    entry:
+      switch i32 %sel, label %k0 [
+        i32 1, label %k1
+        i32 2, label %k2
+        i32 3, label %k3
+        i32 4, label %k4
+        i32 5, label %k5
+      ]
+    k0:
+      switch i32 %sel, label %exit [ i32 0, label %k1 i32 1, label %k2 i32 2, label %k3 i32 3, label %k4 i32 4, label %k5 ]
+    k1:
+      switch i32 %sel, label %exit [ i32 0, label %k0 i32 1, label %k2 i32 2, label %k3 i32 3, label %k4 i32 4, label %k5 ]
+    k2:
+      switch i32 %sel, label %exit [ i32 0, label %k0 i32 1, label %k1 i32 2, label %k3 i32 3, label %k4 i32 4, label %k5 ]
+    k3:
+      switch i32 %sel, label %exit [ i32 0, label %k0 i32 1, label %k1 i32 2, label %k2 i32 3, label %k4 i32 4, label %k5 ]
+    k4:
+      switch i32 %sel, label %exit [ i32 0, label %k0 i32 1, label %k1 i32 2, label %k2 i32 3, label %k3 i32 4, label %k5 ]
+    k5:
+      switch i32 %sel, label %exit [ i32 0, label %k0 i32 1, label %k1 i32 2, label %k2 i32 3, label %k3 i32 4, label %k4 ]
+    exit:
+      ret void
+    }
+  )IR";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "IrreducibleAndClique");
+
+  for (const char *fnName : {"irreducible_nested", "dense_clique"}) {
+    const llvm::Function *F = getFunctionChecked(*M, fnName);
+    const llvm::BasicBlock *exitBB = getBlockByName(*F, "exit");
+    ASSERT_NE(exitBB, nullptr);
+
+    lotus::sifa::SifaStats stats;
+    lotus::sifa::ProcedureResources res(
+        stats, *F, {const_cast<llvm::BasicBlock *>(exitBB)});
+    lotus::sifa::TopsortCache<lotus::sifa::Transition> topsortCache;
+    auto order = topsortCache.topsort(res.getRegexDag());
+    EXPECT_FALSE(order.empty());
+
+    EXPECT_TRUE(lotus::sifa::isReachable(*F, *exitBB));
+    auto ivOut = lotus::sifa::analyzeToWithIntervalDomain(
+        *F, *exitBB, lotus::sifa::IntervalState(false));
+    EXPECT_FALSE(ivOut.isBottom());
+  }
+}
+
+TEST(SifaDagInterpreter, OctagonCompactionInPlaceClosureAndFusedJoinWiden) {
+  const char *ir = R"IR(
+    define void @f(i32 %x, i32 %y, i32 %z, i32 %u, i32* %reg) {
+    entry:
+      ret void
+    }
+  )IR";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "OctagonOps");
+  llvm::Function *F = getFunctionChecked(*M, "f");
+  const llvm::Value *x = F->getArg(0);
+  const llvm::Value *y = F->getArg(1);
+  const llvm::Value *z = F->getArg(2);
+  const llvm::Value *u = F->getArg(3);
+  const llvm::Value *reg = F->getArg(4);
+
+  // Grow matrix with appendVarInPlace() past initial geometric stride, encode
+  // x - y <= 3 (entry (2y, 2x) = 3) and y - z <= 4 (entry (2z, 2y) = 4),
+  // leave u unconstrained, and verify strongClosureInPlace / compactUnconstrainedVars.
+  lotus::sifa::OctagonMatrix mat(0);
+  for (int i = 0; i < 4; ++i)
+    mat.appendVarInPlace();
+  EXPECT_EQ(mat.numVars(), 4u);
+  EXPECT_GT(mat.stride(), mat.dim());
+  mat.set(2 * 1, 2 * 0, 3); // +x - (+y) <= 3
+  mat.set(2 * 2, 2 * 1, 4); // +y - (+z) <= 4
+
+  lotus::sifa::OctagonMatrix outOfPlace = mat.strongClosure();
+  EXPECT_EQ(outOfPlace.stride(), outOfPlace.dim());
+  lotus::sifa::OctagonMatrix inPlace = mat;
+  inPlace.strongClosureInPlace();
+  EXPECT_EQ(inPlace.get(2 * 2, 2 * 0), std::optional<int64_t>(7));
+  EXPECT_EQ(outOfPlace.get(2 * 2, 2 * 0), std::optional<int64_t>(7));
+  inPlace.shrinkToFit();
+  EXPECT_EQ(inPlace.stride(), inPlace.dim());
+
+  std::unordered_map<const llvm::Value *, std::size_t> vmap = {
+      {x, 0}, {y, 1}, {z, 2}, {u, 3}};
+  lotus::sifa::OctagonState s(vmap, mat, false, false);
+  s.setMemory(reg, lotus::sifa::Interval::point(12));
+  EXPECT_EQ(s.memory().size(), 1u);
+  s.setMemory(reg, lotus::sifa::Interval::top());
+  EXPECT_TRUE(s.memory().empty());
+
+  s.compactUnconstrainedVars();
+  EXPECT_EQ(s.varToIndex().count(u), 0u);
+  EXPECT_EQ(s.varToIndex().count(x), 1u);
+  EXPECT_EQ(s.varToIndex().count(y), 1u);
+  EXPECT_EQ(s.varToIndex().count(z), 1u);
+  EXPECT_EQ(s.closedMatrix().get(2 * s.varToIndex().at(z),
+                                 2 * s.varToIndex().at(x)),
+            std::optional<int64_t>(7));
+
+  // Verify fusedJoin and fusedWiden drop unconstrained shared variables and
+  // preserve matching relational bounds.
+  lotus::sifa::OctagonMatrix m1(2), m2(2);
+  m1.set(2 * 0 + 1, 2 * 0, 6);  // 2*var0 <= 6 => var0 <= 3
+  m2.set(2 * 0 + 1, 2 * 0, 10); // 2*var0 <= 10 => var0 <= 5
+  std::vector<std::pair<std::size_t, std::size_t>> sharedPairs = {{0, 0}, {1, 1}};
+  std::vector<std::size_t> keptJoin;
+  lotus::sifa::OctagonMatrix fj =
+      lotus::sifa::OctagonMatrix::fusedJoin(m1.strongClosure(), m2.strongClosure(),
+                                            sharedPairs, keptJoin);
+  ASSERT_EQ(keptJoin.size(), 1u);
+  EXPECT_EQ(keptJoin[0], 0u);
+  EXPECT_EQ(fj.get(2 * 0 + 1, 2 * 0), std::optional<int64_t>(10));
+
+  std::vector<std::size_t> keptWiden;
+  lotus::sifa::OctagonMatrix fw =
+      lotus::sifa::OctagonMatrix::fusedWiden(m1, m2.strongClosure(), sharedPairs,
+                                             keptWiden);
+  // m2(10) > m1(6) => widened to +inf, so var0 becomes unconstrained and compacted.
+  EXPECT_TRUE(keptWiden.empty());
+  EXPECT_EQ(fw.numVars(), 0u);
+
+  lotus::sifa::OctagonMatrix m2Tight(2);
+  m2Tight.set(2 * 0 + 1, 2 * 0, 4); // 4 <= 6 => bound survives widen
+  fw = lotus::sifa::OctagonMatrix::fusedWiden(m1, m2Tight.strongClosure(),
+                                              sharedPairs, keptWiden);
+  ASSERT_EQ(keptWiden.size(), 1u);
+  EXPECT_EQ(fw.get(2 * 0 + 1, 2 * 0), std::optional<int64_t>(6));
+}
+
+TEST(SifaDagInterpreter, IntervalStatePrintUnnamedValuesAndTopCanonicalization) {
+  const char *ir = R"IR(
+    define i32 @f(i32 %x) {
+    entry:
+      %alloca = alloca i32
+      %0 = add i32 %x, 1
+      ret i32 %0
+    }
+  )IR";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "IntervalPrintTop");
+  llvm::Function *F = getFunctionChecked(*M, "f");
+  const llvm::BasicBlock &entry = F->getEntryBlock();
+  auto it = entry.begin();
+  const llvm::Instruction *allocaInst = &*it++;
+  const llvm::Instruction *unnamedAdd = &*it;
+  EXPECT_FALSE(unnamedAdd->hasName());
+
+  lotus::sifa::IntervalState s(false);
+  s.set(unnamedAdd, lotus::sifa::Interval::point(5));
+  s.setMemory(allocaInst, lotus::sifa::Interval{1, 3, false});
+
+  std::string dumped;
+  llvm::raw_string_ostream os(dumped);
+  s.print(os);
+  os.flush();
+  EXPECT_EQ(dumped.find("<badref>"), std::string::npos);
+  EXPECT_NE(dumped.find("%0"), std::string::npos);
+  EXPECT_NE(dumped.find("mem("), std::string::npos);
+  EXPECT_NE(dumped.find("[5, 5]"), std::string::npos);
+
+  // Top canonicalization: setting or joining/widening to top omits entries.
+  const llvm::Value *xArg = F->getArg(0);
+  lotus::sifa::IntervalState sBounded(false);
+  sBounded.set(xArg, lotus::sifa::Interval{2, 8, false});
+  sBounded.setMemory(allocaInst, lotus::sifa::Interval{1, 3, false});
+  lotus::sifa::IntervalDomain dom;
+  EXPECT_EQ(dom.join(sBounded, dom.top()), dom.top());
+  EXPECT_EQ(dom.widen(dom.top(), sBounded), dom.top());
+
+  sBounded.set(xArg, lotus::sifa::Interval::top());
+  sBounded.setMemory(allocaInst, lotus::sifa::Interval::top());
+  EXPECT_TRUE(sBounded.intervals().empty());
+  EXPECT_TRUE(sBounded.memory().empty());
+  EXPECT_EQ(sBounded, dom.top());
+}
+
+TEST(SifaDagInterpreter, EqStateIsolatePreservesClassesUpdatesMemoryAndErasesSingleton) {
+  const char *ir = R"IR(
+    define void @f(i32 %a, i32 %b, i32 %c, i32 %unseen, i32* %reg1, i32* %reg2) {
+    entry:
+      ret void
+    }
+  )IR";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "EqIsolate");
+  llvm::Function *F = getFunctionChecked(*M, "f");
+  const llvm::Value *a = F->getArg(0);
+  const llvm::Value *b = F->getArg(1);
+  const llvm::Value *c = F->getArg(2);
+  const llvm::Value *unseen = F->getArg(3);
+  const llvm::Value *reg1 = F->getArg(4);
+  const llvm::Value *reg2 = F->getArg(5);
+
+  lotus::sifa::EqState s(false);
+  s.unite(a, b);
+  s.unite(b, c);
+  s.setMemory(reg1, a);
+  s.setMemory(reg2, unseen);
+
+  // Fast-path isolate on unseen key clears memory pointing to it without
+  // materializing it in parent_.
+  s.isolate(unseen);
+  EXPECT_EQ(s.getMemory(reg2), nullptr);
+  EXPECT_EQ(s.keys().count(unseen), 0u);
+
+  // Isolate the current root of {a, b, c}; remaining two stay unified, root is
+  // erased as a singleton, and reg1 updates to the surviving representative.
+  const llvm::Value *root = s.find(a);
+  std::vector<const llvm::Value *> others;
+  for (const llvm::Value *v : {a, b, c}) {
+    if (v != root)
+      others.push_back(v);
+  }
+  ASSERT_EQ(others.size(), 2u);
+
+  s.isolate(root);
+  EXPECT_EQ(s.keys().count(root), 0u);
+  EXPECT_EQ(s.find(others[0]), s.find(others[1]));
+  EXPECT_NE(s.find(root), s.find(others[0]));
+  EXPECT_EQ(s.getMemory(reg1), s.find(others[0]));
+
+  // Isolate remaining class representative: memory mapped to the now-unlinked
+  // element is updated/cleared appropriately as class dissolves.
+  const llvm::Value *remRoot = s.find(others[0]);
+  const llvm::Value *lastElem = (remRoot == others[0]) ? others[1] : others[0];
+  s.isolate(remRoot);
+  EXPECT_EQ(s.keys().count(remRoot), 0u);
+  EXPECT_EQ(s.getMemory(reg1), lastElem);
+  s.isolate(lastElem);
+  EXPECT_EQ(s.keys().count(lastElem), 0u);
+  EXPECT_EQ(s.getMemory(reg1), nullptr);
+}
+
+TEST(SifaDagInterpreter, SwitchMultiCaseAndCaseDefaultRefinementIsSoundAcrossDomains) {
+  const char *ir = R"IR(
+    define i32 @multi_case(i32 %sel) {
+    entry:
+      switch i32 %sel, label %def [
+        i32 1, label %target
+        i32 5, label %target
+      ]
+    target:
+      %isFive = icmp eq i32 %sel, 5
+      br i1 %isFive, label %onlyFive, label %other
+    onlyFive:
+      ret i32 %sel
+    other:
+      ret i32 %sel
+    def:
+      ret i32 0
+    }
+
+    define void @same_branch_target(i1 %c) {
+    entry:
+      br i1 %c, label %join, label %join
+    join:
+      br i1 %c, label %thenBB, label %elseBB
+    thenBB:
+      ret void
+    elseBB:
+      ret void
+    }
+  )IR";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "SwitchMultiCaseSoundness");
+
+  llvm::Function *mc = getFunctionChecked(*M, "multi_case");
+  const llvm::BasicBlock *onlyFive = getBlockByName(*mc, "onlyFive");
+  const llvm::BasicBlock *other = getBlockByName(*mc, "other");
+  ASSERT_NE(onlyFive, nullptr);
+  ASSERT_NE(other, nullptr);
+  const llvm::Value *selArg = mc->getArg(0);
+
+  // Interval: multi-case hull [1, 5] preserves reachability of both %sel==5 and %sel!=5.
+  auto ivFive = lotus::sifa::analyzeToWithIntervalDomain(
+      *mc, *onlyFive, lotus::sifa::IntervalState(false));
+  EXPECT_FALSE(ivFive.isBottom());
+  EXPECT_EQ(ivFive.get(selArg), lotus::sifa::Interval::point(5));
+  auto ivOther = lotus::sifa::analyzeToWithIntervalDomain(
+      *mc, *other, lotus::sifa::IntervalState(false));
+  EXPECT_FALSE(ivOther.isBottom());
+
+  // Octagon: multi-case hull [1, 5] allows %onlyFive without falsely ruling it out.
+  auto octFive = lotus::sifa::analyzeToWithOctagonDomain(
+      *mc, *onlyFive, lotus::sifa::OctagonState(false));
+  EXPECT_FALSE(octFive.isBottom());
+  expectOctagonPoint(octFive, selArg, 5);
+
+  // Eq & ExplicitValue: must not collapse %sel to 1 when 5 also targets %target.
+  auto eqFive = lotus::sifa::analyzeToWithEqDomain(
+      *mc, *onlyFive, lotus::sifa::EqState(false));
+  EXPECT_FALSE(eqFive.isBottom());
+  auto expFive = lotus::sifa::analyzeToWithExplicitValueDomain(
+      *mc, *onlyFive, lotus::sifa::ExplicitValueState(false));
+  EXPECT_FALSE(expFive.isBottom());
+
+  // Conditional branch where both true and false edges target %join must not
+  // pin %c to true, leaving %elseBB reachable across all domains.
+  llvm::Function *sb = getFunctionChecked(*M, "same_branch_target");
+  const llvm::BasicBlock *elseBB = getBlockByName(*sb, "elseBB");
+  ASSERT_NE(elseBB, nullptr);
+  EXPECT_FALSE(lotus::sifa::analyzeToWithIntervalDomain(
+                   *sb, *elseBB, lotus::sifa::IntervalState(false))
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithOctagonDomain(
+                   *sb, *elseBB, lotus::sifa::OctagonState(false))
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithEqDomain(
+                   *sb, *elseBB, lotus::sifa::EqState(false))
+                   .isBottom());
+  EXPECT_FALSE(lotus::sifa::analyzeToWithExplicitValueDomain(
+                   *sb, *elseBB, lotus::sifa::ExplicitValueState(false))
+                   .isBottom());
 }
 
 } // namespace

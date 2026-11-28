@@ -18,15 +18,20 @@
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
 
 #include <memory>
+#include <queue>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/CommandLine.h>
+#include <llvm/Support/Error.h>
 #include <llvm/Support/SourceMgr.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -72,6 +77,12 @@ static cl::opt<int> WideningFrequency(
     "widening-frequency",
     cl::desc("Widening frequency after delay (only with --symabs)"),
     cl::init(-1));
+
+static cl::opt<int> SymAbsSolverTimeoutMs(
+    "symabs-timeout",
+    cl::desc("Per-query Z3 timeout in milliseconds for --symabs (default: 1000, "
+             "0 = unlimited)"),
+    cl::init(1000));
 
 static cl::opt<bool> ReachabilityOnly("reachability",
                                       cl::desc("Only check reachability"),
@@ -134,6 +145,57 @@ static SifaLogLevel parseLogLevel(const std::string &s) {
     if (s == p.first)
       return p.second;
   return SifaLogLevel::None;
+}
+
+static bool materializeFunction(Function &F, const char *argv0) {
+  if (F.isMaterializable()) {
+    if (llvm::Error err = F.materialize()) {
+      errs() << argv0 << ": error materializing function '" << F.getName()
+             << "': " << toString(std::move(err)) << "\n";
+      return false;
+    }
+  }
+  return true;
+}
+
+static bool materializeSymAbsClosure(Module &M, Function &root, bool recursive,
+                                     const char *argv0) {
+  if (!materializeFunction(root, argv0))
+    return false;
+  for (GlobalVariable &gv : M.globals()) {
+    if (gv.isMaterializable()) {
+      if (llvm::Error err = gv.materialize()) {
+        errs() << argv0 << ": error materializing global '" << gv.getName()
+               << "': " << toString(std::move(err)) << "\n";
+        return false;
+      }
+    }
+  }
+  if (!recursive)
+    return true;
+  std::unordered_set<Function *> seen;
+  seen.insert(&root);
+  std::queue<Function *> work;
+  work.push(&root);
+  while (!work.empty()) {
+    Function *cur = work.front();
+    work.pop();
+    for (BasicBlock &BB : *cur) {
+      for (Instruction &I : BB) {
+        auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB)
+          continue;
+        Function *callee = CB->getCalledFunction();
+        if (!callee || callee->isDeclaration())
+          continue;
+        if (!materializeFunction(*callee, argv0))
+          return false;
+        if (!callee->empty() && seen.insert(callee).second)
+          work.push(callee);
+      }
+    }
+  }
+  return true;
 }
 
 template <typename DomainT, typename StateT>
@@ -216,7 +278,8 @@ int main(int argc, char **argv) {
 
   LLVMContext context;
   SMDiagnostic err;
-  std::unique_ptr<Module> module = parseIRFile(InputFilename, err, context);
+  std::unique_ptr<Module> module = getLazyIRFileModule(
+      InputFilename, err, context, /*ShouldLazyLoadMetadata=*/true);
   if (!module) {
     err.print(argv[0], errs());
     return 1;
@@ -238,14 +301,26 @@ int main(int argc, char **argv) {
              << "' not found\n";
       return 1;
     }
+    if (!targetFunc->isDeclaration() &&
+        !materializeFunction(*targetFunc, argv[0])) {
+      return 1;
+    }
   } else {
     targetFunc = module->getFunction("main");
+    if (targetFunc && !targetFunc->isDeclaration()) {
+      if (!materializeFunction(*targetFunc, argv[0]))
+        return 1;
+    }
     if (!targetFunc || targetFunc->isDeclaration() || targetFunc->empty()) {
       targetFunc = nullptr;
       for (auto &F : *module) {
-        if (!F.isDeclaration() && !F.empty()) {
-          targetFunc = &F;
-          break;
+        if (!F.isDeclaration()) {
+          if (!materializeFunction(F, argv[0]))
+            return 1;
+          if (!F.empty()) {
+            targetFunc = &F;
+            break;
+          }
         }
       }
     }
@@ -294,10 +369,16 @@ int main(int argc, char **argv) {
       options.wideningDelay =
           WideningDelay.getNumOccurrences() ? WideningDelay.getValue() : 20;
       options.wideningFrequency = WideningFrequency.getValue();
+      options.solverTimeoutMs = SymAbsSolverTimeoutMs.getValue();
       options.validateLlvmSubset = !NoValidateSubset;
       options.logLevel = logLevel;
       if (logLevel >= SifaLogLevel::Progress)
         options.progressStream = &errs();
+
+      if (!materializeSymAbsClosure(*module, *targetFunc, options.recursive,
+                                    argv[0])) {
+        return 1;
+      }
 
       unsigned nBlocks = 0;
       for (auto &BB : *targetFunc)

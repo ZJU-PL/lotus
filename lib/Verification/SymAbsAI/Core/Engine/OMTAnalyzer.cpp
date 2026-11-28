@@ -151,7 +151,8 @@ bool OMTAnalyzer::strongestConsequence(AbstractValue *result, z3::expr phi,
   bool retry_unknown_without_timeout =
       cfg.get<bool>("Analyzer", "OMTRetryUnknownWithoutTimeout", true);
 
-  z3::solver feasibility(ctx);
+  z3::solver feasibility(ctx, z3::solver::simple());
+  applySolverTimeout(feasibility);
   feasibility.add(phi);
   auto feas_res = checkWithStats(&feasibility);
 

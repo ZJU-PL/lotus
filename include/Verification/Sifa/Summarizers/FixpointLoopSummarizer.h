@@ -59,7 +59,7 @@ public:
 
     const void *innerKey = star.getInner() ? star.getInner().get() : nullptr;
     State cached;
-    if (lookupCache(innerKey, input, cached)) {
+    if (lookupCache(cache_, innerKey, input, cached)) {
       stats_.stop(SifaStats::Key::LOOP_SUMMARIZER_OVERALL_TIME);
       return cached;
     }
@@ -67,23 +67,53 @@ public:
     stats_.increment(SifaStats::Key::LOOP_SUMMARIZER_CACHE_MISSES);
     stats_.start(SifaStats::Key::LOOP_SUMMARIZER_NEW_COMPUTATION_TIME);
     State result = summarizeInternal(star.getInner(), input);
-    putCache(innerKey, input, result);
+    putCache(cache_, innerKey, input, result);
+    stats_.stop(SifaStats::Key::LOOP_SUMMARIZER_NEW_COMPUTATION_TIME);
+    stats_.stop(SifaStats::Key::LOOP_SUMMARIZER_OVERALL_TIME);
+    return result;
+  }
+
+  State summarize(const lotus::pathexpressions::Star<L> &star,
+                  const RegexDag<L> *prebuiltDag,
+                  const State &input) override {
+    if (!prebuiltDag) {
+      return summarize(star, input);
+    }
+    stats_.start(SifaStats::Key::LOOP_SUMMARIZER_OVERALL_TIME);
+    stats_.increment(SifaStats::Key::LOOP_SUMMARIZER_APPLICATIONS);
+
+    const void *dagKey = static_cast<const void *>(prebuiltDag);
+    State cached;
+    if (lookupCache(dagCache_, dagKey, input, cached)) {
+      stats_.stop(SifaStats::Key::LOOP_SUMMARIZER_OVERALL_TIME);
+      return cached;
+    }
+
+    stats_.increment(SifaStats::Key::LOOP_SUMMARIZER_CACHE_MISSES);
+    stats_.start(SifaStats::Key::LOOP_SUMMARIZER_NEW_COMPUTATION_TIME);
+    State result = summarizeDagInternal(*prebuiltDag, input);
+    putCache(dagCache_, dagKey, input, result);
     stats_.stop(SifaStats::Key::LOOP_SUMMARIZER_NEW_COMPUTATION_TIME);
     stats_.stop(SifaStats::Key::LOOP_SUMMARIZER_OVERALL_TIME);
     return result;
   }
 
 private:
+  using CacheMap =
+      std::unordered_map<const void *, std::vector<std::pair<State, State>>>;
+
   // Per-inner-regex cache: map from inner regex pointer to list of (input,
   // result) pairs. Using an unordered_map keyed by the inner regex pointer
   // avoids scanning all entries for every lookup; the per-key list is still
   // scanned linearly but is typically tiny (one entry per distinct input state
   // for that loop body).
-  std::unordered_map<const void *, std::vector<std::pair<State, State>>> cache_;
+  CacheMap cache_;
+  CacheMap dagCache_;
 
-  bool lookupCache(const void *innerKey, const State &input, State &out) const {
-    auto it = cache_.find(innerKey);
-    if (it == cache_.end())
+  bool lookupCache(const CacheMap &map, const void *key, const State &input,
+                   State &out) const {
+    auto it = map.find(key);
+    if (it == map.end())
       return false;
     for (const auto &e : it->second) {
       if (domain_.equal(e.first, input)) {
@@ -93,12 +123,17 @@ private:
     }
     return false;
   }
-  void putCache(const void *innerKey, const State &input, const State &result) {
-    cache_[innerKey].emplace_back(input, result);
+  static void putCache(CacheMap &map, const void *key, const State &input,
+                       const State &result) {
+    map[key].emplace_back(input, result);
   }
 
   State summarizeInternal(const RegexRef &inner, const State &input) {
     const auto &dag = starDagCache_.dagOf(inner);
+    return summarizeDagInternal(dag, input);
+  }
+
+  State summarizeDagInternal(const RegexDag<L> &dag, const State &input) {
     FullOverlay<L> full;
 
     State pre = input;
