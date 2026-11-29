@@ -40,10 +40,15 @@ private:
   ProgressBarStyle Style;
 
   /// @brief Console window width
-  unsigned WindowWidth;
+  unsigned WindowWidth{0};
 
   /// @brief The buffer of characters that forms the visual progress bar
-  char *ProgressBuffer;
+  char *ProgressBuffer{nullptr};
+
+  /// Whether progress output is safe for the current stdout stream.
+  /// Progress bars use carriage returns and ANSI escapes, so they are only
+  /// rendered when stdout is an interactive terminal.
+  bool Enabled{false};
 
   /// @brief How frequently to update the progress bar
   /// @details For example, if Delta is 0.01, the bar updates every 1%

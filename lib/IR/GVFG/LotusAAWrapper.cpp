@@ -1604,13 +1604,20 @@ void LotusAAWrapper::getAnalysisUsage(
 bool LotusAAWrapper::runOnModule(Module &M) {
   auto &lotus = getAnalysis<LotusAA>();
   auto &builder = getAnalysis<GuardedValueFlowGraphBuilderPass>();
+  unsigned partially_adapted = 0;
 
   for (Function &F : M) {
     if (F.isDeclaration() || !builder.hasGraphFor(F))
       continue;
     if (IntraLotusAA *pta = lotus.getPtGraph(&F))
-      (void)adaptFunction(builder.getGraph(F), *pta, lotus, builder);
+      partially_adapted +=
+          !adaptFunction(builder.getGraph(F), *pta, lotus, builder);
   }
+
+  if (partially_adapted != 0)
+    errs() << "[gvfg-adapter] " << partially_adapted
+           << " function(s) were partially adapted; detailed diagnostics "
+              "remain attached to their graphs\n";
 
   return false;
 }
@@ -1619,8 +1626,6 @@ bool LotusAAWrapper::adaptFunction(
     GuardedValueFlowGraph &graph, IntraLotusAA &pta, LotusAA &lotus,
     GuardedValueFlowGraphBuilderPass &builder) {
   auto fail = [&](const std::string &reason) {
-    errs() << "[gvfg-adapter] Partially adapted function "
-           << graph.getBaseFunction()->getName() << ": " << reason << "\n";
     GuardedValueFlowGraph::Diagnostic diagnostic;
     diagnostic.origin = GuardedValueFlowGraph::Diagnostic::Origin::Adapter;
     diagnostic.severity = GuardedValueFlowGraph::Diagnostic::Severity::Warning;

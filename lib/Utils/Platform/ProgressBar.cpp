@@ -11,8 +11,14 @@ ProgressBar::ProgressBar(const std::string &Title, ProgressBarStyle Style,
                          float UpdateFrequency)
     : Title(Title), Style(Style), UpdateFrequency(UpdateFrequency) {
 
+  // A progress bar is terminal UI. Do not emit cursor controls into pipes or
+  // redirected logs used by batch analyses.
+  Enabled = isatty(STDOUT_FILENO) != 0;
+  if (!Enabled)
+    return;
+
   struct winsize WinSize{};
-  ioctl(STDIN_FILENO, TIOCGWINSZ, &WinSize);
+  ioctl(STDOUT_FILENO, TIOCGWINSZ, &WinSize);
   if (WinSize.ws_col > 80) {
     WindowWidth = 80;
   } else if (WinSize.ws_col >= Title.length() + 15) {
@@ -37,6 +43,9 @@ ProgressBar::ProgressBar(const std::string &Title, ProgressBarStyle Style,
 
 // Displays the current progress percentage.
 void ProgressBar::showProgress(float Percent) {
+  if (!Enabled)
+    return;
+
   if (Percent < 0)
     Percent = 0;
   else if (Percent > 1)
@@ -87,6 +96,9 @@ void ProgressBar::showProgress(float Percent) {
 
 // Resizes the progress bar based on current terminal width.
 void ProgressBar::resize() {
+  if (!Enabled)
+    return;
+
   // clear the line.
   printf("\r\033[K");
 
