@@ -31,6 +31,8 @@ target_link_libraries(CanaryAliasAnalysisWrapper
         Andersen
         CanaryDyckAA
         CanaryUnderApproxAA
+        SeaDsaAnalysis
+        AliasSpecManager
         ${alias_wrapper_llvm_libs}
 )
 target_include_directories(CanaryAliasAnalysisWrapper PUBLIC

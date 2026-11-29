@@ -15,9 +15,12 @@
 #include <llvm/IR/Instruction.h>
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <map>
+#include <optional>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace llvm {
@@ -34,6 +37,7 @@ class AbstractValue;
 class Analyzer;
 class Fragment;
 class FunctionContext;
+class HeapRegionOracle;
 class InstructionSemantics;
 class ValueMapping;
 
@@ -103,6 +107,53 @@ using SymAbsCallAssumptionHook = std::function<void(
     const llvm::CallBase &, z3::solver &, InstructionSemantics &,
     const Fragment &, const ValueMapping &)>;
 
+/// Strip pointer casts on \p CB's called operand and return the direct callee
+/// function if resolvable, or nullptr for indirect/asm calls.
+const llvm::Function *getDirectCalledFunction(const llvm::CallBase &CB);
+
+/// Categories of declared C library memory/string/allocation calls checked by
+/// Route-B property checkers for NullDereference / BufferOverflow / invalid free.
+enum class LibcMemoryOpKind {
+  None,
+  MemcpyLike,
+  Memset,
+  Strcpy,
+  Strncpy,
+  Strcat,
+  Strncat,
+  Strlen,
+  Strcmp,
+  Strncmp,
+  Free,
+};
+
+LibcMemoryOpKind classifyLibcMemoryOp(const llvm::CallBase &CB);
+std::optional<uint64_t> getConstantCStringBytes(const llvm::Value *ptr);
+
+struct FreeArgAnalysis {
+  bool mayBeNonHeap = false;
+  bool mayBeNull = false;
+  bool onlyNonHeap = false;
+  bool mayBeHeap = false;
+  bool hasUnknownSource = false;
+};
+
+FreeArgAnalysis inspectFreeArgument(const llvm::Value *ptr);
+
+/// Return true if executing \p CB may abort/halt execution or impose an
+/// uncertain assumption so instructions/blocks after \p CB are no longer
+/// guaranteed to be reached.
+bool isCallBarriersMustReachability(const llvm::CallBase &CB);
+
+/// Compute the set of basic blocks guaranteed to be executed on every concrete
+/// invocation when starting from a single entry function (straight-line
+/// unconditional blocks and straight-line unconditional direct callees before any
+/// conditional branch, assumption, or unknown call). Used to distinguish
+/// definite reachable errors (`Error`) from over-approximated conditional
+/// warnings (`Warning`).
+std::unordered_set<const llvm::BasicBlock *>
+computeMustReachableBlocks(llvm::ArrayRef<const llvm::Function *> entryFunctions);
+
 /// Route-B per-block checker: given an abstract state valid at entry to \p bb
 /// (after PHIs, before non-PHI instructions), incrementally steps a Z3 solver
 /// across \p bb and evaluates every requested property at each check site
@@ -111,13 +162,16 @@ void checkBlockWithSymAbsState(
     const FunctionContext &fctx, llvm::BasicBlock *bb,
     const AbstractValue *entryState, llvm::ArrayRef<PropertyKind> properties,
     PropertyCheckReport &report,
-    const SymAbsCallAssumptionHook &callAssumptionHook = {});
+    const SymAbsCallAssumptionHook &callAssumptionHook = {},
+    bool blockMustReachable = false,
+    const HeapRegionOracle *oracle = nullptr);
 
 /// Run Route-B property checks over all basic blocks in \p targetFunc using
 /// \p analyzer->at(&BB).
 PropertyCheckReport checkFunctionProperties(
     Analyzer *analyzer, llvm::Function *targetFunc,
-    llvm::ArrayRef<PropertyKind> properties);
+    llvm::ArrayRef<PropertyKind> properties,
+    const HeapRegionOracle *oracle = nullptr);
 
 } // namespace symabs_ai
 

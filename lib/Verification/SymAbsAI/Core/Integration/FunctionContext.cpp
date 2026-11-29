@@ -13,6 +13,7 @@
 #include "Verification/SymAbsAI/Core/Foundation/MemoryModel.h"
 #include "Verification/SymAbsAI/Core/Foundation/RepresentedValue.h"
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
+#include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
 // #include "Verification/SymAbsAI/Core/Foundation/Repr.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
@@ -68,6 +69,49 @@ FunctionContext::FunctionContext(llvm::Function *func,
       UndefinedBehaviorFlag_(getZ3().bool_const("__UNDEF_BEHAVIOR__")),
       Config_(std::move(config)), DominatorTreePass_(nullptr) {
   using namespace llvm;
+  if (ModuleContext_) {
+    if (const HeapRegionOracle *oracle = ModuleContext_->getHeapRegionOracle()) {
+      const int rawMaxSlots = Config_.get<int>("RegionModel", "MaxSlots", 24);
+      const std::size_t maxSlots =
+          rawMaxSlots > 0 ? static_cast<std::size_t>(rawMaxSlots) : 0;
+      if (maxSlots > 0 && Function_ && !Function_->isDeclaration() &&
+          !Function_->empty()) {
+        auto cands =
+            oracle->collectFunctionScalarCandidates(*Function_, maxSlots);
+        RegionSlots_.reserve(cands.size());
+        for (const auto &c : cands) {
+          const uint32_t slotId =
+              ModuleContext_->getOrAssignRegionSlot(c.key);
+          RegionSlotIndex_.emplace(c.key, RegionSlots_.size());
+          RegionSlots_.push_back(RegionSlotInfo{
+              c.key, slotId, c.valueType, c.isPointer, c.intBits});
+        }
+        if (Config_.get<bool>("RegionModel", "SeedEntryGlobals", false) &&
+            Function_->getName() == "main") {
+          const std::size_t extraBudget =
+              RegionSlots_.size() < maxSlots
+                  ? std::min<std::size_t>(8, maxSlots - RegionSlots_.size())
+                  : 0;
+          if (extraBudget > 0) {
+            auto entryGlobals = oracle->collectEntryGlobalInitializers(
+                *Function_, extraBudget + RegionSlots_.size());
+            std::size_t added = 0;
+            for (const auto &eg : entryGlobals) {
+              if (RegionSlotIndex_.count(eg.key))
+                continue;
+              const uint32_t slotId =
+                  ModuleContext_->getOrAssignRegionSlot(eg.key);
+              RegionSlotIndex_.emplace(eg.key, RegionSlots_.size());
+              RegionSlots_.push_back(RegionSlotInfo{
+                  eg.key, slotId, eg.valueType, eg.isPointer, eg.intBits});
+              if (++added >= extraBudget)
+                break;
+            }
+          }
+        }
+      }
+    }
+  }
   MemoryModel_ = MemoryModel::New(*this);
   FloatingPointModel_ = FloatingPointModel::New(*this);
 
@@ -583,6 +627,14 @@ FunctionContext::valuesAvailableIn(llvm::BasicBlock *bb, bool after) const {
   std::sort(result.begin(), result.end());
 
   return result;
+}
+
+const RegionSlotInfo *
+FunctionContext::findRegionSlot(const RegionKey &key) const {
+  auto it = RegionSlotIndex_.find(key);
+  if (it == RegionSlotIndex_.end())
+    return nullptr;
+  return &RegionSlots_[it->second];
 }
 
 // non-default destructor needed for unique_ptr on incomplete type

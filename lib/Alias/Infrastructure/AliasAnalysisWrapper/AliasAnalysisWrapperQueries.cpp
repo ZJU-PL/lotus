@@ -12,6 +12,7 @@
  */
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "SeaDsaState.h"
 
 #if LOTUS_AA_WRAPPER_ENABLE_DDA
 #include "Alias/DemandDriven/DDA/FlowDDA.h"
@@ -25,10 +26,13 @@
 #endif
 #include "Alias/UnificationBased/DyckAA/DyckAliasAnalysis.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/MemoryLocation.h>
 #include <llvm/IR/Constants.h>
+#include <llvm/IR/GlobalValue.h>
+#include <llvm/IR/Instructions.h>
 
 using namespace llvm;
 using namespace lotus;
@@ -148,6 +152,8 @@ AliasResult AliasAnalysisWrapper::query(const MemoryLocation &loc1,
   }
   if (_andersen_aa)
     return _andersen_aa->alias(loc1, loc2);
+  if (_seadsa_state && _module)
+    return querySeaDsaLocations(*_seadsa_state, *_module, loc1, loc2);
   if (_llvm_aa)
     return _llvm_aa->alias(loc1, loc2);
   return query(loc1.Ptr, loc2.Ptr);
@@ -209,6 +215,14 @@ bool AliasAnalysisWrapper::mayNull(const Value *v) {
     return true;
   if (_dyck_aa && _initialized)
     return _dyck_aa->mayNull(const_cast<Value *>(v));
+  if (_seadsa_state && _initialized) {
+    const Value *stripped = v->stripPointerCasts();
+    if (isa<AllocaInst>(stripped))
+      return false;
+    if (const auto *GV = dyn_cast<GlobalValue>(stripped))
+      return GV->hasExternalWeakLinkage();
+    return true;
+  }
 #if LOTUS_AA_WRAPPER_ENABLE_CCLYZER
   if (_cclyzer_aa && _initialized)
     return _cclyzer_aa->isNullPointer(v);
@@ -238,6 +252,46 @@ bool AliasAnalysisWrapper::getPointsToSet(const Value *ptr,
   ptsSet.clear();
   if (_andersen_aa && _initialized && _andersen_aa->getPointsToSet(ptr, ptsSet))
     return true;
+  if (_seadsa_state && _initialized && _seadsa_state->globalAnalysis) {
+    const Value *stripped = ptr->stripPointerCasts();
+    if (!stripped)
+      return false;
+    const Function *fn = nullptr;
+    if (const auto *I = dyn_cast<Instruction>(stripped))
+      fn = I->getFunction();
+    else if (const auto *A = dyn_cast<Argument>(stripped))
+      fn = A->getParent();
+    else if (_module) {
+      for (const Function &F : *_module) {
+        if (!F.isDeclaration() && _seadsa_state->globalAnalysis->hasGraph(F)) {
+          const seadsa::Graph &cand =
+              _seadsa_state->globalAnalysis->getGraph(F);
+          if (isa<GlobalValue>(stripped)
+                  ? const_cast<seadsa::Graph &>(cand).hasScalarCell(*stripped)
+                  : cand.hasCell(*stripped)) {
+            fn = &F;
+            break;
+          }
+        }
+      }
+    }
+    if (!fn || !_seadsa_state->globalAnalysis->hasGraph(*fn))
+      return false;
+    seadsa::Graph &G = _seadsa_state->globalAnalysis->getGraph(*fn);
+    if (isa<GlobalValue>(stripped) ? !G.hasScalarCell(*stripped)
+                                   : !G.hasCell(*stripped))
+      return false;
+    const seadsa::Cell &c = G.getCell(*stripped);
+    const seadsa::Node *n = c.getNode();
+    if (!n || n->isUnknown() || n->isIntToPtr() || n->isPtrToInt() ||
+        n->isExternal() || n->isIncomplete())
+      return false;
+    const auto &sites = n->getAllocSites();
+    if (sites.empty())
+      return false;
+    ptsSet.assign(sites.begin(), sites.end());
+    return true;
+  }
 #if LOTUS_AA_WRAPPER_ENABLE_CCLYZER
   if (_cclyzer_aa && _initialized && _cclyzer_aa->getPointsToSet(ptr, ptsSet))
     return true;
@@ -296,6 +350,14 @@ bool AliasAnalysisWrapper::getPointsToSetSize(const Value *ptr,
     }
     return false;
   }
+  if (_seadsa_state) {
+    std::vector<const Value *> ptsSet;
+    if (getPointsToSet(ptr, ptsSet)) {
+      outSize = ptsSet.size();
+      return true;
+    }
+    return false;
+  }
 #if LOTUS_AA_WRAPPER_ENABLE_TPA
   if (_tpa_aa) {
     const Value *stripped = ptr->stripPointerCasts();
@@ -337,6 +399,25 @@ void AliasAnalysisWrapper::getIndirectCallTargets(
       for (const Value *v : ptsSet) {
         if (const auto *F = dyn_cast<llvm::Function>(v))
           targets.push_back(F);
+      }
+    }
+    return;
+  }
+  if (_seadsa_state) {
+    seadsa::DsaCallSite dsaCS(*call);
+    if (const llvm::Function *direct = dsaCS.getCallee()) {
+      targets.push_back(direct);
+      return;
+    }
+    if (_seadsa_state->completeCG) {
+      SmallPtrSet<const llvm::Function *, 16> seen;
+      for (auto it = _seadsa_state->completeCG->begin(*call),
+                et = _seadsa_state->completeCG->end(*call);
+           it != et; ++it) {
+        if (const llvm::Function *F = *it) {
+          if (seen.insert(F).second)
+            targets.push_back(F);
+        }
       }
     }
     return;

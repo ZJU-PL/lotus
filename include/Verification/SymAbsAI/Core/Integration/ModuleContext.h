@@ -5,11 +5,15 @@
  */
 #pragma once
 
+#include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 #include "Verification/SymAbsAI/Core/Integration/ResultStore.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/Utils.h"
 
+#include <cstdint>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -22,9 +26,14 @@ class ReturnInst;
 class DataLayout;
 } // namespace llvm
 
+namespace lotus {
+class AliasAnalysisWrapper;
+} // namespace lotus
+
 namespace symabs_ai {
 class Analyzer;
 class FunctionContext;
+class HeapRegionOracle;
 
 /**
  * Encapsulates module-wide state needed by SymAbsAI analyses.
@@ -44,6 +53,11 @@ private:
   mutable int RecurDepth_ = 0;
   unique_ptr<llvm::DataLayout> DataLayout_;
   unique_ptr<llvm::TargetLibraryInfo> TLI_;
+  const HeapRegionOracle *ExternalOracle_ = nullptr;
+  mutable std::shared_ptr<lotus::AliasAnalysisWrapper> OwnedAA_;
+  mutable unique_ptr<HeapRegionOracle> OwnedOracle_;
+  mutable bool TriedAutoOracle_ = false;
+  mutable std::map<RegionKey, uint32_t> RegionSlotIds_;
 
   z3::expr formulaForBuiltin(llvm::Function *function) const;
   z3::expr substituteReturn(z3::expr formula, ValueMapping vmap,
@@ -54,6 +68,12 @@ public:
   static std::string readGlobalString(llvm::Module *module, const char *name);
 
   ModuleContext(llvm::Module *module, configparser::Config config);
+  ~ModuleContext();
+
+  void setHeapRegionOracle(const HeapRegionOracle *oracle);
+  const HeapRegionOracle *getHeapRegionOracle() const;
+  uint32_t getOrAssignRegionSlot(const RegionKey &key) const;
+  std::optional<uint32_t> findRegionSlotId(const RegionKey &key) const;
 
   z3::expr formulaFor(llvm::Function *function) const;
 

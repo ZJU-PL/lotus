@@ -114,3 +114,15 @@ void makePairSort(z3::context &ctx, z3::sort &dest_sort,
                   z3::func_decl &dest_constr, const char *src_get_a_name,
                   z3::sort src_get_a_sort, const char *src_get_b_name,
                   z3::sort src_get_b_sort, const char *src_constr_name);
+
+/**
+ * Creates a Z3 tuple sort with four components.
+ */
+void makeTuple4Sort(z3::context &ctx, z3::sort &dest_sort,
+                    z3::func_decl &dest_get_a, z3::func_decl &dest_get_b,
+                    z3::func_decl &dest_get_c, z3::func_decl &dest_get_d,
+                    z3::func_decl &dest_constr, const char *src_get_a_name,
+                    z3::sort src_get_a_sort, const char *src_get_b_name,
+                    z3::sort src_get_b_sort, const char *src_get_c_name,
+                    z3::sort src_get_c_sort, const char *src_get_d_name,
+                    z3::sort src_get_d_sort, const char *src_constr_name);

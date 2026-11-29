@@ -710,6 +710,15 @@ void IntraBlockBuilder::visitSelectInst(SelectInst &SI) {
 
   Cell thenC = valueCell(*SI.getOperand(1));
   Cell elseC = valueCell(*SI.getOperand(2));
+  if (thenC.isNull() && elseC.isNull()) return;
+  if (thenC.isNull()) {
+    m_graph.mkCell(SI, Cell(elseC, 0));
+    return;
+  }
+  if (elseC.isNull()) {
+    m_graph.mkCell(SI, Cell(thenC, 0));
+    return;
+  }
   thenC.unify(elseC);
 
   // -- create result cell
@@ -754,7 +763,7 @@ void IntraBlockBuilder::visitLoadInst(LoadInst &LI) {
   }
 
   Cell base = valueCell(*LI.getPointerOperand()->stripPointerCasts());
-  assert(!base.isNull());
+  if (base.isNull() || !base.getNode()) return;
   base.addAccessedType(0, LI.getType());
   base.setRead();
   // update/create the link
@@ -863,7 +872,7 @@ void IntraBlockBuilder::visitStoreInst(StoreInst &SI) {
   }
 
   Cell base = valueCell(*SI.getPointerOperand()->stripPointerCasts());
-  assert(!base.isNull());
+  if (base.isNull() || !base.getNode()) return;
 
   base.setModified();
 
@@ -911,7 +920,7 @@ void IntraBlockBuilder::visitBitCastInst(BitCastInst &I) {
     return; // do nothing if null
 
   seadsa::Cell arg = valueCell(*I.getOperand(0));
-  assert(!arg.isNull());
+  if (arg.isNull() || !arg.getNode()) return;
   m_graph.mkCell(I, arg);
 }
 
@@ -1278,7 +1287,8 @@ void IntraBlockBuilder::visitIndirectCall(CallBase &I) {
   const Value &calledV = *(I.getCalledOperand());
   if (m_graph.hasCell(calledV)) {
     Cell calledC = m_graph.getCell(calledV);
-    m_graph.mkCallSite(I, calledC);
+    if (!calledC.isNull() && calledC.getNode())
+      m_graph.mkCallSite(I, calledC);
   } else {
     LOG("dsa",
         errs() << "WARNING: no cell found for callee in indirect call.\n";);
@@ -1523,10 +1533,9 @@ void IntraBlockBuilder::visitCallBase(CallBase &I) {
   // -- something unexpected. Keep an assert so that we know that something
   // -- unexpected happened.
 
-  // calls that have no pointer arg
-  // nothing is expected here
-  assert(false && "Unexpected CallSite");
-  llvm_unreachable("Unexpected");
+  // calls that have no pointer arg or unusual call target: assign fresh cell safely
+  m_graph.mkCell(I, Cell(m_graph.mkNode(), 0));
+  return;
   // TODO: handle variable argument functions
 }
 

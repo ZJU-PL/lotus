@@ -17,12 +17,18 @@
 #include "Verification/Sifa/Domain/AbstractDomain.h"
 #include "Verification/Sifa/Domain/IntervalDomain.h"
 #include "Verification/Sifa/Domain/OctagonMatrix.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
+#include "Verification/Sifa/RegionMemoryMap.h"
 
+#include <map>
+#include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
 #include <vector>
 
 namespace llvm {
+class Module;
 class raw_ostream;
 } // namespace llvm
 
@@ -44,12 +50,23 @@ public:
       : isBottom_(isBottom), isMatrixClosed_(isClosed),
         varToIndex_(std::move(varToIndex)), matrix_(std::move(matrix)) {}
 
+  OctagonState(std::unordered_map<const llvm::Value *, std::size_t> varToIndex,
+               std::map<RegionKey, std::size_t> regionToIndex,
+               OctagonMatrix matrix, bool isBottom = false,
+               bool isClosed = false)
+      : isBottom_(isBottom), isMatrixClosed_(isClosed),
+        varToIndex_(std::move(varToIndex)),
+        regionToIndex_(std::move(regionToIndex)), matrix_(std::move(matrix)) {}
+
   bool isBottom() const { return isBottom_; }
   void setBottom(bool b) { isBottom_ = b; }
 
   const std::unordered_map<const llvm::Value *, std::size_t> &
   varToIndex() const {
     return varToIndex_;
+  }
+  const std::map<RegionKey, std::size_t> &regionToIndex() const {
+    return regionToIndex_;
   }
   const OctagonMatrix &matrix() const { return matrix_; }
 
@@ -69,6 +86,18 @@ public:
     return memory_;
   }
 
+  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
+  RegionMap &regionMemory() { return regionMemory_; }
+  const RegionMap &regionMemory() const { return regionMemory_; }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return zeroInitRegions_;
+  }
+  void clearRegionMemory() {
+    regionMemory_.clear();
+    zeroInitRegions_.clear();
+  }
+
   OctagonState join(const OctagonState &other) const {
     if (isBottom_ || hasNegativeSelfLoop())
       return other;
@@ -79,9 +108,11 @@ public:
     // a variable completely unconstrained, so only variables present in BOTH
     // states can retain finite bounds after join.
     std::vector<const llvm::Value *> sharedVars;
+    std::vector<RegionKey> sharedRegs;
     std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
     const std::size_t limit =
-        std::min(varToIndex_.size(), other.varToIndex_.size());
+        std::min(varToIndex_.size(), other.varToIndex_.size()) +
+        std::min(regionToIndex_.size(), other.regionToIndex_.size());
     sharedVars.reserve(limit);
     sharedPairs.reserve(limit);
     const auto &smaller = (varToIndex_.size() <= other.varToIndex_.size())
@@ -99,6 +130,13 @@ public:
       sharedPairs.emplace_back(thisSmaller ? kv.second : it->second,
                                thisSmaller ? it->second : kv.second);
     }
+    for (const auto &kv : regionToIndex_) {
+      auto it = other.regionToIndex_.find(kv.first);
+      if (it == other.regionToIndex_.end())
+        continue;
+      sharedRegs.push_back(kv.first);
+      sharedPairs.emplace_back(kv.second, it->second);
+    }
 
     const OctagonMatrix &c1 = closedMatrix();
     const OctagonMatrix &c2 = other.closedMatrix();
@@ -108,8 +146,13 @@ public:
 
     OctagonState out;
     out.varToIndex_.reserve(keptPositions.size());
+    const std::size_t numVars = sharedVars.size();
     for (std::size_t a = 0; a < keptPositions.size(); ++a) {
-      out.varToIndex_[sharedVars[keptPositions[a]]] = a;
+      const std::size_t pos = keptPositions[a];
+      if (pos < numVars)
+        out.varToIndex_[sharedVars[pos]] = a;
+      else
+        out.regionToIndex_[sharedRegs[pos - numVars]] = a;
     }
     out.matrix_ = std::move(joinedMat);
     // Absent memory region denotes top; join only intersects regions present in
@@ -119,6 +162,12 @@ public:
       if (it == other.memory_.end())
         continue;
       out.setMemory(kv.first, kv.second.join(it->second));
+    }
+    out.regionMemory_ = regionMemory_;
+    out.regionMemory_.joinWith(other.regionMemory_);
+    for (uint32_t z : zeroInitRegions_) {
+      if (other.zeroInitRegions_.count(z) != 0)
+        out.zeroInitRegions_.insert(z);
     }
     return out;
   }
@@ -131,13 +180,21 @@ public:
 
     const OctagonMatrix &otherClosed = other.closedMatrix();
     std::vector<const llvm::Value *> sharedVars;
+    std::vector<RegionKey> sharedRegs;
     std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
     sharedVars.reserve(varToIndex_.size());
-    sharedPairs.reserve(varToIndex_.size());
+    sharedPairs.reserve(varToIndex_.size() + regionToIndex_.size());
     for (const auto &kv : varToIndex_) {
       auto it = other.varToIndex_.find(kv.first);
       if (it != other.varToIndex_.end()) {
         sharedVars.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
+      }
+    }
+    for (const auto &kv : regionToIndex_) {
+      auto it = other.regionToIndex_.find(kv.first);
+      if (it != other.regionToIndex_.end()) {
+        sharedRegs.push_back(kv.first);
         sharedPairs.emplace_back(kv.second, it->second);
       }
     }
@@ -149,8 +206,13 @@ public:
 
     OctagonState out;
     out.varToIndex_.reserve(keptPositions.size());
+    const std::size_t numVars = sharedVars.size();
     for (std::size_t a = 0; a < keptPositions.size(); ++a) {
-      out.varToIndex_[sharedVars[keptPositions[a]]] = a;
+      const std::size_t pos = keptPositions[a];
+      if (pos < numVars)
+        out.varToIndex_[sharedVars[pos]] = a;
+      else
+        out.regionToIndex_[sharedRegs[pos - numVars]] = a;
     }
     out.matrix_ = std::move(widenedMat);
     for (const auto &kv : memory_) {
@@ -158,6 +220,12 @@ public:
       if (it == other.memory_.end())
         continue;
       out.setMemory(kv.first, kv.second.widen(it->second));
+    }
+    out.regionMemory_ = regionMemory_;
+    out.regionMemory_.widenWith(other.regionMemory_);
+    for (uint32_t z : zeroInitRegions_) {
+      if (other.zeroInitRegions_.count(z) != 0)
+        out.zeroInitRegions_.insert(z);
     }
     return out;
   }
@@ -169,25 +237,38 @@ public:
       return false;
     const OctagonMatrix &aClosed = closedMatrix();
     const OctagonMatrix &bClosed = b.closedMatrix();
-    for (const auto &kvB1 : b.varToIndex_) {
-      const std::size_t iB = kvB1.second;
-      auto itA1 = varToIndex_.find(kvB1.first);
-      for (const auto &kvB2 : b.varToIndex_) {
-        const std::size_t jB = kvB2.second;
-        auto itA2 = varToIndex_.find(kvB2.first);
+
+    struct IndexPair {
+      bool foundInA = false;
+      std::size_t idxA = 0;
+      std::size_t idxB = 0;
+    };
+    std::vector<IndexPair> bVars;
+    bVars.reserve(b.varToIndex_.size() + b.regionToIndex_.size());
+    for (const auto &kv : b.varToIndex_) {
+      auto itA = varToIndex_.find(kv.first);
+      bVars.push_back({itA != varToIndex_.end(),
+                       itA != varToIndex_.end() ? itA->second : 0, kv.second});
+    }
+    for (const auto &kv : b.regionToIndex_) {
+      auto itA = regionToIndex_.find(kv.first);
+      bVars.push_back({itA != regionToIndex_.end(),
+                       itA != regionToIndex_.end() ? itA->second : 0, kv.second});
+    }
+    for (const auto &p1 : bVars) {
+      for (const auto &p2 : bVars) {
         for (int si = 0; si < 2; ++si) {
           for (int sj = 0; sj < 2; ++sj) {
-            const std::size_t rowB = 2 * iB + si;
-            const std::size_t colB = 2 * jB + sj;
+            const std::size_t rowB = 2 * p1.idxB + si;
+            const std::size_t colB = 2 * p2.idxB + sj;
             auto cb = bClosed.get(rowB, colB);
             if (!cb)
               continue;
             if (rowB == colB && *cb >= 0)
               continue;
-            if (itA1 == varToIndex_.end() || itA2 == varToIndex_.end())
+            if (!p1.foundInA || !p2.foundInA)
               return false;
-            auto ca =
-                aClosed.get(2 * itA1->second + si, 2 * itA2->second + sj);
+            auto ca = aClosed.get(2 * p1.idxA + si, 2 * p2.idxA + sj);
             if (!ca || *ca > *cb)
               return false;
           }
@@ -198,6 +279,12 @@ public:
       auto itA = memory_.find(kv.first);
       const Interval ia = (itA == memory_.end()) ? Interval::top() : itA->second;
       if (!IntervalDomain::intervalLeq(ia, kv.second))
+        return false;
+    }
+    if (!regionMemory_.leq(b.regionMemory_))
+      return false;
+    for (uint32_t z : b.zeroInitRegions_) {
+      if (zeroInitRegions_.count(z) == 0)
         return false;
     }
     return true;
@@ -243,34 +330,46 @@ public:
   /// Drop variables that carry no finite off-diagonal constraints (or negative
   /// self-loops) so unconstrained SSA temporaries do not bloat matrix_ dim.
   void compactUnconstrainedVars() {
-    if (isBottom_ || varToIndex_.empty())
+    if (isBottom_ || (varToIndex_.empty() && regionToIndex_.empty()))
       return;
-    std::vector<const llvm::Value *> idxToVar(varToIndex_.size(), nullptr);
+    const std::size_t totalVars = varToIndex_.size() + regionToIndex_.size();
+    std::vector<const llvm::Value *> idxToVar(totalVars, nullptr);
+    std::vector<std::optional<RegionKey>> idxToReg(totalVars);
     for (const auto &kv : varToIndex_) {
-      if (kv.second < idxToVar.size())
+      if (kv.second < totalVars)
         idxToVar[kv.second] = kv.first;
     }
-    std::vector<const llvm::Value *> kept;
-    kept.reserve(idxToVar.size());
-    for (std::size_t i = 0; i < idxToVar.size(); ++i) {
-      if (idxToVar[i] && matrix_.hasAnyConstraintOnVar(i))
-        kept.push_back(idxToVar[i]);
+    for (const auto &kv : regionToIndex_) {
+      if (kv.second < totalVars)
+        idxToReg[kv.second] = kv.first;
     }
-    if (kept.size() == varToIndex_.size()) {
+    std::vector<std::size_t> keptOldIndices;
+    keptOldIndices.reserve(totalVars);
+    for (std::size_t i = 0; i < totalVars; ++i) {
+      if ((idxToVar[i] || idxToReg[i].has_value()) &&
+          matrix_.hasAnyConstraintOnVar(i))
+        keptOldIndices.push_back(i);
+    }
+    if (keptOldIndices.size() == totalVars) {
       matrix_.shrinkToFit();
       return;
     }
-    std::vector<std::size_t> copy(2 * kept.size(), matrix_.dim());
-    std::unordered_map<const llvm::Value *, std::size_t> nextMap;
-    nextMap.reserve(kept.size());
-    for (std::size_t i = 0; i < kept.size(); ++i) {
-      const std::size_t oldIdx = varToIndex_.at(kept[i]);
-      nextMap[kept[i]] = i;
-      copy[2 * i] = 2 * oldIdx;
-      copy[2 * i + 1] = 2 * oldIdx + 1;
+    std::vector<std::size_t> copy(2 * keptOldIndices.size(), matrix_.dim());
+    std::unordered_map<const llvm::Value *, std::size_t> nextVarMap;
+    std::map<RegionKey, std::size_t> nextRegMap;
+    nextVarMap.reserve(keptOldIndices.size());
+    for (std::size_t newIdx = 0; newIdx < keptOldIndices.size(); ++newIdx) {
+      const std::size_t oldIdx = keptOldIndices[newIdx];
+      if (idxToVar[oldIdx])
+        nextVarMap[idxToVar[oldIdx]] = newIdx;
+      else if (idxToReg[oldIdx].has_value())
+        nextRegMap[*idxToReg[oldIdx]] = newIdx;
+      copy[2 * newIdx] = 2 * oldIdx;
+      copy[2 * newIdx + 1] = 2 * oldIdx + 1;
     }
     matrix_ = matrix_.rearrange(copy);
-    varToIndex_ = std::move(nextMap);
+    varToIndex_ = std::move(nextVarMap);
+    regionToIndex_ = std::move(nextRegMap);
     if (closureCache_) {
       closureCache_ = closureCache_->rearrange(copy);
     }
@@ -303,8 +402,11 @@ private:
   bool isBottom_ = false;
   bool isMatrixClosed_ = false;
   std::unordered_map<const llvm::Value *, std::size_t> varToIndex_;
+  std::map<RegionKey, std::size_t> regionToIndex_;
   OctagonMatrix matrix_;
   std::unordered_map<const llvm::Value *, Interval> memory_;
+  RegionMap regionMemory_;
+  std::set<uint32_t> zeroInitRegions_;
   /// Lazily computed strong closure cache. Mutable so hasNegativeSelfLoop() is
   /// const.
   mutable std::optional<OctagonMatrix> closureCache_;
@@ -321,6 +423,11 @@ public:
   OctagonDomain(const BlockTransferPolicy *policy,
                 lotus::AliasAnalysisWrapper *aliasAnalysis)
       : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis) {}
+  OctagonDomain(const BlockTransferPolicy *policy,
+                lotus::AliasAnalysisWrapper *aliasAnalysis,
+                const HeapRegionOracle *oracle)
+      : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis),
+        oracle_(oracle) {}
 
   void setBlockTransferPolicy(const BlockTransferPolicy *policy) {
     blockTransferPolicy_ = policy;
@@ -330,10 +437,15 @@ public:
   }
   void setAliasAnalysis(lotus::AliasAnalysisWrapper *aa) {
     aliasAnalysis_ = aa;
+    ownedOracle_.reset();
+    ownedOracleModule_ = nullptr;
   }
   lotus::AliasAnalysisWrapper *getAliasAnalysis() const {
     return aliasAnalysis_;
   }
+  void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
+  const HeapRegionOracle *getRegionOracle() const { return oracle_; }
+  const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
 
   OctagonState top() const override { return OctagonState(false); }
   OctagonState bottom() const override { return OctagonState(true); }
@@ -383,6 +495,9 @@ public:
 private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
+  const HeapRegionOracle *oracle_ = nullptr;
+  mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
+  mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };
 
 } // namespace sifa

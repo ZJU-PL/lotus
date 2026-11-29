@@ -107,8 +107,7 @@ z3::expr directCallSummaryFormula(const symabs_ai::FunctionContext &fctx,
     const std::string formalName = formalIt->getName().str();
     if (isRepresentableSortType(fctx, actual->getType())) {
       z3::expr actualExpr = valueExprAtCall(fctx, vmBefore, actual);
-      if (Z3_get_sort(z3, actualExpr.get_sort()) ==
-          Z3_get_sort(z3, formalSort)) {
+      if (z3::eq(actualExpr.get_sort(), formalSort)) {
         src.push_back(z3.constant(formalName.c_str(), formalSort));
         dst.push_back(actualExpr);
         continue;
@@ -126,7 +125,7 @@ z3::expr directCallSummaryFormula(const symabs_ai::FunctionContext &fctx,
         isRepresentableSortType(fctx, call.getType())) {
       z3::expr resultExpr =
           vmAfter.getFullRepresentation(const_cast<llvm::CallBase *>(&call));
-      if (Z3_get_sort(z3, resultExpr.get_sort()) == Z3_get_sort(z3, retSort)) {
+      if (z3::eq(resultExpr.get_sort(), retSort)) {
         src.push_back(z3.constant(mctx.getReturnSymbol(), retSort));
         dst.push_back(resultExpr);
       } else {
@@ -145,6 +144,9 @@ z3::expr directCallSummaryFormula(const symabs_ai::FunctionContext &fctx,
   if (callee->onlyReadsMemory() || callee->doesNotAccessMemory() ||
       call.getMetadata("symbolic_abstraction")) {
     result = result && (vmBefore.memory() == vmAfter.memory());
+  } else {
+    result = result && fctx.getMemoryModel().callInst(vmBefore.memory(),
+                                                      vmAfter.memory(), call);
   }
   return result;
 }
@@ -275,6 +277,12 @@ SifaSymAbsDomain::functionContextFor(const llvm::Function *fn) const {
   return bundle.fctx ? *bundle.fctx : fctx_;
 }
 
+const symabs_ai::Analyzer &
+SifaSymAbsDomain::analyzerFor(const llvm::Function *fn) const {
+  const Bundle &bundle = bundleFor(fn);
+  return bundle.analyzer ? *bundle.analyzer : analyzer_;
+}
+
 bool SifaSymAbsDomain::supportsBestTransformer(const Label &t) const {
   if (t.kind != TransitionKind::Edge || !t.source)
     return false;
@@ -305,8 +313,21 @@ SymAbsState SifaSymAbsDomain::fallbackReturnSummary(const Label &t,
     auto vmOut = symabs_ai::ValueMapping::after(
         fctx, frag, const_cast<llvm::CallInst *>(callInst));
 
-    z3::expr phi = in->toFormula(vmIn, fctx.getZ3()) &&
-                   instSem.visit(*const_cast<llvm::CallInst *>(callInst));
+    z3::expr inFormula = in->toFormula(vmIn, fctx.getZ3());
+    auto *mutCall = const_cast<llvm::CallInst *>(callInst);
+    if (!callInst->getType()->isVoidTy() && !frag.defines(mutCall) &&
+        fctx.isRepresentedValue(mutCall)) {
+      z3::expr_vector src(fctx.getZ3()), dst(fctx.getZ3());
+      z3::expr curRep = vmIn.getFullRepresentation(mutCall);
+      const std::string oldName =
+          "__SEG_OLD_CALL_" +
+          std::to_string(reinterpret_cast<std::uintptr_t>(callInst));
+      src.push_back(curRep);
+      dst.push_back(fctx.getZ3().constant(oldName.c_str(), curRep.get_sort()));
+      inFormula = inFormula.substitute(src, dst);
+    }
+
+    z3::expr phi = inFormula && instSem.visit(*mutCall);
 
     auto out = makeBottomAt(bundle, t.source, /*after=*/true);
     analyzer.strongestConsequence(out.get(), phi, vmOut);
@@ -346,14 +367,16 @@ SymAbsState SifaSymAbsDomain::fallbackReturnSummary(const Label &t,
   return makeTopAt(bundle, transitionTarget(t), /*after=*/false);
 }
 
-SymAbsState SifaSymAbsDomain::projectEnterCall(const Label &t,
-                                               const State &callerState) const {
-  if (!t.call || !t.callee || !t.source || !t.target) {
+SymAbsState SifaSymAbsDomain::projectEnterCallTarget(
+    const llvm::Function *callee, llvm::BasicBlock *calleeEntry,
+    llvm::BasicBlock *callerBB, const llvm::CallBase *call,
+    const State &callerState) const {
+  if (!call || !callee || !callerBB || !calleeEntry) {
     return callerState;
   }
 
-  const Bundle &callerBundle = bundleFor(owningFunction(t.source));
-  const Bundle &calleeBundle = bundleFor(t.callee);
+  const Bundle &callerBundle = bundleFor(owningFunction(callerBB));
+  const Bundle &calleeBundle = bundleFor(callee);
   const symabs_ai::FunctionContext &callerFctx =
       callerBundle.fctx ? *callerBundle.fctx : fctx_;
   const symabs_ai::FunctionContext &calleeFctx =
@@ -362,12 +385,12 @@ SymAbsState SifaSymAbsDomain::projectEnterCall(const Label &t,
       calleeBundle.analyzer ? *calleeBundle.analyzer : analyzer_;
 
   auto callerFrag =
-      symabs_ai::FragmentDecomposition::FragmentForBody(callerFctx, t.source);
+      symabs_ai::FragmentDecomposition::FragmentForBody(callerFctx, callerBB);
   auto callerVm = symabs_ai::ValueMapping::before(
-      callerFctx, callerFrag, const_cast<llvm::Instruction *>(
-                                 llvm::cast<llvm::Instruction>(t.call)));
-  auto calleeEntryFrag =
-      symabs_ai::FragmentDecomposition::FragmentForBody(calleeFctx, t.target);
+      callerFctx, callerFrag,
+      const_cast<llvm::Instruction *>(llvm::cast<llvm::Instruction>(call)));
+  auto calleeEntryFrag = symabs_ai::FragmentDecomposition::FragmentForBody(
+      calleeFctx, calleeEntry);
   auto calleeVm = symabs_ai::ValueMapping::atBeginning(calleeFctx,
                                                        calleeEntryFrag);
 
@@ -375,26 +398,25 @@ SymAbsState SifaSymAbsDomain::projectEnterCall(const Label &t,
   phi = phi && (callerVm.memory() == calleeVm.memory());
 
   unsigned actualIndex = 0;
-  for (const auto &formal : t.callee->args()) {
+  for (const auto &formal : callee->args()) {
     if (!calleeFctx.isRepresentedValue(const_cast<llvm::Argument *>(&formal))) {
       ++actualIndex;
       continue;
     }
-    while (actualIndex < t.call->arg_size() &&
-           t.call->getArgOperand(actualIndex)->getType()->isMetadataTy()) {
+    while (actualIndex < call->arg_size() &&
+           call->getArgOperand(actualIndex)->getType()->isMetadataTy()) {
       ++actualIndex;
     }
-    if (actualIndex >= t.call->arg_size()) {
+    if (actualIndex >= call->arg_size()) {
       break;
     }
-    llvm::Value *actual = t.call->getArgOperand(actualIndex);
+    llvm::Value *actual = call->getArgOperand(actualIndex);
     if (isRepresentableSortType(calleeFctx, formal.getType()) &&
         isRepresentableSortType(callerFctx, actual->getType())) {
       z3::expr formalExpr =
           calleeVm.getFullRepresentation(const_cast<llvm::Argument *>(&formal));
       z3::expr actualExpr = valueExprAtCall(callerFctx, callerVm, actual);
-      if (Z3_get_sort(callerFctx.getZ3(), formalExpr.get_sort()) ==
-          Z3_get_sort(callerFctx.getZ3(), actualExpr.get_sort())) {
+      if (z3::eq(formalExpr.get_sort(), actualExpr.get_sort())) {
         phi = phi && (formalExpr == actualExpr);
       }
     }
@@ -409,16 +431,21 @@ SymAbsState SifaSymAbsDomain::projectEnterCall(const Label &t,
     if (callerFctx.isRepresentedValue(value)) {
       z3::expr calleeExpr = calleeVm.getFullRepresentation(value);
       z3::expr callerExpr = callerVm.getFullRepresentation(value);
-      if (Z3_get_sort(callerFctx.getZ3(), calleeExpr.get_sort()) ==
-          Z3_get_sort(callerFctx.getZ3(), callerExpr.get_sort())) {
+      if (z3::eq(calleeExpr.get_sort(), callerExpr.get_sort())) {
         phi = phi && (calleeExpr == callerExpr);
       }
     }
   }
 
-  auto out = makeBottomAt(calleeBundle, t.target, /*after=*/false);
+  auto out = makeBottomAt(calleeBundle, calleeEntry, /*after=*/false);
   calleeAnalyzer.strongestConsequence(out.get(), phi, calleeVm);
   return out;
+}
+
+SymAbsState SifaSymAbsDomain::projectEnterCall(const Label &t,
+                                               const State &callerState) const {
+  return projectEnterCallTarget(t.callee, t.target, t.source, t.call,
+                                callerState);
 }
 
 SymAbsState SifaSymAbsDomain::fallbackPost(const Label &t,
@@ -456,7 +483,33 @@ SymAbsState SifaSymAbsDomain::fallbackPost(const Label &t,
 
   auto vmIn = symabs_ai::ValueMapping::before(
       fctx, frag, const_cast<llvm::Instruction *>(segmentStart));
-  z3::expr phi = in->toFormula(vmIn, fctx.getZ3());
+  z3::expr inFormula = in->toFormula(vmIn, fctx.getZ3());
+
+  if (!crossesEdge) {
+    z3::expr_vector src(fctx.getZ3()), dst(fctx.getZ3());
+    for (auto it = const_cast<llvm::Instruction *>(segmentStart)->getIterator(),
+              end = t.source->end();
+         it != end; ++it) {
+      llvm::Instruction &I = *it;
+      if (&I == t.stopBefore)
+        break;
+      if (!I.getType()->isVoidTy() && !frag.defines(&I) &&
+          fctx.isRepresentedValue(&I)) {
+        z3::expr curRep = vmIn.getFullRepresentation(&I);
+        const std::string oldName =
+            "__SEG_OLD_" +
+            std::to_string(reinterpret_cast<std::uintptr_t>(&I));
+        src.push_back(curRep);
+        dst.push_back(
+            fctx.getZ3().constant(oldName.c_str(), curRep.get_sort()));
+      }
+    }
+    if (!src.empty()) {
+      inFormula = inFormula.substitute(src, dst);
+    }
+  }
+
+  z3::expr phi = inFormula;
 
   for (auto it = const_cast<llvm::Instruction *>(segmentStart)->getIterator(),
             end = t.source->end();
@@ -485,6 +538,7 @@ SymAbsState SifaSymAbsDomain::fallbackPost(const Label &t,
       auto vmOut = symabs_ai::ValueMapping::atEnd(fctx, frag);
       phi = phi &&
             fctx.getMemoryModel().copy(vmBeforeTerm.memory(), vmOut.memory());
+      phi = phi && preserveUnchangedRepresentedValues(fctx, frag, vmIn, vmOut);
 
       for (const auto &edge : frag.edges()) {
         for (llvm::Instruction &I : frag.edgePhis(edge)) {
@@ -563,6 +617,12 @@ SymAbsState SifaSymAbsDomain::postCall(const Label &t,
   if (isBottom(callerState))
     return bottom();
   if (t.kind == TransitionKind::ReturnSummary && t.call) {
+    if (contextSensitiveSummaries_ && t.callee && !t.callee->empty() &&
+        !llvm::isa<llvm::InvokeInst>(t.call)) {
+      return projectEnterCallTarget(
+          t.callee, &const_cast<llvm::Function *>(t.callee)->getEntryBlock(),
+          t.source, t.call, callerState);
+    }
     return fallbackReturnSummary(t, callerState);
   }
   if (t.kind == TransitionKind::EnterCall && t.target) {
@@ -576,6 +636,56 @@ SymAbsState SifaSymAbsDomain::postReturn(const Label &t,
                                          const State &calleeSummary) const {
   if (isBottom(callerState) || isBottom(calleeSummary))
     return bottom();
-  (void)t;
-  return calleeSummary;
+  if (!contextSensitiveSummaries_ || !t.call || !t.callee || !t.source ||
+      llvm::isa<llvm::InvokeInst>(t.call)) {
+    return calleeSummary;
+  }
+
+  const auto *callInst = llvm::dyn_cast<llvm::CallInst>(t.call);
+  if (!callInst)
+    return calleeSummary;
+
+  const Bundle &bundle = bundleFor(owningFunction(t.source));
+  const symabs_ai::FunctionContext &fctx = bundle.fctx ? *bundle.fctx : fctx_;
+  const symabs_ai::Analyzer &analyzer =
+      bundle.analyzer ? *bundle.analyzer : analyzer_;
+
+  auto frag =
+      symabs_ai::FragmentDecomposition::FragmentForBody(fctx, t.source);
+  auto vmIn = symabs_ai::ValueMapping::before(
+      fctx, frag, const_cast<llvm::CallInst *>(callInst));
+  auto vmOut = symabs_ai::ValueMapping::after(
+      fctx, frag, const_cast<llvm::CallInst *>(callInst));
+
+  z3::expr inFormula = callerState->toFormula(vmIn, fctx.getZ3());
+  auto *mutCall = const_cast<llvm::CallInst *>(callInst);
+  if (!callInst->getType()->isVoidTy() && !frag.defines(mutCall) &&
+      fctx.isRepresentedValue(mutCall)) {
+    z3::expr_vector src(fctx.getZ3()), dst(fctx.getZ3());
+    z3::expr curRep = vmIn.getFullRepresentation(mutCall);
+    const std::string oldName =
+        "__SEG_OLD_CALL_" +
+        std::to_string(reinterpret_cast<std::uintptr_t>(callInst));
+    src.push_back(curRep);
+    dst.push_back(fctx.getZ3().constant(oldName.c_str(), curRep.get_sort()));
+    inFormula = inFormula.substitute(src, dst);
+  }
+
+  z3::expr phi = inFormula;
+  if (returnSummaryResolver_) {
+    if (auto retConstr = returnSummaryResolver_(
+            *callInst, fctx, vmOut, t.callee, calleeSummary.get())) {
+      phi = phi && *retConstr;
+    }
+  }
+  if (t.callee->onlyReadsMemory() || t.callee->doesNotAccessMemory()) {
+    phi = phi && (vmIn.memory() == vmOut.memory());
+  } else {
+    phi = phi && fctx.getMemoryModel().callInst(vmIn.memory(), vmOut.memory(),
+                                                *callInst);
+  }
+
+  auto out = makeBottomAt(bundle, t.source, /*after=*/true);
+  analyzer.strongestConsequence(out.get(), phi, vmOut);
+  return out;
 }

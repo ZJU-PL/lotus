@@ -10,6 +10,7 @@
 #include "Verification/SymAbsAI/Core/Foundation/Repr.h"
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
+#include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
 
 #include <llvm/ADT/Triple.h>
@@ -51,6 +52,62 @@ ModuleContext::ModuleContext(llvm::Module *module, configparser::Config config)
   // In LLVM 12/14, TargetLibraryInfo constructor changed
   llvm::TargetLibraryInfoImpl TLII(llvm::Triple(Module_->getTargetTriple()));
   TLI_.reset(new llvm::TargetLibraryInfo(TLII));
+}
+
+ModuleContext::~ModuleContext() = default;
+
+void ModuleContext::setHeapRegionOracle(const HeapRegionOracle *oracle) {
+  ExternalOracle_ = oracle;
+  if (oracle != nullptr) {
+    OwnedOracle_.reset();
+    OwnedAA_.reset();
+    TriedAutoOracle_ = true;
+  }
+}
+
+const HeapRegionOracle *ModuleContext::getHeapRegionOracle() const {
+  if (ExternalOracle_)
+    return ExternalOracle_;
+  if (OwnedOracle_)
+    return OwnedOracle_.get();
+  if (TriedAutoOracle_ || Module_ == nullptr)
+    return nullptr;
+  TriedAutoOracle_ = true;
+
+  const std::string memVar =
+      Config_.get<std::string>("MemoryModel", "Variant", "NoMemory");
+  const std::string aaVar =
+      Config_.get<std::string>("AliasAnalysis", "Variant", "");
+  const llvm::StringRef aaRef(aaVar);
+  const bool explicitOff = aaRef.equals_insensitive("off") ||
+                           aaRef.equals_insensitive("none") ||
+                           aaRef.equals_insensitive("false");
+  if (memVar == "RegionModel" || (!aaVar.empty() && !explicitOff)) {
+    if (!explicitOff) {
+      OwnedAA_ = createVerificationAliasAnalysis(
+          *Module_, aaVar.empty() ? llvm::StringRef("seadsa") : aaRef);
+    }
+    OwnedOracle_ =
+        std::make_unique<HeapRegionOracle>(*Module_, OwnedAA_.get());
+  }
+  return OwnedOracle_.get();
+}
+
+uint32_t ModuleContext::getOrAssignRegionSlot(const RegionKey &key) const {
+  auto it = RegionSlotIds_.find(key);
+  if (it != RegionSlotIds_.end())
+    return it->second;
+  const uint32_t id = static_cast<uint32_t>(RegionSlotIds_.size() + 1);
+  RegionSlotIds_.emplace(key, id);
+  return id;
+}
+
+std::optional<uint32_t>
+ModuleContext::findRegionSlotId(const RegionKey &key) const {
+  auto it = RegionSlotIds_.find(key);
+  if (it == RegionSlotIds_.end())
+    return std::nullopt;
+  return it->second;
 }
 
 z3::expr ModuleContext::formulaForBuiltin(llvm::Function *function) const {

@@ -83,6 +83,9 @@ struct SifaOptions {
   /// to resolve pointers to regions (allocas, globals) for sound transfer.
   /// IKOS/CLAM style.
   lotus::AliasAnalysisWrapper *aliasAnalysis = nullptr;
+  /// Optional shared HeapRegionOracle used alongside aliasAnalysis for native
+  /// region memory and interprocedural indirect-call resolution.
+  const HeapRegionOracle *regionOracle = nullptr;
 
   /// Log verbosity for Sifa analysis. Use SifaLogger::setLevel/setOutputStream.
   SifaLogLevel logLevel = SifaLogLevel::None;
@@ -134,7 +137,8 @@ StateT analyzeInterproceduralTo(
 
   SifaStats stats;
   std::vector<CallGraph::LOI> lois = {{&targetFunc, &targetBlock}};
-  IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial);
+  IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial,
+                               options.regionOracle);
   MapBasedStorage<const llvm::BasicBlock *, StateT> storage;
   icfg.interpret(storage);
 
@@ -200,7 +204,8 @@ StateT analyzeInterproceduralToReturn(
       const_cast<llvm::BasicBlock *>(&targetFunc.getEntryBlock());
   SifaStats stats;
   std::vector<CallGraph::LOI> lois = {{&targetFunc, targetEntry}};
-  IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial);
+  IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial,
+                               options.regionOracle);
   MapBasedStorage<const llvm::BasicBlock *, StateT> storage;
   icfg.interpret(storage);
 

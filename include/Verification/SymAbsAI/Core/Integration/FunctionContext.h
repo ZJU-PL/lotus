@@ -6,16 +6,23 @@
 #pragma once
 
 #include "Verification/SymAbsAI/Core/Foundation/InstructionSemantics.h"
+#include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/Utils.h"
 
+#include <map>
 #include <string>
 #include <unordered_map>
+#include <vector>
 
 #include <llvm/ADT/iterator_range.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <z3++.h>
+
+namespace llvm {
+class Type;
+} // namespace llvm
 
 namespace symabs_ai {
 class MemoryModel;
@@ -23,6 +30,14 @@ class FloatingPointModel;
 class DomainConstructor;
 class RepresentedValue;
 class ModuleContext;
+
+struct RegionSlotInfo {
+  RegionKey key;
+  uint32_t slotId = 0;
+  llvm::Type *valueType = nullptr;
+  bool isPointer = false;
+  unsigned intBits = 0;
+};
 
 namespace configparser {
 class Config;
@@ -49,6 +64,8 @@ private:
   configparser::Config Config_;
   mutable std::unique_ptr<llvm::DominatorTreeWrapperPass> DominatorTreePass_;
   std::unordered_map<const llvm::BasicBlock *, std::string> BlockNames_;
+  std::vector<RegionSlotInfo> RegionSlots_;
+  std::map<RegionKey, std::size_t> RegionSlotIndex_;
 
   /**
    * Returns a reference to the DominatorTree of the function.
@@ -152,6 +169,11 @@ public:
   const configparser::Config getConfig() const;
 
   const ModuleContext &getModuleContext() const { return *ModuleContext_; }
+
+  const std::vector<RegionSlotInfo> &regionSlots() const {
+    return RegionSlots_;
+  }
+  const RegionSlotInfo *findRegionSlot(const RegionKey &key) const;
 
   // non-default destructor needed for unique_ptr on incomplete type
   ~FunctionContext();

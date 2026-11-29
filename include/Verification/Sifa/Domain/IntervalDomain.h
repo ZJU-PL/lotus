@@ -14,8 +14,11 @@
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
+#include "Verification/Sifa/RegionMemoryMap.h"
 
 namespace llvm {
+class Module;
 class raw_ostream;
 } // namespace llvm
 namespace lotus {
@@ -26,7 +29,9 @@ class AliasAnalysisWrapper;
 
 #include <algorithm>
 #include <limits>
+#include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
 
 namespace lotus {
@@ -226,6 +231,29 @@ struct Interval {
   }
 };
 
+struct IntervalRegionOps {
+  static Interval top() { return Interval::top(); }
+  static bool isTop(const Interval &i) { return i.isTop(); }
+  static Interval join(const Interval &a, const Interval &b) {
+    return a.join(b);
+  }
+  static Interval widen(const Interval &a, const Interval &b) {
+    return a.widen(b);
+  }
+  static bool leq(const Interval &ia, const Interval &ib) {
+    if (ia.isBottom())
+      return true;
+    if (ib.isBottom())
+      return false;
+    if (ib.lo.has_value() && (!ia.lo.has_value() || *ia.lo < *ib.lo))
+      return false;
+    if (ib.hi.has_value() && (!ia.hi.has_value() || *ia.hi > *ib.hi))
+      return false;
+    return true;
+  }
+  static bool equals(const Interval &a, const Interval &b) { return a == b; }
+};
+
 /// Ultimate-aligned: SatisfyingInputs for satisfyEqual/satisfyLessOrEqual etc.
 struct SatisfyingInputs {
   Interval lhs;
@@ -302,9 +330,22 @@ public:
   }
   void clearMemory() { memory_.clear(); }
 
+  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
+  RegionMap &regionMemory() { return regionMemory_; }
+  const RegionMap &regionMemory() const { return regionMemory_; }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return zeroInitRegions_;
+  }
+  void clearRegionMemory() {
+    regionMemory_.clear();
+    zeroInitRegions_.clear();
+  }
+
   bool operator==(const IntervalState &o) const {
     return isBottom_ == o.isBottom_ && intervals_ == o.intervals_ &&
-           memory_ == o.memory_;
+           memory_ == o.memory_ && regionMemory_ == o.regionMemory_ &&
+           zeroInitRegions_ == o.zeroInitRegions_;
   }
 
   /// Print the state to an output stream.
@@ -314,6 +355,8 @@ private:
   bool isBottom_ = false;
   std::unordered_map<const llvm::Value *, Interval> intervals_;
   std::unordered_map<const llvm::Value *, Interval> memory_;
+  RegionMap regionMemory_;
+  std::set<uint32_t> zeroInitRegions_;
 };
 
 /// Interval domain implementing AbstractDomain<Transition, IntervalState>.
@@ -332,6 +375,11 @@ public:
   IntervalDomain(const BlockTransferPolicy *policy,
                  class lotus::AliasAnalysisWrapper *aliasAnalysis)
       : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis) {}
+  IntervalDomain(const BlockTransferPolicy *policy,
+                 class lotus::AliasAnalysisWrapper *aliasAnalysis,
+                 const HeapRegionOracle *oracle)
+      : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis),
+        oracle_(oracle) {}
 
   void setBlockTransferPolicy(const BlockTransferPolicy *policy) {
     blockTransferPolicy_ = policy;
@@ -341,10 +389,15 @@ public:
   }
   void setAliasAnalysis(lotus::AliasAnalysisWrapper *aa) {
     aliasAnalysis_ = aa;
+    ownedOracle_.reset();
+    ownedOracleModule_ = nullptr;
   }
   lotus::AliasAnalysisWrapper *getAliasAnalysis() const {
     return aliasAnalysis_;
   }
+  void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
+  const HeapRegionOracle *getRegionOracle() const { return oracle_; }
+  const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
 
   /// Apply transfer for all non-terminator instructions in \p bb (sound
   /// over-approximation). Implemented in IntervalDomain.cpp.
@@ -393,6 +446,12 @@ public:
       if (!intervalLeq(ia, kv.second))
         return false;
     }
+    if (!a.regionMemory().leq(b.regionMemory()))
+      return false;
+    for (uint32_t z : b.zeroInitRegions()) {
+      if (a.zeroInitRegions().count(z) == 0)
+        return false;
+    }
     return true;
   }
 
@@ -414,6 +473,12 @@ public:
       if (!ob)
         continue;
       r.setMemory(kv.first, kv.second.join(*ob));
+    }
+    r.regionMemory() = a.regionMemory();
+    r.regionMemory().joinWith(b.regionMemory());
+    for (uint32_t z : a.zeroInitRegions()) {
+      if (b.zeroInitRegions().count(z) != 0)
+        r.zeroInitRegions().insert(z);
     }
     return r;
   }
@@ -441,6 +506,12 @@ public:
         continue;
       r.setMemory(reg, op->widen(in));
     }
+    r.regionMemory() = previous.regionMemory();
+    r.regionMemory().widenWith(next.regionMemory());
+    for (uint32_t z : previous.zeroInitRegions()) {
+      if (next.zeroInitRegions().count(z) != 0)
+        r.zeroInitRegions().insert(z);
+    }
     return r;
   }
 
@@ -467,6 +538,9 @@ public:
 private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
+  const HeapRegionOracle *oracle_ = nullptr;
+  mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
+  mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };
 
 } // namespace sifa

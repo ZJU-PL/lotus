@@ -21,6 +21,10 @@
 #include <unordered_set>
 #include <vector>
 
+namespace symabs_ai {
+class HeapRegionOracle;
+} // namespace symabs_ai
+
 namespace lotus {
 namespace sifa {
 
@@ -47,14 +51,16 @@ public:
   /// Build call graph for \p M with a single initial procedure and
   /// \p locationsOfInterest. Throws if recursive (no topological order).
   CallGraph(const llvm::Module &M, const llvm::Function *entryProcedure,
-            const std::vector<LOI> &locationsOfInterest);
+            const std::vector<LOI> &locationsOfInterest,
+            const symabs_ai::HeapRegionOracle *oracle = nullptr);
 
   /// Ultimate-aligned: build call graph from all given initial procedures.
   /// Procedures outside \p initialProcedures are ignored unless they are in the
   /// forward call closure of one of those entries.
   CallGraph(const llvm::Module &M,
             llvm::ArrayRef<const llvm::Function *> initialProcedures,
-            const std::vector<LOI> &locationsOfInterest);
+            const std::vector<LOI> &locationsOfInterest,
+            const symabs_ai::HeapRegionOracle *oracle = nullptr);
 
   /// Procedures that are entry and (contain an LOI or have a successor of
   /// interest).

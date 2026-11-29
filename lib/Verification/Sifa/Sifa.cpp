@@ -42,7 +42,7 @@ bool lotus::sifa::isReachableInterprocedural(
   std::vector<std::pair<const llvm::Function *, const llvm::BasicBlock *>>
       lois = {{&targetFunc, &targetBlock}};
   IcfgInterpreter<bool> icfg(M, entries, lois, stats, domain, fluid,
-                             /*initialState=*/true);
+                             /*initialState=*/true, options.regionOracle);
   MapBasedStorage<const llvm::BasicBlock *, bool> storage;
   icfg.interpret(storage);
   auto *bb = const_cast<llvm::BasicBlock *>(&targetBlock);
@@ -90,7 +90,7 @@ IntervalState lotus::sifa::analyzeToWithIntervalDomain(
   IntervalDomain domain(options.blockTransferPolicy.has_value()
                             ? &*options.blockTransferPolicy
                             : nullptr,
-                        options.aliasAnalysis);
+                        options.aliasAnalysis, options.regionOracle);
   return analyzeTo<IntervalState>(F, target, initial, domain, fluid, options);
 }
 
@@ -108,7 +108,7 @@ OctagonState lotus::sifa::analyzeToWithOctagonDomain(
   OctagonDomain domain(options.blockTransferPolicy.has_value()
                            ? &*options.blockTransferPolicy
                            : nullptr,
-                       options.aliasAnalysis);
+                       options.aliasAnalysis, options.regionOracle);
   return analyzeTo<OctagonState>(F, target, initial, domain, fluid, options);
 }
 
@@ -127,7 +127,7 @@ EqState lotus::sifa::analyzeToWithEqDomain(const llvm::Function &F,
   EqDomain domain(options.blockTransferPolicy.has_value()
                       ? &*options.blockTransferPolicy
                       : nullptr,
-                  options.aliasAnalysis);
+                  options.aliasAnalysis, options.regionOracle);
   return analyzeTo<EqState>(F, target, initial, domain, fluid, options);
 }
 
@@ -146,7 +146,7 @@ ExplicitValueState lotus::sifa::analyzeToWithExplicitValueDomain(
   ExplicitValueDomain domain(options.blockTransferPolicy.has_value()
                                  ? &*options.blockTransferPolicy
                                  : nullptr,
-                             options.aliasAnalysis);
+                             options.aliasAnalysis, options.regionOracle);
   return analyzeTo<ExplicitValueState>(F, target, initial, domain, fluid,
                                        options);
 }
@@ -165,7 +165,7 @@ static IntervalState runToReturnWithIntervalDomain(
   IntervalDomain domain(options.blockTransferPolicy.has_value()
                             ? &*options.blockTransferPolicy
                             : nullptr,
-                        options.aliasAnalysis);
+                        options.aliasAnalysis, options.regionOracle);
   DagInterpreter<Transition, IntervalState> ipr(stats, domain, fluid);
   FixpointLoopSummarizer<Transition, IntervalState> loopSum(stats, domain,
                                                             fluid, ipr);
@@ -196,7 +196,7 @@ static OctagonState runToReturnWithOctagonDomain(
   OctagonDomain domain(options.blockTransferPolicy.has_value()
                            ? &*options.blockTransferPolicy
                            : nullptr,
-                       options.aliasAnalysis);
+                       options.aliasAnalysis, options.regionOracle);
   DagInterpreter<Transition, OctagonState> ipr(stats, domain, fluid);
   FixpointLoopSummarizer<Transition, OctagonState> loopSum(stats, domain, fluid,
                                                            ipr);

@@ -6,6 +6,7 @@
 
 #include "Verification/Sifa/PropertyChecker.h"
 
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/CallGraph.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/CompoundDomain.h"
@@ -15,6 +16,7 @@
 #include "Verification/Sifa/Domain/NonZeroDomain.h"
 #include "Verification/Sifa/Domain/OctagonDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
 #include "Verification/Sifa/Interpreter/NoOpEnterCallRegistrar.h"
@@ -25,11 +27,19 @@
 #include "Verification/Sifa/Summarizers/ICallSummarizer.h"
 #include "Verification/Sifa/SymAbs/SifaSymAbsDomain.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
+#include "Verification/SymAbsAI/Core/Foundation/ConcreteState.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
+#include "Verification/SymAbsAI/Core/Foundation/Fragment.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
+#include "Verification/SymAbsAI/Core/Foundation/InstructionSemantics.h"
+#include "Verification/SymAbsAI/Core/Foundation/MemoryModel.h"
+#include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
+#include "Verification/SymAbsAI/Core/Integration/Checks.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
+#include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
+#include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
@@ -44,6 +54,7 @@
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Type.h"
+#include "llvm/Support/Error.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -53,6 +64,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -71,18 +83,19 @@ bool isPredicateAssertName(llvm::StringRef name) {
          name == "verifier.assert";
 }
 
+using symabs_ai::getDirectCalledFunction;
+
 bool isErrorTrapCall(const llvm::CallBase &CB) {
-  const llvm::Function *callee = CB.getCalledFunction();
+  const llvm::Function *callee = getDirectCalledFunction(CB);
   if (!callee)
     return false;
   llvm::StringRef name = callee->getName();
   if (name == "__assert_fail" || name == "__assert_rtn" ||
       name == "__assert_func" || name == "__VERIFIER_error" ||
-      name == "__VERIFIER_abort" || name == "abort" ||
-      name == "llvm.trap" || name == "llvm.debugtrap" ||
-      name == "__builtin_trap" || name == "verifier.error" ||
-      name == "seahorn.fail" || name == "__seahorn_error" ||
-      name.startswith("__ubsan_handle_")) {
+      name == "__VERIFIER_abort" || name == "llvm.trap" ||
+      name == "llvm.debugtrap" || name == "__builtin_trap" ||
+      name == "verifier.error" || name == "seahorn.fail" ||
+      name == "__seahorn_error" || name.startswith("__ubsan_handle_")) {
     return true;
   }
   return callee->doesNotReturn() &&
@@ -156,7 +169,7 @@ bool blockContainsCheckSite(const llvm::BasicBlock &BB,
       continue;
     if (wantAssert) {
       if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-        if (const llvm::Function *callee = CB->getCalledFunction()) {
+        if (const llvm::Function *callee = getDirectCalledFunction(*CB)) {
           if ((isPredicateAssertName(callee->getName()) &&
                CB->arg_size() >= 1) ||
               isErrorTrapCall(*CB)) {
@@ -194,6 +207,16 @@ bool blockContainsCheckSite(const llvm::BasicBlock &BB,
          llvm::isa<llvm::AnyMemIntrinsic>(&I))) {
       return true;
     }
+    if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      const auto kind = symabs_ai::classifyLibcMemoryOp(*CB);
+      if (kind == symabs_ai::LibcMemoryOpKind::Free) {
+        if (wantBof)
+          return true;
+      } else if (kind != symabs_ai::LibcMemoryOpKind::None &&
+                 (wantNull || wantBof)) {
+        return true;
+      }
+    }
   }
   return false;
 }
@@ -214,35 +237,97 @@ gatherCheckLoisForFunctions(llvm::ArrayRef<const llvm::Function *> funcs,
   return lois;
 }
 
-std::vector<const llvm::Function *>
-gatherReachableDefinedFunctions(llvm::ArrayRef<const llvm::Function *> entries) {
-  std::vector<const llvm::Function *> result;
+struct ReachableFunctions {
+  std::vector<const llvm::Function *> all;
+  std::vector<const llvm::Function *> indirectEntries;
+};
+
+ReachableFunctions gatherReachableDefinedFunctions(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const symabs_ai::HeapRegionOracle *oracle = nullptr) {
+  ReachableFunctions out;
   std::unordered_set<const llvm::Function *> visited;
   std::deque<const llvm::Function *> queue;
   for (const llvm::Function *F : entries) {
     if (F && !F->isDeclaration() && !F->empty() && visited.insert(F).second) {
       queue.push_back(F);
-      result.push_back(F);
+      out.all.push_back(F);
     }
   }
-  while (!queue.empty()) {
-    const llvm::Function *cur = queue.front();
-    queue.pop_front();
-    for (const llvm::BasicBlock &BB : *cur) {
-      for (const llvm::Instruction &I : BB) {
-        const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
-        if (!CB)
-          continue;
-        const llvm::Function *callee = CB->getCalledFunction();
-        if (callee && !callee->isDeclaration() && !callee->empty() &&
-            visited.insert(callee).second) {
-          queue.push_back(callee);
-          result.push_back(callee);
+  bool sawUnknownIndirect = false;
+  auto exploreQueue = [&]() {
+    while (!queue.empty()) {
+      const llvm::Function *cur = queue.front();
+      queue.pop_front();
+      for (const llvm::BasicBlock &BB : *cur) {
+        for (const llvm::Instruction &I : BB) {
+          const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (!CB)
+            continue;
+          const llvm::Function *directCallee = CB->getCalledFunction();
+          if (directCallee) {
+            if (!directCallee->isDeclaration() && !directCallee->empty() &&
+                visited.insert(directCallee).second) {
+              queue.push_back(directCallee);
+              out.all.push_back(directCallee);
+            }
+            continue;
+          }
+          if (CB->isInlineAsm())
+            continue;
+          if (const llvm::Function *castCallee = getDirectCalledFunction(*CB)) {
+            // Bitcast direct calls are not followed by CallGraph::buildCalls;
+            // seed them as top-initialized indirect entries so they are still
+            // analyzed soundly.
+            if (!castCallee->isDeclaration() && !castCallee->empty() &&
+                visited.insert(castCallee).second) {
+              out.indirectEntries.push_back(castCallee);
+              out.all.push_back(castCallee);
+              queue.push_back(castCallee);
+            }
+          } else if (oracle) {
+            const symabs_ai::ResolvedCallTargets rct =
+                oracle->resolveCallTargets(*CB);
+            if (rct.isClosed) {
+              for (const llvm::Function *tgt : rct.targets) {
+                if (tgt && !tgt->isDeclaration() && !tgt->empty() &&
+                    visited.insert(tgt).second) {
+                  out.indirectEntries.push_back(tgt);
+                  out.all.push_back(tgt);
+                  queue.push_back(tgt);
+                }
+              }
+            } else {
+              sawUnknownIndirect = true;
+            }
+          } else {
+            sawUnknownIndirect = true;
+          }
         }
       }
     }
+  };
+
+  exploreQueue();
+  if (sawUnknownIndirect) {
+    if (!M.isMaterialized()) {
+      if (llvm::Error err = const_cast<llvm::Module &>(M).materializeAll()) {
+        llvm::consumeError(std::move(err));
+        return out;
+      }
+    }
+    for (const llvm::Function &F : M) {
+      if (F.isDeclaration() || F.empty())
+        continue;
+      if (F.hasAddressTaken() && visited.insert(&F).second) {
+        out.indirectEntries.push_back(&F);
+        out.all.push_back(&F);
+        queue.push_back(&F);
+      }
+    }
+    exploreQueue();
   }
-  return result;
+  return out;
 }
 
 struct Bounds128 {
@@ -561,7 +646,151 @@ resolveStaticTargetInterval(const typename CombinedQuery<BaseDomainT>::ProductSt
     }
   }
 
+  if (const auto *CB = llvm::dyn_cast_or_null<llvm::CallBase>(cur)) {
+    if (const llvm::Function *callee = symabs_ai::getDirectCalledFunction(*CB)) {
+      if (callee->isDeclaration()) {
+        llvm::StringRef cname = callee->getName();
+        const llvm::Value *szVal = nullptr;
+        if (cname == "malloc" && CB->arg_size() >= 1)
+          szVal = CB->getArgOperand(0);
+        else if (cname == "aligned_alloc" && CB->arg_size() >= 2)
+          szVal = CB->getArgOperand(1);
+        auto nonNegBoundsForValue = [&](const llvm::Value *v)
+            -> std::optional<Bounds128> {
+          if (!v || !v->getType()->isIntegerTy() ||
+              v->getType()->getIntegerBitWidth() > 64) {
+            return std::nullopt;
+          }
+          if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+            return Bounds128::point(static_cast<__int128>(CI->getZExtValue()));
+          }
+          const unsigned bw = v->getType()->getIntegerBitWidth();
+          const Interval iv =
+              CombinedQuery<BaseDomainT>::queryInterval(state, v);
+          if (iv.isBottom() || !iv.lo || *iv.lo < 0)
+            return std::nullopt;
+          if (bw < 64) {
+            const int64_t maxS =
+                static_cast<int64_t>((uint64_t{1} << (bw - 1)) - 1);
+            if (!iv.hi || *iv.hi > maxS)
+              return std::nullopt;
+          }
+          return Bounds128::fromInterval(iv);
+        };
+        if (szVal) {
+          if (auto b = nonNegBoundsForValue(szVal)) {
+            target.hasExactSize = true;
+            target.objSizeBytes = *b;
+            return target;
+          }
+        } else if (cname == "calloc" && CB->arg_size() >= 2) {
+          if (const auto *CI1 =
+                  llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1))) {
+            if (CI1->getBitWidth() <= 64 && CI1->getZExtValue() <= 65536) {
+              if (auto b0 = nonNegBoundsForValue(CB->getArgOperand(0))) {
+                target.hasExactSize = true;
+                target.objSizeBytes = b0->mulNonNegConst(CI1->getZExtValue());
+                return target;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   return std::nullopt;
+}
+
+bool isAliasAnalysisEnabled(llvm::StringRef spec) {
+  llvm::StringRef v = spec.trim();
+  return !v.equals_insensitive("off") && !v.equals_insensitive("none") &&
+         !v.equals_insensitive("false");
+}
+
+void seedBaseEntryGlobals(
+    IntervalState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    OctagonState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    ExplicitValueState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, ExplicitValue::constant(eg.value.intVal.getSExtValue()));
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    EqState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.valueType && eg.valueType->isIntegerTy() && eg.intBits >= 1 &&
+        eg.intBits <= 64) {
+      llvm::Value *c = llvm::ConstantInt::get(
+          llvm::cast<llvm::IntegerType>(eg.valueType), eg.value.intVal);
+      st.setRegionMemory(eg.key, c);
+    } else if (eg.isPointer && eg.valueType && eg.valueType->isPointerTy()) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.setRegionMemory(
+            eg.key, llvm::ConstantPointerNull::get(
+                        llvm::cast<llvm::PointerType>(eg.valueType)));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget) {
+        st.setRegionMemory(eg.key, eg.value.ptrTarget);
+      }
+    }
+  }
+}
+
+void seedNonZeroEntryGlobals(
+    NonZeroState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(eg.key, eg.value.intVal.isZero()
+                                                 ? NonZeroFact::Zero
+                                                 : NonZeroFact::NonZero);
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.regionMemory().strongUpdate(eg.key, NonZeroFact::Zero);
+      } else if (eg.value.kind ==
+                 symabs_ai::ConstantScalarInit::Kind::Pointer) {
+        st.regionMemory().strongUpdate(eg.key, NonZeroFact::NonZero);
+      }
+    }
+  }
 }
 
 template <typename BaseDomainT>
@@ -571,7 +800,9 @@ void checkBlockNative(
     const typename CombinedQuery<BaseDomainT>::ProductState &entryState,
     llvm::ArrayRef<PropertyKind> properties,
     ICallSummarizer<typename CombinedQuery<BaseDomainT>::ProductState> *callSum,
-    bool interprocedural, PropertyCheckReport &report) {
+    bool interprocedural, PropertyCheckReport &report,
+    bool blockMustReachable = false,
+    const symabs_ai::HeapRegionOracle *oracle = nullptr) {
   using BaseState = typename BaseDomainT::State;
   using ProductState = std::pair<BaseState, NonZeroState>;
 
@@ -588,7 +819,6 @@ void checkBlockNative(
       wantsProp(properties, PropertyKind::SignedIntOverflow);
   const bool wantNull = wantsProp(properties, PropertyKind::NullDereference);
   const bool wantBof = wantsProp(properties, PropertyKind::BufferOverflow);
-  const bool isEntryBlock = (bb == &F.getEntryBlock());
 
   auto emitRemainingUnreachable = [&](llvm::BasicBlock::iterator startIt) {
     for (auto it = startIt, end = bb->end(); it != end; ++it) {
@@ -597,7 +827,7 @@ void checkBlockNative(
         continue;
       if (wantAssert) {
         if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-          if (const llvm::Function *callee = CB->getCalledFunction()) {
+          if (const llvm::Function *callee = getDirectCalledFunction(*CB)) {
             if ((isPredicateAssertName(callee->getName()) &&
                  CB->arg_size() >= 1) ||
                 isErrorTrapCall(*CB)) {
@@ -656,6 +886,36 @@ void checkBlockNative(
         emitMem("mem-dest");
         if (llvm::isa<llvm::MemTransferInst>(MI))
           emitMem("mem-src");
+      } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        switch (symabs_ai::classifyLibcMemoryOp(*CB)) {
+        case symabs_ai::LibcMemoryOpKind::MemcpyLike:
+          emitMem("mem-dest");
+          emitMem("mem-src");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Memset:
+          emitMem("memset-dest");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Strcpy:
+        case symabs_ai::LibcMemoryOpKind::Strncpy:
+        case symabs_ai::LibcMemoryOpKind::Strcat:
+        case symabs_ai::LibcMemoryOpKind::Strncat:
+        case symabs_ai::LibcMemoryOpKind::Strcmp:
+        case symabs_ai::LibcMemoryOpKind::Strncmp:
+          emitMem("str-arg0");
+          emitMem("str-arg1");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Strlen:
+          emitMem("strlen");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Free:
+          if (wantBof)
+            report.addFinding({PropertyKind::BufferOverflow,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "free"});
+          break;
+        case symabs_ai::LibcMemoryOpKind::None:
+          break;
+        }
       }
     }
   };
@@ -666,6 +926,17 @@ void checkBlockNative(
   }
 
   ProductState cur = entryState;
+  bool stillMustReachable = blockMustReachable;
+  auto finalizeVerdict = [&](PropertyVerdict v) -> PropertyVerdict {
+    if (v == PropertyVerdict::Error && !stillMustReachable)
+      return PropertyVerdict::Warning;
+    return v;
+  };
+  auto recordFinding = [&](PropertyKind kind, PropertyVerdict rawVerdict,
+                           const llvm::Instruction &I, std::string detail) {
+    report.addFinding({kind, finalizeVerdict(rawVerdict), &F, bb, &I,
+                       std::move(detail)});
+  };
 
   auto isPointerDerivedFromNull = [&](const llvm::Value *ptr) -> bool {
     const llvm::Value *p = ptr;
@@ -718,8 +989,8 @@ void checkBlockNative(
       }
     }
     if (isPointerDerivedFromNull(ptr)) {
-      report.addFinding({PropertyKind::NullDereference, PropertyVerdict::Error,
-                         &F, bb, &I, role});
+      recordFinding(PropertyKind::NullDereference, PropertyVerdict::Error, I,
+                    role);
       return;
     }
     if (hasGuaranteedNonNullBase(ptr) ||
@@ -728,6 +999,15 @@ void checkBlockNative(
       report.addFinding({PropertyKind::NullDereference, PropertyVerdict::Safe,
                          &F, bb, &I, role});
       return;
+    }
+    if (oracle) {
+      const symabs_ai::PointerObjectFacts facts =
+          oracle->getPointerObjectFacts(F, ptr);
+      if (facts.knownValidObject && !facts.mayBeNull) {
+        report.addFinding({PropertyKind::NullDereference, PropertyVerdict::Safe,
+                           &F, bb, &I, std::string(role) + " (oracle non-null)"});
+        return;
+      }
     }
     report.addFinding({PropertyKind::NullDereference, PropertyVerdict::Warning,
                        &F, bb, &I, role});
@@ -780,6 +1060,42 @@ void checkBlockNative(
 
     auto targetOpt = resolveStaticTargetInterval<BaseDomainT>(cur, ptr, DL);
     if (!targetOpt) {
+      if (oracle) {
+        const symabs_ai::PointerObjectFacts facts =
+            oracle->getPointerObjectFacts(F, ptr);
+        const bool nonEmptyAccess = !accessBytes.lo || *accessBytes.lo > 0;
+        const Bounds128 &accessEnd = accessBytes;
+        if (facts.exactRemainingBytes.has_value()) {
+          const __int128 rem =
+              static_cast<__int128>(*facts.exactRemainingBytes);
+          if (accessEnd.hi && *accessEnd.hi <= rem) {
+            report.addFinding(
+                {PropertyKind::BufferOverflow, PropertyVerdict::Safe, &F, bb,
+                 &I, std::string(role) + " (oracle bounds)"});
+            return;
+          }
+          if (nonEmptyAccess && accessEnd.lo && *accessEnd.lo > rem) {
+            recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error,
+                          I, role);
+            return;
+          }
+          report.addFinding({PropertyKind::BufferOverflow,
+                             PropertyVerdict::Warning, &F, bb, &I, role});
+          return;
+        }
+        if (facts.minRemainingBytes.has_value()) {
+          const __int128 rem = static_cast<__int128>(*facts.minRemainingBytes);
+          if (accessEnd.hi && *accessEnd.hi <= rem) {
+            report.addFinding(
+                {PropertyKind::BufferOverflow, PropertyVerdict::Safe, &F, bb,
+                 &I, std::string(role) + " (oracle min-bounds)"});
+            return;
+          }
+          report.addFinding({PropertyKind::BufferOverflow,
+                             PropertyVerdict::Warning, &F, bb, &I, role});
+          return;
+        }
+      }
       report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
                          &F, bb, &I,
                          std::string(role) + " (unknown object size)"});
@@ -801,8 +1117,8 @@ void checkBlockNative(
       if (nonEmptyAccess &&
           ((off.hi && *off.hi < 0) ||
            (accessEnd.lo && sz.hi && *accessEnd.lo > *sz.hi))) {
-        report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Error,
-                           &F, bb, &I, role});
+        recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error, I,
+                      role);
         return;
       }
       report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
@@ -840,7 +1156,7 @@ void checkBlockNative(
 
     // 1. Assertion checking & assumption calls
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-      if (const llvm::Function *callee = CB->getCalledFunction()) {
+      if (const llvm::Function *callee = getDirectCalledFunction(*CB)) {
         llvm::StringRef cname = callee->getName();
         if (isPredicateAssertName(cname) && CB->arg_size() >= 1) {
           const llvm::Value *cond = CB->getArgOperand(0);
@@ -856,8 +1172,7 @@ void checkBlockNative(
                                                                         cond)) {
               v = PropertyVerdict::Error;
             }
-            report.addFinding(
-                {PropertyKind::Assertion, v, &F, bb, &I, cname.str()});
+            recordFinding(PropertyKind::Assertion, v, I, cname.str());
             if (v == PropertyVerdict::Error)
               forceRemainingUnreachable = true;
           }
@@ -867,13 +1182,13 @@ void checkBlockNative(
           }
         } else if (isErrorTrapCall(*CB)) {
           if (wantAssert) {
-            const PropertyVerdict v =
-                isEntryBlock ? PropertyVerdict::Error : PropertyVerdict::Warning;
-            report.addFinding(
-                {PropertyKind::Assertion, v, &F, bb, &I, cname.str()});
+            recordFinding(PropertyKind::Assertion, PropertyVerdict::Error, I,
+                          cname.str());
           }
           forceRemainingUnreachable = true;
-        } else if (cname == "llvm.assume" && CB->arg_size() >= 1) {
+        } else if ((cname == "llvm.assume" || cname == "__VERIFIER_assume" ||
+                    cname == "__CPROVER_assume") &&
+                   CB->arg_size() >= 1) {
           const llvm::Value *cond = CB->getArgOperand(0);
           cur.first = baseDom.assumeCondition(cur.first, cond, true);
           cur.second = nzDom.assumeCondition(cur.second, cond, true);
@@ -901,8 +1216,7 @@ void checkBlockNative(
           v = PropertyVerdict::Error;
         }
       }
-      report.addFinding(
-          {PropertyKind::DivisionByZero, v, &F, bb, &I, I.getOpcodeName()});
+      recordFinding(PropertyKind::DivisionByZero, v, I, I.getOpcodeName());
     }
 
     // 3. ShiftOutOfBounds
@@ -931,8 +1245,7 @@ void checkBlockNative(
           }
         }
       }
-      report.addFinding(
-          {PropertyKind::ShiftOutOfBounds, v, &F, bb, &I, I.getOpcodeName()});
+      recordFinding(PropertyKind::ShiftOutOfBounds, v, I, I.getOpcodeName());
     }
 
     // 4. SignedIntOverflow
@@ -1022,8 +1335,8 @@ void checkBlockNative(
               }
             }
           }
-          report.addFinding({PropertyKind::SignedIntOverflow, v, &F, bb, &I,
-                             I.getOpcodeName()});
+          recordFinding(PropertyKind::SignedIntOverflow, v, I,
+                        I.getOpcodeName());
         }
       }
     }
@@ -1094,11 +1407,242 @@ void checkBlockNative(
         if (wantBof)
           checkDerefBounds(I, MT->getRawSource(), 0, len, "mem-src");
       }
+    } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      const auto libKind = symabs_ai::classifyLibcMemoryOp(*CB);
+      auto checkUnboundedCStringPtr = [&](const llvm::Value *ptr,
+                                          const char *role) {
+        if (!wantBof)
+          return;
+        auto targetOpt = resolveStaticTargetInterval<BaseDomainT>(cur, ptr, DL);
+        if (targetOpt && targetOpt->hasExactSize) {
+          const Bounds128 &off = targetOpt->offsetBytes;
+          const Bounds128 &sz = targetOpt->objSizeBytes;
+          const Bounds128 end1 = off.add(Bounds128::point(1));
+          if ((off.hi && *off.hi < 0) ||
+              (end1.lo && sz.hi && *end1.lo > *sz.hi)) {
+            recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error,
+                          I, role);
+            return;
+          }
+        }
+        report.addFinding({PropertyKind::BufferOverflow,
+                           PropertyVerdict::Warning, &F, bb, &I,
+                           std::string(role) + " (unbounded c-string)"});
+      };
+
+      switch (libKind) {
+      case symabs_ai::LibcMemoryOpKind::MemcpyLike: {
+        const llvm::Value *dst = CB->getArgOperand(0);
+        const llvm::Value *src = CB->getArgOperand(1);
+        const llvm::Value *len = CB->getArgOperand(2);
+        checkDerefNull(I, dst, "memcpy-dest", len);
+        if (wantBof)
+          checkDerefBounds(I, dst, 0, len, "memcpy-dest");
+        checkDerefNull(I, src, "memcpy-src", len);
+        if (wantBof)
+          checkDerefBounds(I, src, 0, len, "memcpy-src");
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Memset: {
+        const llvm::Value *dst = CB->getArgOperand(0);
+        const llvm::Value *len = CB->getArgOperand(2);
+        checkDerefNull(I, dst, "memset-dest", len);
+        if (wantBof)
+          checkDerefBounds(I, dst, 0, len, "memset-dest");
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strcpy: {
+        const llvm::Value *dst = CB->getArgOperand(0);
+        const llvm::Value *src = CB->getArgOperand(1);
+        checkDerefNull(I, dst, "strcpy-dest", nullptr);
+        checkDerefNull(I, src, "strcpy-src", nullptr);
+        if (wantBof) {
+          if (auto srcBytes = symabs_ai::getConstantCStringBytes(src)) {
+            checkDerefBounds(I, dst, *srcBytes, nullptr, "strcpy-dest");
+            checkDerefBounds(I, src, *srcBytes, nullptr, "strcpy-src");
+          } else {
+            checkUnboundedCStringPtr(dst, "strcpy-dest");
+            checkUnboundedCStringPtr(src, "strcpy-src");
+          }
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strncpy: {
+        const llvm::Value *dst = CB->getArgOperand(0);
+        const llvm::Value *src = CB->getArgOperand(1);
+        const llvm::Value *len = CB->getArgOperand(2);
+        checkDerefNull(I, dst, "strncpy-dest", len);
+        checkDerefNull(I, src, "strncpy-src", len);
+        if (wantBof) {
+          checkDerefBounds(I, dst, 0, len, "strncpy-dest");
+          if (auto srcBytes = symabs_ai::getConstantCStringBytes(src)) {
+            checkDerefBounds(I, src, *srcBytes, nullptr, "strncpy-src");
+          } else {
+            checkUnboundedCStringPtr(src, "strncpy-src");
+          }
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strcat: {
+        const llvm::Value *dst = CB->getArgOperand(0);
+        const llvm::Value *src = CB->getArgOperand(1);
+        checkDerefNull(I, dst, "strcat-dest", nullptr);
+        checkDerefNull(I, src, "strcat-src", nullptr);
+        if (wantBof) {
+          checkUnboundedCStringPtr(dst, "strcat-dest");
+          if (auto srcBytes = symabs_ai::getConstantCStringBytes(src))
+            checkDerefBounds(I, src, *srcBytes, nullptr, "strcat-src");
+          else
+            checkUnboundedCStringPtr(src, "strcat-src");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strncat: {
+        const llvm::Value *dst = CB->getArgOperand(0);
+        const llvm::Value *src = CB->getArgOperand(1);
+        const llvm::Value *len = CB->getArgOperand(2);
+        checkDerefNull(I, dst, "strncat-dest", nullptr);
+        checkDerefNull(I, src, "strncat-src", len);
+        if (wantBof) {
+          checkUnboundedCStringPtr(dst, "strncat-dest");
+          if (auto srcBytes = symabs_ai::getConstantCStringBytes(src))
+            checkDerefBounds(I, src, *srcBytes, nullptr, "strncat-src");
+          else
+            checkUnboundedCStringPtr(src, "strncat-src");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strlen: {
+        const llvm::Value *s = CB->getArgOperand(0);
+        checkDerefNull(I, s, "strlen", nullptr);
+        if (wantBof) {
+          if (auto sBytes = symabs_ai::getConstantCStringBytes(s))
+            checkDerefBounds(I, s, *sBytes, nullptr, "strlen");
+          else
+            checkUnboundedCStringPtr(s, "strlen");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strcmp: {
+        const llvm::Value *s1 = CB->getArgOperand(0);
+        const llvm::Value *s2 = CB->getArgOperand(1);
+        checkDerefNull(I, s1, "strcmp-s1", nullptr);
+        checkDerefNull(I, s2, "strcmp-s2", nullptr);
+        if (wantBof) {
+          if (auto b1 = symabs_ai::getConstantCStringBytes(s1))
+            checkDerefBounds(I, s1, *b1, nullptr, "strcmp-s1");
+          else
+            checkUnboundedCStringPtr(s1, "strcmp-s1");
+          if (auto b2 = symabs_ai::getConstantCStringBytes(s2))
+            checkDerefBounds(I, s2, *b2, nullptr, "strcmp-s2");
+          else
+            checkUnboundedCStringPtr(s2, "strcmp-s2");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strncmp: {
+        const llvm::Value *s1 = CB->getArgOperand(0);
+        const llvm::Value *s2 = CB->getArgOperand(1);
+        const llvm::Value *len = CB->getArgOperand(2);
+        checkDerefNull(I, s1, "strncmp-s1", len);
+        checkDerefNull(I, s2, "strncmp-s2", len);
+        if (wantBof) {
+          if (auto b1 = symabs_ai::getConstantCStringBytes(s1))
+            checkDerefBounds(I, s1, *b1, nullptr, "strncmp-s1");
+          else
+            checkUnboundedCStringPtr(s1, "strncmp-s1");
+          if (auto b2 = symabs_ai::getConstantCStringBytes(s2))
+            checkDerefBounds(I, s2, *b2, nullptr, "strncmp-s2");
+          else
+            checkUnboundedCStringPtr(s2, "strncmp-s2");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Free: {
+        if (!wantBof)
+          break;
+        const llvm::Value *ptr = CB->getArgOperand(0);
+        if (isPointerDerivedFromNull(ptr) &&
+            CombinedQuery<BaseDomainT>::queryZeroFact(cur, ptr) ==
+                NonZeroFact::Zero) {
+          report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Safe,
+                             &F, bb, &I, "free (null)"});
+          break;
+        }
+        const symabs_ai::FreeArgAnalysis fa =
+            symabs_ai::inspectFreeArgument(ptr);
+        if (fa.onlyNonHeap && !fa.mayBeNull) {
+          recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error, I,
+                        "free (non-heap object)");
+        } else if (fa.mayBeNonHeap) {
+          report.addFinding({PropertyKind::BufferOverflow,
+                             PropertyVerdict::Warning, &F, bb, &I,
+                             "free (possible non-heap object)"});
+        } else {
+          bool resolvedByOracle = false;
+          if (oracle && fa.hasUnknownSource) {
+            const symabs_ai::ResolvedAccess ra =
+                oracle->resolveAccess(F, &I, ptr, 0);
+            if (ra.kind == symabs_ai::AccessResolutionKind::ExactTargets &&
+                !ra.targets.empty()) {
+              bool allNonHeap = true;
+              bool anyNonHeap = false;
+              for (const symabs_ai::RegionKey &rk : ra.targets) {
+                const symabs_ai::RegionMeta *meta =
+                    oracle->getRegionMeta(rk.regionId);
+                if (!meta || meta->isHeap) {
+                  allNonHeap = false;
+                } else {
+                  anyNonHeap = true;
+                }
+              }
+              if (allNonHeap && !fa.mayBeNull) {
+                const symabs_ai::PointerObjectFacts pof =
+                    oracle->getPointerObjectFacts(F, ptr);
+                if (!pof.mayBeNull && pof.knownValidObject) {
+                  recordFinding(PropertyKind::BufferOverflow,
+                                PropertyVerdict::Error, I,
+                                "free (non-heap object)");
+                  resolvedByOracle = true;
+                } else {
+                  report.addFinding({PropertyKind::BufferOverflow,
+                                     PropertyVerdict::Warning, &F, bb, &I,
+                                     "free (possible non-heap object)"});
+                  resolvedByOracle = true;
+                }
+              } else if (anyNonHeap) {
+                report.addFinding({PropertyKind::BufferOverflow,
+                                   PropertyVerdict::Warning, &F, bb, &I,
+                                   "free (possible non-heap object)"});
+                resolvedByOracle = true;
+              }
+            }
+          }
+          if (!resolvedByOracle) {
+            report.addFinding({PropertyKind::BufferOverflow,
+                               PropertyVerdict::Warning, &F, bb, &I,
+                               "free (heap lifetime/ownership unverified)"});
+          }
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::None:
+        break;
+      }
     }
 
     if (forceRemainingUnreachable) {
       emitRemainingUnreachable(std::next(it));
       return;
+    }
+
+    if (stillMustReachable) {
+      if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        if (CB->isInlineAsm() ||
+            symabs_ai::isCallBarriersMustReachability(*CB)) {
+          stillMustReachable = false;
+        }
+      }
     }
 
     if (I.isTerminator())
@@ -1139,7 +1683,8 @@ PropertyCheckReport runNativePropertyChecks(
     const llvm::Module &M,
     llvm::ArrayRef<const llvm::Function *> entryFunctions,
     const llvm::Function *filterFunction, const BaseDomainT &baseDom,
-    llvm::ArrayRef<PropertyKind> properties, bool interprocedural) {
+    llvm::ArrayRef<PropertyKind> properties, bool interprocedural,
+    const symabs_ai::HeapRegionOracle *oracle = nullptr) {
   using BaseState = typename BaseDomainT::State;
   using ProductState = std::pair<BaseState, NonZeroState>;
 
@@ -1148,11 +1693,13 @@ PropertyCheckReport runNativePropertyChecks(
   if (properties.empty() || entryFunctions.empty())
     return report;
 
+  ReachableFunctions reachableFns;
   std::vector<const llvm::Function *> targetFuncs;
   if (filterFunction) {
     targetFuncs.push_back(filterFunction);
   } else if (interprocedural) {
-    targetFuncs = gatherReachableDefinedFunctions(entryFunctions);
+    reachableFns = gatherReachableDefinedFunctions(M, entryFunctions, oracle);
+    targetFuncs = reachableFns.all;
   } else {
     targetFuncs.assign(entryFunctions.begin(), entryFunctions.end());
   }
@@ -1162,11 +1709,28 @@ PropertyCheckReport runNativePropertyChecks(
   if (lois.empty())
     return report;
 
-  NonZeroDomain nzDom;
+  const std::unordered_set<const llvm::BasicBlock *> mustBlocks =
+      interprocedural
+          ? symabs_ai::computeMustReachableBlocks(entryFunctions)
+          : symabs_ai::computeMustReachableBlocks(
+                llvm::ArrayRef<const llvm::Function *>{entryFunctions.front()});
+
+  NonZeroDomain nzDom(nullptr, oracle ? oracle->getAliasAnalysis() : nullptr,
+                      oracle);
   CompoundDomain<Transition, BaseState, NonZeroState> compoundDomain(baseDom,
                                                                       nzDom);
   NeverFluid<ProductState> fluid;
   SifaStats stats;
+
+  ProductState entryInit = compoundDomain.top();
+  if (oracle && entryFunctions.size() == 1 && entryFunctions.front() != nullptr) {
+    auto inits =
+        oracle->collectEntryGlobalInitializers(*entryFunctions.front());
+    if (!inits.empty()) {
+      seedBaseEntryGlobals(entryInit.first, inits);
+      seedNonZeroEntryGlobals(entryInit.second, inits);
+    }
+  }
 
   if (!interprocedural) {
     const llvm::Function &F = *entryFunctions.front();
@@ -1184,7 +1748,7 @@ PropertyCheckReport runNativePropertyChecks(
     MapBasedStorage<const llvm::BasicBlock *, ProductState> storage;
     NoOpEnterCallRegistrar<ProductState> noop;
     ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
-                           compoundDomain.top(), storage, noop);
+                           entryInit, storage, noop);
     storage.addDefaultsAndGetMap(loiBlocks, compoundDomain.bottom());
 
     for (const auto &loi : lois) {
@@ -1194,14 +1758,18 @@ PropertyCheckReport runNativePropertyChecks(
                                   : compoundDomain.bottom();
       checkBlockNative(M, *loi.first, const_cast<llvm::BasicBlock *>(loi.second),
                        baseDom, nzDom, st, properties, /*callSum=*/nullptr,
-                       false, report);
+                       false, report, mustBlocks.count(loi.second) > 0, oracle);
     }
     return report;
   }
 
-  IcfgInterpreter<ProductState> icfg(M, entryFunctions, lois, stats,
-                                     compoundDomain, fluid,
-                                     compoundDomain.top());
+  std::vector<const llvm::Function *> icfgEntries(entryFunctions.begin(),
+                                                  entryFunctions.end());
+  for (const llvm::Function *indFn : reachableFns.indirectEntries)
+    icfgEntries.push_back(indFn);
+
+  IcfgInterpreter<ProductState> icfg(M, icfgEntries, lois, stats,
+                                     compoundDomain, fluid, entryInit, oracle);
   MapBasedStorage<const llvm::BasicBlock *, ProductState> storage;
   icfg.interpret(
       storage,
@@ -1216,19 +1784,452 @@ PropertyCheckReport runNativePropertyChecks(
                                       : compoundDomain.bottom();
           checkBlockNative(M, *loi.first,
                            const_cast<llvm::BasicBlock *>(loi.second), baseDom,
-                           nzDom, st, properties, callSum, true, report);
+                           nzDom, st, properties, callSum, true, report,
+                           mustBlocks.count(loi.second) > 0, oracle);
         }
       });
   return report;
 }
 
-class PassthroughSymAbsCallSummarizer final
+bool isRepresentableIntOrPtrType(llvm::Type *ty) {
+  return ty && (ty->isPointerTy() ||
+                (ty->isIntegerTy() && ty->getIntegerBitWidth() >= 1 &&
+                 ty->getIntegerBitWidth() <= 64));
+}
+
+bool isSafeCallToStep(const llvm::CallBase &CB) {
+  if (CB.isTerminator())
+    return false;
+  auto typeOk = [&](llvm::Type *ty) -> bool {
+    if (!ty || ty->isVoidTy())
+      return true;
+    if (ty->isLabelTy() || ty->isMetadataTy() || ty->isTokenTy())
+      return true;
+    return isRepresentableIntOrPtrType(ty);
+  };
+  if (!typeOk(CB.getType()))
+    return false;
+  for (const auto &op : CB.operands()) {
+    llvm::Value *v = op.get();
+    if (!v || !typeOk(v->getType()))
+      return false;
+    if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+      if (CI->getBitWidth() > 64)
+        return false;
+    }
+  }
+  return true;
+}
+
+std::optional<z3::expr>
+callerValueExpr(const symabs_ai::FunctionContext &callerFctx,
+                const symabs_ai::ValueMapping &vmCaller, llvm::Value *val) {
+  if (!val)
+    return std::nullopt;
+  z3::context &z3 = callerFctx.getZ3();
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(val)) {
+    if (CI->getBitWidth() >= 1 && CI->getBitWidth() <= 64) {
+      return z3::expr(symabs_ai::ConcreteState::Value(
+          &z3, CI->getZExtValue(), static_cast<int>(CI->getBitWidth())));
+    }
+    return std::nullopt;
+  }
+  if (llvm::isa<llvm::ConstantPointerNull>(val))
+    return callerFctx.getMemoryModel().make_nullptr();
+  if (callerFctx.isRepresentedValue(val) &&
+      isRepresentableIntOrPtrType(val->getType())) {
+    return vmCaller.getFullRepresentation(val);
+  }
+  return std::nullopt;
+}
+
+class SymAbsContextCallSummarizer final : public ICallSummarizer<SymAbsState> {
+public:
+  static constexpr std::size_t kMaxCacheEntriesPerCallee = 8;
+  static constexpr unsigned kMaxCallDepth = 16;
+
+  SymAbsContextCallSummarizer(const llvm::Module &M,
+                              const SifaSymAbsDomain &symDom,
+                              const IFluid<SymAbsState> &fluid)
+      : M_(M), symDom_(symDom), fluid_(fluid) {}
+
+  SymAbsState summarize(const std::string &calleeName,
+                        const SymAbsState &inputAfterCall) override {
+    if (symDom_.isBottom(inputAfterCall))
+      return symDom_.bottom();
+
+    const llvm::Function *callee = M_.getFunction(calleeName);
+    if (!callee || callee->isDeclaration() || callee->empty())
+      return inputAfterCall;
+
+    auto &entries = resultCache_[callee];
+    for (const auto &entry : entries) {
+      if (symDom_.equal(entry.input, inputAfterCall))
+        return entry.token;
+    }
+
+    if (inProgress_.count(callee) > 0 || callDepth_ >= kMaxCallDepth) {
+      return symDom_.makeTopAt(
+          &const_cast<llvm::Function *>(callee)->getEntryBlock(),
+          /*after=*/false);
+    }
+
+    if (entries.size() >= kMaxCacheEntriesPerCallee) {
+      auto topIt = topSummaryCache_.find(callee);
+      if (topIt != topSummaryCache_.end())
+        return topIt->second.token;
+
+      ActiveGuard guard(inProgress_, callDepth_, callee);
+      SymAbsState topIn = symDom_.makeTopAt(
+          &const_cast<llvm::Function *>(callee)->getEntryBlock(),
+          /*after=*/false);
+      auto summary = computeCalleeExitSummary(*callee, topIn);
+      SymAbsState token = symDom_.bottom();
+      if (!summary->branches.empty()) {
+        token = symDom_.makeTopAt(
+            &const_cast<llvm::Function *>(callee)->getEntryBlock(),
+            /*after=*/false);
+        tokenMap_.emplace(token.get(), summary);
+      }
+      topSummaryCache_.emplace(callee,
+                               CachedEntry{topIn, token, std::move(summary)});
+      return token;
+    }
+
+    ActiveGuard guard(inProgress_, callDepth_, callee);
+    auto summary = computeCalleeExitSummary(*callee, inputAfterCall);
+    SymAbsState token = symDom_.bottom();
+    if (!summary->branches.empty()) {
+      token = symDom_.makeTopAt(
+          &const_cast<llvm::Function *>(callee)->getEntryBlock(),
+          /*after=*/false);
+      tokenMap_.emplace(token.get(), summary);
+    }
+    entries.push_back(CachedEntry{inputAfterCall, token, std::move(summary)});
+    return token;
+  }
+
+  std::optional<z3::expr> resolveReturnConstraint(
+      const llvm::CallBase &call, const symabs_ai::FunctionContext &callerFctx,
+      const symabs_ai::ValueMapping &vmCallAfter, const llvm::Function *callee,
+      const symabs_ai::AbstractValue *summaryToken) const {
+    if (!callee || !summaryToken)
+      return std::nullopt;
+    auto tIt = tokenMap_.find(summaryToken);
+    if (tIt == tokenMap_.end() || !tIt->second)
+      return std::nullopt;
+
+    const CalleeExitSummary &summary = *tIt->second;
+    z3::context &z3 = callerFctx.getZ3();
+    if (summary.branches.empty())
+      return z3.bool_val(false);
+
+    const symabs_ai::FunctionContext &calleeFctx =
+        symDom_.functionContextFor(callee);
+    const std::string callTag =
+        std::to_string(reinterpret_cast<std::uintptr_t>(&call));
+
+    std::optional<z3::expr> callerResultExpr;
+    if (!call.getType()->isVoidTy() &&
+        isRepresentableIntOrPtrType(call.getType())) {
+      auto *mutCall = const_cast<llvm::CallBase *>(&call);
+      if (callerFctx.isRepresentedValue(mutCall))
+        callerResultExpr = vmCallAfter.getFullRepresentation(mutCall);
+    }
+
+    auto renameAllConstants = [&](const z3::expr &e,
+                                  const std::string &prefix) -> z3::expr {
+      const std::vector<z3::expr> consts = expr_constants(e);
+      if (consts.empty())
+        return e;
+      z3::expr_vector src(z3), dst(z3);
+      for (const z3::expr &c : consts) {
+        const std::string newName = prefix + c.decl().name().str();
+        src.push_back(c);
+        dst.push_back(z3.constant(newName.c_str(), c.get_sort()));
+      }
+      return z3::expr(e).substitute(src, dst);
+    };
+
+    z3::expr disj = z3.bool_val(false);
+    bool addedBranch = false;
+    for (std::size_t bIdx = 0; bIdx < summary.branches.size(); ++bIdx) {
+      const CalleeReturnBranch &br = summary.branches[bIdx];
+      if (!br.retBB || !br.retInst || !br.stateBeforeRet ||
+          br.stateBeforeRet->isBottom()) {
+        continue;
+      }
+      addedBranch = true;
+      auto calleeFrag = symabs_ai::FragmentDecomposition::FragmentForBody(
+          calleeFctx, br.retBB);
+      auto vmRet = symabs_ai::ValueMapping::before(
+          calleeFctx, calleeFrag, const_cast<llvm::ReturnInst *>(br.retInst));
+      const std::string branchPrefix =
+          "__SYMRET_" + callTag + "_" + std::to_string(bIdx) + "_";
+
+      z3::expr branchCond =
+          renameAllConstants(br.stateBeforeRet->toFormula(vmRet, z3), branchPrefix);
+
+      // Propagate non-local RegionValues slot post-conditions (globals/escaped)
+      // directly onto caller's vmCallAfter memory.
+      std::vector<const symabs_ai::AbstractValue *> retComps;
+      br.stateBeforeRet->gatherFlattenedSubcomponents(&retComps);
+      const symabs_ai::HeapRegionOracle *oracle =
+          callerFctx.getModuleContext().getHeapRegionOracle();
+      for (const symabs_ai::AbstractValue *comp : retComps) {
+        if (!comp || comp->isTop() || comp->isBottom())
+          continue;
+        if (const auto *rsi =
+                dynamic_cast<const symabs_ai::domains::RegionSlotInterval *>(
+                    comp)) {
+          if (oracle &&
+              oracle->isLocalAllocaOf(rsi->slotInfo().key.regionId, *callee))
+            continue;
+          if (callerFctx.findRegionSlot(rsi->slotInfo().key)) {
+            branchCond = branchCond && rsi->toFormula(vmCallAfter, z3);
+          }
+        } else if (const auto *rsn =
+                       dynamic_cast<const symabs_ai::domains::RegionSlotNonNull *>(
+                           comp)) {
+          if (oracle &&
+              oracle->isLocalAllocaOf(rsn->slotInfo().key.regionId, *callee))
+            continue;
+          if (callerFctx.findRegionSlot(rsn->slotInfo().key)) {
+            branchCond = branchCond && rsn->toFormula(vmCallAfter, z3);
+          }
+        }
+      }
+
+      // Tie callee formal parameters back to caller's actual expressions so
+      // relational/identity callees preserve symbolic equalities across calls.
+      unsigned actualIdx = 0;
+      for (const llvm::Argument &formal : callee->args()) {
+        while (actualIdx < call.arg_size() &&
+               call.getArgOperand(actualIdx)->getType()->isMetadataTy()) {
+          ++actualIdx;
+        }
+        if (actualIdx >= call.arg_size())
+          break;
+        llvm::Value *actual = call.getArgOperand(actualIdx);
+        ++actualIdx;
+        if (!calleeFctx.isRepresentedValue(
+                const_cast<llvm::Argument *>(&formal))) {
+          continue;
+        }
+        if (!isRepresentableIntOrPtrType(formal.getType()) ||
+            !isRepresentableIntOrPtrType(actual->getType())) {
+          continue;
+        }
+        z3::expr formalRenamed = renameAllConstants(
+            vmRet.getFullRepresentation(const_cast<llvm::Argument *>(&formal)),
+            branchPrefix);
+        if (auto actualExpr = callerValueExpr(callerFctx, vmCallAfter, actual)) {
+          if (z3::eq(formalRenamed.get_sort(), actualExpr->get_sort())) {
+            branchCond = branchCond && (formalRenamed == *actualExpr);
+          }
+        }
+      }
+
+      if (callerResultExpr && br.retInst->getNumOperands() > 0) {
+        llvm::Value *retVal = br.retInst->getReturnValue();
+        std::optional<z3::expr> retRenamed;
+        if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(retVal)) {
+          if (CI->getBitWidth() >= 1 && CI->getBitWidth() <= 64) {
+            retRenamed = z3::expr(symabs_ai::ConcreteState::Value(
+                &z3, CI->getZExtValue(), static_cast<int>(CI->getBitWidth())));
+          }
+        } else if (llvm::isa<llvm::ConstantPointerNull>(retVal)) {
+          retRenamed = calleeFctx.getMemoryModel().make_nullptr();
+        } else if (calleeFctx.isRepresentedValue(retVal) &&
+                   isRepresentableIntOrPtrType(retVal->getType())) {
+          retRenamed = renameAllConstants(vmRet.getFullRepresentation(retVal),
+                                          branchPrefix);
+        }
+        if (retRenamed &&
+            z3::eq(retRenamed->get_sort(), callerResultExpr->get_sort())) {
+          branchCond = branchCond && (*callerResultExpr == *retRenamed);
+        }
+      }
+
+      disj = disj || branchCond;
+    }
+
+    if (!addedBranch)
+      return std::nullopt;
+    return disj;
+  }
+
+private:
+  struct CalleeReturnBranch {
+    llvm::BasicBlock *retBB = nullptr;
+    const llvm::ReturnInst *retInst = nullptr;
+    SymAbsState stateBeforeRet;
+  };
+
+  struct CalleeExitSummary {
+    const llvm::Function *callee = nullptr;
+    std::vector<CalleeReturnBranch> branches;
+  };
+
+  struct CachedEntry {
+    SymAbsState input;
+    SymAbsState token;
+    std::shared_ptr<const CalleeExitSummary> summary;
+  };
+
+  struct ActiveGuard {
+    std::unordered_set<const llvm::Function *> &inProgress;
+    unsigned &depth;
+    const llvm::Function *fn;
+    ActiveGuard(std::unordered_set<const llvm::Function *> &s, unsigned &d,
+                const llvm::Function *f)
+        : inProgress(s), depth(d), fn(f) {
+      inProgress.insert(fn);
+      ++depth;
+    }
+    ~ActiveGuard() {
+      --depth;
+      inProgress.erase(fn);
+    }
+  };
+
+  struct CalleeResources {
+    std::vector<llvm::BasicBlock *> retBlocks;
+    std::unique_ptr<ProcedureResources> procRes;
+  };
+
+  const CalleeResources &getOrCreateResources(const llvm::Function &callee) {
+    auto it = procResMap_.find(&callee);
+    if (it != procResMap_.end())
+      return *it->second;
+    auto entry = std::make_unique<CalleeResources>();
+    auto *mutCallee = const_cast<llvm::Function *>(&callee);
+    for (llvm::BasicBlock &BB : *mutCallee) {
+      if (llvm::isa<llvm::ReturnInst>(BB.getTerminator()))
+        entry->retBlocks.push_back(&BB);
+    }
+    if (!entry->retBlocks.empty()) {
+      entry->procRes = std::make_unique<ProcedureResources>(
+          localStats_, callee, entry->retBlocks,
+          std::vector<const llvm::Function *>{});
+    }
+    auto inserted = procResMap_.emplace(&callee, std::move(entry));
+    return *inserted.first->second;
+  }
+
+  std::shared_ptr<const CalleeExitSummary>
+  computeCalleeExitSummary(const llvm::Function &callee,
+                           const SymAbsState &entryState) {
+    auto summary = std::make_shared<CalleeExitSummary>();
+    summary->callee = &callee;
+    const CalleeResources &cRes = getOrCreateResources(callee);
+    if (cRes.retBlocks.empty() || !cRes.procRes)
+      return summary;
+
+    DagInterpreter<Transition, SymAbsState> localDag(localStats_, symDom_,
+                                                     fluid_);
+    FixpointLoopSummarizer<Transition, SymAbsState> localLoopSum(
+        localStats_, symDom_, fluid_, localDag);
+    localDag.setLoopSummarizer(localLoopSum);
+    localDag.setCallSummarizer(this);
+
+    MapBasedStorage<const llvm::BasicBlock *, SymAbsState> retStorage;
+    NoOpEnterCallRegistrar<SymAbsState> noop;
+    localDag.interpretWithCalls(cRes.procRes->getRegexDag(),
+                                cRes.procRes->getDagOverlayPathToLois(),
+                                entryState, retStorage, noop);
+
+    auto firstNonPhiInBlock = [](llvm::BasicBlock *bb) -> const llvm::Instruction * {
+      for (const llvm::Instruction &I : *bb) {
+        if (!llvm::isa<llvm::PHINode>(&I))
+          return &I;
+      }
+      return nullptr;
+    };
+
+    for (llvm::BasicBlock *retBB : cRes.retBlocks) {
+      auto rIt = retStorage.getMap().find(retBB);
+      if (rIt == retStorage.getMap().end() || symDom_.isBottom(rIt->second))
+        continue;
+      const auto *retInst =
+          llvm::dyn_cast<llvm::ReturnInst>(retBB->getTerminator());
+      if (!retInst)
+        continue;
+
+      SymAbsState cur = rIt->second;
+      const llvm::Instruction *segStart = firstNonPhiInBlock(retBB);
+      if (segStart && segStart != retInst && !symDom_.isBottom(cur)) {
+        for (llvm::BasicBlock::const_iterator bIt = segStart->getIterator(),
+                                              bEnd = retBB->end();
+             bIt != bEnd && &*bIt != retInst && !symDom_.isBottom(cur); ++bIt) {
+          const llvm::Instruction &I = *bIt;
+          const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (!CB)
+            continue;
+          const llvm::Function *nestedCallee = CB->getCalledFunction();
+          if (!nestedCallee || nestedCallee->isDeclaration() ||
+              nestedCallee->empty() || llvm::isa<llvm::InvokeInst>(CB)) {
+            continue;
+          }
+          if (segStart != &I) {
+            cur = symDom_.post(
+                Transition::makeEdge(0, retBB, retBB, 0, 1, segStart, &I), cur);
+            if (symDom_.isBottom(cur))
+              break;
+          }
+          const Transition callT = Transition::makeReturnSummary(
+              0, retBB, retBB, 0, 1, nestedCallee, CB);
+          const SymAbsState afterNestedCall = symDom_.postCall(callT, cur);
+          const SymAbsState nestedSum =
+              summarize(nestedCallee->getName().str(), afterNestedCall);
+          cur = symDom_.postReturn(callT, cur, nestedSum);
+          auto nextIt = std::next(bIt);
+          segStart = (nextIt != bEnd) ? &*nextIt : retInst;
+        }
+        if (!symDom_.isBottom(cur) && segStart && segStart != retInst) {
+          cur = symDom_.post(
+              Transition::makeEdge(0, retBB, retBB, 0, 1, segStart, retInst),
+              cur);
+        }
+      }
+
+      if (!symDom_.isBottom(cur)) {
+        summary->branches.push_back(
+            CalleeReturnBranch{retBB, retInst, std::move(cur)});
+      }
+    }
+    return summary;
+  }
+
+  const llvm::Module &M_;
+  const SifaSymAbsDomain &symDom_;
+  const IFluid<SymAbsState> &fluid_;
+  SifaStats localStats_;
+  std::unordered_set<const llvm::Function *> inProgress_;
+  unsigned callDepth_ = 0;
+  std::unordered_map<const llvm::Function *, std::vector<CachedEntry>>
+      resultCache_;
+  std::unordered_map<const llvm::Function *, CachedEntry> topSummaryCache_;
+  std::unordered_map<const symabs_ai::AbstractValue *,
+                     std::shared_ptr<const CalleeExitSummary>>
+      tokenMap_;
+  std::unordered_map<const llvm::Function *, std::unique_ptr<CalleeResources>>
+      procResMap_;
+};
+
+class ForwardingSymAbsCallSummarizer final
     : public ICallSummarizer<SymAbsState> {
 public:
-  SymAbsState summarize(const std::string &,
+  explicit ForwardingSymAbsCallSummarizer(SymAbsContextCallSummarizer &shared)
+      : shared_(shared) {}
+
+  SymAbsState summarize(const std::string &calleeName,
                         const SymAbsState &stateAfterCall) override {
-    return stateAfterCall;
+    return shared_.summarize(calleeName, stateAfterCall);
   }
+
+private:
+  SymAbsContextCallSummarizer &shared_;
 };
 
 bool domainNeedsBlockModel(llvm::StringRef spec) {
@@ -1245,6 +2246,17 @@ bool domainNeedsBlockModel(llvm::StringRef spec) {
   return false;
 }
 
+bool domainNeedsRegionModel(llvm::StringRef spec) {
+  llvm::SmallVector<llvm::StringRef, 8> parts;
+  spec.split(parts, ',');
+  for (llvm::StringRef part : parts) {
+    if (part.trim() == "RegionValues") {
+      return true;
+    }
+  }
+  return false;
+}
+
 PropertyCheckReport runSymAbsPropertyChecks(
     const llvm::Module &M,
     llvm::ArrayRef<const llvm::Function *> entryFunctions,
@@ -1255,11 +2267,22 @@ PropertyCheckReport runSymAbsPropertyChecks(
   if (properties.empty() || entryFunctions.empty())
     return report;
 
+  std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
+  std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
+  if (isAliasAnalysisEnabled(options.aliasAnalysis)) {
+    aa = symabs_ai::createVerificationAliasAnalysis(
+        const_cast<llvm::Module &>(M), options.aliasAnalysis);
+    oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
+  }
+
+  ReachableFunctions reachableFns;
   std::vector<const llvm::Function *> targetFuncs;
   if (filterFunction) {
     targetFuncs.push_back(filterFunction);
   } else if (options.interprocedural) {
-    targetFuncs = gatherReachableDefinedFunctions(entryFunctions);
+    reachableFns =
+        gatherReachableDefinedFunctions(M, entryFunctions, oracle.get());
+    targetFuncs = reachableFns.all;
   } else {
     targetFuncs.assign(entryFunctions.begin(), entryFunctions.end());
   }
@@ -1269,17 +2292,88 @@ PropertyCheckReport runSymAbsPropertyChecks(
   if (lois.empty())
     return report;
 
+  // Hybrid fast pre-filter: run Native Octagon first so sites already proven
+  // Safe / Error / Unreachable avoid redundant Z3 calls while preserving exact
+  // SymAbs precision/recall on all remaining Warning blocks.
+  OctagonDomain octDom(nullptr, aa.get(), oracle.get());
+  PropertyCheckReport nativeReport = runNativePropertyChecks(
+      M, entryFunctions, filterFunction, octDom, properties,
+      options.interprocedural, oracle.get());
+  std::unordered_set<const llvm::BasicBlock *> seenNativeBlocks;
+  std::unordered_set<const llvm::BasicBlock *> unresolvedBlocks;
+  for (const auto &f : nativeReport.findings) {
+    seenNativeBlocks.insert(f.block);
+    if (f.verdict == PropertyVerdict::Warning)
+      unresolvedBlocks.insert(f.block);
+  }
+  std::vector<CallGraph::LOI> unresolvedLois;
+  for (const auto &loi : lois) {
+    if (!seenNativeBlocks.count(loi.second) ||
+        unresolvedBlocks.count(loi.second)) {
+      unresolvedLois.push_back(loi);
+    }
+  }
+  if (unresolvedLois.empty())
+    return nativeReport;
+
+  for (const auto &f : nativeReport.findings) {
+    if (!unresolvedBlocks.count(f.block) && seenNativeBlocks.count(f.block))
+      report.addFinding(f);
+  }
+
+  const std::unordered_set<const llvm::BasicBlock *> mustBlocks =
+      options.interprocedural
+          ? symabs_ai::computeMustReachableBlocks(entryFunctions)
+          : symabs_ai::computeMustReachableBlocks(
+                llvm::ArrayRef<const llvm::Function *>{entryFunctions.front()});
+
+  bool hasModuleInvoke = false;
+  if (options.interprocedural) {
+    for (const llvm::Function *fn : targetFuncs) {
+      if (!fn || fn->isDeclaration() || fn->empty())
+        continue;
+      for (const llvm::BasicBlock &BB : *fn) {
+        if (llvm::isa<llvm::InvokeInst>(BB.getTerminator())) {
+          hasModuleInvoke = true;
+          break;
+        }
+      }
+      if (hasModuleInvoke)
+        break;
+    }
+  }
+
   const SifaSymAbsOptions &symOpt = options.symAbsOptions;
+  std::string effectiveDomain = symOpt.abstractDomain;
+  const bool useRegionModel =
+      (oracle != nullptr) &&
+      (symOpt.useRegionModel || domainNeedsRegionModel(effectiveDomain));
+  if (useRegionModel && !domainNeedsRegionModel(effectiveDomain)) {
+    if (llvm::StringRef(effectiveDomain).trim().empty())
+      effectiveDomain = "Interval, RegionValues";
+    else
+      effectiveDomain += ", RegionValues";
+  }
+
   symabs_ai::configparser::Config cfg;
-  cfg.set("ModuleContext", "Recursive", symOpt.recursive);
+  cfg.set("ModuleContext", "Recursive",
+          symOpt.recursive && (!options.interprocedural || hasModuleInvoke));
   cfg.set("Analyzer", "Variant", symOpt.analyzerVariant);
-  cfg.set("AbstractDomain", "Variant", symOpt.abstractDomain);
+  cfg.set("AbstractDomain", "Variant", effectiveDomain);
   // Route-B SMT block checking correlates instructions by SSA Value*, so enable
   // full SSA value representation consistently across FunctionContext & ValueMapping.
   cfg.set("FunctionContext", "RepresentAllInstructions",
           symOpt.representAllInstructions);
-  if (domainNeedsBlockModel(symOpt.abstractDomain))
+  if (useRegionModel) {
+    cfg.set("MemoryModel", "Variant", llvm::StringRef("RegionModel"));
+    cfg.set("AliasAnalysis", "Variant", options.aliasAnalysis);
+    if (entryFunctions.size() == 1 && entryFunctions.front() &&
+        entryFunctions.front()->getName() == "main") {
+      cfg.set("RegionModel", "SeedEntryGlobals", true);
+    }
+  } else if (domainNeedsBlockModel(effectiveDomain)) {
     cfg.set("MemoryModel", "Variant", llvm::StringRef("BlockModel"));
+  }
   const int wDelay =
       symOpt.wideningDelay >= 0 ? symOpt.wideningDelay : 20;
   cfg.set("Analyzer", "WideningDelay", wDelay);
@@ -1291,6 +2385,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
   auto *mod = const_cast<llvm::Module *>(&M);
   auto *rootFn = const_cast<llvm::Function *>(entryFunctions.front());
   symabs_ai::ModuleContext mctx(mod, cfg);
+  if (oracle)
+    mctx.setHeapRegionOracle(oracle.get());
   auto rootFctx = mctx.createFunctionContext(rootFn);
   auto fragDecomp = symabs_ai::FragmentDecomposition::For(*rootFctx);
   symabs_ai::DomainConstructor domCtor(rootFctx->getConfig());
@@ -1302,8 +2398,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
 
   if (!options.interprocedural) {
     std::vector<llvm::BasicBlock *> loiBlocks;
-    loiBlocks.reserve(lois.size());
-    for (const auto &loi : lois)
+    loiBlocks.reserve(unresolvedLois.size());
+    for (const auto &loi : unresolvedLois)
       loiBlocks.push_back(const_cast<llvm::BasicBlock *>(loi.second));
 
     ProcedureResources res(stats, *rootFn, loiBlocks);
@@ -1316,40 +2412,154 @@ PropertyCheckReport runSymAbsPropertyChecks(
     NoOpEnterCallRegistrar<SymAbsState> noop;
     SymAbsState initial =
         symDom.makeTopAt(&rootFn->getEntryBlock(), /*after=*/false);
+    symabs_ai::domains::seedEntryGlobalsInAbstractState(initial.get(),
+                                                        *rootFctx);
     ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
                            initial, storage, noop);
     storage.addDefaultsAndGetMap(loiBlocks, symDom.bottom());
 
-    for (const auto &loi : lois) {
+    for (const auto &loi : unresolvedLois) {
       auto it = storage.getMap().find(loi.second);
       SymAbsState st =
           (it != storage.getMap().end()) ? it->second : symDom.bottom();
       symabs_ai::checkBlockWithSymAbsState(
           symDom.functionContextFor(loi.first),
           const_cast<llvm::BasicBlock *>(loi.second), st.get(), properties,
-          report);
+          report, {}, mustBlocks.count(loi.second) > 0, oracle.get());
     }
     return report;
   }
 
-  IcfgInterpreter<SymAbsState> icfg(M, entryFunctions, lois, stats, symDom,
-                                    fluid, symDom.top());
-  icfg.setCallSummarizerFactory([](DagInterpreter<Transition, SymAbsState> &) {
+  auto sharedSummarizer =
+      std::make_unique<SymAbsContextCallSummarizer>(M, symDom, fluid);
+  symDom.setContextSensitiveCallSummaries(true);
+  symDom.setReturnSummaryResolver(
+      [&](const llvm::CallBase &call, const symabs_ai::FunctionContext &callerFctx,
+          const symabs_ai::ValueMapping &vmOut, const llvm::Function *callee,
+          const symabs_ai::AbstractValue *summaryToken) {
+        return sharedSummarizer->resolveReturnConstraint(
+            call, callerFctx, vmOut, callee, summaryToken);
+      });
+
+  SymAbsState icfgInitial = symDom.top();
+  if (entryFunctions.size() == 1) {
+    symabs_ai::domains::seedEntryGlobalsInAbstractState(icfgInitial.get(),
+                                                        *rootFctx);
+  }
+  IcfgInterpreter<SymAbsState> icfg(M, entryFunctions, unresolvedLois, stats,
+                                    symDom, fluid, icfgInitial, oracle.get());
+  icfg.setCallSummarizerFactory([&](DagInterpreter<Transition, SymAbsState> &) {
     return std::unique_ptr<ICallSummarizer<SymAbsState>>(
-        new PassthroughSymAbsCallSummarizer());
+        new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
   });
   MapBasedStorage<const llvm::BasicBlock *, SymAbsState> storage;
   icfg.interpret(storage);
 
-  for (const auto &loi : lois) {
-    auto it = storage.getMap().find(loi.second);
+  std::unordered_map<const llvm::BasicBlock *, SymAbsState> mergedStates;
+  for (const auto &kv : storage.getMap()) {
+    mergedStates.emplace(kv.first, kv.second);
+  }
+  for (const llvm::Function *indFn : reachableFns.indirectEntries) {
+    const std::vector<const llvm::Function *> indReach =
+        gatherReachableDefinedFunctions(M, {indFn}, oracle.get()).all;
+    std::unordered_set<const llvm::Function *> indReachSet(indReach.begin(),
+                                                           indReach.end());
+    std::vector<CallGraph::LOI> indLois;
+    for (const auto &loi : unresolvedLois) {
+      if (indReachSet.count(loi.first))
+        indLois.push_back(loi);
+    }
+    if (indLois.empty())
+      continue;
+    auto *mutIndFn = const_cast<llvm::Function *>(indFn);
+    SymAbsState indInit =
+        symDom.makeTopAt(&mutIndFn->getEntryBlock(), /*after=*/false);
+    IcfgInterpreter<SymAbsState> indIcfg(M, indFn, indLois, stats, symDom, fluid,
+                                         indInit, oracle.get());
+    indIcfg.setCallSummarizerFactory(
+        [&](DagInterpreter<Transition, SymAbsState> &) {
+          return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+              new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
+        });
+    MapBasedStorage<const llvm::BasicBlock *, SymAbsState> indStorage;
+    indIcfg.interpret(indStorage);
+    for (const auto &loi : indLois) {
+      auto it = indStorage.getMap().find(loi.second);
+      if (it == indStorage.getMap().end() || symDom.isBottom(it->second))
+        continue;
+      auto mIt = mergedStates.find(loi.second);
+      if (mIt == mergedStates.end() || symDom.isBottom(mIt->second)) {
+        mergedStates[loi.second] = it->second;
+      } else {
+        mIt->second = symDom.join(mIt->second, it->second);
+      }
+    }
+  }
+
+  symabs_ai::SymAbsCallAssumptionHook callHook =
+      [&](const llvm::CallBase &CB, z3::solver &solver,
+          symabs_ai::InstructionSemantics &instSem,
+          const symabs_ai::Fragment &frag,
+          const symabs_ai::ValueMapping &vmBefore) {
+        const llvm::Function *callee = getDirectCalledFunction(CB);
+        if (!callee || callee->isDeclaration() || callee->empty() ||
+            llvm::isa<llvm::InvokeInst>(&CB)) {
+          if (isSafeCallToStep(CB))
+            solver.add(instSem.visit(const_cast<llvm::CallBase &>(CB)));
+          return;
+        }
+        llvm::BasicBlock *cbBlock =
+            const_cast<llvm::BasicBlock *>(CB.getParent());
+        const llvm::Function *callerFn = cbBlock ? cbBlock->getParent() : nullptr;
+        if (!callerFn)
+          return;
+        const symabs_ai::FunctionContext &callerFctx =
+            symDom.functionContextFor(callerFn);
+        z3::context &z3 = callerFctx.getZ3();
+        const z3::expr_vector assertions = solver.assertions();
+        z3::expr conj = z3.bool_val(true);
+        for (unsigned ai = 0; ai < assertions.size(); ++ai)
+          conj = conj && assertions[ai];
+
+        SymAbsState beforeState = symDom.makeBottomAt(cbBlock, /*after=*/true);
+        symDom.analyzerFor(callerFn).strongestConsequence(
+            beforeState.get(), conj, vmBefore);
+        if (symDom.isBottom(beforeState)) {
+          solver.add(z3.bool_val(false));
+          return;
+        }
+        const Transition callT = Transition::makeReturnSummary(
+            0, cbBlock, cbBlock, 0, 1, callee, &CB);
+        const SymAbsState calleeIn = symDom.postCall(callT, beforeState);
+        const SymAbsState summary =
+            sharedSummarizer->summarize(callee->getName().str(), calleeIn);
+        if (symDom.isBottom(summary)) {
+          solver.add(z3.bool_val(false));
+          return;
+        }
+        auto vmAfter = symabs_ai::ValueMapping::after(
+            callerFctx, frag, const_cast<llvm::CallBase *>(&CB));
+        if (auto retC = sharedSummarizer->resolveReturnConstraint(
+                CB, callerFctx, vmAfter, callee, summary.get())) {
+          solver.add(*retC);
+        }
+        if (callee->onlyReadsMemory() || callee->doesNotAccessMemory())
+          solver.add(vmBefore.memory() == vmAfter.memory());
+        else
+          solver.add(callerFctx.getMemoryModel().callInst(
+              vmBefore.memory(), vmAfter.memory(), CB));
+      };
+
+  for (const auto &loi : unresolvedLois) {
+    auto it = mergedStates.find(loi.second);
     SymAbsState st =
-        (it != storage.getMap().end()) ? it->second : symDom.bottom();
+        (it != mergedStates.end()) ? it->second : symDom.bottom();
     symabs_ai::checkBlockWithSymAbsState(
         symDom.functionContextFor(loi.first),
         const_cast<llvm::BasicBlock *>(loi.second), st.get(), properties,
-        report);
+        report, callHook, mustBlocks.count(loi.second) > 0, oracle.get());
   }
+  symDom.setReturnSummaryResolver({});
   return report;
 }
 
@@ -1378,22 +2588,34 @@ lotus::sifa::analyzeFunctionProperties(const llvm::Module &M,
     return runSymAbsPropertyChecks(M, entry, &F, properties, options);
   }
 
+  std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
+  std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
+  if (isAliasAnalysisEnabled(options.aliasAnalysis)) {
+    aa = symabs_ai::createVerificationAliasAnalysis(
+        const_cast<llvm::Module &>(M), options.aliasAnalysis);
+    oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
+  }
+
   llvm::StringRef domSpec = llvm::StringRef(options.abstractDomain).trim();
   if (domSpec.empty() || domSpec.equals_insensitive("Interval")) {
-    IntervalDomain dom(nullptr, nullptr);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false);
+    IntervalDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get());
   }
   if (domSpec.equals_insensitive("Octagon")) {
-    OctagonDomain dom(nullptr, nullptr);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false);
+    OctagonDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get());
   }
   if (domSpec.equals_insensitive("Eq")) {
-    EqDomain dom(nullptr, nullptr);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false);
+    EqDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get());
   }
   if (domSpec.equals_insensitive("ExplicitValue")) {
-    ExplicitValueDomain dom(nullptr, nullptr);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false);
+    ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get());
   }
   throw std::invalid_argument("Unsupported native domain for property checking: '" +
                               domSpec.str() +
@@ -1421,26 +2643,34 @@ PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
                                    ipOpts);
   }
 
+  std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
+  std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
+  if (isAliasAnalysisEnabled(ipOpts.aliasAnalysis)) {
+    aa = symabs_ai::createVerificationAliasAnalysis(
+        const_cast<llvm::Module &>(M), ipOpts.aliasAnalysis);
+    oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
+  }
+
   llvm::StringRef domSpec = llvm::StringRef(ipOpts.abstractDomain).trim();
   if (domSpec.empty() || domSpec.equals_insensitive("Interval")) {
-    IntervalDomain dom(nullptr, nullptr);
+    IntervalDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true);
+                                   properties, true, oracle.get());
   }
   if (domSpec.equals_insensitive("Octagon")) {
-    OctagonDomain dom(nullptr, nullptr);
+    OctagonDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true);
+                                   properties, true, oracle.get());
   }
   if (domSpec.equals_insensitive("Eq")) {
-    EqDomain dom(nullptr, nullptr);
+    EqDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true);
+                                   properties, true, oracle.get());
   }
   if (domSpec.equals_insensitive("ExplicitValue")) {
-    ExplicitValueDomain dom(nullptr, nullptr);
+    ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true);
+                                   properties, true, oracle.get());
   }
   throw std::invalid_argument("Unsupported native domain for property checking: '" +
                               domSpec.str() +

@@ -218,3 +218,34 @@ void makePairSort(z3::context &ctx, z3::sort &dest_sort,
   dest_get_b = z3::to_func_decl(ctx, proj_decls[1]);
   dest_constr = z3::to_func_decl(ctx, constr_decl);
 }
+
+void makeTuple4Sort(z3::context &ctx, z3::sort &dest_sort,
+                    z3::func_decl &dest_get_a, z3::func_decl &dest_get_b,
+                    z3::func_decl &dest_get_c, z3::func_decl &dest_get_d,
+                    z3::func_decl &dest_constr, const char *src_get_a_name,
+                    z3::sort src_get_a_sort, const char *src_get_b_name,
+                    z3::sort src_get_b_sort, const char *src_get_c_name,
+                    z3::sort src_get_c_sort, const char *src_get_d_name,
+                    z3::sort src_get_d_sort, const char *src_constr_name) {
+  Z3_symbol mk_tuple_name = Z3_mk_string_symbol(ctx, src_constr_name);
+  Z3_symbol proj_names[4] = {
+      Z3_mk_string_symbol(ctx, src_get_a_name),
+      Z3_mk_string_symbol(ctx, src_get_b_name),
+      Z3_mk_string_symbol(ctx, src_get_c_name),
+      Z3_mk_string_symbol(ctx, src_get_d_name),
+  };
+  Z3_sort proj_sorts[4] = {src_get_a_sort, src_get_b_sort, src_get_c_sort,
+                           src_get_d_sort};
+  Z3_func_decl constr_decl;
+  Z3_func_decl proj_decls[4];
+
+  Z3_sort res = Z3_mk_tuple_sort(ctx, mk_tuple_name, 4, proj_names, proj_sorts,
+                                 &constr_decl, proj_decls);
+
+  dest_sort = z3::to_sort(ctx, res);
+  dest_get_a = z3::to_func_decl(ctx, proj_decls[0]);
+  dest_get_b = z3::to_func_decl(ctx, proj_decls[1]);
+  dest_get_c = z3::to_func_decl(ctx, proj_decls[2]);
+  dest_get_d = z3::to_func_decl(ctx, proj_decls[3]);
+  dest_constr = z3::to_func_decl(ctx, constr_decl);
+}

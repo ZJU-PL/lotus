@@ -32,6 +32,10 @@
 #include <stdexcept>
 #include <vector>
 
+namespace symabs_ai {
+class HeapRegionOracle;
+} // namespace symabs_ai
+
 namespace lotus {
 namespace sifa {
 
@@ -61,21 +65,23 @@ public:
   IcfgInterpreter(const llvm::Module &M, const llvm::Function *entry,
                   const std::vector<LOI> &locationsOfInterest, SifaStats &stats,
                   const Domain &domain, const IFluid<StateT> &fluid,
-                  const StateT &initialState)
+                  const StateT &initialState,
+                  const symabs_ai::HeapRegionOracle *oracle = nullptr)
       : IcfgInterpreter(M,
                         entry ? llvm::ArrayRef<const llvm::Function *>{entry}
                               : llvm::ArrayRef<const llvm::Function *>{},
                         locationsOfInterest, stats, domain, fluid,
-                        initialState) {}
+                        initialState, oracle) {}
 
   IcfgInterpreter(const llvm::Module &M,
                   llvm::ArrayRef<const llvm::Function *> initialProcedures,
                   const std::vector<LOI> &locationsOfInterest, SifaStats &stats,
                   const Domain &domain, const IFluid<StateT> &fluid,
-                  const StateT &initialState)
+                  const StateT &initialState,
+                  const symabs_ai::HeapRegionOracle *oracle = nullptr)
       : M_(M), lois_(locationsOfInterest), stats_(stats), domain_(domain),
         fluid_(fluid), initialState_(initialState),
-        cg_(M, initialProcedures, locationsOfInterest),
+        cg_(M, initialProcedures, locationsOfInterest, oracle),
         procResCache_(stats_, cg_, M) {
     resetSummarizerFactories();
   }

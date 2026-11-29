@@ -713,6 +713,7 @@ bool Cell::isRead() const { return getNode()->isRead(); }
 bool Cell::isModified() const { return getNode()->isModified(); }
 
 void Cell::unify(Cell &c) {
+  if (isNull() && c.isNull()) return;
   if (isNull()) {
     assert(!c.isNull());
     Node *n = c.getNode();
@@ -1305,6 +1306,7 @@ bool Graph::computeSimulationMapping(Graph &fromG, Graph &toG,
 void Graph::import(const Graph &g, bool withFormals) {
   Cloner C(*this, CloningContext::mkNoContext(), Cloner::Options::Basic);
   for (auto &kv : g.m_values) {
+    if (kv.second->isNull() || !kv.second->getNode()) continue;
     // -- clone node
     Node &n = C.clone(*kv.second->getNode());
 
@@ -1320,12 +1322,14 @@ void Graph::import(const Graph &g, bool withFormals) {
 
   if (withFormals) {
     for (auto &kv : g.m_formals) {
+      if (kv.second->isNull() || !kv.second->getNode()) continue;
       Node &n = C.clone(*kv.second->getNode());
       Cell c(n, kv.second->getRawOffset());
       Cell &nc = mkCell(*kv.first, Cell());
       nc.unify(c);
     }
     for (auto &kv : g.m_returns) {
+      if (kv.second->isNull() || !kv.second->getNode()) continue;
       Node &n = C.clone(*kv.second->getNode());
       Cell c(n, kv.second->getRawOffset());
       Cell &nc = mkRetCell(*kv.first, Cell());

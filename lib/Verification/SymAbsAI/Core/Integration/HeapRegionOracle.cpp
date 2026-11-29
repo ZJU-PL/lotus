@@ -1,0 +1,2536 @@
+//===-- HeapRegionOracle.cpp - Unified pointer/heap region oracle ---------===//
+
+#include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
+
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Alias/Infrastructure/Spec/AliasSpecManager.h"
+#include "Alias/UnificationBased/seadsa/AllocWrapInfo.hh"
+#include "Alias/UnificationBased/seadsa/CallSite.hh"
+#include "Alias/UnificationBased/seadsa/CompleteCallGraph.hh"
+#include "Alias/UnificationBased/seadsa/Global.hh"
+#include "Alias/UnificationBased/seadsa/Graph.hh"
+#include "Alias/UnificationBased/seadsa/Mapper.hh"
+
+#include <algorithm>
+#include <cstring>
+#include <deque>
+#include <limits>
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SCCIterator.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/Analysis/CallGraph.h>
+#include <llvm/Analysis/MemoryBuiltins.h>
+#include <llvm/Analysis/TargetLibraryInfo.h>
+#include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
+#include <llvm/IR/DerivedTypes.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
+#include <llvm/Support/Error.h>
+
+namespace symabs_ai {
+namespace {
+
+using namespace llvm;
+
+bool intersectHalfOpen(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
+  return a0 < b1 && b0 < a1;
+}
+
+std::optional<uint64_t> uniformSetSize(const seadsa::Graph::Set &types,
+                                       const DataLayout &dl) {
+  if (types.isEmpty())
+    return std::nullopt;
+  auto it = types.begin();
+  const Type *t0 = *it;
+  if (!t0 || !t0->isSized())
+    return std::nullopt;
+  const TypeSize ts0 = dl.getTypeStoreSize(const_cast<Type *>(t0));
+  if (ts0.isScalable())
+    return std::nullopt;
+  const uint64_t sz = ts0.getFixedSize();
+  ++it;
+  for (; it != types.end(); ++it) {
+    const Type *t = *it;
+    if (!t || !t->isSized())
+      return std::nullopt;
+    const TypeSize ts = dl.getTypeStoreSize(const_cast<Type *>(t));
+    if (ts.isScalable() || ts.getFixedSize() != sz)
+      return std::nullopt;
+  }
+  return sz;
+}
+
+bool hasOverlappingAccessedTypes(const seadsa::Node *n, unsigned off,
+                                 uint64_t accessBytes, const DataLayout &dl) {
+  if (!n || accessBytes == 0)
+    return true;
+  if (n->hasAccessedType(off)) {
+    auto s = uniformSetSize(n->getAccessedType(off), dl);
+    if (!s.has_value() || *s != accessBytes)
+      return true;
+  }
+  const uint64_t a0 = off;
+  const uint64_t a1 = a0 + accessBytes;
+  for (const auto &kv : n->types()) {
+    const unsigned o2 = kv.first;
+    if (o2 == off)
+      continue;
+    auto s2 = uniformSetSize(kv.second, dl);
+    if (!s2.has_value() || *s2 == 0)
+      return true;
+    if (intersectHalfOpen(a0, a1, o2, static_cast<uint64_t>(o2) + *s2))
+      return true;
+  }
+  return false;
+}
+
+struct RootedPointer {
+  const Value *base = nullptr;
+  int64_t offset = 0;
+  bool hasConstOffset = true;
+};
+
+RootedPointer peelPointerRoot(const Value *v, const DataLayout &dl) {
+  RootedPointer res;
+  if (!v) {
+    res.hasConstOffset = false;
+    return res;
+  }
+  const Value *cur = v;
+  SmallPtrSet<const Value *, 8> seen;
+  while (cur && seen.insert(cur).second) {
+    if (const auto *BC = dyn_cast<BitCastOperator>(cur)) {
+      cur = BC->getOperand(0);
+      continue;
+    }
+    if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(cur)) {
+      cur = ASC->getOperand(0);
+      continue;
+    }
+    if (const auto *GEP = dyn_cast<GEPOperator>(cur)) {
+      APInt off(dl.getPointerSizeInBits(0), 0);
+      if (res.hasConstOffset && GEP->accumulateConstantOffset(dl, off) &&
+          off.isSignedIntN(63)) {
+        const __int128 sum = static_cast<__int128>(res.offset) +
+                             static_cast<__int128>(off.getSExtValue());
+        if (sum >= std::numeric_limits<int64_t>::min() &&
+            sum <= std::numeric_limits<int64_t>::max()) {
+          res.offset = static_cast<int64_t>(sum);
+        } else {
+          res.hasConstOffset = false;
+        }
+      } else {
+        res.hasConstOffset = false;
+      }
+      cur = GEP->getPointerOperand();
+      continue;
+    }
+    break;
+  }
+  res.base = cur;
+  return res;
+}
+
+bool isLifetimeOrDbgIntrinsic(const Instruction *I) {
+  const auto *II = dyn_cast<IntrinsicInst>(I);
+  if (!II)
+    return false;
+  switch (II->getIntrinsicID()) {
+  case Intrinsic::lifetime_start:
+  case Intrinsic::lifetime_end:
+  case Intrinsic::invariant_start:
+  case Intrinsic::invariant_end:
+  case Intrinsic::dbg_declare:
+  case Intrinsic::dbg_value:
+  case Intrinsic::dbg_label:
+  case Intrinsic::dbg_addr:
+    return true;
+  default:
+    return false;
+  }
+}
+
+bool hasOnlyDirectLoadStoreUses(const Value *V) {
+  if (!V)
+    return false;
+  SmallVector<const Value *, 16> work;
+  SmallPtrSet<const Value *, 32> seen;
+  work.push_back(V);
+  seen.insert(V);
+  while (!work.empty()) {
+    const Value *cur = work.pop_back_val();
+    for (const User *U : cur->users()) {
+      if (isa<LoadInst>(U))
+        continue;
+      if (const auto *SI = dyn_cast<StoreInst>(U)) {
+        // Storing pointer value escapes its address.
+        if (SI->getValueOperand() == cur)
+          return false;
+        continue;
+      }
+      if (isa<ICmpInst>(U) || isa<PHINode>(U) || isa<SelectInst>(U)) {
+        if (isa<ICmpInst>(U))
+          continue;
+        if (seen.insert(U).second)
+          work.push_back(U);
+        continue;
+      }
+      if (const auto *GEP = dyn_cast<GEPOperator>(U)) {
+        if (!isa<Instruction>(GEP) && !isa<ConstantExpr>(GEP))
+          return false;
+        if (seen.insert(U).second)
+          work.push_back(U);
+        continue;
+      }
+      if (isa<BitCastOperator>(U) || isa<AddrSpaceCastOperator>(U)) {
+        if (seen.insert(U).second)
+          work.push_back(U);
+        continue;
+      }
+      if (const auto *I = dyn_cast<Instruction>(U)) {
+        if (isLifetimeOrDbgIntrinsic(I))
+          continue;
+      }
+      if (isa<ConstantExpr>(U))
+        return false;
+      return false;
+    }
+  }
+  return true;
+}
+
+std::optional<int64_t>
+getUniqueSiteOffsetInGraph(seadsa::Graph &G, const Value *site,
+                           const seadsa::Node *expectedNode) {
+  if (!site || !expectedNode)
+    return std::nullopt;
+  seadsa::Cell sc;
+  if (isa<GlobalValue>(site)) {
+    if (!G.hasScalarCell(*site))
+      return std::nullopt;
+    sc = G.getCell(*site);
+  } else {
+    if (!G.hasCell(*site))
+      return std::nullopt;
+    sc = G.getCell(*site);
+  }
+  if (sc.isNull() || sc.getNode() != expectedNode)
+    return std::nullopt;
+  return static_cast<int64_t>(sc.getOffset());
+}
+
+std::optional<uint64_t>
+getFixedTypeAllocBytes(const Type *ty, const DataLayout &dl) {
+  if (!ty || !ty->isSized())
+    return std::nullopt;
+  const TypeSize ts = dl.getTypeAllocSize(const_cast<Type *>(ty));
+  if (ts.isScalable())
+    return std::nullopt;
+  return ts.getFixedSize();
+}
+
+bool isVerificationNoEffectHelper(StringRef name) {
+  if (name.empty())
+    return false;
+  if (name == "__VERIFIER_assert" || name == "__VERIFIER_assume" ||
+      name == "__VERIFIER_error" || name == "__VERIFIER_abort" ||
+      name == "__VERIFIER_reach_error" || name == "reach_error" ||
+      name == "__CPROVER_assume" || name == "__CPROVER_assert" ||
+      name == "__CPROVER_input" || name == "__CPROVER_output" ||
+      name == "__ikos_assert" || name == "__clam_assert" ||
+      name == "__seahorn_error" || name == "seahorn.fail" ||
+      name == "__assert_fail" || name == "__assert_rtn" ||
+      name == "__assert_func" || name == "_wassert" || name == "abort" ||
+      name == "_abort" || name == "exit" || name == "_exit" ||
+      name == "_Exit" || name == "quick_exit") {
+    return true;
+  }
+  return name.startswith("verifier.") ||
+         name.startswith("__VERIFIER_nondet_") || name.startswith("nondet_") ||
+         name.startswith("__cbmc_nondet_") ||
+         name.startswith("__ubsan_handle_");
+}
+
+bool functionMayAllocateExternally(const Function *F,
+                                   const seadsa::AllocWrapInfo *awi,
+                                   const lotus::alias::AliasSpecManager *specs);
+bool calleeIsCallocLike(const Function *F, const CallBase &,
+                        const TargetLibraryInfo *tli,
+                        const lotus::alias::AliasSpecManager *specs);
+bool calleeIsReallocator(const Function *F,
+                         const lotus::alias::AliasSpecManager *specs);
+
+struct DefinedAllocWrapperInfo {
+  enum class SizeKind { None, ConstBytes, ArgBytes, ArgProduct };
+  bool valid = false;
+  bool zeroInit = false;
+  bool guaranteedNonNull = false;
+  SizeKind sizeKind = SizeKind::None;
+  uint64_t constOrScaleBytes = 0;
+  unsigned arg0 = 0;
+  unsigned arg1 = 0;
+  SmallVector<const Function *, 4> wrapperFns;
+};
+
+struct ScalarOrigin {
+  enum class Kind { Unknown, ConstU64, Arg };
+  Kind kind = Kind::Unknown;
+  uint64_t valOrIdx = 0;
+};
+
+DefinedAllocWrapperInfo inspectDefinedAllocWrapper(
+    const Function *F, const DataLayout &dl, const TargetLibraryInfo *tli,
+    const lotus::alias::AliasSpecManager *specs,
+    const seadsa::AllocWrapInfo *awi, unsigned depth = 0) {
+  DefinedAllocWrapperInfo info;
+  if (!F || F->isDeclaration() || F->empty() || depth > 3)
+    return info;
+  if (!F->getReturnType()->isPointerTy())
+    return info;
+
+  unsigned instCount = 0;
+  SmallVector<const BasicBlock *, 4> retBlocks;
+  for (const BasicBlock &BB : *F) {
+    for (const Instruction &I : BB) {
+      if (++instCount > 128)
+        return info;
+      if (isa<ReturnInst>(&I))
+        retBlocks.push_back(&BB);
+    }
+  }
+  if (retBlocks.empty())
+    return info;
+
+  SmallPtrSet<const BasicBlock *, 16> canReachReturn;
+  SmallVector<const BasicBlock *, 16> work(retBlocks.begin(), retBlocks.end());
+  for (const BasicBlock *RB : retBlocks)
+    canReachReturn.insert(RB);
+  while (!work.empty()) {
+    const BasicBlock *cur = work.pop_back_val();
+    for (const BasicBlock *pred : predecessors(cur)) {
+      if (canReachReturn.insert(pred).second)
+        work.push_back(pred);
+    }
+  }
+  if (!canReachReturn.count(&F->getEntryBlock()))
+    return info;
+
+  // Map direct-only local stack slots (no GEP, no escaping use, unique/equal
+  // stored source) so -O0 IR allocas for arguments/return ptrs are transparent.
+  DenseMap<const AllocaInst *, const Value *> uniformAllocaVal;
+  SmallPtrSet<const AllocaInst *, 8> localDirectAllocas;
+  for (const BasicBlock &BB : *F) {
+    for (const Instruction &I : BB) {
+      const auto *AI = dyn_cast<AllocaInst>(&I);
+      if (!AI || !hasOnlyDirectLoadStoreUses(AI))
+        continue;
+      bool simpleOnly = true;
+      const Value *commonStored = nullptr;
+      bool sawStore = false;
+      for (const User *U : AI->users()) {
+        if (isa<LoadInst>(U))
+          continue;
+        if (const auto *SI = dyn_cast<StoreInst>(U)) {
+          if (SI->getPointerOperand()->stripPointerCasts() == AI) {
+            const Value *sv = SI->getValueOperand()->stripPointerCasts();
+            if (!sawStore) {
+              commonStored = sv;
+              sawStore = true;
+            } else if (commonStored != sv) {
+              commonStored = nullptr;
+            }
+            continue;
+          }
+          simpleOnly = false;
+          break;
+        }
+        if (const auto *BC = dyn_cast<BitCastOperator>(U)) {
+          for (const User *BU : BC->users()) {
+            if (!isa<LoadInst>(BU) && !isa<StoreInst>(BU) &&
+                !(isa<Instruction>(BU) &&
+                  isLifetimeOrDbgIntrinsic(cast<Instruction>(BU)))) {
+              simpleOnly = false;
+              break;
+            }
+          }
+          if (!simpleOnly)
+            break;
+          continue;
+        }
+        if (const auto *UI = dyn_cast<Instruction>(U)) {
+          if (isLifetimeOrDbgIntrinsic(UI))
+            continue;
+        }
+        simpleOnly = false;
+        break;
+      }
+      if (simpleOnly) {
+        localDirectAllocas.insert(AI);
+        if (sawStore && commonStored)
+          uniformAllocaVal[AI] = commonStored;
+      }
+    }
+  }
+
+  const CallBase *allocCB = nullptr;
+  DefinedAllocWrapperInfo subWrapperInfo;
+  bool allocIsSubWrapper = false;
+  SmallVector<const MemSetInst *, 4> memsets;
+
+  for (const BasicBlock &BB : *F) {
+    if (!canReachReturn.count(&BB))
+      continue;
+    for (const Instruction &I : BB) {
+      if (isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I) ||
+          isa<MemTransferInst>(&I) || isa<IntToPtrInst>(&I) ||
+          isa<PtrToIntInst>(&I) || isa<InvokeInst>(&I)) {
+        return info;
+      }
+      if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+        const Value *dst = SI->getPointerOperand()->stripPointerCasts();
+        const auto *AI = dyn_cast<AllocaInst>(dst);
+        if (!AI || !localDirectAllocas.count(AI))
+          return info;
+        continue;
+      }
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (isLifetimeOrDbgIntrinsic(CB) || isVerificationNoEffectHelper(
+                CB->getCalledFunction() ? CB->getCalledFunction()->getName()
+                                        : StringRef())) {
+          continue;
+        }
+        if (const auto *MSI = dyn_cast<MemSetInst>(CB)) {
+          memsets.push_back(MSI);
+          continue;
+        }
+        if (CB->isInlineAsm())
+          return info;
+        const Value *op = CB->getCalledOperand()
+                              ? CB->getCalledOperand()->stripPointerCasts()
+                              : nullptr;
+        const auto *callee = dyn_cast_or_null<Function>(op);
+        if (!callee || callee == F)
+          return info;
+        const bool isLeafAlloc =
+            (tli && llvm::isAllocationFn(CB, tli) &&
+             !calleeIsReallocator(callee, specs)) ||
+            (callee->isDeclaration() &&
+             functionMayAllocateExternally(callee, awi, specs) &&
+             !calleeIsReallocator(callee, specs));
+        if (isLeafAlloc) {
+          if (allocCB)
+            return info;
+          allocCB = CB;
+          continue;
+        }
+        if (!callee->isDeclaration() && !callee->empty()) {
+          DefinedAllocWrapperInfo nested =
+              inspectDefinedAllocWrapper(callee, dl, tli, specs, awi, depth + 1);
+          if (nested.valid) {
+            if (allocCB)
+              return info;
+            allocCB = CB;
+            allocIsSubWrapper = true;
+            subWrapperInfo = nested;
+            continue;
+          }
+        }
+        if (CB->doesNotAccessMemory())
+          continue;
+        return info;
+      }
+    }
+  }
+
+  if (!allocCB || !allocCB->getType()->isPointerTy())
+    return info;
+
+  auto tracesOnlyToAlloc = [&](const Value *startV) -> bool {
+    SmallVector<const Value *, 8> q;
+    SmallPtrSet<const Value *, 16> seen;
+    q.push_back(startV);
+    while (!q.empty()) {
+      const Value *v = q.pop_back_val();
+      if (!v)
+        return false;
+      v = v->stripPointerCasts();
+      if (!seen.insert(v).second)
+        continue;
+      if (v == allocCB)
+        continue;
+      if (const auto *LI = dyn_cast<LoadInst>(v)) {
+        const auto *AI =
+            dyn_cast<AllocaInst>(LI->getPointerOperand()->stripPointerCasts());
+        if (!AI)
+          return false;
+        auto it = uniformAllocaVal.find(AI);
+        if (it == uniformAllocaVal.end() || !it->second)
+          return false;
+        q.push_back(it->second);
+        continue;
+      }
+      if (const auto *PN = dyn_cast<PHINode>(v)) {
+        if (PN->getNumIncomingValues() == 0)
+          return false;
+        for (const Value *inc : PN->incoming_values())
+          q.push_back(inc);
+        continue;
+      }
+      if (const auto *Sel = dyn_cast<SelectInst>(v)) {
+        q.push_back(Sel->getTrueValue());
+        q.push_back(Sel->getFalseValue());
+        continue;
+      }
+      return false;
+    }
+    return true;
+  };
+
+  for (const BasicBlock *RB : retBlocks) {
+    const auto *RI = cast<ReturnInst>(RB->getTerminator());
+    if (RI->getNumOperands() == 0 || !tracesOnlyToAlloc(RI->getReturnValue()))
+      return info;
+  }
+
+  const Value *calleeOp = allocCB->getCalledOperand()
+                              ? allocCB->getCalledOperand()->stripPointerCasts()
+                              : nullptr;
+  const auto *allocCallee = dyn_cast<Function>(calleeOp);
+
+  auto traceScalar = [&](const Value *startV) -> ScalarOrigin {
+    const Value *cur = startV;
+    SmallPtrSet<const Value *, 8> seen;
+    while (cur && seen.insert(cur).second) {
+      if (const auto *CI = dyn_cast<ConstantInt>(cur)) {
+        if (CI->getValue().isNonNegative() &&
+            CI->getValue().getActiveBits() <= 63) {
+          return {ScalarOrigin::Kind::ConstU64, CI->getZExtValue()};
+        }
+        return {};
+      }
+      if (const auto *Arg = dyn_cast<Argument>(cur)) {
+        return {ScalarOrigin::Kind::Arg, Arg->getArgNo()};
+      }
+      if (const auto *ZE = dyn_cast<ZExtInst>(cur)) {
+        cur = ZE->getOperand(0);
+        continue;
+      }
+      if (const auto *SE = dyn_cast<SExtInst>(cur)) {
+        cur = SE->getOperand(0);
+        continue;
+      }
+      if (const auto *LI = dyn_cast<LoadInst>(cur)) {
+        const auto *AI =
+            dyn_cast<AllocaInst>(LI->getPointerOperand()->stripPointerCasts());
+        if (!AI)
+          return {};
+        auto it = uniformAllocaVal.find(AI);
+        if (it == uniformAllocaVal.end() || !it->second)
+          return {};
+        cur = it->second;
+        continue;
+      }
+      break;
+    }
+    return {};
+  };
+
+  auto combineMulOrigins = [&](const ScalarOrigin &a, const ScalarOrigin &b,
+                               DefinedAllocWrapperInfo &outInfo) {
+    if (a.kind == ScalarOrigin::Kind::ConstU64 &&
+        b.kind == ScalarOrigin::Kind::ConstU64) {
+      if (a.valOrIdx <= (uint64_t{1} << 31) &&
+          b.valOrIdx <= (uint64_t{1} << 31)) {
+        outInfo.sizeKind = DefinedAllocWrapperInfo::SizeKind::ConstBytes;
+        outInfo.constOrScaleBytes = a.valOrIdx * b.valOrIdx;
+      }
+    } else if (a.kind == ScalarOrigin::Kind::Arg &&
+               b.kind == ScalarOrigin::Kind::ConstU64) {
+      outInfo.sizeKind = DefinedAllocWrapperInfo::SizeKind::ArgBytes;
+      outInfo.arg0 = static_cast<unsigned>(a.valOrIdx);
+      outInfo.constOrScaleBytes = b.valOrIdx;
+    } else if (b.kind == ScalarOrigin::Kind::Arg &&
+               a.kind == ScalarOrigin::Kind::ConstU64) {
+      outInfo.sizeKind = DefinedAllocWrapperInfo::SizeKind::ArgBytes;
+      outInfo.arg0 = static_cast<unsigned>(b.valOrIdx);
+      outInfo.constOrScaleBytes = a.valOrIdx;
+    } else if (a.kind == ScalarOrigin::Kind::Arg &&
+               b.kind == ScalarOrigin::Kind::Arg) {
+      outInfo.sizeKind = DefinedAllocWrapperInfo::SizeKind::ArgProduct;
+      outInfo.arg0 = static_cast<unsigned>(a.valOrIdx);
+      outInfo.arg1 = static_cast<unsigned>(b.valOrIdx);
+    }
+  };
+
+  if (allocIsSubWrapper) {
+    info.zeroInit = subWrapperInfo.zeroInit;
+    info.wrapperFns.append(subWrapperInfo.wrapperFns.begin(),
+                           subWrapperInfo.wrapperFns.end());
+    switch (subWrapperInfo.sizeKind) {
+    case DefinedAllocWrapperInfo::SizeKind::None:
+      break;
+    case DefinedAllocWrapperInfo::SizeKind::ConstBytes:
+      info.sizeKind = DefinedAllocWrapperInfo::SizeKind::ConstBytes;
+      info.constOrScaleBytes = subWrapperInfo.constOrScaleBytes;
+      break;
+    case DefinedAllocWrapperInfo::SizeKind::ArgBytes:
+      if (subWrapperInfo.arg0 < allocCB->arg_size()) {
+        ScalarOrigin s = traceScalar(allocCB->getArgOperand(subWrapperInfo.arg0));
+        if (s.kind == ScalarOrigin::Kind::ConstU64 &&
+            (subWrapperInfo.constOrScaleBytes == 0 ||
+             s.valOrIdx <=
+                 std::numeric_limits<uint64_t>::max() /
+                     subWrapperInfo.constOrScaleBytes)) {
+          info.sizeKind = DefinedAllocWrapperInfo::SizeKind::ConstBytes;
+          info.constOrScaleBytes = s.valOrIdx * subWrapperInfo.constOrScaleBytes;
+        } else if (s.kind == ScalarOrigin::Kind::Arg) {
+          info.sizeKind = DefinedAllocWrapperInfo::SizeKind::ArgBytes;
+          info.arg0 = static_cast<unsigned>(s.valOrIdx);
+          info.constOrScaleBytes = subWrapperInfo.constOrScaleBytes;
+        }
+      }
+      break;
+    case DefinedAllocWrapperInfo::SizeKind::ArgProduct:
+      if (subWrapperInfo.arg0 < allocCB->arg_size() &&
+          subWrapperInfo.arg1 < allocCB->arg_size()) {
+        ScalarOrigin s0 = traceScalar(allocCB->getArgOperand(subWrapperInfo.arg0));
+        ScalarOrigin s1 = traceScalar(allocCB->getArgOperand(subWrapperInfo.arg1));
+        combineMulOrigins(s0, s1, info);
+      }
+      break;
+    }
+  } else if (allocCallee) {
+    info.zeroInit = calleeIsCallocLike(allocCallee, *allocCB, tli, specs);
+    StringRef aname = allocCallee->getName();
+    bool isTwoArgCalloc = (aname == "calloc");
+    if (!isTwoArgCalloc && tli) {
+      LibFunc lf;
+      if (tli->getLibFunc(*allocCallee, lf) && lf == LibFunc_calloc)
+        isTwoArgCalloc = true;
+    }
+    if (isTwoArgCalloc && allocCB->arg_size() >= 2) {
+      ScalarOrigin s0 = traceScalar(allocCB->getArgOperand(0));
+      ScalarOrigin s1 = traceScalar(allocCB->getArgOperand(1));
+      combineMulOrigins(s0, s1, info);
+    } else {
+      const Value *szArg = nullptr;
+      if (aname == "malloc" && allocCB->arg_size() >= 1)
+        szArg = allocCB->getArgOperand(0);
+      else if (aname == "aligned_alloc" && allocCB->arg_size() >= 2)
+        szArg = allocCB->getArgOperand(1);
+      else if (specs && specs->isAllocator(allocCallee)) {
+        if (auto ai = specs->getAllocatorInfo(allocCallee);
+            ai && ai->returnsPointer && ai->sizeArgIndex >= 0 &&
+            static_cast<unsigned>(ai->sizeArgIndex) < allocCB->arg_size()) {
+          szArg = allocCB->getArgOperand(static_cast<unsigned>(ai->sizeArgIndex));
+        }
+      }
+      if (szArg) {
+        if (const auto *BO = dyn_cast<BinaryOperator>(szArg);
+            BO && BO->getOpcode() == Instruction::Mul) {
+          combineMulOrigins(traceScalar(BO->getOperand(0)),
+                            traceScalar(BO->getOperand(1)), info);
+        } else {
+          ScalarOrigin s = traceScalar(szArg);
+          if (s.kind == ScalarOrigin::Kind::ConstU64) {
+            info.sizeKind = DefinedAllocWrapperInfo::SizeKind::ConstBytes;
+            info.constOrScaleBytes = s.valOrIdx;
+          } else if (s.kind == ScalarOrigin::Kind::Arg) {
+            info.sizeKind = DefinedAllocWrapperInfo::SizeKind::ArgBytes;
+            info.arg0 = static_cast<unsigned>(s.valOrIdx);
+            info.constOrScaleBytes = 1;
+          }
+        }
+      }
+    }
+  }
+
+  // Validate memsets: must target allocCB and match size if proving zero-init.
+  for (const MemSetInst *MSI : memsets) {
+    if (!tracesOnlyToAlloc(MSI->getRawDest()))
+      return info;
+    if (const auto *ValC = dyn_cast<ConstantInt>(MSI->getValue());
+        ValC && ValC->isZero() && !info.zeroInit &&
+        info.sizeKind != DefinedAllocWrapperInfo::SizeKind::None) {
+      ScalarOrigin msLen = traceScalar(MSI->getLength());
+      if (info.sizeKind == DefinedAllocWrapperInfo::SizeKind::ConstBytes &&
+          msLen.kind == ScalarOrigin::Kind::ConstU64 &&
+          msLen.valOrIdx == info.constOrScaleBytes) {
+        info.zeroInit = true;
+      } else if (info.sizeKind == DefinedAllocWrapperInfo::SizeKind::ArgBytes &&
+                 info.constOrScaleBytes == 1 &&
+                 msLen.kind == ScalarOrigin::Kind::Arg &&
+                 msLen.valOrIdx == info.arg0) {
+        info.zeroInit = true;
+      }
+    }
+  }
+
+  // Prove guaranteedNonNull if return attr / sub-wrapper is nonnull OR every
+  // CFG path from allocCB's block to ReturnInst traverses a != null check edge.
+  if (F->hasRetAttribute(Attribute::NonNull) ||
+      F->getAttributes().getRetDereferenceableBytes() > 0 ||
+      allocCB->hasRetAttr(Attribute::NonNull) ||
+      allocCB->getRetDereferenceableBytes() > 0 ||
+      (allocIsSubWrapper && subWrapperInfo.guaranteedNonNull)) {
+    info.guaranteedNonNull = true;
+  } else {
+    auto edgeProvesNonNull = [&](const BasicBlock *U,
+                                 const BasicBlock *V) -> bool {
+      const auto *BI = dyn_cast<BranchInst>(U->getTerminator());
+      if (!BI || !BI->isConditional() || BI->getNumSuccessors() != 2 ||
+          BI->getSuccessor(0) == BI->getSuccessor(1)) {
+        return false;
+      }
+      bool wantTrue = (BI->getSuccessor(0) == V);
+      const Value *cond = BI->getCondition();
+      while (const auto *BO = dyn_cast<BinaryOperator>(cond)) {
+        if (BO->getOpcode() == Instruction::Xor) {
+          if (const auto *C1 = dyn_cast<ConstantInt>(BO->getOperand(1));
+              C1 && C1->isOne()) {
+            wantTrue = !wantTrue;
+            cond = BO->getOperand(0);
+            continue;
+          }
+          if (const auto *C0 = dyn_cast<ConstantInt>(BO->getOperand(0));
+              C0 && C0->isOne()) {
+            wantTrue = !wantTrue;
+            cond = BO->getOperand(1);
+            continue;
+          }
+        }
+        break;
+      }
+      const auto *CI = dyn_cast<ICmpInst>(cond);
+      if (!CI)
+        return false;
+      CmpInst::Predicate pred = wantTrue ? CI->getPredicate()
+                                         : CI->getInversePredicate();
+      if (pred != CmpInst::ICMP_NE)
+        return false;
+      const Value *lhs = CI->getOperand(0)->stripPointerCasts();
+      const Value *rhs = CI->getOperand(1)->stripPointerCasts();
+      if (isa<ConstantPointerNull>(rhs) && tracesOnlyToAlloc(lhs))
+        return true;
+      if (isa<ConstantPointerNull>(lhs) && tracesOnlyToAlloc(rhs))
+        return true;
+      return false;
+    };
+
+    SmallPtrSet<const BasicBlock *, 16> unguarded;
+    SmallVector<const BasicBlock *, 16> bfs;
+    const BasicBlock *startBB = allocCB->getParent();
+    unguarded.insert(startBB);
+    bfs.push_back(startBB);
+    bool reachedRetWithoutGuard = false;
+    while (!bfs.empty()) {
+      const BasicBlock *u = bfs.pop_back_val();
+      if (isa<ReturnInst>(u->getTerminator())) {
+        reachedRetWithoutGuard = true;
+        break;
+      }
+      for (const BasicBlock *v : successors(u)) {
+        if (!canReachReturn.count(v) || edgeProvesNonNull(u, v))
+          continue;
+        if (unguarded.insert(v).second)
+          bfs.push_back(v);
+      }
+    }
+    info.guaranteedNonNull = !reachedRetWithoutGuard;
+  }
+
+  info.wrapperFns.push_back(F);
+  info.valid = true;
+  return info;
+}
+
+std::optional<uint64_t>
+evaluateWrapperAllocSize(const CallBase &CB,
+                         const DefinedAllocWrapperInfo &wi) {
+  if (!wi.valid)
+    return std::nullopt;
+  auto getArgU64 = [&](unsigned idx) -> std::optional<uint64_t> {
+    if (idx >= CB.arg_size())
+      return std::nullopt;
+    const auto *CI = dyn_cast<ConstantInt>(CB.getArgOperand(idx));
+    if (!CI || !CI->getValue().isNonNegative() ||
+        CI->getValue().getActiveBits() > 63)
+      return std::nullopt;
+    return CI->getZExtValue();
+  };
+  switch (wi.sizeKind) {
+  case DefinedAllocWrapperInfo::SizeKind::None:
+    return std::nullopt;
+  case DefinedAllocWrapperInfo::SizeKind::ConstBytes:
+    return wi.constOrScaleBytes;
+  case DefinedAllocWrapperInfo::SizeKind::ArgBytes: {
+    auto a = getArgU64(wi.arg0);
+    if (!a)
+      return std::nullopt;
+    if (wi.constOrScaleBytes == 0)
+      return uint64_t{0};
+    if (*a > std::numeric_limits<uint64_t>::max() / wi.constOrScaleBytes)
+      return std::nullopt;
+    return (*a) * wi.constOrScaleBytes;
+  }
+  case DefinedAllocWrapperInfo::SizeKind::ArgProduct: {
+    auto a0 = getArgU64(wi.arg0);
+    auto a1 = getArgU64(wi.arg1);
+    if (!a0 || !a1)
+      return std::nullopt;
+    if (*a0 == 0 || *a1 == 0)
+      return uint64_t{0};
+    if (*a0 > std::numeric_limits<uint64_t>::max() / *a1)
+      return std::nullopt;
+    return (*a0) * (*a1);
+  }
+  }
+  return std::nullopt;
+}
+
+std::optional<uint64_t> getConstantAllocationSize(
+    const Value *site, const DataLayout &dl, const TargetLibraryInfo *tli,
+    const lotus::alias::AliasSpecManager *specs,
+    const seadsa::AllocWrapInfo *awi = nullptr) {
+  if (!site)
+    return std::nullopt;
+  if (const auto *AI = dyn_cast<AllocaInst>(site)) {
+    auto elemSz = getFixedTypeAllocBytes(AI->getAllocatedType(), dl);
+    if (!elemSz.has_value())
+      return std::nullopt;
+    if (!AI->isArrayAllocation())
+      return *elemSz;
+    if (const auto *CI = dyn_cast<ConstantInt>(AI->getArraySize())) {
+      const APInt &count = CI->getValue();
+      if (count.isNonNegative() && count.getActiveBits() <= 63) {
+        const __int128 prod = static_cast<__int128>(*elemSz) *
+                              static_cast<__int128>(count.getZExtValue());
+        if (prod <= std::numeric_limits<uint64_t>::max())
+          return static_cast<uint64_t>(prod);
+      }
+    }
+    return std::nullopt;
+  }
+  if (const auto *GV = dyn_cast<GlobalVariable>(site)) {
+    if (GV->isDeclaration())
+      return std::nullopt;
+    return getFixedTypeAllocBytes(GV->getValueType(), dl);
+  }
+  if (const auto *CB = dyn_cast<CallBase>(site)) {
+    if (!CB->getType() || !CB->getType()->isPointerTy())
+      return std::nullopt;
+    uint64_t objSz = 0;
+    if (tli && llvm::getObjectSize(CB, objSz, dl, tli))
+      return objSz;
+    const Value *op = CB->getCalledOperand()
+                          ? CB->getCalledOperand()->stripPointerCasts()
+                          : nullptr;
+    const auto *callee = dyn_cast_or_null<Function>(op);
+    if (!callee)
+      return std::nullopt;
+    const StringRef name = callee->getName();
+    if (name == "malloc" && CB->arg_size() >= 1) {
+      if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(0))) {
+        if (CI->getValue().isNonNegative() &&
+            CI->getValue().getActiveBits() <= 63)
+          return CI->getZExtValue();
+      }
+    } else if (name == "calloc" && CB->arg_size() >= 2) {
+      const auto *nC = dyn_cast<ConstantInt>(CB->getArgOperand(0));
+      const auto *sC = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+      if (nC && sC && nC->getValue().isNonNegative() &&
+          sC->getValue().isNonNegative() &&
+          nC->getValue().getActiveBits() <= 32 &&
+          sC->getValue().getActiveBits() <= 32) {
+        return nC->getZExtValue() * sC->getZExtValue();
+      }
+    } else if (specs && specs->isAllocator(callee)) {
+      auto info = specs->getAllocatorInfo(callee);
+      if (info && info->returnsPointer && info->sizeArgIndex >= 0 &&
+          static_cast<unsigned>(info->sizeArgIndex) < CB->arg_size()) {
+        if (const auto *CI =
+                dyn_cast<ConstantInt>(CB->getArgOperand(info->sizeArgIndex))) {
+          if (CI->getValue().isNonNegative() &&
+              CI->getValue().getActiveBits() <= 63)
+            return CI->getZExtValue();
+        }
+      }
+    } else if (!callee->isDeclaration() && !callee->empty()) {
+      DefinedAllocWrapperInfo wi =
+          inspectDefinedAllocWrapper(callee, dl, tli, specs, awi);
+      if (wi.valid)
+        return evaluateWrapperAllocSize(*CB, wi);
+    }
+  }
+  return std::nullopt;
+}
+
+bool extractBytesFromConstant(const Constant *C, const DataLayout &dl,
+                              uint64_t offset, uint64_t size,
+                              SmallVectorImpl<uint8_t> &out) {
+  if (!C || size == 0)
+    return false;
+  Type *ty = C->getType();
+  if (!ty || !ty->isSized())
+    return false;
+  const TypeSize allocTs = dl.getTypeAllocSize(ty);
+  if (allocTs.isScalable())
+    return false;
+  const uint64_t totalSz = allocTs.getFixedSize();
+  if (offset + size > totalSz)
+    return false;
+
+  if (isa<ConstantAggregateZero>(C)) {
+    std::fill_n(out.begin(), size, 0);
+    return true;
+  }
+  if (isa<UndefValue>(C))
+    return false;
+
+  if (const auto *CI = dyn_cast<ConstantInt>(C)) {
+    const APInt &v = CI->getValue();
+    const unsigned bw = v.getBitWidth();
+    if (bw > 64 && (offset != 0 || size != (bw + 7) / 8))
+      return false;
+    const uint64_t byteLen = (bw + 7) / 8;
+    if (offset + size > byteLen)
+      return false;
+    for (uint64_t i = 0; i < size; ++i) {
+      const uint64_t bIdx =
+          dl.isLittleEndian() ? (offset + i) : (byteLen - 1 - (offset + i));
+      const unsigned loBit = static_cast<unsigned>(bIdx * 8);
+      uint8_t byteVal = 0;
+      if (loBit < bw) {
+        const unsigned chunk = std::min<unsigned>(8, bw - loBit);
+        byteVal = static_cast<uint8_t>(v.extractBits(chunk, loBit).getZExtValue());
+      }
+      out[i] = byteVal;
+    }
+    return true;
+  }
+
+  if (const auto *CDS = dyn_cast<ConstantDataSequential>(C)) {
+    const uint64_t elemBytes = CDS->getElementByteSize();
+    if (elemBytes == 0)
+      return false;
+    const uint64_t numElems = CDS->getNumElements();
+    for (uint64_t i = 0; i < size; ++i) {
+      const uint64_t pos = offset + i;
+      const uint64_t idx = pos / elemBytes;
+      const uint64_t inner = pos % elemBytes;
+      if (idx >= numElems)
+        return false;
+      const Constant *elemC = CDS->getElementAsConstant(static_cast<unsigned>(idx));
+      SmallVector<uint8_t, 8> tmp(1, 0);
+      if (!extractBytesFromConstant(elemC, dl, inner, 1, tmp))
+        return false;
+      out[i] = tmp[0];
+    }
+    return true;
+  }
+
+  if (const auto *ST = dyn_cast<StructType>(ty)) {
+    const auto *CS = dyn_cast<ConstantStruct>(C);
+    if (!CS)
+      return false;
+    const StructLayout *SL = dl.getStructLayout(const_cast<StructType *>(ST));
+    const unsigned firstElem = SL->getElementContainingOffset(offset);
+    if (firstElem >= CS->getNumOperands())
+      return false;
+    const uint64_t elemOff = SL->getElementOffset(firstElem);
+    const Constant *elemC = CS->getOperand(firstElem);
+    auto elemSz = getFixedTypeAllocBytes(elemC->getType(), dl);
+    if (!elemSz.has_value())
+      return false;
+    if (offset >= elemOff && offset + size <= elemOff + *elemSz) {
+      return extractBytesFromConstant(elemC, dl, offset - elemOff, size, out);
+    }
+    return false;
+  }
+
+  if (const auto *AT = dyn_cast<ArrayType>(ty)) {
+    const auto *CA = dyn_cast<ConstantArray>(C);
+    if (!CA)
+      return false;
+    auto elemSz = getFixedTypeAllocBytes(AT->getElementType(), dl);
+    if (!elemSz.has_value() || *elemSz == 0)
+      return false;
+    const uint64_t idx = offset / *elemSz;
+    const uint64_t inner = offset % *elemSz;
+    if (idx >= CA->getNumOperands())
+      return false;
+    if (inner + size <= *elemSz) {
+      return extractBytesFromConstant(CA->getOperand(static_cast<unsigned>(idx)),
+                                      dl, inner, size, out);
+    }
+    return false;
+  }
+
+  return false;
+}
+
+const Constant *findSubConstantAtExactOffset(const Constant *C,
+                                             const DataLayout &dl,
+                                             uint64_t offset, Type *expectedTy) {
+  if (!C || !expectedTy || !C->getType()->isSized() ||
+      !expectedTy->isSized())
+    return nullptr;
+  if (offset == 0 && C->getType() == expectedTy)
+    return C;
+  if (isa<ConstantAggregateZero>(C))
+    return Constant::getNullValue(expectedTy);
+
+  Type *ty = C->getType();
+  if (const auto *ST = dyn_cast<StructType>(ty)) {
+    const auto *CS = dyn_cast<ConstantStruct>(C);
+    if (!CS)
+      return nullptr;
+    const StructLayout *SL = dl.getStructLayout(const_cast<StructType *>(ST));
+    const unsigned elem = SL->getElementContainingOffset(offset);
+    if (elem >= CS->getNumOperands())
+      return nullptr;
+    const uint64_t elemOff = SL->getElementOffset(elem);
+    return findSubConstantAtExactOffset(CS->getOperand(elem), dl,
+                                        offset - elemOff, expectedTy);
+  }
+  if (const auto *AT = dyn_cast<ArrayType>(ty)) {
+    const auto *CA = dyn_cast<ConstantArray>(C);
+    if (!CA)
+      return nullptr;
+    auto elemSz = getFixedTypeAllocBytes(AT->getElementType(), dl);
+    if (!elemSz.has_value() || *elemSz == 0)
+      return nullptr;
+    const uint64_t idx = offset / *elemSz;
+    if (idx >= CA->getNumOperands())
+      return nullptr;
+    return findSubConstantAtExactOffset(
+        CA->getOperand(static_cast<unsigned>(idx)), dl, offset % *elemSz,
+        expectedTy);
+  }
+  return nullptr;
+}
+
+bool functionMayAllocateExternally(const Function *F,
+                                   const seadsa::AllocWrapInfo *awi,
+                                   const lotus::alias::AliasSpecManager *specs) {
+  if (!F || !F->getReturnType()->isPointerTy())
+    return false;
+  if (awi && awi->isAllocWrapper(*const_cast<Function *>(F)))
+    return true;
+  if (calleeIsReallocator(F, specs))
+    return false;
+  if (specs) {
+    if (specs->isAllocator(F)) {
+      auto info = specs->getAllocatorInfo(F);
+      if (!info || info->returnsPointer)
+        return true;
+    }
+    auto cats = specs->getCategories(F);
+    if (cats.count(lotus::alias::FunctionCategory::Allocator)) {
+      auto info = specs->getAllocatorInfo(F);
+      if (!info || info->returnsPointer)
+        return true;
+    }
+  }
+  return false;
+}
+
+bool calleeIsCallocLike(const Function *F, const CallBase &,
+                        const TargetLibraryInfo *tli,
+                        const lotus::alias::AliasSpecManager *specs) {
+  if (!F)
+    return false;
+  if (F->getName() == "calloc")
+    return true;
+  if (tli) {
+    LibFunc lf;
+    if (tli->getLibFunc(*F, lf) && lf == LibFunc_calloc)
+      return true;
+  }
+  if (specs && specs->isAllocator(F)) {
+    auto info = specs->getAllocatorInfo(F);
+    if (info && info->initializesToZero)
+      return true;
+  }
+  return false;
+}
+
+bool calleeIsReallocator(const Function *F,
+                         const lotus::alias::AliasSpecManager *specs) {
+  if (!F)
+    return false;
+  const StringRef name = F->getName();
+  // Pure non-reallocating standard allocators (ptr.spec attaches COPY NULL to
+  // calloc to model zero-init, which must not classify calloc as Reallocator).
+  if (name == "calloc" || name == "malloc" || name == "aligned_alloc" ||
+      name == "valloc" || name == "pvalloc") {
+    return false;
+  }
+  if (name == "realloc" || name == "reallocarray" || name == "xrealloc" ||
+      name == "x2realloc" || name == "x2nrealloc") {
+    return true;
+  }
+  if (specs &&
+      specs->getCategories(F).count(lotus::alias::FunctionCategory::Reallocator))
+    return true;
+  return false;
+}
+
+} // namespace
+
+HeapRegionOracle::HeapRegionOracle(const llvm::Module &M,
+                                   lotus::AliasAnalysisWrapper *AA)
+    : module_(M), dl_(M.getDataLayout()), aa_(AA) {
+  if (aa_ && aa_->isInitialized()) {
+    seadsa_ = aa_->getSeaDsaGlobalAnalysis();
+    specs_ = aa_->getSpecManager();
+  }
+  if (!specs_) {
+    ownedSpecs_ = std::make_unique<lotus::alias::AliasSpecManager>();
+    ownedSpecs_->initialize(module_);
+    specs_ = ownedSpecs_.get();
+  }
+  if (const GlobalVariable *ctors = module_.getGlobalVariable("llvm.global_ctors")) {
+    if (!ctors->isDeclaration() && ctors->hasInitializer()) {
+      if (const auto *CA = dyn_cast<ConstantArray>(ctors->getInitializer())) {
+        hasGlobalCtors_ = CA->getNumOperands() > 0;
+      } else if (!isa<ConstantAggregateZero>(ctors->getInitializer())) {
+        hasGlobalCtors_ = true;
+      }
+    }
+  }
+  precomputeCallGraphCycles();
+}
+
+HeapRegionOracle::~HeapRegionOracle() = default;
+
+void HeapRegionOracle::precomputeCallGraphCycles() {
+  for (const Function &F : module_) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    for (auto scc = scc_begin(const_cast<Function *>(&F)); !scc.isAtEnd();
+         ++scc) {
+      if (scc.hasCycle()) {
+        for (const BasicBlock *BB : *scc)
+          loopBlocks_[BB] = true;
+      }
+    }
+  }
+
+  std::unordered_map<const Function *, std::vector<const Function *>> edges;
+  std::vector<const Function *> addrTakenDefined;
+  for (const Function &F : module_) {
+    if (!F.isDeclaration() && !F.empty() && F.hasAddressTaken())
+      addrTakenDefined.push_back(&F);
+  }
+  for (const Function &F : module_) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    auto &adj = edges[&F];
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        const auto *CB = dyn_cast<CallBase>(&I);
+        if (!CB || CB->isInlineAsm())
+          continue;
+        auto targets = resolveCallTargets(*CB);
+        for (const Function *callee : targets.targets) {
+          if (callee && !callee->isDeclaration() && !callee->empty())
+            adj.push_back(callee);
+        }
+        if (!targets.isClosed) {
+          for (const Function *cand : addrTakenDefined)
+            adj.push_back(cand);
+        }
+      }
+    }
+  }
+
+  // Tarjan SCC on function graph to detect all direct/indirect recursive funcs.
+  unsigned index = 0;
+  std::unordered_map<const Function *, unsigned> idxMap, lowMap;
+  std::unordered_set<const Function *> onStack;
+  std::vector<const Function *> stack;
+
+  auto strongConnect = [&](auto &self, const Function *v) -> void {
+    idxMap[v] = lowMap[v] = index++;
+    stack.push_back(v);
+    onStack.insert(v);
+    auto it = edges.find(v);
+    if (it != edges.end()) {
+      for (const Function *w : it->second) {
+        if (!idxMap.count(w)) {
+          self(self, w);
+          lowMap[v] = std::min(lowMap[v], lowMap[w]);
+        } else if (onStack.count(w)) {
+          lowMap[v] = std::min(lowMap[v], idxMap[w]);
+        }
+      }
+    }
+    if (lowMap[v] == idxMap[v]) {
+      std::vector<const Function *> comp;
+      while (true) {
+        const Function *w = stack.back();
+        stack.pop_back();
+        onStack.erase(w);
+        comp.push_back(w);
+        if (w == v)
+          break;
+      }
+      bool hasCycle = comp.size() > 1;
+      if (!hasCycle && edges.count(v)) {
+        for (const Function *w : edges[v]) {
+          if (w == v) {
+            hasCycle = true;
+            break;
+          }
+        }
+      }
+      if (hasCycle) {
+        for (const Function *fn : comp)
+          recursiveFunctions_.insert(fn);
+      }
+    }
+  };
+
+  for (const Function &F : module_) {
+    if (!F.isDeclaration() && !F.empty() && !idxMap.count(&F))
+      strongConnect(strongConnect, &F);
+  }
+}
+
+bool HeapRegionOracle::isBlockInLoop(const BasicBlock *bb) const {
+  auto it = loopBlocks_.find(bb);
+  return it != loopBlocks_.end() && it->second;
+}
+
+bool HeapRegionOracle::isFunctionRecursive(const Function *F) const {
+  return F && recursiveFunctions_.count(F) != 0;
+}
+
+uint32_t HeapRegionOracle::getOrCreateValueRegion(const Value *val,
+                                                  const Function *owningFn,
+                                                  bool stackConfined) const {
+  auto it = valRegionIds_.find(val);
+  if (it != valRegionIds_.end())
+    return it->second;
+  const uint32_t id = nextRegionId_++;
+  valRegionIds_[val] = id;
+  RegionMeta meta;
+  meta.regionId = id;
+  meta.canonicalAlloc = val;
+  meta.owningFunction = owningFn;
+  meta.isGlobal = isa<GlobalVariable>(val);
+  meta.isHeap = isa<CallBase>(val);
+  meta.isStackConfined = stackConfined;
+  meta.isStrictlyLocal =
+      stackConfined && isa<AllocaInst>(val) && hasOnlyDirectLoadStoreUses(val);
+  regionMeta_[id] = meta;
+  return id;
+}
+
+uint32_t HeapRegionOracle::getOrCreateNodeRegion(const seadsa::Node *node,
+                                                 const Function *owningFn,
+                                                 const Value *canonicalAlloc,
+                                                 bool stackConfined) const {
+  auto it = nodeRegionIds_.find(node);
+  if (it != nodeRegionIds_.end())
+    return it->second;
+  const uint32_t id = nextRegionId_++;
+  nodeRegionIds_[node] = id;
+  RegionMeta meta;
+  meta.regionId = id;
+  meta.canonicalAlloc = canonicalAlloc;
+  meta.owningFunction = owningFn;
+  meta.isGlobal = node && (node->getNodeType().global ||
+                           node->getNodeType().externGlobal);
+  meta.isHeap = node && node->isHeap();
+  meta.isStackConfined = stackConfined;
+  meta.isStrictlyLocal = stackConfined && canonicalAlloc &&
+                         isa<AllocaInst>(canonicalAlloc) &&
+                         hasOnlyDirectLoadStoreUses(canonicalAlloc);
+  regionMeta_[id] = meta;
+  return id;
+}
+
+const RegionMeta *HeapRegionOracle::getRegionMeta(uint32_t regionId) const {
+  auto it = regionMeta_.find(regionId);
+  return (it != regionMeta_.end()) ? &it->second : nullptr;
+}
+
+bool HeapRegionOracle::isStackConfinedTo(uint32_t regionId,
+                                         const Function &F) const {
+  const RegionMeta *m = getRegionMeta(regionId);
+  return m && m->isStackConfined && m->owningFunction == &F;
+}
+
+bool HeapRegionOracle::isStrictlyLocalTo(uint32_t regionId,
+                                         const Function &F) const {
+  const RegionMeta *m = getRegionMeta(regionId);
+  return m && m->isStrictlyLocal && m->owningFunction == &F;
+}
+
+bool HeapRegionOracle::isLocalAllocaOf(uint32_t regionId,
+                                       const Function &F) const {
+  const RegionMeta *m = getRegionMeta(regionId);
+  return m && m->canonicalAlloc && isa<AllocaInst>(m->canonicalAlloc) &&
+         m->owningFunction == &F;
+}
+
+const std::vector<const Value *> &
+HeapRegionOracle::getFallbackCandidateObjects(const Function &F) const {
+  auto it = fallbackFuncRegions_.find(&F);
+  if (it != fallbackFuncRegions_.end())
+    return it->second;
+  auto &vec = fallbackFuncRegions_[&F];
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (isa<AllocaInst>(&I))
+        vec.push_back(&I);
+    }
+  }
+  for (const GlobalVariable &G : module_.globals()) {
+    if (!G.isDeclaration())
+      vec.push_back(&G);
+  }
+  return vec;
+}
+
+ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
+                                               const Instruction *,
+                                               const Value *ptr,
+                                               uint64_t accessBytes,
+                                               const Type *) const {
+  ResolvedAccess out;
+  if (!ptr || !ptr->getType()->isPointerTy())
+    return out;
+
+  const Value *stripped = ptr->stripPointerCasts();
+  if (!stripped)
+    return out;
+  if (isa<ConstantPointerNull>(stripped)) {
+    out.kind = AccessResolutionKind::NullOnly;
+    return out;
+  }
+  if (isa<UndefValue>(stripped))
+    return out;
+
+  if (seadsa_ && seadsa_->hasGraph(F)) {
+    seadsa::Graph &G = const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(F);
+    bool haveCell = false;
+    seadsa::Cell cell;
+    int64_t extraOffset = 0;
+    bool validExtraOffset = true;
+
+    const Value *cellBaseVal = stripped;
+    if (isa<GlobalValue>(stripped)) {
+      if (G.hasScalarCell(*stripped)) {
+        cell = G.getCell(*stripped);
+        haveCell = !cell.isNull();
+      }
+    } else if (G.hasCell(*stripped)) {
+      cell = G.getCell(*stripped);
+      haveCell = !cell.isNull();
+    } else {
+      const RootedPointer rp = peelPointerRoot(stripped, dl_);
+      if (rp.base) {
+        if (isa<GlobalValue>(rp.base) ? G.hasScalarCell(*rp.base)
+                                      : G.hasCell(*rp.base)) {
+          cell = G.getCell(*rp.base);
+          haveCell = !cell.isNull();
+          extraOffset = rp.offset;
+          validExtraOffset = rp.hasConstOffset;
+          cellBaseVal = rp.base;
+        }
+      }
+    }
+
+    if (haveCell && cell.getNode()) {
+      const seadsa::Node *n = cell.getNode();
+      if (n->isUnknown() || n->isIntToPtr() || n->isPtrToInt() ||
+          n->isExternal() || n->isIncomplete()) {
+        return out; // Unknown -> conservative
+      }
+
+      const int64_t rawOff = static_cast<int64_t>(cell.getOffset());
+      const int64_t effOff =
+          (!n->isOffsetCollapsed() && validExtraOffset &&
+           rawOff + extraOffset >= 0 &&
+           (extraOffset == 0 ||
+            static_cast<uint64_t>(rawOff + extraOffset) < n->size()))
+              ? (rawOff + extraOffset)
+              : -1;
+
+      const auto &allocSites = n->getAllocSites();
+      const Value *uniqueSite =
+          (allocSites.size() == 1) ? *allocSites.begin() : nullptr;
+
+      const TargetLibraryInfo *tli =
+          (aa_ && aa_->getTargetLibraryInfo())
+              ? &const_cast<llvm::TargetLibraryInfoWrapperPass *>(
+                     aa_->getTargetLibraryInfo())
+                     ->getTLI(F)
+              : nullptr;
+      const seadsa::AllocWrapInfo *awi =
+          aa_ ? aa_->getSeaDsaAllocWrapInfo() : nullptr;
+      const bool isSeaDsaCS =
+          aa_ && aa_->getConfig().impl == lotus::AAConfig::Implementation::SeaDsa &&
+          aa_->getConfig().ctxSens != lotus::AAConfig::ContextSensitivity::None;
+
+      if (!uniqueSite && !allocSites.empty()) {
+        if (const auto *callerCB = dyn_cast_or_null<CallBase>(
+                peelPointerRoot(cellBaseVal, dl_).base)) {
+          if (callerCB->getFunction() == &F) {
+            const Value *op = callerCB->getCalledOperand()
+                                  ? callerCB->getCalledOperand()
+                                        ->stripPointerCasts()
+                                  : nullptr;
+            const auto *wrapFn = dyn_cast_or_null<Function>(op);
+            if (wrapFn && !wrapFn->isDeclaration() &&
+                !isFunctionRecursive(wrapFn)) {
+              DefinedAllocWrapperInfo wi =
+                  inspectDefinedAllocWrapper(wrapFn, dl_, tli, specs_, awi);
+              if (wi.valid) {
+                bool allInChain = true;
+                for (const Value *site : allocSites) {
+                  if (site == callerCB)
+                    continue;
+                  const auto *siteCB = dyn_cast_or_null<CallBase>(site);
+                  if (!siteCB ||
+                      std::find(wi.wrapperFns.begin(), wi.wrapperFns.end(),
+                                siteCB->getFunction()) == wi.wrapperFns.end()) {
+                    allInChain = false;
+                    break;
+                  }
+                }
+                if (allInChain && !isSeaDsaCS) {
+                  for (const Function *wf : wi.wrapperFns) {
+                    if (!wf->hasOneUse()) {
+                      allInChain = false;
+                      break;
+                    }
+                  }
+                }
+                if (allInChain)
+                  uniqueSite = callerCB;
+              }
+            }
+          }
+        }
+      }
+
+      const bool ntGlobal =
+          n->getNodeType().global || n->getNodeType().externGlobal;
+      const bool stackConfined =
+          uniqueSite && isa<AllocaInst>(uniqueSite) &&
+          cast<AllocaInst>(uniqueSite)->getFunction() == &F &&
+          !ntGlobal && !n->isExternal() && !n->isIncomplete() &&
+          !n->isUnknown() && !n->isIntToPtr() && !n->isPtrToInt();
+
+      uint32_t regionId = 0;
+      if (uniqueSite && isa<GlobalVariable>(uniqueSite)) {
+        regionId = getOrCreateValueRegion(uniqueSite, nullptr, false);
+      } else if (uniqueSite && isa<AllocaInst>(uniqueSite)) {
+        const auto *AI = cast<AllocaInst>(uniqueSite);
+        regionId =
+            getOrCreateValueRegion(AI, AI->getFunction(), stackConfined);
+      } else {
+        regionId = getOrCreateNodeRegion(n, &F, uniqueSite, false);
+      }
+
+      int64_t objOff = effOff;
+      bool validSiteOffset = true;
+      if (uniqueSite) {
+        auto siteOff = getUniqueSiteOffsetInGraph(G, uniqueSite, n);
+        if (!siteOff.has_value() || effOff < *siteOff) {
+          validSiteOffset = false;
+          objOff = -1;
+        } else {
+          objOff = effOff - *siteOff;
+        }
+      }
+
+      const bool disjointCell =
+          (validSiteOffset && effOff >= 0 && objOff >= 0 && accessBytes > 0 &&
+           !n->isOffsetCollapsed() &&
+           !hasOverlappingAccessedTypes(n, static_cast<unsigned>(effOff),
+                                        accessBytes, dl_));
+
+      bool singletonObject = false;
+      if (!n->isArray() && uniqueSite) {
+        if (const auto *GV = dyn_cast<GlobalVariable>(uniqueSite)) {
+          singletonObject = !GV->isDeclaration() && !GV->isInterposable() &&
+                            !GV->hasExternalWeakLinkage();
+        } else if (const auto *AI = dyn_cast<AllocaInst>(uniqueSite)) {
+          singletonObject = !isFunctionRecursive(AI->getFunction()) &&
+                            AI->isStaticAlloca();
+        } else if (const auto *CB = dyn_cast<CallBase>(uniqueSite)) {
+          if (CB->getFunction() == &F) {
+            singletonObject = !isBlockInLoop(CB->getParent()) && !ntGlobal &&
+                              !isFunctionRecursive(&F);
+          } else if (const auto *callerCB = dyn_cast_or_null<CallBase>(
+                         peelPointerRoot(cellBaseVal, dl_).base)) {
+            if (callerCB->getFunction() == &F &&
+                !isBlockInLoop(callerCB->getParent()) && !ntGlobal &&
+                !isFunctionRecursive(&F)) {
+              const Value *op = callerCB->getCalledOperand()
+                                    ? callerCB->getCalledOperand()
+                                          ->stripPointerCasts()
+                                    : nullptr;
+              const auto *wrapFn = dyn_cast_or_null<Function>(op);
+              if (wrapFn && wrapFn == CB->getFunction() &&
+                  !isFunctionRecursive(wrapFn) &&
+                  (wrapFn->hasOneUse() ||
+                   (aa_ && aa_->getConfig().impl ==
+                                lotus::AAConfig::Implementation::SeaDsa &&
+                    aa_->getConfig().ctxSens !=
+                        lotus::AAConfig::ContextSensitivity::None))) {
+                singletonObject = true;
+              }
+            }
+          }
+        }
+      }
+
+      RegionKey rk;
+      rk.regionId = regionId;
+      if (disjointCell) {
+        rk.offset = objOff;
+        rk.size = accessBytes;
+      } else {
+        rk.offset = -1;
+        rk.size = 0;
+      }
+      rk.isSummary = !singletonObject;
+      out.kind = AccessResolutionKind::ExactTargets;
+      out.targets.push_back(rk);
+      return out;
+    }
+  }
+
+  // Fallback path (SparrowAA, DyckAA, TPA, Combined, or AA=nullptr):
+  const RootedPointer rp = peelPointerRoot(stripped, dl_);
+  if (rp.base) {
+    if (const auto *AI = dyn_cast<AllocaInst>(rp.base)) {
+      if (AI->getFunction() == &F) {
+        const bool confined = hasOnlyDirectLoadStoreUses(AI);
+        if (confined || (aa_ && aa_->isInitialized())) {
+          const bool knownDirectOnly = confined;
+          if (knownDirectOnly) {
+            const uint32_t rid = getOrCreateValueRegion(AI, &F, true);
+            const bool singleton = rp.hasConstOffset && rp.offset >= 0 &&
+                                   accessBytes > 0 && AI->isStaticAlloca() &&
+                                   !isFunctionRecursive(&F);
+            RegionKey rk;
+            rk.regionId = rid;
+            rk.offset = (rp.hasConstOffset && rp.offset >= 0) ? rp.offset : -1;
+            rk.size = (rk.offset >= 0) ? accessBytes : 0;
+            rk.isSummary = !singleton;
+            out.kind = AccessResolutionKind::ExactTargets;
+            out.targets.push_back(rk);
+            return out;
+          }
+        }
+      }
+    } else if (const auto *GV = dyn_cast<GlobalVariable>(rp.base)) {
+      if (!GV->isDeclaration() && !GV->isInterposable() &&
+          !GV->hasExternalWeakLinkage() && hasOnlyDirectLoadStoreUses(GV)) {
+        const uint32_t rid = getOrCreateValueRegion(GV, nullptr, false);
+        RegionKey rk;
+        rk.regionId = rid;
+        rk.offset = (rp.hasConstOffset && rp.offset >= 0) ? rp.offset : -1;
+        rk.size = (rk.offset >= 0) ? accessBytes : 0;
+        rk.isSummary = (rk.offset < 0 || accessBytes == 0);
+        out.kind = AccessResolutionKind::ExactTargets;
+        out.targets.push_back(rk);
+        return out;
+      }
+    } else if (const auto *CB = dyn_cast<CallBase>(rp.base)) {
+      if (CB->getFunction() == &F && !isBlockInLoop(CB->getParent()) &&
+          !isFunctionRecursive(&F) && hasOnlyDirectLoadStoreUses(CB)) {
+        const Value *op = CB->getCalledOperand()
+                              ? CB->getCalledOperand()->stripPointerCasts()
+                              : nullptr;
+        const auto *callee = dyn_cast_or_null<Function>(op);
+        const TargetLibraryInfo *tli =
+            (aa_ && aa_->getTargetLibraryInfo())
+                ? &const_cast<llvm::TargetLibraryInfoWrapperPass *>(
+                       aa_->getTargetLibraryInfo())
+                       ->getTLI(F)
+                : nullptr;
+        const seadsa::AllocWrapInfo *awi =
+            aa_ ? aa_->getSeaDsaAllocWrapInfo() : nullptr;
+        bool isFreshAlloc =
+            (tli && llvm::isAllocationFn(CB, tli) &&
+             !calleeIsReallocator(callee, specs_)) ||
+            (callee && callee->isDeclaration() &&
+             functionMayAllocateExternally(callee, awi, specs_) &&
+             !calleeIsReallocator(callee, specs_));
+        if (!isFreshAlloc && callee && !callee->isDeclaration() &&
+            !callee->empty() && !isFunctionRecursive(callee)) {
+          isFreshAlloc =
+              inspectDefinedAllocWrapper(callee, dl_, tli, specs_, awi).valid;
+        }
+        if (isFreshAlloc) {
+          const uint32_t rid = getOrCreateValueRegion(CB, &F, false);
+          RegionKey rk;
+          rk.regionId = rid;
+          rk.offset = (rp.hasConstOffset && rp.offset >= 0) ? rp.offset : -1;
+          rk.size = (rk.offset >= 0 && accessBytes > 0) ? accessBytes : 0;
+          rk.isSummary = false;
+          out.kind = AccessResolutionKind::ExactTargets;
+          out.targets.push_back(rk);
+          return out;
+        }
+      }
+    }
+  }
+
+  if (aa_ && aa_->isInitialized()) {
+    std::vector<const Value *> pts;
+    if (aa_->getPointsToSet(stripped, pts) && !pts.empty()) {
+      for (const Value *tgt : pts) {
+        const auto *base = tgt->stripPointerCasts();
+        if (const auto *AI = dyn_cast<AllocaInst>(base)) {
+          const uint32_t rid =
+              getOrCreateValueRegion(AI, AI->getFunction(), false);
+          RegionKey rk;
+          rk.regionId = rid;
+          rk.offset = -1;
+          rk.size = 0;
+          rk.isSummary = true;
+          out.targets.push_back(rk);
+        } else if (const auto *GV = dyn_cast<GlobalVariable>(base)) {
+          if (GV->isDeclaration()) {
+            out.targets.clear();
+            return out;
+          }
+          const uint32_t rid = getOrCreateValueRegion(GV, nullptr, false);
+          RegionKey rk;
+          rk.regionId = rid;
+          rk.offset = -1;
+          rk.size = 0;
+          rk.isSummary = true;
+          out.targets.push_back(rk);
+        } else if (const auto *CB = dyn_cast<CallBase>(base)) {
+          const uint32_t rid =
+              getOrCreateValueRegion(CB, CB->getFunction(), false);
+          RegionKey rk;
+          rk.regionId = rid;
+          rk.offset = -1;
+          rk.size = 0;
+          rk.isSummary = true;
+          out.targets.push_back(rk);
+        } else {
+          out.targets.clear();
+          return out;
+        }
+      }
+      if (!out.targets.empty()) {
+        std::sort(out.targets.begin(), out.targets.end());
+        out.targets.erase(std::unique(out.targets.begin(), out.targets.end()),
+                          out.targets.end());
+        out.kind = AccessResolutionKind::ExactTargets;
+        return out;
+      }
+    }
+  }
+
+  return out;
+}
+
+CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
+  CallModRefEffect eff;
+  if (CB.isInlineAsm())
+    return eff;
+
+  const Function *caller = CB.getFunction();
+  if (isLifetimeOrDbgIntrinsic(&CB) || CB.doesNotAccessMemory() ||
+      CB.onlyReadsMemory()) {
+    eff.modifiesUnknownMemory = false;
+    return eff;
+  }
+
+  if (const auto *MSI = dyn_cast<MemSetInst>(&CB)) {
+    uint64_t lenBytes = 0;
+    if (const auto *lenC = dyn_cast<ConstantInt>(MSI->getLength())) {
+      if (lenC->getValue().isNonNegative() &&
+          lenC->getValue().getActiveBits() <= 63)
+        lenBytes = lenC->getZExtValue();
+    }
+    auto ra = resolveAccess(*caller, &CB, MSI->getDest(), lenBytes);
+    if (ra.kind == AccessResolutionKind::ExactTargets) {
+      eff.modifiesUnknownMemory = false;
+      for (const RegionKey &k : ra.targets) {
+        RegionKey whole = k;
+        whole.offset = -1;
+        whole.size = 0;
+        eff.modifiedRegions.push_back(whole);
+      }
+    }
+    return eff;
+  }
+
+  if (const auto *MTI = dyn_cast<MemTransferInst>(&CB)) {
+    uint64_t lenBytes = 0;
+    if (const auto *lenC = dyn_cast<ConstantInt>(MTI->getLength())) {
+      if (lenC->getValue().isNonNegative() &&
+          lenC->getValue().getActiveBits() <= 63)
+        lenBytes = lenC->getZExtValue();
+    }
+    auto ra = resolveAccess(*caller, &CB, MTI->getDest(), lenBytes);
+    if (ra.kind == AccessResolutionKind::ExactTargets) {
+      eff.modifiesUnknownMemory = false;
+      for (const RegionKey &k : ra.targets) {
+        RegionKey whole = k;
+        whole.offset = -1;
+        whole.size = 0;
+        eff.modifiedRegions.push_back(whole);
+      }
+    }
+    return eff;
+  }
+
+  const TargetLibraryInfo *tli =
+      (aa_ && aa_->getTargetLibraryInfo())
+          ? &const_cast<llvm::TargetLibraryInfoWrapperPass *>(
+                 aa_->getTargetLibraryInfo())
+                 ->getTLI(*caller)
+          : nullptr;
+  const seadsa::AllocWrapInfo *awi =
+      aa_ ? aa_->getSeaDsaAllocWrapInfo() : nullptr;
+
+  const Value *directCalleeOp =
+      CB.getCalledOperand() ? CB.getCalledOperand()->stripPointerCasts()
+                            : nullptr;
+  const Function *directCallee = dyn_cast_or_null<Function>(directCalleeOp);
+  if (CB.getType()->isPointerTy() && tli && llvm::isAllocationFn(&CB, tli) &&
+      !calleeIsReallocator(directCallee, specs_)) {
+    eff.modifiesUnknownMemory = false;
+    eff.returnsFreshAllocation = true;
+    eff.returnsZeroInitialized =
+        calleeIsCallocLike(directCallee, CB, tli, specs_);
+    eff.freshAllocSizeBytes =
+        getConstantAllocationSize(&CB, dl_, tli, specs_, awi);
+    return eff;
+  }
+
+  const auto rct = resolveCallTargets(CB);
+  if (rct.isClosed && rct.targets.empty()) {
+    eff.modifiesUnknownMemory = false;
+    return eff;
+  }
+  if (rct.isClosed && rct.targets.size() == 1) {
+    const Function *callee = rct.targets.front();
+    if (callee->isDeclaration()) {
+      if (CB.getType()->isPointerTy() &&
+          functionMayAllocateExternally(callee, awi, specs_)) {
+        eff.modifiesUnknownMemory = false;
+        eff.returnsFreshAllocation = true;
+        eff.returnsZeroInitialized =
+            calleeIsCallocLike(callee, CB, tli, specs_);
+        eff.freshAllocSizeBytes =
+            getConstantAllocationSize(&CB, dl_, tli, specs_, awi);
+        return eff;
+      }
+      if (isVerificationNoEffectHelper(callee->getName())) {
+        eff.modifiesUnknownMemory = false;
+        return eff;
+      }
+      if (specs_) {
+        if (specs_->isDeallocator(callee) || specs_->isNoEffect(callee) ||
+            specs_->isExitFunction(callee)) {
+          eff.modifiesUnknownMemory = false;
+          return eff;
+        }
+        auto cats = specs_->getCategories(callee);
+        if (cats.count(lotus::alias::FunctionCategory::MemoryCompare) ||
+            cats.count(lotus::alias::FunctionCategory::MathFunction)) {
+          eff.modifiesUnknownMemory = false;
+          return eff;
+        }
+        auto mr = specs_->getModRefInfo(callee);
+        if (!mr.modifiedArgs.empty() && !mr.modifiesReturn) {
+          bool allResolved = true;
+          for (int idx : mr.modifiedArgs) {
+            if (idx < 0 || static_cast<unsigned>(idx) >= CB.arg_size()) {
+              allResolved = false;
+              break;
+            }
+            const Value *argPtr = CB.getArgOperand(static_cast<unsigned>(idx));
+            if (!argPtr->getType()->isPointerTy())
+              continue;
+            auto ra = resolveAccess(*caller, &CB, argPtr, 0);
+            if (ra.kind != AccessResolutionKind::ExactTargets) {
+              allResolved = false;
+              break;
+            }
+            for (const RegionKey &k : ra.targets) {
+              RegionKey whole = k;
+              whole.offset = -1;
+              whole.size = 0;
+              eff.modifiedRegions.push_back(whole);
+            }
+          }
+          if (allResolved) {
+            eff.modifiesUnknownMemory = false;
+            return eff;
+          }
+        }
+      }
+      // Unmodeled external call: can touch globals and escaped pointers, but not
+      // provably stack-confined locals.
+      eff.modifiesUnknownMemory = true;
+      eff.modifiesEscapedOrGlobals = true;
+      return eff;
+    }
+
+    // Defined callee: recognize pure allocator wrappers first, then SeaDsa ModRef.
+    if (!isFunctionRecursive(callee)) {
+      DefinedAllocWrapperInfo wi =
+          inspectDefinedAllocWrapper(callee, dl_, tli, specs_, awi);
+      if (wi.valid) {
+        eff.modifiesUnknownMemory = false;
+        eff.returnsFreshAllocation = true;
+        eff.returnsZeroInitialized = wi.zeroInit;
+        eff.freshAllocSizeBytes = evaluateWrapperAllocSize(CB, wi);
+        return eff;
+      }
+    }
+
+    // Defined callee: try SeaDsa interprocedural ModRef summary if available,
+    // after verifying no uninlined indirect calls, inline asm, or unmodeled
+    // external calls inside the callee's transitive call graph can mutate
+    // memory unseen by `calleeG`.
+    auto calleeMayExecuteOpaqueCalls = [&](const Function *root) -> bool {
+      SmallPtrSet<const Function *, 16> seenFns;
+      SmallVector<const Function *, 16> fnWork;
+      seenFns.insert(root);
+      fnWork.push_back(root);
+      unsigned inspected = 0;
+      while (!fnWork.empty()) {
+        const Function *fn = fnWork.pop_back_val();
+        if (!fn || fn->isDeclaration() || fn->empty())
+          continue;
+        if (++inspected > 128)
+          return true;
+        for (const BasicBlock &BB : *fn) {
+          for (const Instruction &I : BB) {
+            const auto *subCB = dyn_cast<CallBase>(&I);
+            if (!subCB)
+              continue;
+            if (isLifetimeOrDbgIntrinsic(subCB) ||
+                subCB->doesNotAccessMemory() || subCB->onlyReadsMemory()) {
+              continue;
+            }
+            if (subCB->isInlineAsm())
+              return true;
+            if (isa<MemIntrinsic>(subCB))
+              continue;
+            const auto subRct = resolveCallTargets(*subCB);
+            if (!subRct.isClosed)
+              return true;
+            // Indirect calls in BottomUp `calleeG` are typically not inlined
+            // into `callee` when resolved only through caller arguments.
+            if (subCB->isIndirectCall()) {
+              for (const Function *tgt : subRct.targets) {
+                if (!tgt ||
+                    (!tgt->doesNotAccessMemory() && !tgt->onlyReadsMemory()))
+                  return true;
+              }
+              continue;
+            }
+            for (const Function *tgt : subRct.targets) {
+              if (!tgt)
+                return true;
+              if (tgt->isDeclaration()) {
+                if ((subCB->getType()->isPointerTy() &&
+                     ((tli && llvm::isAllocationFn(subCB, tli) &&
+                       !calleeIsReallocator(tgt, specs_)) ||
+                      functionMayAllocateExternally(tgt, awi, specs_))) ||
+                    isVerificationNoEffectHelper(tgt->getName()) ||
+                    llvm::isFreeCall(subCB, tli)) {
+                  continue;
+                }
+                if (specs_ &&
+                    (specs_->isDeallocator(tgt) || specs_->isNoEffect(tgt) ||
+                     specs_->isExitFunction(tgt) ||
+                     specs_->getCategories(tgt).count(
+                         lotus::alias::FunctionCategory::MemoryCompare) ||
+                     specs_->getCategories(tgt).count(
+                         lotus::alias::FunctionCategory::MathFunction))) {
+                  continue;
+                }
+                return true;
+              }
+              if (seenFns.insert(tgt).second)
+                fnWork.push_back(tgt);
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    if (seadsa_ && seadsa_->hasGraph(*caller) && seadsa_->hasGraph(*callee) &&
+        !calleeMayExecuteOpaqueCalls(callee)) {
+      seadsa::Graph &callerG =
+          const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(*caller);
+      seadsa::Graph &calleeG =
+          const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(*callee);
+
+      seadsa::SimulationMapper sm;
+      seadsa::DsaCallSite cs(CB, *callee);
+      if (seadsa::Graph::computeCalleeCallerMapping(cs, calleeG, callerG, sm,
+                                                    false)) {
+        SmallPtrSet<const seadsa::Node *, 16> visited;
+        SmallVector<const seadsa::Node *, 16> work;
+        auto pushCell = [&](const seadsa::Cell &c) {
+          if (!c.isNull() && c.getNode() && visited.insert(c.getNode()).second)
+            work.push_back(c.getNode());
+        };
+        for (auto &kv : calleeG.formals())
+          pushCell(*kv.second);
+        for (auto &kv : calleeG.globals())
+          pushCell(*kv.second);
+        if (calleeG.hasRetCell(*callee))
+          pushCell(calleeG.getRetCell(*callee));
+
+        while (!work.empty()) {
+          const seadsa::Node *n = work.pop_back_val();
+          for (const auto &link : n->links())
+            pushCell(*link.second);
+        }
+
+        bool safe = true;
+        for (const seadsa::Node *n : visited) {
+          if (!n->isModified())
+            continue;
+          seadsa::Cell callerC = sm.get(seadsa::Cell(const_cast<seadsa::Node *>(n), 0));
+          const seadsa::Node *cn = callerC.getNode();
+          if (callerC.isNull() || !cn || cn->isExternal() ||
+              cn->isIncomplete() || cn->isUnknown() || cn->isIntToPtr() ||
+              cn->isPtrToInt()) {
+            safe = false;
+            break;
+          }
+          const auto &allocs = cn->getAllocSites();
+          const Value *uniqueSite =
+              (allocs.size() == 1) ? *allocs.begin() : nullptr;
+          uint32_t rid = 0;
+          if (uniqueSite && isa<GlobalVariable>(uniqueSite)) {
+            rid = getOrCreateValueRegion(uniqueSite, nullptr, false);
+          } else if (uniqueSite && isa<AllocaInst>(uniqueSite)) {
+            const auto *AI = cast<AllocaInst>(uniqueSite);
+            const bool ntGlobal =
+                cn->getNodeType().global || cn->getNodeType().externGlobal;
+            rid = getOrCreateValueRegion(
+                AI, AI->getFunction(),
+                AI->getFunction() == caller && !ntGlobal);
+          } else {
+            rid = getOrCreateNodeRegion(cn, caller, uniqueSite, false);
+          }
+          eff.modifiedRegions.push_back(RegionKey{rid, -1, 0, true});
+        }
+
+        if (safe) {
+          eff.modifiesUnknownMemory = false;
+          if (CB.getType()->isPointerTy() &&
+              functionMayAllocateExternally(callee, awi, specs_)) {
+            eff.returnsFreshAllocation = true;
+            eff.returnsZeroInitialized =
+                calleeIsCallocLike(callee, CB, tli, specs_);
+            eff.freshAllocSizeBytes =
+                getConstantAllocationSize(&CB, dl_, tli, specs_, awi);
+          }
+          return eff;
+        }
+        eff.modifiedRegions.clear();
+      }
+    }
+  } else if (rct.isClosed && !rct.targets.empty()) {
+    bool allSafe = true;
+    for (const Function *cand : rct.targets) {
+      if (!cand || cand->isDeclaration()) {
+        if (!functionMayAllocateExternally(cand, awi, specs_) &&
+            !(cand && isVerificationNoEffectHelper(cand->getName())) &&
+            (!specs_ || (!specs_->isDeallocator(cand) &&
+                         !specs_->isNoEffect(cand) &&
+                         !specs_->isExitFunction(cand)))) {
+          allSafe = false;
+          break;
+        }
+        continue;
+      }
+      // Defined candidate in closed indirect set: reuse global-escaped conservatively
+      allSafe = false;
+      break;
+    }
+    if (allSafe) {
+      eff.modifiesUnknownMemory = false;
+      return eff;
+    }
+  }
+
+  eff.modifiesUnknownMemory = true;
+  eff.modifiesEscapedOrGlobals = true;
+  return eff;
+}
+
+ResolvedCallTargets
+HeapRegionOracle::resolveCallTargets(const CallBase &CB) const {
+  ResolvedCallTargets out;
+  if (CB.isInlineAsm()) {
+    out.isClosed = true;
+    return out;
+  }
+
+  const seadsa::DsaCallSite dsaCS(CB);
+  if (const Function *direct = dsaCS.getCallee()) {
+    out.isClosed = true;
+    out.targets.push_back(direct);
+    return out;
+  }
+
+  if (aa_ && aa_->isInitialized()) {
+    if (seadsa::CompleteCallGraphAnalysis *ccg =
+            aa_->getSeaDsaCompleteCallGraph()) {
+      auto &mutCB = const_cast<CallBase &>(CB);
+      if (ccg->isComplete(mutCB)) {
+        SmallPtrSet<const Function *, 16> seen;
+        for (auto it = ccg->begin(mutCB), et = ccg->end(mutCB); it != et;
+             ++it) {
+          if (const Function *F = *it) {
+            if (seen.insert(F).second)
+              out.targets.push_back(F);
+          }
+        }
+        out.isClosed = true;
+        return out;
+      }
+    }
+  }
+
+  // Fallback: collect compatible address-taken functions in the module.
+  out.isClosed = false;
+  const FunctionType *callFTy = CB.getFunctionType();
+  for (const Function &F : module_) {
+    if (F.isDeclaration() || F.empty() || !F.hasAddressTaken())
+      continue;
+    if (!callFTy->isVarArg() && !F.isVarArg() &&
+        F.arg_size() != CB.arg_size())
+      continue;
+    out.targets.push_back(&F);
+  }
+  return out;
+}
+
+std::optional<ConstantScalarInit> HeapRegionOracle::extractConstantAt(
+    const GlobalVariable *GV, int64_t byteOffset, uint64_t readBytes,
+    const Type *expectedType) const {
+  if (!GV || GV->isDeclaration() || !GV->hasInitializer() ||
+      GV->isExternallyInitialized() || GV->isInterposable() ||
+      byteOffset < 0 || readBytes == 0) {
+    return std::nullopt;
+  }
+
+  const Constant *init = GV->getInitializer();
+  const uint64_t uoff = static_cast<uint64_t>(byteOffset);
+
+  if (expectedType && expectedType->isPointerTy()) {
+    if (const Constant *sub = findSubConstantAtExactOffset(
+            init, dl_, uoff, const_cast<Type *>(expectedType))) {
+      const Value *s = sub->stripPointerCasts();
+      if (isa<ConstantPointerNull>(s)) {
+        ConstantScalarInit out;
+        out.kind = ConstantScalarInit::Kind::NullPointer;
+        return out;
+      }
+      if (isa<GlobalValue>(s)) {
+        ConstantScalarInit out;
+        out.kind = ConstantScalarInit::Kind::Pointer;
+        out.ptrTarget = s;
+        return out;
+      }
+    }
+    return std::nullopt;
+  }
+
+  if (readBytes > 8)
+    return std::nullopt;
+  SmallVector<uint8_t, 8> bytes(readBytes, 0);
+  if (!extractBytesFromConstant(init, dl_, uoff, readBytes, bytes))
+    return std::nullopt;
+
+  uint64_t val = 0;
+  for (uint64_t i = 0; i < readBytes; ++i) {
+    const uint64_t shift =
+        dl_.isLittleEndian() ? (i * 8) : ((readBytes - 1 - i) * 8);
+    val |= static_cast<uint64_t>(bytes[i]) << shift;
+  }
+  unsigned bitWidth = static_cast<unsigned>(readBytes * 8);
+  if (expectedType && expectedType->isIntegerTy()) {
+    const unsigned intBits = expectedType->getIntegerBitWidth();
+    if (intBits > 0 && intBits <= 64) {
+      bitWidth = intBits;
+      if (bitWidth < 64)
+        val &= ((uint64_t(1) << bitWidth) - 1);
+    }
+  }
+
+  ConstantScalarInit out;
+  out.kind = ConstantScalarInit::Kind::Integer;
+  out.intVal = APInt(bitWidth, val);
+  return out;
+}
+
+std::optional<ConstantScalarInit>
+HeapRegionOracle::lookupConstantGlobalValue(const GlobalVariable *GV,
+                                            int64_t byteOffset,
+                                            uint64_t readBytes,
+                                            const Type *expectedType) const {
+  if (!GV || !GV->isConstant())
+    return std::nullopt;
+  return extractConstantAt(GV, byteOffset, readBytes, expectedType);
+}
+
+std::optional<ConstantScalarInit>
+HeapRegionOracle::lookupEntryGlobalValue(const GlobalVariable *GV,
+                                         int64_t byteOffset,
+                                         uint64_t readBytes,
+                                         const Type *expectedType) const {
+  if (hasGlobalCtors_)
+    return std::nullopt;
+  return extractConstantAt(GV, byteOffset, readBytes, expectedType);
+}
+
+std::optional<ConstantScalarInit>
+HeapRegionOracle::lookupGlobalInitForRegion(const RegionKey &key,
+                                            bool atProgramEntry,
+                                            const Type *expectedType) const {
+  const RegionMeta *meta = getRegionMeta(key.regionId);
+  if (!meta || !meta->canonicalAlloc)
+    return std::nullopt;
+  const auto *GV = dyn_cast<GlobalVariable>(meta->canonicalAlloc);
+  if (!GV)
+    return std::nullopt;
+  if (GV->isConstant())
+    return lookupConstantGlobalValue(GV, key.offset, key.size, expectedType);
+  if (atProgramEntry)
+    return lookupEntryGlobalValue(GV, key.offset, key.size, expectedType);
+  return std::nullopt;
+}
+
+PointerObjectFacts
+HeapRegionOracle::getPointerObjectFacts(const Function &F,
+                                        const Value *ptr) const {
+  PointerObjectFacts facts;
+  if (!ptr || !ptr->getType()->isPointerTy())
+    return facts;
+
+  const Value *stripped = ptr->stripPointerCasts();
+  if (!stripped || isa<ConstantPointerNull>(stripped))
+    return facts;
+
+  const TargetLibraryInfo *tli =
+      (aa_ && aa_->getTargetLibraryInfo())
+          ? &const_cast<llvm::TargetLibraryInfoWrapperPass *>(
+                 aa_->getTargetLibraryInfo())
+                 ->getTLI(F)
+          : nullptr;
+
+  const RootedPointer rp = peelPointerRoot(stripped, dl_);
+  const seadsa::AllocWrapInfo *awi =
+      aa_ ? aa_->getSeaDsaAllocWrapInfo() : nullptr;
+  if (rp.base && (isa<AllocaInst>(rp.base) || isa<GlobalVariable>(rp.base))) {
+    const bool nonNullBase =
+        isa<AllocaInst>(rp.base) ||
+        (isa<GlobalVariable>(rp.base) &&
+         !cast<GlobalVariable>(rp.base)->hasExternalWeakLinkage());
+    if (nonNullBase)
+      facts.mayBeNull = false;
+
+    auto objSz = getConstantAllocationSize(rp.base, dl_, tli, specs_, awi);
+    if (objSz.has_value() && rp.hasConstOffset && rp.offset >= 0 &&
+        static_cast<uint64_t>(rp.offset) <= *objSz) {
+      const uint64_t rem = *objSz - static_cast<uint64_t>(rp.offset);
+      facts.knownValidObject = nonNullBase && rem > 0;
+      facts.minRemainingBytes = rem;
+      facts.exactRemainingBytes = rem;
+      return facts;
+    }
+  } else if (const auto *CB = dyn_cast_or_null<CallBase>(rp.base)) {
+    const Value *calleeOp =
+        CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
+                               : nullptr;
+    const Function *callee = dyn_cast_or_null<Function>(calleeOp);
+    bool guaranteedNonNull =
+        CB->hasRetAttr(Attribute::NonNull) ||
+        CB->getRetDereferenceableBytes() > 0 ||
+        (callee && (callee->hasRetAttribute(Attribute::NonNull) ||
+                    callee->getAttributes().getRetDereferenceableBytes() > 0));
+    if (!guaranteedNonNull && callee && !callee->isDeclaration() &&
+        !isFunctionRecursive(callee)) {
+      DefinedAllocWrapperInfo wi =
+          inspectDefinedAllocWrapper(callee, dl_, tli, specs_, awi);
+      if (wi.valid && wi.guaranteedNonNull)
+        guaranteedNonNull = true;
+    }
+    if (guaranteedNonNull)
+      facts.mayBeNull = false;
+
+    auto objSz = getConstantAllocationSize(CB, dl_, tli, specs_, awi);
+    if (objSz.has_value() && rp.hasConstOffset && rp.offset >= 0 &&
+        static_cast<uint64_t>(rp.offset) <= *objSz) {
+      const uint64_t rem = *objSz - static_cast<uint64_t>(rp.offset);
+      facts.knownValidObject = guaranteedNonNull && rem > 0;
+      facts.minRemainingBytes = rem;
+      facts.exactRemainingBytes = rem;
+      return facts;
+    }
+  }
+
+  if (seadsa_ && seadsa_->hasGraph(F)) {
+    seadsa::Graph &G =
+        const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(F);
+    bool haveCell = false;
+    seadsa::Cell c;
+    int64_t extra = 0;
+    bool validExtra = true;
+    if (isa<GlobalValue>(stripped)) {
+      if (G.hasScalarCell(*stripped)) {
+        c = G.getCell(*stripped);
+        haveCell = !c.isNull();
+      }
+    } else if (G.hasCell(*stripped)) {
+      c = G.getCell(*stripped);
+      haveCell = !c.isNull();
+    } else if (rp.base) {
+      if (isa<GlobalValue>(rp.base) ? G.hasScalarCell(*rp.base)
+                                    : G.hasCell(*rp.base)) {
+        c = G.getCell(*rp.base);
+        haveCell = !c.isNull();
+        extra = rp.offset;
+        validExtra = rp.hasConstOffset;
+      }
+    }
+
+    if (haveCell && c.getNode()) {
+      const seadsa::Node *n = c.getNode();
+      const auto &allocSites = n->getAllocSites();
+      if (!n->isArray() && !n->isOffsetCollapsed() && !n->isExternal() &&
+          !n->isIncomplete() && !n->isUnknown() && !n->isIntToPtr() &&
+          !n->isPtrToInt() && allocSites.size() == 1 && validExtra) {
+        const Value *site = *allocSites.begin();
+        auto siteSz = getConstantAllocationSize(site, dl_, tli, specs_, awi);
+        auto siteOff = getUniqueSiteOffsetInGraph(G, site, n);
+        const int64_t totalOff = static_cast<int64_t>(c.getOffset()) + extra;
+        // Require the site's base offset in G so negative GEPs (which left-shift
+        // the SeaDsa node) compute canonical object-relative bounds accurately.
+        if (siteSz.has_value() && siteOff.has_value() &&
+            n->size() <= static_cast<uint64_t>(*siteOff) + *siteSz &&
+            totalOff >= *siteOff) {
+          const uint64_t objOff = static_cast<uint64_t>(totalOff - *siteOff);
+          if (objOff <= *siteSz) {
+            const uint64_t rem = *siteSz - objOff;
+            facts.minRemainingBytes = rem;
+            facts.exactRemainingBytes = rem;
+            if (isa<AllocaInst>(site) && !isa<LoadInst>(stripped) &&
+                !isa<PHINode>(stripped) && !isa<SelectInst>(stripped)) {
+              facts.mayBeNull = false;
+              facts.knownValidObject = (rem > 0);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  return facts;
+}
+
+std::vector<HeapRegionOracle::ScalarRegionCandidate>
+HeapRegionOracle::collectFunctionScalarCandidates(
+    const Function &F, std::size_t maxRegions) const {
+  std::vector<ScalarRegionCandidate> candidates;
+  if (F.isDeclaration() || F.empty() || maxRegions == 0)
+    return candidates;
+
+  struct TypeObs {
+    ScalarRegionCandidate cand;
+    bool inconsistent = false;
+  };
+  std::map<RegionKey, TypeObs> obsMap;
+
+  auto recordNonScalarUse = [&](const Value *ptr, uint64_t accessBytes) {
+    if (!ptr || !ptr->getType()->isPointerTy())
+      return;
+    ResolvedAccess ra = resolveAccess(F, nullptr, ptr, accessBytes, nullptr);
+    if (ra.canStrongUpdate()) {
+      auto it = obsMap.find(ra.targets.front());
+      if (it != obsMap.end())
+        it->second.inconsistent = true;
+    }
+  };
+
+  auto considerPtr = [&](const Value *ptr, Type *valTy) {
+    if (!ptr || !ptr->getType()->isPointerTy() || !valTy || !valTy->isSized())
+      return;
+    const TypeSize storeTs = dl_.getTypeStoreSize(valTy);
+    if (storeTs.isScalable())
+      return;
+    const uint64_t bytes = storeTs.getFixedSize();
+    if (bytes == 0)
+      return;
+
+    const bool isPtr = valTy->isPointerTy();
+    const bool isInt =
+        valTy->isIntegerTy() && valTy->getIntegerBitWidth() >= 1 &&
+        valTy->getIntegerBitWidth() <= 64;
+
+    ResolvedAccess ra = resolveAccess(F, nullptr, ptr, bytes, valTy);
+    if (!ra.canStrongUpdate())
+      return;
+    const RegionKey &rk = ra.targets.front();
+    auto it = obsMap.find(rk);
+    if (!isPtr && !isInt) {
+      if (it == obsMap.end()) {
+        TypeObs bad;
+        bad.inconsistent = true;
+        obsMap.emplace(rk, bad);
+      } else {
+        it->second.inconsistent = true;
+      }
+      return;
+    }
+
+    const unsigned intBits = isInt ? valTy->getIntegerBitWidth() : 0;
+    if (it == obsMap.end()) {
+      TypeObs obs;
+      obs.cand.key = rk;
+      obs.cand.valueType = valTy;
+      obs.cand.isPointer = isPtr;
+      obs.cand.intBits = intBits;
+      obsMap.emplace(rk, obs);
+    } else if (!it->second.inconsistent) {
+      if (it->second.cand.isPointer != isPtr ||
+          (!isPtr && it->second.cand.intBits != intBits)) {
+        it->second.inconsistent = true;
+      }
+    }
+  };
+
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+        considerPtr(LI->getPointerOperand(), LI->getType());
+      } else if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+        considerPtr(SI->getPointerOperand(),
+                    SI->getValueOperand()->getType());
+      } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+        if (RMW->getValOperand()->getType()->isSized()) {
+          const TypeSize ts = dl_.getTypeStoreSize(RMW->getValOperand()->getType());
+          if (!ts.isScalable())
+            recordNonScalarUse(RMW->getPointerOperand(), ts.getFixedSize());
+        }
+      } else if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+        if (CX->getNewValOperand()->getType()->isSized()) {
+          const TypeSize ts =
+              dl_.getTypeStoreSize(CX->getNewValOperand()->getType());
+          if (!ts.isScalable())
+            recordNonScalarUse(CX->getPointerOperand(), ts.getFixedSize());
+        }
+      }
+    }
+  }
+
+  candidates.reserve(obsMap.size());
+  for (const auto &kv : obsMap) {
+    if (kv.second.inconsistent)
+      continue;
+    candidates.push_back(kv.second.cand);
+  }
+
+  if (candidates.size() > maxRegions) {
+    std::stable_sort(candidates.begin(), candidates.end(),
+                     [&](const ScalarRegionCandidate &a,
+                         const ScalarRegionCandidate &b) {
+                       const bool sa = isStrictlyLocalTo(a.key.regionId, F);
+                       const bool sb = isStrictlyLocalTo(b.key.regionId, F);
+                       if (sa != sb)
+                         return sa > sb;
+                       const bool ca = isStackConfinedTo(a.key.regionId, F);
+                       const bool cb = isStackConfinedTo(b.key.regionId, F);
+                       if (ca != cb)
+                         return ca > cb;
+                       return a.key < b.key;
+                     });
+    candidates.resize(maxRegions);
+  }
+  return candidates;
+}
+
+std::vector<RegionKey>
+HeapRegionOracle::collectFunctionScalarRegions(const Function &F,
+                                               std::size_t maxRegions) const {
+  std::vector<RegionKey> regions;
+  auto cands = collectFunctionScalarCandidates(F, maxRegions);
+  regions.reserve(cands.size());
+  for (const auto &c : cands)
+    regions.push_back(c.key);
+  return regions;
+}
+
+std::vector<HeapRegionOracle::EntryGlobalSlotInit>
+HeapRegionOracle::collectEntryGlobalInitializers(
+    const Function &entryFn, std::size_t maxSlots) const {
+  std::vector<EntryGlobalSlotInit> out;
+  if (hasGlobalCtors_ || entryFn.getName() != "main" || maxSlots == 0)
+    return out;
+
+  struct Obs {
+    EntryGlobalSlotInit init;
+    bool inconsistent = false;
+  };
+  std::map<RegionKey, Obs> obsMap;
+
+  auto inspectGlobalAccess = [&](const Function &F, const Instruction &I,
+                                 const Value *ptr, Type *valTy) {
+    if (!ptr || !ptr->getType()->isPointerTy() || !valTy || !valTy->isSized())
+      return;
+    const TypeSize ts = dl_.getTypeStoreSize(valTy);
+    if (ts.isScalable() || ts.getFixedSize() == 0)
+      return;
+
+    const RootedPointer rp = peelPointerRoot(ptr->stripPointerCasts(), dl_);
+    const auto *GV = dyn_cast_or_null<GlobalVariable>(rp.base);
+    if (!GV || GV->isDeclaration() || !GV->hasInitializer() ||
+        GV->isConstant() || GV->isExternallyInitialized() ||
+        GV->isInterposable() || GV->hasExternalWeakLinkage()) {
+      return;
+    }
+
+    const bool isPtr = valTy->isPointerTy();
+    const bool isInt =
+        valTy->isIntegerTy() && valTy->getIntegerBitWidth() >= 1 &&
+        valTy->getIntegerBitWidth() <= 64;
+    if (!isPtr && !isInt)
+      return;
+
+    const ResolvedAccess ra =
+        resolveAccess(F, &I, ptr, ts.getFixedSize(), valTy);
+    if (!ra.canStrongUpdate())
+      return;
+    const RegionKey &rk = ra.targets.front();
+    const unsigned intBits = isInt ? valTy->getIntegerBitWidth() : 0;
+
+    auto it = obsMap.find(rk);
+    if (it != obsMap.end()) {
+      if (!it->second.inconsistent &&
+          (it->second.init.isPointer != isPtr ||
+           (!isPtr && it->second.init.intBits != intBits))) {
+        it->second.inconsistent = true;
+      }
+      return;
+    }
+
+    auto initVal = lookupGlobalInitForRegion(rk, /*atProgramEntry=*/true, valTy);
+    if (!initVal.has_value())
+      return;
+
+    Obs o;
+    o.init.key = rk;
+    o.init.value = *initVal;
+    o.init.valueType = valTy;
+    o.init.isPointer = isPtr;
+    o.init.intBits = intBits;
+    obsMap.emplace(rk, std::move(o));
+  };
+
+  for (const Function &F : module_) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+          inspectGlobalAccess(F, I, LI->getPointerOperand(), LI->getType());
+        } else if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+          inspectGlobalAccess(F, I, SI->getPointerOperand(),
+                              SI->getValueOperand()->getType());
+        }
+        if (obsMap.size() >= maxSlots * 2)
+          break;
+      }
+      if (obsMap.size() >= maxSlots * 2)
+        break;
+    }
+    if (obsMap.size() >= maxSlots * 2)
+      break;
+  }
+
+  for (const auto &kv : obsMap) {
+    if (kv.second.inconsistent)
+      continue;
+    out.push_back(kv.second.init);
+    if (out.size() >= maxSlots)
+      break;
+  }
+  return out;
+}
+
+std::shared_ptr<lotus::AliasAnalysisWrapper>
+createVerificationAliasAnalysis(Module &M, StringRef variant) {
+  StringRef v = variant.trim();
+  if (v.equals_insensitive("off") || v.equals_insensitive("none") ||
+      v.equals_insensitive("false")) {
+    return nullptr;
+  }
+
+  if (!M.isMaterialized()) {
+    if (Error err = M.materializeAll()) {
+      consumeError(std::move(err));
+      return nullptr;
+    }
+  }
+
+  auto tryCreate = [&](const lotus::AAConfig &cfg)
+      -> std::shared_ptr<lotus::AliasAnalysisWrapper> {
+    try {
+      auto aa = lotus::AliasAnalysisFactory::create(M, cfg);
+      if (aa && aa->isInitialized())
+        return std::shared_ptr<lotus::AliasAnalysisWrapper>(std::move(aa));
+    } catch (...) {
+    }
+    return nullptr;
+  };
+
+  if (v.empty() || v.equals_insensitive("seadsa") ||
+      v.equals_insensitive("seadsa-cs")) {
+    if (auto aa = tryCreate(lotus::AAConfig::SeaDsa()))
+      return aa;
+    return tryCreate(lotus::AAConfig::SeaDsa_CI());
+  }
+  if (v.equals_insensitive("seadsa-ci")) {
+    return tryCreate(lotus::AAConfig::SeaDsa_CI());
+  }
+  if (v.equals_insensitive("sparrow") || v.equals_insensitive("andersen") ||
+      v.equals_insensitive("sparrow-aa")) {
+    if (auto aa = tryCreate(lotus::AAConfig::SparrowAA_NoCtx()))
+      return aa;
+    return tryCreate(lotus::AAConfig::SeaDsa_CI());
+  }
+  if (v.equals_insensitive("dyck") || v.equals_insensitive("dyckaa")) {
+    if (auto aa = tryCreate(lotus::AAConfig::DyckAA()))
+      return aa;
+    return tryCreate(lotus::AAConfig::SeaDsa_CI());
+  }
+  if (auto aa = tryCreate(lotus::AAConfig::SeaDsa()))
+    return aa;
+  return tryCreate(lotus::AAConfig::SeaDsa_CI());
+}
+
+} // namespace symabs_ai

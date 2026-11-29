@@ -18,6 +18,7 @@
 #include "Verification/SymAbsAI/Core/Foundation/Repr.h"
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
+#include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
 #include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
 
@@ -273,6 +274,37 @@ z3::expr InstructionSemantics::visit(llvm::Instruction &I) {
       // dispatch to individual visit* methods
       result = llvm::InstVisitor<InstructionSemantics, z3::expr>::visit(I);
     }
+  } else {
+    // Preserve non-aliasing scalar region slots on memory ops whose value sort
+    // is unsupported (e.g. vector loads/stores or disabled floating-point types).
+    const MemoryModel &mm(FunctionContext_.getMemoryModel());
+    if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+      auto vm_before =
+          ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+      auto vm_after =
+          ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+      result = mm.storeInst(vm_before.memory(), vm_after.memory(),
+                            mm.make_nullptr(), nullptr, *SI);
+    } else if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      auto vm_before =
+          ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+      auto vm_after =
+          ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+      result = mm.atomicRmwInst(vm_before.memory(), vm_after.memory(), *RMW);
+    } else if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      auto vm_before =
+          ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+      auto vm_after =
+          ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+      result =
+          mm.atomicCmpXchgInst(vm_before.memory(), vm_after.memory(), *CX);
+    } else if (const auto *CI = llvm::dyn_cast<llvm::CallInst>(&I)) {
+      auto vm_before =
+          ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+      auto vm_after =
+          ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+      result = mm.callInst(vm_before.memory(), vm_after.memory(), *CI);
+    }
   }
 
   if (InstructionAssumptions_)
@@ -325,6 +357,24 @@ z3::expr InstructionSemantics::visitBr(llvm::BranchInst &I) {
 }
 
 z3::expr InstructionSemantics::visitSwitch(llvm::SwitchInst &I) {
+  const std::set<Fragment::edge> &edges = Fragment_.edges();
+  bool hasAnyOutEdge = false;
+  for (auto case_it = I.case_begin(), end = I.case_end(); case_it != end;
+       ++case_it) {
+    if (edges.find({I.getParent(), case_it->getCaseSuccessor()}) !=
+        edges.end()) {
+      hasAnyOutEdge = true;
+      break;
+    }
+  }
+  if (!hasAnyOutEdge &&
+      edges.find({I.getParent(), I.getDefaultDest()}) != edges.end()) {
+    hasAnyOutEdge = true;
+  }
+  if (!hasAnyOutEdge) {
+    return Z3Context_->bool_val(true);
+  }
+
   z3::expr val = rValue(I.getCondition());
   z3::expr result = Z3Context_->bool_val(true);
   z3::expr not_default_cond = Z3Context_->bool_val(false);
@@ -332,40 +382,46 @@ z3::expr InstructionSemantics::visitSwitch(llvm::SwitchInst &I) {
   for (auto case_it = I.case_begin(), end = I.case_end(); case_it != end;
        ++case_it) {
     z3::expr cmp = rValue(case_it->getCaseValue());
-    z3::expr succ_edge = FunctionContext_.getEdgeVariable(
-        I.getParent(), case_it->getCaseSuccessor());
+    llvm::BasicBlock *succ = case_it->getCaseSuccessor();
+    z3::expr succ_edge =
+        (edges.find({I.getParent(), succ}) != edges.end())
+            ? FunctionContext_.getEdgeVariable(I.getParent(), succ)
+            : Z3Context_->bool_val(false);
 
     result = result && implies((val == cmp), succ_edge);
     not_default_cond = not_default_cond || (val == cmp);
   }
+  llvm::BasicBlock *defDest = I.getDefaultDest();
   z3::expr default_edge =
-      FunctionContext_.getEdgeVariable(I.getParent(), I.getDefaultDest());
+      (edges.find({I.getParent(), defDest}) != edges.end())
+          ? FunctionContext_.getEdgeVariable(I.getParent(), defDest)
+          : Z3Context_->bool_val(false);
   result = result && implies(!not_default_cond, default_edge);
 
   return result;
 }
 
 z3::expr InstructionSemantics::visitIndirectBr(llvm::IndirectBrInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitInvoke(llvm::InvokeInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitResume(llvm::ResumeInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
@@ -664,7 +720,8 @@ z3::expr InstructionSemantics::visitXor(llvm::BinaryOperator &I) {
 
 // Memory Access Instructions
 
-z3::expr InstructionSemantics::allocationFormula(z3::expr size) {
+z3::expr InstructionSemantics::allocationFormula(z3::expr size,
+                                                 bool mayFailNull) {
   const MemoryModel &mm(FunctionContext_.getMemoryModel());
 
   z3::expr out_var = lValue();
@@ -674,7 +731,14 @@ z3::expr InstructionSemantics::allocationFormula(z3::expr size) {
   auto vm_after =
       ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
 
-  return mm.allocate(vm_before.memory(), vm_after.memory(), out_var, size);
+  z3::expr allocOk =
+      mm.allocate(vm_before.memory(), vm_after.memory(), out_var, size);
+  if (!mayFailNull)
+    return allocOk;
+
+  z3::expr allocNull = (out_var == mm.make_nullptr()) &&
+                       mm.copy(vm_before.memory(), vm_after.memory());
+  return allocOk || allocNull;
 }
 
 z3::expr InstructionSemantics::visitAlloca(llvm::AllocaInst &I) {
@@ -701,7 +765,13 @@ z3::expr InstructionSemantics::visitAlloca(llvm::AllocaInst &I) {
   z3::expr num_obj = adjustBitwidth(rawNumObj, ptrBits);
   z3::expr size = num_obj * Z3Context_->bv_val(bytes, ptrBits);
 
-  return allocationFormula(size);
+  const MemoryModel &mm(FunctionContext_.getMemoryModel());
+  auto vm_before =
+      ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+  auto vm_after =
+      ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+  return mm.allocaInst(vm_before.memory(), vm_after.memory(), I, lValue(),
+                       size);
 }
 
 z3::expr InstructionSemantics::visitLoad(llvm::LoadInst &I) {
@@ -716,28 +786,27 @@ z3::expr InstructionSemantics::visitLoad(llvm::LoadInst &I) {
 
   const MemoryModel &mm(FunctionContext_.getMemoryModel());
   auto vm = ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
-  return mm.load(lValue(), vm.memory(), rValue(I.getOperand(0)));
+  return mm.loadInst(lValue(), vm.memory(), rValue(I.getOperand(0)), I);
 }
 
 z3::expr InstructionSemantics::visitStore(llvm::StoreInst &I) {
-  if (I.isVolatile() ||
-      !isRepresentableSortType(FunctionContext_,
-                               I.getValueOperand()->getType()) ||
-      !isRepresentableSortType(FunctionContext_,
-                               I.getPointerOperand()->getType())) {
-    // Result of a volatile store can be only read with volatile loads, and
-    // aggregate/unsupported types have no scalar SMT sort.
-    return Z3Context_->bool_val(true);
-  }
-
   const MemoryModel &mm(FunctionContext_.getMemoryModel());
   auto vm_before =
       ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
   auto vm_after =
       ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+  if (I.isVolatile() ||
+      !isRepresentableSortType(FunctionContext_,
+                               I.getValueOperand()->getType()) ||
+      !isRepresentableSortType(FunctionContext_,
+                               I.getPointerOperand()->getType())) {
+    return mm.storeInst(vm_before.memory(), vm_after.memory(),
+                        mm.make_nullptr(), nullptr, I);
+  }
+
   z3::expr val = rValue(I.getOperand(0));
   z3::expr addr = rValue(I.getOperand(1));
-  return mm.store(vm_before.memory(), vm_after.memory(), addr, val);
+  return mm.storeInst(vm_before.memory(), vm_after.memory(), addr, &val, I);
 }
 
 z3::expr InstructionSemantics::visitGetElementPtr(llvm::GetElementPtrInst &I) {
@@ -783,16 +852,17 @@ z3::expr InstructionSemantics::visitGetElementPtr(llvm::GetElementPtrInst &I) {
         return Z3Context_->bool_val(true);
       }
       int idx_bv = idx.get_sort().bv_size();
-      z3::expr offset =
-          idx * Z3Context_->bv_val((uint64_t)element_size, idx_bv);
-
+      z3::expr idx_ptr = idx;
       if (idx_bv < ptr_size) {
-        offset_expr = offset_expr + z3_ext::zext(ptr_size - idx_bv, offset);
+        // LLVM GEP non-struct indices are sign-extended to pointer width
+        // before scaling by element size.
+        idx_ptr = z3_ext::sext(ptr_size - idx_bv, idx);
       } else if (idx_bv > ptr_size) {
-        offset_expr = offset_expr + z3_ext::extract(ptr_size - 1, 0, offset);
-      } else {
-        offset_expr = offset_expr + offset;
+        idx_ptr = z3_ext::extract(ptr_size - 1, 0, idx);
       }
+      z3::expr offset =
+          idx_ptr * Z3Context_->bv_val((uint64_t)element_size, ptr_size);
+      offset_expr = offset_expr + offset;
     }
   }
 
@@ -801,27 +871,29 @@ z3::expr InstructionSemantics::visitGetElementPtr(llvm::GetElementPtrInst &I) {
 }
 
 z3::expr InstructionSemantics::visitFence(llvm::FenceInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitAtomicCmpXchg(llvm::AtomicCmpXchgInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
-  return Z3Context_->bool_val(true);
+  const MemoryModel &mm(FunctionContext_.getMemoryModel());
+  auto vm_before =
+      ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+  auto vm_after =
+      ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+  return mm.atomicCmpXchgInst(vm_before.memory(), vm_after.memory(), I);
 }
 
 z3::expr InstructionSemantics::visitAtomicRMW(llvm::AtomicRMWInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
-  return Z3Context_->bool_val(true);
+  const MemoryModel &mm(FunctionContext_.getMemoryModel());
+  auto vm_before =
+      ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+  auto vm_after =
+      ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+  return mm.atomicRmwInst(vm_before.memory(), vm_after.memory(), I);
 }
 
 // Conversion Instructions
@@ -851,50 +923,50 @@ z3::expr InstructionSemantics::visitSExt(llvm::SExtInst &I) {
 }
 
 z3::expr InstructionSemantics::visitFPToUI(llvm::FPToUIInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitFPToSI(llvm::FPToSIInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitUIToFP(llvm::UIToFPInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitSIToFP(llvm::SIToFPInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitFPTrunc(llvm::FPTruncInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitFPExt(llvm::FPExtInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
@@ -948,10 +1020,10 @@ z3::expr InstructionSemantics::visitBitCast(llvm::BitCastInst &I) {
 }
 
 z3::expr InstructionSemantics::visitAddrSpaceCast(llvm::AddrSpaceCastInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
@@ -1003,12 +1075,43 @@ z3::expr InstructionSemantics::visitPHI(llvm::PHINode &I) {
 }
 
 z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
-  auto *callee = I.getCalledFunction();
-  if (callee == nullptr)
-    return Z3Context_->bool_val(true);
+  auto *callee = llvm::dyn_cast_or_null<llvm::Function>(
+      I.getCalledOperand() ? I.getCalledOperand()->stripPointerCasts()
+                           : nullptr);
+  if (callee == nullptr) {
+    auto vm_before =
+        ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+    auto vm_after =
+        ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+    return FunctionContext_.getMemoryModel().callInst(
+        vm_before.memory(), vm_after.memory(), I);
+  }
 
   auto *tli = FunctionContext_.getModuleContext().getTargetLibraryInfo();
   const llvm::StringRef calleeName = callee->getName();
+  if (calleeName == "llvm.assume" || calleeName == "__VERIFIER_assume" ||
+      calleeName == "__CPROVER_assume") {
+    auto vm_before =
+        ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+    auto vm_after =
+        ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
+    z3::expr memPreserved = (vm_before.memory() == vm_after.memory());
+    if (I.arg_size() >= 1 && I.getArgOperand(0)->getType()->isIntegerTy()) {
+      const unsigned bw = I.getArgOperand(0)->getType()->getIntegerBitWidth();
+      if (bw >= 1 && bw <= 64) {
+        z3::expr cond = rValue(I.getArgOperand(0));
+        if (cond.is_bv())
+          return (cond != Z3Context_->bv_val(0, bw)) && memPreserved;
+      }
+    }
+    return memPreserved;
+  }
+  auto isGuaranteedNonNullAlloc = [&]() -> bool {
+    return I.hasRetAttr(llvm::Attribute::NonNull) ||
+           I.getRetDereferenceableBytes() > 0 ||
+           callee->hasRetAttribute(llvm::Attribute::NonNull) ||
+           callee->getAttributes().getRetDereferenceableBytes() > 0;
+  };
   if (calleeName == "malloc") {
     if (I.arg_size() < 1 || !I.getArgOperand(0)->getType()->isIntegerTy())
       return Z3Context_->bool_val(true);
@@ -1016,7 +1119,8 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
     if (!rawSize.is_bv())
       return Z3Context_->bool_val(true);
     return allocationFormula(
-        adjustBitwidth(rawSize, FunctionContext_.getPointerSize()));
+        adjustBitwidth(rawSize, FunctionContext_.getPointerSize()),
+        !isGuaranteedNonNullAlloc());
   }
   if (calleeName == "realloc") {
     // realloc(void *ptr, size_t size): operand 1 is the new allocation size.
@@ -1026,7 +1130,8 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
     if (!rawSize.is_bv())
       return Z3Context_->bool_val(true);
     return allocationFormula(
-        adjustBitwidth(rawSize, FunctionContext_.getPointerSize()));
+        adjustBitwidth(rawSize, FunctionContext_.getPointerSize()),
+        !isGuaranteedNonNullAlloc());
   }
   if (calleeName == "calloc") {
     if (I.arg_size() < 2 || !I.getArgOperand(0)->getType()->isIntegerTy() ||
@@ -1041,7 +1146,7 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
     z3::expr count = adjustBitwidth(rawCount, ptrBits);
     z3::expr elem = adjustBitwidth(rawElem, ptrBits);
     return implies(z3_ext::mul_nof(count, elem, false),
-                   allocationFormula(count * elem));
+                   allocationFormula(count * elem, !isGuaranteedNonNullAlloc()));
   }
   if (llvm::isFreeCall(&I, tli)) {
     if (I.arg_size() < 1 || !I.getArgOperand(0)->getType()->isPointerTy())
@@ -1059,6 +1164,23 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
   }
 
   auto &mctx = FunctionContext_.getModuleContext();
+  if (callee->isDeclaration()) {
+    if (const HeapRegionOracle *oracle = mctx.getHeapRegionOracle()) {
+      const CallModRefEffect eff = oracle->resolveModRef(I);
+      if (eff.returnsFreshAllocation && !eff.modifiesUnknownMemory &&
+          eff.modifiedRegions.empty() && I.getType()->isPointerTy()) {
+        const unsigned ptrBits =
+            static_cast<unsigned>(FunctionContext_.getPointerSize());
+        const std::string szName =
+            "__ALLOC_SZ_" +
+            std::to_string(reinterpret_cast<std::uintptr_t>(&I));
+        z3::expr sz = eff.freshAllocSizeBytes
+                          ? Z3Context_->bv_val(*eff.freshAllocSizeBytes, ptrBits)
+                          : Z3Context_->bv_const(szName.c_str(), ptrBits);
+        return allocationFormula(sz, !isGuaranteedNonNullAlloc());
+      }
+    }
+  }
   z3::expr raw_expr = mctx.formulaFor(callee);
   z3::expr_vector src(*Z3Context_), dst(*Z3Context_);
   const std::string callTag =
@@ -1086,8 +1208,7 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
     const std::string formalName = formal_itr->getName().str();
     if (isRepresentableSortType(FunctionContext_, (*actual_itr)->getType())) {
       auto actual_rval = rValue(*actual_itr);
-      if (Z3_get_sort(*Z3Context_, actual_rval.get_sort()) ==
-          Z3_get_sort(*Z3Context_, formalSort)) {
+      if (z3::eq(actual_rval.get_sort(), formalSort)) {
         src.push_back(Z3Context_->constant(formalName.c_str(), formalSort));
         dst.push_back(actual_rval);
         continue;
@@ -1105,8 +1226,7 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
     if (!I.getType()->isVoidTy() &&
         isRepresentableSortType(FunctionContext_, I.getType())) {
       z3::expr out_var = lValue();
-      if (Z3_get_sort(*Z3Context_, out_var.get_sort()) ==
-          Z3_get_sort(*Z3Context_, retSort)) {
+      if (z3::eq(out_var.get_sort(), retSort)) {
         src.push_back(Z3Context_->constant(mctx.getReturnSymbol(), retSort));
         dst.push_back(out_var);
       } else {
@@ -1123,14 +1243,17 @@ z3::expr InstructionSemantics::visitCall(llvm::CallInst &I) {
 
   z3::expr result = raw_expr.substitute(src, dst);
 
-  // if llvm knows that a function does not write to memory, make use of this
+  // Preserve memory when readonly, otherwise delegate to MemoryModel ModRef.
+  auto vm_before =
+      ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
+  auto vm_after =
+      ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
   if (callee->onlyReadsMemory() || callee->doesNotAccessMemory() ||
       I.getMetadata("symbolic_abstraction")) {
-    auto vm_before =
-        ValueMapping::before(FunctionContext_, Fragment_, Instruction_);
-    auto vm_after =
-        ValueMapping::after(FunctionContext_, Fragment_, Instruction_);
     result = result && (vm_before.memory() == vm_after.memory());
+  } else {
+    result = result && FunctionContext_.getMemoryModel().callInst(
+                           vm_before.memory(), vm_after.memory(), I);
   }
 
   return result;
@@ -1154,10 +1277,10 @@ z3::expr InstructionSemantics::visitSelect(llvm::SelectInst &I) {
 // visitUserOp1 and visitUserOp2 are now defined inline in the header file
 
 z3::expr InstructionSemantics::visitVAArg(llvm::VAArgInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
@@ -1165,104 +1288,104 @@ z3::expr InstructionSemantics::visitVAArg(llvm::VAArgInst &I) {
 
 z3::expr
 InstructionSemantics::visitExtractElement(llvm::ExtractElementInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitInsertElement(llvm::InsertElementInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitShuffleVector(llvm::ShuffleVectorInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 // Aggregate Instructions
 
 z3::expr InstructionSemantics::visitExtractValue(llvm::ExtractValueInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitInsertValue(llvm::InsertValueInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 // Landing Pad Instruction
 
 z3::expr InstructionSemantics::visitLandingPad(llvm::LandingPadInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 // LLVM 12/14 support cleanup and catch instructions
 z3::expr
 InstructionSemantics::visitCleanupReturnInst(llvm::CleanupReturnInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitCatchReturnInst(llvm::CatchReturnInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitCatchSwitchInst(llvm::CatchSwitchInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitFuncletPadInst(llvm::FuncletPadInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitCleanupPadInst(llvm::CleanupPadInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 
 z3::expr InstructionSemantics::visitCatchPadInst(llvm::CatchPadInst &I) {
-  // TODO Implement this.
-  std::cerr << "Skipping instruction '"
-            << llvm::Instruction::getOpcodeName(I.getOpcode())
-            << "'. Not yet implemented." << '\n';
+  if (VerboseEnable)
+    vout << "Skipping instruction '"
+         << llvm::Instruction::getOpcodeName(I.getOpcode())
+         << "'. Not yet implemented.\n";
   return Z3Context_->bool_val(true);
 }
 

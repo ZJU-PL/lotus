@@ -12,6 +12,15 @@
 
 #include <z3++.h>
 
+namespace llvm {
+class AllocaInst;
+class AtomicCmpXchgInst;
+class AtomicRMWInst;
+class CallBase;
+class LoadInst;
+class StoreInst;
+} // namespace llvm
+
 namespace symabs_ai {
 /** @brief Abstract base class for memory models that translate LLVM memory ops to SMT. */
 class MemoryModel {
@@ -28,6 +37,20 @@ public:
   virtual z3::expr load(z3::expr result, z3::expr mem, z3::expr addr) const = 0;
   virtual z3::expr store(z3::expr pre, z3::expr post, z3::expr addr,
                          z3::expr val) const = 0;
+  virtual z3::expr loadInst(z3::expr result, z3::expr mem, z3::expr addr,
+                            const llvm::LoadInst &LI) const;
+  virtual z3::expr storeInst(z3::expr pre, z3::expr post, z3::expr addr,
+                             const z3::expr *val,
+                             const llvm::StoreInst &SI) const;
+  virtual z3::expr allocaInst(z3::expr pre, z3::expr post,
+                              const llvm::AllocaInst &AI, z3::expr result,
+                              z3::expr size) const;
+  virtual z3::expr atomicRmwInst(z3::expr pre, z3::expr post,
+                                 const llvm::AtomicRMWInst &RMW) const;
+  virtual z3::expr atomicCmpXchgInst(z3::expr pre, z3::expr post,
+                                     const llvm::AtomicCmpXchgInst &CX) const;
+  virtual z3::expr callInst(z3::expr pre, z3::expr post,
+                            const llvm::CallBase &CB) const;
   virtual z3::expr copy(z3::expr mem_pre, z3::expr mem_post) const = 0;
   virtual z3::sort sort() const = 0;
   virtual ~MemoryModel() {}
@@ -53,16 +76,24 @@ namespace memory {
 class BlockModel : public MemoryModel {
 private:
   z3::sort Sort_;
-  z3::sort PtrSort_;
-  z3::sort BlockIdSort_;
-
   z3::func_decl MkMem_;
   z3::func_decl GetNextAlloc_;
   z3::func_decl GetMap_;
 
+protected:
+  z3::sort PtrSort_;
+  z3::sort BlockIdSort_;
+
   z3::func_decl MkPtr_;
   z3::func_decl GetIdx_;
   z3::func_decl GetBlock_;
+  z3::func_decl BaseAddr_;
+  z3::func_decl IntToPtrBlk_;
+
+  virtual z3::expr nextAllocOf(z3::expr mem) const {
+    return GetNextAlloc_(mem);
+  }
+  virtual z3::expr sizeMapOf(z3::expr mem) const { return GetMap_(mem); }
 
 public:
   explicit BlockModel(const FunctionContext &fctx);
@@ -133,6 +164,65 @@ public:
    * Initialize the memory model.
    */
   virtual z3::expr init_memory(z3::expr mm) const override;
+};
+
+/**
+ * Partitioned region memory model inheriting BlockModel object allocation &
+ * bounds tracking, extended with module-wide concrete integer-keyed scalar
+ * slot arrays (r_int_slots, r_ptr_slots) driven by HeapRegionOracle.
+ */
+class RegionModel final : public BlockModel {
+private:
+  z3::sort RMemSort_;
+  z3::func_decl MkRMem_;
+  z3::func_decl RGetNextAlloc_;
+  z3::func_decl RGetMap_;
+  z3::func_decl RGetIntSlots_;
+  z3::func_decl RGetPtrSlots_;
+
+  z3::expr havocMatchingSlots(z3::expr pre, z3::expr post, z3::expr nextAlloc,
+                              z3::expr sizeMap,
+                              const std::vector<RegionKey> &targets) const;
+  z3::expr preserveConfinedOnUnknown(z3::expr pre, z3::expr post,
+                                     bool preserveBlockMap,
+                                     bool useStrictlyLocalOnly) const;
+
+protected:
+  z3::expr nextAllocOf(z3::expr mem) const override {
+    return RGetNextAlloc_(mem);
+  }
+  z3::expr sizeMapOf(z3::expr mem) const override { return RGetMap_(mem); }
+
+public:
+  explicit RegionModel(const FunctionContext &fctx);
+
+  z3::sort sort() const override { return RMemSort_; }
+
+  z3::expr allocate(z3::expr mem_before, z3::expr mem_after, z3::expr result,
+                    z3::expr size) const override;
+  z3::expr deallocate(z3::expr mem_before, z3::expr mem_after,
+                      z3::expr ptr) const override;
+  z3::expr init_memory(z3::expr mm) const override;
+
+  z3::expr loadInst(z3::expr result, z3::expr mem, z3::expr addr,
+                    const llvm::LoadInst &LI) const override;
+  z3::expr storeInst(z3::expr pre, z3::expr post, z3::expr addr,
+                     const z3::expr *val,
+                     const llvm::StoreInst &SI) const override;
+  z3::expr allocaInst(z3::expr pre, z3::expr post, const llvm::AllocaInst &AI,
+                      z3::expr result, z3::expr size) const override;
+  z3::expr atomicRmwInst(z3::expr pre, z3::expr post,
+                         const llvm::AtomicRMWInst &RMW) const override;
+  z3::expr atomicCmpXchgInst(z3::expr pre, z3::expr post,
+                             const llvm::AtomicCmpXchgInst &CX) const override;
+  z3::expr callInst(z3::expr pre, z3::expr post,
+                    const llvm::CallBase &CB) const override;
+
+  z3::expr slotIntExpr(z3::expr mem, uint32_t slotId, unsigned bits) const;
+  z3::expr slotPtrExpr(z3::expr mem, uint32_t slotId) const;
+
+  /// Seed program-entry initializers (including non-const globals when safe).
+  z3::expr entryInitMemory(z3::expr mem) const;
 };
 
 class NoMemory : public MemoryModel {

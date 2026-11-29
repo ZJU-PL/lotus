@@ -120,7 +120,9 @@ z3::expr ValueMapping::memory() const {
       // anything).
       if (llvm::isa<llvm::StoreInst>(inst) ||
           llvm::isa<llvm::AllocaInst>(inst) ||
-          llvm::isa<llvm::CallInst>(inst)) {
+          llvm::isa<llvm::CallInst>(inst) ||
+          llvm::isa<llvm::AtomicRMWInst>(inst) ||
+          llvm::isa<llvm::AtomicCmpXchgInst>(inst)) {
         ++mem_ops;
       }
     }

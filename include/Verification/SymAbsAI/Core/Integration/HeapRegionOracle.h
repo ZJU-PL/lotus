@@ -1,0 +1,245 @@
+//===-- HeapRegionOracle.h - Unified pointer/heap region oracle -----------===//
+//
+// Bridges Lotus pointer analyses (preferring SeaDsa + AliasSpecManager, with
+// sound fallbacks for SparrowAA / DyckAA / TPA / AA-off) to a uniform
+// partition-based region memory, ModRef, global initializer, bounds, and
+// indirect-call oracle for both Sifa native domains and SymAbsAI.
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
+
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+#include <llvm/ADT/APInt.h>
+#include <llvm/ADT/StringRef.h>
+#include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Function.h>
+#include <llvm/IR/GlobalVariable.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+
+namespace llvm {
+class CallBase;
+class Constant;
+class Type;
+class Value;
+} // namespace llvm
+
+namespace lotus {
+class AliasAnalysisWrapper;
+namespace alias {
+class AliasSpecManager;
+} // namespace alias
+} // namespace lotus
+
+namespace seadsa {
+class GlobalAnalysis;
+class Node;
+} // namespace seadsa
+
+namespace symabs_ai {
+
+enum class AccessResolutionKind {
+  ExactTargets,
+  NullOnly,
+  Unknown,
+};
+
+struct ResolvedAccess {
+  AccessResolutionKind kind = AccessResolutionKind::Unknown;
+  std::vector<RegionKey> targets;
+
+  bool canStrongUpdate() const {
+    return kind == AccessResolutionKind::ExactTargets && targets.size() == 1 &&
+           targets.front().isSingletonScalar();
+  }
+};
+
+struct CallModRefEffect {
+  bool modifiesUnknownMemory = true;
+  bool modifiesEscapedOrGlobals = false;
+  bool returnsFreshAllocation = false;
+  bool returnsZeroInitialized = false;
+  std::optional<uint64_t> freshAllocSizeBytes;
+  std::vector<RegionKey> modifiedRegions;
+};
+
+struct ResolvedCallTargets {
+  bool isClosed = false;
+  std::vector<const llvm::Function *> targets;
+};
+
+struct PointerObjectFacts {
+  bool mayBeNull = true;
+  bool knownValidObject = false;
+  std::optional<uint64_t> minRemainingBytes;
+  std::optional<uint64_t> exactRemainingBytes;
+};
+
+struct ConstantScalarInit {
+  enum class Kind { Integer, Pointer, NullPointer };
+  Kind kind = Kind::Integer;
+  llvm::APInt intVal;
+  const llvm::Value *ptrTarget = nullptr;
+};
+
+struct RegionMeta {
+  uint32_t regionId = 0;
+  const llvm::Value *canonicalAlloc = nullptr;
+  const llvm::Function *owningFunction = nullptr;
+  bool isStackConfined = false; // Cannot be aliased externally/globals/inttoptr
+  bool isStrictlyLocal = false; // Direct load/store/gep only inside owningFn (never escapes to callees)
+  bool isGlobal = false;
+  bool isHeap = false;
+};
+
+class HeapRegionOracle {
+public:
+  HeapRegionOracle(const llvm::Module &M,
+                   lotus::AliasAnalysisWrapper *AA = nullptr);
+  ~HeapRegionOracle();
+
+  HeapRegionOracle(const HeapRegionOracle &) = delete;
+  HeapRegionOracle &operator=(const HeapRegionOracle &) = delete;
+
+  const llvm::Module &getModule() const { return module_; }
+  const llvm::DataLayout &getDataLayout() const { return dl_; }
+  lotus::AliasAnalysisWrapper *getAliasAnalysis() const { return aa_; }
+  bool hasSeaDsa() const { return seadsa_ != nullptr; }
+
+  /// Resolve memory access target(s) for \p ptr inside \p F.
+  ResolvedAccess resolveAccess(const llvm::Function &F,
+                               const llvm::Instruction *ctxInst,
+                               const llvm::Value *ptr, uint64_t accessBytes,
+                               const llvm::Type *accessType = nullptr) const;
+
+  /// Resolve which regions are modified by call \p CB inside its parent fn.
+  CallModRefEffect resolveModRef(const llvm::CallBase &CB) const;
+
+  /// Resolve possible indirect call targets for \p CB.
+  ResolvedCallTargets resolveCallTargets(const llvm::CallBase &CB) const;
+
+  /// Extract constant global initializer at byte offset (only if GV isConstant).
+  std::optional<ConstantScalarInit>
+  lookupConstantGlobalValue(const llvm::GlobalVariable *GV, int64_t byteOffset,
+                            uint64_t readBytes,
+                            const llvm::Type *expectedType = nullptr) const;
+
+  /// Extract global initializer valid at program entry (e.g. main entry).
+  std::optional<ConstantScalarInit>
+  lookupEntryGlobalValue(const llvm::GlobalVariable *GV, int64_t byteOffset,
+                         uint64_t readBytes,
+                         const llvm::Type *expectedType = nullptr) const;
+
+  /// Look up constant initializer for a RegionKey backed by a GlobalVariable.
+  std::optional<ConstantScalarInit>
+  lookupGlobalInitForRegion(const RegionKey &key, bool atProgramEntry,
+                            const llvm::Type *expectedType = nullptr) const;
+
+  /// Resolve non-null and remaining-object-size bounds for \p ptr.
+  PointerObjectFacts getPointerObjectFacts(const llvm::Function &F,
+                                           const llvm::Value *ptr) const;
+
+  /// Metadata for a previously allocated RegionId (or nullptr if unknown).
+  const RegionMeta *getRegionMeta(uint32_t regionId) const;
+
+  /// True iff \p regionId is stack-confined to \p F and cannot be aliased by
+  /// external calls or inttoptr/escaped pointers.
+  bool isStackConfinedTo(uint32_t regionId, const llvm::Function &F) const;
+
+  /// True iff \p regionId is a direct-only stack alloca owned by \p F whose
+  /// address never escapes even to defined callees or memory stores.
+  bool isStrictlyLocalTo(uint32_t regionId, const llvm::Function &F) const;
+
+  /// True iff \p regionId is a local stack alloca owned by \p F (used on call return).
+  bool isLocalAllocaOf(uint32_t regionId, const llvm::Function &F) const;
+
+  struct ScalarRegionCandidate {
+    RegionKey key;
+    llvm::Type *valueType = nullptr;
+    bool isPointer = false;
+    unsigned intBits = 0;
+  };
+
+  struct EntryGlobalSlotInit {
+    RegionKey key;
+    ConstantScalarInit value;
+    llvm::Type *valueType = nullptr;
+    bool isPointer = false;
+    unsigned intBits = 0;
+  };
+
+  bool hasGlobalCtors() const { return hasGlobalCtors_; }
+
+  /// Canonical direct scalar/global/entry-alloca regions touched by \p F with
+  /// uniform scalar type (capped to \p maxRegions for SymAbsAI scalability).
+  std::vector<ScalarRegionCandidate>
+  collectFunctionScalarCandidates(const llvm::Function &F,
+                                  std::size_t maxRegions = 24) const;
+
+  /// Collect non-const global scalar initializers valid at \p entryFn entry
+  /// (only when \p entryFn is 'main' and no global ctors exist).
+  std::vector<EntryGlobalSlotInit>
+  collectEntryGlobalInitializers(const llvm::Function &entryFn,
+                                 std::size_t maxSlots = 64) const;
+
+  /// Canonical direct scalar/global/entry-alloca regions touched by \p F (capped
+  /// to \p maxRegions for SymAbsAI partitioned model scalability).
+  std::vector<RegionKey>
+  collectFunctionScalarRegions(const llvm::Function &F,
+                               std::size_t maxRegions = 32) const;
+
+private:
+  const llvm::Module &module_;
+  const llvm::DataLayout &dl_;
+  lotus::AliasAnalysisWrapper *aa_ = nullptr;
+  const seadsa::GlobalAnalysis *seadsa_ = nullptr;
+  std::unique_ptr<lotus::alias::AliasSpecManager> ownedSpecs_;
+  const lotus::alias::AliasSpecManager *specs_ = nullptr;
+  bool hasGlobalCtors_ = false;
+  std::unordered_set<const llvm::Function *> recursiveFunctions_;
+  std::unordered_map<const llvm::BasicBlock *, bool> loopBlocks_;
+
+  mutable uint32_t nextRegionId_ = 1;
+  mutable std::unordered_map<const llvm::Value *, uint32_t> valRegionIds_;
+  mutable std::unordered_map<const seadsa::Node *, uint32_t> nodeRegionIds_;
+  mutable std::unordered_map<uint32_t, RegionMeta> regionMeta_;
+  mutable std::unordered_map<const llvm::Function *,
+                             std::vector<const llvm::Value *>>
+      fallbackFuncRegions_;
+
+  void precomputeCallGraphCycles();
+  bool isBlockInLoop(const llvm::BasicBlock *bb) const;
+  bool isFunctionRecursive(const llvm::Function *F) const;
+
+  uint32_t getOrCreateValueRegion(const llvm::Value *val,
+                                  const llvm::Function *owningFn,
+                                  bool stackConfined) const;
+  uint32_t getOrCreateNodeRegion(const seadsa::Node *node,
+                                 const llvm::Function *owningFn,
+                                 const llvm::Value *canonicalAlloc,
+                                 bool stackConfined) const;
+
+  const std::vector<const llvm::Value *> &
+  getFallbackCandidateObjects(const llvm::Function &F) const;
+
+  std::optional<ConstantScalarInit>
+  extractConstantAt(const llvm::GlobalVariable *GV, int64_t byteOffset,
+                    uint64_t readBytes, const llvm::Type *expectedType) const;
+};
+
+/// Build a heap/pointer alias analysis backend for verification tools
+/// ("seadsa", "seadsa-ci", "sparrow", "dyck", or "off"/"none"). Falls back
+/// cleanly to SeaDsa_CI or nullptr on backend failure/unsupported IR.
+std::shared_ptr<lotus::AliasAnalysisWrapper>
+createVerificationAliasAnalysis(llvm::Module &M, llvm::StringRef variant);
+
+} // namespace symabs_ai

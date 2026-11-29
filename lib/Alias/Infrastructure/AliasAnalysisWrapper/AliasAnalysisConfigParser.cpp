@@ -246,8 +246,12 @@ AAConfig lotus::parseAAConfigFromString(const std::string &str,
   if (lower == "cfl-steens" || lower == "cflsteens") {
     return AAConfig::CFLSteens();
   }
-  if (lower == "seadsa") {
-    return AAConfig::SeaDsa();
+  if (lower == "seadsa" || lower == "sea-dsa" || lower == "seadsa-cs" ||
+      lower == "sea-dsa-cs") {
+    return AAConfig::SeaDsa_CS();
+  }
+  if (lower == "seadsa-ci" || lower == "sea-dsa-ci") {
+    return AAConfig::SeaDsa_CI();
   }
   if (lower == "allocaa" || lower == "alloc") {
     return AAConfig::AllocAA();

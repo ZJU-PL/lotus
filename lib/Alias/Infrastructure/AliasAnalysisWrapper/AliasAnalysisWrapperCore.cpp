@@ -10,6 +10,8 @@
  */
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Alias/Infrastructure/Spec/AliasSpecManager.h"
+#include "SeaDsaState.h"
 
 #if LOTUS_AA_WRAPPER_ENABLE_DDA
 #include "Alias/DemandDriven/DDA/FlowDDA.h"
@@ -33,6 +35,7 @@
 
 #include <llvm/Analysis/CFLAndersAliasAnalysis.h>
 #include <llvm/Analysis/CFLSteensAliasAnalysis.h>
+#include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
 #include <llvm/IR/LegacyPassManager.h>
 #include <llvm/Support/FileSystem.h>
@@ -143,6 +146,11 @@ AliasAnalysisWrapper::~AliasAnalysisWrapper() = default;
 void AliasAnalysisWrapper::initialize() {
   if (!_module)
     return;
+
+  if (!_spec_manager) {
+    _spec_manager = std::make_unique<alias::AliasSpecManager>();
+    _spec_manager->initialize(*_module);
+  }
 
   auto initAA = [this](auto fn, const char *name) -> bool {
     try {
@@ -343,7 +351,67 @@ void AliasAnalysisWrapper::initialize() {
     break;
   }
 
-  case AAConfig::Implementation::SeaDsa:
+  case AAConfig::Implementation::SeaDsa: {
+    _initialized = initAA(
+        [this] {
+          if (!_tli) {
+            _tli = std::make_unique<llvm::TargetLibraryInfoWrapperPass>(
+                Triple(_module->getTargetTriple()));
+          }
+          auto state = std::make_unique<SeaDsaState>();
+          state->allocInfo = std::make_unique<LotusAllocWrapInfo>(_tli.get());
+          state->allocInfo->initialize(*_module, nullptr);
+          if (_spec_manager) {
+            for (const Function &F : *_module) {
+              if (!F.isDeclaration())
+                continue;
+              auto cats = _spec_manager->getCategories(&F);
+              if (cats.count(alias::FunctionCategory::Allocator) &&
+                  !cats.count(alias::FunctionCategory::Reallocator) &&
+                  F.getReturnType()->isPointerTy()) {
+                auto info = _spec_manager->getAllocatorInfo(&F);
+                if (!info || info->returnsPointer)
+                  state->allocInfo->addFreshAllocatorName(F.getName());
+              }
+              if (cats.count(alias::FunctionCategory::Deallocator))
+                state->allocInfo->addDeallocatorName(F.getName());
+            }
+          }
+          state->dsaLibFuncInfo = std::make_unique<seadsa::DsaLibFuncInfo>();
+          state->dsaLibFuncInfo->initialize(*_module);
+          state->globalCG = std::make_unique<llvm::CallGraph>(*_module);
+          state->completeCGInput = std::make_unique<llvm::CallGraph>(*_module);
+          state->completeCG =
+              std::make_unique<seadsa::CompleteCallGraphAnalysis>(
+                  _module->getDataLayout(), *_tli, *state->allocInfo,
+                  *state->dsaLibFuncInfo, *state->completeCGInput,
+                  /*noescape=*/true);
+          state->completeCG->runOnModule(*_module);
+          state->setFactory = std::make_unique<seadsa::Graph::SetFactory>();
+          const bool wantCS =
+              (_config.ctxSens != AAConfig::ContextSensitivity::None);
+          if (wantCS) {
+            state->globalAnalysis =
+                std::make_unique<seadsa::ContextSensitiveGlobalAnalysis>(
+                    _module->getDataLayout(), *_tli, *state->allocInfo,
+                    *state->dsaLibFuncInfo, *state->globalCG,
+                    *state->setFactory, /*storeSummaryGraphs=*/true);
+            state->isContextSensitive = true;
+          } else {
+            state->globalAnalysis =
+                std::make_unique<seadsa::ContextInsensitiveGlobalAnalysis>(
+                    _module->getDataLayout(), *_tli, *state->allocInfo,
+                    *state->dsaLibFuncInfo, *state->globalCG,
+                    *state->setFactory, /*useFlatMemory=*/false);
+            state->isContextSensitive = false;
+          }
+          state->globalAnalysis->runOnModule(*_module);
+          _seadsa_state = std::move(state);
+        },
+        _config.getName().c_str());
+    break;
+  }
+
   case AAConfig::Implementation::AllocAA:
   case AAConfig::Implementation::BasicAA:
   case AAConfig::Implementation::TBAA:
@@ -446,7 +514,10 @@ std::string AAConfig::getName() const {
     break;
 
   case Implementation::SeaDsa:
-    oss << "SeaDsa";
+    if (ctxSens != ContextSensitivity::None)
+      oss << "SeaDsa(CS)";
+    else
+      oss << "SeaDsa(CI)";
     break;
 
   case Implementation::AllocAA:
@@ -492,4 +563,37 @@ std::string AAConfig::getName() const {
   }
 
   return oss.str();
+}
+
+const seadsa::GlobalAnalysis *
+AliasAnalysisWrapper::getSeaDsaGlobalAnalysis() const {
+  return _seadsa_state ? _seadsa_state->globalAnalysis.get() : nullptr;
+}
+
+seadsa::GlobalAnalysis *AliasAnalysisWrapper::getSeaDsaGlobalAnalysis() {
+  return _seadsa_state ? _seadsa_state->globalAnalysis.get() : nullptr;
+}
+
+const seadsa::AllocWrapInfo *
+AliasAnalysisWrapper::getSeaDsaAllocWrapInfo() const {
+  return _seadsa_state ? _seadsa_state->allocInfo.get() : nullptr;
+}
+
+seadsa::CompleteCallGraphAnalysis *
+AliasAnalysisWrapper::getSeaDsaCompleteCallGraph() const {
+  return _seadsa_state ? _seadsa_state->completeCG.get() : nullptr;
+}
+
+const lotus::alias::AliasSpecManager *
+AliasAnalysisWrapper::getSpecManager() const {
+  if (!_spec_manager && _module) {
+    _spec_manager = std::make_unique<alias::AliasSpecManager>();
+    _spec_manager->initialize(*_module);
+  }
+  return _spec_manager.get();
+}
+
+const llvm::TargetLibraryInfoWrapperPass *
+AliasAnalysisWrapper::getTargetLibraryInfo() const {
+  return _tli.get();
 }

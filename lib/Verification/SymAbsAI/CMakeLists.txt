@@ -25,6 +25,7 @@ set(SYMABS_AI_SOURCES
     Core/Foundation/MemoryModel.cpp
     Core/Foundation/FloatingPointModel.cpp
     Core/Integration/FunctionContext.cpp
+    Core/Integration/HeapRegionOracle.cpp
     Core/Integration/ModuleContext.cpp
     Core/Foundation/RepresentedValue.cpp
     Core/Foundation/ValueMapping.cpp
@@ -47,6 +48,7 @@ set(SYMABS_AI_SOURCES
     Domains/Intervals.cpp
     Domains/MemRange.cpp
     Domains/MemRegions.cpp
+    Domains/RegionValues.cpp
     Domains/Boolean.cpp
     Domains/Congruence.cpp
     Domains/Zones.cpp
@@ -57,9 +59,10 @@ add_library(SymAbsAIAnalysis STATIC ${SYMABS_AI_SOURCES})
 
 # Link LLVM libraries
 llvm_map_components_to_libnames(symabs_ai_llvm_libs
-    asmparser bitreader bitwriter scalaropts transformutils)
+    analysis asmparser bitreader bitwriter scalaropts transformutils)
 
 target_link_libraries(SymAbsAIAnalysis PUBLIC
+    CanaryAliasAnalysisWrapper
     ${Z3_LIBRARIES}
     ${symabs_ai_llvm_libs}
 )

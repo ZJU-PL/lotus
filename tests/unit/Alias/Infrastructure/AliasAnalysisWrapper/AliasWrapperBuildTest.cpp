@@ -32,16 +32,81 @@ protected:
 };
 
 TEST_F(AliasWrapperBuildTest, CoreBackendsRemainAvailable) {
-  for (auto implementation : {lotus::AAConfig::Implementation::SparrowAA,
-                              lotus::AAConfig::Implementation::DyckAA,
-                              lotus::AAConfig::Implementation::Combined}) {
-    lotus::AAConfig config;
-    config.impl = implementation;
+  for (auto config : {lotus::AAConfig::SparrowAA_NoCtx(),
+                      lotus::AAConfig::DyckAA(),
+                      lotus::AAConfig::Combined(),
+                      lotus::AAConfig::SeaDsa_CI(),
+                      lotus::AAConfig::SeaDsa_CS()}) {
     lotus::AliasAnalysisWrapper wrapper(*module, config);
-    ASSERT_TRUE(wrapper.isInitialized());
+    ASSERT_TRUE(wrapper.isInitialized()) << config.getName();
     EXPECT_EQ(wrapper.query(first, first), llvm::AliasResult::MustAlias);
     EXPECT_EQ(wrapper.query(first, second), llvm::AliasResult::NoAlias);
   }
+}
+
+TEST_F(AliasWrapperBuildTest, SeaDsaSupportsFieldDisjointnessAndCallbacks) {
+  llvm::SMDiagnostic error;
+  auto ir = llvm::parseAssemblyString(R"(
+    %struct.Pair = type { i32, i32 }
+    define i32 @add(i32 %x) {
+      %r = add i32 %x, 1
+      ret i32 %r
+    }
+    define i32 @sub(i32 %x) {
+      %r = sub i32 %x, 1
+      ret i32 %r
+    }
+    define i32 @dispatch(i32 (i32)* %fp, i32 %x) {
+      %r = call i32 %fp(i32 %x)
+      ret i32 %r
+    }
+    define i32 @main() {
+      %s = alloca %struct.Pair
+      %f0 = getelementptr inbounds %struct.Pair, %struct.Pair* %s, i32 0, i32 0
+      %f1 = getelementptr inbounds %struct.Pair, %struct.Pair* %s, i32 0, i32 1
+      store i32 1, i32* %f0
+      store i32 2, i32* %f1
+      %r = call i32 @dispatch(i32 (i32)* @add, i32 3)
+      ret i32 %r
+    }
+  )", error, context);
+  ASSERT_NE(ir, nullptr);
+
+  lotus::AliasAnalysisWrapper wrapper(*ir, lotus::AAConfig::SeaDsa_CS());
+  ASSERT_TRUE(wrapper.isInitialized());
+  ASSERT_NE(wrapper.getSeaDsaGlobalAnalysis(), nullptr);
+  ASSERT_NE(wrapper.getSpecManager(), nullptr);
+
+  llvm::Function *mainFn = ir->getFunction("main");
+  llvm::Instruction *f0 = nullptr;
+  llvm::Instruction *f1 = nullptr;
+  for (auto &I : mainFn->getEntryBlock()) {
+    if (I.getName() == "f0")
+      f0 = &I;
+    else if (I.getName() == "f1")
+      f1 = &I;
+  }
+  ASSERT_NE(f0, nullptr);
+  ASSERT_NE(f1, nullptr);
+  EXPECT_EQ(wrapper.query(f0, f1), llvm::AliasResult::NoAlias);
+
+  llvm::Function *dispFn = ir->getFunction("dispatch");
+  llvm::CallBase *indCall = nullptr;
+  for (auto &I : dispFn->getEntryBlock()) {
+    if (auto *CB = llvm::dyn_cast<llvm::CallBase>(&I))
+      indCall = CB;
+  }
+  ASSERT_NE(indCall, nullptr);
+  std::vector<const llvm::Function *> targets;
+  wrapper.getIndirectCallTargets(indCall, targets);
+  EXPECT_EQ(targets.size(), 1u);
+  EXPECT_EQ(targets.front(), ir->getFunction("add"));
+
+  const auto fallback = lotus::AAConfig::DyckAA();
+  EXPECT_EQ(lotus::parseAAConfigFromString("seadsa", fallback),
+            lotus::AAConfig::SeaDsa_CS());
+  EXPECT_EQ(lotus::parseAAConfigFromString("seadsa-ci", fallback),
+            lotus::AAConfig::SeaDsa_CI());
 }
 
 TEST_F(AliasWrapperBuildTest, DisabledBackendsFailConservatively) {

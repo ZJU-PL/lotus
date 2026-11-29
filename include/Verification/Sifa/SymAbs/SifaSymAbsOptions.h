@@ -67,6 +67,13 @@ struct SifaSymAbsOptions {
   /// UnilateralAnalyzer LRU cache (0 disables caching).
   int transfCacheSize = 16;
 
+  /// Alias analysis backend for region memory ("seadsa", "seadsa-ci",
+  /// "sparrow", "dyck", or "off").
+  std::string aliasAnalysis = "seadsa";
+
+  /// Enable partitioned RegionModel in SymAbsAI configuration.
+  bool useRegionModel = false;
+
   /// When non-null, progress messages are written here during analysis.
   /// Also configures SifaLogger output when provided.
   llvm::raw_ostream *progressStream = nullptr;

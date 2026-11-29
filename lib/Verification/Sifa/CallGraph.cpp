@@ -7,6 +7,8 @@
 
 #include "Verification/Sifa/CallGraph.h"
 
+#include "Verification/Sifa/HeapRegionOracle.h"
+
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 
@@ -99,20 +101,47 @@ void buildCalls(
     std::unordered_map<const llvm::Function *,
                        std::unordered_set<const llvm::Function *>> &mCalls,
     std::unordered_map<const llvm::Function *,
-                       std::unordered_set<const llvm::Function *>> &mCalledBy) {
+                       std::unordered_set<const llvm::Function *>> &mCalledBy,
+    const symabs_ai::HeapRegionOracle *oracle) {
   for (const llvm::Function &F : M) {
     if (F.isDeclaration())
       continue;
     for (const llvm::BasicBlock &BB : F) {
       for (const llvm::Instruction &I : BB) {
         auto *call = llvm::dyn_cast<llvm::CallBase>(&I);
-        if (!call || !call->getCalledFunction())
+        if (!call)
           continue;
-        llvm::Function *callee = call->getCalledFunction();
-        if (callee->isDeclaration())
+        if (const llvm::Function *callee = call->getCalledFunction()) {
+          if (!callee->isDeclaration()) {
+            mCalls[&F].insert(callee);
+            mCalledBy[callee].insert(&F);
+          }
           continue;
-        mCalls[&F].insert(callee);
-        mCalledBy[callee].insert(&F);
+        }
+        if (call->isInlineAsm())
+          continue;
+        if (const llvm::Value *calleeOp = call->getCalledOperand()) {
+          if (const auto *castCallee = llvm::dyn_cast_or_null<llvm::Function>(
+                  calleeOp->stripPointerCasts())) {
+            if (!castCallee->isDeclaration()) {
+              mCalls[&F].insert(castCallee);
+              mCalledBy[castCallee].insert(&F);
+            }
+            continue;
+          }
+        }
+        if (oracle) {
+          const symabs_ai::ResolvedCallTargets rct =
+              oracle->resolveCallTargets(*call);
+          if (rct.isClosed) {
+            for (const llvm::Function *tgt : rct.targets) {
+              if (tgt && !tgt->isDeclaration()) {
+                mCalls[&F].insert(tgt);
+                mCalledBy[tgt].insert(&F);
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -235,16 +264,18 @@ void topsortSccsCallersFirst(
 
 CallGraph::CallGraph(const llvm::Module &M,
                      const llvm::Function *entryProcedure,
-                     const std::vector<LOI> &locationsOfInterest)
+                     const std::vector<LOI> &locationsOfInterest,
+                     const symabs_ai::HeapRegionOracle *oracle)
     : CallGraph(M,
                 entryProcedure
                     ? llvm::ArrayRef<const llvm::Function *>{entryProcedure}
                     : llvm::ArrayRef<const llvm::Function *>{},
-                locationsOfInterest) {}
+                locationsOfInterest, oracle) {}
 
 CallGraph::CallGraph(const llvm::Module &M,
                      llvm::ArrayRef<const llvm::Function *> initialProcedures,
-                     const std::vector<LOI> &locationsOfInterest)
+                     const std::vector<LOI> &locationsOfInterest,
+                     const symabs_ai::HeapRegionOracle *oracle)
     : M_(&M),
       initialProcedures_(initialProcedures.begin(), initialProcedures.end()) {
   for (const LOI &loi : locationsOfInterest) {
@@ -252,7 +283,7 @@ CallGraph::CallGraph(const llvm::Module &M,
       loisInsideProcedure_[loi.first].push_back(loi.second);
   }
 
-  buildCalls(M, mCalls_, mCalledBy_);
+  buildCalls(M, mCalls_, mCalledBy_, oracle);
 
   // computeSuccOfInterest: iterative backward propagation from procedures with LOIs.
   std::deque<const llvm::Function *> predQueue;

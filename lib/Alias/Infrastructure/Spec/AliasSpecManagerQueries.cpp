@@ -330,27 +330,24 @@ AliasSpecManager::buildAllocatorInfo(const std::string &name,
     info.returnsPointer = false;
     info.ptrOutArgIndex = 0;
     info.sizeArgIndex = 2;
+  } else if (name == "asprintf" || name == "vasprintf" ||
+             name == "__asprintf_chk" || name == "__vasprintf_chk") {
+    info.returnsPointer = false;
+    info.ptrOutArgIndex = 0;
+    info.sizeArgIndex = -1;
   }
 
   return info;
 }
 
-/**
- * @brief Get detailed allocator information for an LLVM Function.
- *
- * Returns comprehensive information about an allocator function, including
- * size argument index, return behavior, and initialization properties.
- * Results are cached when caching is enabled.
- *
- * @param F Pointer to LLVM Function
- * @return Optional containing AllocatorInfo if function is an allocator, None
- * otherwise
- */
 std::optional<AllocatorInfo>
 AliasSpecManager::getAllocatorInfo(const llvm::Function *F) const {
   if (!F)
     return std::nullopt;
-  return getAllocatorInfo(normalizeFunctionName(F));
+  auto info = getAllocatorInfo(normalizeFunctionName(F));
+  if (info.has_value() && !F->getReturnType()->isPointerTy())
+    info->returnsPointer = false;
+  return info;
 }
 
 /**

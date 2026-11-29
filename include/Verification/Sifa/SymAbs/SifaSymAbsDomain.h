@@ -22,9 +22,19 @@
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
+
+namespace llvm {
+class CallBase;
+} // namespace llvm
+
+namespace z3 {
+class expr;
+} // namespace z3
 
 namespace symabs_ai {
 class FunctionContext;
@@ -97,6 +107,24 @@ public:
   const symabs_ai::FunctionContext &
   functionContextFor(const llvm::Function *fn) const;
 
+  /// Return (lazily materializing if needed) the Analyzer used for \p fn.
+  const symabs_ai::Analyzer &analyzerFor(const llvm::Function *fn) const;
+
+  /// Callback returning a caller-context Z3 constraint binding a CallBase's
+  /// result given the callee summary AbstractValue* (used when context-sensitive
+  /// call summaries are enabled).
+  using ReturnSummaryResolver = std::function<std::optional<z3::expr>(
+      const llvm::CallBase &, const symabs_ai::FunctionContext &,
+      const symabs_ai::ValueMapping &, const llvm::Function *,
+      const symabs_ai::AbstractValue *)>;
+
+  void setContextSensitiveCallSummaries(bool enabled) {
+    contextSensitiveSummaries_ = enabled;
+  }
+  void setReturnSummaryResolver(ReturnSummaryResolver resolver) {
+    returnSummaryResolver_ = std::move(resolver);
+  }
+
 private:
   struct Bundle {
     std::unique_ptr<symabs_ai::FunctionContext> fctx;
@@ -108,6 +136,11 @@ private:
   State fallbackPost(const Label &t, const State &in) const;
   State fallbackReturnSummary(const Label &t, const State &in) const;
   State projectEnterCall(const Label &t, const State &callerState) const;
+  State projectEnterCallTarget(const llvm::Function *callee,
+                               llvm::BasicBlock *calleeEntry,
+                               llvm::BasicBlock *callerBB,
+                               const llvm::CallBase *call,
+                               const State &callerState) const;
   bool supportsBestTransformer(const Label &t) const;
   const Bundle &bundleFor(const llvm::Function *fn) const;
   const Bundle &bundleFor(const Label &t) const;
@@ -120,6 +153,8 @@ private:
   const symabs_ai::FunctionContext &fctx_;
   const symabs_ai::DomainConstructor &domainCtor_;
   const symabs_ai::Analyzer &analyzer_;
+  bool contextSensitiveSummaries_ = false;
+  ReturnSummaryResolver returnSummaryResolver_;
   mutable std::uint64_t postCount_ = 0;
   mutable std::unordered_map<const llvm::Function *, std::unique_ptr<Bundle>>
       bundles_;

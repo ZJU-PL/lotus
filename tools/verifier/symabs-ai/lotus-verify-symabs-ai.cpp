@@ -1,19 +1,26 @@
 // lotus-verify-symabs-ai.cpp - SymAbsAI static analysis tool
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
+#include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
+#include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/Reporting.h"
 #include "Verification/SymAbsAI/Utils/Utils.h"
 
 #include <algorithm>
 #include <cstdlib>
+#include <deque>
 #include <memory>
 #include <string>
+#include <unordered_set>
+#include <vector>
 
+#include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IRReader/IRReader.h>
@@ -109,8 +116,15 @@ static cl::opt<std::string> FragmentStrategy(
 
 static cl::opt<std::string> MemoryModelVariant(
     "memory-model",
-    cl::desc("Memory model (NoMemory|BlockModel|Aligned|LittleEndian)"),
+    cl::desc("Memory model "
+             "(NoMemory|BlockModel|Aligned|LittleEndian|RegionModel)"),
     cl::value_desc("variant"));
+
+static cl::opt<std::string> AliasAnalysisVariant(
+    "alias-analysis",
+    cl::desc("Alias analysis for region memory: seadsa, seadsa-ci, sparrow, "
+             "dyck, off (default: seadsa)"),
+    cl::value_desc("variant"), cl::init("seadsa"));
 
 static cl::opt<int> WideningDelay("widening-delay",
                                   cl::desc("Iterations before widening"),
@@ -145,6 +159,88 @@ static cl::opt<bool> RepresentAll(
     "represent-all",
     cl::desc("Represent all unnamed SSA instructions in the abstract state"),
     cl::init(false));
+
+static cl::opt<bool> Interprocedural(
+    "interprocedural",
+    cl::desc("Check all reachable defined functions (including address-taken "
+             "callbacks when indirect calls exist)"),
+    cl::init(false));
+
+static std::vector<Function *>
+gatherReachableDefinedFunctions(Module &M, Function *entry,
+                                const HeapRegionOracle *oracle = nullptr) {
+  std::vector<Function *> result;
+  std::unordered_set<Function *> visited;
+  std::deque<Function *> queue;
+  if (entry && !entry->isDeclaration() && !entry->empty() &&
+      visited.insert(entry).second) {
+    queue.push_back(entry);
+    result.push_back(entry);
+  }
+  bool sawUnknownIndirect = false;
+  auto explore = [&]() {
+    while (!queue.empty()) {
+      Function *cur = queue.front();
+      queue.pop_front();
+      for (BasicBlock &BB : *cur) {
+        for (Instruction &I : BB) {
+          auto *CB = dyn_cast<CallBase>(&I);
+          if (!CB)
+            continue;
+          const Function *direct = CB->getCalledFunction();
+          if (direct) {
+            auto *mutCallee = const_cast<Function *>(direct);
+            if (!mutCallee->isDeclaration() && !mutCallee->empty() &&
+                visited.insert(mutCallee).second) {
+              queue.push_back(mutCallee);
+              result.push_back(mutCallee);
+            }
+            continue;
+          }
+          if (CB->isInlineAsm())
+            continue;
+          if (const Function *castCallee = getDirectCalledFunction(*CB)) {
+            auto *mutCallee = const_cast<Function *>(castCallee);
+            if (!mutCallee->isDeclaration() && !mutCallee->empty() &&
+                visited.insert(mutCallee).second) {
+              queue.push_back(mutCallee);
+              result.push_back(mutCallee);
+            }
+          } else if (oracle) {
+            const ResolvedCallTargets rct = oracle->resolveCallTargets(*CB);
+            if (rct.isClosed) {
+              for (const Function *tgt : rct.targets) {
+                auto *mutCallee = const_cast<Function *>(tgt);
+                if (mutCallee && !mutCallee->isDeclaration() &&
+                    !mutCallee->empty() && visited.insert(mutCallee).second) {
+                  queue.push_back(mutCallee);
+                  result.push_back(mutCallee);
+                }
+              }
+            } else {
+              sawUnknownIndirect = true;
+            }
+          } else {
+            sawUnknownIndirect = true;
+          }
+        }
+      }
+    }
+  };
+  explore();
+  if (sawUnknownIndirect) {
+    for (Function &F : M) {
+      if (F.isDeclaration() || F.empty())
+        continue;
+      if (F.hasAddressTaken() && visited.insert(&F).second) {
+        result.push_back(&F);
+        queue.push_back(&F);
+      }
+    }
+    explore();
+  }
+  return result;
+}
 
 int main(int argc, char **argv) {
   cl::ParseCommandLineOptions(
@@ -213,11 +309,31 @@ int main(int argc, char **argv) {
            << "' not found\n";
     return 1;
   }
+  if (targetFunc->isDeclaration() || targetFunc->empty()) {
+    errs() << "Error: Function '" << targetFunc->getName()
+           << "' has no body (declaration or empty)\n";
+    return 1;
+  }
 
   try {
+    const bool hasExternalConfig =
+        !ConfigFile.empty() ||
+        (std::getenv("SYMBOLIC_ABSTRACTION_CONFIG") != nullptr);
     configparser::Config config =
         ConfigFile.empty() ? configparser::Config()
                            : configparser::Config(ConfigFile.getValue());
+
+    auto isValidMemoryModel = [](StringRef mm) {
+      return mm == "NoMemory" || mm == "BlockModel" || mm == "Aligned" ||
+             mm == "LittleEndian" || mm == "RegionModel";
+    };
+    if (!MemoryModelVariant.getValue().empty() &&
+        !isValidMemoryModel(MemoryModelVariant.getValue())) {
+      errs() << "Error: unknown memory model '" << MemoryModelVariant.getValue()
+             << "'. Supported: NoMemory, BlockModel, Aligned, LittleEndian, "
+                "RegionModel\n";
+      return 1;
+    }
 
     if (!FragmentStrategy.getValue().empty())
       config.set("FragmentDecomposition", "Strategy",
@@ -228,6 +344,8 @@ int main(int argc, char **argv) {
       config.set("Analyzer", "WideningDelay", WideningDelay.getValue());
     if (WideningFrequency >= 0)
       config.set("Analyzer", "WideningFrequency", WideningFrequency.getValue());
+    if (!hasExternalConfig)
+      config.set("Analyzer", "SolverTimeoutMs", 1000);
 
     std::vector<PropertyKind> requestedProps;
     if (!CheckProperties.empty()) {
@@ -243,41 +361,122 @@ int main(int argc, char **argv) {
     if (RepresentAll.getNumOccurrences() > 0) {
       config.set("FunctionContext", "RepresentAllInstructions",
                  RepresentAll.getValue());
-    } else if (runningChecks && ConfigFile.empty() &&
-               !std::getenv("SYMBOLIC_ABSTRACTION_CONFIG")) {
+    } else if (runningChecks && !hasExternalConfig) {
       // Preserve full precision/recall on unnamed/stripped SSA bitcode in
       // Route-B property checking unless overridden explicitly.
       config.set("FunctionContext", "RepresentAllInstructions", true);
     }
 
+    const StringRef aaRef = StringRef(AliasAnalysisVariant.getValue()).trim();
+    const bool aaOff = aaRef.equals_insensitive("off") ||
+                       aaRef.equals_insensitive("none") ||
+                       aaRef.equals_insensitive("false");
+    if (MemoryModelVariant.getValue().empty() &&
+        config.get<std::string>("MemoryModel", "Variant", "").empty() &&
+        !aaOff) {
+      config.set("MemoryModel", "Variant", StringRef("RegionModel"));
+    }
+    if (AliasAnalysisVariant.getNumOccurrences() > 0 ||
+        config.get<std::string>("AliasAnalysis", "Variant", "").empty()) {
+      config.set("AliasAnalysis", "Variant", AliasAnalysisVariant.getValue());
+    }
+    std::string memoryVariant =
+        config.get<std::string>("MemoryModel", "Variant", "NoMemory");
+    if (!isValidMemoryModel(memoryVariant)) {
+      errs() << "Error: unknown memory model '" << memoryVariant
+             << "' in configuration.\n";
+      return 1;
+    }
+
     const auto &allDomains = DomainConstructor::all();
+    auto findRegisteredDomain = [&](StringRef name) -> const DomainConstructor * {
+      for (const auto &d : allDomains) {
+        if (d.name() == name)
+          return &d;
+      }
+      return nullptr;
+    };
+    auto containsToken = [](StringRef spec, StringRef needle) {
+      SmallVector<StringRef, 8> pieces;
+      spec.split(pieces, ',');
+      for (StringRef p : pieces) {
+        if (p.trim() == needle)
+          return true;
+      }
+      return false;
+    };
+
     DomainConstructor domain;
     std::string domainSource;
     bool fallbackToFirst = false;
 
     if (!AbstractDomainName.getValue().empty()) {
-      auto it = std::find_if(allDomains.begin(), allDomains.end(),
-                             [&](const auto &d) {
-                               return d.name() == AbstractDomainName.getValue();
-                             });
-      if (it != allDomains.end()) {
-        domain = *it;
-        domainSource = "command line";
+      SmallVector<StringRef, 8> pieces;
+      StringRef(AbstractDomainName.getValue()).split(pieces, ',');
+      unsigned validCount = 0;
+      for (StringRef piece : pieces) {
+        StringRef trimmed = piece.trim();
+        if (trimmed.empty())
+          continue;
+        if (!findRegisteredDomain(trimmed)) {
+          errs() << "Error: unknown domain '" << trimmed
+                 << "'. Use --list-domains.\n";
+          return 1;
+        }
+        ++validCount;
+      }
+      if (validCount == 0) {
+        errs() << "Error: empty --abstract-domain specification.\n";
+        return 1;
+      }
+      config.set("AbstractDomain", "Variant", AbstractDomainName.getValue());
+      domainSource = "command line";
+    }
+
+    DomainConstructor configuredDomain = config.get<DomainConstructor>(
+        "AbstractDomain", "Variant", DomainConstructor());
+    std::string domainSpec =
+        config.get<std::string>("AbstractDomain", "Variant", "");
+    if (!AbstractDomainName.empty()) {
+      domainSpec = AbstractDomainName.getValue();
+    } else if (!configuredDomain.isInvalid()) {
+      domainSource = !hasExternalConfig ? "built-in defaults" : "config";
+    } else if (!allDomains.empty()) {
+      domainSpec = findRegisteredDomain("Interval")
+                       ? std::string("Interval")
+                       : allDomains.front().name();
+      config.set("AbstractDomain", "Variant", domainSpec);
+      configuredDomain = config.get<DomainConstructor>(
+          "AbstractDomain", "Variant", DomainConstructor());
+      fallbackToFirst = true;
+      domainSource = "built-in default";
+    }
+
+    if (memoryVariant == "RegionModel" && !aaOff) {
+      if (const DomainConstructor *rvDom =
+              findRegisteredDomain("RegionValues")) {
+        if (!domainSpec.empty()) {
+          if (!containsToken(domainSpec, "RegionValues")) {
+            domainSpec += ", RegionValues";
+            config.set("AbstractDomain", "Variant", domainSpec);
+          }
+          domain = config.get<DomainConstructor>("AbstractDomain", "Variant",
+                                                 DomainConstructor());
+        } else if (!configuredDomain.isInvalid()) {
+          domain = DomainConstructor::product(
+              std::vector<DomainConstructor>{configuredDomain, *rvDom});
+        } else {
+          domain = *rvDom;
+        }
+      } else {
+        domain = config.get<DomainConstructor>("AbstractDomain", "Variant",
+                                               DomainConstructor());
       }
     } else {
-      DomainConstructor configDomain = config.get<DomainConstructor>(
-          "AbstractDomain", "Variant", DomainConstructor());
-      if (!configDomain.isInvalid() || allDomains.empty()) {
-        domain = configDomain;
-        domainSource =
-            ConfigFile.empty() && !std::getenv("SYMBOLIC_ABSTRACTION_CONFIG")
-                ? "built-in defaults"
-                : "config";
-      } else if (!allDomains.empty()) {
-        domain = allDomains.front();
-        fallbackToFirst = true;
-        domainSource = "first registered";
-      }
+      domain = !domainSpec.empty()
+                   ? config.get<DomainConstructor>("AbstractDomain", "Variant",
+                                                   DomainConstructor())
+                   : configuredDomain;
     }
 
     if (domain.isInvalid()) {
@@ -287,6 +486,11 @@ int main(int argc, char **argv) {
         errs() << "Error: unknown domain '" << AbstractDomainName.getValue()
                << "'. Use --list-domains.\n";
       return 1;
+    }
+
+    if (runningChecks && targetFunc->getName() == "main" &&
+        memoryVariant == "RegionModel") {
+      config.set("RegionModel", "SeedEntryGlobals", true);
     }
 
     std::string configSource;
@@ -321,8 +525,6 @@ int main(int argc, char **argv) {
     std::string wideningOrigin =
         classifyOrigin(WideningDelay >= 0 || WideningFrequency >= 0);
 
-    std::string memoryVariant =
-        config.get<std::string>("MemoryModel", "Variant", "NoMemory");
     int addressBits = config.get<int>("MemoryModel", "AddressBits", -1);
     std::string memoryOrigin =
         classifyOrigin(!MemoryModelVariant.getValue().empty());
@@ -339,27 +541,75 @@ int main(int argc, char **argv) {
       errs() << "Warning: Not in SSA form. Run mem2reg pass first.\n";
     }
 
+    std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
+    std::unique_ptr<HeapRegionOracle> oracle;
+    if (!aaOff && (memoryVariant == "RegionModel" || runningChecks)) {
+      aa = createVerificationAliasAnalysis(*module,
+                                           AliasAnalysisVariant.getValue());
+      oracle = std::make_unique<HeapRegionOracle>(*module, aa.get());
+    }
+
     ModuleContext mctx(module.get(), config);
+    if (oracle)
+      mctx.setHeapRegionOracle(oracle.get());
     FunctionContext fctx(targetFunc, &mctx);
     auto fragments = FragmentDecomposition::For(fctx);
     auto analyzer = Analyzer::New(fctx, fragments, domain);
 
-    // Check assertions if requested
-    if (!requestedProps.empty()) {
-      const PropertyCheckReport report = checkFunctionProperties(
-          analyzer.get(), targetFunc, requestedProps);
-      report.print(outs(), CheckVerbose || Verbose);
-      const std::size_t violations = report.totals.potentialViolations();
+    // Check requested properties (--check, --check-assertions, --check-memsafety).
+    // Unless --function explicitly restricted analysis to a single procedure,
+    // traverse all reachable defined functions from targetFunc so whole-program
+    // bitcode checking does not miss bugs in callees or callbacks.
+    std::vector<PropertyKind> effectiveProps = requestedProps;
+    if (effectiveProps.empty()) {
+      if (CheckAssertions)
+        effectiveProps.push_back(PropertyKind::Assertion);
+      else if (CheckMemSafety) {
+        effectiveProps.push_back(PropertyKind::NullDereference);
+        effectiveProps.push_back(PropertyKind::BufferOverflow);
+      }
+    }
+
+    if (!effectiveProps.empty()) {
+      const bool checkWholeReachable =
+          Interprocedural || FunctionName.getNumOccurrences() == 0;
+      if (!checkWholeReachable) {
+        const PropertyCheckReport report = checkFunctionProperties(
+            analyzer.get(), targetFunc, effectiveProps, oracle.get());
+        report.print(outs(), CheckVerbose || Verbose || requestedProps.empty());
+        const std::size_t violations = report.totals.potentialViolations();
+        return (violations < 128) ? static_cast<int>(violations) : 1;
+      }
+
+      PropertyCheckReport totalReport;
+      totalReport.properties.assign(effectiveProps.begin(), effectiveProps.end());
+      const std::unordered_set<const BasicBlock *> mustBlocks =
+          computeMustReachableBlocks(
+              ArrayRef<const Function *>{targetFunc});
+      std::vector<Function *> reachableFuncs =
+          gatherReachableDefinedFunctions(*module, targetFunc, oracle.get());
+
+      for (BasicBlock &bb : *targetFunc) {
+        checkBlockWithSymAbsState(fctx, &bb, analyzer->at(&bb), effectiveProps,
+                                  totalReport, {}, mustBlocks.count(&bb) > 0,
+                                  oracle.get());
+      }
+      for (Function *fn : reachableFuncs) {
+        if (!fn || fn == targetFunc)
+          continue;
+        FunctionContext fnCtx(fn, &mctx);
+        auto fnFrags = FragmentDecomposition::For(fnCtx);
+        auto fnAnalyzer = Analyzer::New(fnCtx, fnFrags, domain);
+        for (BasicBlock &bb : *fn) {
+          checkBlockWithSymAbsState(fnCtx, &bb, fnAnalyzer->at(&bb),
+                                    effectiveProps, totalReport, {},
+                                    mustBlocks.count(&bb) > 0, oracle.get());
+        }
+      }
+      totalReport.print(outs(),
+                        CheckVerbose || Verbose || requestedProps.empty());
+      const std::size_t violations = totalReport.totals.potentialViolations();
       return (violations < 128) ? static_cast<int>(violations) : 1;
-    }
-
-    if (CheckAssertions) {
-      return runAssertionCheck(analyzer.get(), targetFunc);
-    }
-
-    // Check memory safety if requested
-    if (CheckMemSafety) {
-      return runMemSafetyCheck(analyzer.get(), targetFunc);
     }
 
     // Show entry point results

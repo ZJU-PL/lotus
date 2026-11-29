@@ -20,13 +20,21 @@
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemory.h"
+#include "Verification/Sifa/RegionMemoryMap.h"
 
+#include <map>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace llvm {
+class Module;
+} // namespace llvm
 
 namespace lotus {
 class AliasAnalysisWrapper;
@@ -89,6 +97,12 @@ public:
         else
           ++it;
       }
+      for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+        if (it->second == v)
+          it = regionMemory_.erase(it);
+        else
+          ++it;
+      }
       return;
     }
     const llvm::Value *oldRoot = find(v);
@@ -113,6 +127,10 @@ public:
           if (kv.second == v)
             kv.second = newRoot;
         }
+        for (auto &kv : regionMemory_) {
+          if (kv.second == v)
+            kv.second = newRoot;
+        }
       } else {
         for (auto it = memory_.begin(); it != memory_.end();) {
           if (it->second == v)
@@ -120,9 +138,19 @@ public:
           else
             ++it;
         }
+        for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+          if (it->second == v)
+            it = regionMemory_.erase(it);
+          else
+            ++it;
+        }
       }
     } else if (newRoot) {
       for (auto &kv : memory_) {
+        if (kv.second == v)
+          kv.second = oldRoot;
+      }
+      for (auto &kv : regionMemory_) {
         if (kv.second == v)
           kv.second = oldRoot;
       }
@@ -156,6 +184,57 @@ public:
     return memory_;
   }
   void clearMemory() { memory_.clear(); }
+
+  const llvm::Value *getRegionMemory(const RegionKey &k) const {
+    if (!k.isValid())
+      return nullptr;
+    auto it = regionMemory_.find(k);
+    if (it == regionMemory_.end())
+      return nullptr;
+    return find(it->second);
+  }
+  void setRegionMemory(const RegionKey &k, const llvm::Value *rep) {
+    if (!k.isValid())
+      return;
+    for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+      if (k.overlaps(it->first))
+        it = regionMemory_.erase(it);
+      else
+        ++it;
+    }
+    if (rep)
+      regionMemory_[k] = find(rep);
+  }
+  void havocRegionKey(const RegionKey &k) {
+    if (!k.isValid())
+      return;
+    for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+      if (k.overlaps(it->first))
+        it = regionMemory_.erase(it);
+      else
+        ++it;
+    }
+  }
+  void havocRegionId(uint32_t rid) {
+    for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+      if (it->first.regionId == rid)
+        it = regionMemory_.erase(it);
+      else
+        ++it;
+    }
+  }
+  template <typename Pred> void eraseRegionMemoryIf(Pred pred) {
+    for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+      if (pred(it->first))
+        it = regionMemory_.erase(it);
+      else
+        ++it;
+    }
+  }
+  const std::map<RegionKey, const llvm::Value *> &regionMemory() const {
+    return regionMemory_;
+  }
+  void clearRegionMemory() { regionMemory_.clear(); }
 
   EqState join(const EqState &other) const {
     if (isBottom_)
@@ -199,6 +278,18 @@ public:
         out.setMemory(kv.first, key.first);
       }
     }
+    for (const auto &kv : regionMemory_) {
+      auto itO = other.regionMemory_.find(kv.first);
+      if (itO == other.regionMemory_.end())
+        continue;
+      auto key = std::make_pair(find(kv.second), other.find(itO->second));
+      auto repIt = repByPair.find(key);
+      if (repIt != repByPair.end()) {
+        out.setRegionMemory(kv.first, repIt->second);
+      } else if (key.first == key.second && key.first) {
+        out.setRegionMemory(kv.first, key.first);
+      }
+    }
     return out;
   }
 
@@ -223,6 +314,14 @@ public:
       if (find(ma) != find(mb))
         return false;
     }
+    for (const auto &kv : b.regionMemory_) {
+      const llvm::Value *ma = getRegionMemory(kv.first);
+      if (!ma)
+        return false;
+      const llvm::Value *mb = b.find(kv.second);
+      if (find(ma) != find(mb))
+        return false;
+    }
     return true;
   }
 
@@ -240,6 +339,7 @@ private:
       parent_; // path compression in find()
   std::unordered_map<const llvm::Value *, const llvm::Value *>
       memory_; // region -> representative
+  std::map<RegionKey, const llvm::Value *> regionMemory_;
 };
 
 /// Equality domain implementing AbstractDomain<Transition, EqState>.
@@ -253,6 +353,11 @@ public:
   EqDomain(const BlockTransferPolicy *policy,
            lotus::AliasAnalysisWrapper *aliasAnalysis)
       : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis) {}
+  EqDomain(const BlockTransferPolicy *policy,
+           lotus::AliasAnalysisWrapper *aliasAnalysis,
+           const HeapRegionOracle *oracle)
+      : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis),
+        oracle_(oracle) {}
 
   void setBlockTransferPolicy(const BlockTransferPolicy *policy) {
     blockTransferPolicy_ = policy;
@@ -262,10 +367,14 @@ public:
   }
   void setAliasAnalysis(lotus::AliasAnalysisWrapper *aa) {
     aliasAnalysis_ = aa;
+    ownedOracle_.reset();
+    ownedOracleModule_ = nullptr;
   }
   lotus::AliasAnalysisWrapper *getAliasAnalysis() const {
     return aliasAnalysis_;
   }
+  void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
+  const HeapRegionOracle *getRegionOracle() const { return oracle_; }
 
   EqState top() const override { return EqState(false); }
   EqState bottom() const override { return EqState(true); }
@@ -303,56 +412,175 @@ public:
       ++begin;
     if (blockTransferPolicy_ && blockTransferPolicy_->useBlockWise(t.source)) {
       EqState out = in;
+      const llvm::Function &F = *t.source->getParent();
+      const HeapRegionOracle *O = resolveOracle(F.getParent());
+      const llvm::DataLayout &dl = F.getParent()->getDataLayout();
       for (auto it = begin; it != t.source->end(); ++it) {
         const llvm::Instruction &I = *it;
         if (&I == t.stopBefore || I.isTerminator())
           break;
+        if (O) {
+          if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            const auto ts = dl.getTypeStoreSize(SI->getValueOperand()->getType());
+            if (ts.isScalable()) {
+              out.eraseRegionMemoryIf([&](const RegionKey &k) {
+                return !O->isStrictlyLocalTo(k.regionId, F);
+              });
+            } else {
+              ResolvedAccess ra = O->resolveAccess(
+                  F, &I, SI->getPointerOperand(), ts.getFixedSize(),
+                  SI->getValueOperand()->getType());
+              if (ra.kind == AccessResolutionKind::ExactTargets) {
+                for (const RegionKey &rk : ra.targets)
+                  out.havocRegionKey(rk);
+              } else if (ra.kind == AccessResolutionKind::Unknown) {
+                out.eraseRegionMemoryIf([&](const RegionKey &k) {
+                  return !O->isStrictlyLocalTo(k.regionId, F);
+                });
+              }
+            }
+          } else if (llvm::isa<llvm::AllocaInst>(&I)) {
+            ResolvedAccess ra = O->resolveAccess(F, &I, &I, 0, nullptr);
+            if (ra.kind == AccessResolutionKind::ExactTargets &&
+                !ra.targets.empty()) {
+              out.havocRegionId(ra.targets.front().regionId);
+            }
+          } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            const CallModRefEffect eff = O->resolveModRef(*CB);
+            if (eff.modifiesUnknownMemory) {
+              out.eraseRegionMemoryIf([&](const RegionKey &k) {
+                return !O->isStrictlyLocalTo(k.regionId, F);
+              });
+            } else {
+              for (const RegionKey &mk : eff.modifiedRegions)
+                out.havocRegionKey(mk);
+            }
+          }
+        }
         if (I.getType()->isVoidTy())
           continue;
-        out.ensure(&I);
+        out.isolate(&I);
       }
       out = refineForTakenEdge(t, std::move(out));
       return applyIncomingPhis(t, std::move(out));
     }
     EqState out = in;
-    lotus::AliasAnalysisWrapper *AA = getAliasAnalysis();
-    std::vector<const llvm::Value *> regions;
-    std::vector<const llvm::Value *> resolved;
-    if (AA)
-      regions = getRegionsForFunction(*t.source->getParent());
+    const llvm::Function &F = *t.source->getParent();
+    const HeapRegionOracle *O = resolveOracle(F.getParent());
+    const llvm::DataLayout &dl = F.getParent()->getDataLayout();
+    auto applyCallEffect = [&](const llvm::CallBase &CB) {
+      if (!O)
+        return;
+      const CallModRefEffect eff = O->resolveModRef(CB);
+      if (eff.modifiesUnknownMemory) {
+        out.eraseRegionMemoryIf([&](const RegionKey &k) {
+          return !O->isStrictlyLocalTo(k.regionId, F);
+        });
+      } else {
+        for (const RegionKey &mk : eff.modifiedRegions)
+          out.havocRegionKey(mk);
+      }
+    };
     for (auto it = begin; it != t.source->end(); ++it) {
       const llvm::Instruction &I = *it;
       if (&I == t.stopBefore || I.isTerminator())
         break;
       if (I.getType()->isVoidTy()) {
-        if (AA && llvm::isa<llvm::StoreInst>(&I)) {
+        if (O && llvm::isa<llvm::StoreInst>(&I)) {
           auto *SI = llvm::cast<llvm::StoreInst>(&I);
           const llvm::Value *ptr = SI->getPointerOperand();
           const llvm::Value *val = SI->getValueOperand();
-          resolvePointerToRegions(AA, ptr, regions, resolved);
-          for (const llvm::Value *r : resolved)
-            out.setMemory(r, val);
+          const auto ts = dl.getTypeStoreSize(val->getType());
+          if (!ts.isScalable()) {
+            ResolvedAccess ra =
+                O->resolveAccess(F, &I, ptr, ts.getFixedSize(), val->getType());
+            if (!SI->isVolatile() && ra.canStrongUpdate()) {
+              out.setRegionMemory(ra.targets.front(), val);
+            } else if (ra.kind == AccessResolutionKind::ExactTargets) {
+              for (const RegionKey &rk : ra.targets) {
+                if (SI->isVolatile()) {
+                  out.havocRegionKey(rk);
+                } else {
+                  const llvm::Value *cur = out.getRegionMemory(rk);
+                  if (!cur || out.find(cur) != out.find(val))
+                    out.havocRegionKey(rk);
+                }
+              }
+            } else if (ra.kind == AccessResolutionKind::Unknown) {
+              out.eraseRegionMemoryIf([&](const RegionKey &k) {
+                return !O->isStrictlyLocalTo(k.regionId, F);
+              });
+            }
+          }
+        } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          bool isAssume = false;
+          const llvm::Value *calleeOp =
+              CB->getCalledOperand()
+                  ? CB->getCalledOperand()->stripPointerCasts()
+                  : nullptr;
+          if (const auto *callee =
+                  llvm::dyn_cast_or_null<llvm::Function>(calleeOp)) {
+            llvm::StringRef cname = callee->getName();
+            if ((cname == "llvm.assume" || cname == "__VERIFIER_assume" ||
+                 cname == "__CPROVER_assume") &&
+                CB->arg_size() >= 1) {
+              isAssume = true;
+              out = refineForCondition(std::move(out), CB->getArgOperand(0), true);
+              if (out.isBottom())
+                return out;
+            }
+          }
+          if (!isAssume)
+            applyCallEffect(*CB);
         }
         continue;
       }
+      if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        applyCallEffect(*CB);
+      }
       if (I.getType()->isIntegerTy() || I.getType()->isPointerTy()) {
-        if (AA && llvm::isa<llvm::AllocaInst>(&I)) {
+        if (O && llvm::isa<llvm::AllocaInst>(&I)) {
           out.isolate(&I);
-          // Region exists; content unknown until first store (no setMemory).
-        } else if (AA && llvm::isa<llvm::LoadInst>(&I) &&
-                   I.getType()->isIntegerTy()) {
-          const llvm::Value *ptr =
-              llvm::cast<llvm::LoadInst>(&I)->getPointerOperand();
-          resolvePointerToRegions(AA, ptr, regions, resolved);
-          std::vector<const llvm::Value *> reps;
-          for (const llvm::Value *r : resolved) {
-            if (const llvm::Value *rep = out.getMemory(r))
-              reps.push_back(rep);
+          ResolvedAccess ra = O->resolveAccess(F, &I, &I, 0, nullptr);
+          if (ra.kind == AccessResolutionKind::ExactTargets &&
+              !ra.targets.empty()) {
+            out.havocRegionId(ra.targets.front().regionId);
+          }
+        } else if (O && llvm::isa<llvm::LoadInst>(&I)) {
+          const auto *LI = llvm::cast<llvm::LoadInst>(&I);
+          const auto ts = dl.getTypeStoreSize(LI->getType());
+          const llvm::Value *agreedRep = nullptr;
+          bool ok = !LI->isVolatile() && !ts.isScalable();
+          if (ok) {
+            ResolvedAccess ra = O->resolveAccess(
+                F, &I, LI->getPointerOperand(), ts.getFixedSize(),
+                LI->getType());
+            if (ra.kind != AccessResolutionKind::ExactTargets ||
+                ra.targets.empty()) {
+              ok = false;
+            } else {
+              for (const RegionKey &r : ra.targets) {
+                const llvm::Value *rep = out.getRegionMemory(r);
+                if (!rep) {
+                  ok = false;
+                  break;
+                }
+                const llvm::Value *canon = out.find(rep);
+                if (!agreedRep)
+                  agreedRep = canon;
+                else if (agreedRep != canon) {
+                  ok = false;
+                  break;
+                }
+              }
+            }
           }
           out.isolate(&I);
-          for (const llvm::Value *rep : reps)
-            out.unite(&I, rep);
-        } else if (AA && llvm::isa<llvm::GetElementPtrInst>(&I)) {
+          if (ok && agreedRep && agreedRep != &I) {
+            out.ensure(agreedRep);
+            out.unite(&I, agreedRep);
+          }
+        } else if (O && llvm::isa<llvm::GetElementPtrInst>(&I)) {
           out.isolate(&I);
         } else if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
           const llvm::Value *src = Cast->getOperand(0);
@@ -394,6 +622,82 @@ public:
                                           : Sel->getTrueValue());
           else if (rt && rt == rf)
             out.unite(&I, rt);
+        } else if (auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+          const llvm::Value *op0 = Cmp->getOperand(0);
+          const llvm::Value *op1 = Cmp->getOperand(1);
+          const llvm::ConstantInt *lc = knownConstant(out, op0);
+          const llvm::ConstantInt *rc = knownConstant(out, op1);
+          const llvm::Value *r0 = out.find(op0);
+          const llvm::Value *r1 = out.find(op1);
+          const llvm::CmpInst::Predicate pred = Cmp->getPredicate();
+          out.isolate(&I);
+          if (I.getType()->isIntegerTy(1)) {
+            if (lc && rc && lc->getBitWidth() == rc->getBitWidth()) {
+              const bool res = evaluateAPIntPredicate(pred, lc->getValue(),
+                                                      rc->getValue());
+              out.unite(&I, llvm::ConstantInt::get(I.getType(), res ? 1 : 0));
+            } else if (r0 && r0 == r1 &&
+                       (op0->getType()->isIntegerTy() ||
+                        op0->getType()->isPointerTy())) {
+              switch (pred) {
+              case llvm::CmpInst::ICMP_EQ:
+              case llvm::CmpInst::ICMP_SLE:
+              case llvm::CmpInst::ICMP_SGE:
+              case llvm::CmpInst::ICMP_ULE:
+              case llvm::CmpInst::ICMP_UGE:
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), 1));
+                break;
+              case llvm::CmpInst::ICMP_NE:
+              case llvm::CmpInst::ICMP_SLT:
+              case llvm::CmpInst::ICMP_SGT:
+              case llvm::CmpInst::ICMP_ULT:
+              case llvm::CmpInst::ICMP_UGT:
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), 0));
+                break;
+              default:
+                break;
+              }
+            }
+          }
+        } else if (auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          const llvm::Value *op0 = BO->getOperand(0);
+          const llvm::Value *op1 = BO->getOperand(1);
+          const llvm::ConstantInt *lc = knownConstant(out, op0);
+          const llvm::ConstantInt *rc = knownConstant(out, op1);
+          const llvm::Value *r0 = out.find(op0);
+          const llvm::Value *r1 = out.find(op1);
+          out.isolate(&I);
+          if (BO->getType()->isIntegerTy() &&
+              BO->getType()->getIntegerBitWidth() <= 64) {
+            const unsigned op = BO->getOpcode();
+            if (lc && rc && lc->getBitWidth() == rc->getBitWidth()) {
+              const llvm::APInt &a = lc->getValue();
+              const llvm::APInt &b = rc->getValue();
+              if (op == llvm::Instruction::Add)
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), a + b));
+              else if (op == llvm::Instruction::Sub)
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), a - b));
+              else if (op == llvm::Instruction::Mul)
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), a * b));
+              else if (op == llvm::Instruction::And)
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), a & b));
+              else if (op == llvm::Instruction::Or)
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), a | b));
+              else if (op == llvm::Instruction::Xor)
+                out.unite(&I, llvm::ConstantInt::get(I.getType(), a ^ b));
+            } else if (op == llvm::Instruction::And &&
+                       ((lc && lc->isZero()) || (rc && rc->isZero()))) {
+              out.unite(&I, llvm::ConstantInt::get(I.getType(), 0));
+            } else if (op == llvm::Instruction::Or &&
+                       ((lc && lc->isAllOnesValue()) ||
+                        (rc && rc->isAllOnesValue()))) {
+              out.unite(&I, llvm::ConstantInt::getAllOnesValue(I.getType()));
+            } else if ((op == llvm::Instruction::Xor ||
+                        op == llvm::Instruction::Sub) &&
+                       r0 && r0 == r1) {
+              out.unite(&I, llvm::ConstantInt::get(I.getType(), 0));
+            }
+          }
         } else {
           out.isolate(&I);
         }
@@ -437,6 +741,25 @@ public:
         canonByRoot.emplace(root, rep);
       }
     }
+    const HeapRegionOracle *O =
+        t.callee ? resolveOracle(t.callee->getParent())
+                 : (caller ? resolveOracle(caller->getParent()) : oracle_);
+    for (const auto &kv : callerState.regionMemory()) {
+      if (O && ((caller && O->isStrictlyLocalTo(kv.first.regionId, *caller)) ||
+                O->isLocalAllocaOf(kv.first.regionId, *t.callee)))
+        continue;
+      const llvm::Value *root = callerState.find(kv.second);
+      auto it = canonByRoot.find(root);
+      const llvm::Value *rep =
+          (it != canonByRoot.end())
+              ? it->second
+              : (!isFunctionLocalValue(caller, root) ? root : nullptr);
+      if (rep) {
+        projected.ensure(rep);
+        projected.setRegionMemory(kv.first, rep);
+        canonByRoot.emplace(root, rep);
+      }
+    }
     unsigned actualIndex = 0;
     for (const llvm::Argument &formal : t.callee->args()) {
       if (actualIndex >= t.call->arg_size())
@@ -462,6 +785,7 @@ public:
     if (callerState.isBottom() || calleeSummary.isBottom())
       return bottom();
     EqState out = callerState;
+    const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
     const llvm::Function *callee = t.callee;
     std::unordered_map<const llvm::Value *, const llvm::Value *> canonByRoot;
     for (const llvm::Value *value : calleeSummary.keys()) {
@@ -490,6 +814,34 @@ public:
       if (rep) {
         out.ensure(rep);
         out.setMemory(kv.first, rep);
+      }
+    }
+    out.clearRegionMemory();
+    const HeapRegionOracle *O =
+        callee ? resolveOracle(callee->getParent()) : oracle_;
+    for (const auto &kv : calleeSummary.regionMemory()) {
+      if (O && callee && O->isLocalAllocaOf(kv.first.regionId, *callee))
+        continue;
+      const llvm::Value *root = calleeSummary.find(kv.second);
+      auto it = canonByRoot.find(root);
+      const llvm::Value *rep =
+          (it != canonByRoot.end())
+              ? it->second
+              : (!isFunctionLocalValue(callee, root) ? root : nullptr);
+      if (rep) {
+        out.ensure(rep);
+        out.setRegionMemory(kv.first, rep);
+      }
+    }
+    if (O && caller) {
+      for (const auto &kv : callerState.regionMemory()) {
+        if (O->isStrictlyLocalTo(kv.first.regionId, *caller)) {
+          const llvm::Value *rep = callerState.find(kv.second);
+          if (rep) {
+            out.ensure(rep);
+            out.setRegionMemory(kv.first, rep);
+          }
+        }
       }
     }
     if (t.call && !t.call->getType()->isVoidTy()) {
@@ -869,8 +1221,23 @@ private:
     return out;
   }
 
+  const HeapRegionOracle *resolveOracle(const llvm::Module *M) const {
+    if (oracle_)
+      return oracle_;
+    if (!aliasAnalysis_ || !M)
+      return nullptr;
+    if (!ownedOracle_ || ownedOracleModule_ != M) {
+      ownedOracle_ = std::make_shared<HeapRegionOracle>(*M, aliasAnalysis_);
+      ownedOracleModule_ = M;
+    }
+    return ownedOracle_.get();
+  }
+
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
+  const HeapRegionOracle *oracle_ = nullptr;
+  mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
+  mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };
 
 } // namespace sifa

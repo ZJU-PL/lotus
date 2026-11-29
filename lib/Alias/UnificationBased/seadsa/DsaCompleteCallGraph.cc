@@ -109,6 +109,7 @@ static void resolveIndirectCallsThroughBitCast(Function &F, CallGraph &seaCg) {
 void CompleteCallGraphAnalysis::mergeGraphs(Graph &fromG, Graph &toG) {
   Cloner C(toG, CloningContext::mkNoContext(), Cloner::Options::Basic);
   for (auto &kv : fromG.globals()) {
+    if (kv.second->isNull() || !kv.second->getNode()) continue;
     // -- clone node
     Node &n = C.clone(*kv.second->getNode());
     // -- re-create the cell
@@ -120,12 +121,14 @@ void CompleteCallGraphAnalysis::mergeGraphs(Graph &fromG, Graph &toG) {
   }
 
   for (auto &kv : fromG.formals()) {
+    if (kv.second->isNull() || !kv.second->getNode()) continue;
     Node &n = C.clone(*kv.second->getNode());
     Cell c(n, kv.second->getRawOffset());
     Cell &nc = toG.mkCell(*kv.first, Cell());
     nc.unify(c);
   }
   for (auto &kv : fromG.returns()) {
+    if (kv.second->isNull() || !kv.second->getNode()) continue;
     Node &n = C.clone(*kv.second->getNode());
     Cell c(n, kv.second->getRawOffset());
     Cell &nc = toG.mkRetCell(*kv.first, Cell());
@@ -145,7 +148,7 @@ void CompleteCallGraphAnalysis::cloneCallSites(Cloner &C, Graph &calleeG,
     if (calleeCS.hasCell()) { // should always have a cell
       const Cell &c = calleeCS.getCell();
       // Ask the cloner if the called cell was cloned
-      if (C.hasNode(*c.getNode())) {
+      if (!c.isNull() && c.getNode() && C.hasNode(*c.getNode())) {
         // -- Mark the callee's callsite as cloned:
         //
         // We keep track whether the node of the callee's cell has
@@ -447,7 +450,10 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
         static int cnt = 0;
         // Inline direct and indirect calls
         for (auto &callRecord : *cgn) {
-          CallBase &CB = *dyn_cast<CallBase>(*callRecord.first);
+          if (!callRecord.first.hasValue()) continue;
+          auto *cbPtr = dyn_cast_or_null<CallBase>(*callRecord.first);
+          if (!cbPtr) continue;
+          CallBase &CB = *cbPtr;
           if (CB.isIndirectCall()) {
             // indirect call:
             //
@@ -513,6 +519,7 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
             (!cs.isCloned())) {
 
           Node *csNode = cs.getCell().getNode();
+          if (!csNode) continue;
           // Get all possible callees from the allocation sites
           auto &alloc_sites = csNode->getAllocSites();
           if (alloc_sites.empty()) {
@@ -531,10 +538,12 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
           }
 
           const Function *caller = cs.getCaller();
+          if (!caller) continue;
           CallGraphNode *CGNCaller = (*m_complete_cg)[caller];
-          assert(CGNCaller);
+          if (!CGNCaller) continue;
 	  // We remove "const" because of isLegalToPromote
-          CallBase *cb = const_cast<CallBase *>(dyn_cast<CallBase>(cs.getInstruction()));
+          CallBase *cb = const_cast<CallBase *>(dyn_cast_or_null<CallBase>(cs.getInstruction()));
+          if (!cb) continue;
 	  
           // At this point, we can try to resolve the indirect call
           // Update the callgraph by adding a new edge to each
@@ -552,7 +561,7 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
 	      
               foundAtLeastOneCallee = true;
               CallGraphNode *CGNCallee = (*m_complete_cg)[fn];
-              assert(CGNCallee);
+              if (!CGNCallee) continue;
               if (!hasEdge(CGNCaller, CGNCallee, *cb)) {
                 assert(cb);
 		LOG("dsa-callgraph",		
@@ -607,9 +616,11 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
     // This loop removes safely edges while iterating
     auto et = callerCG->end();
     for (auto it = callerCG->begin();it!=et;) {
-      if (it->first) {
-	CallBase &CB = *dyn_cast<CallBase>(*(it->first));
-	if (CB.isIndirectCall() && !it->second->getFunction() /* has no callee */) {
+      if (it->first.hasValue()) {
+        auto *cbPtr = dyn_cast_or_null<CallBase>(*(it->first));
+        if (cbPtr && cbPtr->isIndirectCall() &&
+            (!it->second || !it->second->getFunction()) /* has no callee */) {
+          CallBase &CB = *cbPtr;
 	  if (m_resolved.count(&CB) > 0) {
 	    LOG("dsa-callgraph",		
 		llvm::errs() << "Removed edge from "

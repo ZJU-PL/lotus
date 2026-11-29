@@ -38,7 +38,7 @@ private:
   z3::expr constExprValue(llvm::ConstantExpr *);
   z3::expr rValue(llvm::Value *);
   z3::expr lValue();
-  z3::expr allocationFormula(z3::expr);
+  z3::expr allocationFormula(z3::expr, bool mayFailNull = false);
 
 public:
   InstructionSemantics(const FunctionContext &, const Fragment &);

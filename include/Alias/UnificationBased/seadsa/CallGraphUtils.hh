@@ -21,7 +21,10 @@ getDsaCallSite(CallRecord &callRecord, const DsaLibFuncInfo *dlfi = nullptr) {
 
   if (dlfi && dlfi->hasSpecFunc(*callee)) callee = dlfi->getSpecFunc(*callee);
 
-  auto &cs = *llvm::dyn_cast<llvm::CallBase>(*callRecord.first);
+  if (!callRecord.first.hasValue()) return std::nullopt;
+  auto *csPtr = llvm::dyn_cast_or_null<llvm::CallBase>(*callRecord.first);
+  if (!csPtr) return std::nullopt;
+  auto &cs = *csPtr;
   if (cs.isIndirectCall()) {
     DsaCallSite dsaCS(cs, *callee);
     return (dsaCS.getCallee() ? std::optional<DsaCallSite>(dsaCS)
@@ -59,7 +62,10 @@ SortedCallSites(llvm::CallGraphNode *cgn,
   res.reserve(cgn->size());
 
   for (auto &callRecord : *cgn) {
-    DsaCallSite dsaCS(*llvm::dyn_cast<llvm::CallBase>(*callRecord.first));
+    if (!callRecord.first.hasValue()) continue;
+    auto *cbPtr = llvm::dyn_cast_or_null<llvm::CallBase>(*callRecord.first);
+    if (!cbPtr) continue;
+    DsaCallSite dsaCS(*cbPtr);
 
     const llvm::Function *callee_func = dsaCS.getCallee();
     if (!callee_func) continue;

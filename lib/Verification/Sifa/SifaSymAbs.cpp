@@ -65,6 +65,17 @@ bool domainNeedsBlockModel(llvm::StringRef spec) {
   return false;
 }
 
+bool domainNeedsRegionModel(llvm::StringRef spec) {
+  llvm::SmallVector<llvm::StringRef, 8> parts;
+  spec.split(parts, ',');
+  for (llvm::StringRef part : parts) {
+    if (part.trim() == "RegionValues") {
+      return true;
+    }
+  }
+  return false;
+}
+
 void logProfileTiming(const char *stage,
                       std::chrono::steady_clock::duration elapsed) {
   if (!profileEnabled()) {
@@ -271,8 +282,17 @@ makeConfig(const SifaSymAbsOptions &opt) {
   cfg.set("AbstractDomain", "Variant", opt.abstractDomain);
   cfg.set("FunctionContext", "RepresentAllInstructions",
           opt.representAllInstructions);
-  if (domainNeedsBlockModel(opt.abstractDomain))
+  const llvm::StringRef aaRef = llvm::StringRef(opt.aliasAnalysis).trim();
+  const bool aaOff = aaRef.equals_insensitive("off") ||
+                     aaRef.equals_insensitive("none") ||
+                     aaRef.equals_insensitive("false");
+  if (domainNeedsRegionModel(opt.abstractDomain) ||
+      (opt.useRegionModel && !aaOff)) {
+    cfg.set("MemoryModel", "Variant", llvm::StringRef("RegionModel"));
+    cfg.set("AliasAnalysis", "Variant", opt.aliasAnalysis);
+  } else if (domainNeedsBlockModel(opt.abstractDomain)) {
     cfg.set("MemoryModel", "Variant", llvm::StringRef("BlockModel"));
+  }
   if (opt.wideningDelay >= 0)
     cfg.set("Analyzer", "WideningDelay", opt.wideningDelay);
   if (opt.wideningFrequency >= 1)

@@ -4,11 +4,13 @@
 
 #include "Verification/Sifa/Sifa.h"
 
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/CallGraph.h"
 #include "Verification/Sifa/Domain/EqDomain.h"
 #include "Verification/Sifa/Domain/ExplicitValueDomain.h"
 #include "Verification/Sifa/Domain/ReachabilityDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
@@ -26,6 +28,7 @@
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
+#include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
 
@@ -133,6 +136,28 @@ static cl::opt<bool> NoValidateSubset("no-validate-subset",
                                       cl::desc("Disable IR subset validation"),
                                       cl::init(false));
 
+static cl::opt<std::string> AliasAnalysisOpt(
+    "alias-analysis",
+    cl::desc("Alias analysis for region memory: seadsa, seadsa-ci, sparrow, "
+             "dyck, off (default: seadsa)"),
+    cl::value_desc("variant"), cl::init("seadsa"));
+
+static bool isAliasAnalysisOff(StringRef variant) {
+  StringRef v = variant.trim();
+  return v.equals_insensitive("off") || v.equals_insensitive("none") ||
+         v.equals_insensitive("false");
+}
+
+static bool specContainsToken(StringRef spec, StringRef needle) {
+  SmallVector<StringRef, 8> parts;
+  spec.split(parts, ',');
+  for (StringRef part : parts) {
+    if (part.trim() == needle)
+      return true;
+  }
+  return false;
+}
+
 static cl::opt<bool> ListFunctions("list-functions", cl::desc("List functions"),
                                    cl::init(false));
 
@@ -199,6 +224,8 @@ static bool materializeFunction(Function &F, const char *argv0) {
   return true;
 }
 
+static bool materializeAllModule(Module &M, const char *argv0);
+
 static bool materializeClosure(Module &M, ArrayRef<Function *> roots,
                                bool recursive, const char *argv0) {
   for (GlobalVariable &gv : M.globals()) {
@@ -222,6 +249,7 @@ static bool materializeClosure(Module &M, ArrayRef<Function *> roots,
   }
   if (!recursive)
     return true;
+  bool sawIndirect = false;
   while (!work.empty()) {
     Function *cur = work.front();
     work.pop();
@@ -230,8 +258,16 @@ static bool materializeClosure(Module &M, ArrayRef<Function *> roots,
         auto *CB = dyn_cast<CallBase>(&I);
         if (!CB)
           continue;
-        Function *callee = CB->getCalledFunction();
-        if (!callee || callee->isDeclaration())
+        Value *op = CB->getCalledOperand()
+                        ? CB->getCalledOperand()->stripPointerCasts()
+                        : nullptr;
+        Function *callee = dyn_cast_or_null<Function>(op);
+        if (!callee) {
+          if (!CB->isInlineAsm())
+            sawIndirect = true;
+          continue;
+        }
+        if (callee->isDeclaration())
           continue;
         if (!materializeFunction(*callee, argv0))
           return false;
@@ -240,22 +276,17 @@ static bool materializeClosure(Module &M, ArrayRef<Function *> roots,
       }
     }
   }
+  if (sawIndirect) {
+    return materializeAllModule(M, argv0);
+  }
   return true;
 }
 
 static bool materializeAllModule(Module &M, const char *argv0) {
-  for (GlobalVariable &gv : M.globals()) {
-    if (gv.isMaterializable()) {
-      if (llvm::Error err = gv.materialize()) {
-        errs() << argv0 << ": error materializing global '" << gv.getName()
-               << "': " << toString(std::move(err)) << "\n";
-        return false;
-      }
-    }
-  }
-  for (Function &F : M) {
-    if (!F.isDeclaration() && !materializeFunction(F, argv0))
-      return false;
+  if (llvm::Error err = M.materializeAll()) {
+    errs() << argv0 << ": error materializing module: "
+           << toString(std::move(err)) << "\n";
+    return false;
   }
   return true;
 }
@@ -331,7 +362,9 @@ static void runInterproceduralErrorLocations(
     const Module &M, ArrayRef<const Function *> entryFuncs,
     const std::vector<CallGraph::LOI> &lois, const DomainT &dom,
     const StateT &initial, const char *domName, bool reachabilityOnly,
-    SifaLogLevel logLevel, const std::function<void(const std::string &, const StateT &)> &printer) {
+    SifaLogLevel logLevel,
+    const std::function<void(const std::string &, const StateT &)> &printer,
+    const symabs_ai::HeapRegionOracle *oracle = nullptr) {
   SifaLogger::setLevel(logLevel);
   if (lois.empty()) {
     outs() << "No error locations found.\n";
@@ -339,7 +372,8 @@ static void runInterproceduralErrorLocations(
   }
   SifaStats stats;
   NeverFluid<StateT> fluid;
-  IcfgInterpreter<StateT> icfg(M, entryFuncs, lois, stats, dom, fluid, initial);
+  IcfgInterpreter<StateT> icfg(M, entryFuncs, lois, stats, dom, fluid, initial,
+                               oracle);
   MapBasedStorage<const BasicBlock *, StateT> storage;
   icfg.interpret(storage);
 
@@ -603,6 +637,7 @@ int main(int argc, char **argv) {
       SifaPropertyOptions propOpts;
       propOpts.useSymAbs = UseSymAbs;
       propOpts.interprocedural = Interprocedural;
+      propOpts.aliasAnalysis = AliasAnalysisOpt.getValue();
       propOpts.logLevel = logLevel;
       propOpts.symAbsOptions.abstractDomain = DomainOpt.getValue();
       propOpts.symAbsOptions.representAllInstructions =
@@ -667,6 +702,11 @@ int main(int argc, char **argv) {
       options.wideningFrequency = WideningFrequency.getValue();
       options.solverTimeoutMs = SymAbsSolverTimeoutMs.getValue();
       options.validateLlvmSubset = !NoValidateSubset;
+      options.aliasAnalysis = AliasAnalysisOpt.getValue();
+      options.useRegionModel =
+          !isAliasAnalysisOff(AliasAnalysisOpt.getValue()) &&
+          (AliasAnalysisOpt.getNumOccurrences() > 0 ||
+           specContainsToken(DomainOpt.getValue(), "RegionValues"));
       options.logLevel = logLevel;
       if (logLevel >= SifaLogLevel::Progress)
         options.progressStream = &errs();
@@ -734,7 +774,27 @@ int main(int argc, char **argv) {
         cfg.set("AbstractDomain", "Variant", options.abstractDomain);
         cfg.set("FunctionContext", "RepresentAllInstructions",
                 options.representAllInstructions);
-        {
+        const bool aaOff = isAliasAnalysisOff(options.aliasAnalysis);
+        const bool hasRegionValues =
+            specContainsToken(options.abstractDomain, "RegionValues");
+        const bool useRegionModel =
+            hasRegionValues || (options.useRegionModel && !aaOff);
+        std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
+        std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
+        if (!aaOff && (useRegionModel || options.useRegionModel)) {
+          aa = symabs_ai::createVerificationAliasAnalysis(*module,
+                                                          options.aliasAnalysis);
+          oracle =
+              std::make_unique<symabs_ai::HeapRegionOracle>(*module, aa.get());
+        }
+        if (useRegionModel) {
+          cfg.set("MemoryModel", "Variant", llvm::StringRef("RegionModel"));
+          cfg.set("AliasAnalysis", "Variant", options.aliasAnalysis);
+          if (entryMutFuncs.size() == 1 && entryMutFuncs.front() &&
+              entryMutFuncs.front()->getName() == "main") {
+            cfg.set("RegionModel", "SeedEntryGlobals", true);
+          }
+        } else {
           llvm::SmallVector<llvm::StringRef, 8> domParts;
           llvm::StringRef(options.abstractDomain).split(domParts, ',');
           for (llvm::StringRef part : domParts) {
@@ -755,6 +815,8 @@ int main(int argc, char **argv) {
         cfg.set("Analyzer", "TransfCacheSize", options.transfCacheSize);
 
         symabs_ai::ModuleContext mctx(module.get(), cfg);
+        if (oracle)
+          mctx.setHeapRegionOracle(oracle.get());
         auto rootFctx = mctx.createFunctionContext(entryMutFuncs.front());
         auto fragDecomp =
             symabs_ai::FragmentDecomposition::For(*rootFctx);
@@ -764,8 +826,14 @@ int main(int argc, char **argv) {
         SifaSymAbsDomain symDom(*rootFctx, domCtor, *analyzer);
         NeverFluid<SymAbsState> fluid;
         SifaStats stats;
+        SymAbsState initSymState = symDom.top();
+        if (entryFuncs.size() == 1) {
+          symabs_ai::domains::seedEntryGlobalsInAbstractState(
+              initSymState.get(), *rootFctx);
+        }
         IcfgInterpreter<SymAbsState> icfg(*module, entryFuncs, lois, stats,
-                                          symDom, fluid, symDom.top());
+                                          symDom, fluid, initSymState,
+                                          oracle.get());
         icfg.setCallSummarizerFactory(
             [](DagInterpreter<Transition, SymAbsState> &) {
               return std::unique_ptr<ICallSummarizer<SymAbsState>>(
@@ -847,6 +915,18 @@ int main(int argc, char **argv) {
         }
       }
 
+      std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
+      std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
+      if (!isPureReachability &&
+          !isAliasAnalysisOff(AliasAnalysisOpt.getValue())) {
+        aa = symabs_ai::createVerificationAliasAnalysis(
+            *module, AliasAnalysisOpt.getValue());
+        oracle =
+            std::make_unique<symabs_ai::HeapRegionOracle>(*module, aa.get());
+        sifaOpts.aliasAnalysis = aa.get();
+        sifaOpts.regionOracle = oracle.get();
+      }
+
       BasicBlock *targetBlock = nullptr;
       if (!BlockLabel.empty()) {
         targetBlock = findBlock(*targetFunc, BlockLabel.getValue());
@@ -894,44 +974,49 @@ int main(int argc, char **argv) {
               *module, entryFuncs, lois, dom, true, "reachability", true,
               logLevel, [](const std::string &lbl, const bool &r) {
                 outs() << lbl << (r ? " is reachable\n" : " is not reachable\n");
-              });
+              },
+              oracle.get());
         }
         if (isInterval || isBoth) {
-          IntervalDomain dom(nullptr, nullptr);
+          IntervalDomain dom(nullptr, aa.get(), oracle.get());
           runInterproceduralErrorLocations<IntervalDomain, IntervalState>(
               *module, entryFuncs, lois, dom, IntervalState(false), "interval",
               ReachabilityOnly, logLevel,
               [&](const std::string &lbl, const IntervalState &st) {
                 reportNative(lbl, dom.isBottom(st), st, "interval");
-              });
+              },
+              oracle.get());
         }
         if (isOctagon || isBoth) {
-          OctagonDomain dom(nullptr, nullptr);
+          OctagonDomain dom(nullptr, aa.get(), oracle.get());
           runInterproceduralErrorLocations<OctagonDomain, OctagonState>(
               *module, entryFuncs, lois, dom, OctagonState(false), "octagon",
               ReachabilityOnly, logLevel,
               [&](const std::string &lbl, const OctagonState &st) {
                 reportNative(lbl, dom.isBottom(st), st, "octagon");
-              });
+              },
+              oracle.get());
         }
         if (isEq) {
-          EqDomain dom(nullptr, nullptr);
+          EqDomain dom(nullptr, aa.get(), oracle.get());
           runInterproceduralErrorLocations<EqDomain, EqState>(
               *module, entryFuncs, lois, dom, EqState(false), "eq",
               ReachabilityOnly, logLevel,
               [&](const std::string &lbl, const EqState &st) {
                 reportEqState(lbl, dom, st, ReachabilityOnly);
-              });
+              },
+              oracle.get());
         }
         if (isExplicit) {
-          ExplicitValueDomain dom(nullptr, nullptr);
+          ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
           runInterproceduralErrorLocations<ExplicitValueDomain,
                                            ExplicitValueState>(
               *module, entryFuncs, lois, dom, ExplicitValueState(false),
               "explicit value", ReachabilityOnly, logLevel,
               [&](const std::string &lbl, const ExplicitValueState &st) {
                 reportExplicitState(lbl, dom, st, ReachabilityOnly);
-              });
+              },
+              oracle.get());
         }
       } else if (Interprocedural) {
         if (isPureReachability) {
@@ -946,7 +1031,7 @@ int main(int argc, char **argv) {
                  << (reachable ? " is reachable\n" : " is not reachable\n");
         }
         if (isInterval || isBoth) {
-          IntervalDomain dom(nullptr, nullptr);
+          IntervalDomain dom(nullptr, aa.get(), oracle.get());
           IntervalState state =
               targetBlock
                   ? analyzeInterproceduralTo<IntervalState>(
@@ -958,7 +1043,7 @@ int main(int argc, char **argv) {
           reportNative(label, dom.isBottom(state), state, "interval");
         }
         if (isOctagon || isBoth) {
-          OctagonDomain dom(nullptr, nullptr);
+          OctagonDomain dom(nullptr, aa.get(), oracle.get());
           OctagonState state =
               targetBlock
                   ? analyzeInterproceduralTo<OctagonState>(
@@ -970,7 +1055,7 @@ int main(int argc, char **argv) {
           reportNative(label, dom.isBottom(state), state, "octagon");
         }
         if (isEq) {
-          EqDomain dom(nullptr, nullptr);
+          EqDomain dom(nullptr, aa.get(), oracle.get());
           EqState state =
               targetBlock
                   ? analyzeInterproceduralTo<EqState>(
@@ -982,7 +1067,7 @@ int main(int argc, char **argv) {
           reportEqState(label, dom, state, ReachabilityOnly);
         }
         if (isExplicit) {
-          ExplicitValueDomain dom(nullptr, nullptr);
+          ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
           ExplicitValueState state =
               targetBlock
                   ? analyzeInterproceduralTo<ExplicitValueState>(
@@ -1012,7 +1097,7 @@ int main(int argc, char **argv) {
                                 sifaOpts)
                           : analyzeToReturnWithIntervalDomain(
                                 *targetFunc, IntervalState(false), sifaOpts);
-          IntervalDomain dom(nullptr, nullptr);
+          IntervalDomain dom(nullptr, aa.get(), oracle.get());
           reportNative(label, dom.isBottom(state), state, "interval");
         }
         if (isOctagon || isBoth) {
@@ -1022,11 +1107,11 @@ int main(int argc, char **argv) {
                                                OctagonState(false), sifaOpts)
                   : analyzeToReturnWithOctagonDomain(
                         *targetFunc, OctagonState(false), sifaOpts);
-          OctagonDomain dom(nullptr, nullptr);
+          OctagonDomain dom(nullptr, aa.get(), oracle.get());
           reportNative(label, dom.isBottom(state), state, "octagon");
         }
         if (isEq) {
-          EqDomain dom(nullptr, nullptr);
+          EqDomain dom(nullptr, aa.get(), oracle.get());
           EqState state =
               targetBlock ? analyzeToWithEqDomain(*targetFunc, *targetBlock,
                                                   EqState(false), sifaOpts)
@@ -1035,7 +1120,7 @@ int main(int argc, char **argv) {
           reportEqState(label, dom, state, ReachabilityOnly);
         }
         if (isExplicit) {
-          ExplicitValueDomain dom(nullptr, nullptr);
+          ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
           ExplicitValueState state =
               targetBlock
                   ? analyzeToWithExplicitValueDomain(

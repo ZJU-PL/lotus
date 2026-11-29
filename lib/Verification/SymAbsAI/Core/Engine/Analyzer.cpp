@@ -16,6 +16,7 @@
 #include "Verification/SymAbsAI/Core/Foundation/Repr.h"
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
+#include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/Utils.h"
 #include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
@@ -67,8 +68,12 @@ Analyzer::Analyzer(const FunctionContext &fctx, const FragmentDecomposition &fd,
 
   // abstract value associated with the entry node has to be top, except if
   // we only deliver dynamic results
-  if (mode == FULL && Results_[entry])
+  if (mode == FULL && Results_[entry]) {
     Results_[entry]->havoc();
+    if (fctx.getConfig().get<bool>("RegionModel", "SeedEntryGlobals", false)) {
+      domains::seedEntryGlobalsInAbstractState(Results_[entry].get(), fctx);
+    }
+  }
 
   // Emit a CSV header in verbose output. Must match rows printed in
   // checkWithStats(). First column always contains "STATS" to make it

@@ -21,6 +21,10 @@ class CFLSteensAAResult;
 } // namespace llvm
 
 namespace seadsa {
+class AllocWrapInfo;
+class CompleteCallGraphAnalysis;
+class DsaLibFuncInfo;
+class GlobalAnalysis;
 class SeaDsaAAResult;
 } // namespace seadsa
 
@@ -34,6 +38,9 @@ class SemiSparseProgram;
 } // namespace tpa
 
 namespace lotus {
+namespace alias {
+class AliasSpecManager;
+} // namespace alias
 namespace analysis {
 class FlowDDA;
 using DemandDrivenAA = FlowDDA;
@@ -274,10 +281,17 @@ struct AAConfig {
             Solver::Default};
   }
 
-  static AAConfig SeaDsa() {
+  static AAConfig SeaDsa_CI() {
     return {Implementation::SeaDsa, ContextSensitivity::None, 0, true,
             Solver::Default};
   }
+
+  static AAConfig SeaDsa_CS() {
+    return {Implementation::SeaDsa, ContextSensitivity::KCallSite, 1, true,
+            Solver::Default};
+  }
+
+  static AAConfig SeaDsa() { return SeaDsa_CS(); }
 
   static AAConfig AllocAA() {
     return {Implementation::AllocAA, ContextSensitivity::None, 0, true,
@@ -417,8 +431,26 @@ public:
    */
   bool isInitialized() const { return _initialized; }
 
+  /// Access underlying SeaDsa global analysis when SeaDsa backend is active.
+  const seadsa::GlobalAnalysis *getSeaDsaGlobalAnalysis() const;
+  seadsa::GlobalAnalysis *getSeaDsaGlobalAnalysis();
+  /// Access SeaDsa allocator wrapper info when SeaDsa backend is active.
+  const seadsa::AllocWrapInfo *getSeaDsaAllocWrapInfo() const;
+  /// Access SeaDsa complete call graph analysis when SeaDsa backend is active.
+  seadsa::CompleteCallGraphAnalysis *getSeaDsaCompleteCallGraph() const;
+  /// Access shared API/library specification manager (initialized lazily or
+  /// during backend setup).
+  const lotus::alias::AliasSpecManager *getSpecManager() const;
+  const llvm::TargetLibraryInfoWrapperPass *getTargetLibraryInfo() const;
+
 private:
+  struct SeaDsaState;
+
   void initialize();
+  static llvm::AliasResult querySeaDsaLocations(const SeaDsaState &state,
+                                                const llvm::Module &module,
+                                                const llvm::MemoryLocation &loc1,
+                                                const llvm::MemoryLocation &loc2);
   llvm::AliasResult queryBackend(const llvm::Value *v1, const llvm::Value *v2);
   bool isValidPointerQuery(const llvm::Value *v1, const llvm::Value *v2) const;
 
@@ -432,6 +464,8 @@ private:
   std::unique_ptr<llvm::CFLAndersAAResult> _cflanders_result;
   std::unique_ptr<llvm::CFLSteensAAResult> _cflsteens_result;
   std::unique_ptr<llvm::TargetLibraryInfoWrapperPass> _tli;
+  std::unique_ptr<SeaDsaState> _seadsa_state;
+  mutable std::unique_ptr<lotus::alias::AliasSpecManager> _spec_manager;
 #if LOTUS_AA_WRAPPER_ENABLE_DDA
   std::unique_ptr<lotus::analysis::DemandDrivenAA> _dda_aa;
 #endif

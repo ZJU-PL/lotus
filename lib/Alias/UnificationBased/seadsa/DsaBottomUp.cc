@@ -65,6 +65,7 @@ void BottomUpAnalysis::cloneAndResolveArguments(
 
   // clone and unify globals
   for (auto &kv : calleeG.globals()) {
+    if (kv.second->isNull() || !kv.second->getNode()) continue;
     Node &calleeN = *kv.second->getNode();
     // We don't care if globals got unified together, but have to respect the
     // points-to relations introduced by the callee introduced.

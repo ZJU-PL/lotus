@@ -53,6 +53,7 @@ inline bool parseSifaPropertySpecs(llvm::StringRef spec,
 inline SifaSymAbsOptions defaultPropertySymAbsOptions() {
   SifaSymAbsOptions opts;
   opts.representAllInstructions = true;
+  opts.useRegionModel = true;
   return opts;
 }
 
@@ -60,6 +61,7 @@ struct SifaPropertyOptions {
   /// Native: "Interval", "Octagon", "Eq", "ExplicitValue".
   /// With useSymAbs=true: comma-separated SymAbsAI domains (e.g. "Interval").
   std::string abstractDomain = "Interval";
+  std::string aliasAnalysis = "seadsa";
   bool useSymAbs = false;
   bool interprocedural = false;
   SifaLogLevel logLevel = SifaLogLevel::None;
