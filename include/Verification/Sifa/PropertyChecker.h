@@ -64,7 +64,7 @@ struct SifaPropertyOptions {
   /// "Eq", "ExplicitValue".
   /// With useSymAbs=true: comma-separated SymAbsAI domains (e.g. "Interval").
   std::string abstractDomain = "Interval";
-  std::string aliasAnalysis = "seadsa";
+  std::string aliasAnalysis = "seadsa-ci";
   SifaEngineKind engine = SifaEngineKind::Regex;
   bool useSymAbs = false;
   bool interprocedural = false;

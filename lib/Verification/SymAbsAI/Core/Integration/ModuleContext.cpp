@@ -85,7 +85,7 @@ const HeapRegionOracle *ModuleContext::getHeapRegionOracle() const {
   if (memVar == "RegionModel" || (!aaVar.empty() && !explicitOff)) {
     if (!explicitOff) {
       OwnedAA_ = createVerificationAliasAnalysis(
-          *Module_, aaVar.empty() ? llvm::StringRef("seadsa") : aaRef);
+          *Module_, aaVar.empty() ? llvm::StringRef("seadsa-ci") : aaRef);
     }
     OwnedOracle_ =
         std::make_unique<HeapRegionOracle>(*Module_, OwnedAA_.get());

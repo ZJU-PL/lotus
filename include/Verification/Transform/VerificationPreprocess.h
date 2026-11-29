@@ -37,7 +37,7 @@ struct VerificationPreprocessOptions {
   bool peelLoops = false;
   bool lowerUnsignedICmp = false;
   unsigned maxDevirtTargets = 16;
-  std::string aliasAnalysis = "seadsa";
+  std::string aliasAnalysis = "seadsa-ci";
 };
 
 /// Run the verification IR preprocessing pipeline on \p M.
