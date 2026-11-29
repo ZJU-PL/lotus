@@ -167,8 +167,8 @@ static cl::opt<bool> RepresentAll(
 
 static cl::opt<bool> Interprocedural(
     "interprocedural",
-    cl::desc("Check all reachable defined functions (including address-taken "
-             "callbacks when indirect calls exist)"),
+    cl::desc("Enable interprocedural callee summaries and check all reachable "
+             "defined functions (including address-taken callbacks)"),
     cl::init(false));
 
 static cl::opt<bool> PreprocessOpt(
@@ -386,6 +386,17 @@ int main(int argc, char **argv) {
       config.set("Analyzer", "WideningDelay", WideningDelay.getValue());
     if (WideningFrequency >= 0)
       config.set("Analyzer", "WideningFrequency", WideningFrequency.getValue());
+    if (Interprocedural.getNumOccurrences() > 0) {
+      config.set("ModuleContext", "Recursive", Interprocedural.getValue());
+      if (Interprocedural) {
+        // CLAM-style interprocedural mode: summarize all acyclic reachable
+        // callees rather than imposing SymAbsAI's small standalone depth and
+        // block-count guards. Recursive cycles are still cut by ModuleContext
+        // before re-entering an active function.
+        config.set("ModuleContext", "MaxRecursionDepth", -1);
+        config.set("ModuleContext", "MaxSummaryBlocks", 0);
+      }
+    }
     if (!hasExternalConfig)
       config.set("Analyzer", "SolverTimeoutMs", 1000);
 
@@ -613,8 +624,7 @@ int main(int argc, char **argv) {
     }
 
     if (!effectiveProps.empty()) {
-      const bool checkWholeReachable =
-          Interprocedural || FunctionName.getNumOccurrences() == 0;
+      const bool checkWholeReachable = Interprocedural;
       if (!checkWholeReachable) {
         const PropertyCheckReport report = checkFunctionProperties(
             analyzer.get(), targetFunc, effectiveProps, oracle.get());
