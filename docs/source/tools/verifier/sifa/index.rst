@@ -28,9 +28,11 @@ Important options
 -----------------
 
 - ``--function=<name>`` selects the function to analyze. The default is
-  ``main`` when available.
+  ``main`` when available, otherwise the first defined function.
 - ``--block=<label>`` analyzes to a named block instead of the function return.
-- ``--abstract-domain=Interval|Octagon|both`` selects the abstract domain.
+- ``--abstract-domain=<name>`` selects a native domain (for example ``Interval``,
+  ``Octagon``, ``Wrapped``, ``Congruence``, ``Gauge``, ``Eq``, or
+  ``ExplicitValue``), or a SymAbsAI domain when ``--symabs`` is enabled.
 - ``--symabs`` enables SMT-backed symbolic abstraction.
 - ``--represent-all`` includes unnamed SSA values in the printed invariant.
 - ``--widening-delay`` and ``--widening-frequency`` tune widening in SymAbs
@@ -39,6 +41,16 @@ Important options
 - ``--list-functions`` and ``--list-blocks`` inspect available analysis targets.
 - ``--log-level=none|error|warning|info|progress|debug|trace`` controls
   diagnostic output.
+- ``--interprocedural`` follows calls from the selected entry function. Use
+  ``--entry=<name[,name...]>`` to select entries, and
+  ``--interprocedural-recursive`` to compute recursive summaries.
+- ``--callstring-depth=<N>`` and ``--max-call-cache=<N>`` bound interprocedural
+  contexts and cached summaries; both are unbounded by default.
+- ``--check=<spec>`` runs Route-B property checks such as ``assert``, ``null``,
+  ``bof``, ``uaf``, ``memsafety``, or ``all``. ``--error-locations`` checks
+  module-wide error sites when interprocedural mode is enabled.
+- ``--alias-analysis=<name>`` selects the region-memory backend; ``seadsa-ci``
+  is the default.
 
 See also
 --------

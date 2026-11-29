@@ -174,8 +174,8 @@ Supported groups:
   ``purity``, ``sccp``, ``typehierarchy``, ``loop``.
 * ``checker``: ``ae``, ``concurrency``, ``framework``, ``gsaf``, ``kint``,
   ``pulse``, ``saber``, ``tpa``, ``reports``, ``typequalifier``.
-* ``concurrency``: ``mhp``, ``lockset``, ``valueflow``, ``thread``, ``clocks``,
-  ``threadapi``, ``threadlocal``, ``openmp``, ``mpi``, ``cuda``, ``linuxkernel``.
+* ``concurrency``: ``core``, ``api``, ``mhp``, ``lockset``, ``valueflow``,
+  ``thread``, ``openmp``, ``mpi``, ``cuda``, ``linuxkernel``.
 * ``dataflow``: ``ifdside``, ``mono``, ``wpds``, ``apa``, ``demandapa``, ``npa``,
   ``vasco``, ``sparta``.
 * ``security``: ``constanttime``, ``spectre``.

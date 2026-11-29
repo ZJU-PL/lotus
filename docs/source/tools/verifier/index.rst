@@ -43,11 +43,14 @@ compositional way.
 
 .. code-block:: bash
 
-   # Analyze all functions
+   # Analyze the default function (main, or the first defined function)
    ./build/bin/lotus-verify-symabs-ai example.bc
 
    # Analyze specific function
    ./build/bin/lotus-verify-symabs-ai --function=foo example.bc
+
+   # Follow calls from the selected entry function
+   ./build/bin/lotus-verify-symabs-ai --interprocedural example.bc
 
 For detailed documentation, see :doc:`symabs-ai/index`.
 
