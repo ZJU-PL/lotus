@@ -1,6 +1,7 @@
 // lotus-verify-symabs-ai.cpp - SymAbsAI static analysis tool
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
+#include "Verification/SymAbsAI/Core/Engine/InterproceduralAnalyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
@@ -17,6 +18,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <limits>
 #include <map>
 #include <memory>
 #include <string>
@@ -167,8 +169,32 @@ static cl::opt<bool> RepresentAll(
 
 static cl::opt<bool> Interprocedural(
     "interprocedural",
-    cl::desc("Enable interprocedural callee summaries and check all reachable "
-             "defined functions (including address-taken callbacks)"),
+    cl::desc("Enable CLAM-style top-down context-sensitive interprocedural "
+             "analysis (default: off, intraprocedural)"),
+    cl::init(false));
+
+static cl::opt<std::string> EntryNames(
+    "entry",
+    cl::desc("Entry function(s) for --interprocedural, comma-separated "
+             "(default: --function or 'main')"),
+    cl::value_desc("names"));
+
+static cl::opt<unsigned> CallStringDepthOpt(
+    "callstring-depth",
+    cl::desc("Call-string context suffix length for --interprocedural "
+             "(default: unbounded)"),
+    cl::init(std::numeric_limits<unsigned>::max()));
+
+static cl::opt<unsigned> MaxCallCacheOpt(
+    "max-call-cache",
+    cl::desc("Max cached call-string entries per callee for --interprocedural "
+             "(default: unbounded)"),
+    cl::init(std::numeric_limits<unsigned>::max()));
+
+static cl::opt<bool> AnalyzeRecursiveOpt(
+    "interprocedural-recursive",
+    cl::desc("Compute precise recursive call summaries in --interprocedural "
+             "(default: off, CLAM-style)"),
     cl::init(false));
 
 static cl::opt<bool> PreprocessOpt(
@@ -320,8 +346,43 @@ int main(int argc, char **argv) {
     return 0;
   }
 
+  if (!EntryNames.empty() && !Interprocedural) {
+    errs() << "Error: --entry requires --interprocedural\n";
+    return 1;
+  }
+
+  std::vector<Function *> entryFuncs;
+  if (Interprocedural && !EntryNames.empty()) {
+    SmallVector<StringRef, 4> names;
+    StringRef(EntryNames.getValue()).split(names, ',');
+    for (StringRef raw : names) {
+      StringRef name = raw.trim();
+      if (name.empty())
+        continue;
+      Function *EF = module->getFunction(name);
+      if (!EF) {
+        errs() << "Error: Entry function '" << name << "' not found\n";
+        return 1;
+      }
+      if (EF->isDeclaration() || EF->empty()) {
+        errs() << "Error: Entry function '" << name
+               << "' has no body (declaration or empty)\n";
+        return 1;
+      }
+      entryFuncs.push_back(EF);
+    }
+    if (entryFuncs.empty()) {
+      errs() << "Error: --entry did not specify any valid entry function\n";
+      return 1;
+    }
+  }
+
   Function *targetFunc = nullptr;
-  if (FunctionName.empty()) {
+  if (!FunctionName.empty()) {
+    targetFunc = module->getFunction(FunctionName);
+  } else if (!entryFuncs.empty()) {
+    targetFunc = entryFuncs.front();
+  } else {
     targetFunc = module->getFunction("main");
     if (!targetFunc)
       for (auto &F : *module)
@@ -329,8 +390,10 @@ int main(int argc, char **argv) {
           targetFunc = &F;
           break;
         }
-  } else {
-    targetFunc = module->getFunction(FunctionName);
+  }
+
+  if (Interprocedural && entryFuncs.empty() && targetFunc) {
+    entryFuncs.push_back(targetFunc);
   }
 
   if (!targetFunc) {
@@ -386,16 +449,30 @@ int main(int argc, char **argv) {
       config.set("Analyzer", "WideningDelay", WideningDelay.getValue());
     if (WideningFrequency >= 0)
       config.set("Analyzer", "WideningFrequency", WideningFrequency.getValue());
-    if (Interprocedural.getNumOccurrences() > 0) {
-      config.set("ModuleContext", "Recursive", Interprocedural.getValue());
-      if (Interprocedural) {
-        // CLAM-style interprocedural mode: summarize all acyclic reachable
-        // callees rather than imposing SymAbsAI's small standalone depth and
-        // block-count guards. Recursive cycles are still cut by ModuleContext
-        // before re-entering an active function.
+
+    bool moduleHasInvoke = false;
+    if (Interprocedural) {
+      for (Function &F : *module) {
+        if (F.isDeclaration() || F.empty())
+          continue;
+        for (BasicBlock &BB : F) {
+          if (isa<InvokeInst>(BB.getTerminator())) {
+            moduleHasInvoke = true;
+            break;
+          }
+        }
+        if (moduleHasInvoke)
+          break;
+      }
+    }
+    if (Interprocedural) {
+      config.set("ModuleContext", "Recursive", moduleHasInvoke);
+      if (moduleHasInvoke) {
         config.set("ModuleContext", "MaxRecursionDepth", -1);
         config.set("ModuleContext", "MaxSummaryBlocks", 0);
       }
+    } else {
+      config.set("ModuleContext", "Recursive", false);
     }
     if (!hasExternalConfig)
       config.set("Analyzer", "SolverTimeoutMs", 1000);
@@ -566,7 +643,7 @@ int main(int argc, char **argv) {
     };
 
     std::string fragmentStrategyValue = config.get<std::string>(
-        "FragmentDecomposition", "Strategy", "Function");
+        "FragmentDecomposition", "Strategy", "Edges");
     std::string fragmentOrigin =
         classifyOrigin(!FragmentStrategy.getValue().empty());
 
@@ -605,14 +682,8 @@ int main(int argc, char **argv) {
     ModuleContext mctx(module.get(), config);
     if (oracle)
       mctx.setHeapRegionOracle(oracle.get());
-    FunctionContext fctx(targetFunc, &mctx);
-    auto fragments = FragmentDecomposition::For(fctx);
-    auto analyzer = Analyzer::New(fctx, fragments, domain);
 
     // Check requested properties (--check, --check-assertions, --check-memsafety).
-    // Unless --function explicitly restricted analysis to a single procedure,
-    // traverse all reachable defined functions from targetFunc so whole-program
-    // bitcode checking does not miss bugs in callees or callbacks.
     std::vector<PropertyKind> effectiveProps = requestedProps;
     if (effectiveProps.empty()) {
       if (CheckAssertions)
@@ -623,9 +694,12 @@ int main(int argc, char **argv) {
       }
     }
 
-    if (!effectiveProps.empty()) {
-      const bool checkWholeReachable = Interprocedural;
-      if (!checkWholeReachable) {
+    if (!Interprocedural) {
+      FunctionContext fctx(targetFunc, &mctx);
+      auto fragments = FragmentDecomposition::For(fctx);
+      auto analyzer = Analyzer::New(fctx, fragments, domain);
+
+      if (!effectiveProps.empty()) {
         const PropertyCheckReport report = checkFunctionProperties(
             analyzer.get(), targetFunc, effectiveProps, oracle.get());
         report.print(outs(), CheckVerbose || Verbose || requestedProps.empty());
@@ -633,33 +707,67 @@ int main(int argc, char **argv) {
         return (violations < 128) ? static_cast<int>(violations) : 1;
       }
 
+      printEntryResult(analyzer.get(), targetFunc);
+      if (ShowAllBlocks) {
+        printAllBlocksResults(analyzer.get(), targetFunc);
+      } else {
+        printExitBlocksResults(analyzer.get(), targetFunc);
+      }
+
+      outs() << "Analysis completed successfully.\n";
+      return 0;
+    }
+
+    InterproceduralOptions ipOpts;
+    ipOpts.callStringDepth = CallStringDepthOpt.getValue();
+    ipOpts.maxCacheEntriesPerCallee =
+        std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
+    ipOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
+    if (WideningDelay >= 0)
+      ipOpts.widenDelay = static_cast<unsigned>(WideningDelay.getValue());
+    ipOpts.seedEntryGlobals =
+        (entryFuncs.size() == 1 && entryFuncs.front()->getName() == "main" &&
+         memoryVariant == "RegionModel");
+
+    InterproceduralAnalyzer interAnalyzer(mctx, entryFuncs, ipOpts);
+    interAnalyzer.analyze();
+
+    if (!effectiveProps.empty()) {
       PropertyCheckReport totalReport;
       totalReport.properties.assign(effectiveProps.begin(), effectiveProps.end());
+      std::vector<const Function *> constEntries(entryFuncs.begin(),
+                                                 entryFuncs.end());
       const std::unordered_set<const BasicBlock *> mustBlocks =
-          computeMustReachableBlocks(
-              ArrayRef<const Function *>{targetFunc});
-      std::map<const BasicBlock *, MemorySafetyState> targetMemoryStates;
-      if (oracle)
-        targetMemoryStates = computeFunctionMemorySafetyStates(
-            *targetFunc, oracle.get(), module->getDataLayout());
-      std::vector<Function *> reachableFuncs =
-          gatherReachableDefinedFunctions(*module, targetFunc, oracle.get());
+          computeMustReachableBlocks(constEntries);
+      SymAbsCallAssumptionHook callHook = interAnalyzer.makeCheckCallHook();
 
-      for (BasicBlock &bb : *targetFunc) {
-        const MemorySafetyState *memoryState = nullptr;
-        if (auto it = targetMemoryStates.find(&bb);
-            it != targetMemoryStates.end())
-          memoryState = &it->second;
-        checkBlockWithSymAbsState(fctx, &bb, analyzer->at(&bb), effectiveProps,
-                                  totalReport, {}, mustBlocks.count(&bb) > 0,
-                                  oracle.get(), memoryState);
+      std::vector<Function *> funcsToCheck;
+      if (FunctionName.getNumOccurrences() > 0) {
+        funcsToCheck.push_back(targetFunc);
+      } else {
+        std::unordered_set<Function *> seen;
+        for (Function *rf : interAnalyzer.reachableFunctions()) {
+          if (rf && !rf->isDeclaration() && !rf->empty() &&
+              seen.insert(rf).second)
+            funcsToCheck.push_back(rf);
+        }
+        for (Function *ef : entryFuncs) {
+          for (Function *gf :
+               gatherReachableDefinedFunctions(*module, ef, oracle.get())) {
+            if (gf && !gf->isDeclaration() && !gf->empty() &&
+                seen.insert(gf).second)
+              funcsToCheck.push_back(gf);
+          }
+        }
       }
-      for (Function *fn : reachableFuncs) {
-        if (!fn || fn == targetFunc)
-          continue;
-        FunctionContext fnCtx(fn, &mctx);
-        auto fnFrags = FragmentDecomposition::For(fnCtx);
-        auto fnAnalyzer = Analyzer::New(fnCtx, fnFrags, domain);
+
+      for (Function *fn : funcsToCheck) {
+        const FunctionContext *fnCtx = interAnalyzer.functionContextFor(fn);
+        std::unique_ptr<FunctionContext> fallbackCtx;
+        if (!fnCtx) {
+          fallbackCtx = mctx.createFunctionContext(fn);
+          fnCtx = fallbackCtx.get();
+        }
         std::map<const BasicBlock *, MemorySafetyState> fnMemoryStates;
         if (oracle)
           fnMemoryStates = computeFunctionMemorySafetyStates(
@@ -668,8 +776,16 @@ int main(int argc, char **argv) {
           const MemorySafetyState *memoryState = nullptr;
           if (auto it = fnMemoryStates.find(&bb); it != fnMemoryStates.end())
             memoryState = &it->second;
-          checkBlockWithSymAbsState(fnCtx, &bb, fnAnalyzer->at(&bb),
-                                    effectiveProps, totalReport, {},
+          const AbstractValue *bbState = interAnalyzer.at(fn, &bb);
+          std::unique_ptr<AbstractValue> bottomFallback;
+          if (!bbState) {
+            bottomFallback =
+                DomainConstructor(fnCtx->getConfig()).makeBottom(*fnCtx, &bb,
+                                                                  false);
+            bbState = bottomFallback.get();
+          }
+          checkBlockWithSymAbsState(*fnCtx, &bb, bbState, effectiveProps,
+                                    totalReport, callHook,
                                     mustBlocks.count(&bb) > 0, oracle.get(),
                                     memoryState);
         }
@@ -680,17 +796,37 @@ int main(int argc, char **argv) {
       return (violations < 128) ? static_cast<int>(violations) : 1;
     }
 
-    // Show entry point results
-    printEntryResult(analyzer.get(), targetFunc);
+    auto printValue = [](const AbstractValue *val) {
+      if (!val || val->isBottom()) {
+        outs() << "bottom\n";
+        return;
+      }
+      PrettyPrinter pp(true);
+      val->prettyPrint(pp);
+      outs() << pp.str() << "\n";
+    };
 
-    // Show results for all blocks if requested
-    if (ShowAllBlocks) {
-      printAllBlocksResults(analyzer.get(), targetFunc);
+    if (!targetFunc->empty()) {
+      outs() << "\nAnalysis result at entry:\n";
+      printValue(interAnalyzer.at(targetFunc, &targetFunc->getEntryBlock()));
     }
-    // Show exit block results by default (triggers actual analysis),
-    // or if explicitly requested
-    else {
-      printExitBlocksResults(analyzer.get(), targetFunc);
+    if (ShowAllBlocks) {
+      outs() << "\nAnalysis results for all basic blocks:\n";
+      for (BasicBlock &BB : *targetFunc) {
+        outs() << "\n--- Basic block: " << BB.getName() << " ---\n";
+        outs() << "At beginning:\n";
+        printValue(interAnalyzer.at(targetFunc, &BB));
+        outs() << "After execution:\n";
+        printValue(interAnalyzer.after(targetFunc, &BB));
+      }
+    } else {
+      outs() << "\nAnalysis results at exit blocks:\n";
+      for (BasicBlock &BB : *targetFunc) {
+        if (isa<ReturnInst>(BB.getTerminator())) {
+          outs() << "\n--- Exit block: " << BB.getName() << " ---\n";
+          printValue(interAnalyzer.after(targetFunc, &BB));
+        }
+      }
     }
 
     outs() << "Analysis completed successfully.\n";

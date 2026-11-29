@@ -6,8 +6,11 @@
 
 #pragma once
 
+#include "Verification/Sifa/EngineKind.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 
+#include <cstddef>
+#include <limits>
 #include <string>
 
 namespace llvm {
@@ -31,8 +34,21 @@ struct SifaSymAbsOptions {
   /// "OMTAnalyzer".
   std::string analyzerVariant = "UnilateralAnalyzer";
 
-  /// Whether to recursively analyze callees when encoding call semantics.
-  bool recursive = true;
+  /// Whether to recursively analyze callees when encoding call semantics in
+  /// single-function helpers (`analyzeSymAbsTo*`). Defaults to false
+  /// (intraprocedural, matching CLAM & Native Sifa).
+  bool recursive = false;
+
+  /// Explicit fixpoint engine strategy for SymAbs ICFG helpers.
+  SifaEngineKind engine = SifaEngineKind::Regex;
+
+  /// Interprocedural call-site context sensitivity and CLAM-aligned defaults.
+  unsigned callStringDepth = std::numeric_limits<unsigned>::max();
+  std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
+  bool analyzeRecursiveFunctions = false;
+  unsigned loopWidenDelay = 2;
+  bool enableNarrowing = true;
+  unsigned narrowingIterations = 2;
 
   /// Validate that the analyzed LLVM IR is within a well-defined supported
   /// subset (suitable for C/C++ bitcode after "taming" passes).

@@ -33,9 +33,15 @@
 #include "Verification/SymAbsAI/Utils/Utils.h"
 
 #include <cstdint>
+#include <functional>
 #include <list>
 #include <map>
+#include <optional>
 #include <unordered_map>
+
+namespace llvm {
+class CallBase;
+} // namespace llvm
 
 namespace symabs_ai {
 class ResultStore;
@@ -50,6 +56,10 @@ class ResultStore;
 class Analyzer {
 public:
   enum mode_t { FULL = 0, ONLY_DYNAMIC, ABS_POINTS_DYNAMIC };
+
+  using DirectCallConstraintHook = std::function<std::optional<z3::expr>(
+      const llvm::CallBase &, const FunctionContext &, const AbstractValue &,
+      const ValueMapping &, const ValueMapping &)>;
 
 protected:
   const FunctionContext &FunctionContext_;
@@ -84,6 +94,12 @@ protected:
    */
   std::map<llvm::BasicBlock *, std::set<const Fragment *>> FragMap_;
   bool FixpointComputed_ = false;
+  DirectCallConstraintHook DirectCallHook_;
+
+  bool fragmentHasInterceptedCall(const Fragment &fragment) const;
+  bool executeSegmentedBestTransformer(const AbstractValue *input,
+                                       const Fragment &fragment,
+                                       AbstractValue *result) const;
 
   void stabilizeAll();
 
@@ -112,6 +128,13 @@ protected:
            const DomainConstructor &, mode_t mode = FULL);
 
 public:
+  void setDirectCallConstraintHook(DirectCallConstraintHook hook) {
+    DirectCallHook_ = std::move(hook);
+  }
+
+  /// Seed the entry block abstract value before fixpoint stabilization.
+  void setEntryState(const AbstractValue &entryState);
+
   static std::unique_ptr<Analyzer> New(const FunctionContext &fctx,
                                        const FragmentDecomposition &frag,
                                        const DomainConstructor &domain,

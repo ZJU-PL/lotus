@@ -36,6 +36,8 @@ bool UnilateralAnalyzer::bestTransformer(const AbstractValue *input,
   if (!input || input->isBottom())
     return false;
   Analyzer::countBestTransformerCall();
+  if (fragmentHasInterceptedCall(fragment))
+    return executeSegmentedBestTransformer(input, fragment, result);
   if (std::getenv("LOTUS_TRACE_BEST_TRANSFORMER")) {
     std::cerr << "  [UnilateralAnalyzer::bestTransformer entered #"
               << Analyzer::getBestTransformerCallCount() << "]\n";

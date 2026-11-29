@@ -13,6 +13,7 @@
 set(SYMABS_AI_SOURCES
     # Analyzers
     Core/Engine/Analyzer.cpp
+    Core/Engine/InterproceduralAnalyzer.cpp
     Core/Engine/UnilateralAnalyzer.cpp
     Core/Engine/BilateralAnalyzer.cpp
     Core/Engine/OMTAnalyzer.cpp

@@ -13,6 +13,8 @@
 
 #include "Verification/Sifa/SymAbs/SifaSymAbsOptions.h"
 
+#include "llvm/ADT/ArrayRef.h"
+
 #include <memory>
 
 namespace llvm {
@@ -47,6 +49,19 @@ bool isReachableSymAbs(const llvm::Module &M, const llvm::Function &F,
 SymAbsState analyzeSymAbsToReturn(const llvm::Module &M,
                                   const llvm::Function &F,
                                   const SifaSymAbsOptions &options = {});
+
+/// Run top-down CLAM-aligned interprocedural SymAbsAI analysis from \p entries
+/// and return the abstract state at \p target in \p targetFunc.
+SymAbsState analyzeSymAbsInterproceduralTo(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const llvm::Function &targetFunc, const llvm::BasicBlock &target,
+    const SifaSymAbsOptions &options = {});
+
+/// Run top-down CLAM-aligned interprocedural SymAbsAI analysis from \p entries
+/// and return the abstract state at exit of \p targetFunc.
+SymAbsState analyzeSymAbsInterproceduralToReturn(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const llvm::Function &targetFunc, const SifaSymAbsOptions &options = {});
 
 } // namespace sifa
 } // namespace lotus

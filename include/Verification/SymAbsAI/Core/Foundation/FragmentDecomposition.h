@@ -39,6 +39,8 @@ public:
 
   static std::set<llvm::BasicBlock *> GetAbstractionPoints(llvm::Function *,
                                                            strategy);
+  static std::set<llvm::BasicBlock *>
+  GetAbstractionPoints(llvm::Function *, strategy, bool splitAtDirectCalls);
 
   /**
    * Create a fragment between two locations inside another fragment.
@@ -72,7 +74,10 @@ public:
                        const std::set<llvm::BasicBlock *> &abstraction_points);
 
   static FragmentDecomposition For(const FunctionContext &, strategy);
+  static FragmentDecomposition For(const FunctionContext &, strategy,
+                                   bool splitAtDirectCalls);
   static FragmentDecomposition For(const FunctionContext &);
+  static FragmentDecomposition ForWithCallSplitting(const FunctionContext &);
 
   using iterator = std::vector<Fragment>::const_iterator;
   iterator begin() const { return Fragments_.begin(); }

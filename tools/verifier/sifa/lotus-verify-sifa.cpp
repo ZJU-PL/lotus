@@ -27,6 +27,8 @@
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/Summarizers/ICallSummarizer.h"
 #include "Verification/Sifa/SymAbs/SifaSymAbsDomain.h"
+#include "Verification/Sifa/SymAbs/SymAbsCallSummarizer.h"
+#include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/AbstractValue.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
@@ -367,15 +369,6 @@ static bool materializeAllModule(Module &M, const char *argv0) {
   }
   return true;
 }
-
-class PassthroughSymAbsCallSummarizer final
-    : public ICallSummarizer<SymAbsState> {
-public:
-  SymAbsState summarize(const std::string &,
-                        const SymAbsState &stateAfterCall) override {
-    return stateAfterCall;
-  }
-};
 
 template <typename DomainT, typename StateT>
 static StateT analyzeToReturnGeneric(const llvm::Function &F,
@@ -858,6 +851,7 @@ int main(int argc, char **argv) {
 
       SifaSymAbsOptions options;
       options.abstractDomain = DomainOpt.getValue();
+      options.engine = selectedEngine;
       options.representAllInstructions = RepresentAll;
       options.wideningDelay =
           WideningDelay.getNumOccurrences() ? WideningDelay.getValue() : 20;
@@ -869,6 +863,13 @@ int main(int argc, char **argv) {
           !isAliasAnalysisOff(AliasAnalysisOpt.getValue()) &&
           (AliasAnalysisOpt.getNumOccurrences() > 0 ||
            specContainsToken(DomainOpt.getValue(), "RegionValues"));
+      options.callStringDepth = CallStringDepthOpt.getValue();
+      options.maxCallCacheEntries =
+          std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
+      options.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
+      options.loopWidenDelay = LoopWidenDelayOpt.getValue();
+      options.enableNarrowing = !NoNarrowingOpt.getValue();
+      options.narrowingIterations = NarrowingIterationsOpt.getValue();
       options.logLevel = logLevel;
       if (logLevel >= SifaLogLevel::Progress)
         options.progressStream = &errs();
@@ -879,7 +880,7 @@ int main(int argc, char **argv) {
       } else {
         std::vector<Function *> roots =
             Interprocedural ? entryMutFuncs : std::vector<Function *>{targetFunc};
-        if (!materializeClosure(*module, roots, options.recursive, argv[0])) {
+        if (!materializeClosure(*module, roots, Interprocedural, argv[0])) {
           return 1;
         }
       }
@@ -903,35 +904,36 @@ int main(int argc, char **argv) {
         outs() << pp.str() << "\n";
       };
 
-      const bool useIcfgSymAbs =
-          Interprocedural &&
-          (ErrorLocations || entryFuncs.size() != 1 ||
-           entryFuncs.front() != targetFunc);
-      if (useIcfgSymAbs) {
-        std::vector<CallGraph::LOI> lois;
-        if (ErrorLocations) {
-          lois = CallGraph::gatherErrorLocations(*module);
-          if (lois.empty()) {
-            outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
-            outs() << "No error locations found.\n";
-            outs() << "Sifa analysis completed successfully.\n";
-            return 0;
+      if (Interprocedural && ErrorLocations) {
+        std::vector<CallGraph::LOI> lois =
+            CallGraph::gatherErrorLocations(*module);
+        if (lois.empty()) {
+          outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
+          outs() << "No error locations found.\n";
+          outs() << "Sifa analysis completed successfully.\n";
+          return 0;
+        }
+
+        bool hasInvoke = false;
+        for (Function &F : *module) {
+          if (F.isDeclaration() || F.empty())
+            continue;
+          for (BasicBlock &BB : F) {
+            if (isa<InvokeInst>(BB.getTerminator())) {
+              hasInvoke = true;
+              break;
+            }
           }
-        } else {
-          BasicBlock *targetBlock =
-              BlockLabel.empty()
-                  ? &targetFunc->getEntryBlock()
-                  : findBlock(*targetFunc, BlockLabel.getValue());
-          if (!targetBlock) {
-            errs() << "Error: block '" << BlockLabel.getValue()
-                   << "' not found\n";
-            return 1;
-          }
-          lois.emplace_back(targetFunc, targetBlock);
+          if (hasInvoke)
+            break;
         }
 
         symabs_ai::configparser::Config cfg;
-        cfg.set("ModuleContext", "Recursive", options.recursive);
+        cfg.set("ModuleContext", "Recursive", hasInvoke);
+        if (hasInvoke) {
+          cfg.set("ModuleContext", "MaxRecursionDepth", -1);
+          cfg.set("ModuleContext", "MaxSummaryBlocks", 0);
+        }
         cfg.set("Analyzer", "Variant", options.analyzerVariant);
         cfg.set("AbstractDomain", "Variant", options.abstractDomain);
         cfg.set("FunctionContext", "RepresentAllInstructions",
@@ -988,6 +990,28 @@ int main(int argc, char **argv) {
         SifaSymAbsDomain symDom(*rootFctx, domCtor, *analyzer);
         NeverFluid<SymAbsState> fluid;
         SifaStats stats;
+        LoopFixpointOptions loopOpts;
+        loopOpts.widenDelay = options.loopWidenDelay;
+        loopOpts.enableNarrowing = options.enableNarrowing;
+        loopOpts.narrowingIterations = options.narrowingIterations;
+        CallSummarizerOptions callOpts;
+        callOpts.callStringDepth = options.callStringDepth;
+        callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
+        callOpts.widenDelay = options.loopWidenDelay;
+        callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
+        SymAbsContextCallSummarizer summarizer(
+            *module, symDom, fluid, callOpts, loopOpts, selectedEngine);
+        symDom.setContextSensitiveCallSummaries(true);
+        symDom.setReturnSummaryResolver(
+            [&](const llvm::CallBase &call,
+                const symabs_ai::FunctionContext &callerFctx,
+                const symabs_ai::ValueMapping &vmOut,
+                const llvm::Function *callee,
+                const symabs_ai::AbstractValue *summaryToken) {
+              return summarizer.resolveReturnConstraint(
+                  call, callerFctx, vmOut, callee, summaryToken);
+            });
+
         SymAbsState initSymState = symDom.top();
         if (entryFuncs.size() == 1) {
           symabs_ai::domains::seedEntryGlobalsInAbstractState(
@@ -997,36 +1021,50 @@ int main(int argc, char **argv) {
         if (selectedEngine == SifaEngineKind::Wto) {
           WtoIcfgInterpreter<SymAbsState> icfg(
               *module, entryFuncs, lois, stats, symDom, fluid, initSymState,
-              oracle.get());
-          icfg.setCallSummarizerFactory([](WtoInterpreter<SymAbsState> &) {
+              oracle.get(), loopOpts, callOpts);
+          icfg.setCallSummarizerFactory([&](WtoInterpreter<SymAbsState> &) {
             return std::unique_ptr<ICallSummarizer<SymAbsState>>(
-                new PassthroughSymAbsCallSummarizer());
+                new ForwardingSymAbsCallSummarizer(summarizer));
           });
           icfg.interpret(storage);
         } else {
           IcfgInterpreter<SymAbsState> icfg(*module, entryFuncs, lois, stats,
                                             symDom, fluid, initSymState,
                                             oracle.get());
+          icfg.setLoopFixpointOptions(loopOpts);
+          icfg.setCallSummarizerOptions(callOpts);
           icfg.setCallSummarizerFactory(
-              [](DagInterpreter<Transition, SymAbsState> &) {
+              [&](DagInterpreter<Transition, SymAbsState> &) {
                 return std::unique_ptr<ICallSummarizer<SymAbsState>>(
-                    new PassthroughSymAbsCallSummarizer());
+                    new ForwardingSymAbsCallSummarizer(summarizer));
               });
           icfg.interpret(storage);
         }
+        symDom.setReturnSummaryResolver({});
         outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
         for (const auto &loi : lois) {
           auto it = storage.getMap().find(loi.second);
           SymAbsState st =
               (it != storage.getMap().end()) ? it->second : symDom.bottom();
-          const std::string lbl =
-              ErrorLocations
-                  ? ("Error location " + formatLoiLabel(loi))
-                  : (BlockLabel.empty()
-                         ? ("Function " + targetFunc->getName().str() +
-                            " entry")
-                         : ("Block " + BlockLabel.getValue()));
-          reportSymAbs(lbl, std::move(st));
+          reportSymAbs("Error location " + formatLoiLabel(loi), std::move(st));
+        }
+      } else if (Interprocedural) {
+        outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
+        if (!BlockLabel.empty()) {
+          BasicBlock *targetBlock =
+              findBlock(*targetFunc, BlockLabel.getValue());
+          if (!targetBlock) {
+            errs() << "Error: block '" << BlockLabel.getValue()
+                   << "' not found\n";
+            return 1;
+          }
+          SymAbsState state = analyzeSymAbsInterproceduralTo(
+              *module, entryFuncs, *targetFunc, *targetBlock, options);
+          reportSymAbs("Block " + BlockLabel.getValue(), std::move(state));
+        } else {
+          reportSymAbs("Return",
+                       analyzeSymAbsInterproceduralToReturn(
+                           *module, entryFuncs, *targetFunc, options));
         }
       } else {
         unsigned nBlocks = 0;

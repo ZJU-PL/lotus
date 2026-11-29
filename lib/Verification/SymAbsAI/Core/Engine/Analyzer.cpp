@@ -13,6 +13,8 @@
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
+#include "Verification/SymAbsAI/Core/Foundation/InstructionSemantics.h"
+#include "Verification/SymAbsAI/Core/Foundation/MemoryModel.h"
 #include "Verification/SymAbsAI/Core/Foundation/Repr.h"
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
@@ -22,11 +24,15 @@
 #include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
 
 #include <atomic>
+#include <iterator>
 #include <optional>
 #include <queue>
+#include <string>
 #include <unordered_set>
 
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/InstrTypes.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/Support/Timer.h>
 
 namespace symabs_ai {
@@ -106,6 +112,243 @@ std::unique_ptr<Analyzer> Analyzer::New(const FunctionContext &fctx,
   return Analyzer::New(fctx, frag, DomainConstructor(fctx.getConfig()), mode);
 }
 
+void Analyzer::setEntryState(const AbstractValue &entryState) {
+  assert(!FixpointComputed_);
+  auto *entry = &FunctionContext_.getFunction()->getEntryBlock();
+  Stable_.insert(entry);
+  Results_[entry] = unique_ptr<AbstractValue>(entryState.clone());
+}
+
+namespace {
+llvm::Instruction *firstNonPhiInBlock(llvm::BasicBlock *bb) {
+  if (!bb)
+    return nullptr;
+  for (llvm::Instruction &I : *bb) {
+    if (!llvm::isa<llvm::PHINode>(&I))
+      return &I;
+  }
+  return nullptr;
+}
+
+const llvm::Function *getDirectDefinedCallee(const llvm::CallBase &CB) {
+  if (llvm::isa<llvm::InvokeInst>(&CB) || CB.isInlineAsm())
+    return nullptr;
+  const llvm::Value *op =
+      CB.getCalledOperand() ? CB.getCalledOperand()->stripPointerCasts()
+                             : nullptr;
+  const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
+  if (!callee || callee->isDeclaration() || callee->empty())
+    return nullptr;
+  return callee;
+}
+
+z3::expr renameDefinedFrom(const FunctionContext &fctx, const Fragment &frag,
+                           const ValueMapping &vm,
+                           const llvm::BasicBlock *bb,
+                           const llvm::Instruction *fromInst,
+                           z3::expr formula, const std::string &prefix) {
+  if (!bb || !fromInst)
+    return formula;
+  z3::context &z3 = fctx.getZ3();
+  z3::expr_vector src(z3), dst(z3);
+  for (auto it = fromInst->getIterator(), end = bb->end(); it != end; ++it) {
+    auto *mutI = const_cast<llvm::Instruction *>(&*it);
+    if (!mutI->getType()->isVoidTy() && fctx.isRepresentedValue(mutI) &&
+        frag.defines(mutI)) {
+      z3::expr cur = vm.getFullRepresentation(mutI);
+      const std::string oldName =
+          prefix + std::to_string(reinterpret_cast<std::uintptr_t>(mutI));
+      src.push_back(cur);
+      dst.push_back(z3.constant(oldName.c_str(), cur.get_sort()));
+    }
+  }
+  if (!src.empty())
+    formula = formula.substitute(src, dst);
+  return formula;
+}
+} // namespace
+
+bool Analyzer::fragmentHasInterceptedCall(const Fragment &fragment) const {
+  if (!DirectCallHook_)
+    return false;
+  llvm::BasicBlock *bb = fragment.getStart();
+  if (!bb || bb == Fragment::EXIT)
+    return false;
+  const bool singleBlockFrag =
+      (fragment.edges().empty() && fragment.includesEndBody()) ||
+      (fragment.edges().size() == 1 && !fragment.includesEndBody());
+  if (!singleBlockFrag)
+    return false;
+  for (const llvm::Instruction &I : *bb) {
+    if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      if (getDirectDefinedCallee(*CB))
+        return true;
+    }
+  }
+  return false;
+}
+
+bool Analyzer::executeSegmentedBestTransformer(const AbstractValue *input,
+                                             const Fragment &fragment,
+                                             AbstractValue *result) const {
+  if (!input || input->isBottom() || !result)
+    return false;
+  llvm::BasicBlock *bb = fragment.getStart();
+  llvm::BasicBlock *dst = fragment.getEnd();
+  if (!bb || bb == Fragment::EXIT)
+    return false;
+
+  const bool crossesEdge =
+      !fragment.edges().empty() && !fragment.includesEndBody();
+  llvm::Instruction *segStart = firstNonPhiInBlock(bb);
+  if (!segStart)
+    return false;
+
+  z3::context &z3 = FunctionContext_.getZ3();
+  InstructionSemantics instSem(FunctionContext_, fragment);
+  const AbstractValue *curVal = input;
+  std::unique_ptr<AbstractValue> ownedCur;
+  bool firstSeg = true;
+  unsigned stepTag = 0;
+
+  for (auto it = segStart->getIterator(), end = bb->end(); it != end; ++it) {
+    auto *CB = llvm::dyn_cast<llvm::CallBase>(&*it);
+    if (!CB)
+      continue;
+    const llvm::Function *callee = getDirectDefinedCallee(*CB);
+    if (!callee)
+      continue;
+
+    if (segStart != CB) {
+      auto vmIn = ValueMapping::before(FunctionContext_, fragment, segStart);
+      auto vmOut = ValueMapping::before(FunctionContext_, fragment, CB);
+      z3::expr phi = curVal->toFormula(vmIn, z3);
+      if (firstSeg) {
+        phi = phi && FunctionContext_.getMemoryModel().init_memory(vmIn.memory());
+      } else {
+        phi = renameDefinedFrom(
+            FunctionContext_, fragment, vmIn, bb, segStart, std::move(phi),
+            "__SEG_OLD_" + std::to_string(stepTag++) + "_");
+      }
+      for (auto segIt = segStart->getIterator(); &*segIt != CB; ++segIt) {
+        llvm::Instruction &I = *segIt;
+        phi = phi && instSem.visit(I);
+      }
+      if (FunctionContext_.getConfig().get<bool>("FunctionContext",
+                                                "AssumeNoUndef", false)) {
+        phi = phi && !FunctionContext_.getUndefinedBehaviorFlag();
+      }
+      auto mid = Domain_.makeBottom(FunctionContext_, bb, /*after=*/true);
+      strongestConsequence(mid.get(), phi, vmOut);
+      if (mid->isBottom())
+        return false;
+      ownedCur = std::move(mid);
+      curVal = ownedCur.get();
+      firstSeg = false;
+    }
+
+    auto vmBefore = ValueMapping::before(FunctionContext_, fragment, CB);
+    auto vmAfter = ValueMapping::after(FunctionContext_, fragment, CB);
+    z3::expr beforeFormula = curVal->toFormula(vmBefore, z3);
+    if (firstSeg) {
+      beforeFormula =
+          beforeFormula &&
+          FunctionContext_.getMemoryModel().init_memory(vmBefore.memory());
+    } else {
+      beforeFormula = renameDefinedFrom(
+          FunctionContext_, fragment, vmBefore, bb, CB,
+          std::move(beforeFormula),
+          "__SEG_OLD_" + std::to_string(stepTag++) + "_");
+    }
+
+    std::optional<z3::expr> retConstraint =
+        DirectCallHook_(*CB, FunctionContext_, *curVal, vmBefore, vmAfter);
+    z3::expr phi = beforeFormula;
+    if (retConstraint)
+      phi = phi && *retConstraint;
+
+    if (callee->onlyReadsMemory() || callee->doesNotAccessMemory() ||
+        CB->getMetadata("symbolic_abstraction")) {
+      phi = phi && (vmBefore.memory() == vmAfter.memory());
+    } else {
+      phi = phi && FunctionContext_.getMemoryModel().callInst(
+                       vmBefore.memory(), vmAfter.memory(), *CB);
+    }
+
+    auto afterCall = Domain_.makeBottom(FunctionContext_, bb, /*after=*/true);
+    strongestConsequence(afterCall.get(), phi, vmAfter);
+    if (afterCall->isBottom())
+      return false;
+    ownedCur = std::move(afterCall);
+    curVal = ownedCur.get();
+    firstSeg = false;
+
+    auto nextIt = std::next(it);
+    segStart = (nextIt != end) ? &*nextIt : nullptr;
+  }
+
+  z3::expr tailPhi = z3.bool_val(true);
+  if (segStart) {
+    auto vmTailIn = ValueMapping::before(FunctionContext_, fragment, segStart);
+    tailPhi = curVal->toFormula(vmTailIn, z3);
+    if (firstSeg) {
+      tailPhi = tailPhi &&
+                FunctionContext_.getMemoryModel().init_memory(vmTailIn.memory());
+    } else {
+      tailPhi = renameDefinedFrom(
+          FunctionContext_, fragment, vmTailIn, bb, segStart,
+          std::move(tailPhi), "__SEG_OLD_" + std::to_string(stepTag++) + "_");
+    }
+    for (auto segIt = segStart->getIterator(), end = bb->end(); segIt != end;
+         ++segIt) {
+      llvm::Instruction &I = *segIt;
+      if (!crossesEdge && I.isTerminator())
+        continue;
+      tailPhi = tailPhi && instSem.visit(I);
+    }
+  } else {
+    auto vmTail = ValueMapping::atEnd(FunctionContext_, fragment);
+    tailPhi = curVal->toFormula(vmTail, z3);
+  }
+
+  if (crossesEdge) {
+    const llvm::Instruction *term = bb->getTerminator();
+    if (term) {
+      auto vmBeforeTerm = ValueMapping::before(
+          FunctionContext_, fragment, const_cast<llvm::Instruction *>(term));
+      auto vmOut = ValueMapping::atEnd(FunctionContext_, fragment);
+      tailPhi = tailPhi && FunctionContext_.getEdgeVariable(bb, dst);
+      tailPhi = tailPhi && FunctionContext_.getMemoryModel().copy(
+                               vmBeforeTerm.memory(), vmOut.memory());
+      auto vmStart = ValueMapping::atBeginning(FunctionContext_, fragment);
+      for (llvm::Value *value : FunctionContext_.representedValues()) {
+        if (!fragment.defines(value)) {
+          tailPhi = tailPhi && (vmStart.getFullRepresentation(value) ==
+                                vmOut.getFullRepresentation(value));
+        }
+      }
+      for (const auto &edge : fragment.edges()) {
+        for (llvm::Instruction &I : fragment.edgePhis(edge)) {
+          tailPhi = tailPhi && instSem.visit(I);
+        }
+      }
+      if (FunctionContext_.getConfig().get<bool>("FunctionContext",
+                                                "AssumeNoUndef", false)) {
+        tailPhi = tailPhi && !FunctionContext_.getUndefinedBehaviorFlag();
+      }
+      return strongestConsequence(result, tailPhi, vmOut);
+    }
+  }
+
+  if (FunctionContext_.getConfig().get<bool>("FunctionContext",
+                                            "AssumeNoUndef", false)) {
+    tailPhi = tailPhi && !FunctionContext_.getUndefinedBehaviorFlag();
+  }
+
+  auto vmOut = ValueMapping::atEnd(FunctionContext_, fragment);
+  return strongestConsequence(result, tailPhi, vmOut);
+}
+
 bool Analyzer::bestTransformer(const AbstractValue *input,
                                const Fragment &fragment,
                                AbstractValue *result) const {
@@ -113,6 +356,8 @@ bool Analyzer::bestTransformer(const AbstractValue *input,
   if (!input || input->isBottom())
     return false;
   countBestTransformerCall();
+  if (fragmentHasInterceptedCall(fragment))
+    return executeSegmentedBestTransformer(input, fragment, result);
 
   std::optional<VOutBlock> vout_block;
   if (VerboseEnable)

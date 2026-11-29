@@ -1,6 +1,7 @@
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Driver/Backend.h"
 #include "Verification/Sifa/PropertyChecker.h"
+#include "Verification/Sifa/SifaSymAbs.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
@@ -9,6 +10,7 @@
 #include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
+#include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
 
 #include "TestUtils/LLVMHelpers.h"
 
@@ -2809,6 +2811,239 @@ TEST(SifaPropertyChecker, ExpandedLibcPosixModelsReallocStrchrGetoptAndIoBounds)
     // p20 store into realloc(32) Safe, snprintf(null,0) Safe, read-buf(16) Safe!
     EXPECT_GE(bc.safe, 3u) << dom;
     EXPECT_EQ(bc.error, 0u) << dom;
+  }
+}
+
+TEST(SifaPropertyChecker,
+     SymAbsInterproceduralHonorsDefaultIntraUnboundedCacheDepthAndRecursive) {
+  std::string ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+
+    define i32 @id(i32 %x) {
+    entry:
+      ret i32 %x
+    }
+
+    define i32 @relay(i32 %y) {
+    entry:
+      %z = call i32 @id(i32 %y)
+      ret i32 %z
+    }
+
+    define i32 @pos_rec(i32 %n) {
+    entry:
+      %c = icmp sgt i32 %n, 0
+      br i1 %c, label %rec, label %base
+    rec:
+      %n1 = sub nsw i32 %n, 1
+      %r = call i32 @pos_rec(i32 %n1)
+      %r1 = add nsw i32 %r, 1
+      ret i32 %r1
+    base:
+      ret i32 1
+    }
+
+    define i32 @pos_or_rec(i32 %n) {
+    entry:
+      %c = icmp sgt i32 %n, 0
+      br i1 %c, label %rec, label %base
+    rec:
+      %n1 = sub i32 %n, 1
+      %r = call i32 @pos_or_rec(i32 %n1)
+      %r1 = or i32 %r, 1
+      ret i32 %r1
+    base:
+      ret i32 1
+    }
+
+    define i32 @clamp_rec(i32 %n) {
+    entry:
+      %c = icmp sgt i32 %n, 0
+      br i1 %c, label %rec, label %base
+    rec:
+      %n1 = sub i32 %n, 1
+      %r = call i32 @clamp_rec(i32 %n1)
+      %lt = icmp slt i32 %r, 100
+      %inc = add i32 %r, 1
+      %r1 = select i1 %lt, i32 %inc, i32 100
+      ret i32 %r1
+    base:
+      ret i32 1
+    }
+  )IR";
+
+  // 20-level acyclic call chain (> old kMaxCallDepth=16).
+  for (int i = 19; i >= 0; --i) {
+    ir += "define i32 @chain_" + std::to_string(i) + "(i32 %v) {\nentry:\n";
+    if (i == 19) {
+      ir += "  ret i32 %v\n}\n";
+    } else {
+      ir += "  %r = call i32 @chain_" + std::to_string(i + 1) + "(i32 %v)\n";
+      ir += "  ret i32 %r\n}\n";
+    }
+  }
+
+  ir += R"IR(
+    define i32 @caller_intra_test() {
+    entry:
+      %v = call i32 @id(i32 7)
+      %ok = icmp eq i32 %v, 7
+      %z = zext i1 %ok to i32
+      call void @__VERIFIER_assert(i32 %z)
+      ret i32 0
+    }
+
+    define i32 @caller_cache_and_depth() {
+    entry:
+      %c0 = call i32 @id(i32 0)
+      %c1 = call i32 @id(i32 1)
+      %c2 = call i32 @id(i32 2)
+      %c3 = call i32 @id(i32 3)
+      %c4 = call i32 @id(i32 4)
+      %c5 = call i32 @id(i32 5)
+      %c6 = call i32 @id(i32 6)
+      %c7 = call i32 @id(i32 7)
+      %c8 = call i32 @id(i32 8)
+      %c9 = call i32 @id(i32 9)
+      %ok9 = icmp eq i32 %c9, 9
+      %z9 = zext i1 %ok9 to i32
+      call void @__VERIFIER_assert(i32 %z9)
+
+      %deep = call i32 @chain_0(i32 42)
+      %okd = icmp eq i32 %deep, 42
+      %zd = zext i1 %okd to i32
+      call void @__VERIFIER_assert(i32 %zd)
+
+      %r1 = call i32 @relay(i32 10)
+      %r2 = call i32 @relay(i32 20)
+      %sum = add nsw i32 %r1, %r2
+      %oks = icmp eq i32 %sum, 30
+      %zs = zext i1 %oks to i32
+      call void @__VERIFIER_assert(i32 %zs)
+      ret i32 0
+    }
+
+    define i32 @caller_rec(i32 %k) {
+    entry:
+      %q = call i32 @pos_or_rec(i32 %k)
+      %qpos = icmp sge i32 %q, 1
+      %zq = zext i1 %qpos to i32
+      call void @__VERIFIER_assert(i32 %zq)
+
+      %r = call i32 @clamp_rec(i32 %k)
+      %rge = icmp sge i32 %r, 1
+      %rle = icmp sle i32 %r, 100
+      %rboth = and i1 %rge, %rle
+      %zr = zext i1 %rboth to i32
+      call void @__VERIFIER_assert(i32 %zr)
+      ret i32 0
+    }
+
+    define i32 @caller_clamp_ret(i32 %k) {
+    entry:
+      %res = call i32 @clamp_rec(i32 %k)
+      ret i32 %res
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "SymAbsClamParity");
+  Function *intraFn = getFunctionChecked(*M, "caller_intra_test");
+  Function *cacheDepthFn = getFunctionChecked(*M, "caller_cache_and_depth");
+  Function *recCaller = getFunctionChecked(*M, "caller_rec");
+  Function *clampRetCaller = getFunctionChecked(*M, "caller_clamp_ret");
+
+  // 1. Default (interprocedural=false) SymAbs must remain strictly intraprocedural.
+  {
+    SifaPropertyOptions intraOpt;
+    intraOpt.useSymAbs = true;
+    intraOpt.abstractDomain = "Interval";
+    PropertyCheckReport intraRep = analyzeFunctionProperties(
+        *M, *intraFn, {PropertyKind::Assertion}, intraOpt);
+    EXPECT_EQ(intraRep.byProperty.at(PropertyKind::Assertion).safe, 0u);
+    EXPECT_EQ(intraRep.byProperty.at(PropertyKind::Assertion).warning, 1u);
+
+    SifaSymAbsOptions directIntra;
+    EXPECT_FALSE(directIntra.recursive);
+  }
+
+  // 2. Unbounded cache (>8 entries), unbounded depth (>16 hops), and multi-hop
+  //    call-string contexts succeed under both Regex and WTO engines.
+  for (SifaEngineKind eng : {SifaEngineKind::Regex, SifaEngineKind::Wto}) {
+    SifaPropertyOptions ipOpt;
+    ipOpt.useSymAbs = true;
+    ipOpt.interprocedural = true;
+    ipOpt.engine = eng;
+    ipOpt.abstractDomain = "Interval";
+    PropertyCheckReport rep = analyzeInterproceduralProperties(
+        *M, ArrayRef<const Function *>{cacheDepthFn}, {PropertyKind::Assertion},
+        ipOpt);
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::Assertion).safe, 3u)
+        << static_cast<int>(eng);
+    EXPECT_EQ(
+        rep.byProperty.at(PropertyKind::Assertion).potentialViolations(), 0u)
+        << static_cast<int>(eng);
+  }
+
+  // 2b. Explicit cache cap=1 + callstring-depth=0 falls back to TOP on %c9.
+  {
+    SifaPropertyOptions cappedOpt;
+    cappedOpt.useSymAbs = true;
+    cappedOpt.interprocedural = true;
+    cappedOpt.abstractDomain = "Interval";
+    cappedOpt.callStringDepth = 0;
+    cappedOpt.maxCallCacheEntries = 1;
+    PropertyCheckReport cappedRep = analyzeInterproceduralProperties(
+        *M, ArrayRef<const Function *>{cacheDepthFn}, {PropertyKind::Assertion},
+        cappedOpt);
+    EXPECT_GE(cappedRep.byProperty.at(PropertyKind::Assertion).warning, 1u);
+  }
+
+  // 3. Recursive calls are conservatively cut at top by default, and proven safe
+  //    when analyzeRecursiveFunctions (--interprocedural-recursive) is enabled.
+  //    (pos_or_rec and clamp_rec force SymAbsContextCallSummarizer rather than
+  //    native Octagon pre-filter.)
+  for (SifaEngineKind eng : {SifaEngineKind::Regex, SifaEngineKind::Wto}) {
+    SifaPropertyOptions noRecOpt;
+    noRecOpt.useSymAbs = true;
+    noRecOpt.interprocedural = true;
+    noRecOpt.engine = eng;
+    noRecOpt.abstractDomain = "Interval";
+    noRecOpt.analyzeRecursiveFunctions = false;
+    PropertyCheckReport noRecRep = analyzeInterproceduralProperties(
+        *M, ArrayRef<const Function *>{recCaller}, {PropertyKind::Assertion},
+        noRecOpt);
+    EXPECT_EQ(noRecRep.byProperty.at(PropertyKind::Assertion).warning, 2u)
+        << static_cast<int>(eng);
+
+    SifaPropertyOptions recOpt = noRecOpt;
+    recOpt.analyzeRecursiveFunctions = true;
+    PropertyCheckReport recRep = analyzeInterproceduralProperties(
+        *M, ArrayRef<const Function *>{recCaller}, {PropertyKind::Assertion},
+        recOpt);
+    EXPECT_EQ(recRep.byProperty.at(PropertyKind::Assertion).safe, 2u)
+        << static_cast<int>(eng);
+    EXPECT_EQ(
+        recRep.byProperty.at(PropertyKind::Assertion).potentialViolations(), 0u)
+        << static_cast<int>(eng);
+  }
+
+  // 4. SifaSymAbs standalone interprocedural helpers honor the same options
+  //    including recursive narrowing ([1, 100]).
+  for (SifaEngineKind eng : {SifaEngineKind::Regex, SifaEngineKind::Wto}) {
+    SifaSymAbsOptions symIp;
+    symIp.abstractDomain = "Interval";
+    symIp.representAllInstructions = true;
+    symIp.engine = eng;
+    symIp.solverTimeoutMs = 2000;
+    symIp.analyzeRecursiveFunctions = true;
+    auto recState = lotus::sifa::analyzeSymAbsInterproceduralToReturn(
+        *M, ArrayRef<const Function *>{clampRetCaller}, *clampRetCaller, symIp);
+    ASSERT_NE(recState, nullptr);
+    EXPECT_FALSE(recState->isBottom());
+    symabs_ai::PrettyPrinter pp(/*output_html=*/false);
+    recState->prettyPrint(pp);
+    EXPECT_NE(pp.str().find("[1, 100]"), std::string::npos) << pp.str();
   }
 }
 

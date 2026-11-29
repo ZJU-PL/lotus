@@ -85,9 +85,6 @@ public:
       : stats_(stats), M_(M), domain_(&domain),
         procEval_(std::move(procEvaluator)), options_(options) {}
 
-  static constexpr std::size_t kMaxCacheEntriesPerCallee = 8;
-  static constexpr unsigned kMaxCallDepth = 16;
-
   StateT summarize(const std::string &calleeName,
                    const StateT &inputAfterCall) override {
     return summarizeInternal(nullptr, calleeName, inputAfterCall);

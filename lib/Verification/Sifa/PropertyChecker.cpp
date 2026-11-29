@@ -32,6 +32,7 @@
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/Summarizers/ICallSummarizer.h"
 #include "Verification/Sifa/Summarizers/LoopThresholds.h"
+#include "Verification/Sifa/SymAbs/SymAbsCallSummarizer.h"
 #include "Verification/Sifa/SymAbs/SifaSymAbsDomain.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/ConcreteState.h"
@@ -2853,21 +2854,20 @@ PropertyCheckReport runNativePropertyChecks(
   return report;
 }
 
-bool isRepresentableIntOrPtrType(llvm::Type *ty) {
-  return ty && (ty->isPointerTy() ||
-                (ty->isIntegerTy() && ty->getIntegerBitWidth() >= 1 &&
-                 ty->getIntegerBitWidth() <= 64));
-}
-
 bool isSafeCallToStep(const llvm::CallBase &CB) {
   if (CB.isTerminator())
     return false;
+  auto isIntOrPtr = [](llvm::Type *ty) -> bool {
+    return ty && (ty->isPointerTy() ||
+                  (ty->isIntegerTy() && ty->getIntegerBitWidth() >= 1 &&
+                   ty->getIntegerBitWidth() <= 64));
+  };
   auto typeOk = [&](llvm::Type *ty) -> bool {
     if (!ty || ty->isVoidTy())
       return true;
     if (ty->isLabelTy() || ty->isMetadataTy() || ty->isTokenTy())
       return true;
-    return isRepresentableIntOrPtrType(ty);
+    return isIntOrPtr(ty);
   };
   if (!typeOk(CB.getType()))
     return false;
@@ -2882,417 +2882,6 @@ bool isSafeCallToStep(const llvm::CallBase &CB) {
   }
   return true;
 }
-
-std::optional<z3::expr>
-callerValueExpr(const symabs_ai::FunctionContext &callerFctx,
-                const symabs_ai::ValueMapping &vmCaller, llvm::Value *val) {
-  if (!val)
-    return std::nullopt;
-  z3::context &z3 = callerFctx.getZ3();
-  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(val)) {
-    if (CI->getBitWidth() >= 1 && CI->getBitWidth() <= 64) {
-      return z3::expr(symabs_ai::ConcreteState::Value(
-          &z3, CI->getZExtValue(), static_cast<int>(CI->getBitWidth())));
-    }
-    return std::nullopt;
-  }
-  if (llvm::isa<llvm::ConstantPointerNull>(val))
-    return callerFctx.getMemoryModel().make_nullptr();
-  if (callerFctx.isRepresentedValue(val) &&
-      isRepresentableIntOrPtrType(val->getType())) {
-    return vmCaller.getFullRepresentation(val);
-  }
-  return std::nullopt;
-}
-
-class SymAbsContextCallSummarizer final : public ICallSummarizer<SymAbsState> {
-public:
-  static constexpr std::size_t kMaxCacheEntriesPerCallee = 8;
-  static constexpr unsigned kMaxCallDepth = 16;
-
-  SymAbsContextCallSummarizer(const llvm::Module &M,
-                              const SifaSymAbsDomain &symDom,
-                              const IFluid<SymAbsState> &fluid)
-      : M_(M), symDom_(symDom), fluid_(fluid) {}
-
-  SymAbsState summarize(const std::string &calleeName,
-                        const SymAbsState &inputAfterCall) override {
-    if (symDom_.isBottom(inputAfterCall))
-      return symDom_.bottom();
-
-    const llvm::Function *callee = M_.getFunction(calleeName);
-    if (!callee || callee->isDeclaration() || callee->empty())
-      return inputAfterCall;
-
-    auto &entries = resultCache_[callee];
-    for (const auto &entry : entries) {
-      if (symDom_.equal(entry.input, inputAfterCall))
-        return entry.token;
-    }
-
-    if (inProgress_.count(callee) > 0 || callDepth_ >= kMaxCallDepth) {
-      return symDom_.makeTopAt(
-          &const_cast<llvm::Function *>(callee)->getEntryBlock(),
-          /*after=*/false);
-    }
-
-    if (entries.size() >= kMaxCacheEntriesPerCallee) {
-      auto topIt = topSummaryCache_.find(callee);
-      if (topIt != topSummaryCache_.end())
-        return topIt->second.token;
-
-      ActiveGuard guard(inProgress_, callDepth_, callee);
-      SymAbsState topIn = symDom_.makeTopAt(
-          &const_cast<llvm::Function *>(callee)->getEntryBlock(),
-          /*after=*/false);
-      auto summary = computeCalleeExitSummary(*callee, topIn);
-      SymAbsState token = symDom_.bottom();
-      if (!summary->branches.empty()) {
-        token = symDom_.makeTopAt(
-            &const_cast<llvm::Function *>(callee)->getEntryBlock(),
-            /*after=*/false);
-        tokenMap_.emplace(token.get(), summary);
-      }
-      topSummaryCache_.emplace(callee,
-                               CachedEntry{topIn, token, std::move(summary)});
-      return token;
-    }
-
-    ActiveGuard guard(inProgress_, callDepth_, callee);
-    auto summary = computeCalleeExitSummary(*callee, inputAfterCall);
-    SymAbsState token = symDom_.bottom();
-    if (!summary->branches.empty()) {
-      token = symDom_.makeTopAt(
-          &const_cast<llvm::Function *>(callee)->getEntryBlock(),
-          /*after=*/false);
-      tokenMap_.emplace(token.get(), summary);
-    }
-    entries.push_back(CachedEntry{inputAfterCall, token, std::move(summary)});
-    return token;
-  }
-
-  std::optional<z3::expr> resolveReturnConstraint(
-      const llvm::CallBase &call, const symabs_ai::FunctionContext &callerFctx,
-      const symabs_ai::ValueMapping &vmCallAfter, const llvm::Function *callee,
-      const symabs_ai::AbstractValue *summaryToken) const {
-    if (!callee || !summaryToken)
-      return std::nullopt;
-    auto tIt = tokenMap_.find(summaryToken);
-    if (tIt == tokenMap_.end() || !tIt->second)
-      return std::nullopt;
-
-    const CalleeExitSummary &summary = *tIt->second;
-    z3::context &z3 = callerFctx.getZ3();
-    if (summary.branches.empty())
-      return z3.bool_val(false);
-
-    const symabs_ai::FunctionContext &calleeFctx =
-        symDom_.functionContextFor(callee);
-    const std::string callTag =
-        std::to_string(reinterpret_cast<std::uintptr_t>(&call));
-
-    std::optional<z3::expr> callerResultExpr;
-    if (!call.getType()->isVoidTy() &&
-        isRepresentableIntOrPtrType(call.getType())) {
-      auto *mutCall = const_cast<llvm::CallBase *>(&call);
-      if (callerFctx.isRepresentedValue(mutCall))
-        callerResultExpr = vmCallAfter.getFullRepresentation(mutCall);
-    }
-
-    auto renameAllConstants = [&](const z3::expr &e,
-                                  const std::string &prefix) -> z3::expr {
-      const std::vector<z3::expr> consts = expr_constants(e);
-      if (consts.empty())
-        return e;
-      z3::expr_vector src(z3), dst(z3);
-      for (const z3::expr &c : consts) {
-        const std::string newName = prefix + c.decl().name().str();
-        src.push_back(c);
-        dst.push_back(z3.constant(newName.c_str(), c.get_sort()));
-      }
-      return z3::expr(e).substitute(src, dst);
-    };
-
-    z3::expr disj = z3.bool_val(false);
-    bool addedBranch = false;
-    for (std::size_t bIdx = 0; bIdx < summary.branches.size(); ++bIdx) {
-      const CalleeReturnBranch &br = summary.branches[bIdx];
-      if (!br.retBB || !br.retInst || !br.stateBeforeRet ||
-          br.stateBeforeRet->isBottom()) {
-        continue;
-      }
-      addedBranch = true;
-      auto calleeFrag = symabs_ai::FragmentDecomposition::FragmentForBody(
-          calleeFctx, br.retBB);
-      auto vmRet = symabs_ai::ValueMapping::before(
-          calleeFctx, calleeFrag, const_cast<llvm::ReturnInst *>(br.retInst));
-      const std::string branchPrefix =
-          "__SYMRET_" + callTag + "_" + std::to_string(bIdx) + "_";
-
-      z3::expr branchCond =
-          renameAllConstants(br.stateBeforeRet->toFormula(vmRet, z3), branchPrefix);
-
-      // Propagate non-local RegionValues slot post-conditions (globals/escaped)
-      // directly onto caller's vmCallAfter memory.
-      std::vector<const symabs_ai::AbstractValue *> retComps;
-      br.stateBeforeRet->gatherFlattenedSubcomponents(&retComps);
-      const symabs_ai::HeapRegionOracle *oracle =
-          callerFctx.getModuleContext().getHeapRegionOracle();
-      for (const symabs_ai::AbstractValue *comp : retComps) {
-        if (!comp || comp->isTop() || comp->isBottom())
-          continue;
-        if (const auto *rsi =
-                dynamic_cast<const symabs_ai::domains::RegionSlotInterval *>(
-                    comp)) {
-          if (oracle &&
-              oracle->isLocalAllocaOf(rsi->slotInfo().key.regionId, *callee))
-            continue;
-          if (callerFctx.findRegionSlot(rsi->slotInfo().key)) {
-            branchCond = branchCond && rsi->toFormula(vmCallAfter, z3);
-          }
-        } else if (const auto *rsn =
-                       dynamic_cast<const symabs_ai::domains::RegionSlotNonNull *>(
-                           comp)) {
-          if (oracle &&
-              oracle->isLocalAllocaOf(rsn->slotInfo().key.regionId, *callee))
-            continue;
-          if (callerFctx.findRegionSlot(rsn->slotInfo().key)) {
-            branchCond = branchCond && rsn->toFormula(vmCallAfter, z3);
-          }
-        }
-      }
-
-      // Tie callee formal parameters back to caller's actual expressions so
-      // relational/identity callees preserve symbolic equalities across calls.
-      unsigned actualIdx = 0;
-      for (const llvm::Argument &formal : callee->args()) {
-        while (actualIdx < call.arg_size() &&
-               call.getArgOperand(actualIdx)->getType()->isMetadataTy()) {
-          ++actualIdx;
-        }
-        if (actualIdx >= call.arg_size())
-          break;
-        llvm::Value *actual = call.getArgOperand(actualIdx);
-        ++actualIdx;
-        if (!calleeFctx.isRepresentedValue(
-                const_cast<llvm::Argument *>(&formal))) {
-          continue;
-        }
-        if (!isRepresentableIntOrPtrType(formal.getType()) ||
-            !isRepresentableIntOrPtrType(actual->getType())) {
-          continue;
-        }
-        z3::expr formalRenamed = renameAllConstants(
-            vmRet.getFullRepresentation(const_cast<llvm::Argument *>(&formal)),
-            branchPrefix);
-        if (auto actualExpr = callerValueExpr(callerFctx, vmCallAfter, actual)) {
-          if (z3::eq(formalRenamed.get_sort(), actualExpr->get_sort())) {
-            branchCond = branchCond && (formalRenamed == *actualExpr);
-          }
-        }
-      }
-
-      if (callerResultExpr && br.retInst->getNumOperands() > 0) {
-        llvm::Value *retVal = br.retInst->getReturnValue();
-        std::optional<z3::expr> retRenamed;
-        if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(retVal)) {
-          if (CI->getBitWidth() >= 1 && CI->getBitWidth() <= 64) {
-            retRenamed = z3::expr(symabs_ai::ConcreteState::Value(
-                &z3, CI->getZExtValue(), static_cast<int>(CI->getBitWidth())));
-          }
-        } else if (llvm::isa<llvm::ConstantPointerNull>(retVal)) {
-          retRenamed = calleeFctx.getMemoryModel().make_nullptr();
-        } else if (calleeFctx.isRepresentedValue(retVal) &&
-                   isRepresentableIntOrPtrType(retVal->getType())) {
-          retRenamed = renameAllConstants(vmRet.getFullRepresentation(retVal),
-                                          branchPrefix);
-        }
-        if (retRenamed &&
-            z3::eq(retRenamed->get_sort(), callerResultExpr->get_sort())) {
-          branchCond = branchCond && (*callerResultExpr == *retRenamed);
-        }
-      }
-
-      disj = disj || branchCond;
-    }
-
-    if (!addedBranch)
-      return std::nullopt;
-    return disj;
-  }
-
-private:
-  struct CalleeReturnBranch {
-    llvm::BasicBlock *retBB = nullptr;
-    const llvm::ReturnInst *retInst = nullptr;
-    SymAbsState stateBeforeRet;
-  };
-
-  struct CalleeExitSummary {
-    const llvm::Function *callee = nullptr;
-    std::vector<CalleeReturnBranch> branches;
-  };
-
-  struct CachedEntry {
-    SymAbsState input;
-    SymAbsState token;
-    std::shared_ptr<const CalleeExitSummary> summary;
-  };
-
-  struct ActiveGuard {
-    std::unordered_set<const llvm::Function *> &inProgress;
-    unsigned &depth;
-    const llvm::Function *fn;
-    ActiveGuard(std::unordered_set<const llvm::Function *> &s, unsigned &d,
-                const llvm::Function *f)
-        : inProgress(s), depth(d), fn(f) {
-      inProgress.insert(fn);
-      ++depth;
-    }
-    ~ActiveGuard() {
-      --depth;
-      inProgress.erase(fn);
-    }
-  };
-
-  struct CalleeResources {
-    std::vector<llvm::BasicBlock *> retBlocks;
-    std::unique_ptr<ProcedureResources> procRes;
-  };
-
-  const CalleeResources &getOrCreateResources(const llvm::Function &callee) {
-    auto it = procResMap_.find(&callee);
-    if (it != procResMap_.end())
-      return *it->second;
-    auto entry = std::make_unique<CalleeResources>();
-    auto *mutCallee = const_cast<llvm::Function *>(&callee);
-    for (llvm::BasicBlock &BB : *mutCallee) {
-      if (llvm::isa<llvm::ReturnInst>(BB.getTerminator()))
-        entry->retBlocks.push_back(&BB);
-    }
-    if (!entry->retBlocks.empty()) {
-      entry->procRes = std::make_unique<ProcedureResources>(
-          localStats_, callee, entry->retBlocks,
-          std::vector<const llvm::Function *>{});
-    }
-    auto inserted = procResMap_.emplace(&callee, std::move(entry));
-    return *inserted.first->second;
-  }
-
-  std::shared_ptr<const CalleeExitSummary>
-  computeCalleeExitSummary(const llvm::Function &callee,
-                           const SymAbsState &entryState) {
-    auto summary = std::make_shared<CalleeExitSummary>();
-    summary->callee = &callee;
-    const CalleeResources &cRes = getOrCreateResources(callee);
-    if (cRes.retBlocks.empty() || !cRes.procRes)
-      return summary;
-
-    DagInterpreter<Transition, SymAbsState> localDag(localStats_, symDom_,
-                                                     fluid_);
-    FixpointLoopSummarizer<Transition, SymAbsState> localLoopSum(
-        localStats_, symDom_, fluid_, localDag);
-    localDag.setLoopSummarizer(localLoopSum);
-    localDag.setCallSummarizer(this);
-
-    MapBasedStorage<const llvm::BasicBlock *, SymAbsState> retStorage;
-    NoOpEnterCallRegistrar<SymAbsState> noop;
-    localDag.interpretWithCalls(cRes.procRes->getRegexDag(),
-                                cRes.procRes->getDagOverlayPathToLois(),
-                                entryState, retStorage, noop);
-
-    auto firstNonPhiInBlock = [](llvm::BasicBlock *bb) -> const llvm::Instruction * {
-      for (const llvm::Instruction &I : *bb) {
-        if (!llvm::isa<llvm::PHINode>(&I))
-          return &I;
-      }
-      return nullptr;
-    };
-
-    for (llvm::BasicBlock *retBB : cRes.retBlocks) {
-      auto rIt = retStorage.getMap().find(retBB);
-      if (rIt == retStorage.getMap().end() || symDom_.isBottom(rIt->second))
-        continue;
-      const auto *retInst =
-          llvm::dyn_cast<llvm::ReturnInst>(retBB->getTerminator());
-      if (!retInst)
-        continue;
-
-      SymAbsState cur = rIt->second;
-      const llvm::Instruction *segStart = firstNonPhiInBlock(retBB);
-      if (segStart && segStart != retInst && !symDom_.isBottom(cur)) {
-        for (llvm::BasicBlock::const_iterator bIt = segStart->getIterator(),
-                                              bEnd = retBB->end();
-             bIt != bEnd && &*bIt != retInst && !symDom_.isBottom(cur); ++bIt) {
-          const llvm::Instruction &I = *bIt;
-          const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
-          if (!CB)
-            continue;
-          const llvm::Function *nestedCallee = CB->getCalledFunction();
-          if (!nestedCallee || nestedCallee->isDeclaration() ||
-              nestedCallee->empty() || llvm::isa<llvm::InvokeInst>(CB)) {
-            continue;
-          }
-          if (segStart != &I) {
-            cur = symDom_.post(
-                Transition::makeEdge(0, retBB, retBB, 0, 1, segStart, &I), cur);
-            if (symDom_.isBottom(cur))
-              break;
-          }
-          const Transition callT = Transition::makeReturnSummary(
-              0, retBB, retBB, 0, 1, nestedCallee, CB);
-          const SymAbsState afterNestedCall = symDom_.postCall(callT, cur);
-          const SymAbsState nestedSum =
-              summarize(nestedCallee->getName().str(), afterNestedCall);
-          cur = symDom_.postReturn(callT, cur, nestedSum);
-          auto nextIt = std::next(bIt);
-          segStart = (nextIt != bEnd) ? &*nextIt : retInst;
-        }
-        if (!symDom_.isBottom(cur) && segStart && segStart != retInst) {
-          cur = symDom_.post(
-              Transition::makeEdge(0, retBB, retBB, 0, 1, segStart, retInst),
-              cur);
-        }
-      }
-
-      if (!symDom_.isBottom(cur)) {
-        summary->branches.push_back(
-            CalleeReturnBranch{retBB, retInst, std::move(cur)});
-      }
-    }
-    return summary;
-  }
-
-  const llvm::Module &M_;
-  const SifaSymAbsDomain &symDom_;
-  const IFluid<SymAbsState> &fluid_;
-  SifaStats localStats_;
-  std::unordered_set<const llvm::Function *> inProgress_;
-  unsigned callDepth_ = 0;
-  std::unordered_map<const llvm::Function *, std::vector<CachedEntry>>
-      resultCache_;
-  std::unordered_map<const llvm::Function *, CachedEntry> topSummaryCache_;
-  std::unordered_map<const symabs_ai::AbstractValue *,
-                     std::shared_ptr<const CalleeExitSummary>>
-      tokenMap_;
-  std::unordered_map<const llvm::Function *, std::unique_ptr<CalleeResources>>
-      procResMap_;
-};
-
-class ForwardingSymAbsCallSummarizer final
-    : public ICallSummarizer<SymAbsState> {
-public:
-  explicit ForwardingSymAbsCallSummarizer(SymAbsContextCallSummarizer &shared)
-      : shared_(shared) {}
-
-  SymAbsState summarize(const std::string &calleeName,
-                        const SymAbsState &stateAfterCall) override {
-    return shared_.summarize(calleeName, stateAfterCall);
-  }
-
-private:
-  SymAbsContextCallSummarizer &shared_;
-};
 
 bool domainNeedsBlockModel(llvm::StringRef spec) {
   llvm::SmallVector<llvm::StringRef, 8> parts;
@@ -3418,8 +3007,13 @@ PropertyCheckReport runSymAbsPropertyChecks(
   }
 
   symabs_ai::configparser::Config cfg;
-  cfg.set("ModuleContext", "Recursive",
-          symOpt.recursive && (!options.interprocedural || hasModuleInvoke));
+  const bool enableModuleRecursive =
+      options.interprocedural ? hasModuleInvoke : symOpt.recursive;
+  cfg.set("ModuleContext", "Recursive", enableModuleRecursive);
+  if (enableModuleRecursive) {
+    cfg.set("ModuleContext", "MaxRecursionDepth", -1);
+    cfg.set("ModuleContext", "MaxSummaryBlocks", 0);
+  }
   cfg.set("Analyzer", "Variant", symOpt.analyzerVariant);
   cfg.set("AbstractDomain", "Variant", effectiveDomain);
   // Route-B SMT block checking correlates instructions by SSA Value*, so enable
@@ -3457,6 +3051,15 @@ PropertyCheckReport runSymAbsPropertyChecks(
   SifaSymAbsDomain symDom(*rootFctx, domCtor, *analyzer);
   NeverFluid<SymAbsState> fluid;
   SifaStats stats;
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  CallSummarizerOptions callOpts;
+  callOpts.callStringDepth = options.callStringDepth;
+  callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
+  callOpts.widenDelay = options.loopWidenDelay;
+  callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
 
   if (!options.interprocedural) {
     std::vector<llvm::BasicBlock *> loiBlocks;
@@ -3471,7 +3074,7 @@ PropertyCheckReport runSymAbsPropertyChecks(
     symabs_ai::domains::seedEntryGlobalsInAbstractState(initial.get(),
                                                         *rootFctx);
     if (options.engine == SifaEngineKind::Wto) {
-      WtoInterpreter<SymAbsState> wtoIpr(stats, symDom, fluid);
+      WtoInterpreter<SymAbsState> wtoIpr(stats, symDom, fluid, loopOpts);
       std::unordered_set<const llvm::BasicBlock *> loiSet(loiBlocks.begin(),
                                                           loiBlocks.end());
       std::unordered_set<const llvm::Function *> emptyEnters;
@@ -3480,8 +3083,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
     } else {
       ProcedureResources res(stats, *rootFn, loiBlocks);
       DagInterpreter<Transition, SymAbsState> ipr(stats, symDom, fluid);
-      FixpointLoopSummarizer<Transition, SymAbsState> loopSum(stats, symDom,
-                                                              fluid, ipr);
+      FixpointLoopSummarizer<Transition, SymAbsState> loopSum(
+          stats, symDom, fluid, ipr, nullptr, loopOpts);
       ipr.setLoopSummarizer(loopSum);
 
       ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
@@ -3501,8 +3104,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
     return report;
   }
 
-  auto sharedSummarizer =
-      std::make_unique<SymAbsContextCallSummarizer>(M, symDom, fluid);
+  auto sharedSummarizer = std::make_unique<SymAbsContextCallSummarizer>(
+      M, symDom, fluid, callOpts, loopOpts, options.engine);
   symDom.setContextSensitiveCallSummaries(true);
   symDom.setReturnSummaryResolver(
       [&](const llvm::CallBase &call, const symabs_ai::FunctionContext &callerFctx,
@@ -3521,7 +3124,7 @@ PropertyCheckReport runSymAbsPropertyChecks(
   if (options.engine == SifaEngineKind::Wto) {
     WtoIcfgInterpreter<SymAbsState> icfg(
         M, entryFunctions, unresolvedLois, stats, symDom, fluid, icfgInitial,
-        oracle.get());
+        oracle.get(), loopOpts, callOpts);
     icfg.setCallSummarizerFactory([&](WtoInterpreter<SymAbsState> &) {
       return std::unique_ptr<ICallSummarizer<SymAbsState>>(
           new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
@@ -3530,6 +3133,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
   } else {
     IcfgInterpreter<SymAbsState> icfg(M, entryFunctions, unresolvedLois, stats,
                                       symDom, fluid, icfgInitial, oracle.get());
+    icfg.setLoopFixpointOptions(loopOpts);
+    icfg.setCallSummarizerOptions(callOpts);
     icfg.setCallSummarizerFactory([&](DagInterpreter<Transition, SymAbsState> &) {
       return std::unique_ptr<ICallSummarizer<SymAbsState>>(
           new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
@@ -3559,7 +3164,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
     MapBasedStorage<const llvm::BasicBlock *, SymAbsState> indStorage;
     if (options.engine == SifaEngineKind::Wto) {
       WtoIcfgInterpreter<SymAbsState> indIcfg(
-          M, indFn, indLois, stats, symDom, fluid, indInit, oracle.get());
+          M, indFn, indLois, stats, symDom, fluid, indInit, oracle.get(),
+          loopOpts, callOpts);
       indIcfg.setCallSummarizerFactory([&](WtoInterpreter<SymAbsState> &) {
         return std::unique_ptr<ICallSummarizer<SymAbsState>>(
             new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
@@ -3568,6 +3174,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
     } else {
       IcfgInterpreter<SymAbsState> indIcfg(
           M, indFn, indLois, stats, symDom, fluid, indInit, oracle.get());
+      indIcfg.setLoopFixpointOptions(loopOpts);
+      indIcfg.setCallSummarizerOptions(callOpts);
       indIcfg.setCallSummarizerFactory(
           [&](DagInterpreter<Transition, SymAbsState> &) {
             return std::unique_ptr<ICallSummarizer<SymAbsState>>(
@@ -3623,8 +3231,8 @@ PropertyCheckReport runSymAbsPropertyChecks(
         const Transition callT = Transition::makeReturnSummary(
             0, cbBlock, cbBlock, 0, 1, callee, &CB);
         const SymAbsState calleeIn = symDom.postCall(callT, beforeState);
-        const SymAbsState summary =
-            sharedSummarizer->summarize(callee->getName().str(), calleeIn);
+        const SymAbsState summary = sharedSummarizer->summarizeCall(
+            callT, callee->getName().str(), calleeIn);
         if (symDom.isBottom(summary)) {
           solver.add(z3.bool_val(false));
           return;

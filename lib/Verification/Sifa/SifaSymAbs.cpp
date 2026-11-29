@@ -11,12 +11,19 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "Verification/Sifa/Fluid/NeverFluid.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
+#include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
+#include "Verification/Sifa/Interpreter/NoOpEnterCallRegistrar.h"
+#include "Verification/Sifa/Interpreter/WtoInterpreter.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 #include "Verification/Sifa/Procedure/ProcedureResources.h"
 #include "Verification/Sifa/Statistics/SifaStats.h"
+#include "Verification/Sifa/Storage/MapBasedStorage.h"
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/SymAbs/SifaSymAbsDomain.h"
+#include "Verification/Sifa/SymAbs/SymAbsCallSummarizer.h"
+#include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
@@ -43,11 +50,14 @@ bool profileEnabled() { return std::getenv("LOTUS_SIFA_PROFILE") != nullptr; }
 /// AbstractValue so Z3 expressions in `state` never outlive `z3::context`.
 /// Declaration order ensures `state` is destroyed BEFORE `mctx`!
 struct SymAbsResultOwner {
+  std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
+  std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
   std::unique_ptr<symabs_ai::ModuleContext> mctx;
   std::unique_ptr<symabs_ai::FunctionContext> fctx;
   std::unique_ptr<symabs_ai::FragmentDecomposition> fragDecomp;
   std::unique_ptr<symabs_ai::DomainConstructor> dom;
   std::unique_ptr<symabs_ai::Analyzer> analyzer;
+  std::unique_ptr<SifaSymAbsDomain> symDom;
   SymAbsState state;
 };
 
@@ -275,9 +285,14 @@ static void validateLlvmSubsetOrThrow(const llvm::Module &M,
 }
 
 static symabs_ai::configparser::Config
-makeConfig(const SifaSymAbsOptions &opt) {
+makeConfig(const SifaSymAbsOptions &opt, bool forceRecursive = false) {
   symabs_ai::configparser::Config cfg;
-  cfg.set("ModuleContext", "Recursive", opt.recursive);
+  const bool enableRecursive = opt.recursive || forceRecursive;
+  cfg.set("ModuleContext", "Recursive", enableRecursive);
+  if (enableRecursive) {
+    cfg.set("ModuleContext", "MaxRecursionDepth", -1);
+    cfg.set("ModuleContext", "MaxSummaryBlocks", 0);
+  }
   cfg.set("Analyzer", "Variant", opt.analyzerVariant);
   cfg.set("AbstractDomain", "Variant", opt.abstractDomain);
   cfg.set("FunctionContext", "RepresentAllInstructions",
@@ -353,24 +368,32 @@ static SymAbsState runForTarget(const llvm::Module &M, const llvm::Function &F,
   SifaStats stats;
   SifaSymAbsDomain domain(*owner->fctx, *owner->dom, *owner->analyzer);
   NeverFluid<SymAbsState> fluid;
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
 
-  DagInterpreter<Transition, SymAbsState> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, SymAbsState> loopSum(stats, domain, fluid,
-                                                          ipr);
-  ipr.setLoopSummarizer(loopSum);
-
-  SifaLogger::progress("Building procedure resources (regex DAG)...");
-  stageStart = std::chrono::steady_clock::now();
-  ProcedureResources res(stats, *fun, {target});
-  logProfileTiming("ProcedureResources",
-                   std::chrono::steady_clock::now() - stageStart);
   auto initial = domain.makeTopAt(&fun->getEntryBlock(), /*after=*/false);
 
   SifaLogger::progress("Running fixpoint interpretation...");
   stageStart = std::chrono::steady_clock::now();
-  // Interpret for the unique marker in the LOI overlay.
-  owner->state = ipr.interpretForSingleMarker(
-      res.getRegexDag(), res.getDagOverlayPathToLois(), initial);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoInterpreter<SymAbsState> wto(stats, domain, fluid, std::move(loopOpts));
+    owner->state = wto.interpretToBlock(*fun, *target, initial);
+  } else {
+    DagInterpreter<Transition, SymAbsState> ipr(stats, domain, fluid);
+    FixpointLoopSummarizer<Transition, SymAbsState> loopSum(
+        stats, domain, fluid, ipr, nullptr, loopOpts);
+    ipr.setLoopSummarizer(loopSum);
+
+    SifaLogger::progress("Building procedure resources (regex DAG)...");
+    auto resStart = std::chrono::steady_clock::now();
+    ProcedureResources res(stats, *fun, {target});
+    logProfileTiming("ProcedureResources",
+                     std::chrono::steady_clock::now() - resStart);
+    owner->state = ipr.interpretForSingleMarker(
+        res.getRegexDag(), res.getDagOverlayPathToLois(), initial);
+  }
   logProfileTiming("Interpret", std::chrono::steady_clock::now() - stageStart);
   SifaLogger::progress(
       "bestTransformer calls: " +
@@ -437,23 +460,32 @@ static SymAbsState runForReturn(const llvm::Module &M, const llvm::Function &F,
   SifaStats stats;
   SifaSymAbsDomain domain(*owner->fctx, *owner->dom, *owner->analyzer);
   NeverFluid<SymAbsState> fluid;
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
 
-  DagInterpreter<Transition, SymAbsState> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, SymAbsState> loopSum(stats, domain, fluid,
-                                                          ipr);
-  ipr.setLoopSummarizer(loopSum);
-
-  SifaLogger::progress("Building procedure resources (regex DAG)...");
-  stageStart = std::chrono::steady_clock::now();
-  ProcedureResources res(stats, *fun, std::vector<llvm::BasicBlock *>{});
-  logProfileTiming("ProcedureResources",
-                   std::chrono::steady_clock::now() - stageStart);
   auto initial = domain.makeTopAt(&fun->getEntryBlock(), /*after=*/false);
 
   SifaLogger::progress("Running fixpoint interpretation...");
   stageStart = std::chrono::steady_clock::now();
-  owner->state = ipr.interpretForSingleMarker(
-      res.getRegexDag(), res.getDagOverlayPathToReturn(), initial);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoInterpreter<SymAbsState> wto(stats, domain, fluid, std::move(loopOpts));
+    owner->state = wto.interpretForReturn(*fun, initial);
+  } else {
+    DagInterpreter<Transition, SymAbsState> ipr(stats, domain, fluid);
+    FixpointLoopSummarizer<Transition, SymAbsState> loopSum(
+        stats, domain, fluid, ipr, nullptr, loopOpts);
+    ipr.setLoopSummarizer(loopSum);
+
+    SifaLogger::progress("Building procedure resources (regex DAG)...");
+    auto resStart = std::chrono::steady_clock::now();
+    ProcedureResources res(stats, *fun, std::vector<llvm::BasicBlock *>{});
+    logProfileTiming("ProcedureResources",
+                     std::chrono::steady_clock::now() - resStart);
+    owner->state = ipr.interpretForSingleMarker(
+        res.getRegexDag(), res.getDagOverlayPathToReturn(), initial);
+  }
   logProfileTiming("Interpret", std::chrono::steady_clock::now() - stageStart);
   SifaLogger::progress(
       "bestTransformer calls: " +
@@ -492,4 +524,188 @@ lotus::sifa::analyzeSymAbsToReturn(const llvm::Module &M,
                                    const llvm::Function &F,
                                    const SifaSymAbsOptions &options) {
   return runForReturn(M, F, options);
+}
+
+namespace {
+
+bool isAliasAnalysisOffSpec(llvm::StringRef spec) {
+  llvm::StringRef v = spec.trim();
+  return v.equals_insensitive("off") || v.equals_insensitive("none") ||
+         v.equals_insensitive("false");
+}
+
+bool moduleHasInvoke(const llvm::Module &M) {
+  for (const llvm::Function &F : M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    for (const llvm::BasicBlock &BB : F) {
+      if (llvm::isa<llvm::InvokeInst>(BB.getTerminator()))
+        return true;
+    }
+  }
+  return false;
+}
+
+SymAbsState runInterproceduralSymAbs(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const llvm::Function &targetFunc, llvm::BasicBlock *targetBlockOrNull,
+    const SifaSymAbsOptions &options) {
+  if (entries.empty() || targetFunc.isDeclaration() || targetFunc.empty())
+    return nullptr;
+
+  SifaSymAbsOptions validateOpts = options;
+  validateOpts.recursive = true;
+  for (const llvm::Function *entry : entries) {
+    if (entry && !entry->isDeclaration() && !entry->empty())
+      validateLlvmSubsetOrThrow(M, *entry, validateOpts);
+  }
+
+  SifaLogLevel level = options.logLevel;
+  if (options.progressStream && level == SifaLogLevel::None)
+    level = SifaLogLevel::Progress;
+  if (level != SifaLogLevel::None) {
+    SifaLogger::setOutputStream(options.progressStream ? options.progressStream
+                                                       : &llvm::errs());
+    SifaLogger::setLevel(level);
+  }
+
+  const bool hasInvoke = moduleHasInvoke(M);
+  auto cfg = makeConfig(options, /*forceRecursive=*/hasInvoke);
+  if (!hasInvoke)
+    cfg.set("ModuleContext", "Recursive", false);
+
+  auto owner = std::make_shared<SymAbsResultOwner>();
+  const bool aaOff = isAliasAnalysisOffSpec(options.aliasAnalysis);
+  const bool wantsRegion =
+      domainNeedsRegionModel(options.abstractDomain) ||
+      (options.useRegionModel && !aaOff);
+  if (!aaOff && wantsRegion) {
+    owner->aa = symabs_ai::createVerificationAliasAnalysis(
+        const_cast<llvm::Module &>(M), options.aliasAnalysis);
+    owner->oracle = std::make_unique<symabs_ai::HeapRegionOracle>(
+        M, owner->aa.get());
+  }
+  if (wantsRegion && entries.size() == 1 && entries.front() &&
+      entries.front()->getName() == "main") {
+    cfg.set("RegionModel", "SeedEntryGlobals", true);
+  }
+
+  auto *mod = const_cast<llvm::Module *>(&M);
+  auto *rootFn = const_cast<llvm::Function *>(entries.front());
+  owner->mctx = std::make_unique<symabs_ai::ModuleContext>(mod, cfg);
+  if (owner->oracle)
+    owner->mctx->setHeapRegionOracle(owner->oracle.get());
+  owner->fctx = owner->mctx->createFunctionContext(rootFn);
+  owner->fragDecomp = std::make_unique<symabs_ai::FragmentDecomposition>(
+      symabs_ai::FragmentDecomposition::For(*owner->fctx));
+  owner->dom =
+      std::make_unique<symabs_ai::DomainConstructor>(owner->fctx->getConfig());
+  owner->analyzer = symabs_ai::Analyzer::New(
+      *owner->fctx, *owner->fragDecomp, *owner->dom);
+  owner->symDom = std::make_unique<SifaSymAbsDomain>(
+      *owner->fctx, *owner->dom, *owner->analyzer);
+
+  NeverFluid<SymAbsState> fluid;
+  SifaStats stats;
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  CallSummarizerOptions callOpts;
+  callOpts.callStringDepth = options.callStringDepth;
+  callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
+  callOpts.widenDelay = options.loopWidenDelay;
+  callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
+
+  SymAbsContextCallSummarizer summarizer(M, *owner->symDom, fluid, callOpts,
+                                         loopOpts, options.engine);
+  owner->symDom->setContextSensitiveCallSummaries(true);
+  owner->symDom->setReturnSummaryResolver(
+      [&](const llvm::CallBase &call,
+          const symabs_ai::FunctionContext &callerFctx,
+          const symabs_ai::ValueMapping &vmOut, const llvm::Function *callee,
+          const symabs_ai::AbstractValue *summaryToken) {
+        return summarizer.resolveReturnConstraint(call, callerFctx, vmOut,
+                                                  callee, summaryToken);
+      });
+
+  SymAbsState icfgInitial = owner->symDom->top();
+  if (entries.size() == 1) {
+    symabs_ai::domains::seedEntryGlobalsInAbstractState(icfgInitial.get(),
+                                                        *owner->fctx);
+  }
+
+  llvm::BasicBlock *queryBB =
+      targetBlockOrNull
+          ? targetBlockOrNull
+          : const_cast<llvm::BasicBlock *>(&targetFunc.getEntryBlock());
+  std::vector<CallGraph::LOI> lois = {{&targetFunc, queryBB}};
+  MapBasedStorage<const llvm::BasicBlock *, SymAbsState> storage;
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoIcfgInterpreter<SymAbsState> icfg(
+        M, entries, lois, stats, *owner->symDom, fluid, icfgInitial,
+        owner->oracle.get(), loopOpts, callOpts);
+    icfg.setCallSummarizerFactory([&](WtoInterpreter<SymAbsState> &) {
+      return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+          new ForwardingSymAbsCallSummarizer(summarizer));
+    });
+    icfg.interpret(storage);
+  } else {
+    IcfgInterpreter<SymAbsState> icfg(
+        M, entries, lois, stats, *owner->symDom, fluid, icfgInitial,
+        owner->oracle.get());
+    icfg.setLoopFixpointOptions(loopOpts);
+    icfg.setCallSummarizerOptions(callOpts);
+    icfg.setCallSummarizerFactory([&](DagInterpreter<Transition, SymAbsState> &) {
+      return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+          new ForwardingSymAbsCallSummarizer(summarizer));
+    });
+    icfg.interpret(storage);
+  }
+
+  auto it = storage.getMap().find(queryBB);
+  if (it == storage.getMap().end() || owner->symDom->isBottom(it->second)) {
+    owner->symDom->setReturnSummaryResolver({});
+    return nullptr;
+  }
+
+  if (targetBlockOrNull) {
+    owner->state = it->second;
+  } else if (options.engine == SifaEngineKind::Wto) {
+    WtoInterpreter<SymAbsState> wto(stats, *owner->symDom, fluid, loopOpts);
+    owner->state = wto.interpretForReturn(targetFunc, it->second, &summarizer);
+  } else {
+    DagInterpreter<Transition, SymAbsState> ipr(stats, *owner->symDom, fluid);
+    FixpointLoopSummarizer<Transition, SymAbsState> loopSum(
+        stats, *owner->symDom, fluid, ipr, nullptr, loopOpts);
+    ipr.setLoopSummarizer(loopSum);
+    ipr.setCallSummarizer(&summarizer);
+    const ProcedureResources res(stats, targetFunc,
+                                 std::vector<llvm::BasicBlock *>{},
+                                 std::vector<const llvm::Function *>{});
+    owner->state = ipr.interpretForSingleMarker(
+        res.getRegexDag(), res.getDagOverlayPathToReturn(), it->second);
+  }
+
+  owner->symDom->setReturnSummaryResolver({});
+  if (!owner->state)
+    return nullptr;
+  return SymAbsState(owner, owner->state.get());
+}
+
+} // namespace
+
+SymAbsState lotus::sifa::analyzeSymAbsInterproceduralTo(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const llvm::Function &targetFunc, const llvm::BasicBlock &target,
+    const SifaSymAbsOptions &options) {
+  return runInterproceduralSymAbs(M, entries, targetFunc,
+                                  const_cast<llvm::BasicBlock *>(&target),
+                                  options);
+}
+
+SymAbsState lotus::sifa::analyzeSymAbsInterproceduralToReturn(
+    const llvm::Module &M, llvm::ArrayRef<const llvm::Function *> entries,
+    const llvm::Function &targetFunc, const SifaSymAbsOptions &options) {
+  return runInterproceduralSymAbs(M, entries, targetFunc, nullptr, options);
 }

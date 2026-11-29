@@ -52,6 +52,7 @@ set(SIFA_SOURCES
   # Summarizers (explicit instantiations)
   Summarizers/Instances.cpp
   # SymAbs (domain implementations)
+  SymAbs/SymAbsCallSummarizer.cpp
   SymAbs/SifaSymAbsDomain.cpp
   # Worklist (explicit instantiations)
   Worklist/Instances.cpp

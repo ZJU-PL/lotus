@@ -17,6 +17,8 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/InstrTypes.h>
+#include <llvm/IR/Instructions.h>
 
 namespace symabs_ai {
 namespace {
@@ -158,6 +160,11 @@ std::vector<Fragment::edge> find_retreating(llvm::Function *func) {
 std::set<llvm::BasicBlock *>
 FragmentDecomposition::GetAbstractionPoints(llvm::Function *func,
                                             strategy strat) {
+  return GetAbstractionPoints(func, strat, /*splitAtDirectCalls=*/false);
+}
+
+std::set<llvm::BasicBlock *> FragmentDecomposition::GetAbstractionPoints(
+    llvm::Function *func, strategy strat, bool splitAtDirectCalls) {
   // Abstraction points are locations where the analyzer may store and
   // cut abstract states. Different strategies choose them as follows:
   //  - Edges: every basic block becomes an abstraction point.
@@ -197,6 +204,35 @@ FragmentDecomposition::GetAbstractionPoints(llvm::Function *func,
         abs_points.insert(edge.second);
     }
     break;
+  }
+
+  if (splitAtDirectCalls) {
+    for (auto &bb : *func) {
+      bool hasDirectCall = false;
+      for (auto &I : bb) {
+        const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+        if (!CB || llvm::isa<llvm::InvokeInst>(CB))
+          continue;
+        const llvm::Value *op =
+            CB->getCalledOperand()
+                ? CB->getCalledOperand()->stripPointerCasts()
+                : nullptr;
+        const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
+        if (callee && !callee->isDeclaration() && !callee->empty()) {
+          hasDirectCall = true;
+          break;
+        }
+      }
+      if (!hasDirectCall)
+        continue;
+      abs_points.insert(&bb);
+      if (llvm::succ_empty(&bb)) {
+        abs_points.insert(Fragment::EXIT);
+      } else {
+        for (llvm::BasicBlock *succ : llvm::successors(&bb))
+          abs_points.insert(succ);
+      }
+    }
   }
 
   return abs_points;
@@ -331,7 +367,15 @@ FragmentDecomposition FragmentDecomposition::ForAbstractionPoints(
 FragmentDecomposition
 FragmentDecomposition::For(const FunctionContext &fctx,
                            FragmentDecomposition::strategy strat) {
-  auto abs_points = GetAbstractionPoints(fctx.getFunction(), strat);
+  return For(fctx, strat, /*splitAtDirectCalls=*/false);
+}
+
+FragmentDecomposition
+FragmentDecomposition::For(const FunctionContext &fctx,
+                           FragmentDecomposition::strategy strat,
+                           bool splitAtDirectCalls) {
+  auto abs_points =
+      GetAbstractionPoints(fctx.getFunction(), strat, splitAtDirectCalls);
   return ForAbstractionPoints(fctx, abs_points);
 }
 
@@ -349,6 +393,23 @@ FragmentDecomposition FragmentDecomposition::For(const FunctionContext &fctx) {
     panic("Unknown decomposition strategy: '" + s_str + "'");
 
   return For(fctx, strmap[s_str]);
+}
+
+FragmentDecomposition
+FragmentDecomposition::ForWithCallSplitting(const FunctionContext &fctx) {
+  std::string s_str = fctx.getConfig().get<std::string>("FragmentDecomposition",
+                                                        "Strategy", "Edges");
+
+  std::map<std::string, strategy> strmap = {{"Edges", Edges},
+                                            {"Function", Function},
+                                            {"Headers", Headers},
+                                            {"Body", Body},
+                                            {"Backedges", Backedges}};
+
+  if (strmap.find(s_str) == strmap.end())
+    panic("Unknown decomposition strategy: '" + s_str + "'");
+
+  return For(fctx, strmap[s_str], /*splitAtDirectCalls=*/true);
 }
 
 std::set<llvm::BasicBlock *> FragmentDecomposition::abstractionPoints() {

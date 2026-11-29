@@ -3,6 +3,7 @@ add_subdirectory(Sifa)
 lotus_collect_test_sources(verification_tests
   FailureDirectedTrimmingTest.cpp
   BooleanProgramFrontendTest.cpp
+  SymAbsAIInterproceduralTest.cpp
   Mosaic/MosaicCHCParserTest.cpp
   Mosaic/MosaicPreprocessorTest.cpp
   DriverTest.cpp)
