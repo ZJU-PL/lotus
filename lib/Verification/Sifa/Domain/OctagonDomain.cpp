@@ -301,9 +301,16 @@ void tightenWorkingInterval(WorkingOctagon &w, const llvm::Value *value,
   }
 }
 
-/// Get constant from \p V if ConstantInt (fits in 64 bits), else None.
+/// Get constant from \p V if ConstantInt (fits in 64 bits) or nullptr (addrspace 0), else None.
 /// Canonicalize i1 booleans to {0, 1} so ret i1 true agrees with ICmp/br i1.
 std::optional<int64_t> getConstant(const llvm::Value *V) {
+  if (!V)
+    return std::nullopt;
+  if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(V)) {
+    if (CPN->getType()->getPointerAddressSpace() == 0)
+      return int64_t{0};
+    return std::nullopt;
+  }
   const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V);
   if (!C || C->getBitWidth() > 64)
     return std::nullopt;
@@ -570,9 +577,32 @@ void refineForConditionInto(WorkingOctagon &w, const llvm::Value *condition,
   }
   if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
     refineForPredicateInto(w, *cmp, truthy);
+    if (w.isBottom)
+      return;
+  } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
+    if (zext->getSrcTy()->isIntegerTy(1)) {
+      refineForConditionInto(w, zext->getOperand(0), truthy);
+      if (!w.isBottom)
+        tightenWorkingInterval(w, condition, Interval::point(truthy ? 1 : 0));
+      return;
+    }
+  } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
+    if (sext->getSrcTy()->isIntegerTy(1)) {
+      refineForConditionInto(w, sext->getOperand(0), truthy);
+      if (!w.isBottom)
+        tightenWorkingInterval(w, condition, Interval::point(truthy ? -1 : 0));
+      return;
+    }
+  }
+
+  if (!truthy || condition->getType()->isIntegerTy(1)) {
+    tightenWorkingInterval(w, condition, Interval::point(truthy ? 1 : 0));
     return;
   }
-  tightenWorkingInterval(w, condition, Interval::point(truthy ? 1 : 0));
+
+  const Interval cur = intervalForWorkingValue(w, condition);
+  if (cur.isPoint() && cur.lo && *cur.lo == 0)
+    w.isBottom = true;
 }
 
 void refineForSwitchInto(const Transition &t, WorkingOctagon &w,
@@ -800,10 +830,118 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
 
     switch (I.getOpcode()) {
     case llvm::Instruction::PHI:
-    case llvm::Instruction::Select:
-    case llvm::Instruction::ICmp:
       havocWorkingVar(out, res);
       break;
+    case llvm::Instruction::Select: {
+      const Interval cond = intervalForWorkingValue(out, I.getOperand(0));
+      const Interval trueVal = intervalForWorkingValue(out, I.getOperand(1));
+      const Interval falseVal = intervalForWorkingValue(out, I.getOperand(2));
+      if (out.isBottom || (trueVal.isBottom() && falseVal.isBottom())) {
+        out.isBottom = true;
+        return;
+      }
+      if (!cond.isBottom() && !cond.containsZero())
+        assignWorkingInterval(out, res, trueVal);
+      else if (cond.isPoint() && cond.lo && *cond.lo == 0)
+        assignWorkingInterval(out, res, falseVal);
+      else
+        assignWorkingInterval(out, res, trueVal.join(falseVal));
+      break;
+    }
+    case llvm::Instruction::ICmp: {
+      const auto *Cmp = llvm::cast<llvm::ICmpInst>(&I);
+      Interval L = intervalForWorkingValue(out, Cmp->getOperand(0));
+      Interval R = intervalForWorkingValue(out, Cmp->getOperand(1));
+      if (out.isBottom || L.isBottom() || R.isBottom()) {
+        out.isBottom = true;
+        return;
+      }
+      const unsigned opBw =
+          Cmp->getOperand(0)->getType()->isIntegerTy()
+              ? Cmp->getOperand(0)->getType()->getIntegerBitWidth()
+              : 0;
+      Interval cmpRes{0, 1, false};
+      switch (Cmp->getPredicate()) {
+      case llvm::CmpInst::ICMP_EQ:
+        if (L.isPoint() && R.isPoint() && *L.lo == *R.lo)
+          cmpRes = Interval::point(1);
+        else if (L.intersect(R).isBottom())
+          cmpRes = Interval::point(0);
+        break;
+      case llvm::CmpInst::ICMP_NE:
+        if (L.isPoint() && R.isPoint() && *L.lo == *R.lo)
+          cmpRes = Interval::point(0);
+        else if (L.intersect(R).isBottom())
+          cmpRes = Interval::point(1);
+        break;
+      case llvm::CmpInst::ICMP_SLT:
+      case llvm::CmpInst::ICMP_SLE:
+      case llvm::CmpInst::ICMP_SGT:
+      case llvm::CmpInst::ICMP_SGE: {
+        if (opBw == 1) {
+          auto normI1 = [](const Interval &iv) -> Interval {
+            if (iv.isPoint() && iv.lo)
+              return Interval::point((*iv.lo & 1) ? -1 : 0);
+            return Interval{-1, 0, false};
+          };
+          L = normI1(L);
+          R = normI1(R);
+        }
+        if (L.hi && R.lo && *L.hi < *R.lo) {
+          cmpRes = Interval::point(
+              (Cmp->getPredicate() == llvm::CmpInst::ICMP_SLT ||
+               Cmp->getPredicate() == llvm::CmpInst::ICMP_SLE)
+                  ? 1
+                  : 0);
+        } else if (L.lo && R.hi && *L.lo > *R.hi) {
+          cmpRes = Interval::point(
+              (Cmp->getPredicate() == llvm::CmpInst::ICMP_SGT ||
+               Cmp->getPredicate() == llvm::CmpInst::ICMP_SGE)
+                  ? 1
+                  : 0);
+        } else if (L.isPoint() && R.isPoint() && *L.lo == *R.lo) {
+          cmpRes = Interval::point(
+              (Cmp->getPredicate() == llvm::CmpInst::ICMP_SLE ||
+               Cmp->getPredicate() == llvm::CmpInst::ICMP_SGE)
+                  ? 1
+                  : 0);
+        }
+        break;
+      }
+      case llvm::CmpInst::ICMP_ULT:
+      case llvm::CmpInst::ICMP_ULE:
+      case llvm::CmpInst::ICMP_UGT:
+      case llvm::CmpInst::ICMP_UGE: {
+        if (L.lo && *L.lo >= 0 && R.lo && *R.lo >= 0) {
+          if (L.hi && *L.hi < *R.lo) {
+            cmpRes = Interval::point(
+                (Cmp->getPredicate() == llvm::CmpInst::ICMP_ULT ||
+                 Cmp->getPredicate() == llvm::CmpInst::ICMP_ULE)
+                    ? 1
+                    : 0);
+          } else if (R.hi && *L.lo > *R.hi) {
+            cmpRes = Interval::point(
+                (Cmp->getPredicate() == llvm::CmpInst::ICMP_UGT ||
+                 Cmp->getPredicate() == llvm::CmpInst::ICMP_UGE)
+                    ? 1
+                    : 0);
+          } else if (L.isPoint() && R.isPoint() && *L.lo == *R.lo) {
+            cmpRes = Interval::point(
+                (Cmp->getPredicate() == llvm::CmpInst::ICMP_ULE ||
+                 Cmp->getPredicate() == llvm::CmpInst::ICMP_UGE)
+                    ? 1
+                    : 0);
+          }
+        }
+        break;
+      }
+      default:
+        cmpRes = Interval::top();
+        break;
+      }
+      assignWorkingInterval(out, res, cmpRes);
+      break;
+    }
     case llvm::Instruction::Add: {
       const unsigned bw = I.getType()->getIntegerBitWidth();
       auto c0 = getConstant(I.getOperand(0));
@@ -1146,4 +1284,19 @@ void OctagonState::print(llvm::raw_ostream &out) const {
   if (!memory_.empty())
     out << ", memory regions: " << memory_.size();
   out << "\n";
+}
+
+Interval OctagonDomain::queryInterval(const OctagonState &state,
+                                      const llvm::Value *v) {
+  return intervalForValue(state, v);
+}
+
+OctagonState OctagonDomain::assumeCondition(const OctagonState &in,
+                                            const llvm::Value *condition,
+                                            bool truthy) const {
+  if (in.isBottom() || in.hasNegativeSelfLoop())
+    return OctagonState(true);
+  WorkingOctagon out(in);
+  refineForConditionInto(out, condition, truthy);
+  return std::move(out).toState(/*closeAndCheck=*/true);
 }

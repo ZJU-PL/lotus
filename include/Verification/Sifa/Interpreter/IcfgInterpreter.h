@@ -112,6 +112,18 @@ public:
   /// Ultimate-aligned: OVERALL_TIME start/stop,
   /// ICFG_INTERPRETER_ENTERED_PROCEDURES.
   void interpret(MapBasedStorage<const llvm::BasicBlock *, StateT> &storage) {
+    interpret(storage,
+              [](const ProcedureResourceCache &, DagIpr &, CallSummarizer *,
+                 const MapBasedStorage<const llvm::BasicBlock *, StateT> &) {});
+  }
+
+  /// Overload invoking \p onFinishedWithSummarizer after interprocedural
+  /// interpretation finishes while ProcedureResourceCache, DagIpr, and the
+  /// warm CallSummarizer remain alive (used by Route-B post-interpretation
+  /// block-step checking across interprocedural calls).
+  template <typename PostFn>
+  void interpret(MapBasedStorage<const llvm::BasicBlock *, StateT> &storage,
+                 PostFn &&onFinishedWithSummarizer) {
     stats_.start(SifaStats::Key::OVERALL_TIME);
     if (onStartingInterpretation_)
       onStartingInterpretation_();
@@ -210,6 +222,8 @@ public:
     storage.addDefaultsAndGetMap(loiBlocks, domain_.bottom());
 
     stats_.stop(SifaStats::Key::OVERALL_TIME);
+    onFinishedWithSummarizer(procResCache_, dagInterpreter, callSum.get(),
+                             storage);
     if (onInterpretationFinished_)
       onInterpretationFinished_(storage);
   }

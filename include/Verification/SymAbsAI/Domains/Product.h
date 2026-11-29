@@ -170,6 +170,25 @@ public:
       x->widen();
   }
 
+  virtual bool trySolverGuidedWiden(const ValueMapping &vmap,
+                                    z3::context &zctx,
+                                    const SolverProbeFn &probeAndUpdate,
+                                    bool &timedOut) override {
+    assert(Finalized_);
+    if (Values_.empty())
+      return false;
+    bool handledAny = false;
+    for (auto &x : Values_) {
+      if (x->trySolverGuidedWiden(vmap, zctx, probeAndUpdate, timedOut))
+        handledAny = true;
+      else
+        x->widen();
+      if (timedOut)
+        return false;
+    }
+    return handledAny;
+  }
+
   virtual AbstractValue *clone() const override {
     assert(Finalized_);
     Product *result = new Product(FunctionContext_);

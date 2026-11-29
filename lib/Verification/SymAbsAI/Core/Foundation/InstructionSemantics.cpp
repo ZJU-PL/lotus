@@ -208,7 +208,7 @@ z3::expr InstructionSemantics::rValue(llvm::Value *value) {
   } else {
     // make up a name based on the address of value
     std::ostringstream out;
-    out << "__UNKNOWN_" << std::ios::hex << (uintptr_t)value;
+    out << "__UNKNOWN_" << std::hex << (uintptr_t)value;
     name = out.str();
   }
 
@@ -240,7 +240,7 @@ z3::expr InstructionSemantics::lValue() {
     // TODO: Instead of making up a name, just don't emit any formulas for
     // unrepresented instructions.
     std::ostringstream out;
-    out << "__UNKNOWN_" << std::ios::hex << (uintptr_t)Instruction_;
+    out << "__UNKNOWN_" << std::hex << (uintptr_t)Instruction_;
     return Z3Context_->constant(
         out.str().c_str(),
         FunctionContext_.sortForType(Instruction_->getType()));

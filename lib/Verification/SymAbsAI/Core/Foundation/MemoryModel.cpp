@@ -271,6 +271,10 @@ z3::expr BlockModel::valid_region(z3::expr mem, z3::expr p) const {
   return z3::ult(idx, bound) && (block < GetNextAlloc_(mem));
 }
 
+z3::expr BlockModel::is_null_block(z3::expr p) const {
+  return GetBlock_(p) == Fctx_.getZ3().int_val(0);
+}
+
 z3::expr BlockModel::init_memory(z3::expr mm) const {
   z3::expr int_zero = Fctx_.getZ3().int_val(0);
   z3::expr bv_zero = Fctx_.getZ3().bv_val(0, Fctx_.getPointerSize());

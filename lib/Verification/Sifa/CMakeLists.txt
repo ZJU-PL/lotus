@@ -52,6 +52,7 @@ set(SIFA_SOURCES
   # Worklist (explicit instantiations)
   Worklist/Instances.cpp
   # Root
+  PropertyChecker.cpp
   Sifa.cpp
   SifaSymAbs.cpp
 )

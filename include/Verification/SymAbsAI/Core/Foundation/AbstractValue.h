@@ -10,6 +10,7 @@
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
 #include "Verification/SymAbsAI/Utils/Utils.h"
 
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -120,6 +121,19 @@ public:
   virtual bool isBottom() const = 0;
 
   virtual void widen() {}
+
+  using SolverProbeFn = std::function<z3::check_result(const z3::expr &)>;
+
+  /// Optional solver-assisted widening hook for domains with large finite ranges
+  /// (e.g. Interval). Returns true when this value handled widening using
+  /// feasibility probes against the active fragment solver, or false to fall
+  /// back to widen().
+  virtual bool trySolverGuidedWiden(const ValueMapping & /*vmap*/,
+                                    z3::context & /*zctx*/,
+                                    const SolverProbeFn & /*probeAndUpdate*/,
+                                    bool & /*timedOut*/) {
+    return false;
+  }
 
   /**
    * Makes an exact copy.

@@ -75,16 +75,9 @@ bool Interval::updateWith(const ConcreteState &cstate) {
     Bottom_ = false;
     Lower_ = val;
     Upper_ = val;
-    // Save current bounds as previous for next widening comparison
-    PrevLower_ = Lower_;
-    PrevUpper_ = Upper_;
     assert(checkValid());
     return true;
   } else {
-    // Save current bounds before potentially changing them
-    PrevLower_ = Lower_;
-    PrevUpper_ = Upper_;
-
     if (val < Lower_) {
       Lower_ = val;
       assert(checkValid());
@@ -162,6 +155,8 @@ void Interval::prettyPrint(PrettyPrinter &out) const {
 void Interval::resetToBottom() {
   Lower_ = 0;
   Upper_ = 0;
+  PrevLower_ = Min_;
+  PrevUpper_ = Max_;
   Bottom_ = true;
 }
 
@@ -193,6 +188,203 @@ void Interval::widen() {
 
   PrevLower_ = Lower_;
   PrevUpper_ = Upper_;
+}
+
+bool Interval::trySolverGuidedWiden(const ValueMapping &vmap,
+                                    z3::context &zctx,
+                                    const SolverProbeFn &probeAndUpdate,
+                                    bool &timedOut) {
+  if (isBottom() || isTop()) {
+    PrevLower_ = Lower_;
+    PrevUpper_ = Upper_;
+    return true;
+  }
+
+  const unsigned bw = FunctionContext_.sortForType(Value_->getType()).bv_size();
+  if (bw <= 2 || bw > 64)
+    return false;
+
+  const bool widenLower = (Lower_ < PrevLower_) && (Lower_ > Min_);
+  const bool widenUpper = (Upper_ > PrevUpper_) && (Upper_ < Max_);
+  if (!widenLower && !widenUpper) {
+    PrevLower_ = Lower_;
+    PrevUpper_ = Upper_;
+    return true;
+  }
+
+  using i128 = __int128;
+  z3::expr var = vmap[Value_];
+  auto bvConst = [&](int64_t v) -> z3::expr { return zctx.bv_val(v, bw); };
+  constexpr int kMaxBinarySteps = 32;
+
+  if (widenUpper && Upper_ < Max_) {
+    const z3::check_result maxAns = probeAndUpdate(var == bvConst(Max_));
+    if (maxAns == z3::unknown) {
+      timedOut = true;
+      return false;
+    }
+    if (maxAns == z3::unsat) {
+      i128 lo = Upper_;
+      i128 hi = static_cast<i128>(Max_) - 1;
+      if (lo < 0) {
+        const z3::check_result gt0 = probeAndUpdate(z3::sgt(var, bvConst(0)));
+        if (gt0 == z3::unknown) {
+          timedOut = true;
+          return false;
+        }
+        if (gt0 == z3::unsat) {
+          hi = 0;
+          const z3::check_result eq0 = probeAndUpdate(var == bvConst(0));
+          if (eq0 == z3::unknown) {
+            timedOut = true;
+            return false;
+          }
+          if (eq0 == z3::sat) {
+            lo = std::max(lo, static_cast<i128>(Upper_));
+          } else {
+            hi = -1;
+            if (lo < hi) {
+              const z3::check_result eqNeg1 = probeAndUpdate(var == bvConst(-1));
+              if (eqNeg1 == z3::unknown) {
+                timedOut = true;
+                return false;
+              }
+              if (eqNeg1 == z3::sat)
+                lo = std::max(lo, static_cast<i128>(Upper_));
+              else
+                hi = -2;
+            }
+          }
+        } else {
+          lo = std::max(lo, static_cast<i128>(Upper_));
+        }
+      }
+      if (lo < hi) {
+        i128 step = 8;
+        while (lo + step <= hi) {
+          const int64_t cand = static_cast<int64_t>(lo + step);
+          const z3::check_result r =
+              probeAndUpdate(z3::sge(var, bvConst(cand)));
+          if (r == z3::unknown) {
+            timedOut = true;
+            return false;
+          }
+          if (r == z3::unsat) {
+            hi = static_cast<i128>(cand) - 1;
+            break;
+          }
+          lo = std::max(lo, static_cast<i128>(Upper_));
+          if (step > (hi - lo) / 4 + 1)
+            break;
+          step *= 8;
+        }
+        int steps = 0;
+        while (lo < hi && steps < kMaxBinarySteps) {
+          ++steps;
+          const i128 mid = lo + (hi - lo + 1) / 2;
+          const z3::check_result r = probeAndUpdate(
+              z3::sge(var, bvConst(static_cast<int64_t>(mid))));
+          if (r == z3::unknown) {
+            timedOut = true;
+            return false;
+          }
+          if (r == z3::sat)
+            lo = std::max(lo, static_cast<i128>(Upper_));
+          else
+            hi = mid - 1;
+        }
+        if (lo < hi && hi >= Upper_)
+          Upper_ = static_cast<int64_t>(hi);
+      }
+    }
+  }
+
+  if (widenLower && Lower_ > Min_) {
+    const z3::check_result minAns = probeAndUpdate(var == bvConst(Min_));
+    if (minAns == z3::unknown) {
+      timedOut = true;
+      return false;
+    }
+    if (minAns == z3::unsat) {
+      i128 lo = static_cast<i128>(Min_) + 1;
+      i128 hi = Lower_;
+      if (hi > 0) {
+        const z3::check_result lt0 = probeAndUpdate(z3::slt(var, bvConst(0)));
+        if (lt0 == z3::unknown) {
+          timedOut = true;
+          return false;
+        }
+        if (lt0 == z3::unsat) {
+          lo = 0;
+          const z3::check_result eq0 = probeAndUpdate(var == bvConst(0));
+          if (eq0 == z3::unknown) {
+            timedOut = true;
+            return false;
+          }
+          if (eq0 == z3::sat) {
+            hi = std::min(hi, static_cast<i128>(Lower_));
+          } else {
+            lo = 1;
+            if (lo < hi) {
+              const z3::check_result eq1 = probeAndUpdate(var == bvConst(1));
+              if (eq1 == z3::unknown) {
+                timedOut = true;
+                return false;
+              }
+              if (eq1 == z3::sat)
+                hi = std::min(hi, static_cast<i128>(Lower_));
+              else
+                lo = 2;
+            }
+          }
+        } else {
+          hi = std::min(hi, static_cast<i128>(Lower_));
+        }
+      }
+      if (lo < hi) {
+        i128 step = 8;
+        while (hi - step >= lo) {
+          const int64_t cand = static_cast<int64_t>(hi - step);
+          const z3::check_result r =
+              probeAndUpdate(z3::sle(var, bvConst(cand)));
+          if (r == z3::unknown) {
+            timedOut = true;
+            return false;
+          }
+          if (r == z3::unsat) {
+            lo = static_cast<i128>(cand) + 1;
+            break;
+          }
+          hi = std::min(hi, static_cast<i128>(Lower_));
+          if (step > (hi - lo) / 4 + 1)
+            break;
+          step *= 8;
+        }
+        int steps = 0;
+        while (lo < hi && steps < kMaxBinarySteps) {
+          ++steps;
+          const i128 mid = lo + (hi - lo) / 2;
+          const z3::check_result r = probeAndUpdate(
+              z3::sle(var, bvConst(static_cast<int64_t>(mid))));
+          if (r == z3::unknown) {
+            timedOut = true;
+            return false;
+          }
+          if (r == z3::sat)
+            hi = std::min(hi, static_cast<i128>(Lower_));
+          else
+            lo = mid + 1;
+        }
+        if (lo < hi && lo <= Lower_)
+          Lower_ = static_cast<int64_t>(lo);
+      }
+    }
+  }
+
+  assert(checkValid());
+  PrevLower_ = Lower_;
+  PrevUpper_ = Upper_;
+  return true;
 }
 
 int64_t ThresholdInterval::getUpperThreshold(int64_t i) {

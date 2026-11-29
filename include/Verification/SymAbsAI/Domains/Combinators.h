@@ -66,6 +66,12 @@ public:
 
   virtual void widen() override { Value_->widen(); }
 
+  virtual bool trySolverGuidedWiden(const ValueMapping &vmap, z3::context &ctx,
+                                    const SolverProbeFn &probeAndUpdate,
+                                    bool &timedOut) override {
+    return Value_->trySolverGuidedWiden(vmap, ctx, probeAndUpdate, timedOut);
+  }
+
   virtual AbstractValue *clone() const override {
     return new Wrapper(unique_ptr<AbstractValue>(Value_->clone()));
   }
@@ -186,6 +192,16 @@ public:
   }
 
   virtual void widen() override { Value_->widen(); }
+
+  virtual bool trySolverGuidedWiden(const ValueMapping &vmap, z3::context &ctx,
+                                    const SolverProbeFn &probeAndUpdate,
+                                    bool &timedOut) override {
+    const z3::expr condFormula = Condition_.toFormula(vmap);
+    auto guardedProbe = [&](const z3::expr &pred) -> z3::check_result {
+      return probeAndUpdate(condFormula && pred);
+    };
+    return Value_->trySolverGuidedWiden(vmap, ctx, guardedProbe, timedOut);
+  }
 
   virtual AbstractValue *clone() const override {
     return new If(Condition_, unique_ptr<AbstractValue>(Value_->clone()));

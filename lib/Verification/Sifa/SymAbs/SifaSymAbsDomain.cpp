@@ -269,6 +269,12 @@ SymAbsState SifaSymAbsDomain::makeTopAt(llvm::BasicBlock *bb,
   return makeTopAt(bundleFor(bb), bb, after);
 }
 
+const symabs_ai::FunctionContext &
+SifaSymAbsDomain::functionContextFor(const llvm::Function *fn) const {
+  const Bundle &bundle = bundleFor(fn);
+  return bundle.fctx ? *bundle.fctx : fctx_;
+}
+
 bool SifaSymAbsDomain::supportsBestTransformer(const Label &t) const {
   if (t.kind != TransitionKind::Edge || !t.source)
     return false;

@@ -93,6 +93,10 @@ public:
   /// Create a location-appropriate top value.
   State makeTopAt(llvm::BasicBlock *bb, bool after) const;
 
+  /// Return (lazily materializing if needed) the FunctionContext used for \p fn.
+  const symabs_ai::FunctionContext &
+  functionContextFor(const llvm::Function *fn) const;
+
 private:
   struct Bundle {
     std::unique_ptr<symabs_ai::FunctionContext> fctx;

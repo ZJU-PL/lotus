@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cstdlib>
 #include <string>
 
 using namespace llvm;
@@ -114,12 +115,21 @@ public:
 
   bool supports(PropertyClass property) const override {
     return property == PropertyClass::Reachability ||
+           property == PropertyClass::MemSafety ||
+           property == PropertyClass::Overflow ||
            property == PropertyClass::Unknown;
   }
 
   std::vector<std::string>
   buildCommand(const VerificationTask &task) const override {
     std::vector<std::string> cmd = {"lotus-verify-sifa", task.inputBitcode};
+    if (task.property == PropertyClass::MemSafety) {
+      cmd.push_back("--interprocedural");
+      cmd.push_back("--check=memsafety");
+    } else if (task.property == PropertyClass::Overflow) {
+      cmd.push_back("--interprocedural");
+      cmd.push_back("--check=overflow");
+    }
     cmd.insert(cmd.end(), task.extraArgs.begin(), task.extraArgs.end());
     return cmd;
   }
@@ -130,6 +140,35 @@ public:
     info.exitCode = exitCode;
 
     std::string lower = toLower(output);
+    const size_t totalPos = lower.find("total: sites=");
+    if (totalPos != std::string::npos) {
+      auto extractField = [&](const char *key) -> unsigned long long {
+        const size_t pos = lower.find(key, totalPos);
+        if (pos == std::string::npos)
+          return 0;
+        const size_t valStart = pos + std::string(key).size();
+        return std::strtoull(lower.c_str() + valStart, nullptr, 10);
+      };
+      const unsigned long long errCnt = extractField("error=");
+      const unsigned long long warnCnt = extractField("warning=");
+      if (exitCode != 0) {
+        info.result = VerificationResult::Error;
+        info.message =
+            "Sifa error (exit code " + std::to_string(exitCode) + ")";
+      } else if (errCnt > 0) {
+        info.result = VerificationResult::False;
+        info.message = "Property violated (" + std::to_string(errCnt) +
+                       " error(s))";
+      } else if (warnCnt > 0) {
+        info.result = VerificationResult::Unknown;
+        info.message = "Unproven property sites (" +
+                       std::to_string(warnCnt) + " warning(s))";
+      } else {
+        info.result = VerificationResult::True;
+        info.message = "All checked properties hold";
+      }
+      return info;
+    }
 
     if (hasToken(lower, "reachable") || hasToken(lower, "true")) {
       info.result = VerificationResult::True;
@@ -175,6 +214,31 @@ public:
     info.exitCode = exitCode;
 
     std::string lower = toLower(output);
+    const size_t totalPos = lower.find("total: sites=");
+    if (totalPos != std::string::npos) {
+      auto extractField = [&](const char *key) -> unsigned long long {
+        const size_t pos = lower.find(key, totalPos);
+        if (pos == std::string::npos)
+          return 0;
+        const size_t valStart = pos + std::string(key).size();
+        return std::strtoull(lower.c_str() + valStart, nullptr, 10);
+      };
+      const unsigned long long errCnt = extractField("error=");
+      const unsigned long long warnCnt = extractField("warning=");
+      if (errCnt > 0) {
+        info.result = VerificationResult::False;
+        info.message = "Property violated (" + std::to_string(errCnt) +
+                       " error(s))";
+      } else if (warnCnt > 0) {
+        info.result = VerificationResult::Unknown;
+        info.message = "Unproven property sites (" +
+                       std::to_string(warnCnt) + " warning(s))";
+      } else {
+        info.result = VerificationResult::True;
+        info.message = "All checked properties hold";
+      }
+      return info;
+    }
 
     if (hasToken(lower, "unsafe") || hasToken(lower, "false") ||
         hasToken(lower, "violation") || hasToken(lower, "error")) {

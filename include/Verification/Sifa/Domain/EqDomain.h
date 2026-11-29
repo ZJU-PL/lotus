@@ -503,6 +503,38 @@ public:
     return out;
   }
 
+  /// Query a known constant integer or null pointer value for \p v in \p state.
+  static std::optional<int64_t> queryConstant(const EqState &state,
+                                              const llvm::Value *v) {
+    if (state.isBottom() || !v)
+      return std::nullopt;
+    if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
+      return CPN->getType()->getPointerAddressSpace() == 0
+                 ? std::optional<int64_t>(0)
+                 : std::nullopt;
+    }
+    const llvm::Value *rep = state.find(v);
+    if (const auto *CPN = llvm::dyn_cast_or_null<llvm::ConstantPointerNull>(rep)) {
+      return CPN->getType()->getPointerAddressSpace() == 0
+                 ? std::optional<int64_t>(0)
+                 : std::nullopt;
+    }
+    const llvm::ConstantInt *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(rep);
+    if (!ci)
+      ci = llvm::dyn_cast<llvm::ConstantInt>(v);
+    if (!ci || ci->getBitWidth() > 64)
+      return std::nullopt;
+    if (ci->getBitWidth() == 1)
+      return ci->isZero() ? int64_t{0} : int64_t{1};
+    return ci->getSExtValue();
+  }
+
+  /// Narrow \p in by assuming \p condition evaluates to \p truthy.
+  EqState assumeCondition(const EqState &in, const llvm::Value *condition,
+                          bool truthy = true) const {
+    return refineForCondition(in, condition, truthy);
+  }
+
 private:
   static bool isFunctionLocalValue(const llvm::Function *F,
                                    const llvm::Value *V) {
@@ -607,16 +639,63 @@ private:
       return out;
     if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(condition))
       return (!constant->isZero() == truthy) ? out : bottomState();
-    if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition))
-      return refineForPredicate(std::move(out), *cmp, truthy);
+    if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+      out = refineForPredicate(std::move(out), *cmp, truthy);
+      if (out.isBottom())
+        return out;
+    } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
+      if (zext->getSrcTy()->isIntegerTy(1)) {
+        out = refineForCondition(std::move(out), zext->getOperand(0), truthy);
+        if (out.isBottom())
+          return out;
+        if (const auto *known = knownConstant(out, condition)) {
+          return (!known->isZero() == truthy) ? out : bottomState();
+        }
+        out.ensure(condition);
+        out.unite(condition,
+                  llvm::ConstantInt::get(condition->getType(),
+                                         truthy ? uint64_t{1} : uint64_t{0}));
+        return out;
+      }
+    } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
+      if (sext->getSrcTy()->isIntegerTy(1)) {
+        out = refineForCondition(std::move(out), sext->getOperand(0), truthy);
+        if (out.isBottom())
+          return out;
+        if (const auto *known = knownConstant(out, condition)) {
+          return (!known->isZero() == truthy) ? out : bottomState();
+        }
+        out.ensure(condition);
+        out.unite(condition, llvm::ConstantInt::get(
+                                 condition->getType(),
+                                 truthy ? static_cast<uint64_t>(-1) : 0,
+                                 /*isSigned=*/true));
+        return out;
+      }
+    }
 
-    const llvm::ConstantInt *known = knownConstant(out, condition);
-    if (known)
-      return (!known->isZero() == truthy) ? out : bottomState();
-    out.ensure(condition);
-    out.unite(condition,
-              truthy ? llvm::ConstantInt::getTrue(condition->getContext())
-                     : llvm::ConstantInt::getFalse(condition->getContext()));
+    if (const auto c = queryConstant(out, condition))
+      return ((*c != 0) == truthy) ? out : bottomState();
+
+    if (!truthy) {
+      if (condition->getType()->isIntegerTy()) {
+        out.ensure(condition);
+        out.unite(condition, llvm::ConstantInt::get(condition->getType(), 0));
+      } else if (auto *pt = llvm::dyn_cast<llvm::PointerType>(
+                     condition->getType())) {
+        if (pt->getAddressSpace() == 0) {
+          out.ensure(condition);
+          out.unite(condition, llvm::ConstantPointerNull::get(
+                                   const_cast<llvm::PointerType *>(pt)));
+        }
+      }
+      return out;
+    }
+
+    if (condition->getType()->isIntegerTy(1)) {
+      out.ensure(condition);
+      out.unite(condition, llvm::ConstantInt::getTrue(condition->getContext()));
+    }
     return out;
   }
 

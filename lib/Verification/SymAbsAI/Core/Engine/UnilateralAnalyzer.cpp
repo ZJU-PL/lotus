@@ -258,7 +258,29 @@ bool UnilateralAnalyzer::strongestConsequence(
           if (widen_n >= 0 && (widen_n % widen_frequency) == 0) {
             if (VerboseEnable)
               vout << "widening!\n";
-            result->widen();
+            bool timedOutWiden = false;
+            auto probeAndUpdate = [&](const z3::expr &pred) -> z3::check_result {
+              solver->push();
+              solver->add(pred);
+              auto ans = checkWithStats(solver, assumptions);
+              if (ans == z3::sat) {
+                auto cstate = ConcreteState(vmap, solver->get_model());
+                solver->pop();
+                result->updateWith(cstate);
+                return z3::sat;
+              }
+              solver->pop();
+              return ans;
+            };
+            if (!result->trySolverGuidedWiden(vmap, solver->ctx(),
+                                              probeAndUpdate, timedOutWiden)) {
+              if (timedOutWiden) {
+                bool wasTop = result->isTop();
+                result->havoc();
+                return changed || !wasTop;
+              }
+              result->widen();
+            }
           }
           continue;
         }
@@ -312,7 +334,29 @@ bool UnilateralAnalyzer::strongestConsequence(
     if (widen_n >= 0 && (widen_n % widen_frequency) == 0) {
       if (VerboseEnable)
         vout << "widening!\n";
-      result->widen();
+      bool timedOutWiden = false;
+      auto probeAndUpdate = [&](const z3::expr &pred) -> z3::check_result {
+        solver->push();
+        solver->add(pred);
+        auto ans = checkWithStats(solver, assumptions);
+        if (ans == z3::sat) {
+          auto probeCstate = ConcreteState(vmap, solver->get_model());
+          solver->pop();
+          result->updateWith(probeCstate);
+          return z3::sat;
+        }
+        solver->pop();
+        return ans;
+      };
+      if (!result->trySolverGuidedWiden(vmap, solver->ctx(), probeAndUpdate,
+                                        timedOutWiden)) {
+        if (timedOutWiden) {
+          bool wasTop = result->isTop();
+          result->havoc();
+          return changed || !wasTop;
+        }
+        result->widen();
+      }
     }
 
     changed = true;

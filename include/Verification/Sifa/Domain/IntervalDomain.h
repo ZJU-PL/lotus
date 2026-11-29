@@ -457,6 +457,13 @@ public:
     return join(callerState, calleeSummary);
   }
 
+  /// Query the sound interval for \p v in \p state (evaluating constants cleanly).
+  static Interval queryInterval(const State &state, const llvm::Value *v);
+
+  /// Narrow \p in by assuming \p condition evaluates to \p truthy.
+  State assumeCondition(const State &in, const llvm::Value *condition,
+                        bool truthy = true) const;
+
 private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;

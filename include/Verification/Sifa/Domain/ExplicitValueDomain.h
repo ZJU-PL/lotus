@@ -304,6 +304,21 @@ public:
     return join(callerState, calleeSummary);
   }
 
+  /// Query the known constant value for \p v in \p state if available.
+  static std::optional<int64_t> queryConstant(const State &state,
+                                              const llvm::Value *v) {
+    if (state.isBottom() || !v)
+      return std::nullopt;
+    const ExplicitValue ev = getConst(state, v);
+    return ev.value;
+  }
+
+  /// Narrow \p in by assuming \p condition evaluates to \p truthy.
+  State assumeCondition(const State &in, const llvm::Value *condition,
+                        bool truthy = true) const {
+    return refineForCondition(in, condition, truthy);
+  }
+
 private:
   static bool isFunctionLocalValue(const llvm::Function *F,
                                    const llvm::Value *V) {
@@ -374,6 +389,11 @@ private:
     if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V)) {
       if (const auto val = constantIntValue(C))
         return ExplicitValue::constant(*val);
+      return ExplicitValue::top();
+    }
+    if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(V)) {
+      if (CPN->getType()->getPointerAddressSpace() == 0)
+        return ExplicitValue::constant(0);
       return ExplicitValue::top();
     }
     auto it = s.map_.find(V);
@@ -466,14 +486,36 @@ private:
     if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
       return (!constant->isZero() == truthy) ? out : bottomState();
     }
-    if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition))
-      return refineForPredicate(std::move(out), *cmp, truthy);
+    if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+      out = refineForPredicate(std::move(out), *cmp, truthy);
+      if (out.isBottom())
+        return out;
+    } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
+      if (zext->getSrcTy()->isIntegerTy(1)) {
+        out = refineForCondition(std::move(out), zext->getOperand(0), truthy);
+        if (out.isBottom())
+          return out;
+        return setValue(std::move(out), condition,
+                        ExplicitValue::constant(truthy ? 1 : 0));
+      }
+    } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
+      if (sext->getSrcTy()->isIntegerTy(1)) {
+        out = refineForCondition(std::move(out), sext->getOperand(0), truthy);
+        if (out.isBottom())
+          return out;
+        return setValue(std::move(out), condition,
+                        ExplicitValue::constant(truthy ? -1 : 0));
+      }
+    }
 
     const ExplicitValue current = getConst(out, condition);
     if (!current.isTop())
       return (*current.value != 0) == truthy ? out : bottomState();
-    return setValue(std::move(out), condition,
-                    ExplicitValue::constant(truthy ? 1 : 0));
+    if (!truthy || condition->getType()->isIntegerTy(1)) {
+      return setValue(std::move(out), condition,
+                      ExplicitValue::constant(truthy ? 1 : 0));
+    }
+    return out;
   }
 
   static State refineForSwitch(const Transition &t, State out,

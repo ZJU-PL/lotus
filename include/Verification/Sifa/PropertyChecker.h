@@ -1,0 +1,88 @@
+//===-- Verification/Sifa/PropertyChecker.h -------------------------------===//
+//
+// Route-B assertion and runtime/memory-safety property checker for Sifa.
+//
+// Runs Sifa fixpoint interpretation (intraprocedural DagInterpreter or
+// interprocedural IcfgInterpreter, over native domains compounded with
+// NonZeroDomain or over SifaSymAbsDomain) to collect entry states at blocks
+// containing check sites, then steps each block linearly without inflating the
+// CFG / RegexDAG.
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "Verification/Sifa/Log/SifaLogger.h"
+#include "Verification/Sifa/SymAbs/SifaSymAbsOptions.h"
+#include "Verification/SymAbsAI/Core/Integration/Checks.h"
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
+
+#include <string>
+#include <vector>
+
+namespace llvm {
+class Function;
+class Module;
+} // namespace llvm
+
+namespace lotus {
+namespace sifa {
+
+using PropertyKind = symabs_ai::PropertyKind;
+using PropertyVerdict = symabs_ai::PropertyVerdict;
+using PropertyCheckFinding = symabs_ai::PropertyCheckFinding;
+using PropertyKindCounts = symabs_ai::PropertyKindCounts;
+using PropertyCheckReport = symabs_ai::PropertyCheckReport;
+
+inline const char *propertyKindName(PropertyKind kind) {
+  return symabs_ai::propertyKindName(kind);
+}
+
+inline const char *propertyVerdictName(PropertyVerdict verdict) {
+  return symabs_ai::propertyVerdictName(verdict);
+}
+
+inline bool parseSifaPropertySpecs(llvm::StringRef spec,
+                                   std::vector<PropertyKind> &out,
+                                   std::string &errorMsg) {
+  return symabs_ai::parseSymAbsPropertySpecs(spec, out, errorMsg);
+}
+
+inline SifaSymAbsOptions defaultPropertySymAbsOptions() {
+  SifaSymAbsOptions opts;
+  opts.representAllInstructions = true;
+  return opts;
+}
+
+struct SifaPropertyOptions {
+  /// Native: "Interval", "Octagon", "Eq", "ExplicitValue".
+  /// With useSymAbs=true: comma-separated SymAbsAI domains (e.g. "Interval").
+  std::string abstractDomain = "Interval";
+  bool useSymAbs = false;
+  bool interprocedural = false;
+  SifaLogLevel logLevel = SifaLogLevel::None;
+  SifaSymAbsOptions symAbsOptions = defaultPropertySymAbsOptions();
+};
+
+/// Run intraprocedural (or interprocedural when options.interprocedural is set
+/// starting from \p F) Route-B property checks over \p F.
+PropertyCheckReport analyzeFunctionProperties(
+    const llvm::Module &M, const llvm::Function &F,
+    llvm::ArrayRef<PropertyKind> properties,
+    const SifaPropertyOptions &options = {});
+
+/// Run interprocedural Route-B property checks starting from \p entryFunctions.
+/// When \p filterFunction is non-null, only sites within \p filterFunction
+/// (under the interprocedural calling context from \p entryFunctions) are
+/// checked and reported; otherwise all reachable defined functions are checked.
+PropertyCheckReport analyzeInterproceduralProperties(
+    const llvm::Module &M,
+    llvm::ArrayRef<const llvm::Function *> entryFunctions,
+    llvm::ArrayRef<PropertyKind> properties,
+    const SifaPropertyOptions &options = {},
+    const llvm::Function *filterFunction = nullptr);
+
+} // namespace sifa
+} // namespace lotus

@@ -13,6 +13,7 @@
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 #include "Verification/Sifa/Procedure/ProcedureResources.h"
+#include "Verification/Sifa/PropertyChecker.h"
 #include "Verification/Sifa/SifaSymAbs.h"
 #include "Verification/Sifa/Statistics/SifaStats.h"
 #include "Verification/Sifa/Storage/MapBasedStorage.h"
@@ -115,6 +116,17 @@ static cl::opt<bool> ErrorLocations(
     "error-locations",
     cl::desc("With --interprocedural, check all error locations in the module "
              "(__VERIFIER_error, abort, __assert_fail, llvm.trap, etc.)"),
+    cl::init(false));
+
+static cl::opt<std::string> CheckProperties(
+    "check",
+    cl::desc("Run Route-B property checks: assert, divzero, shift, overflow, "
+             "null, bof, memsafety, runtime, all (comma-separated)"),
+    cl::value_desc("spec"));
+
+static cl::opt<bool> CheckVerbose(
+    "check-verbose",
+    cl::desc("Also print Safe and Unreachable check sites in --check output"),
     cl::init(false));
 
 static cl::opt<bool> NoValidateSubset("no-validate-subset",
@@ -442,6 +454,21 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  std::vector<PropertyKind> requestedProps;
+  if (!CheckProperties.empty()) {
+    std::string checkErr;
+    if (!parseSifaPropertySpecs(CheckProperties.getValue(), requestedProps,
+                                checkErr)) {
+      errs() << "Error: " << checkErr << "\n";
+      return 1;
+    }
+    if (ErrorLocations || ReachabilityOnly || !BlockLabel.empty()) {
+      errs() << "Error: --check cannot be combined with --error-locations, "
+                "--reachability, or --block\n";
+      return 1;
+    }
+  }
+
   std::vector<Function *> entryMutFuncs;
   std::vector<const Function *> entryFuncs;
   if (Interprocedural && !EntryNames.empty()) {
@@ -538,6 +565,88 @@ int main(int argc, char **argv) {
   SifaOptions sifaOpts;
   sifaOpts.logLevel = logLevel;
   try {
+    if (!requestedProps.empty()) {
+      if (UseSymAbs) {
+        std::string domainErr;
+        if (!validateSymAbsDomainSpec(DomainOpt.getValue(), domainErr)) {
+          errs() << "Error: " << domainErr << "\n";
+          return 1;
+        }
+        if (WideningFrequency.getNumOccurrences() > 0 &&
+            WideningFrequency.getValue() <= 0) {
+          errs() << "Error: --widening-frequency must be >= 1\n";
+          return 1;
+        }
+      } else {
+        StringRef domSpec = StringRef(DomainOpt.getValue()).trim();
+        const bool okNative = domSpec.empty() ||
+                              domSpec.equals_insensitive("Interval") ||
+                              domSpec.equals_insensitive("Octagon") ||
+                              domSpec.equals_insensitive("Eq") ||
+                              domSpec.equals_insensitive("ExplicitValue") ||
+                              domSpec.equals_insensitive("both");
+        if (!okNative) {
+          errs() << "Error: unknown native abstract domain '"
+                 << DomainOpt.getValue()
+                 << "'. Supported: Interval, Octagon, Eq, ExplicitValue, both\n";
+          return 1;
+        }
+      }
+
+      if (Interprocedural) {
+        if (!materializeClosure(*module, entryMutFuncs, /*recursive=*/true,
+                                argv[0])) {
+          return 1;
+        }
+      }
+
+      SifaPropertyOptions propOpts;
+      propOpts.useSymAbs = UseSymAbs;
+      propOpts.interprocedural = Interprocedural;
+      propOpts.logLevel = logLevel;
+      propOpts.symAbsOptions.abstractDomain = DomainOpt.getValue();
+      propOpts.symAbsOptions.representAllInstructions =
+          (RepresentAll.getNumOccurrences() > 0) ? RepresentAll.getValue()
+                                                 : true;
+      propOpts.symAbsOptions.wideningDelay =
+          WideningDelay.getNumOccurrences() ? WideningDelay.getValue() : 20;
+      propOpts.symAbsOptions.wideningFrequency = WideningFrequency.getValue();
+      propOpts.symAbsOptions.solverTimeoutMs = SymAbsSolverTimeoutMs.getValue();
+      propOpts.symAbsOptions.validateLlvmSubset = !NoValidateSubset;
+      propOpts.symAbsOptions.logLevel = logLevel;
+      if (logLevel >= SifaLogLevel::Progress)
+        propOpts.symAbsOptions.progressStream = &errs();
+
+      const Function *filterFn =
+          (Interprocedural && FunctionName.getNumOccurrences() == 0)
+              ? nullptr
+              : targetFunc;
+
+      auto runAndPrintProps = [&](const std::string &domLabel) {
+        propOpts.abstractDomain = domLabel;
+        PropertyCheckReport report =
+            Interprocedural
+                ? analyzeInterproceduralProperties(*module, entryFuncs,
+                                                   requestedProps, propOpts,
+                                                   filterFn)
+                : analyzeFunctionProperties(*module, *targetFunc,
+                                            requestedProps, propOpts);
+        outs() << "Abstract domain(s): " << domLabel << "\n";
+        report.print(outs(), CheckVerbose || Verbose);
+      };
+
+      if (!UseSymAbs &&
+          StringRef(DomainOpt.getValue()).trim().equals_insensitive("both")) {
+        runAndPrintProps("Interval");
+        runAndPrintProps("Octagon");
+      } else {
+        runAndPrintProps(DomainOpt.getValue());
+      }
+
+      outs() << "Sifa analysis completed successfully.\n";
+      return 0;
+    }
+
     if (UseSymAbs) {
       std::string domainErr;
       if (!validateSymAbsDomainSpec(DomainOpt.getValue(), domainErr)) {

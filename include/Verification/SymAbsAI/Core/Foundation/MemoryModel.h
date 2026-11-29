@@ -119,6 +119,11 @@ public:
   z3::expr valid_region(z3::expr mem, z3::expr p) const;
 
   /**
+   * Returns a formula that is true iff p belongs to the reserved null block (block 0).
+   */
+  z3::expr is_null_block(z3::expr p) const;
+
+  /**
    * Returns a bv formula representing the size of memory region from p to the
    * end of the block pointed to by p.
    */

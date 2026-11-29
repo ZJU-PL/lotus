@@ -127,7 +127,23 @@ static cl::opt<bool>
 
 static cl::opt<bool> CheckMemSafety(
     "check-memsafety",
-    cl::desc("Check for possibly invalid memory accesses (requires RTTI)"),
+    cl::desc("Check for null dereference and buffer overflow issues"),
+    cl::init(false));
+
+static cl::opt<std::string> CheckProperties(
+    "check",
+    cl::desc("Check comma-separated properties: assert, divzero, shift, "
+             "overflow, null, bof, memsafety, runtime, all"),
+    cl::value_desc("spec"));
+
+static cl::opt<bool> CheckVerbose(
+    "check-verbose",
+    cl::desc("Also list Safe and Unreachable sites in --check output"),
+    cl::init(false));
+
+static cl::opt<bool> RepresentAll(
+    "represent-all",
+    cl::desc("Represent all unnamed SSA instructions in the abstract state"),
     cl::init(false));
 
 int main(int argc, char **argv) {
@@ -212,6 +228,27 @@ int main(int argc, char **argv) {
       config.set("Analyzer", "WideningDelay", WideningDelay.getValue());
     if (WideningFrequency >= 0)
       config.set("Analyzer", "WideningFrequency", WideningFrequency.getValue());
+
+    std::vector<PropertyKind> requestedProps;
+    if (!CheckProperties.empty()) {
+      std::string checkErr;
+      if (!parseSymAbsPropertySpecs(CheckProperties.getValue(), requestedProps,
+                                    checkErr)) {
+        errs() << "Error: " << checkErr << "\n";
+        return 1;
+      }
+    }
+    const bool runningChecks =
+        !requestedProps.empty() || CheckAssertions || CheckMemSafety;
+    if (RepresentAll.getNumOccurrences() > 0) {
+      config.set("FunctionContext", "RepresentAllInstructions",
+                 RepresentAll.getValue());
+    } else if (runningChecks && ConfigFile.empty() &&
+               !std::getenv("SYMBOLIC_ABSTRACTION_CONFIG")) {
+      // Preserve full precision/recall on unnamed/stripped SSA bitcode in
+      // Route-B property checking unless overridden explicitly.
+      config.set("FunctionContext", "RepresentAllInstructions", true);
+    }
 
     const auto &allDomains = DomainConstructor::all();
     DomainConstructor domain;
@@ -308,13 +345,19 @@ int main(int argc, char **argv) {
     auto analyzer = Analyzer::New(fctx, fragments, domain);
 
     // Check assertions if requested
+    if (!requestedProps.empty()) {
+      const PropertyCheckReport report = checkFunctionProperties(
+          analyzer.get(), targetFunc, requestedProps);
+      report.print(outs(), CheckVerbose || Verbose);
+      const std::size_t violations = report.totals.potentialViolations();
+      return (violations < 128) ? static_cast<int>(violations) : 1;
+    }
+
     if (CheckAssertions) {
       return runAssertionCheck(analyzer.get(), targetFunc);
     }
 
     // Check memory safety if requested
-    // NOTE: This feature requires RTTI to be enabled (dynamic_cast)
-    // Currently disabled as RTTI is not enabled in this build
     if (CheckMemSafety) {
       return runMemSafetyCheck(analyzer.get(), targetFunc);
     }

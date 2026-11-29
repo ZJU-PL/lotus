@@ -50,6 +50,23 @@ public:
 
   z3::expr visit(llvm::Instruction &I);
 
+  /// Evaluate \p V as an r-value just before \p beforeInst (inside the same
+  /// Fragment), populating any ConstantExpr assumptions retrievable via
+  /// takeAssumptions().
+  z3::expr evaluateAt(llvm::Value *V, llvm::Instruction *beforeInst) {
+    Instruction_ = beforeInst;
+    InstructionAssumptions_.reset();
+    return rValue(V);
+  }
+
+  z3::expr takeAssumptions() {
+    if (!InstructionAssumptions_)
+      return Z3Context_->bool_val(true);
+    z3::expr out = *InstructionAssumptions_;
+    InstructionAssumptions_.reset();
+    return out;
+  }
+
   // visit methods for every llvm instruction
   z3::expr visitRet(llvm::ReturnInst &I);
   z3::expr visitBr(llvm::BranchInst &I);

@@ -371,6 +371,15 @@ public:
   OctagonState postReturn(const Transition &t, const OctagonState &callerState,
                           const OctagonState &calleeSummary) const override;
 
+  /// Query the sound interval for \p v in \p state via octagon closure.
+  static Interval queryInterval(const OctagonState &state,
+                                const llvm::Value *v);
+
+  /// Narrow \p in by assuming \p condition evaluates to \p truthy.
+  OctagonState assumeCondition(const OctagonState &in,
+                               const llvm::Value *condition,
+                               bool truthy = true) const;
+
 private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;

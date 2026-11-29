@@ -213,9 +213,49 @@ void Analyzer::stabilizeAll() {
   if (Results_[entry] && !Results_[entry]->isBottom())
     enqueueSuccs(entry);
 
+  // Only widen/havoc at cycle-cutting targets of retreating edges in the
+  // fragment graph so non-header basic blocks retain narrowed branch facts.
+  std::unordered_set<llvm::BasicBlock *> wideningPoints;
+  {
+    std::unordered_map<llvm::BasicBlock *, uint8_t> color; // 0=unvis,1=active,2=done
+    auto dfsWalk = [&](llvm::BasicBlock *root) {
+      if (!root || color[root] != 0)
+        return;
+      std::vector<std::pair<llvm::BasicBlock *, size_t>> stack;
+      color[root] = 1;
+      stack.emplace_back(root, 0);
+      while (!stack.empty()) {
+        auto &top = stack.back();
+        llvm::BasicBlock *u = top.first;
+        auto outIt = outgoingByStart.find(u);
+        if (outIt == outgoingByStart.end() ||
+            top.second >= outIt->second.size()) {
+          color[u] = 2;
+          stack.pop_back();
+          continue;
+        }
+        const Fragment *frag = outIt->second[top.second++];
+        llvm::BasicBlock *v = frag->getEnd();
+        if (!v)
+          continue;
+        const uint8_t c = color[v];
+        if (c == 0) {
+          color[v] = 1;
+          stack.emplace_back(v, 0);
+        } else if (c == 1) {
+          wideningPoints.insert(v);
+        }
+      }
+    };
+    dfsWalk(entry);
+    for (llvm::BasicBlock *ap : AbstractionPoints_)
+      dfsWalk(ap);
+  }
+
   std::unordered_map<llvm::BasicBlock *, unsigned> updateCount;
   constexpr unsigned kOuterWideningThreshold = 3;
-  constexpr unsigned kOuterHavocCap = 16;
+  constexpr unsigned kOuterHavocCap = 24;
+  constexpr unsigned kNonHeaderHavocCap = 64;
 
   while (!work.empty()) {
     llvm::BasicBlock *loc = work.front();
@@ -241,13 +281,20 @@ void Analyzer::stabilizeAll() {
     if (updated) {
       unsigned &cnt = updateCount[loc];
       ++cnt;
-      if (cnt >= kOuterHavocCap) {
+      if (wideningPoints.count(loc)) {
+        if (cnt >= kOuterHavocCap) {
+          if (!output->isTop())
+            output->havoc();
+          else
+            continue;
+        } else if (cnt >= kOuterWideningThreshold) {
+          output->widen();
+        }
+      } else if (cnt >= kNonHeaderHavocCap) {
         if (!output->isTop())
           output->havoc();
         else
           continue;
-      } else if (cnt >= kOuterWideningThreshold) {
-        output->widen();
       }
       enqueueSuccs(loc);
     }

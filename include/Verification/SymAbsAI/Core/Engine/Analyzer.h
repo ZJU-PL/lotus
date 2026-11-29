@@ -193,6 +193,8 @@ public:
   const Fragment *findSingleEdgeFragment(llvm::BasicBlock *src,
                                          llvm::BasicBlock *dst) const;
 
+  const FunctionContext &getFunctionContext() const { return FunctionContext_; }
+
   virtual ~Analyzer() {}
 };
 

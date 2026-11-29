@@ -115,6 +115,11 @@ public:
 
   virtual void widen() override;
 
+  virtual bool trySolverGuidedWiden(const ValueMapping &vmap,
+                                    z3::context &zctx,
+                                    const SolverProbeFn &probeAndUpdate,
+                                    bool &timedOut) override;
+
 #ifdef ENABLE_DYNAMIC
   template <class Archive> void save(Archive &archive) const {
     ResultStore::ValueWrapper wrap_val(Value_);
@@ -163,6 +168,13 @@ public:
 
   virtual AbstractValue *clone() const override {
     return new ThresholdInterval(*this);
+  }
+
+  virtual bool trySolverGuidedWiden(const ValueMapping & /*vmap*/,
+                                    z3::context & /*zctx*/,
+                                    const SolverProbeFn & /*probeAndUpdate*/,
+                                    bool & /*timedOut*/) override {
+    return false;
   }
 
   static std::unique_ptr<AbstractValue>

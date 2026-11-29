@@ -100,6 +100,8 @@ std::optional<int64_t> constantIntValue(const llvm::ConstantInt *C) {
 Interval getInterval(const IntervalState &state, const llvm::Value *V) {
   if (!V)
     return Interval::top();
+  if (state.isBottom())
+    return Interval::bottom();
   auto opt = state.get(V);
   if (opt.has_value())
     return *opt;
@@ -107,6 +109,10 @@ Interval getInterval(const IntervalState &state, const llvm::Value *V) {
     if (const auto val = constantIntValue(C))
       return Interval::point(*val);
     return Interval::top();
+  }
+  if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(V)) {
+    if (CPN->getType()->getPointerAddressSpace() == 0)
+      return Interval::point(0);
   }
   return Interval::top();
 }
@@ -345,14 +351,40 @@ IntervalState refineForCondition(IntervalState out,
     const bool isTrue = !constant->isZero();
     return isTrue == truthy ? out : bottomState();
   }
-  if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition))
-    return refineForPredicate(std::move(out), *cmp, truthy);
+  if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+    out = refineForPredicate(std::move(out), *cmp, truthy);
+    if (out.isBottom())
+      return out;
+  } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
+    if (zext->getSrcTy()->isIntegerTy(1)) {
+      out = refineForCondition(std::move(out), zext->getOperand(0), truthy);
+      if (out.isBottom())
+        return out;
+      return setOperandInterval(std::move(out), condition,
+                                Interval::point(truthy ? 1 : 0));
+    }
+  } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
+    if (sext->getSrcTy()->isIntegerTy(1)) {
+      out = refineForCondition(std::move(out), sext->getOperand(0), truthy);
+      if (out.isBottom())
+        return out;
+      return setOperandInterval(std::move(out), condition,
+                                Interval::point(truthy ? -1 : 0));
+    }
+  }
 
-  const Interval refined =
-      getInterval(out, condition).intersect(Interval::point(truthy ? 1 : 0));
-  if (refined.isBottom())
+  if (!truthy || condition->getType()->isIntegerTy(1)) {
+    const Interval refined =
+        getInterval(out, condition).intersect(Interval::point(truthy ? 1 : 0));
+    if (refined.isBottom())
+      return bottomState();
+    return setOperandInterval(std::move(out), condition, refined);
+  }
+
+  const Interval cur = getInterval(out, condition);
+  if (cur.isPoint() && cur.lo && *cur.lo == 0)
     return bottomState();
-  return setOperandInterval(std::move(out), condition, refined);
+  return out;
 }
 
 IntervalState refineForSwitch(const Transition &t, IntervalState out,
@@ -1055,4 +1087,15 @@ void IntervalState::print(llvm::raw_ostream &out) const {
       out << "[" << (i.lo.has_value() ? std::to_string(*i.lo) : "-inf") << ", "
           << (i.hi.has_value() ? std::to_string(*i.hi) : "+inf") << "]\n";
   }
+}
+
+Interval IntervalDomain::queryInterval(const IntervalState &state,
+                                       const llvm::Value *v) {
+  return getInterval(state, v);
+}
+
+IntervalState IntervalDomain::assumeCondition(const IntervalState &in,
+                                              const llvm::Value *condition,
+                                              bool truthy) const {
+  return refineForCondition(in, condition, truthy);
 }
