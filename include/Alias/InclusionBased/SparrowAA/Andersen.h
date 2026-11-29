@@ -291,10 +291,30 @@ private:
 public:
   static char ID;
 
+  struct PointsToInfo {
+    bool tracked = false;
+    bool hasEmptyPts = false;
+    bool containsUniversal = false;
+    bool containsNull = false;
+    bool containsUnidentified = false;
+    std::vector<const llvm::Value *> targets;
+
+    bool isSoundExactSet() const {
+      return tracked && !containsUniversal && !containsUnidentified &&
+             !targets.empty();
+    }
+    bool isNullOnly() const {
+      return tracked && containsNull && !containsUniversal &&
+             !containsUnidentified && targets.empty();
+    }
+  };
+
   explicit Andersen(const llvm::Module &,
                     ContextPolicy policy = makeContextPolicy(0));
   ~Andersen();
   bool runOnModule(const llvm::Module &M);
+
+  bool isContextSensitive() const { return ctxPolicy.k > 0; }
 
   // Given a llvm pointer v,
   // - Return false if the analysis doesn't know where v points to. In other
@@ -304,6 +324,7 @@ public:
   bool getPointsToSet(const llvm::Value *v,
                       std::vector<const llvm::Value *> &ptsSet) const;
   bool getPointsToSet(const llvm::Value *v, AndersPtsSet &ptsSet) const;
+  bool getPointsToInfo(const llvm::Value *v, PointsToInfo &info) const;
   // Context-sensitive queries (no cross-context union). Return false if the
   // value has no node in the given context; otherwise fill the supplied set.
   bool getPointsToSetInContext(const llvm::Value *v,
@@ -312,6 +333,9 @@ public:
   bool getPointsToSetInContext(const llvm::Value *v,
                                AndersNodeFactory::CtxKey ctx,
                                AndersPtsSet &ptsSet) const;
+  bool getPointsToInfoInContext(const llvm::Value *v,
+                                AndersNodeFactory::CtxKey ctx,
+                                PointsToInfo &info) const;
 
   // Context utilities for clients that want per-context answers.
   AndersNodeFactory::CtxKey getInitialContext() const { return initialCtx; }

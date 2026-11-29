@@ -2,6 +2,7 @@
 
 #include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 
+#include "Alias/InclusionBased/SparrowAA/AndersenAA.h"
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Alias/Infrastructure/Spec/AliasSpecManager.h"
 #include "Alias/UnificationBased/seadsa/AllocWrapInfo.hh"
@@ -1241,6 +1242,407 @@ bool HeapRegionOracle::isFunctionRecursive(const Function *F) const {
   return F && recursiveFunctions_.count(F) != 0;
 }
 
+const HeapRegionOracle::SparrowEmptyArgState &
+HeapRegionOracle::getSparrowEmptyArgState(const Function &F) const {
+  std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+  auto it = sparrowEmptyArgs_.find(&F);
+  if (it != sparrowEmptyArgs_.end() && it->second.initialized)
+    return it->second;
+
+  SparrowEmptyArgState &state = sparrowEmptyArgs_[&F];
+  state.initialized = true;
+  const AndersenAAResult *andersenAA =
+      (aa_ && aa_->isInitialized()) ? aa_->getAndersenAA() : nullptr;
+  if (!andersenAA)
+    return state;
+
+  const Andersen &anders = andersenAA->getAndersen();
+  for (const Argument &A : F.args()) {
+    if (!A.getType() || !A.getType()->isPointerTy())
+      continue;
+    Andersen::PointsToInfo info;
+    if (!anders.getPointsToInfo(&A, info) ||
+        (info.targets.empty() && !info.containsNull && !info.containsUniversal &&
+         !info.containsUnidentified)) {
+      state.hasEmptyArg = true;
+      state.emptyArgs.insert(&A);
+    }
+  }
+  if (!state.hasEmptyArg)
+    return state;
+
+  auto exprMayUseEmptyArg = [&](const Value *startV) -> bool {
+    SmallVector<const Value *, 16> work;
+    SmallPtrSet<const Value *, 32> seen;
+    work.push_back(startV);
+    while (!work.empty()) {
+      const Value *cur = work.pop_back_val();
+      if (!cur || !seen.insert(cur).second)
+        continue;
+      if (const auto *Arg = dyn_cast<Argument>(cur)) {
+        if (Arg->getParent() == &F && state.emptyArgs.count(Arg))
+          return true;
+        continue;
+      }
+      if (const auto *BC = dyn_cast<BitCastOperator>(cur)) {
+        work.push_back(BC->getOperand(0));
+      } else if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(cur)) {
+        work.push_back(ASC->getOperand(0));
+      } else if (const auto *GEP = dyn_cast<GEPOperator>(cur)) {
+        work.push_back(GEP->getPointerOperand());
+      } else if (const auto *PN = dyn_cast<PHINode>(cur)) {
+        for (const Value *inc : PN->incoming_values())
+          work.push_back(inc);
+      } else if (const auto *Sel = dyn_cast<SelectInst>(cur)) {
+        work.push_back(Sel->getTrueValue());
+        work.push_back(Sel->getFalseValue());
+      } else if (const auto *FI = dyn_cast<FreezeInst>(cur)) {
+        work.push_back(FI->getOperand(0));
+      } else if (const auto *I2P = dyn_cast<IntToPtrInst>(cur)) {
+        if (const auto *P2I = dyn_cast<PtrToIntOperator>(I2P->getOperand(0)))
+          work.push_back(P2I->getPointerOperand());
+      }
+    }
+    return false;
+  };
+
+  for (const BasicBlock &BB : F) {
+    for (const Instruction &I : BB) {
+      const auto *SI = dyn_cast<StoreInst>(&I);
+      if (!SI || !SI->getValueOperand()->getType()->isPointerTy())
+        continue;
+      if (!exprMayUseEmptyArg(SI->getValueOperand()))
+        continue;
+      Andersen::PointsToInfo dstInfo;
+      if (anders.getPointsToInfo(SI->getPointerOperand(), dstInfo)) {
+        for (const Value *tgt : dstInfo.targets) {
+          if (tgt)
+            state.pollutedStoreTargets.insert(tgt->stripPointerCasts());
+        }
+      }
+    }
+  }
+  return state;
+}
+
+bool HeapRegionOracle::sparrowValueDependsOnEmptyArg(const Function &F,
+                                                     const Value *V) const {
+  if (!V)
+    return false;
+  const AndersenAAResult *andersenAA =
+      (aa_ && aa_->isInitialized()) ? aa_->getAndersenAA() : nullptr;
+  if (!andersenAA)
+    return false;
+
+  const SparrowEmptyArgState &state = getSparrowEmptyArgState(F);
+  if (!state.hasEmptyArg)
+    return false;
+
+  const Andersen &anders = andersenAA->getAndersen();
+  SmallVector<const Value *, 16> work;
+  SmallPtrSet<const Value *, 32> seen;
+  work.push_back(V);
+  while (!work.empty()) {
+    const Value *cur = work.pop_back_val();
+    if (!cur || !seen.insert(cur).second)
+      continue;
+    if (const auto *Arg = dyn_cast<Argument>(cur)) {
+      if (Arg->getParent() == &F && state.emptyArgs.count(Arg))
+        return true;
+      continue;
+    }
+    if (const auto *BC = dyn_cast<BitCastOperator>(cur)) {
+      work.push_back(BC->getOperand(0));
+    } else if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(cur)) {
+      work.push_back(ASC->getOperand(0));
+    } else if (const auto *GEP = dyn_cast<GEPOperator>(cur)) {
+      work.push_back(GEP->getPointerOperand());
+    } else if (const auto *PN = dyn_cast<PHINode>(cur)) {
+      for (const Value *inc : PN->incoming_values())
+        work.push_back(inc);
+    } else if (const auto *Sel = dyn_cast<SelectInst>(cur)) {
+      work.push_back(Sel->getTrueValue());
+      work.push_back(Sel->getFalseValue());
+    } else if (const auto *FI = dyn_cast<FreezeInst>(cur)) {
+      work.push_back(FI->getOperand(0));
+    } else if (const auto *I2P = dyn_cast<IntToPtrInst>(cur)) {
+      if (const auto *P2I = dyn_cast<PtrToIntOperator>(I2P->getOperand(0)))
+        work.push_back(P2I->getPointerOperand());
+    } else if (const auto *LI = dyn_cast<LoadInst>(cur)) {
+      if (!state.pollutedStoreTargets.empty()) {
+        Andersen::PointsToInfo liInfo;
+        if (anders.getPointsToInfo(LI->getPointerOperand(), liInfo)) {
+          for (const Value *tgt : liInfo.targets) {
+            if (tgt && state.pollutedStoreTargets.count(tgt->stripPointerCasts()))
+              return true;
+          }
+        }
+      }
+    } else if (const auto *CB = dyn_cast<CallBase>(cur)) {
+      if (CB->getFunction() == &F) {
+        for (const Use &arg : CB->args()) {
+          if (arg.get() && arg.get()->getType()->isPointerTy())
+            work.push_back(arg.get());
+        }
+      }
+    }
+  }
+  return false;
+}
+
+const HeapRegionOracle::SparrowModSummary &
+HeapRegionOracle::getOrComputeSparrowModSummary(const Function *callee) const {
+  {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    auto it = sparrowModSummaries_.find(callee);
+    if (it != sparrowModSummaries_.end() && it->second.computed)
+      return it->second;
+  }
+
+  SparrowModSummary res;
+  res.computed = true;
+  res.safe = false;
+
+  const AndersenAAResult *andersenAA =
+      (aa_ && aa_->isInitialized()) ? aa_->getAndersenAA() : nullptr;
+  if (!callee || callee->isDeclaration() || callee->empty() || !andersenAA) {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    return (sparrowModSummaries_[callee] = std::move(res));
+  }
+
+  const Andersen &anders = andersenAA->getAndersen();
+  const seadsa::AllocWrapInfo *awi =
+      aa_ ? aa_->getSeaDsaAllocWrapInfo() : nullptr;
+
+  SmallPtrSet<const Function *, 16> seenFns;
+  SmallVector<const Function *, 16> fnWork;
+  seenFns.insert(callee);
+  fnWork.push_back(callee);
+
+  std::unordered_set<const Value *> modSet;
+  struct PendingFree {
+    const Function *inFn = nullptr;
+    const Value *ptr = nullptr;
+  };
+  SmallVector<PendingFree, 8> pendingFrees;
+  bool safe = true;
+  unsigned visitedCount = 0;
+
+  auto addPtrTargets = [&](const Function &inFn, const Value *p) -> bool {
+    if (!p || !p->getType()->isPointerTy())
+      return false;
+    const Value *st = p->stripPointerCasts();
+    if (!st)
+      return false;
+    if (isa<ConstantPointerNull>(st))
+      return true;
+    const RootedPointer rp = peelPointerRoot(st, dl_);
+    if (const auto *directAI = dyn_cast_or_null<AllocaInst>(rp.base)) {
+      if (directAI->getFunction() == &inFn &&
+          hasOnlyDirectLoadStoreUses(directAI)) {
+        return true;
+      }
+    }
+    if (sparrowValueDependsOnEmptyArg(inFn, st))
+      return false;
+    Andersen::PointsToInfo ptsInfo;
+    if (!anders.getPointsToInfo(st, ptsInfo) || !ptsInfo.tracked ||
+        ptsInfo.containsUniversal || ptsInfo.containsUnidentified ||
+        (!anders.isContextSensitive() && ptsInfo.hasEmptyPts)) {
+      return false;
+    }
+    if (ptsInfo.targets.empty())
+      return ptsInfo.containsNull;
+
+    const SparrowEmptyArgState &emptyState = getSparrowEmptyArgState(inFn);
+    if (emptyState.hasEmptyArg) {
+      for (const Value *tgt : ptsInfo.targets) {
+        if (tgt &&
+            emptyState.pollutedStoreTargets.count(tgt->stripPointerCasts()))
+          return false;
+      }
+    }
+
+    for (const Value *tgt : ptsInfo.targets) {
+      const Value *base = tgt ? tgt->stripPointerCasts() : nullptr;
+      if (!base)
+        return false;
+      if (isa<AllocaInst>(base) || isa<CallBase>(base)) {
+        modSet.insert(base);
+      } else if (const auto *GV = dyn_cast<GlobalVariable>(base)) {
+        if ((GV->isDeclaration() &&
+             !isKnownPosixExternalGlobal(GV->getName())) ||
+            GV->isInterposable() || GV->hasExternalWeakLinkage()) {
+          return false;
+        }
+        modSet.insert(GV);
+      } else {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  while (!fnWork.empty() && safe) {
+    const Function *fn = fnWork.pop_back_val();
+    if (!fn || fn->isDeclaration() || fn->empty())
+      continue;
+    if (++visitedCount > 256) {
+      safe = false;
+      break;
+    }
+
+    const TargetLibraryInfo *fnTli =
+        (aa_ && aa_->getTargetLibraryInfo())
+            ? &const_cast<llvm::TargetLibraryInfoWrapperPass *>(
+                   aa_->getTargetLibraryInfo())
+                   ->getTLI(*fn)
+            : nullptr;
+
+    for (const BasicBlock &BB : *fn) {
+      if (!safe)
+        break;
+      for (const Instruction &I : BB) {
+        if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+          if (!addPtrTargets(*fn, SI->getPointerOperand())) {
+            safe = false;
+            break;
+          }
+        } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+          if (!addPtrTargets(*fn, RMW->getPointerOperand())) {
+            safe = false;
+            break;
+          }
+        } else if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+          if (!addPtrTargets(*fn, CX->getPointerOperand())) {
+            safe = false;
+            break;
+          }
+        } else if (const auto *MI = dyn_cast<MemIntrinsic>(&I)) {
+          if (!addPtrTargets(*fn, MI->getRawDest())) {
+            safe = false;
+            break;
+          }
+        } else if (const auto *subCB = dyn_cast<CallBase>(&I)) {
+          if (isLifetimeOrDbgIntrinsic(subCB) ||
+              subCB->doesNotAccessMemory() || subCB->onlyReadsMemory()) {
+            continue;
+          }
+          if (subCB->isInlineAsm()) {
+            safe = false;
+            break;
+          }
+          const ResolvedCallTargets subRct = resolveCallTargets(*subCB);
+          if (!subRct.isClosed) {
+            safe = false;
+            break;
+          }
+          for (const Function *tgt : subRct.targets) {
+            if (!tgt) {
+              safe = false;
+              break;
+            }
+            if (!tgt->isDeclaration()) {
+              if (seenFns.insert(tgt).second)
+                fnWork.push_back(tgt);
+              continue;
+            }
+            if (subCB->getType()->isPointerTy() &&
+                ((fnTli && llvm::isAllocationFn(subCB, fnTli) &&
+                  !calleeIsReallocator(tgt, specs_)) ||
+                 (functionMayAllocateExternally(tgt, awi, specs_) &&
+                  !calleeIsReallocator(tgt, specs_)))) {
+              continue;
+            }
+            if (isVerificationNoEffectHelper(tgt->getName()))
+              continue;
+            if (specs_ &&
+                (specs_->isNoEffect(tgt) || specs_->isExitFunction(tgt) ||
+                 specs_->getCategories(tgt).count(
+                     lotus::alias::FunctionCategory::MemoryCompare) ||
+                 specs_->getCategories(tgt).count(
+                     lotus::alias::FunctionCategory::MathFunction))) {
+              continue;
+            }
+            if ((fnTli && llvm::isFreeCall(subCB, fnTli)) ||
+                (specs_ && specs_->isDeallocator(tgt))) {
+              if (subCB->arg_size() >= 1)
+                pendingFrees.push_back({fn, subCB->getArgOperand(0)});
+              else
+                safe = false;
+              continue;
+            }
+            if (specs_) {
+              auto mr = specs_->getModRefInfo(tgt);
+              if (!mr.modifiedArgs.empty() && !mr.modifiesReturn) {
+                bool allOk = true;
+                for (int idx : mr.modifiedArgs) {
+                  if (idx < 0 || static_cast<unsigned>(idx) >= subCB->arg_size()) {
+                    allOk = false;
+                    break;
+                  }
+                  const Value *argPtr =
+                      subCB->getArgOperand(static_cast<unsigned>(idx));
+                  if (!argPtr->getType()->isPointerTy())
+                    continue;
+                  if (!addPtrTargets(*fn, argPtr)) {
+                    allOk = false;
+                    break;
+                  }
+                }
+                if (allOk)
+                  continue;
+              }
+            }
+            safe = false;
+            break;
+          }
+          if (!safe)
+            break;
+        }
+      }
+    }
+  }
+
+  if (safe && !pendingFrees.empty()) {
+    for (const PendingFree &pf : pendingFrees) {
+      if (!pf.ptr || !pf.ptr->getType()->isPointerTy() ||
+          sparrowValueDependsOnEmptyArg(*pf.inFn, pf.ptr)) {
+        safe = false;
+        break;
+      }
+      const Value *st = pf.ptr->stripPointerCasts();
+      if (st && isa<ConstantPointerNull>(st))
+        continue;
+      Andersen::PointsToInfo freeInfo;
+      if (!anders.getPointsToInfo(st, freeInfo) || !freeInfo.tracked ||
+          freeInfo.containsUniversal || freeInfo.containsUnidentified ||
+          (!anders.isContextSensitive() && freeInfo.hasEmptyPts)) {
+        safe = false;
+        break;
+      }
+      for (const Value *tgt : freeInfo.targets) {
+        const Value *base = tgt ? tgt->stripPointerCasts() : nullptr;
+        const auto *allocI = dyn_cast_or_null<Instruction>(base);
+        if (!allocI || !seenFns.count(allocI->getFunction()) ||
+            allocI->getFunction()->getReturnType()->isPointerTy()) {
+          safe = false;
+          break;
+        }
+      }
+      if (!safe)
+        break;
+    }
+  }
+
+  res.safe = safe;
+  if (safe)
+    res.modifiedObjects.assign(modSet.begin(), modSet.end());
+
+  std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+  return (sparrowModSummaries_[callee] = std::move(res));
+}
+
 uint32_t HeapRegionOracle::getOrCreateValueRegion(const Value *val,
                                                   const Function *owningFn,
                                                   bool stackConfined) const {
@@ -1773,6 +2175,91 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
   }
 
   if (aa_ && aa_->isInitialized()) {
+    if (const AndersenAAResult *andersenAA = aa_->getAndersenAA()) {
+      const Andersen &anders = andersenAA->getAndersen();
+      if (sparrowValueDependsOnEmptyArg(F, stripped))
+        return out;
+      Andersen::PointsToInfo ptsInfo;
+      if (!andersenAA->getPointsToInfo(stripped, ptsInfo) ||
+          !ptsInfo.tracked || ptsInfo.containsUniversal ||
+          ptsInfo.containsUnidentified ||
+          (!andersenAA->isContextSensitive() && ptsInfo.hasEmptyPts)) {
+        return out;
+      }
+      if (ptsInfo.targets.empty()) {
+        if (ptsInfo.containsNull)
+          out.kind = AccessResolutionKind::NullOnly;
+        return out;
+      }
+
+      const SparrowEmptyArgState &emptyState = getSparrowEmptyArgState(F);
+      if (emptyState.hasEmptyArg) {
+        for (const Value *tgt : ptsInfo.targets) {
+          if (tgt &&
+              emptyState.pollutedStoreTargets.count(tgt->stripPointerCasts()))
+            return out;
+        }
+      }
+
+      const Value *uniqueDirectBase = nullptr;
+      if (ptsInfo.targets.size() == 1 && rp.base) {
+        const Value *singleTgt = ptsInfo.targets.front()->stripPointerCasts();
+        if (rp.base->stripPointerCasts() == singleTgt)
+          uniqueDirectBase = singleTgt;
+      }
+
+      for (const Value *tgt : ptsInfo.targets) {
+        const auto *base = tgt ? tgt->stripPointerCasts() : nullptr;
+        uint32_t rid = 0;
+        bool singleton = false;
+        if (const auto *AI = dyn_cast_or_null<AllocaInst>(base)) {
+          const bool stackConfined =
+              AI->getFunction() == &F && hasOnlyDirectLoadStoreUses(AI);
+          rid = getOrCreateValueRegion(AI, AI->getFunction(), stackConfined);
+          singleton = (uniqueDirectBase == AI) && AI->getFunction() == &F &&
+                      AI->isStaticAlloca() && !isFunctionRecursive(&F);
+        } else if (const auto *GV = dyn_cast_or_null<GlobalVariable>(base)) {
+          if ((GV->isDeclaration() &&
+               !isKnownPosixExternalGlobal(GV->getName())) ||
+              GV->isInterposable() || GV->hasExternalWeakLinkage()) {
+            out.targets.clear();
+            return out;
+          }
+          rid = getOrCreateValueRegion(GV, nullptr, false);
+          singleton = (uniqueDirectBase == GV);
+        } else if (const auto *CB = dyn_cast_or_null<CallBase>(base)) {
+          rid = getOrCreateValueRegion(CB, CB->getFunction(), false);
+          singleton = (uniqueDirectBase == CB) && CB->getFunction() == &F &&
+                      !isBlockInLoop(CB->getParent()) &&
+                      !isFunctionRecursive(&F);
+        } else {
+          out.targets.clear();
+          return out;
+        }
+
+        RegionKey rk;
+        rk.regionId = rid;
+        if (uniqueDirectBase == base && rp.hasConstOffset && rp.offset >= 0) {
+          rk.offset = rp.offset;
+          rk.size = (accessBytes > 0) ? accessBytes : 0;
+          rk.isSummary = !singleton;
+        } else {
+          rk.offset = -1;
+          rk.size = 0;
+          rk.isSummary = true;
+        }
+        out.targets.push_back(rk);
+      }
+
+      if (!out.targets.empty()) {
+        std::sort(out.targets.begin(), out.targets.end());
+        out.targets.erase(std::unique(out.targets.begin(), out.targets.end()),
+                          out.targets.end());
+        out.kind = AccessResolutionKind::ExactTargets;
+      }
+      return out;
+    }
+
     std::vector<const Value *> pts;
     if (aa_->getPointsToSet(stripped, pts) && !pts.empty()) {
       for (const Value *tgt : pts) {
@@ -2400,10 +2887,96 @@ CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
         }
         eff.modifiedRegions.clear();
       }
+    } else if (const AndersenAAResult *andersenAA =
+                   (aa_ && aa_->isInitialized()) ? aa_->getAndersenAA()
+                                                 : nullptr) {
+      const Andersen &anders = andersenAA->getAndersen();
+      bool callArgsOk = true;
+      if (caller) {
+        for (const Use &arg : CB.args()) {
+          const Value *av = arg.get();
+          if (!av || !av->getType()->isPointerTy())
+            continue;
+          if (sparrowValueDependsOnEmptyArg(*caller, av)) {
+            callArgsOk = false;
+            break;
+          }
+          Andersen::PointsToInfo argInfo;
+          if (!anders.getPointsToInfo(av, argInfo) ||
+              (!andersenAA->isContextSensitive() && argInfo.hasEmptyPts) ||
+              (argInfo.tracked && !argInfo.containsNull &&
+               !argInfo.containsUniversal && !argInfo.containsUnidentified &&
+               argInfo.targets.empty())) {
+            callArgsOk = false;
+            break;
+          }
+        }
+      }
+      if (callArgsOk) {
+        const SparrowModSummary &summary = getOrComputeSparrowModSummary(callee);
+        if (summary.safe) {
+          for (const Value *obj : summary.modifiedObjects) {
+            uint32_t rid = 0;
+            if (const auto *GV = dyn_cast<GlobalVariable>(obj)) {
+              rid = getOrCreateValueRegion(GV, nullptr, false);
+            } else if (const auto *AI = dyn_cast<AllocaInst>(obj)) {
+              if (AI->getFunction() != caller)
+                continue;
+              rid = getOrCreateValueRegion(AI, AI->getFunction(), false);
+            } else if (const auto *allocCB = dyn_cast<CallBase>(obj)) {
+              rid = getOrCreateValueRegion(allocCB, allocCB->getFunction(),
+                                           false);
+            }
+            if (rid != 0)
+              eff.modifiedRegions.push_back(RegionKey{rid, -1, 0, true});
+          }
+          std::sort(eff.modifiedRegions.begin(), eff.modifiedRegions.end());
+          eff.modifiedRegions.erase(
+              std::unique(eff.modifiedRegions.begin(),
+                          eff.modifiedRegions.end()),
+              eff.modifiedRegions.end());
+          eff.modifiesUnknownMemory = false;
+          if (CB.getType()->isPointerTy() &&
+              functionMayAllocateExternally(callee, awi, specs_)) {
+            eff.returnsFreshAllocation = true;
+            eff.returnsZeroInitialized =
+                calleeIsCallocLike(callee, CB, tli, specs_);
+            eff.freshAllocSizeBytes =
+                getConstantAllocationSize(&CB, dl_, tli, specs_, awi);
+          }
+          return eff;
+        }
+      }
     }
   } else if (rct.isClosed && !rct.targets.empty()) {
+    const AndersenAAResult *andersenAA =
+        (aa_ && aa_->isInitialized()) ? aa_->getAndersenAA() : nullptr;
     bool allSafe = true;
+    std::vector<RegionKey> multiMods;
+    if (andersenAA && caller) {
+      const Andersen &anders = andersenAA->getAndersen();
+      for (const Use &arg : CB.args()) {
+        const Value *av = arg.get();
+        if (!av || !av->getType()->isPointerTy())
+          continue;
+        if (sparrowValueDependsOnEmptyArg(*caller, av)) {
+          allSafe = false;
+          break;
+        }
+        Andersen::PointsToInfo argInfo;
+        if (!anders.getPointsToInfo(av, argInfo) ||
+            (!andersenAA->isContextSensitive() && argInfo.hasEmptyPts) ||
+            (argInfo.tracked && !argInfo.containsNull &&
+             !argInfo.containsUniversal && !argInfo.containsUnidentified &&
+             argInfo.targets.empty())) {
+          allSafe = false;
+          break;
+        }
+      }
+    }
     for (const Function *cand : rct.targets) {
+      if (!allSafe)
+        break;
       if (!cand || cand->isDeclaration()) {
         if (!functionMayAllocateExternally(cand, awi, specs_) &&
             !(cand && isVerificationNoEffectHelper(cand->getName())) &&
@@ -2415,11 +2988,36 @@ CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
         }
         continue;
       }
-      // Defined candidate in closed indirect set: reuse global-escaped conservatively
+      if (andersenAA) {
+        const SparrowModSummary &summary = getOrComputeSparrowModSummary(cand);
+        if (summary.safe) {
+          for (const Value *obj : summary.modifiedObjects) {
+            uint32_t rid = 0;
+            if (const auto *GV = dyn_cast<GlobalVariable>(obj)) {
+              rid = getOrCreateValueRegion(GV, nullptr, false);
+            } else if (const auto *AI = dyn_cast<AllocaInst>(obj)) {
+              if (AI->getFunction() != caller)
+                continue;
+              rid = getOrCreateValueRegion(AI, AI->getFunction(), false);
+            } else if (const auto *allocCB = dyn_cast<CallBase>(obj)) {
+              rid = getOrCreateValueRegion(allocCB, allocCB->getFunction(),
+                                           false);
+            }
+            if (rid != 0)
+              multiMods.push_back(RegionKey{rid, -1, 0, true});
+          }
+          continue;
+        }
+      }
+      // Defined candidate in closed indirect set: conservatively fail over.
       allSafe = false;
       break;
     }
     if (allSafe) {
+      std::sort(multiMods.begin(), multiMods.end());
+      multiMods.erase(std::unique(multiMods.begin(), multiMods.end()),
+                      multiMods.end());
+      eff.modifiedRegions = std::move(multiMods);
       eff.modifiesUnknownMemory = false;
       return eff;
     }
@@ -2460,6 +3058,38 @@ HeapRegionOracle::resolveCallTargets(const CallBase &CB) const {
         }
         out.isClosed = true;
         return out;
+      }
+    }
+    if (const AndersenAAResult *andersenAA = aa_->getAndersenAA()) {
+      const Value *calledVal = CB.getCalledOperand();
+      const Function *caller = CB.getFunction();
+      if (calledVal && calledVal->getType()->isPointerTy() &&
+          (!caller || !sparrowValueDependsOnEmptyArg(*caller, calledVal))) {
+        Andersen::PointsToInfo ptsInfo;
+        if (andersenAA->getPointsToInfo(calledVal, ptsInfo) &&
+            ptsInfo.tracked && !ptsInfo.containsUniversal &&
+            !ptsInfo.containsUnidentified &&
+            (andersenAA->isContextSensitive() || !ptsInfo.hasEmptyPts) &&
+            (!ptsInfo.targets.empty() || ptsInfo.containsNull)) {
+          bool allFunctions = true;
+          SmallPtrSet<const Function *, 16> seen;
+          std::vector<const Function *> cands;
+          for (const Value *v : ptsInfo.targets) {
+            const auto *F =
+                v ? dyn_cast_or_null<Function>(v->stripPointerCasts()) : nullptr;
+            if (!F) {
+              allFunctions = false;
+              break;
+            }
+            if (seen.insert(F).second)
+              cands.push_back(F);
+          }
+          if (allFunctions) {
+            out.targets = std::move(cands);
+            out.isClosed = true;
+            return out;
+          }
+        }
       }
     }
   }
@@ -3037,8 +3667,27 @@ createVerificationAliasAnalysis(Module &M, StringRef variant) {
     return tryCreate(lotus::AAConfig::SeaDsa_CI());
   }
   if (v.equals_insensitive("sparrow") || v.equals_insensitive("andersen") ||
-      v.equals_insensitive("sparrow-aa")) {
+      v.equals_insensitive("sparrow-aa") || v.equals_insensitive("sparrowaa") ||
+      v.equals_insensitive("sparrow-ci") ||
+      v.equals_insensitive("andersen-noctx") ||
+      v.equals_insensitive("andersen-0cfa")) {
     if (auto aa = tryCreate(lotus::AAConfig::SparrowAA_NoCtx()))
+      return aa;
+    return tryCreate(lotus::AAConfig::SeaDsa_CI());
+  }
+  if (v.equals_insensitive("sparrow-1cfa") ||
+      v.equals_insensitive("sparrow-aa-1cfa") ||
+      v.equals_insensitive("sparrowaa-1cfa") ||
+      v.equals_insensitive("andersen-1cfa")) {
+    if (auto aa = tryCreate(lotus::AAConfig::SparrowAA_1CFA()))
+      return aa;
+    return tryCreate(lotus::AAConfig::SeaDsa_CI());
+  }
+  if (v.equals_insensitive("sparrow-2cfa") ||
+      v.equals_insensitive("sparrow-aa-2cfa") ||
+      v.equals_insensitive("sparrowaa-2cfa") ||
+      v.equals_insensitive("andersen-2cfa")) {
+    if (auto aa = tryCreate(lotus::AAConfig::SparrowAA_2CFA()))
       return aa;
     return tryCreate(lotus::AAConfig::SeaDsa_CI());
   }

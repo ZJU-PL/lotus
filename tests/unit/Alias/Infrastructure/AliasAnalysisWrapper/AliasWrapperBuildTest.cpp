@@ -1,3 +1,4 @@
+#include "Alias/InclusionBased/SparrowAA/AndersenAA.h"
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 
 #include <llvm/AsmParser/Parser.h>
@@ -192,5 +193,29 @@ TEST_F(AliasWrapperBuildTest, PrecisionPresetsMapToExpectedConfigs) {
   EXPECT_EQ(lotus::parseAAConfigFromString("fscs-3", fallback),
             lotus::AAConfig::FSCS(3));
   EXPECT_EQ(lotus::parseAAConfigFromString("fics-invalid", fallback), fallback);
+}
+
+TEST_F(AliasWrapperBuildTest, SparrowAAExposesAndersenAAAndTLIAndAliases) {
+  const auto fallback = lotus::AAConfig::DyckAA();
+  EXPECT_EQ(lotus::parseAAConfigFromString("sparrow", fallback),
+            lotus::AAConfig::SparrowAA_NoCtx());
+  EXPECT_EQ(lotus::parseAAConfigFromString("sparrow-ci", fallback),
+            lotus::AAConfig::SparrowAA_NoCtx());
+  EXPECT_EQ(lotus::parseAAConfigFromString("sparrow-1cfa", fallback),
+            lotus::AAConfig::SparrowAA_1CFA());
+  EXPECT_EQ(lotus::parseAAConfigFromString("sparrow-2cfa", fallback),
+            lotus::AAConfig::SparrowAA_2CFA());
+
+  lotus::AliasAnalysisWrapper sparrowWrap(*module,
+                                         lotus::AAConfig::SparrowAA_1CFA());
+  ASSERT_TRUE(sparrowWrap.isInitialized());
+  ASSERT_NE(sparrowWrap.getAndersenAA(), nullptr);
+  EXPECT_TRUE(sparrowWrap.getAndersenAA()->isContextSensitive());
+  EXPECT_NE(sparrowWrap.getTargetLibraryInfo(), nullptr);
+
+  lotus::AliasAnalysisWrapper combinedWrap(*module,
+                                          lotus::AAConfig::Combined());
+  ASSERT_TRUE(combinedWrap.isInitialized());
+  EXPECT_EQ(combinedWrap.getAndersenAA(), nullptr);
 }
 } // namespace

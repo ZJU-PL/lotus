@@ -1296,6 +1296,95 @@ TEST_F(SparrowAATest, BDDBackendMatchesSparseBitVector) {
   }
 }
 
+TEST_F(SparrowAATest, PointsToInfoUniversalNullAndSafeExternalCalls) {
+  const char *source = R"(
+    declare i8* @malloc(i64)
+    declare void @free(i8*)
+    declare i32 @__VERIFIER_assert(i32)
+    declare i64 @strlen(i8*)
+    declare i8* @unknown_ext()
+    declare void @llvm.memset.p0i8.i64(i8*, i8, i64, i1)
+    declare void @llvm.lifetime.start.p0i8(i64, i8*)
+
+    define void @test(i1 %cond) {
+    entry:
+      %buf = call i8* @malloc(i64 16)
+      %arr = alloca [16 x i8]
+      %arrp = getelementptr inbounds [16 x i8], [16 x i8]* %arr, i64 0, i64 0
+      call void @llvm.lifetime.start.p0i8(i64 16, i8* %arrp)
+      call void @llvm.memset.p0i8.i64(i8* %buf, i8 0, i64 16, i1 false)
+      %len = call i64 @strlen(i8* %buf)
+      %nz = icmp sgt i64 %len, -1
+      %z = zext i1 %nz to i32
+      %chk = call i32 @__VERIFIER_assert(i32 %z)
+      call void @free(i8* %buf)
+
+      %nslot = alloca i8*
+      store i8* null, i8** %nslot
+      %nloaded = load i8*, i8** %nslot
+
+      %ext = call i8* @unknown_ext()
+      br i1 %cond, label %t, label %f
+    t:
+      br label %join
+    f:
+      br label %join
+    join:
+      %mixed = phi i8* [ %buf, %t ], [ %ext, %f ]
+      ret void
+    }
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+
+  AndersenAAResult AA(*module);
+  Function *F = module->getFunction("test");
+  ASSERT_NE(F, nullptr);
+
+  auto findInst = [&](StringRef name) -> const Value * {
+    for (const BasicBlock &BB : *F)
+      for (const Instruction &I : BB)
+        if (I.getName() == name)
+          return &I;
+    return nullptr;
+  };
+
+  const Value *buf = findInst("buf");
+  const Value *arrp = findInst("arrp");
+  const Value *arr = findInst("arr");
+  const Value *nloaded = findInst("nloaded");
+  const Value *mixed = findInst("mixed");
+  ASSERT_NE(buf, nullptr);
+  ASSERT_NE(arrp, nullptr);
+  ASSERT_NE(arr, nullptr);
+  ASSERT_NE(nloaded, nullptr);
+  ASSERT_NE(mixed, nullptr);
+
+  Andersen::PointsToInfo bufInfo, arrInfo, nullInfo, mixedInfo;
+  ASSERT_TRUE(AA.getPointsToInfo(buf, bufInfo));
+  EXPECT_TRUE(bufInfo.isSoundExactSet());
+  EXPECT_FALSE(bufInfo.containsUniversal);
+  EXPECT_FALSE(bufInfo.containsUnidentified);
+  EXPECT_EQ(bufInfo.targets.size(), 1u);
+  EXPECT_EQ(bufInfo.targets.front(), buf);
+
+  ASSERT_TRUE(AA.getPointsToInfo(arrp, arrInfo));
+  EXPECT_TRUE(arrInfo.isSoundExactSet());
+  EXPECT_FALSE(arrInfo.containsUniversal);
+  EXPECT_EQ(arrInfo.targets.size(), 1u);
+  EXPECT_EQ(arrInfo.targets.front(), arr);
+
+  ASSERT_TRUE(AA.getPointsToInfo(nloaded, nullInfo));
+  EXPECT_TRUE(nullInfo.isNullOnly());
+  EXPECT_TRUE(nullInfo.containsNull);
+  EXPECT_FALSE(nullInfo.containsUniversal);
+
+  ASSERT_TRUE(AA.getPointsToInfo(mixed, mixedInfo));
+  EXPECT_TRUE(mixedInfo.containsUniversal);
+  EXPECT_FALSE(mixedInfo.isSoundExactSet());
+}
+
 #ifndef LOTUS_GTEST_NO_MAIN
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);

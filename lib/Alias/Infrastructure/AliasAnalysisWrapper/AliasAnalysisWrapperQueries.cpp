@@ -396,9 +396,12 @@ void AliasAnalysisWrapper::getIndirectCallTargets(
   if (_andersen_aa) {
     std::vector<const Value *> ptsSet;
     if (_andersen_aa->getPointsToSet(calledVal, ptsSet)) {
+      SmallPtrSet<const llvm::Function *, 16> seen;
       for (const Value *v : ptsSet) {
-        if (const auto *F = dyn_cast<llvm::Function>(v))
-          targets.push_back(F);
+        if (const auto *F = dyn_cast<llvm::Function>(v->stripPointerCasts())) {
+          if (seen.insert(F).second)
+            targets.push_back(F);
+        }
       }
     }
     return;

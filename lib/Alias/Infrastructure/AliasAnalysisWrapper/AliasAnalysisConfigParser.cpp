@@ -158,17 +158,20 @@ AAConfig lotus::parseAAConfigFromString(const std::string &str,
 
   // SparrowAA variants
   if (lower == "andersen" || lower == "sparrow-aa" || lower == "sparrowaa" ||
+      lower == "sparrow" || lower == "sparrow-ci" ||
       lower == "andersen-nocontext" || lower == "andersen-noctx" ||
       lower == "andersen-0cfa" || lower == "andersen0" || lower == "nocx" ||
       lower == "noctx" || lower == "0cfa") {
     return AAConfig::SparrowAA_NoCtx();
   }
   if (lower == "andersen-1cfa" || lower == "andersen1" || lower == "1cfa" ||
-      lower == "sparrow-aa-1cfa" || lower == "sparrowaa-1cfa") {
+      lower == "sparrow-1cfa" || lower == "sparrow-aa-1cfa" ||
+      lower == "sparrowaa-1cfa") {
     return AAConfig::SparrowAA_1CFA();
   }
   if (lower == "andersen-2cfa" || lower == "andersen2" || lower == "2cfa" ||
-      lower == "sparrow-aa-2cfa" || lower == "sparrowaa-2cfa") {
+      lower == "sparrow-2cfa" || lower == "sparrow-aa-2cfa" ||
+      lower == "sparrowaa-2cfa") {
     return AAConfig::SparrowAA_2CFA();
   }
 

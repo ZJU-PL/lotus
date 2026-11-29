@@ -32,6 +32,10 @@ public:
                       std::vector<const llvm::Value *> &PtsSet) const {
     return anders.getPointsToSet(Ptr, PtsSet);
   }
+  bool getPointsToInfo(const llvm::Value *Ptr,
+                       Andersen::PointsToInfo &Info) const {
+    return anders.getPointsToInfo(Ptr, Info);
+  }
 
   // Context-sensitive points-to queries (no cross-context union).
   bool getPointsToSetInContext(const llvm::Value *Ptr,
@@ -39,6 +43,12 @@ public:
                                std::vector<const llvm::Value *> &PtsSet) const {
     return anders.getPointsToSetInContext(Ptr, Ctx, PtsSet);
   }
+  bool getPointsToInfoInContext(const llvm::Value *Ptr,
+                                AndersNodeFactory::CtxKey Ctx,
+                                Andersen::PointsToInfo &Info) const {
+    return anders.getPointsToInfoInContext(Ptr, Ctx, Info);
+  }
+  bool isContextSensitive() const { return anders.isContextSensitive(); }
 
   // Context utilities for clients that want per-context answers.
   AndersNodeFactory::CtxKey getInitialContext() const {

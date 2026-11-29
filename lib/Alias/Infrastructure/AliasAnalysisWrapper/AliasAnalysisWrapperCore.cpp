@@ -151,6 +151,10 @@ void AliasAnalysisWrapper::initialize() {
     _spec_manager = std::make_unique<alias::AliasSpecManager>();
     _spec_manager->initialize(*_module);
   }
+  if (!_tli) {
+    _tli = std::make_unique<llvm::TargetLibraryInfoWrapperPass>(
+        Triple(_module->getTargetTriple()));
+  }
 
   auto initAA = [this](auto fn, const char *name) -> bool {
     try {
@@ -572,6 +576,12 @@ AliasAnalysisWrapper::getSeaDsaGlobalAnalysis() const {
 
 seadsa::GlobalAnalysis *AliasAnalysisWrapper::getSeaDsaGlobalAnalysis() {
   return _seadsa_state ? _seadsa_state->globalAnalysis.get() : nullptr;
+}
+
+const AndersenAAResult *AliasAnalysisWrapper::getAndersenAA() const {
+  return (_config.impl == AAConfig::Implementation::SparrowAA)
+             ? _andersen_aa.get()
+             : nullptr;
 }
 
 const seadsa::AllocWrapInfo *

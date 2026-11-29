@@ -28,6 +28,7 @@
 #include <llvm/IR/Module.h>
 
 namespace llvm {
+class Argument;
 class CallBase;
 class Constant;
 class Type;
@@ -270,9 +271,34 @@ private:
                              std::vector<const llvm::Value *>>
       fallbackFuncRegions_;
 
+  struct SparrowEmptyArgState {
+    bool initialized = false;
+    bool hasEmptyArg = false;
+    std::unordered_set<const llvm::Argument *> emptyArgs;
+    std::unordered_set<const llvm::Value *> pollutedStoreTargets;
+  };
+
+  struct SparrowModSummary {
+    bool computed = false;
+    bool safe = false;
+    std::vector<const llvm::Value *> modifiedObjects;
+  };
+
+  mutable std::unordered_map<const llvm::Function *, SparrowEmptyArgState>
+      sparrowEmptyArgs_;
+  mutable std::unordered_map<const llvm::Function *, SparrowModSummary>
+      sparrowModSummaries_;
+
   void precomputeCallGraphCycles();
   bool isBlockInLoop(const llvm::BasicBlock *bb) const;
   bool isFunctionRecursive(const llvm::Function *F) const;
+
+  const SparrowEmptyArgState &
+  getSparrowEmptyArgState(const llvm::Function &F) const;
+  bool sparrowValueDependsOnEmptyArg(const llvm::Function &F,
+                                     const llvm::Value *V) const;
+  const SparrowModSummary &
+  getOrComputeSparrowModSummary(const llvm::Function *callee) const;
 
   uint32_t getOrCreateValueRegion(const llvm::Value *val,
                                   const llvm::Function *owningFn,
@@ -291,8 +317,9 @@ private:
 };
 
 /// Build a heap/pointer alias analysis backend for verification tools
-/// ("seadsa", "seadsa-ci", "sparrow", "dyck", or "off"/"none"). Falls back
-/// cleanly to SeaDsa_CI or nullptr on backend failure/unsupported IR.
+/// ("seadsa", "seadsa-ci", "sparrow", "sparrow-1cfa", "sparrow-2cfa", "dyck",
+/// or "off"/"none"). Falls back cleanly to SeaDsa_CI or nullptr on backend
+/// failure/unsupported IR.
 std::shared_ptr<lotus::AliasAnalysisWrapper>
 createVerificationAliasAnalysis(llvm::Module &M, llvm::StringRef variant);
 

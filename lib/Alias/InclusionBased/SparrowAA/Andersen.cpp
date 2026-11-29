@@ -33,6 +33,7 @@
 #include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/Statistic.h>
 #include <llvm/IR/Argument.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/Support/CommandLine.h>
@@ -611,6 +612,194 @@ bool Andersen::getPointsToSetInContext(
     return false;
   for (auto objId : bddPtsGraph[rep])
     emitCompactId(static_cast<unsigned>(objId));
+  return true;
+}
+
+bool Andersen::getPointsToInfo(const llvm::Value *v, PointsToInfo &info) const {
+  info = PointsToInfo{};
+  if (!v || !v->getType() || !v->getType()->isPointerTy())
+    return false;
+
+  const llvm::Value *stripped = v->stripPointerCasts();
+  if (!stripped)
+    return false;
+  if (llvm::isa<llvm::ConstantPointerNull>(stripped)) {
+    info.tracked = true;
+    info.containsNull = true;
+    return true;
+  }
+  if (llvm::isa<llvm::UndefValue>(stripped)) {
+    info.tracked = true;
+    info.containsUniversal = true;
+    return true;
+  }
+
+  std::vector<NodeIndex> nodes;
+  nodeFactory.getValueNodesFor(v, nodes);
+  if (nodes.empty() && stripped != v)
+    nodeFactory.getValueNodesFor(stripped, nodes);
+  if (nodes.empty()) {
+    if (const auto *c = llvm::dyn_cast<llvm::Constant>(v)) {
+      NodeIndex cn = nodeFactory.getValueNodeForConstant(c, initialCtx);
+      if (cn != AndersNodeFactory::InvalidIndex)
+        nodes.push_back(cn);
+    }
+  }
+  if (nodes.empty())
+    return false;
+
+  llvm::DenseSet<const llvm::Value *> uniq;
+  auto consumeObjId = [&](unsigned objId) {
+    if (objId == UniversalObjCompactId) {
+      info.containsUniversal = true;
+      return;
+    }
+    if (objId == NullObjCompactId) {
+      info.containsNull = true;
+      return;
+    }
+    if (objId >= objIdToNode.size()) {
+      info.containsUnidentified = true;
+      return;
+    }
+    NodeIndex objNode = objIdToNode[objId];
+    const auto role = nodeFactory.getRoleForNode(objNode);
+    if (role == AndersNode::UNIVERSAL_OBJ_NODE ||
+        role == AndersNode::UNIVERSAL_PTR_NODE) {
+      info.containsUniversal = true;
+      return;
+    }
+    if (role == AndersNode::NULL_OBJ_NODE || role == AndersNode::NULL_PTR_NODE) {
+      info.containsNull = true;
+      return;
+    }
+    const llvm::Value *val = nodeFactory.getValueForNode(objNode);
+    if (!val || role == AndersNode::VARARG_NODE) {
+      info.containsUnidentified = true;
+      return;
+    }
+    if (uniq.insert(val).second)
+      info.targets.push_back(val);
+  };
+
+  for (NodeIndex n : nodes) {
+    info.tracked = true;
+    if (n == AndersNodeFactory::InvalidIndex ||
+        n == nodeFactory.getUniversalPtrNode()) {
+      info.containsUniversal = true;
+      continue;
+    }
+    if (n == nodeFactory.getNullPtrNode()) {
+      info.containsNull = true;
+      continue;
+    }
+    NodeIndex rep = nodeFactory.getMergeTarget(n);
+    if (ptsSetImpl == PtsSetImpl::SPARSE_BITVECTOR) {
+      if (rep >= sparsePtsGraph.size() || sparsePtsGraph[rep].isEmpty()) {
+        info.hasEmptyPts = true;
+        continue;
+      }
+      for (auto objId : sparsePtsGraph[rep])
+        consumeObjId(objId);
+    } else {
+      if (rep >= bddPtsGraph.size() || bddPtsGraph[rep].isEmpty()) {
+        info.hasEmptyPts = true;
+        continue;
+      }
+      for (auto objId : bddPtsGraph[rep])
+        consumeObjId(static_cast<unsigned>(objId));
+    }
+  }
+  return info.tracked;
+}
+
+bool Andersen::getPointsToInfoInContext(const llvm::Value *v,
+                                        AndersNodeFactory::CtxKey ctx,
+                                        PointsToInfo &info) const {
+  info = PointsToInfo{};
+  if (!v || !v->getType() || !v->getType()->isPointerTy())
+    return false;
+
+  const llvm::Value *stripped = v->stripPointerCasts();
+  if (!stripped)
+    return false;
+  if (llvm::isa<llvm::ConstantPointerNull>(stripped)) {
+    info.tracked = true;
+    info.containsNull = true;
+    return true;
+  }
+  if (llvm::isa<llvm::UndefValue>(stripped)) {
+    info.tracked = true;
+    info.containsUniversal = true;
+    return true;
+  }
+
+  NodeIndex n = nodeFactory.getValueNodeFor(v, ctx);
+  if (n == AndersNodeFactory::InvalidIndex && stripped != v)
+    n = nodeFactory.getValueNodeFor(stripped, ctx);
+  if (n == AndersNodeFactory::InvalidIndex)
+    return false;
+
+  info.tracked = true;
+  if (n == nodeFactory.getUniversalPtrNode()) {
+    info.containsUniversal = true;
+    return true;
+  }
+  if (n == nodeFactory.getNullPtrNode()) {
+    info.containsNull = true;
+    return true;
+  }
+
+  llvm::DenseSet<const llvm::Value *> uniq;
+  auto consumeObjId = [&](unsigned objId) {
+    if (objId == UniversalObjCompactId) {
+      info.containsUniversal = true;
+      return;
+    }
+    if (objId == NullObjCompactId) {
+      info.containsNull = true;
+      return;
+    }
+    if (objId >= objIdToNode.size()) {
+      info.containsUnidentified = true;
+      return;
+    }
+    NodeIndex objNode = objIdToNode[objId];
+    const auto role = nodeFactory.getRoleForNode(objNode);
+    if (role == AndersNode::UNIVERSAL_OBJ_NODE ||
+        role == AndersNode::UNIVERSAL_PTR_NODE) {
+      info.containsUniversal = true;
+      return;
+    }
+    if (role == AndersNode::NULL_OBJ_NODE || role == AndersNode::NULL_PTR_NODE) {
+      info.containsNull = true;
+      return;
+    }
+    const llvm::Value *val = nodeFactory.getValueForNode(objNode);
+    if (!val || role == AndersNode::VARARG_NODE) {
+      info.containsUnidentified = true;
+      return;
+    }
+    if (uniq.insert(val).second)
+      info.targets.push_back(val);
+  };
+
+  NodeIndex rep = nodeFactory.getMergeTarget(n);
+  if (ptsSetImpl == PtsSetImpl::SPARSE_BITVECTOR) {
+    if (rep >= sparsePtsGraph.size() || sparsePtsGraph[rep].isEmpty()) {
+      info.hasEmptyPts = true;
+      return true;
+    }
+    for (auto objId : sparsePtsGraph[rep])
+      consumeObjId(objId);
+  } else {
+    if (rep >= bddPtsGraph.size() || bddPtsGraph[rep].isEmpty()) {
+      info.hasEmptyPts = true;
+      return true;
+    }
+    for (auto objId : bddPtsGraph[rep])
+      consumeObjId(static_cast<unsigned>(objId));
+  }
   return true;
 }
 

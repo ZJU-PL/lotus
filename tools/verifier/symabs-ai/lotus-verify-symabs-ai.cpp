@@ -128,7 +128,7 @@ static cl::opt<std::string> MemoryModelVariant(
 static cl::opt<std::string> AliasAnalysisVariant(
     "alias-analysis",
     cl::desc("Alias analysis for region memory: seadsa, seadsa-ci, sparrow, "
-             "dyck, off (default: seadsa-ci)"),
+             "sparrow-1cfa, sparrow-2cfa, dyck, off (default: seadsa-ci)"),
     cl::value_desc("variant"), cl::init("seadsa-ci"));
 
 static cl::opt<int> WideningDelay("widening-delay",

@@ -3047,4 +3047,221 @@ TEST(SifaPropertyChecker,
   }
 }
 
+TEST(SifaPropertyChecker, SparrowAAOracleModRefCallTargetsAndSafety) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+    declare i8* @malloc(i64)
+    declare void @free(i8*)
+    declare i8* @unknown_ext()
+    declare void @opaque_ext()
+    declare void @llvm.memset.p0i8.i64(i8*, i8, i64, i1)
+
+    @g1 = global i32 10
+    @g2 = global i32 20
+
+    define void @write_g1() {
+    entry:
+      store i32 99, i32* @g1
+      ret void
+    }
+
+    define void @write_g2() {
+    entry:
+      store i32 77, i32* @g2
+      ret void
+    }
+
+    define void @call_opaque() {
+    entry:
+      call void @opaque_ext()
+      ret void
+    }
+
+    define i8* @id_ptr(i8* %p) {
+    entry:
+      ret i8* %p
+    }
+
+    define i32 @test_modref_and_indirect(i1 %cond) {
+    entry:
+      %slot = alloca i32
+      store i32 7, i32* %slot
+      store i32 20, i32* @g2
+      %fp = select i1 %cond, void ()* @write_g1, void ()* @write_g1
+      call void %fp()
+      %sv = load i32, i32* %slot
+      %gv2 = load i32, i32* @g2
+      %sum = add i32 %sv, %gv2
+      %ok = icmp eq i32 %sum, 27
+      %z = zext i1 %ok to i32
+      call void @__VERIFIER_assert(i32 %z)
+      call void @call_opaque()
+      ret i32 0
+    }
+
+    define void @test_uaf_sparrow() {
+    entry:
+      %raw = call i8* @malloc(i64 4)
+      call void @llvm.memset.p0i8.i64(i8* %raw, i8 0, i64 4, i1 false)
+      %ip = bitcast i8* %raw to i32*
+      %v0 = load i32, i32* %ip
+      call void @free(i8* %raw)
+      store i32 %v0, i32* %ip
+      ret void
+    }
+
+    define void @test_soundness_and_cs(i1 %cond, i32* %uncalled_arg) {
+    entry:
+      %local = alloca i32
+      %ext = call i8* @unknown_ext()
+      %local8 = bitcast i32* %local to i8*
+      %mixed = select i1 %cond, i8* %local8, i8* %ext
+      %mixed_i32 = bitcast i8* %mixed to i32*
+      %phi_arg = select i1 %cond, i32* %uncalled_arg, i32* %local
+
+      %nslot = alloca i32*
+      store i32* null, i32** %nslot
+      %nloaded = load i32*, i32** %nslot
+
+      %fp_bad = bitcast void (...)* undef to void ()*
+      call void %fp_bad()
+
+      %m1 = call i8* @malloc(i64 4)
+      %m2 = call i8* @malloc(i64 4)
+      %r1 = call i8* @id_ptr(i8* %m1)
+      %r2 = call i8* @id_ptr(i8* %m2)
+      ret void
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "SparrowOracleTest");
+  Function *modrefFn = getFunctionChecked(*M, "test_modref_and_indirect");
+  Function *uafFn = getFunctionChecked(*M, "test_uaf_sparrow");
+  Function *soundFn = getFunctionChecked(*M, "test_soundness_and_cs");
+
+  auto findInst = [](Function &F, StringRef name) -> const Instruction * {
+    for (const BasicBlock &BB : F)
+      for (const Instruction &I : BB)
+        if (I.getName() == name)
+          return &I;
+    return nullptr;
+  };
+
+  // 1. HeapRegionOracle checks under SparrowAA (0-CFA).
+  {
+    auto aa = symabs_ai::createVerificationAliasAnalysis(*M, "sparrow");
+    ASSERT_NE(aa, nullptr);
+    EXPECT_EQ(aa->getConfig().impl, lotus::AAConfig::Implementation::SparrowAA);
+    symabs_ai::HeapRegionOracle oracle(*M, aa.get());
+
+    const CallBase *closedIndCall = nullptr;
+    const CallBase *opaqueCall = nullptr;
+    for (const Instruction &I : modrefFn->getEntryBlock()) {
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        if (CB->isIndirectCall())
+          closedIndCall = CB;
+        else if (CB->getCalledFunction() &&
+                 CB->getCalledFunction()->getName() == "call_opaque")
+          opaqueCall = CB;
+      }
+    }
+    ASSERT_NE(closedIndCall, nullptr);
+    ASSERT_NE(opaqueCall, nullptr);
+
+    auto rct = oracle.resolveCallTargets(*closedIndCall);
+    EXPECT_TRUE(rct.isClosed);
+    ASSERT_EQ(rct.targets.size(), 1u);
+    EXPECT_EQ(rct.targets.front()->getName(), "write_g1");
+
+    auto effClosed = oracle.resolveModRef(*closedIndCall);
+    EXPECT_FALSE(effClosed.modifiesUnknownMemory);
+    EXPECT_FALSE(effClosed.modifiedRegions.empty());
+
+    auto effOpaque = oracle.resolveModRef(*opaqueCall);
+    EXPECT_TRUE(effOpaque.modifiesUnknownMemory);
+
+    // Mixed with unknown_ext and uncalled %uncalled_arg must yield Unknown,
+    // while null-loaded must yield NullOnly.
+    const Instruction *mixedPtr = findInst(*soundFn, "mixed_i32");
+    const Instruction *phiArgPtr = findInst(*soundFn, "phi_arg");
+    const Instruction *nullPtr = findInst(*soundFn, "nloaded");
+    ASSERT_NE(mixedPtr, nullptr);
+    ASSERT_NE(phiArgPtr, nullptr);
+    ASSERT_NE(nullPtr, nullptr);
+
+    EXPECT_EQ(oracle.resolveAccess(*soundFn, mixedPtr, mixedPtr, 4).kind,
+              symabs_ai::AccessResolutionKind::Unknown);
+    EXPECT_EQ(oracle.resolveAccess(*soundFn, phiArgPtr, phiArgPtr, 4).kind,
+              symabs_ai::AccessResolutionKind::Unknown);
+    EXPECT_EQ(oracle.resolveAccess(*soundFn, nullPtr, nullPtr, 4).kind,
+              symabs_ai::AccessResolutionKind::NullOnly);
+
+    const CallBase *badIndCall = nullptr;
+    for (const Instruction &I : soundFn->getEntryBlock()) {
+      if (const auto *CB = dyn_cast<CallBase>(&I); CB && CB->isIndirectCall()) {
+        badIndCall = CB;
+        break;
+      }
+    }
+    ASSERT_NE(badIndCall, nullptr);
+    EXPECT_FALSE(oracle.resolveCallTargets(*badIndCall).isClosed);
+  }
+
+  // 2. End-to-end Sifa Native + Sifa --symabs prove unrelated @g2 + %slot
+  //    preserved across indirect write_g1() under sparrow.
+  for (bool useSymAbs : {false, true}) {
+    SifaPropertyOptions opt;
+    opt.useSymAbs = useSymAbs;
+    opt.abstractDomain = "Interval";
+    opt.aliasAnalysis = "sparrow";
+    PropertyCheckReport rep = analyzeFunctionProperties(
+        *M, *modrefFn, {PropertyKind::Assertion}, opt);
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::Assertion).safe, 1u) << useSymAbs;
+    EXPECT_EQ(
+        rep.byProperty.at(PropertyKind::Assertion).potentialViolations(), 0u)
+        << useSymAbs;
+  }
+
+  // 3. Use-after-free detection works under --alias-analysis=sparrow (with
+  //    memset zero-init proving pre-free load safe and post-free store UAF).
+  {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = "Interval";
+    opt.aliasAnalysis = "sparrow";
+    PropertyCheckReport uafRep = analyzeFunctionProperties(
+        *M, *uafFn,
+        {PropertyKind::UseAfterFree, PropertyKind::UninitializedRead}, opt);
+    EXPECT_GE(
+        uafRep.byProperty.at(PropertyKind::UseAfterFree).potentialViolations(),
+        1u);
+    EXPECT_EQ(uafRep.byProperty.at(PropertyKind::UninitializedRead)
+                  .potentialViolations(),
+              0u);
+  }
+
+  // 4. sparrow-1cfa separates returns of @id_ptr(%m1) and @id_ptr(%m2).
+  {
+    auto aa1 = symabs_ai::createVerificationAliasAnalysis(*M, "sparrow-1cfa");
+    ASSERT_NE(aa1, nullptr);
+    EXPECT_EQ(aa1->getConfig().kLimit, 1u);
+    symabs_ai::HeapRegionOracle oracle1(*M, aa1.get());
+    const Instruction *m1 = findInst(*soundFn, "m1");
+    const Instruction *m2 = findInst(*soundFn, "m2");
+    const Instruction *r1 = findInst(*soundFn, "r1");
+    const Instruction *r2 = findInst(*soundFn, "r2");
+    ASSERT_NE(m1, nullptr);
+    ASSERT_NE(m2, nullptr);
+    ASSERT_NE(r1, nullptr);
+    ASSERT_NE(r2, nullptr);
+    auto ra1 = oracle1.resolveAccess(*soundFn, r1, r1, 1);
+    auto ra2 = oracle1.resolveAccess(*soundFn, r2, r2, 1);
+    ASSERT_EQ(ra1.kind, symabs_ai::AccessResolutionKind::ExactTargets);
+    ASSERT_EQ(ra2.kind, symabs_ai::AccessResolutionKind::ExactTargets);
+    ASSERT_EQ(ra1.targets.size(), 1u);
+    ASSERT_EQ(ra2.targets.size(), 1u);
+    EXPECT_NE(ra1.targets.front().regionId, ra2.targets.front().regionId);
+  }
+}
+
 } // namespace

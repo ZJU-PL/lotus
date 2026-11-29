@@ -151,7 +151,7 @@ static cl::opt<bool> NoValidateSubset("no-validate-subset",
 static cl::opt<std::string> AliasAnalysisOpt(
     "alias-analysis",
     cl::desc("Alias analysis for region memory: seadsa, seadsa-ci, sparrow, "
-             "dyck, off (default: seadsa-ci)"),
+             "sparrow-1cfa, sparrow-2cfa, dyck, off (default: seadsa-ci)"),
     cl::value_desc("variant"), cl::init("seadsa-ci"));
 
 static cl::opt<bool> PreprocessOpt(

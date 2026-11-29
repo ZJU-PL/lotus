@@ -84,7 +84,7 @@ struct SifaSymAbsOptions {
   int transfCacheSize = 16;
 
   /// Alias analysis backend for region memory ("seadsa", "seadsa-ci",
-  /// "sparrow", "dyck", or "off").
+  /// "sparrow", "sparrow-1cfa", "sparrow-2cfa", "dyck", or "off").
   std::string aliasAnalysis = "seadsa-ci";
 
   /// Enable partitioned RegionModel in SymAbsAI configuration.

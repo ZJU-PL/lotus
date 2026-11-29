@@ -434,6 +434,8 @@ public:
   /// Access underlying SeaDsa global analysis when SeaDsa backend is active.
   const seadsa::GlobalAnalysis *getSeaDsaGlobalAnalysis() const;
   seadsa::GlobalAnalysis *getSeaDsaGlobalAnalysis();
+  /// Access underlying SparrowAA/Andersen result when SparrowAA backend is active.
+  const AndersenAAResult *getAndersenAA() const;
   /// Access SeaDsa allocator wrapper info when SeaDsa backend is active.
   const seadsa::AllocWrapInfo *getSeaDsaAllocWrapInfo() const;
   /// Access SeaDsa complete call graph analysis when SeaDsa backend is active.
