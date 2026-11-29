@@ -21,6 +21,7 @@
 #include "llvm/ADT/StringRef.h"
 
 #include <string>
+#include <limits>
 #include <vector>
 
 namespace llvm {
@@ -72,8 +73,10 @@ struct SifaPropertyOptions {
   bool enableNarrowing = true;
   unsigned narrowingIterations = 2;
   bool useLoopThresholds = true;
-  unsigned callStringDepth = 1;
-  std::size_t maxCallCacheEntries = 8;
+  unsigned callStringDepth = std::numeric_limits<unsigned>::max();
+  std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
+  /// Precise recursive summaries are opt-in, matching CLAM's default.
+  bool analyzeRecursiveFunctions = false;
   SifaLogLevel logLevel = SifaLogLevel::None;
   SifaSymAbsOptions symAbsOptions = defaultPropertySymAbsOptions();
 };

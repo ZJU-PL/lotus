@@ -29,6 +29,7 @@
 #include "Verification/Sifa/Worklist/PriorityWorklist.h"
 
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <vector>
@@ -175,7 +176,7 @@ public:
       worklist.add(proc, initialState_);
     }
 
-    constexpr unsigned kMaxProcVisits = 8;
+    constexpr unsigned kMaxProcVisits = std::numeric_limits<unsigned>::max();
     while (worklist.advance()) {
       const llvm::Function *F = worklist.getWork();
       StateT input = worklist.getInput();
@@ -266,7 +267,8 @@ private:
   /// Worklist registrar: adds (callee, state) to the procedure worklist.
   class IcfgEnterCallRegistrar final : public IEnterCallRegistrar<StateT> {
   public:
-    static constexpr unsigned kMaxQueuedProcVisits = 8;
+    static constexpr unsigned kMaxQueuedProcVisits =
+        std::numeric_limits<unsigned>::max();
 
     IcfgEnterCallRegistrar(
         const llvm::Module *M,

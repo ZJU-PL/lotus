@@ -2680,6 +2680,7 @@ TEST(SifaPropertyChecker,
       opt.interprocedural = true;
       opt.abstractDomain = dom;
       opt.callStringDepth = 2;
+      opt.analyzeRecursiveFunctions = true;
       PropertyCheckReport rep = analyzeInterproceduralProperties(
           *M, ArrayRef<const Function *>{mainFn}, {PropertyKind::Assertion},
           opt);

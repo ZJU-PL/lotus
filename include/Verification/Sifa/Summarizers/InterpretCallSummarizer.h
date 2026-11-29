@@ -3,8 +3,8 @@
 // Call summarization operator (ported from Ultimate Library-Sifa).
 //
 // Paper (TACAS 2020 "Ultimate Taipan..."): the call summarization operator
-// computes a summary for a procedure call, with bounded call-string context
-// sensitivity and true recursive fixpoint iteration over direct/mutual calls.
+// computes a summary for a procedure call, with CLAM-style full call-site
+// contexts by default and optional bounded recursive fixpoint refinement.
 //
 //===----------------------------------------------------------------------===//
 
@@ -23,6 +23,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <string>
 #include <unordered_map>
 #include <vector>
@@ -31,11 +32,16 @@ namespace lotus {
 namespace sifa {
 
 struct CallSummarizerOptions {
-  unsigned callStringDepth = 1;
-  std::size_t maxCacheEntriesPerCallee = 8;
-  unsigned maxCallDepth = 16;
+  // CLAM-style default: retain the full call-site context and do not impose
+  // an artificial per-callee summary budget. Callers may opt into bounded
+  // contexts explicitly for scalability.
+  unsigned callStringDepth = std::numeric_limits<unsigned>::max();
+  std::size_t maxCacheEntriesPerCallee = std::numeric_limits<std::size_t>::max();
+  unsigned maxCallDepth = std::numeric_limits<unsigned>::max();
   unsigned maxRecursionIterations = 16;
   unsigned widenDelay = 2;
+  // CLAM does not compute precise recursive summaries by default.
+  bool analyzeRecursiveFunctions = false;
 };
 
 template <typename StateT>
@@ -176,6 +182,10 @@ private:
       if (activeFrames_[idx].fn == callee) {
         if (!domain_)
           return inputAfterCall;
+        if (!options_.analyzeRecursiveFunctions) {
+          stats_.increment(SifaStats::Key::RECURSION_FIXPOINT_TOP_FALLBACKS);
+          return domain_->top();
+        }
         activeFrames_[idx].sawRecursiveCall = true;
         activeFrames_[idx].backInput =
             domain_->join(activeFrames_[idx].backInput, inputAfterCall);
@@ -204,9 +214,9 @@ private:
 
     // 4. Bound context-sensitive cache budget per call-string bucket (and total
     // distinct call strings per callee) via sound context-insensitive top() summary.
-    constexpr std::size_t kMaxBucketsPerCallee = 32;
     if (domain_ && (entries.size() >= options_.maxCacheEntriesPerCallee ||
-                    (entries.empty() && calleeBuckets.size() >= kMaxBucketsPerCallee))) {
+                    (entries.empty() &&
+                     calleeBuckets.size() >= options_.maxCacheEntriesPerCallee))) {
       stats_.increment(SifaStats::Key::CALL_CACHE_TRUNCATIONS);
       auto topIt = topSummaryCache_.find(callee);
       if (topIt != topSummaryCache_.end()) {

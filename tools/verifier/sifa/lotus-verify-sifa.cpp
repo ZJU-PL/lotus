@@ -39,6 +39,7 @@
 #include "Verification/Transform/VerificationPreprocess.h"
 
 #include <memory>
+#include <limits>
 #include <queue>
 #include <string>
 #include <unordered_set>
@@ -205,13 +206,18 @@ static cl::opt<std::string> EngineOpt(
 static cl::opt<unsigned> CallStringDepthOpt(
     "callstring-depth",
     cl::desc("Call-string context suffix length for interprocedural calls "
-             "(default: 1)"),
-    cl::init(1));
+             "(default: unbounded)"),
+    cl::init(std::numeric_limits<unsigned>::max()));
 
 static cl::opt<unsigned> MaxCallCacheOpt(
     "max-call-cache",
-    cl::desc("Max cached call-string entries per callee (default: 8)"),
-    cl::init(8));
+    cl::desc("Max cached call-string entries per callee (default: unbounded)"),
+    cl::init(std::numeric_limits<unsigned>::max()));
+
+static cl::opt<bool> AnalyzeRecursiveOpt(
+    "interprocedural-recursive",
+    cl::desc("Compute precise recursive call summaries (default: off, CLAM-style)"),
+    cl::init(false));
 
 static bool isAliasAnalysisOff(StringRef variant) {
   StringRef v = variant.trim();
@@ -459,6 +465,7 @@ static void runInterproceduralErrorLocations(
   callOpts.callStringDepth = sifaOpts.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = sifaOpts.maxCallCacheEntries;
   callOpts.widenDelay = sifaOpts.loopWidenDelay;
+  callOpts.analyzeRecursiveFunctions = sifaOpts.analyzeRecursiveFunctions;
   MapBasedStorage<const BasicBlock *, StateT> storage;
   if (sifaOpts.engine == SifaEngineKind::Wto) {
     WtoIcfgInterpreter<StateT> icfg(
@@ -736,6 +743,7 @@ int main(int argc, char **argv) {
   sifaOpts.callStringDepth = CallStringDepthOpt.getValue();
   sifaOpts.maxCallCacheEntries =
       std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
+  sifaOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
   try {
     if (!requestedProps.empty()) {
       if (UseSymAbs) {
@@ -791,6 +799,7 @@ int main(int argc, char **argv) {
       propOpts.callStringDepth = CallStringDepthOpt.getValue();
       propOpts.maxCallCacheEntries =
           std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
+      propOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
       propOpts.logLevel = logLevel;
       propOpts.symAbsOptions.abstractDomain = DomainOpt.getValue();
       propOpts.symAbsOptions.representAllInstructions =

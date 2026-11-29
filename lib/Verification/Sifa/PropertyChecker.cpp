@@ -2724,6 +2724,7 @@ PropertyCheckReport runNativePropertyChecks(
     callOpts.callStringDepth = propOpts->callStringDepth;
     callOpts.maxCacheEntriesPerCallee = propOpts->maxCallCacheEntries;
     callOpts.widenDelay = propOpts->loopWidenDelay;
+    callOpts.analyzeRecursiveFunctions = propOpts->analyzeRecursiveFunctions;
   }
 
   if (!interprocedural) {

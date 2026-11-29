@@ -1038,6 +1038,7 @@ TEST(SifaInterproceduralReachability,
        {lotus::sifa::SifaEngineKind::Regex, lotus::sifa::SifaEngineKind::Wto}) {
     lotus::sifa::SifaOptions opts;
     opts.engine = eng;
+    opts.analyzeRecursiveFunctions = true;
     auto out = lotus::sifa::analyzeInterproceduralToReturn<
         lotus::sifa::IntervalState>(
         *M, mainFn, *mainFn, lotus::sifa::IntervalState(false), ivDom, opts);

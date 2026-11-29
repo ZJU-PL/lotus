@@ -41,6 +41,7 @@
 #include "Verification/Sifa/Summarizers/LoopThresholds.h"
 
 #include <cstddef>
+#include <limits>
 #include <optional>
 
 // Needed for getEntryBlock() in the header-only analyzeTo().
@@ -102,9 +103,11 @@ struct SifaOptions {
   unsigned narrowingIterations = 2;
   bool useLoopThresholds = true;
 
-  /// Interprocedural call-string sensitivity & bounded caching.
-  unsigned callStringDepth = 1;
-  std::size_t maxCallCacheEntries = 8;
+  /// Interprocedural call-site context sensitivity. Defaults to the full
+  /// calling context; callers may bound depth/cache explicitly.
+  unsigned callStringDepth = std::numeric_limits<unsigned>::max();
+  std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
+  bool analyzeRecursiveFunctions = false;
 };
 
 /// Analyze all paths from entry to \p target and return the resulting abstract
@@ -176,6 +179,7 @@ StateT analyzeInterproceduralTo(
   callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
   callOpts.widenDelay = options.loopWidenDelay;
+  callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
 
   MapBasedStorage<const llvm::BasicBlock *, StateT> storage;
   if (options.engine == SifaEngineKind::Wto) {
@@ -263,6 +267,7 @@ StateT analyzeInterproceduralToReturn(
   callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
   callOpts.widenDelay = options.loopWidenDelay;
+  callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
 
   if (options.engine == SifaEngineKind::Wto) {
     MapBasedStorage<const llvm::BasicBlock *, StateT> storage;

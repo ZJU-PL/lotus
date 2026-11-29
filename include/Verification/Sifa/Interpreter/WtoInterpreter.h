@@ -39,6 +39,7 @@
 
 #include <algorithm>
 #include <functional>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -677,7 +678,7 @@ public:
     for (const llvm::Function *proc : cg_.initialProceduresOfInterest())
       worklist.add(proc, initialState_);
 
-    constexpr unsigned kMaxProcVisits = 8;
+    constexpr unsigned kMaxProcVisits = std::numeric_limits<unsigned>::max();
     while (worklist.advance()) {
       const llvm::Function *F = worklist.getWork();
       StateT input = worklist.getInput();
@@ -741,7 +742,8 @@ public:
 private:
   class EnterCallRegistrar final : public IEnterCallRegistrar<StateT> {
   public:
-    static constexpr unsigned kMaxQueuedProcVisits = 8;
+    static constexpr unsigned kMaxQueuedProcVisits =
+        std::numeric_limits<unsigned>::max();
 
     EnterCallRegistrar(
         const llvm::Module *M,

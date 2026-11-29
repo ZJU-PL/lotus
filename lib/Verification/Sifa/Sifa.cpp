@@ -45,6 +45,7 @@ bool lotus::sifa::isReachableInterprocedural(
   callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
   callOpts.widenDelay = options.loopWidenDelay;
+  callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
 
   MapBasedStorage<const llvm::BasicBlock *, bool> storage;
   if (options.engine == SifaEngineKind::Wto) {
