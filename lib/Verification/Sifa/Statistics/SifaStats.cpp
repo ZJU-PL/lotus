@@ -68,6 +68,10 @@ const char *keyToString(SifaStats::Key k) {
     SIFA_KEY(DAG_COMPRESSION_PROCESSED_NODES)
     SIFA_KEY(DAG_COMPRESSION_RETAINED_NODES)
     SIFA_KEY(FLUID_ABSTRACTIONS_APPLIED)
+    SIFA_KEY(LOOP_WIDENING_TOP_FALLBACKS)
+    SIFA_KEY(CALL_DEPTH_TRUNCATIONS)
+    SIFA_KEY(CALL_CACHE_TRUNCATIONS)
+    SIFA_KEY(RECURSION_FIXPOINT_TOP_FALLBACKS)
 #undef SIFA_KEY
   }
   return "";
@@ -119,6 +123,10 @@ SifaStats::Key stringToKey(const std::string &s) {
   SIFA_KEY(DAG_COMPRESSION_PROCESSED_NODES)
   SIFA_KEY(DAG_COMPRESSION_RETAINED_NODES)
   SIFA_KEY(FLUID_ABSTRACTIONS_APPLIED)
+  SIFA_KEY(LOOP_WIDENING_TOP_FALLBACKS)
+  SIFA_KEY(CALL_DEPTH_TRUNCATIONS)
+  SIFA_KEY(CALL_CACHE_TRUNCATIONS)
+  SIFA_KEY(RECURSION_FIXPOINT_TOP_FALLBACKS)
 #undef SIFA_KEY
   throw std::invalid_argument("Unknown SifaStats key: " + s);
 }
@@ -168,7 +176,7 @@ std::uint64_t SifaStats::getValue(Key k) const {
 
 std::vector<std::string> SifaStats::getKeys() const {
   std::vector<std::string> out;
-  for (int i = 0; i < static_cast<int>(Key::FLUID_ABSTRACTIONS_APPLIED) + 1;
+  for (int i = 0; i < static_cast<int>(Key::RECURSION_FIXPOINT_TOP_FALLBACKS) + 1;
        ++i) {
     Key k = static_cast<Key>(i);
     const char *n = keyToString(k);
@@ -180,7 +188,7 @@ std::vector<std::string> SifaStats::getKeys() const {
 
 std::vector<std::string> SifaStats::getStopwatches() const {
   std::vector<std::string> out;
-  for (int i = 0; i < static_cast<int>(Key::FLUID_ABSTRACTIONS_APPLIED) + 1;
+  for (int i = 0; i < static_cast<int>(Key::RECURSION_FIXPOINT_TOP_FALLBACKS) + 1;
        ++i) {
     Key k = static_cast<Key>(i);
     if (keyIsStopwatch(k)) {

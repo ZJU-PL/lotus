@@ -6,15 +6,18 @@
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
 #include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
+#include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
 #include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/Reporting.h"
 #include "Verification/SymAbsAI/Utils/Utils.h"
+#include "Verification/Transform/VerificationPreprocess.h"
 
 #include <algorithm>
 #include <cstdlib>
 #include <deque>
+#include <map>
 #include <memory>
 #include <string>
 #include <unordered_set>
@@ -147,7 +150,9 @@ static cl::opt<bool> CheckMemSafety(
 static cl::opt<std::string> CheckProperties(
     "check",
     cl::desc("Check comma-separated properties: assert, divzero, shift, "
-             "overflow, null, bof, memsafety, runtime, all"),
+             "overflow, uoverflow, null, bof, uaf, double-free, "
+             "uninitialized-read, alignment, ptrcompare, memsafety, memory-all, "
+             "runtime, all"),
     cl::value_desc("spec"));
 
 static cl::opt<bool> CheckVerbose(
@@ -164,6 +169,31 @@ static cl::opt<bool> Interprocedural(
     "interprocedural",
     cl::desc("Check all reachable defined functions (including address-taken "
              "callbacks when indirect calls exist)"),
+    cl::init(false));
+
+static cl::opt<bool> PreprocessOpt(
+    "preprocess",
+    cl::desc("Run verification IR preprocessing before analysis (default: on)"),
+    cl::init(true));
+
+static cl::opt<bool> NoPreprocessOpt(
+    "no-preprocess",
+    cl::desc("Disable verification IR preprocessing"),
+    cl::init(false));
+
+static cl::opt<bool> DevirtOpt(
+    "devirt",
+    cl::desc("Devirtualize closed indirect calls during preprocessing"),
+    cl::init(true));
+
+static cl::opt<bool> PeelLoopsOpt(
+    "peel-loops",
+    cl::desc("Peel first iteration of small loops during preprocessing"),
+    cl::init(false));
+
+static cl::opt<bool> LowerUnsignedICmpOpt(
+    "lower-unsigned-icmp",
+    cl::desc("Lower unsigned range-check comparisons during preprocessing"),
     cl::init(false));
 
 static std::vector<Function *>
@@ -313,6 +343,18 @@ int main(int argc, char **argv) {
     errs() << "Error: Function '" << targetFunc->getName()
            << "' has no body (declaration or empty)\n";
     return 1;
+  }
+
+  const bool enablePreprocess = PreprocessOpt && !NoPreprocessOpt;
+  if (enablePreprocess) {
+    lotus::verification::transform::VerificationPreprocessOptions preOpts;
+    preOpts.enable = true;
+    preOpts.devirtualize = DevirtOpt;
+    preOpts.peelLoops = PeelLoopsOpt;
+    preOpts.lowerUnsignedICmp = LowerUnsignedICmpOpt;
+    preOpts.aliasAnalysis = AliasAnalysisVariant.getValue();
+    lotus::verification::transform::preprocessVerificationModule(*module,
+                                                                 preOpts);
   }
 
   try {
@@ -586,13 +628,21 @@ int main(int argc, char **argv) {
       const std::unordered_set<const BasicBlock *> mustBlocks =
           computeMustReachableBlocks(
               ArrayRef<const Function *>{targetFunc});
+      std::map<const BasicBlock *, MemorySafetyState> targetMemoryStates;
+      if (oracle)
+        targetMemoryStates = computeFunctionMemorySafetyStates(
+            *targetFunc, oracle.get(), module->getDataLayout());
       std::vector<Function *> reachableFuncs =
           gatherReachableDefinedFunctions(*module, targetFunc, oracle.get());
 
       for (BasicBlock &bb : *targetFunc) {
+        const MemorySafetyState *memoryState = nullptr;
+        if (auto it = targetMemoryStates.find(&bb);
+            it != targetMemoryStates.end())
+          memoryState = &it->second;
         checkBlockWithSymAbsState(fctx, &bb, analyzer->at(&bb), effectiveProps,
                                   totalReport, {}, mustBlocks.count(&bb) > 0,
-                                  oracle.get());
+                                  oracle.get(), memoryState);
       }
       for (Function *fn : reachableFuncs) {
         if (!fn || fn == targetFunc)
@@ -600,10 +650,18 @@ int main(int argc, char **argv) {
         FunctionContext fnCtx(fn, &mctx);
         auto fnFrags = FragmentDecomposition::For(fnCtx);
         auto fnAnalyzer = Analyzer::New(fnCtx, fnFrags, domain);
+        std::map<const BasicBlock *, MemorySafetyState> fnMemoryStates;
+        if (oracle)
+          fnMemoryStates = computeFunctionMemorySafetyStates(
+              *fn, oracle.get(), module->getDataLayout());
         for (BasicBlock &bb : *fn) {
+          const MemorySafetyState *memoryState = nullptr;
+          if (auto it = fnMemoryStates.find(&bb); it != fnMemoryStates.end())
+            memoryState = &it->second;
           checkBlockWithSymAbsState(fnCtx, &bb, fnAnalyzer->at(&bb),
                                     effectiveProps, totalReport, {},
-                                    mustBlocks.count(&bb) > 0, oracle.get());
+                                    mustBlocks.count(&bb) > 0, oracle.get(),
+                                    memoryState);
         }
       }
       totalReport.print(outs(),

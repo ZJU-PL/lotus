@@ -6,13 +6,18 @@
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/CallGraph.h"
+#include "Verification/Sifa/Domain/CongruenceDomain.h"
 #include "Verification/Sifa/Domain/EqDomain.h"
 #include "Verification/Sifa/Domain/ExplicitValueDomain.h"
+#include "Verification/Sifa/Domain/GaugeDomain.h"
+#include "Verification/Sifa/Domain/ProductDomain.h"
 #include "Verification/Sifa/Domain/ReachabilityDomain.h"
+#include "Verification/Sifa/Domain/WrappedIntervalDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
+#include "Verification/Sifa/Interpreter/WtoInterpreter.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 #include "Verification/Sifa/Procedure/ProcedureResources.h"
 #include "Verification/Sifa/PropertyChecker.h"
@@ -31,6 +36,7 @@
 #include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
+#include "Verification/Transform/VerificationPreprocess.h"
 
 #include <memory>
 #include <queue>
@@ -68,8 +74,9 @@ static cl::opt<std::string>
 
 static cl::opt<std::string>
     DomainOpt("abstract-domain",
-              cl::desc("Native: Interval, Octagon, Eq, ExplicitValue, both; "
-                       "or SymAbsAI domain(s) with --symabs"),
+              cl::desc("Native: Interval, Octagon, Wrapped, Congruence, Gauge, "
+                       "IntervalCongruence, WrappedCongruence, OctagonCongruence, "
+                       "Eq, ExplicitValue, both; or SymAbsAI domain(s) with --symabs"),
               cl::value_desc("domain"), cl::init("Interval"));
 
 static cl::opt<bool> UseSymAbs("symabs",
@@ -124,7 +131,9 @@ static cl::opt<bool> ErrorLocations(
 static cl::opt<std::string> CheckProperties(
     "check",
     cl::desc("Run Route-B property checks: assert, divzero, shift, overflow, "
-             "null, bof, memsafety, runtime, all (comma-separated)"),
+             "uoverflow, null, bof, uaf, double-free, uninitialized-read, "
+             "alignment, ptrcompare, memsafety, memory-all, runtime, all "
+             "(comma-separated)"),
     cl::value_desc("spec"));
 
 static cl::opt<bool> CheckVerbose(
@@ -141,6 +150,68 @@ static cl::opt<std::string> AliasAnalysisOpt(
     cl::desc("Alias analysis for region memory: seadsa, seadsa-ci, sparrow, "
              "dyck, off (default: seadsa)"),
     cl::value_desc("variant"), cl::init("seadsa"));
+
+static cl::opt<bool> PreprocessOpt(
+    "preprocess",
+    cl::desc("Run verification IR preprocessing before analysis (default: on)"),
+    cl::init(true));
+
+static cl::opt<bool> NoPreprocessOpt(
+    "no-preprocess",
+    cl::desc("Disable verification IR preprocessing"),
+    cl::init(false));
+
+static cl::opt<bool> DevirtOpt(
+    "devirt",
+    cl::desc("Devirtualize closed indirect calls during preprocessing"),
+    cl::init(true));
+
+static cl::opt<bool> PeelLoopsOpt(
+    "peel-loops",
+    cl::desc("Peel first iteration of small loops during preprocessing"),
+    cl::init(false));
+
+static cl::opt<bool> LowerUnsignedICmpOpt(
+    "lower-unsigned-icmp",
+    cl::desc("Lower unsigned range-check comparisons during preprocessing"),
+    cl::init(false));
+
+static cl::opt<unsigned> LoopWidenDelayOpt(
+    "loop-widen-delay",
+    cl::desc("Native loop unrolling/join delay before first widening (default: 2)"),
+    cl::init(2));
+
+static cl::opt<bool> NoNarrowingOpt(
+    "no-narrowing",
+    cl::desc("Disable descending narrowing refinement after loop widening"),
+    cl::init(false));
+
+static cl::opt<unsigned> NarrowingIterationsOpt(
+    "narrowing-iterations",
+    cl::desc("Maximum descending narrowing steps per loop (default: 2)"),
+    cl::init(2));
+
+static cl::opt<bool> NoThresholdsOpt(
+    "no-thresholds",
+    cl::desc("Disable static threshold widening for loops"),
+    cl::init(false));
+
+static cl::opt<std::string> EngineOpt(
+    "engine",
+    cl::desc("Fixpoint engine strategy: regex (RegexDAG, default) or wto "
+             "(Bourdoncle WTO)"),
+    cl::value_desc("regex|wto"), cl::init("regex"));
+
+static cl::opt<unsigned> CallStringDepthOpt(
+    "callstring-depth",
+    cl::desc("Call-string context suffix length for interprocedural calls "
+             "(default: 1)"),
+    cl::init(1));
+
+static cl::opt<unsigned> MaxCallCacheOpt(
+    "max-call-cache",
+    cl::desc("Max cached call-string entries per callee (default: 8)"),
+    cl::init(8));
 
 static bool isAliasAnalysisOff(StringRef variant) {
   StringRef v = variant.trim();
@@ -303,11 +374,23 @@ public:
 template <typename DomainT, typename StateT>
 static StateT analyzeToReturnGeneric(const llvm::Function &F,
                                      const StateT &initial,
-                                     const DomainT &domain) {
+                                     const DomainT &domain,
+                                     const SifaOptions &options = {}) {
   SifaStats stats;
   NeverFluid<StateT> fluid;
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  if (options.useLoopThresholds)
+    loopOpts.thresholds = collectLoopThresholds(F);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoInterpreter<StateT> wto(stats, domain, fluid, std::move(loopOpts));
+    return wto.interpretForReturn(F, initial);
+  }
   DagInterpreter<Transition, StateT> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr);
+  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr,
+                                                     nullptr, loopOpts);
   ipr.setLoopSummarizer(loopSum);
   ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
   return ipr.interpretForSingleMarker(res.getRegexDag(),
@@ -362,20 +445,32 @@ static void runInterproceduralErrorLocations(
     const Module &M, ArrayRef<const Function *> entryFuncs,
     const std::vector<CallGraph::LOI> &lois, const DomainT &dom,
     const StateT &initial, const char *domName, bool reachabilityOnly,
-    SifaLogLevel logLevel,
+    const SifaOptions &sifaOpts,
     const std::function<void(const std::string &, const StateT &)> &printer,
     const symabs_ai::HeapRegionOracle *oracle = nullptr) {
-  SifaLogger::setLevel(logLevel);
+  SifaLogger::setLevel(sifaOpts.logLevel);
   if (lois.empty()) {
     outs() << "No error locations found.\n";
     return;
   }
   SifaStats stats;
   NeverFluid<StateT> fluid;
-  IcfgInterpreter<StateT> icfg(M, entryFuncs, lois, stats, dom, fluid, initial,
-                               oracle);
+  CallSummarizerOptions callOpts;
+  callOpts.callStringDepth = sifaOpts.callStringDepth;
+  callOpts.maxCacheEntriesPerCallee = sifaOpts.maxCallCacheEntries;
+  callOpts.widenDelay = sifaOpts.loopWidenDelay;
   MapBasedStorage<const BasicBlock *, StateT> storage;
-  icfg.interpret(storage);
+  if (sifaOpts.engine == SifaEngineKind::Wto) {
+    WtoIcfgInterpreter<StateT> icfg(
+        M, entryFuncs, lois, stats, dom, fluid, initial, oracle,
+        LoopFixpointOptions{}, callOpts);
+    icfg.interpret(storage);
+  } else {
+    IcfgInterpreter<StateT> icfg(M, entryFuncs, lois, stats, dom, fluid, initial,
+                                 oracle);
+    icfg.setCallSummarizerOptions(callOpts);
+    icfg.interpret(storage);
+  }
 
   std::size_t reachableCount = 0;
   for (const auto &loi : lois) {
@@ -437,6 +532,12 @@ int main(int argc, char **argv) {
     outs() << "Native Sifa domains:\n"
            << "  Interval\n"
            << "  Octagon\n"
+           << "  Wrapped\n"
+           << "  Congruence\n"
+           << "  Gauge\n"
+           << "  IntervalCongruence\n"
+           << "  WrappedCongruence\n"
+           << "  OctagonCongruence\n"
            << "  Eq\n"
            << "  ExplicitValue\n"
            << "  both (Interval + Octagon)\n\n"
@@ -577,6 +678,20 @@ int main(int argc, char **argv) {
     entryFuncs.push_back(targetFunc);
   }
 
+  const bool enablePreprocess = PreprocessOpt && !NoPreprocessOpt;
+  if (enablePreprocess) {
+    if (!materializeAllModule(*module, argv[0]))
+      return 1;
+    lotus::verification::transform::VerificationPreprocessOptions preOpts;
+    preOpts.enable = true;
+    preOpts.devirtualize = DevirtOpt;
+    preOpts.peelLoops = PeelLoopsOpt;
+    preOpts.lowerUnsignedICmp = LowerUnsignedICmpOpt;
+    preOpts.aliasAnalysis = AliasAnalysisOpt.getValue();
+    lotus::verification::transform::preprocessVerificationModule(*module,
+                                                                 preOpts);
+  }
+
   if (ListBlocks) {
     if (targetFunc->isDeclaration()) {
       outs() << "  (declaration - no basic blocks)\n";
@@ -596,8 +711,31 @@ int main(int argc, char **argv) {
     return 1;
   }
 
+  SifaEngineKind selectedEngine = SifaEngineKind::Regex;
+  {
+    StringRef engStr = StringRef(EngineOpt.getValue()).trim();
+    if (engStr.empty() || engStr.equals_insensitive("regex") ||
+        engStr.equals_insensitive("regexdag")) {
+      selectedEngine = SifaEngineKind::Regex;
+    } else if (engStr.equals_insensitive("wto")) {
+      selectedEngine = SifaEngineKind::Wto;
+    } else {
+      errs() << "Error: unknown --engine '" << EngineOpt.getValue()
+             << "'. Expected 'regex' or 'wto'.\n";
+      return 1;
+    }
+  }
+
   SifaOptions sifaOpts;
   sifaOpts.logLevel = logLevel;
+  sifaOpts.engine = selectedEngine;
+  sifaOpts.loopWidenDelay = LoopWidenDelayOpt.getValue();
+  sifaOpts.enableNarrowing = !NoNarrowingOpt.getValue();
+  sifaOpts.narrowingIterations = NarrowingIterationsOpt.getValue();
+  sifaOpts.useLoopThresholds = !NoThresholdsOpt.getValue();
+  sifaOpts.callStringDepth = CallStringDepthOpt.getValue();
+  sifaOpts.maxCallCacheEntries =
+      std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
   try {
     if (!requestedProps.empty()) {
       if (UseSymAbs) {
@@ -616,13 +754,20 @@ int main(int argc, char **argv) {
         const bool okNative = domSpec.empty() ||
                               domSpec.equals_insensitive("Interval") ||
                               domSpec.equals_insensitive("Octagon") ||
+                              domSpec.equals_insensitive("Wrapped") ||
+                              domSpec.equals_insensitive("WrappedInterval") ||
+                              domSpec.equals_insensitive("Congruence") ||
+                              domSpec.equals_insensitive("Gauge") ||
+                              domSpec.equals_insensitive("IntervalCongruence") ||
+                              domSpec.equals_insensitive("WrappedCongruence") ||
+                              domSpec.equals_insensitive("OctagonCongruence") ||
                               domSpec.equals_insensitive("Eq") ||
                               domSpec.equals_insensitive("ExplicitValue") ||
                               domSpec.equals_insensitive("both");
         if (!okNative) {
           errs() << "Error: unknown native abstract domain '"
                  << DomainOpt.getValue()
-                 << "'. Supported: Interval, Octagon, Eq, ExplicitValue, both\n";
+                 << "'. Use --list-domains to see supported native domains.\n";
           return 1;
         }
       }
@@ -637,7 +782,15 @@ int main(int argc, char **argv) {
       SifaPropertyOptions propOpts;
       propOpts.useSymAbs = UseSymAbs;
       propOpts.interprocedural = Interprocedural;
+      propOpts.engine = selectedEngine;
       propOpts.aliasAnalysis = AliasAnalysisOpt.getValue();
+      propOpts.loopWidenDelay = LoopWidenDelayOpt.getValue();
+      propOpts.enableNarrowing = !NoNarrowingOpt.getValue();
+      propOpts.narrowingIterations = NarrowingIterationsOpt.getValue();
+      propOpts.useLoopThresholds = !NoThresholdsOpt.getValue();
+      propOpts.callStringDepth = CallStringDepthOpt.getValue();
+      propOpts.maxCallCacheEntries =
+          std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
       propOpts.logLevel = logLevel;
       propOpts.symAbsOptions.abstractDomain = DomainOpt.getValue();
       propOpts.symAbsOptions.representAllInstructions =
@@ -831,16 +984,27 @@ int main(int argc, char **argv) {
           symabs_ai::domains::seedEntryGlobalsInAbstractState(
               initSymState.get(), *rootFctx);
         }
-        IcfgInterpreter<SymAbsState> icfg(*module, entryFuncs, lois, stats,
-                                          symDom, fluid, initSymState,
-                                          oracle.get());
-        icfg.setCallSummarizerFactory(
-            [](DagInterpreter<Transition, SymAbsState> &) {
-              return std::unique_ptr<ICallSummarizer<SymAbsState>>(
-                  new PassthroughSymAbsCallSummarizer());
-            });
         MapBasedStorage<const BasicBlock *, SymAbsState> storage;
-        icfg.interpret(storage);
+        if (selectedEngine == SifaEngineKind::Wto) {
+          WtoIcfgInterpreter<SymAbsState> icfg(
+              *module, entryFuncs, lois, stats, symDom, fluid, initSymState,
+              oracle.get());
+          icfg.setCallSummarizerFactory([](WtoInterpreter<SymAbsState> &) {
+            return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+                new PassthroughSymAbsCallSummarizer());
+          });
+          icfg.interpret(storage);
+        } else {
+          IcfgInterpreter<SymAbsState> icfg(*module, entryFuncs, lois, stats,
+                                            symDom, fluid, initSymState,
+                                            oracle.get());
+          icfg.setCallSummarizerFactory(
+              [](DagInterpreter<Transition, SymAbsState> &) {
+                return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+                    new PassthroughSymAbsCallSummarizer());
+              });
+          icfg.interpret(storage);
+        }
         outs() << "Abstract domain(s): " << options.abstractDomain << "\n";
         for (const auto &loi : lois) {
           auto it = storage.getMap().find(loi.second);
@@ -891,16 +1055,34 @@ int main(int argc, char **argv) {
           (domSpec.empty() || domSpec.equals_insensitive("Interval"));
       const bool isOctagon =
           !isPureReachability && domSpec.equals_insensitive("Octagon");
+      const bool isWrapped =
+          !isPureReachability &&
+          (domSpec.equals_insensitive("Wrapped") ||
+           domSpec.equals_insensitive("WrappedInterval"));
+      const bool isCongruence =
+          !isPureReachability && domSpec.equals_insensitive("Congruence");
+      const bool isGauge =
+          !isPureReachability && domSpec.equals_insensitive("Gauge");
+      const bool isIntervalCong =
+          !isPureReachability &&
+          domSpec.equals_insensitive("IntervalCongruence");
+      const bool isWrappedCong =
+          !isPureReachability &&
+          domSpec.equals_insensitive("WrappedCongruence");
+      const bool isOctagonCong =
+          !isPureReachability &&
+          domSpec.equals_insensitive("OctagonCongruence");
       const bool isEq = !isPureReachability && domSpec.equals_insensitive("Eq");
       const bool isExplicit =
           !isPureReachability && domSpec.equals_insensitive("ExplicitValue");
       const bool isBoth =
           !isPureReachability && domSpec.equals_insensitive("both");
 
-      if (!isPureReachability && !isInterval && !isOctagon && !isEq &&
-          !isExplicit && !isBoth) {
+      if (!isPureReachability && !isInterval && !isOctagon && !isWrapped &&
+          !isCongruence && !isGauge && !isIntervalCong && !isWrappedCong &&
+          !isOctagonCong && !isEq && !isExplicit && !isBoth) {
         errs() << "Error: unknown native abstract domain '" << DomainOpt.getValue()
-               << "'. Supported: Interval, Octagon, Eq, ExplicitValue, both\n";
+               << "'. Use --list-domains to see supported native domains.\n";
         return 1;
       }
 
@@ -972,7 +1154,8 @@ int main(int argc, char **argv) {
           runInterproceduralErrorLocations<ReachabilityDomain<Transition>,
                                            bool>(
               *module, entryFuncs, lois, dom, true, "reachability", true,
-              logLevel, [](const std::string &lbl, const bool &r) {
+              sifaOpts,
+              [](const std::string &lbl, const bool &r) {
                 outs() << lbl << (r ? " is reachable\n" : " is not reachable\n");
               },
               oracle.get());
@@ -981,7 +1164,7 @@ int main(int argc, char **argv) {
           IntervalDomain dom(nullptr, aa.get(), oracle.get());
           runInterproceduralErrorLocations<IntervalDomain, IntervalState>(
               *module, entryFuncs, lois, dom, IntervalState(false), "interval",
-              ReachabilityOnly, logLevel,
+              ReachabilityOnly, sifaOpts,
               [&](const std::string &lbl, const IntervalState &st) {
                 reportNative(lbl, dom.isBottom(st), st, "interval");
               },
@@ -991,7 +1174,7 @@ int main(int argc, char **argv) {
           OctagonDomain dom(nullptr, aa.get(), oracle.get());
           runInterproceduralErrorLocations<OctagonDomain, OctagonState>(
               *module, entryFuncs, lois, dom, OctagonState(false), "octagon",
-              ReachabilityOnly, logLevel,
+              ReachabilityOnly, sifaOpts,
               [&](const std::string &lbl, const OctagonState &st) {
                 reportNative(lbl, dom.isBottom(st), st, "octagon");
               },
@@ -1001,7 +1184,7 @@ int main(int argc, char **argv) {
           EqDomain dom(nullptr, aa.get(), oracle.get());
           runInterproceduralErrorLocations<EqDomain, EqState>(
               *module, entryFuncs, lois, dom, EqState(false), "eq",
-              ReachabilityOnly, logLevel,
+              ReachabilityOnly, sifaOpts,
               [&](const std::string &lbl, const EqState &st) {
                 reportEqState(lbl, dom, st, ReachabilityOnly);
               },
@@ -1012,9 +1195,85 @@ int main(int argc, char **argv) {
           runInterproceduralErrorLocations<ExplicitValueDomain,
                                            ExplicitValueState>(
               *module, entryFuncs, lois, dom, ExplicitValueState(false),
-              "explicit value", ReachabilityOnly, logLevel,
+              "explicit value", ReachabilityOnly, sifaOpts,
               [&](const std::string &lbl, const ExplicitValueState &st) {
                 reportExplicitState(lbl, dom, st, ReachabilityOnly);
+              },
+              oracle.get());
+        }
+        if (isWrapped) {
+          WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
+          runInterproceduralErrorLocations<WrappedIntervalDomain,
+                                           WrappedIntervalState>(
+              *module, entryFuncs, lois, dom, WrappedIntervalState(false),
+              "wrapped interval", ReachabilityOnly, sifaOpts,
+              [&](const std::string &lbl, const WrappedIntervalState &st) {
+                reportNative(lbl, dom.isBottom(st), st, "wrapped");
+              },
+              oracle.get());
+        }
+        if (isCongruence) {
+          CongruenceDomain dom(nullptr, aa.get(), oracle.get());
+          runInterproceduralErrorLocations<CongruenceDomain, CongruenceState>(
+              *module, entryFuncs, lois, dom, CongruenceState(false),
+              "congruence", ReachabilityOnly, sifaOpts,
+              [&](const std::string &lbl, const CongruenceState &st) {
+                reportNative(lbl, dom.isBottom(st), st, "congruence");
+              },
+              oracle.get());
+        }
+        if (isGauge) {
+          GaugeDomain dom(nullptr, aa.get(), oracle.get());
+          runInterproceduralErrorLocations<GaugeDomain, GaugeState>(
+              *module, entryFuncs, lois, dom, GaugeState(false), "gauge",
+              ReachabilityOnly, sifaOpts,
+              [&](const std::string &lbl, const GaugeState &st) {
+                reportNative(lbl, dom.isBottom(st), st, "gauge");
+              },
+              oracle.get());
+        }
+        if (isIntervalCong) {
+          IntervalDomain iDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
+          using S = ReducedNumericCongruenceDomain<IntervalDomain>::State;
+          runInterproceduralErrorLocations<
+              ReducedNumericCongruenceDomain<IntervalDomain>, S>(
+              *module, entryFuncs, lois, dom, dom.top(), "interval+congruence",
+              ReachabilityOnly, sifaOpts,
+              [&](const std::string &lbl, const S &st) {
+                reportNative(lbl, dom.isBottom(st), st.first,
+                             "interval+congruence");
+              },
+              oracle.get());
+        }
+        if (isWrappedCong) {
+          WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
+          using S = ReducedNumericCongruenceDomain<WrappedIntervalDomain>::State;
+          runInterproceduralErrorLocations<
+              ReducedNumericCongruenceDomain<WrappedIntervalDomain>, S>(
+              *module, entryFuncs, lois, dom, dom.top(), "wrapped+congruence",
+              ReachabilityOnly, sifaOpts,
+              [&](const std::string &lbl, const S &st) {
+                reportNative(lbl, dom.isBottom(st), st.first,
+                             "wrapped+congruence");
+              },
+              oracle.get());
+        }
+        if (isOctagonCong) {
+          OctagonDomain oDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
+          using S = ReducedNumericCongruenceDomain<OctagonDomain>::State;
+          runInterproceduralErrorLocations<
+              ReducedNumericCongruenceDomain<OctagonDomain>, S>(
+              *module, entryFuncs, lois, dom, dom.top(), "octagon+congruence",
+              ReachabilityOnly, sifaOpts,
+              [&](const std::string &lbl, const S &st) {
+                reportNative(lbl, dom.isBottom(st), st.first,
+                             "octagon+congruence");
               },
               oracle.get());
         }
@@ -1078,6 +1337,90 @@ int main(int argc, char **argv) {
                         ExplicitValueState(false), dom, sifaOpts);
           reportExplicitState(label, dom, state, ReachabilityOnly);
         }
+        if (isWrapped) {
+          WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
+          WrappedIntervalState state =
+              targetBlock
+                  ? analyzeInterproceduralTo<WrappedIntervalState>(
+                        *module, entryFuncs, *targetFunc, *targetBlock,
+                        WrappedIntervalState(false), dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<WrappedIntervalState>(
+                        *module, entryFuncs, *targetFunc,
+                        WrappedIntervalState(false), dom, sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "wrapped");
+        }
+        if (isCongruence) {
+          CongruenceDomain dom(nullptr, aa.get(), oracle.get());
+          CongruenceState state =
+              targetBlock
+                  ? analyzeInterproceduralTo<CongruenceState>(
+                        *module, entryFuncs, *targetFunc, *targetBlock,
+                        CongruenceState(false), dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<CongruenceState>(
+                        *module, entryFuncs, *targetFunc,
+                        CongruenceState(false), dom, sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "congruence");
+        }
+        if (isGauge) {
+          GaugeDomain dom(nullptr, aa.get(), oracle.get());
+          GaugeState state =
+              targetBlock
+                  ? analyzeInterproceduralTo<GaugeState>(
+                        *module, entryFuncs, *targetFunc, *targetBlock,
+                        GaugeState(false), dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<GaugeState>(
+                        *module, entryFuncs, *targetFunc, GaugeState(false),
+                        dom, sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "gauge");
+        }
+        if (isIntervalCong) {
+          IntervalDomain iDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
+          using S = ReducedNumericCongruenceDomain<IntervalDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
+                                                *targetBlock, dom.top(), dom,
+                                                sifaOpts)
+                  : analyzeInterproceduralToReturn<S>(
+                        *module, entryFuncs, *targetFunc, dom.top(), dom,
+                        sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "interval+congruence");
+        }
+        if (isWrappedCong) {
+          WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
+          using S = ReducedNumericCongruenceDomain<WrappedIntervalDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
+                                                *targetBlock, dom.top(), dom,
+                                                sifaOpts)
+                  : analyzeInterproceduralToReturn<S>(
+                        *module, entryFuncs, *targetFunc, dom.top(), dom,
+                        sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "wrapped+congruence");
+        }
+        if (isOctagonCong) {
+          OctagonDomain oDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
+          using S = ReducedNumericCongruenceDomain<OctagonDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
+                                                *targetBlock, dom.top(), dom,
+                                                sifaOpts)
+                  : analyzeInterproceduralToReturn<S>(
+                        *module, entryFuncs, *targetFunc, dom.top(), dom,
+                        sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "octagon+congruence");
+        }
       } else {
         if (isPureReachability) {
           bool reachable = false;
@@ -1085,7 +1428,7 @@ int main(int argc, char **argv) {
             reachable = isReachable(*targetFunc, *targetBlock, sifaOpts);
           } else {
             ReachabilityDomain<Transition> dom;
-            reachable = analyzeToReturnGeneric(*targetFunc, true, dom);
+            reachable = analyzeToReturnGeneric(*targetFunc, true, dom, sifaOpts);
           }
           outs() << label
                  << (reachable ? " is reachable\n" : " is not reachable\n");
@@ -1116,7 +1459,7 @@ int main(int argc, char **argv) {
               targetBlock ? analyzeToWithEqDomain(*targetFunc, *targetBlock,
                                                   EqState(false), sifaOpts)
                           : analyzeToReturnGeneric(*targetFunc, EqState(false),
-                                                   dom);
+                                                   dom, sifaOpts);
           reportEqState(label, dom, state, ReachabilityOnly);
         }
         if (isExplicit) {
@@ -1127,8 +1470,84 @@ int main(int argc, char **argv) {
                         *targetFunc, *targetBlock, ExplicitValueState(false),
                         sifaOpts)
                   : analyzeToReturnGeneric(*targetFunc,
-                                           ExplicitValueState(false), dom);
+                                           ExplicitValueState(false), dom,
+                                           sifaOpts);
           reportExplicitState(label, dom, state, ReachabilityOnly);
+        }
+        if (isWrapped) {
+          WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
+          WrappedIntervalState state =
+              targetBlock ? analyzeTo<WrappedIntervalState>(
+                                *targetFunc, *targetBlock,
+                                WrappedIntervalState(false), dom, sifaOpts)
+                          : analyzeToReturnGeneric(*targetFunc,
+                                                   WrappedIntervalState(false),
+                                                   dom, sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "wrapped");
+        }
+        if (isCongruence) {
+          CongruenceDomain dom(nullptr, aa.get(), oracle.get());
+          CongruenceState state =
+              targetBlock
+                  ? analyzeTo<CongruenceState>(*targetFunc, *targetBlock,
+                                               CongruenceState(false), dom,
+                                               sifaOpts)
+                  : analyzeToReturnGeneric(*targetFunc, CongruenceState(false),
+                                           dom, sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "congruence");
+        }
+        if (isGauge) {
+          GaugeDomain dom(nullptr, aa.get(), oracle.get());
+          GaugeState state =
+              targetBlock ? analyzeTo<GaugeState>(*targetFunc, *targetBlock,
+                                                  GaugeState(false), dom,
+                                                  sifaOpts)
+                          : analyzeToReturnGeneric(*targetFunc,
+                                                   GaugeState(false), dom,
+                                                   sifaOpts);
+          reportNative(label, dom.isBottom(state), state, "gauge");
+        }
+        if (isIntervalCong) {
+          IntervalDomain iDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
+          using S = ReducedNumericCongruenceDomain<IntervalDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
+                                 sifaOpts)
+                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
+                                           sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "interval+congruence");
+        }
+        if (isWrappedCong) {
+          WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
+          using S = ReducedNumericCongruenceDomain<WrappedIntervalDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
+                                 sifaOpts)
+                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
+                                           sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "wrapped+congruence");
+        }
+        if (isOctagonCong) {
+          OctagonDomain oDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
+          using S = ReducedNumericCongruenceDomain<OctagonDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
+                                 sifaOpts)
+                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
+                                           sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "octagon+congruence");
         }
       }
     }

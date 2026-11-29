@@ -25,6 +25,7 @@
 #include "Verification/Sifa/Storage/MapBasedStorage.h"
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/Summarizers/InterpretCallSummarizer.h"
+#include "Verification/Sifa/Summarizers/LoopThresholds.h"
 #include "Verification/Sifa/Worklist/PriorityWorklist.h"
 
 #include <functional>
@@ -105,6 +106,14 @@ public:
   }
   void setCallSummarizerFactory(CallSummarizerFactory factory) {
     callSummarizerFactory_ = std::move(factory);
+  }
+  void setLoopFixpointOptions(LoopFixpointOptions opts) {
+    loopFixpointOptions_ = std::move(opts);
+    resetSummarizerFactories();
+  }
+  void setCallSummarizerOptions(CallSummarizerOptions opts) {
+    callSummarizerOptions_ = std::move(opts);
+    resetSummarizerFactories();
   }
 
   /// Ultimate-aligned: callGraph(), procedureResourceCache().
@@ -239,12 +248,14 @@ private:
     loopSummarizerFactory_ = [this](DagIpr &dagInterpreter) {
       return std::unique_ptr<LoopSummarizer>(
           new FixpointLoopSummarizer<Transition, StateT>(
-              stats_, domain_, fluid_, dagInterpreter));
+              stats_, domain_, fluid_, dagInterpreter, nullptr,
+              loopFixpointOptions_));
     };
     callSummarizerFactory_ = [this](DagIpr &dagInterpreter) {
       return std::unique_ptr<CallSummarizer>(
           new InterpretCallSummarizer<StateT>(stats_, M_, procResCache_,
-                                              dagInterpreter, domain_));
+                                              dagInterpreter, domain_,
+                                              callSummarizerOptions_));
     };
   }
 
@@ -310,6 +321,8 @@ private:
   StateT initialState_;
   LoopSummarizerFactory loopSummarizerFactory_;
   CallSummarizerFactory callSummarizerFactory_;
+  LoopFixpointOptions loopFixpointOptions_;
+  CallSummarizerOptions callSummarizerOptions_;
   CallGraph cg_;
   ProcedureResourceCache procResCache_;
 };

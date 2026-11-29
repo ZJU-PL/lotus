@@ -572,6 +572,12 @@ TEST(SifaPropertyChecker, SpecParserAndDriverResultParsing) {
   EXPECT_EQ(out.size(), 5u);
   EXPECT_TRUE(parseSifaPropertySpecs("all", out, err));
   EXPECT_EQ(out.size(), 6u);
+  EXPECT_TRUE(parseSifaPropertySpecs(
+      "uaf,double-free,uninitialized-read,alignment,ptrcompare,uoverflow", out,
+      err));
+  EXPECT_EQ(out.size(), 6u);
+  EXPECT_TRUE(parseSifaPropertySpecs("memory-all", out, err));
+  EXPECT_EQ(out.size(), 7u);
   EXPECT_FALSE(parseSifaPropertySpecs("unknown_check", out, err));
 
   // Verify verification driver backends do not confuse "error=0" in summary.
@@ -2118,6 +2124,690 @@ TEST(SifaPropertyChecker, IndirectCallbackModRefVolatileAndMalformedCallRobustne
         (void)oracle.getPointerObjectFacts(*robFn, CB);
       }
     }
+  }
+}
+
+TEST(SifaPropertyChecker, PointerLoopsAndSymbolicMallocBounds) {
+  const char *ir = R"IR(
+    declare noalias nonnull i8* @xmalloc(i64)
+
+    define i32 @static_ptr_loop() {
+    entry:
+      %arr = alloca [10 x i8]
+      %start = getelementptr inbounds [10 x i8], [10 x i8]* %arr, i64 0, i64 0
+      %end = getelementptr inbounds [10 x i8], [10 x i8]* %arr, i64 0, i64 10
+      br label %loop
+
+    loop:
+      %p = phi i8* [ %start, %entry ], [ %next, %body ]
+      %cond = icmp ult i8* %p, %end
+      br i1 %cond, label %body, label %exit
+
+    body:
+      store i8 1, i8* %p
+      %next = getelementptr inbounds i8, i8* %p, i64 1
+      br label %loop
+
+    exit:
+      ret i32 0
+    }
+
+    define i32 @symbolic_malloc_ptr_loop(i64 %n) {
+    entry:
+      %pos = icmp sge i64 %n, 1
+      %bounded = icmp sle i64 %n, 1000
+      %ok = and i1 %pos, %bounded
+      br i1 %ok, label %alloc_bb, label %done
+
+    alloc_bb:
+      %buf = call i8* @xmalloc(i64 %n)
+      %end = getelementptr inbounds i8, i8* %buf, i64 %n
+      br label %loop
+
+    loop:
+      %p = phi i8* [ %buf, %alloc_bb ], [ %next, %body ]
+      %cmp = icmp ult i8* %p, %end
+      br i1 %cmp, label %body, label %done
+
+    body:
+      store i8 7, i8* %p
+      %next = getelementptr inbounds i8, i8* %p, i64 1
+      br label %loop
+
+    done:
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "PointerLoops");
+  Function *staticFn = getFunctionChecked(*M, "static_ptr_loop");
+  Function *dynFn = getFunctionChecked(*M, "symbolic_malloc_ptr_loop");
+  const PropertyKind props[] = {PropertyKind::NullDereference,
+                                PropertyKind::BufferOverflow};
+
+  for (const char *dom : {"Interval", "Octagon"}) {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = dom;
+    PropertyCheckReport sRep = analyzeFunctionProperties(*M, *staticFn, props, opt);
+    EXPECT_EQ(sRep.byProperty.at(PropertyKind::NullDereference).safe, 1u) << dom;
+    EXPECT_EQ(sRep.byProperty.at(PropertyKind::BufferOverflow).safe, 1u) << dom;
+    EXPECT_EQ(
+        sRep.byProperty.at(PropertyKind::BufferOverflow).potentialViolations(),
+        0u)
+        << dom;
+  }
+
+  SifaPropertyOptions octOpt;
+  octOpt.abstractDomain = "Octagon";
+  PropertyCheckReport dRep = analyzeFunctionProperties(*M, *dynFn, props, octOpt);
+  EXPECT_EQ(dRep.byProperty.at(PropertyKind::NullDereference).safe, 1u);
+  EXPECT_EQ(dRep.byProperty.at(PropertyKind::BufferOverflow).safe, 1u);
+  EXPECT_EQ(
+      dRep.byProperty.at(PropertyKind::BufferOverflow).potentialViolations(), 0u);
+}
+
+TEST(SifaPropertyChecker, ArraySmashingMemsetAndConstantGlobalArrayRange) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+    declare void @llvm.memset.p0i8.i64(i8* nocapture writeonly, i8, i64, i1)
+
+    @const_tbl = internal constant [4 x i32] [i32 10, i32 20, i32 30, i32 40]
+
+    define i32 @test_memset_and_const_array(i64 %idx) {
+    entry:
+      %zbuf = alloca [4 x i32]
+      %zraw = bitcast [4 x i32]* %zbuf to i8*
+      call void @llvm.memset.p0i8.i64(i8* %zraw, i8 0, i64 16, i1 false)
+      %zp = getelementptr inbounds [4 x i32], [4 x i32]* %zbuf, i64 0, i64 %idx
+      %zv = load i32, i32* %zp
+      %zok = icmp eq i32 %zv, 0
+      %zz = zext i1 %zok to i32
+      call void @__VERIFIER_assert(i32 %zz)
+
+      %bbuf = alloca [16 x i8]
+      %braw = bitcast [16 x i8]* %bbuf to i8*
+      call void @llvm.memset.p0i8.i64(i8* %braw, i8 5, i64 16, i1 false)
+      %bp = getelementptr inbounds [16 x i8], [16 x i8]* %bbuf, i64 0, i64 %idx
+      %bv = load i8, i8* %bp
+      %bok = icmp eq i8 %bv, 5
+      %bz = zext i1 %bok to i32
+      call void @__VERIFIER_assert(i32 %bz)
+
+      ; Wide i32 read from byte-filled memset(5) MUST stay Warning (soundness)
+      %braw32 = bitcast [16 x i8]* %bbuf to i32*
+      %bad32 = load i32, i32* %braw32
+      %wchk = icmp eq i32 %bad32, 5
+      %wz = zext i1 %wchk to i32
+      call void @__VERIFIER_assert(i32 %wz)
+
+      %tp = getelementptr inbounds [4 x i32], [4 x i32]* @const_tbl, i64 0, i64 %idx
+      %tv = load i32, i32* %tp
+      %tlo = icmp sge i32 %tv, 10
+      %thi = icmp sle i32 %tv, 40
+      %tok = and i1 %tlo, %thi
+      %tz = zext i1 %tok to i32
+      call void @__VERIFIER_assert(i32 %tz)
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "SmashingAndConstArr");
+  Function *F = getFunctionChecked(*M, "test_memset_and_const_array");
+  for (const char *dom : {"Interval", "Octagon"}) {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = dom;
+    PropertyCheckReport rep =
+        analyzeFunctionProperties(*M, *F, {PropertyKind::Assertion}, opt);
+    const auto &ac = rep.byProperty.at(PropertyKind::Assertion);
+    EXPECT_EQ(ac.safe, 3u) << dom;
+    EXPECT_EQ(ac.warning, 1u) << dom;
+    EXPECT_EQ(ac.error, 0u) << dom;
+  }
+}
+
+TEST(SifaPropertyChecker, LoopMallocRecencyAndPointerSlotRoundtrip) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+    declare noalias nonnull i8* @xmalloc(i64)
+
+    define i32 @loop_recency_test() {
+    entry:
+      br label %loop
+
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %next, %cont ]
+      %prev = phi i32* [ null, %entry ], [ %ip, %cont ]
+      %c = icmp slt i32 %i, 3
+      br i1 %c, label %body, label %exit
+
+    body:
+      %raw = call i8* @xmalloc(i64 4)
+      %ip = bitcast i8* %raw to i32*
+      store i32 42, i32* %ip
+      %has_prev = icmp ne i32* %prev, null
+      br i1 %has_prev, label %chk_prev, label %cont
+
+    chk_prev:
+      store i32 7, i32* %prev
+      %pv = load i32, i32* %prev
+      %bad = icmp eq i32 %pv, 42
+      %bz = zext i1 %bad to i32
+      call void @__VERIFIER_assert(i32 %bz)
+      br label %cont
+
+    cont:
+      %v = load i32, i32* %ip
+      %ok = icmp eq i32 %v, 42
+      %z = zext i1 %ok to i32
+      call void @__VERIFIER_assert(i32 %z)
+      %next = add nsw i32 %i, 1
+      br label %loop
+
+    exit:
+      ret i32 0
+    }
+
+    define i32 @ptr_slot_roundtrip() {
+    entry:
+      %x = alloca i32
+      %slot = alloca i32*
+      store i32* %x, i32** %slot
+      %loaded = load i32*, i32** %slot
+      store i32 77, i32* %loaded
+      %xv = load i32, i32* %x
+      %ok = icmp eq i32 %xv, 77
+      %z = zext i1 %ok to i32
+      call void @__VERIFIER_assert(i32 %z)
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "RecencyAndSlot");
+  Function *recFn = getFunctionChecked(*M, "loop_recency_test");
+  Function *slotFn = getFunctionChecked(*M, "ptr_slot_roundtrip");
+
+  for (const char *dom : {"Interval", "Octagon"}) {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = dom;
+    PropertyCheckReport rRep =
+        analyzeFunctionProperties(*M, *recFn, {PropertyKind::Assertion}, opt);
+    EXPECT_EQ(rRep.byProperty.at(PropertyKind::Assertion).safe, 1u) << dom;
+    EXPECT_EQ(rRep.byProperty.at(PropertyKind::Assertion).warning, 1u) << dom;
+    EXPECT_EQ(rRep.byProperty.at(PropertyKind::Assertion).error, 0u) << dom;
+
+    PropertyCheckReport sRep = analyzeFunctionProperties(
+        *M, *slotFn,
+        {PropertyKind::Assertion, PropertyKind::NullDereference,
+         PropertyKind::BufferOverflow},
+        opt);
+    EXPECT_EQ(sRep.byProperty.at(PropertyKind::Assertion).safe, 1u) << dom;
+    EXPECT_EQ(sRep.byProperty.at(PropertyKind::NullDereference).safe, 4u)
+        << dom;
+    EXPECT_EQ(sRep.byProperty.at(PropertyKind::BufferOverflow).safe, 4u) << dom;
+  }
+}
+
+TEST(SifaPropertyChecker, LoopWideningDelayThresholdsAndNarrowing) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+
+    define i32 @count_up_threshold() {
+    entry:
+      br label %loop
+
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %next, %body ]
+      %c = icmp slt i32 %i, 10
+      br i1 %c, label %body, label %exit
+
+    body:
+      %next = add nsw i32 %i, 1
+      br label %loop
+
+    exit:
+      %ok = icmp eq i32 %i, 10
+      %z = zext i1 %ok to i32
+      call void @__VERIFIER_assert(i32 %z)
+      ret i32 %i
+    }
+
+    define i32 @count_down_zero() {
+    entry:
+      br label %loop
+
+    loop:
+      %i = phi i32 [ 5, %entry ], [ %dec, %body ]
+      %c = icmp sgt i32 %i, 0
+      br i1 %c, label %body, label %exit
+
+    body:
+      %dec = add nsw i32 %i, -1
+      br label %loop
+
+    exit:
+      %ok = icmp eq i32 %i, 0
+      %z = zext i1 %ok to i32
+      call void @__VERIFIER_assert(i32 %z)
+      ret i32 %i
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "LoopThresholdsNarrowing");
+  Function *upFn = getFunctionChecked(*M, "count_up_threshold");
+  Function *dnFn = getFunctionChecked(*M, "count_down_zero");
+
+  for (const char *dom :
+       {"Interval", "Octagon", "Wrapped", "IntervalCongruence"}) {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = dom;
+    PropertyCheckReport upRep =
+        analyzeFunctionProperties(*M, *upFn, {PropertyKind::Assertion}, opt);
+    EXPECT_EQ(upRep.byProperty.at(PropertyKind::Assertion).safe, 1u) << dom;
+    EXPECT_EQ(
+        upRep.byProperty.at(PropertyKind::Assertion).potentialViolations(), 0u)
+        << dom;
+
+    PropertyCheckReport dnRep =
+        analyzeFunctionProperties(*M, *dnFn, {PropertyKind::Assertion}, opt);
+    EXPECT_EQ(dnRep.byProperty.at(PropertyKind::Assertion).safe, 1u) << dom;
+    EXPECT_EQ(
+        dnRep.byProperty.at(PropertyKind::Assertion).potentialViolations(), 0u)
+        << dom;
+  }
+
+  // Disabling thresholds + narrowing + delay loses exact i == 10 post-loop.
+  SifaPropertyOptions coarse;
+  coarse.abstractDomain = "Interval";
+  coarse.loopWidenDelay = 0;
+  coarse.enableNarrowing = false;
+  coarse.useLoopThresholds = false;
+  PropertyCheckReport coarseRep =
+      analyzeFunctionProperties(*M, *upFn, {PropertyKind::Assertion}, coarse);
+  EXPECT_EQ(coarseRep.byProperty.at(PropertyKind::Assertion).safe, 0u);
+}
+
+TEST(SifaPropertyChecker, WrappedIntervalUnsignedRangeCheckAndWraparound) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+
+    define i32 @clang_range_check(i32 %x) {
+    entry:
+      %shifted = sub i32 %x, 10
+      %in_range = icmp ult i32 %shifted, 10
+      br i1 %in_range, label %ok_bb, label %done
+
+    ok_bb:
+      %ge10 = icmp sge i32 %x, 10
+      %le19 = icmp sle i32 %x, 19
+      %both = and i1 %ge10, %le19
+      %z = zext i1 %both to i32
+      call void @__VERIFIER_assert(i32 %z)
+      ret i32 %x
+
+    done:
+      ret i32 0
+    }
+
+    define i8 @wrap_8bit() {
+    entry:
+      %w = add i8 -6, 10
+      %ok = icmp eq i8 %w, 4
+      %z = zext i1 %ok to i32
+      call void @__VERIFIER_assert(i32 %z)
+      ret i8 %w
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "WrappedRangeTest");
+  Function *rngFn = getFunctionChecked(*M, "clang_range_check");
+  Function *wrapFn = getFunctionChecked(*M, "wrap_8bit");
+
+  for (const char *dom : {"Wrapped", "WrappedCongruence"}) {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = dom;
+    PropertyCheckReport r1 =
+        analyzeFunctionProperties(*M, *rngFn, {PropertyKind::Assertion}, opt);
+    EXPECT_EQ(r1.byProperty.at(PropertyKind::Assertion).safe, 1u) << dom;
+    EXPECT_EQ(r1.byProperty.at(PropertyKind::Assertion).potentialViolations(),
+              0u)
+        << dom;
+
+    PropertyCheckReport r2 =
+        analyzeFunctionProperties(*M, *wrapFn, {PropertyKind::Assertion}, opt);
+    EXPECT_EQ(r2.byProperty.at(PropertyKind::Assertion).safe, 1u) << dom;
+    EXPECT_EQ(r2.byProperty.at(PropertyKind::Assertion).potentialViolations(),
+              0u)
+        << dom;
+  }
+}
+
+TEST(SifaPropertyChecker, CongruenceImpossibleBranchAndReducedProduct) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+
+    define i32 @even_odd_and_stride(i32 %k) {
+    entry:
+      %even = mul i32 %k, 4
+      %rem = urem i32 %even, 4
+      %ok_rem = icmp eq i32 %rem, 0
+      %zr = zext i1 %ok_rem to i32
+      call void @__VERIFIER_assert(i32 %zr)
+
+      %is_five = icmp eq i32 %even, 5
+      br i1 %is_five, label %dead, label %join
+
+    dead:
+      call void @__VERIFIER_assert(i32 0)
+      br label %join
+
+    join:
+      %lo = icmp sge i32 %even, 1
+      %hi = icmp sle i32 %even, 1
+      %eq1 = and i1 %lo, %hi
+      br i1 %eq1, label %red_dead, label %exit
+
+    red_dead:
+      call void @__VERIFIER_assert(i32 0)
+      br label %exit
+
+    exit:
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "CongruenceTest");
+  Function *F = getFunctionChecked(*M, "even_odd_and_stride");
+
+  // Pure Congruence proves rem == 0 Safe and %even == 5 unreachable.
+  {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = "Congruence";
+    PropertyCheckReport rep =
+        analyzeFunctionProperties(*M, *F, {PropertyKind::Assertion}, opt);
+    const auto &ac = rep.byProperty.at(PropertyKind::Assertion);
+    EXPECT_EQ(ac.safe, 1u);
+    EXPECT_GE(ac.unreachable, 1u);
+  }
+
+  // Reduced products additionally prune `%even in [1, 1]` as impossible (unreachable == 2!).
+  for (const char *dom :
+       {"IntervalCongruence", "WrappedCongruence", "OctagonCongruence"}) {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = dom;
+    PropertyCheckReport rep =
+        analyzeFunctionProperties(*M, *F, {PropertyKind::Assertion}, opt);
+    const auto &ac = rep.byProperty.at(PropertyKind::Assertion);
+    EXPECT_EQ(ac.safe, 1u) << dom;
+    EXPECT_EQ(ac.unreachable, 2u) << dom;
+    EXPECT_EQ(ac.potentialViolations(), 0u) << dom;
+  }
+}
+
+TEST(SifaPropertyChecker, GaugeStridedLoopProvesScaledBufferBounds) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+
+    define i32 @strided_write() {
+    entry:
+      %buf = alloca [40 x i8]
+      br label %loop
+
+    loop:
+      %i = phi i64 [ 0, %entry ], [ %inext, %body ]
+      %p = phi i64 [ 0, %entry ], [ %pnext, %body ]
+      %cond = icmp slt i64 %i, 10
+      br i1 %cond, label %body, label %exit
+
+    body:
+      %p_le = icmp sle i64 %p, 36
+      %zp = zext i1 %p_le to i32
+      call void @__VERIFIER_assert(i32 %zp)
+      %off = add nsw i64 %p, 3
+      %ptr = getelementptr inbounds [40 x i8], [40 x i8]* %buf, i64 0, i64 %off
+      store i8 1, i8* %ptr
+      %inext = add nsw i64 %i, 1
+      %pnext = add nsw i64 %p, 4
+      br label %loop
+
+    exit:
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "GaugeStridedLoop");
+  Function *F = getFunctionChecked(*M, "strided_write");
+
+  SifaPropertyOptions gOpt;
+  gOpt.abstractDomain = "Gauge";
+  PropertyCheckReport rep = analyzeFunctionProperties(
+      *M, *F,
+      {PropertyKind::Assertion, PropertyKind::NullDereference,
+       PropertyKind::BufferOverflow},
+      gOpt);
+  EXPECT_EQ(rep.byProperty.at(PropertyKind::Assertion).safe, 1u);
+  EXPECT_EQ(rep.byProperty.at(PropertyKind::Assertion).potentialViolations(),
+            0u);
+  EXPECT_EQ(rep.byProperty.at(PropertyKind::NullDereference).safe, 1u);
+  EXPECT_EQ(rep.byProperty.at(PropertyKind::BufferOverflow).safe, 1u);
+  EXPECT_EQ(
+      rep.byProperty.at(PropertyKind::BufferOverflow).potentialViolations(), 0u);
+}
+
+TEST(SifaPropertyChecker,
+     WtoEngineMatchesRegexAndPreservesRecursionAndSwitchPrecision) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+
+    define i32 @pos_rec(i32 %n) {
+    entry:
+      %c = icmp sgt i32 %n, 0
+      br i1 %c, label %rec, label %base
+
+    rec:
+      %n1 = sub nsw i32 %n, 1
+      %r = call i32 @pos_rec(i32 %n1)
+      %r1 = add nsw i32 %r, 1
+      ret i32 %r1
+
+    base:
+      ret i32 1
+    }
+
+    define i32 @main(i32 %k) {
+    entry:
+      %p = call i32 @pos_rec(i32 %k)
+      %pos = icmp sge i32 %p, 1
+      %zp = zext i1 %pos to i32
+      call void @__VERIFIER_assert(i32 %zp)
+
+      switch i32 %k, label %sw_def [
+        i32 0, label %c0
+        i32 1, label %c1
+      ]
+
+    c0:
+      %ok0 = icmp eq i32 %k, 0
+      %z0 = zext i1 %ok0 to i32
+      call void @__VERIFIER_assert(i32 %z0)
+      br label %after_sw
+
+    c1:
+      %ok1 = icmp eq i32 %k, 1
+      %z1 = zext i1 %ok1 to i32
+      call void @__VERIFIER_assert(i32 %z1)
+      br label %after_sw
+
+    sw_def:
+      %ne0 = icmp ne i32 %k, 0
+      %zne = zext i1 %ne0 to i32
+      call void @__VERIFIER_assert(i32 %zne)
+      br label %after_sw
+
+    after_sw:
+      br label %loop
+
+    loop:
+      %i = phi i32 [ 0, %after_sw ], [ %inext, %body ]
+      %cond = icmp slt i32 %i, 8
+      br i1 %cond, label %body, label %exit
+
+    body:
+      %inext = add nsw i32 %i, 1
+      br label %loop
+
+    exit:
+      %i8 = icmp eq i32 %i, 8
+      %zi = zext i1 %i8 to i32
+      call void @__VERIFIER_assert(i32 %zi)
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "WtoRegexRecSwitch");
+  Function *mainFn = getFunctionChecked(*M, "main");
+  for (SifaEngineKind eng : {SifaEngineKind::Regex, SifaEngineKind::Wto}) {
+    for (const char *dom : {"Interval", "Octagon"}) {
+      SifaPropertyOptions opt;
+      opt.engine = eng;
+      opt.interprocedural = true;
+      opt.abstractDomain = dom;
+      opt.callStringDepth = 2;
+      PropertyCheckReport rep = analyzeInterproceduralProperties(
+          *M, ArrayRef<const Function *>{mainFn}, {PropertyKind::Assertion},
+          opt);
+      const auto &ac = rep.byProperty.at(PropertyKind::Assertion);
+      EXPECT_EQ(ac.safe, 5u) << dom << " eng=" << static_cast<int>(eng);
+      EXPECT_EQ(ac.potentialViolations(), 0u)
+          << dom << " eng=" << static_cast<int>(eng);
+    }
+  }
+}
+
+TEST(SifaPropertyChecker, ExpandedLibcPosixModelsReallocStrchrGetoptAndIoBounds) {
+  const char *ir = R"IR(
+    declare void @__VERIFIER_assert(i32)
+    declare i8* @malloc(i64)
+    declare i8* @realloc(i8*, i64)
+    declare i8* @strchr(i8*, i32)
+    declare i64 @fread(i8*, i64, i64, i8*)
+    declare i64 @read(i32, i8*, i64)
+    declare i32 @snprintf(i8*, i64, i8*, ...)
+    declare i32 @getopt(i32, i8**, i8*)
+    declare i32 @getopt_long(i32, i8**, i8*, i8*, i32*)
+
+    @optind = external global i32
+    @.str = private unnamed_addr constant [6 x i8] c"hello\00"
+    @.optstr = private unnamed_addr constant [3 x i8] c"ab\00"
+
+    define i32 @test_libc_models(i32 %argc, i8** %argv, i32 %fd, i8* %stream) {
+    entry:
+      ; 1. realloc(null, 16): no false NullDereference!
+      %rn = call i8* @realloc(i8* null, i64 16)
+      %rn_ok = icmp ne i8* %rn, null
+      br i1 %rn_ok, label %realloc_nonnull, label %after_realloc
+
+    realloc_nonnull:
+      ; Grow realloc pointer to 32 bytes and write offset 20 safely.
+      %grown = call i8* @realloc(i8* %rn, i64 32)
+      %gr_ok = icmp ne i8* %grown, null
+      br i1 %gr_ok, label %grown_ok, label %after_realloc
+
+    grown_ok:
+      %p20 = getelementptr inbounds i8, i8* %grown, i64 20
+      store i8 9, i8* %p20
+      br label %after_realloc
+
+    after_realloc:
+      ; 2. strchr non-null guard makes dereference Safe.
+      %s = getelementptr inbounds [6 x i8], [6 x i8]* @.str, i64 0, i64 0
+      %hit = call i8* @strchr(i8* %s, i32 101)
+      %hit_ok = icmp ne i8* %hit, null
+      br i1 %hit_ok, label %strchr_bb, label %after_str
+
+    strchr_bb:
+      %ch = load i8, i8* %hit
+      br label %after_str
+
+    after_str:
+      ; 3. snprintf(null, 0, ...) is C-standard Safe (0 bytes) and returns >= -1.
+      %fmt = getelementptr inbounds [6 x i8], [6 x i8]* @.str, i64 0, i64 0
+      %sn = call i32 (i8*, i64, i8*, ...) @snprintf(i8* null, i64 0, i8* %fmt)
+      %sn_nn = icmp sge i32 %sn, -1
+      %z_sn = zext i1 %sn_nn to i32
+      call void @__VERIFIER_assert(i32 %z_sn)
+
+      ; 4. read(fd, buf, 16) returns [-1, 16], safe upper bound check.
+      %rbuf = alloca [16 x i8]
+      %rptr = getelementptr inbounds [16 x i8], [16 x i8]* %rbuf, i64 0, i64 0
+      %rc = call i64 @read(i32 %fd, i8* %rptr, i64 16)
+      %r_ok = icmp sle i64 %rc, 16
+      %z_r = zext i1 %r_ok to i32
+      call void @__VERIFIER_assert(i32 %z_r)
+
+      ; 5. getopt sets optind >= 1 and returns [-1, 255].
+      %os = getelementptr inbounds [3 x i8], [3 x i8]* @.optstr, i64 0, i64 0
+      %go = call i32 @getopt(i32 %argc, i8** %argv, i8* %os)
+      %go_lo = icmp sge i32 %go, -1
+      %go_hi = icmp sle i32 %go, 255
+      %go_rng = and i1 %go_lo, %go_hi
+      %z_go = zext i1 %go_rng to i32
+      call void @__VERIFIER_assert(i32 %z_go)
+      %oi = load i32, i32* @optind
+      %oi_pos = icmp sge i32 %oi, 1
+      %z_oi = zext i1 %oi_pos to i32
+      call void @__VERIFIER_assert(i32 %z_oi)
+
+      ; 6. getopt_long MUST NOT clamp return to [-1, 255] (can return 256 / -2).
+      %gl = call i32 @getopt_long(i32 %argc, i8** %argv, i8* %os, i8* null, i32* null)
+      %gl_eq256 = icmp eq i32 %gl, 256
+      br i1 %gl_eq256, label %gl_custom, label %done
+
+    gl_custom:
+      call void @__VERIFIER_assert(i32 0)
+      br label %done
+
+    done:
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "LibcPosixModels");
+  Function *F = getFunctionChecked(*M, "test_libc_models");
+  const PropertyKind props[] = {PropertyKind::Assertion,
+                                PropertyKind::NullDereference,
+                                PropertyKind::BufferOverflow};
+
+  for (const char *dom : {"Interval", "Octagon"}) {
+    SifaPropertyOptions opt;
+    opt.abstractDomain = dom;
+    PropertyCheckReport rep = analyzeFunctionProperties(*M, *F, props, opt);
+    const auto &ac = rep.byProperty.at(PropertyKind::Assertion);
+    // 4 safe assertions (sn >= 0, rc <= 16, getopt in [-1,255], optind >= 1),
+    // 1 warning (gl_custom assert(0) must NOT be pruned as unreachable!).
+    EXPECT_EQ(ac.safe, 4u) << dom;
+    EXPECT_EQ(ac.warning, 1u) << dom;
+    EXPECT_EQ(ac.unreachable, 0u) << dom;
+    EXPECT_EQ(ac.error, 0u) << dom;
+
+    const auto &nc = rep.byProperty.at(PropertyKind::NullDereference);
+    // p20 store, strchr load, snprintf(null,0), read-buf all Safe (no false
+    // NullDereference on realloc(null,16) or strchr).
+    EXPECT_GE(nc.safe, 4u) << dom;
+    EXPECT_EQ(nc.error, 0u) << dom;
+
+    const auto &bc = rep.byProperty.at(PropertyKind::BufferOverflow);
+    // p20 store into realloc(32) Safe, snprintf(null,0) Safe, read-buf(16) Safe!
+    EXPECT_GE(bc.safe, 3u) << dom;
+    EXPECT_EQ(bc.error, 0u) << dom;
   }
 }
 

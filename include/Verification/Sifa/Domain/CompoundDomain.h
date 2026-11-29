@@ -48,6 +48,26 @@ public:
     return {d1_.widen(prev.first, next.first),
             d2_.widen(prev.second, next.second)};
   }
+  State
+  widenWithThresholds(const State &prev, const State &next,
+                      const std::vector<int64_t> &thresholds) const override {
+    return {d1_.widenWithThresholds(prev.first, next.first, thresholds),
+            d2_.widenWithThresholds(prev.second, next.second, thresholds)};
+  }
+  State narrow(const State &prev, const State &next) const override {
+    return {d1_.narrow(prev.first, next.first),
+            d2_.narrow(prev.second, next.second)};
+  }
+  bool supportsNarrowing() const override {
+    return d1_.supportsNarrowing() || d2_.supportsNarrowing();
+  }
+  bool prefersImmediateInterpolationWidening() const override {
+    return d1_.prefersImmediateInterpolationWidening() ||
+           d2_.prefersImmediateInterpolationWidening();
+  }
+  bool supportsSplitBlockTransfer() const override {
+    return d1_.supportsSplitBlockTransfer() && d2_.supportsSplitBlockTransfer();
+  }
   State meet(const State &a, const State &b) const override {
     return {d1_.meet(a.first, b.first), d2_.meet(a.second, b.second)};
   }

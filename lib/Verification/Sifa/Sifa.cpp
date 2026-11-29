@@ -41,10 +41,23 @@ bool lotus::sifa::isReachableInterprocedural(
 
   std::vector<std::pair<const llvm::Function *, const llvm::BasicBlock *>>
       lois = {{&targetFunc, &targetBlock}};
-  IcfgInterpreter<bool> icfg(M, entries, lois, stats, domain, fluid,
-                             /*initialState=*/true, options.regionOracle);
+  CallSummarizerOptions callOpts;
+  callOpts.callStringDepth = options.callStringDepth;
+  callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
+  callOpts.widenDelay = options.loopWidenDelay;
+
   MapBasedStorage<const llvm::BasicBlock *, bool> storage;
-  icfg.interpret(storage);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoIcfgInterpreter<bool> icfg(M, entries, lois, stats, domain, fluid,
+                                  /*initialState=*/true, options.regionOracle,
+                                  LoopFixpointOptions{}, callOpts);
+    icfg.interpret(storage);
+  } else {
+    IcfgInterpreter<bool> icfg(M, entries, lois, stats, domain, fluid,
+                               /*initialState=*/true, options.regionOracle);
+    icfg.setCallSummarizerOptions(callOpts);
+    icfg.interpret(storage);
+  }
   auto *bb = const_cast<llvm::BasicBlock *>(&targetBlock);
   auto it = storage.getMap().find(bb);
   return it != storage.getMap().end() && it->second;
@@ -166,9 +179,19 @@ static IntervalState runToReturnWithIntervalDomain(
                             ? &*options.blockTransferPolicy
                             : nullptr,
                         options.aliasAnalysis, options.regionOracle);
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  if (options.useLoopThresholds)
+    loopOpts.thresholds = collectLoopThresholds(F);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoInterpreter<IntervalState> wto(stats, domain, fluid, std::move(loopOpts));
+    return wto.interpretForReturn(F, initial);
+  }
   DagInterpreter<Transition, IntervalState> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, IntervalState> loopSum(stats, domain,
-                                                            fluid, ipr);
+  FixpointLoopSummarizer<Transition, IntervalState> loopSum(
+      stats, domain, fluid, ipr, nullptr, loopOpts);
   ipr.setLoopSummarizer(loopSum);
   ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
   return ipr.interpretForSingleMarker(
@@ -197,9 +220,19 @@ static OctagonState runToReturnWithOctagonDomain(
                            ? &*options.blockTransferPolicy
                            : nullptr,
                        options.aliasAnalysis, options.regionOracle);
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  if (options.useLoopThresholds)
+    loopOpts.thresholds = collectLoopThresholds(F);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoInterpreter<OctagonState> wto(stats, domain, fluid, std::move(loopOpts));
+    return wto.interpretForReturn(F, initial);
+  }
   DagInterpreter<Transition, OctagonState> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, OctagonState> loopSum(stats, domain, fluid,
-                                                           ipr);
+  FixpointLoopSummarizer<Transition, OctagonState> loopSum(
+      stats, domain, fluid, ipr, nullptr, loopOpts);
   ipr.setLoopSummarizer(loopSum);
   ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
   return ipr.interpretForSingleMarker(

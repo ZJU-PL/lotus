@@ -239,8 +239,8 @@ private:
     if (t.kind == TransitionKind::ReturnSummary && t.callee) {
       const State stateAfterCall = domain_.postCall(t, input);
       if (callSummarizer_) {
-        const State summary = callSummarizer_->summarize(
-            t.callee->getName().str(), stateAfterCall);
+        const State summary = callSummarizer_->summarizeCall(
+            t, t.callee->getName().str(), stateAfterCall);
         return domain_.postReturn(t, input, summary);
       }
       // No summarizer (intraprocedural): optimistically propagate past the

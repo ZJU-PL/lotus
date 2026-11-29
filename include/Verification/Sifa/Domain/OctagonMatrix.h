@@ -97,49 +97,217 @@ public:
     return out;
   }
 
-  /// In-place strong closure (Floyd-Warshall with active sparse row/col
-  /// filtering).
+  /// In-place strong closure partitioned by connected components (variable
+  /// packing): unary-only variables close in O(1), and Floyd-Warshall runs
+  /// independently inside each connected variable component.
   void strongClosureInPlace() {
     const std::size_t d = dim_;
     const std::size_t s = stride_;
     if (d == 0)
       return;
+
+    if (n_ == 1) {
+      auto relaxSelf = [&](std::size_t a, std::size_t b) {
+        if (finite_[a * s + b] && finite_[b * s + a]) {
+          int64_t sum;
+          if (!__builtin_add_overflow(data_[a * s + b], data_[b * s + a],
+                                      &sum)) {
+            const std::size_t diag = a * s + a;
+            if (!finite_[diag] || sum < data_[diag]) {
+              data_[diag] = sum;
+              finite_[diag] = 1;
+            }
+          }
+        }
+      };
+      relaxSelf(0, 1);
+      relaxSelf(1, 0);
+      return;
+    }
+
+    std::vector<std::size_t> parent(n_);
+    for (std::size_t v = 0; v < n_; ++v)
+      parent[v] = v;
+    auto findRoot = [&](std::size_t x) -> std::size_t {
+      while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    auto uniteVars = [&](std::size_t a, std::size_t b) {
+      a = findRoot(a);
+      b = findRoot(b);
+      if (a != b) {
+        if (a < b)
+          parent[b] = a;
+        else
+          parent[a] = b;
+      }
+    };
+
+    for (std::size_t u = 0; u < n_; ++u) {
+      const std::size_t r0 = (2 * u) * s;
+      const std::size_t r1 = (2 * u + 1) * s;
+      for (std::size_t v = u + 1; v < n_; ++v) {
+        if (findRoot(u) == findRoot(v))
+          continue;
+        const std::size_t vr0 = (2 * v) * s;
+        const std::size_t vr1 = (2 * v + 1) * s;
+        if (finite_[r0 + 2 * v] || finite_[r0 + 2 * v + 1] ||
+            finite_[r1 + 2 * v] || finite_[r1 + 2 * v + 1] ||
+            finite_[vr0 + 2 * u] || finite_[vr0 + 2 * u + 1] ||
+            finite_[vr1 + 2 * u] || finite_[vr1 + 2 * u + 1]) {
+          uniteVars(u, v);
+        }
+      }
+    }
+
+    std::vector<std::vector<std::size_t>> compNodes(n_);
+    for (std::size_t v = 0; v < n_; ++v) {
+      const std::size_t r = findRoot(v);
+      compNodes[r].push_back(2 * v);
+      compNodes[r].push_back(2 * v + 1);
+    }
+
     std::vector<std::size_t> inRows;
     std::vector<std::size_t> outCols;
-    inRows.reserve(d);
-    outCols.reserve(d);
-    for (std::size_t k = 0; k < d; ++k) {
-      const std::size_t kRow = k * s;
-      outCols.clear();
-      for (std::size_t j = 0; j < d; ++j) {
-        if (finite_[kRow + j])
-          outCols.push_back(j);
-      }
-      if (outCols.empty())
+    for (std::size_t root = 0; root < n_; ++root) {
+      const auto &nodes = compNodes[root];
+      if (nodes.empty())
         continue;
-      inRows.clear();
-      for (std::size_t i = 0; i < d; ++i) {
-        if (finite_[i * s + k])
-          inRows.push_back(i);
-      }
-      if (inRows.empty())
-        continue;
-      for (std::size_t i : inRows) {
-        const std::size_t iRow = i * s;
-        const int64_t ik = data_[iRow + k];
-        for (std::size_t j : outCols) {
-          const int64_t kj = data_[kRow + j];
+      if (nodes.size() == 2) {
+        const std::size_t a = nodes[0], b = nodes[1];
+        if (finite_[a * s + b] && finite_[b * s + a]) {
           int64_t sum;
-          if (__builtin_add_overflow(ik, kj, &sum))
-            continue;
-          const std::size_t ij = iRow + j;
-          if (!finite_[ij] || sum < data_[ij]) {
-            data_[ij] = sum;
-            finite_[ij] = 1;
+          if (!__builtin_add_overflow(data_[a * s + b], data_[b * s + a],
+                                      &sum)) {
+            if (!finite_[a * s + a] || sum < data_[a * s + a]) {
+              data_[a * s + a] = sum;
+              finite_[a * s + a] = 1;
+            }
+            if (!finite_[b * s + b] || sum < data_[b * s + b]) {
+              data_[b * s + b] = sum;
+              finite_[b * s + b] = 1;
+            }
+          }
+        }
+        continue;
+      }
+
+      inRows.reserve(nodes.size());
+      outCols.reserve(nodes.size());
+      for (std::size_t k : nodes) {
+        const std::size_t kRow = k * s;
+        outCols.clear();
+        for (std::size_t j : nodes) {
+          if (finite_[kRow + j])
+            outCols.push_back(j);
+        }
+        if (outCols.empty())
+          continue;
+        inRows.clear();
+        for (std::size_t i : nodes) {
+          if (finite_[i * s + k])
+            inRows.push_back(i);
+        }
+        if (inRows.empty())
+          continue;
+        for (std::size_t i : inRows) {
+          const std::size_t iRow = i * s;
+          const int64_t ik = data_[iRow + k];
+          for (std::size_t j : outCols) {
+            const int64_t kj = data_[kRow + j];
+            int64_t sum;
+            if (__builtin_add_overflow(ik, kj, &sum))
+              continue;
+            const std::size_t ij = iRow + j;
+            if (!finite_[ij] || sum < data_[ij]) {
+              data_[ij] = sum;
+              finite_[ij] = 1;
+            }
           }
         }
       }
     }
+  }
+
+  /// Return connected variable packs (each vector lists variable indices 0..n-1
+  /// connected by any binary constraint entry).
+  std::vector<std::vector<std::size_t>> connectedComponents() const {
+    std::vector<std::vector<std::size_t>> result;
+    if (n_ == 0)
+      return result;
+    std::vector<std::size_t> parent(n_);
+    for (std::size_t v = 0; v < n_; ++v)
+      parent[v] = v;
+    auto findRoot = [&](std::size_t x) -> std::size_t {
+      while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    auto uniteVars = [&](std::size_t a, std::size_t b) {
+      a = findRoot(a);
+      b = findRoot(b);
+      if (a != b) {
+        if (a < b)
+          parent[b] = a;
+        else
+          parent[a] = b;
+      }
+    };
+    const std::size_t s = stride_;
+    for (std::size_t u = 0; u < n_; ++u) {
+      const std::size_t r0 = (2 * u) * s;
+      const std::size_t r1 = (2 * u + 1) * s;
+      for (std::size_t v = u + 1; v < n_; ++v) {
+        if (findRoot(u) == findRoot(v))
+          continue;
+        const std::size_t vr0 = (2 * v) * s;
+        const std::size_t vr1 = (2 * v + 1) * s;
+        if (finite_[r0 + 2 * v] || finite_[r0 + 2 * v + 1] ||
+            finite_[r1 + 2 * v] || finite_[r1 + 2 * v + 1] ||
+            finite_[vr0 + 2 * u] || finite_[vr0 + 2 * u + 1] ||
+            finite_[vr1 + 2 * u] || finite_[vr1 + 2 * u + 1]) {
+          uniteVars(u, v);
+        }
+      }
+    }
+    std::vector<std::size_t> rootToOut(n_, n_);
+    for (std::size_t v = 0; v < n_; ++v) {
+      const std::size_t r = findRoot(v);
+      if (rootToOut[r] == n_) {
+        rootToOut[r] = result.size();
+        result.emplace_back();
+      }
+      result[rootToOut[r]].push_back(v);
+    }
+    return result;
+  }
+
+  /// True iff \p varIdx participates in any finite binary constraint with
+  /// another variable j != varIdx.
+  bool hasBinaryConstraintOnVar(std::size_t varIdx) const {
+    if (varIdx >= n_)
+      return false;
+    const std::size_t lo = 2 * varIdx, hi = 2 * varIdx + 1;
+    const std::size_t loRow = lo * stride_, hiRow = hi * stride_;
+    for (std::size_t j = 0; j < dim_; ++j) {
+      if (j == lo || j == hi)
+        continue;
+      if (finite_[loRow + j] || finite_[hiRow + j])
+        return true;
+    }
+    for (std::size_t i = 0; i < dim_; ++i) {
+      if (i == lo || i == hi)
+        continue;
+      const std::size_t iRow = i * stride_;
+      if (finite_[iRow + lo] || finite_[iRow + hi])
+        return true;
+    }
+    return false;
   }
 
   /// Return a compact strong-closed copy.
@@ -497,6 +665,223 @@ public:
             const std::size_t col2 = 2 * j2 + sv;
             if (survives(r1, col1, r2, col2)) {
               out.data_[rOut + 2 * b + sv] = lhs.data_[r1 + col1];
+              out.finite_[rOut + 2 * b + sv] = 1;
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /// Threshold widening: unary diagonal bounds that grew jump to the next
+  /// threshold (2*T or -2*T) instead of immediately hitting +inf.
+  static OctagonMatrix fusedWidenWithThresholds(
+      const OctagonMatrix &lhs, const OctagonMatrix &rhsClosed,
+      const std::vector<std::pair<std::size_t, std::size_t>> &sharedPairs,
+      std::vector<std::size_t> &keptPositions,
+      const std::vector<int64_t> &thresholds) {
+    if (thresholds.empty())
+      return fusedWiden(lhs, rhsClosed, sharedPairs, keptPositions);
+    keptPositions.clear();
+    const std::size_t M = sharedPairs.size();
+    if (M == 0)
+      return OctagonMatrix(0);
+
+    auto floorDiv2 = [](int64_t num) -> int64_t {
+      int64_t q = num / 2;
+      int64_t r = num % 2;
+      if (r != 0 && num < 0)
+        --q;
+      return q;
+    };
+
+    auto widenedEntry = [&](std::size_t u, int su, std::size_t v, int sv,
+                            int64_t &outVal) -> bool {
+      const std::size_t i1 = sharedPairs[u].first;
+      const std::size_t i2 = sharedPairs[u].second;
+      const std::size_t j1 = sharedPairs[v].first;
+      const std::size_t j2 = sharedPairs[v].second;
+      const std::size_t r1 = (2 * i1 + su) * lhs.stride_;
+      const std::size_t r2 = (2 * i2 + su) * rhsClosed.stride_;
+      const std::size_t col1 = 2 * j1 + sv;
+      const std::size_t col2 = 2 * j2 + sv;
+      if (!lhs.finite_[r1 + col1] || !rhsClosed.finite_[r2 + col2])
+        return false;
+      const int64_t lVal = lhs.data_[r1 + col1];
+      const int64_t rVal = rhsClosed.data_[r2 + col2];
+      if (rVal <= lVal) {
+        outVal = lVal;
+        return true;
+      }
+      if (u == v && su != sv) {
+        if (su == 1 && sv == 0) {
+          // +2v <= rVal => v <= floor(rVal / 2). Jump to smallest T >= ceil(rVal / 2).
+          const int64_t needed = (rVal >= 0) ? ((rVal + 1) / 2) : (rVal / 2);
+          auto it = std::lower_bound(thresholds.begin(), thresholds.end(), needed);
+          if (it != thresholds.end()) {
+            int64_t twoT;
+            if (!__builtin_mul_overflow(*it, int64_t{2}, &twoT) && twoT >= rVal) {
+              outVal = twoT;
+              return true;
+            }
+          }
+        } else {
+          // -2v <= rVal => 2v >= -rVal => v >= ceil(-rVal / 2).
+          // Largest T such that -2T >= rVal => 2T <= -rVal.
+          int64_t negR;
+          if (!__builtin_sub_overflow(int64_t{0}, rVal, &negR)) {
+            const int64_t maxT = floorDiv2(negR);
+            auto it = std::upper_bound(thresholds.begin(), thresholds.end(), maxT);
+            if (it != thresholds.begin()) {
+              const int64_t T = *std::prev(it);
+              int64_t twoT, negTwoT;
+              if (!__builtin_mul_overflow(T, int64_t{2}, &twoT) &&
+                  !__builtin_sub_overflow(int64_t{0}, twoT, &negTwoT) &&
+                  negTwoT >= rVal) {
+                outVal = negTwoT;
+                return true;
+              }
+            }
+          }
+        }
+      }
+      return false;
+    };
+
+    for (std::size_t u = 0; u < M; ++u) {
+      bool constrained = false;
+      int64_t dummy = 0;
+      for (int su = 0; su < 2 && !constrained; ++su) {
+        if (widenedEntry(u, su, u, su, dummy) && dummy < 0) {
+          constrained = true;
+          break;
+        }
+        for (std::size_t v = 0; v < M && !constrained; ++v) {
+          for (int sv = 0; sv < 2; ++sv) {
+            if (v == u && sv == su)
+              continue;
+            if (widenedEntry(u, su, v, sv, dummy) ||
+                widenedEntry(v, sv, u, su, dummy)) {
+              constrained = true;
+              break;
+            }
+          }
+        }
+      }
+      if (constrained)
+        keptPositions.push_back(u);
+    }
+
+    const std::size_t K = keptPositions.size();
+    if (K == 0)
+      return OctagonMatrix(0);
+
+    OctagonMatrix out(K);
+    for (std::size_t a = 0; a < K; ++a) {
+      const std::size_t u = keptPositions[a];
+      for (int su = 0; su < 2; ++su) {
+        const std::size_t rOut = (2 * a + su) * out.stride_;
+        for (std::size_t b = 0; b < K; ++b) {
+          const std::size_t v = keptPositions[b];
+          for (int sv = 0; sv < 2; ++sv) {
+            int64_t val = 0;
+            if (widenedEntry(u, su, v, sv, val)) {
+              out.data_[rOut + 2 * b + sv] = val;
+              out.finite_[rOut + 2 * b + sv] = 1;
+            }
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  /// Narrowing over union of variables: \p pairs lists (optIdxA, optIdxB),
+  /// using SIZE_MAX for absent variables. Keeps min(a, b) where finite.
+  static OctagonMatrix fusedNarrow(
+      const OctagonMatrix &aClosed, const OctagonMatrix &bClosed,
+      const std::vector<std::pair<std::size_t, std::size_t>> &unionPairs,
+      std::vector<std::size_t> &keptPositions) {
+    keptPositions.clear();
+    const std::size_t M = unionPairs.size();
+    if (M == 0)
+      return OctagonMatrix(0);
+    constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+
+    auto narrowEntry = [&](std::size_t u, int su, std::size_t v, int sv,
+                           int64_t &outVal) -> bool {
+      const std::size_t i1 = unionPairs[u].first;
+      const std::size_t i2 = unionPairs[u].second;
+      const std::size_t j1 = unionPairs[v].first;
+      const std::size_t j2 = unionPairs[v].second;
+      bool has1 = (i1 != kNone && j1 != kNone);
+      int64_t v1 = 0;
+      if (has1) {
+        const std::size_t idx1 = (2 * i1 + su) * aClosed.stride_ + (2 * j1 + sv);
+        has1 = aClosed.finite_[idx1] != 0;
+        v1 = aClosed.data_[idx1];
+      }
+      bool has2 = (i2 != kNone && j2 != kNone);
+      int64_t v2 = 0;
+      if (has2) {
+        const std::size_t idx2 = (2 * i2 + su) * bClosed.stride_ + (2 * j2 + sv);
+        has2 = bClosed.finite_[idx2] != 0;
+        v2 = bClosed.data_[idx2];
+      }
+      if (has1 && has2) {
+        outVal = std::min(v1, v2);
+        return true;
+      }
+      if (has1) {
+        outVal = v1;
+        return true;
+      }
+      if (has2) {
+        outVal = v2;
+        return true;
+      }
+      return false;
+    };
+
+    for (std::size_t u = 0; u < M; ++u) {
+      bool constrained = false;
+      int64_t dummy = 0;
+      for (int su = 0; su < 2 && !constrained; ++su) {
+        if (narrowEntry(u, su, u, su, dummy) && dummy < 0) {
+          constrained = true;
+          break;
+        }
+        for (std::size_t v = 0; v < M && !constrained; ++v) {
+          for (int sv = 0; sv < 2; ++sv) {
+            if (v == u && sv == su)
+              continue;
+            if (narrowEntry(u, su, v, sv, dummy) ||
+                narrowEntry(v, sv, u, su, dummy)) {
+              constrained = true;
+              break;
+            }
+          }
+        }
+      }
+      if (constrained)
+        keptPositions.push_back(u);
+    }
+
+    const std::size_t K = keptPositions.size();
+    if (K == 0)
+      return OctagonMatrix(0);
+    OctagonMatrix out(K);
+    for (std::size_t a = 0; a < K; ++a) {
+      const std::size_t u = keptPositions[a];
+      for (int su = 0; su < 2; ++su) {
+        const std::size_t rOut = (2 * a + su) * out.stride_;
+        for (std::size_t b = 0; b < K; ++b) {
+          const std::size_t v = keptPositions[b];
+          for (int sv = 0; sv < 2; ++sv) {
+            int64_t val = 0;
+            if (narrowEntry(u, su, v, sv, val)) {
+              out.data_[rOut + 2 * b + sv] = val;
               out.finite_[rOut + 2 * b + sv] = 1;
             }
           }

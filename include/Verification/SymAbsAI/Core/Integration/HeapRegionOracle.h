@@ -13,6 +13,7 @@
 
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
@@ -68,7 +69,15 @@ struct CallModRefEffect {
   bool modifiesEscapedOrGlobals = false;
   bool returnsFreshAllocation = false;
   bool returnsZeroInitialized = false;
+  bool returnsAliasToArg0 = false;
+  bool returnsAliasSubpointer = false;
+  bool returnsArg0OrNull = false;
+  bool updatesOptind = false;
   std::optional<uint64_t> freshAllocSizeBytes;
+  std::optional<int64_t> returnIntMin;
+  std::optional<int64_t> returnIntMax;
+  int returnIntMaxArgIdx = -1;
+  std::optional<RegionKey> optindRegion;
   std::vector<RegionKey> modifiedRegions;
 };
 
@@ -82,6 +91,11 @@ struct PointerObjectFacts {
   bool knownValidObject = false;
   std::optional<uint64_t> minRemainingBytes;
   std::optional<uint64_t> exactRemainingBytes;
+};
+
+struct DynamicAllocSizeArgs {
+  int sizeArgIdx = -1;
+  int countArgIdx = -1; // For 2-arg calloc-style (count * size)
 };
 
 struct ConstantScalarInit {
@@ -99,6 +113,9 @@ struct RegionMeta {
   bool isStrictlyLocal = false; // Direct load/store/gep only inside owningFn (never escapes to callees)
   bool isGlobal = false;
   bool isHeap = false;
+  bool isRecentInstance = false;
+  uint32_t pairedSummaryRegionId = 0;
+  std::optional<uint64_t> constantSizeBytes;
 };
 
 class HeapRegionOracle {
@@ -150,6 +167,41 @@ public:
 
   /// Metadata for a previously allocated RegionId (or nullptr if unknown).
   const RegionMeta *getRegionMeta(uint32_t regionId) const;
+
+  /// Canonical summary region id for an allocation instruction (AllocaInst or
+  /// allocator CallBase) inside \p F, or std::nullopt if unknown/escaped.
+  std::optional<uint32_t>
+  getCanonicalAllocationRegionId(const llvm::Function &F,
+                                 const llvm::Instruction &allocInst) const;
+
+  /// Canonical region id for a non-declaration GlobalVariable.
+  std::optional<uint32_t>
+  getGlobalRegionId(const llvm::GlobalVariable *GV) const;
+
+  /// Lazily return/create a recent-instance singleton region id paired with a
+  /// summary allocation region id (for recency abstraction across loop visits).
+  uint32_t getOrCreateRecentRegion(uint32_t summaryRegionId) const;
+
+  /// Non-mutating lookup for an existing recent-instance region id paired with
+  /// \p summaryRegionId.
+  std::optional<uint32_t> findRecentRegion(uint32_t summaryRegionId) const;
+
+  /// True iff \p regionId represents a single runtime allocation instance
+  /// (so full-object writes/memsets overwrite every live byte of that region).
+  bool isSingleLiveObjectRegion(uint32_t regionId) const;
+
+  /// Constant backing object size in bytes if known for \p regionId.
+  std::optional<uint64_t> getConstantObjectSizeBytes(uint32_t regionId) const;
+
+  /// Dynamic allocation size argument indices for fresh allocation \p CB.
+  DynamicAllocSizeArgs
+  getDynamicAllocSizeArgs(const llvm::CallBase &CB) const;
+
+  /// Extract constant array element range [min, max] for dynamic-index reads
+  /// on a constant GlobalVariable backing \p regionId.
+  std::optional<std::pair<int64_t, int64_t>>
+  lookupConstantGlobalArrayRange(uint32_t regionId,
+                                 const llvm::Type *expectedScalarType) const;
 
   /// True iff \p regionId is stack-confined to \p F and cannot be aliased by
   /// external calls or inttoptr/escaped pointers.
@@ -208,10 +260,12 @@ private:
   std::unordered_set<const llvm::Function *> recursiveFunctions_;
   std::unordered_map<const llvm::BasicBlock *, bool> loopBlocks_;
 
+  mutable std::recursive_mutex cacheMutex_;
   mutable uint32_t nextRegionId_ = 1;
   mutable std::unordered_map<const llvm::Value *, uint32_t> valRegionIds_;
   mutable std::unordered_map<const seadsa::Node *, uint32_t> nodeRegionIds_;
   mutable std::unordered_map<uint32_t, RegionMeta> regionMeta_;
+  mutable std::unordered_map<uint32_t, uint32_t> summaryToRecent_;
   mutable std::unordered_map<const llvm::Function *,
                              std::vector<const llvm::Value *>>
       fallbackFuncRegions_;

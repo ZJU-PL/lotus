@@ -7,6 +7,7 @@ namespace sifa {
 using ::symabs_ai::AccessResolutionKind;
 using ::symabs_ai::CallModRefEffect;
 using ::symabs_ai::ConstantScalarInit;
+using ::symabs_ai::DynamicAllocSizeArgs;
 using ::symabs_ai::HeapRegionOracle;
 using ::symabs_ai::PointerObjectFacts;
 using ::symabs_ai::RegionMeta;

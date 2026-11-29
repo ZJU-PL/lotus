@@ -16,7 +16,9 @@
 
 #pragma once
 
+#include <cstdint>
 #include <utility>
+#include <vector>
 
 namespace lotus {
 namespace sifa {
@@ -93,6 +95,30 @@ public:
 
   virtual State join(const State &a, const State &b) const = 0;
   virtual State widen(const State &previous, const State &next) const = 0;
+
+  /// Widening with static sorted thresholds (defaults to standard widen).
+  virtual State
+  widenWithThresholds(const State &previous, const State &next,
+                      const std::vector<int64_t> &thresholds) const {
+    (void)thresholds;
+    return widen(previous, next);
+  }
+
+  /// Narrowing (descending iteration refinement). Default: no-op (previous).
+  virtual State narrow(const State &previous, const State &next) const {
+    (void)next;
+    return previous;
+  }
+  virtual bool supportsNarrowing() const { return false; }
+
+  /// True for domains whose widening interpolates directly from the first
+  /// ascending step (e.g., Gauge domain introducing loop counters immediately).
+  virtual bool prefersImmediateInterpolationWidening() const { return false; }
+
+  /// True iff `post` supports splitting a block segment `[segmentStart, term)`
+  /// from its terminator edge `[term, nullptr)` (allows O(E) switch/branch
+  /// fanout without repeating body transfer per successor).
+  virtual bool supportsSplitBlockTransfer() const { return true; }
 
   /// Meet (greatest lower bound); used e.g. by ReUseSupersetCallSummarizer.
   /// Default: return \p a (override for domains that support meet).

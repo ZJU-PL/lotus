@@ -280,6 +280,11 @@ valloc MOD Ret D
 memalign MOD Ret D
 realloc MOD Ret D
 realloc REF Arg0 D
+xmalloc MOD Ret D
+xzalloc MOD Ret D
+xcalloc MOD Ret D
+xrealloc MOD Ret D
+xrealloc REF Arg0 D
 _Znwj MOD Ret D
 _ZnwjRKSt9nothrow_t MOD Ret D
 _Znwm MOD Ret D
