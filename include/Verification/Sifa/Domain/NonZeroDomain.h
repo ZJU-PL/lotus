@@ -235,11 +235,37 @@ public:
         for (const RegionKey &mk : eff.modifiedRegions)
           out.zeroInitRegions().erase(mk.regionId);
       }
+      if (eff.updatesOptind && eff.optindRegion) {
+        out.regionMemory().strongUpdate(*eff.optindRegion,
+                                        NonZeroFact::NonZero);
+      }
       if (eff.returnsZeroInitialized && CB.getType()->isPointerTy()) {
         ResolvedAccess ra = O->resolveAccess(F, &CB, &CB, 0, nullptr);
         if (ra.kind == AccessResolutionKind::ExactTargets &&
             ra.targets.size() == 1 && !ra.targets.front().isSummary)
           out.zeroInitRegions().insert(ra.targets.front().regionId);
+      }
+      if (CB.getType()->isPointerTy()) {
+        const PointerObjectFacts pof = O->getPointerObjectFacts(F, &CB);
+        if (!pof.mayBeNull) {
+          out.set(&CB, NonZeroFact::NonZero);
+        } else if (eff.returnsAliasToArg0 && !eff.returnsArg0OrNull &&
+                   CB.arg_size() >= 1) {
+          out.set(&CB, queryFact(out, CB.getArgOperand(0)));
+        } else {
+          out.set(&CB, NonZeroFact::Top);
+        }
+      } else if (CB.getType()->isIntegerTy() &&
+                 CB.getType()->getIntegerBitWidth() <= 64) {
+        if ((eff.returnIntMin && *eff.returnIntMin >= 1) ||
+            (eff.returnIntMax && *eff.returnIntMax <= -1)) {
+          out.set(&CB, NonZeroFact::NonZero);
+        } else if (eff.returnIntMin && eff.returnIntMax &&
+                   *eff.returnIntMin == 0 && *eff.returnIntMax == 0) {
+          out.set(&CB, NonZeroFact::Zero);
+        } else {
+          out.set(&CB, NonZeroFact::Top);
+        }
       }
     };
 
@@ -305,6 +331,7 @@ public:
       }
       if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
         applyCallEffect(*CB);
+        continue;
       }
       if (I.getType()->isIntegerTy() || I.getType()->isPointerTy()) {
         if (O && llvm::isa<llvm::AllocaInst>(&I)) {
@@ -484,6 +511,7 @@ private:
           (Arg->hasNonNullAttr() || Arg->getDereferenceableBytes() > 0))
         return NonZeroFact::NonZero;
     }
+
     return NonZeroFact::Top;
   }
 
@@ -556,6 +584,41 @@ private:
           break;
       }
       return acc;
+    }
+
+    if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+      const NonZeroFact lf = queryFact(state, Cmp->getOperand(0));
+      const NonZeroFact rf = queryFact(state, Cmp->getOperand(1));
+      switch (Cmp->getPredicate()) {
+      case llvm::CmpInst::ICMP_EQ:
+        if (lf == NonZeroFact::Zero && rf == NonZeroFact::Zero)
+          return NonZeroFact::NonZero;
+        if ((lf == NonZeroFact::Zero && rf == NonZeroFact::NonZero) ||
+            (lf == NonZeroFact::NonZero && rf == NonZeroFact::Zero))
+          return NonZeroFact::Zero;
+        return NonZeroFact::Top;
+      case llvm::CmpInst::ICMP_NE:
+        if (lf == NonZeroFact::Zero && rf == NonZeroFact::Zero)
+          return NonZeroFact::Zero;
+        if ((lf == NonZeroFact::Zero && rf == NonZeroFact::NonZero) ||
+            (lf == NonZeroFact::NonZero && rf == NonZeroFact::Zero))
+          return NonZeroFact::NonZero;
+        return NonZeroFact::Top;
+      case llvm::CmpInst::ICMP_UGT:
+        if (lf == NonZeroFact::Zero)
+          return NonZeroFact::Zero;
+        if (rf == NonZeroFact::Zero && lf == NonZeroFact::NonZero)
+          return NonZeroFact::NonZero;
+        return NonZeroFact::Top;
+      case llvm::CmpInst::ICMP_ULT:
+        if (rf == NonZeroFact::Zero)
+          return NonZeroFact::Zero;
+        if (lf == NonZeroFact::Zero && rf == NonZeroFact::NonZero)
+          return NonZeroFact::NonZero;
+        return NonZeroFact::Top;
+      default:
+        return NonZeroFact::Top;
+      }
     }
 
     return NonZeroFact::Top;

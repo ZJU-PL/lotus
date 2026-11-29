@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include "Verification/Sifa/EngineKind.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 #include "Verification/Sifa/SymAbs/SifaSymAbsOptions.h"
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
@@ -58,12 +59,21 @@ inline SifaSymAbsOptions defaultPropertySymAbsOptions() {
 }
 
 struct SifaPropertyOptions {
-  /// Native: "Interval", "Octagon", "Eq", "ExplicitValue".
+  /// Native: "Interval", "Octagon", "Wrapped", "Congruence",
+  /// "IntervalCongruence", "WrappedCongruence", "OctagonCongruence", "Gauge",
+  /// "Eq", "ExplicitValue".
   /// With useSymAbs=true: comma-separated SymAbsAI domains (e.g. "Interval").
   std::string abstractDomain = "Interval";
   std::string aliasAnalysis = "seadsa";
+  SifaEngineKind engine = SifaEngineKind::Regex;
   bool useSymAbs = false;
   bool interprocedural = false;
+  unsigned loopWidenDelay = 2;
+  bool enableNarrowing = true;
+  unsigned narrowingIterations = 2;
+  bool useLoopThresholds = true;
+  unsigned callStringDepth = 1;
+  std::size_t maxCallCacheEntries = 8;
   SifaLogLevel logLevel = SifaLogLevel::None;
   SifaSymAbsOptions symAbsOptions = defaultPropertySymAbsOptions();
 };

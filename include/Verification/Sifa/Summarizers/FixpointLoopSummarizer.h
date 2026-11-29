@@ -28,12 +28,20 @@
 #include "Verification/Sifa/Summarizers/ILoopSummarizer.h"
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <tuple>
 #include <vector>
 
 namespace lotus {
 namespace sifa {
+
+struct LoopFixpointOptions {
+  unsigned widenDelay = 2;
+  bool enableNarrowing = true;
+  unsigned narrowingIterations = 2;
+  std::vector<int64_t> thresholds;
+};
 
 template <typename L, typename StateT>
 class FixpointLoopSummarizer final : public ILoopSummarizer<L, StateT> {
@@ -48,9 +56,11 @@ public:
   FixpointLoopSummarizer(SifaStats &stats, const Domain &domain,
                          const IFluid<State> &fluid,
                          DagInterpreter<L, State> &dagIpr,
-                         std::function<bool()> fixpointTimeout = nullptr)
+                         std::function<bool()> fixpointTimeout = nullptr,
+                         LoopFixpointOptions options = {})
       : stats_(stats), domain_(domain), fluid_(fluid), dagIpr_(dagIpr),
-        starDagCache_(stats), fixpointTimeout_(std::move(fixpointTimeout)) {}
+        starDagCache_(stats), fixpointTimeout_(std::move(fixpointTimeout)),
+        options_(std::move(options)) {}
 
   State summarize(const lotus::pathexpressions::Star<L> &star,
                   const State &input) override {
@@ -137,8 +147,13 @@ private:
     FullOverlay<L> full;
 
     State pre = input;
+    unsigned iter = 0;
+    const unsigned effectiveDelay =
+        domain_.prefersImmediateInterpolationWidening() ? 0
+                                                        : options_.widenDelay;
     while (true) {
       if (fixpointTimeout_ && !fixpointTimeout_()) {
+        stats_.increment(SifaStats::Key::LOOP_WIDENING_TOP_FALLBACKS);
         return domain_.top();
       }
       stats_.increment(SifaStats::Key::LOOP_SUMMARIZER_FIXPOINT_ITERATIONS);
@@ -152,7 +167,32 @@ private:
       if (res.isTrueForAbstraction()) {
         break;
       }
-      pre = domain_.widen(pre, post);
+      if (iter < effectiveDelay) {
+        pre = domain_.join(pre, post);
+      } else if (!options_.thresholds.empty()) {
+        pre = domain_.widenWithThresholds(pre, post, options_.thresholds);
+      } else {
+        pre = domain_.widen(pre, post);
+      }
+      ++iter;
+    }
+
+    if (options_.enableNarrowing && domain_.supportsNarrowing() && iter > 0) {
+      for (unsigned nIter = 0; nIter < options_.narrowingIterations; ++nIter) {
+        if (fixpointTimeout_ && !fixpointTimeout_()) {
+          break;
+        }
+        State bodyPost = dagIpr_.interpretForSingleMarker(dag, full, pre);
+        if (fluid_.shallBeAbstracted(bodyPost)) {
+          bodyPost = domain_.alpha(bodyPost);
+        }
+        State withEntry = domain_.join(input, bodyPost);
+        State narrowed = domain_.narrow(pre, withEntry);
+        if (domain_.equal(narrowed, pre)) {
+          break;
+        }
+        pre = std::move(narrowed);
+      }
     }
     return pre;
   }
@@ -163,6 +203,7 @@ private:
   DagInterpreter<L, State> &dagIpr_;
   StarDagCache<L> starDagCache_;
   std::function<bool()> fixpointTimeout_;
+  LoopFixpointOptions options_;
 };
 
 } // namespace sifa

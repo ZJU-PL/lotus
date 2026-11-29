@@ -10,21 +10,28 @@
 #include "Verification/Sifa/CallGraph.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/CompoundDomain.h"
+#include "Verification/Sifa/Domain/CongruenceDomain.h"
 #include "Verification/Sifa/Domain/EqDomain.h"
 #include "Verification/Sifa/Domain/ExplicitValueDomain.h"
+#include "Verification/Sifa/Domain/GaugeDomain.h"
 #include "Verification/Sifa/Domain/IntervalDomain.h"
 #include "Verification/Sifa/Domain/NonZeroDomain.h"
 #include "Verification/Sifa/Domain/OctagonDomain.h"
+#include "Verification/Sifa/Domain/ProductDomain.h"
+#include "Verification/Sifa/Domain/WrappedIntervalDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
+#include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
 #include "Verification/Sifa/Interpreter/NoOpEnterCallRegistrar.h"
+#include "Verification/Sifa/Interpreter/WtoInterpreter.h"
 #include "Verification/Sifa/Procedure/ProcedureResources.h"
 #include "Verification/Sifa/Statistics/SifaStats.h"
 #include "Verification/Sifa/Storage/MapBasedStorage.h"
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/Summarizers/ICallSummarizer.h"
+#include "Verification/Sifa/Summarizers/LoopThresholds.h"
 #include "Verification/Sifa/SymAbs/SifaSymAbsDomain.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/ConcreteState.h"
@@ -163,6 +170,17 @@ bool blockContainsCheckSite(const llvm::BasicBlock &BB,
       wantsProp(properties, PropertyKind::SignedIntOverflow);
   const bool wantNull = wantsProp(properties, PropertyKind::NullDereference);
   const bool wantBof = wantsProp(properties, PropertyKind::BufferOverflow);
+  const bool wantExtraMemory =
+      wantsProp(properties, PropertyKind::UseAfterFree) ||
+      wantsProp(properties, PropertyKind::DoubleFree) ||
+      wantsProp(properties, PropertyKind::UninitializedRead) ||
+      wantsProp(properties, PropertyKind::PointerAlignment);
+  const bool wantDoubleFree =
+      wantsProp(properties, PropertyKind::DoubleFree);
+  const bool wantPtrCompare =
+      wantsProp(properties, PropertyKind::PointerCompare);
+  const bool wantUnsignedOverflow =
+      wantsProp(properties, PropertyKind::UnsignedIntOverflow);
 
   for (const llvm::Instruction &I : BB) {
     if (llvm::isa<llvm::PHINode>(&I))
@@ -207,13 +225,41 @@ bool blockContainsCheckSite(const llvm::BasicBlock &BB,
          llvm::isa<llvm::AnyMemIntrinsic>(&I))) {
       return true;
     }
+    if (wantExtraMemory &&
+        (llvm::isa<llvm::LoadInst>(&I) || llvm::isa<llvm::StoreInst>(&I) ||
+         llvm::isa<llvm::AtomicRMWInst>(&I) ||
+         llvm::isa<llvm::AtomicCmpXchgInst>(&I) ||
+         llvm::isa<llvm::AllocaInst>(&I) ||
+         llvm::isa<llvm::AnyMemIntrinsic>(&I)))
+      return true;
+    if (wantPtrCompare) {
+      if (const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I))
+        if (IC->getOperand(0)->getType()->isPointerTy() && IC->isRelational())
+          return true;
+      if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I))
+        if (BO->getOpcode() == llvm::Instruction::Sub &&
+            llvm::isa<llvm::PtrToIntInst>(BO->getOperand(0)) &&
+            llvm::isa<llvm::PtrToIntInst>(BO->getOperand(1)))
+          return true;
+    }
+    if (wantUnsignedOverflow) {
+      if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I))
+        if (BO->getOpcode() == llvm::Instruction::Add ||
+            BO->getOpcode() == llvm::Instruction::Sub ||
+            BO->getOpcode() == llvm::Instruction::Mul)
+          return true;
+    }
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
       const auto kind = symabs_ai::classifyLibcMemoryOp(*CB);
       if (kind == symabs_ai::LibcMemoryOpKind::Free) {
-        if (wantBof)
+        if (wantBof || wantDoubleFree)
           return true;
       } else if (kind != symabs_ai::LibcMemoryOpKind::None &&
-                 (wantNull || wantBof)) {
+                 kind != symabs_ai::LibcMemoryOpKind::Realloc &&
+                 (wantNull || wantBof || wantExtraMemory)) {
+        return true;
+      } else if (wantNull && !CB->isInlineAsm() && CB->getCalledOperand() &&
+                 !getDirectCalledFunction(*CB)) {
         return true;
       }
     }
@@ -389,12 +435,134 @@ template <> struct NativeQueryTraits<IntervalDomain> {
   static Interval queryInterval(const State &s, const llvm::Value *v) {
     return IntervalDomain::queryInterval(s, v);
   }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return IntervalDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    const PointerAbstractValue pv =
+        IntervalDomain::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
 };
 
 template <> struct NativeQueryTraits<OctagonDomain> {
   using State = OctagonState;
   static Interval queryInterval(const State &s, const llvm::Value *v) {
     return OctagonDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return OctagonDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    return OctagonDomain::queryPtrRemainingBytes(s, v, oracle);
+  }
+};
+
+template <> struct NativeQueryTraits<WrappedIntervalDomain> {
+  using State = WrappedIntervalState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    return WrappedIntervalDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return WrappedIntervalDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    const PointerAbstractValue pv =
+        WrappedIntervalDomain::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
+};
+
+template <> struct NativeQueryTraits<CongruenceDomain> {
+  using State = CongruenceState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    return CongruenceDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return CongruenceDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &, const llvm::Value *,
+                         const symabs_ai::HeapRegionOracle *) {
+    return Interval::top();
+  }
+};
+
+template <> struct NativeQueryTraits<GaugeDomain> {
+  using State = GaugeState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    return GaugeDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return GaugeDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    const PointerAbstractValue pv = GaugeDomain::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
+};
+
+template <typename NumDomainT>
+struct NativeQueryTraits<ReducedNumericCongruenceDomain<NumDomainT>> {
+  using Dom = ReducedNumericCongruenceDomain<NumDomainT>;
+  using State = typename Dom::State;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return Interval::bottom();
+    Interval nIv = NativeQueryTraits<NumDomainT>::queryInterval(s.first, v);
+    Congruence c = CongruenceDomain::queryCongruence(s.second, v);
+    return c.refineInterval(nIv);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return PointerAbstractValue::bottom();
+    return NativeQueryTraits<NumDomainT>::queryPointer(s.first, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return Interval::bottom();
+    return NativeQueryTraits<NumDomainT>::queryPtrRemainingBytes(s.first, v,
+                                                                 oracle);
   }
 };
 
@@ -407,6 +575,23 @@ template <> struct NativeQueryTraits<EqDomain> {
       return Interval::point(*c);
     return Interval::top();
   }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return PointerAbstractValue::bottom();
+    const Interval iv = queryInterval(s, v);
+    if (iv.isPoint() && iv.lo && *iv.lo == 0 && v &&
+        v->getType()->isPointerTy() &&
+        v->getType()->getPointerAddressSpace() == 0)
+      return PointerAbstractValue::nullPtr();
+    return PointerAbstractValue::top();
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &, const llvm::Value *,
+                         const symabs_ai::HeapRegionOracle *) {
+    return Interval::top();
+  }
 };
 
 template <> struct NativeQueryTraits<ExplicitValueDomain> {
@@ -416,6 +601,23 @@ template <> struct NativeQueryTraits<ExplicitValueDomain> {
       return Interval::bottom();
     if (const auto c = ExplicitValueDomain::queryConstant(s, v))
       return Interval::point(*c);
+    return Interval::top();
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return PointerAbstractValue::bottom();
+    const Interval iv = queryInterval(s, v);
+    if (iv.isPoint() && iv.lo && *iv.lo == 0 && v &&
+        v->getType()->isPointerTy() &&
+        v->getType()->getPointerAddressSpace() == 0)
+      return PointerAbstractValue::nullPtr();
+    return PointerAbstractValue::top();
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &, const llvm::Value *,
+                         const symabs_ai::HeapRegionOracle *) {
     return Interval::top();
   }
 };
@@ -436,6 +638,38 @@ struct CombinedQuery {
     return iv;
   }
 
+  static PointerAbstractValue
+  queryPointer(const ProductState &state, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    if (state.second.isBottom())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue pv =
+        NativeQueryTraits<BaseDomainT>::queryPointer(state.first, v, oracle);
+    if (pv.isBottom())
+      return PointerAbstractValue::bottom();
+    const NonZeroFact nzf = NonZeroDomain::queryFact(state.second, v);
+    if (nzf == NonZeroFact::Zero) {
+      if (pv.isDefinitelyNonNull())
+        return PointerAbstractValue::bottom();
+      return PointerAbstractValue::nullPtr();
+    }
+    if (nzf == NonZeroFact::NonZero) {
+      if (pv.isDefinitelyNull())
+        return PointerAbstractValue::bottom();
+      pv.mayBeNull = false;
+    }
+    return pv;
+  }
+
+  static Interval
+  queryPtrRemainingBytes(const ProductState &state, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (state.second.isBottom())
+      return Interval::bottom();
+    return NativeQueryTraits<BaseDomainT>::queryPtrRemainingBytes(state.first, v,
+                                                                  oracle);
+  }
+
   static NonZeroFact queryZeroFact(const ProductState &state,
                                    const llvm::Value *v) {
     const NonZeroFact nzf = NonZeroDomain::queryFact(state.second, v);
@@ -449,6 +683,14 @@ struct CombinedQuery {
       return NonZeroFact::Zero;
     if (!iv.containsZero() && (iv.lo || iv.hi))
       return NonZeroFact::NonZero;
+    if (v && v->getType()->isPointerTy()) {
+      const PointerAbstractValue pv =
+          NativeQueryTraits<BaseDomainT>::queryPointer(state.first, v, nullptr);
+      if (pv.isDefinitelyNull())
+        return NonZeroFact::Zero;
+      if (pv.isDefinitelyNonNull())
+        return NonZeroFact::NonZero;
+    }
     return NonZeroFact::Top;
   }
 
@@ -651,9 +893,13 @@ resolveStaticTargetInterval(const typename CombinedQuery<BaseDomainT>::ProductSt
       if (callee->isDeclaration()) {
         llvm::StringRef cname = callee->getName();
         const llvm::Value *szVal = nullptr;
-        if (cname == "malloc" && CB->arg_size() >= 1)
+        if ((cname == "malloc" || cname == "xmalloc" || cname == "xzalloc") &&
+            CB->arg_size() >= 1)
           szVal = CB->getArgOperand(0);
-        else if (cname == "aligned_alloc" && CB->arg_size() >= 2)
+        else if ((cname == "aligned_alloc" || cname == "memalign" ||
+                  cname == "realloc" || cname == "xrealloc" ||
+                  cname == "reallocf") &&
+                 CB->arg_size() >= 2)
           szVal = CB->getArgOperand(1);
         auto nonNegBoundsForValue = [&](const llvm::Value *v)
             -> std::optional<Bounds128> {
@@ -683,13 +929,25 @@ resolveStaticTargetInterval(const typename CombinedQuery<BaseDomainT>::ProductSt
             target.objSizeBytes = *b;
             return target;
           }
-        } else if (cname == "calloc" && CB->arg_size() >= 2) {
+        } else if ((cname == "calloc" || cname == "xcalloc") &&
+                   CB->arg_size() >= 2) {
           if (const auto *CI1 =
                   llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(1))) {
             if (CI1->getBitWidth() <= 64 && CI1->getZExtValue() <= 65536) {
               if (auto b0 = nonNegBoundsForValue(CB->getArgOperand(0))) {
                 target.hasExactSize = true;
                 target.objSizeBytes = b0->mulNonNegConst(CI1->getZExtValue());
+                return target;
+              }
+            }
+          }
+        } else if (cname == "reallocarray" && CB->arg_size() >= 3) {
+          if (const auto *CI2 =
+                  llvm::dyn_cast<llvm::ConstantInt>(CB->getArgOperand(2))) {
+            if (CI2->getBitWidth() <= 64 && CI2->getZExtValue() <= 65536) {
+              if (auto b1 = nonNegBoundsForValue(CB->getArgOperand(1))) {
+                target.hasExactSize = true;
+                target.objSizeBytes = b1->mulNonNegConst(CI2->getZExtValue());
                 return target;
               }
             }
@@ -710,33 +968,58 @@ bool isAliasAnalysisEnabled(llvm::StringRef spec) {
 
 void seedBaseEntryGlobals(
     IntervalState &st,
-    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
   for (const auto &eg : inits) {
     if (!eg.isPointer &&
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
           eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key, IntervalDomain::queryPointer(st, eg.value.ptrTarget, oracle));
+      }
     }
   }
 }
 
 void seedBaseEntryGlobals(
     OctagonState &st,
-    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
   for (const auto &eg : inits) {
     if (!eg.isPointer &&
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
           eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key, OctagonDomain::queryPointer(st, eg.value.ptrTarget, oracle));
+      }
     }
   }
 }
 
 void seedBaseEntryGlobals(
     ExplicitValueState &st,
-    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *) {
   for (const auto &eg : inits) {
     if (!eg.isPointer &&
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
@@ -749,7 +1032,8 @@ void seedBaseEntryGlobals(
 
 void seedBaseEntryGlobals(
     EqState &st,
-    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *) {
   for (const auto &eg : inits) {
     if (!eg.isPointer &&
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
@@ -770,6 +1054,80 @@ void seedBaseEntryGlobals(
       }
     }
   }
+}
+
+void seedBaseEntryGlobals(
+    WrappedIntervalState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key,
+            WrappedIntervalDomain::queryPointer(st, eg.value.ptrTarget, oracle));
+      }
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    CongruenceState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Congruence::constant(eg.value.intVal.getSExtValue()));
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    GaugeState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key, GaugeDomain::queryPointer(st, eg.value.ptrTarget, oracle));
+      }
+    }
+  }
+}
+
+template <typename NumStateT>
+void seedBaseEntryGlobals(
+    std::pair<NumStateT, CongruenceState> &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  seedBaseEntryGlobals(st.first, inits, oracle);
+  seedBaseEntryGlobals(st.second, inits, oracle);
 }
 
 void seedNonZeroEntryGlobals(
@@ -802,7 +1160,8 @@ void checkBlockNative(
     ICallSummarizer<typename CombinedQuery<BaseDomainT>::ProductState> *callSum,
     bool interprocedural, PropertyCheckReport &report,
     bool blockMustReachable = false,
-    const symabs_ai::HeapRegionOracle *oracle = nullptr) {
+    const symabs_ai::HeapRegionOracle *oracle = nullptr,
+    const symabs_ai::MemorySafetyState *memoryState = nullptr) {
   using BaseState = typename BaseDomainT::State;
   using ProductState = std::pair<BaseState, NonZeroState>;
 
@@ -819,6 +1178,15 @@ void checkBlockNative(
       wantsProp(properties, PropertyKind::SignedIntOverflow);
   const bool wantNull = wantsProp(properties, PropertyKind::NullDereference);
   const bool wantBof = wantsProp(properties, PropertyKind::BufferOverflow);
+  const bool wantUaf = wantsProp(properties, PropertyKind::UseAfterFree);
+  const bool wantDoubleFree = wantsProp(properties, PropertyKind::DoubleFree);
+  const bool wantUninit = wantsProp(properties, PropertyKind::UninitializedRead);
+  const bool wantAlign = wantsProp(properties, PropertyKind::PointerAlignment);
+  const bool wantPtrCompare = wantsProp(properties, PropertyKind::PointerCompare);
+  const bool wantUnsignedOverflow =
+      wantsProp(properties, PropertyKind::UnsignedIntOverflow);
+  symabs_ai::MemorySafetyState currentMemory =
+      memoryState ? *memoryState : symabs_ai::MemorySafetyState(false);
 
   auto emitRemainingUnreachable = [&](llvm::BasicBlock::iterator startIt) {
     for (auto it = startIt, end = bb->end(); it != end; ++it) {
@@ -866,6 +1234,53 @@ void checkBlockNative(
           }
         }
       }
+      if (wantUnsignedOverflow) {
+        if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          const unsigned op = BO->getOpcode();
+          if (op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
+              op == llvm::Instruction::Mul)
+            report.addFinding({PropertyKind::UnsignedIntOverflow,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               I.getOpcodeName()});
+        }
+      }
+      if (wantPtrCompare) {
+        if (const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+          if (IC->getOperand(0)->getType()->isPointerTy() && IC->isRelational())
+            report.addFinding({PropertyKind::PointerCompare,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "ordered pointer comparison"});
+        } else if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          if (BO->getOpcode() == llvm::Instruction::Sub &&
+              llvm::isa<llvm::PtrToIntInst>(BO->getOperand(0)) &&
+              llvm::isa<llvm::PtrToIntInst>(BO->getOperand(1)))
+            report.addFinding({PropertyKind::PointerCompare,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "pointer subtraction"});
+        }
+      }
+      if (wantUaf || wantUninit || wantAlign) {
+        const bool memorySite = llvm::isa<llvm::LoadInst>(&I) ||
+                                llvm::isa<llvm::StoreInst>(&I) ||
+                                llvm::isa<llvm::AtomicRMWInst>(&I) ||
+                                llvm::isa<llvm::AtomicCmpXchgInst>(&I) ||
+                                llvm::isa<llvm::AllocaInst>(&I) ||
+                                llvm::isa<llvm::AnyMemIntrinsic>(&I);
+        if (memorySite) {
+          if (wantUaf)
+            report.addFinding({PropertyKind::UseAfterFree,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "memory access"});
+          if (wantUninit)
+            report.addFinding({PropertyKind::UninitializedRead,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "memory access"});
+          if (wantAlign)
+            report.addFinding({PropertyKind::PointerAlignment,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "memory access"});
+        }
+      }
       auto emitMem = [&](const char *role) {
         if (wantNull)
           report.addFinding({PropertyKind::NullDereference,
@@ -905,7 +1320,41 @@ void checkBlockNative(
           emitMem("str-arg1");
           break;
         case symabs_ai::LibcMemoryOpKind::Strlen:
+        case symabs_ai::LibcMemoryOpKind::Strnlen:
           emitMem("strlen");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Strchr:
+          emitMem("strchr");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Memchr:
+          emitMem("memchr");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Strstr:
+          emitMem("strstr-haystack");
+          emitMem("strstr-needle");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Fgets:
+          emitMem("fgets-buf");
+          if (wantNull)
+            report.addFinding({PropertyKind::NullDereference,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "fgets-stream"});
+          break;
+        case symabs_ai::LibcMemoryOpKind::Fread:
+          emitMem("fread-buf");
+          if (wantNull)
+            report.addFinding({PropertyKind::NullDereference,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "fread-stream"});
+          break;
+        case symabs_ai::LibcMemoryOpKind::ReadFd:
+          emitMem("read-buf");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Snprintf:
+          emitMem("snprintf-dst");
+          break;
+        case symabs_ai::LibcMemoryOpKind::Atoi:
+          emitMem("atoi");
           break;
         case symabs_ai::LibcMemoryOpKind::Free:
           if (wantBof)
@@ -913,7 +1362,15 @@ void checkBlockNative(
                                PropertyVerdict::Unreachable, &F, bb, &I,
                                "free"});
           break;
+        case symabs_ai::LibcMemoryOpKind::Realloc:
+          break;
         case symabs_ai::LibcMemoryOpKind::None:
+          if (wantNull && !CB->isInlineAsm() && CB->getCalledOperand() &&
+              !getDirectCalledFunction(*CB)) {
+            report.addFinding({PropertyKind::NullDereference,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "indirect-call"});
+          }
           break;
         }
       }
@@ -938,12 +1395,78 @@ void checkBlockNative(
                        std::move(detail)});
   };
 
+  auto memoryLifetimeVerdict = [&](const llvm::Instruction &I,
+                                   const llvm::Value *ptr) {
+    const auto life = currentMemory.queryPointerLifetime(F, &I, ptr, oracle);
+    if (life == symabs_ai::RegionLifetime::Freed ||
+        life == symabs_ai::RegionLifetime::DeadStack)
+      return PropertyVerdict::Error;
+    if (life == symabs_ai::RegionLifetime::MayInvalid ||
+        life == symabs_ai::RegionLifetime::Unknown)
+      return PropertyVerdict::Warning;
+    return PropertyVerdict::Safe;
+  };
+  auto memoryInitVerdict = [&](const llvm::Instruction &I,
+                               const llvm::Value *ptr, uint64_t bytes,
+                               llvm::Type *ty) {
+    const auto init = currentMemory.queryPointerInit(
+        F, &I, ptr, bytes, ty, oracle, DL);
+    if (init == symabs_ai::InitState::MustUninit)
+      return PropertyVerdict::Error;
+    if (init == symabs_ai::InitState::MayUninit ||
+        init == symabs_ai::InitState::Unknown)
+      return PropertyVerdict::Warning;
+    return PropertyVerdict::Safe;
+  };
+  auto nativePointerRoot = [&](const llvm::Value *ptr) {
+    const llvm::Value *curPtr = ptr;
+    std::unordered_set<const llvm::Value *> seen;
+    while (curPtr && seen.insert(curPtr).second) {
+      if (const auto *BC = llvm::dyn_cast<llvm::BitCastOperator>(curPtr)) {
+        curPtr = BC->getOperand(0);
+        continue;
+      }
+      if (const auto *ASC = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(curPtr)) {
+        curPtr = ASC->getOperand(0);
+        continue;
+      }
+      if (const auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(curPtr)) {
+        curPtr = GEP->getPointerOperand();
+        continue;
+      }
+      return curPtr;
+    }
+    return static_cast<const llvm::Value *>(nullptr);
+  };
+  auto nativeSameBacking = [&](const llvm::Value *a, const llvm::Value *b)
+      -> std::optional<bool> {
+    const llvm::Value *ra = nativePointerRoot(a);
+    const llvm::Value *rb = nativePointerRoot(b);
+    if (!ra || !rb)
+      return std::nullopt;
+    if (ra == rb)
+      return true;
+    const bool knownA = llvm::isa<llvm::AllocaInst>(ra) ||
+                        llvm::isa<llvm::GlobalValue>(ra) ||
+                        llvm::isa<llvm::CallBase>(ra);
+    const bool knownB = llvm::isa<llvm::AllocaInst>(rb) ||
+                        llvm::isa<llvm::GlobalValue>(rb) ||
+                        llvm::isa<llvm::CallBase>(rb);
+    return knownA && knownB ? std::optional<bool>(false) : std::nullopt;
+  };
+  auto memoryRecord = [&](PropertyKind kind, PropertyVerdict verdict,
+                          const llvm::Instruction &I, llvm::StringRef role) {
+    recordFinding(kind, verdict, I, role.str());
+  };
+
   auto isPointerDerivedFromNull = [&](const llvm::Value *ptr) -> bool {
     const llvm::Value *p = ptr;
     std::unordered_set<const llvm::Value *> seen;
     while (p && seen.insert(p).second) {
       if (CombinedQuery<BaseDomainT>::queryZeroFact(cur, p) ==
-          NonZeroFact::Zero) {
+              NonZeroFact::Zero ||
+          CombinedQuery<BaseDomainT>::queryPointer(cur, p, oracle)
+              .isDefinitelyNull()) {
         return true;
       }
       if (const auto *BC = llvm::dyn_cast<llvm::BitCastOperator>(p)) {
@@ -993,9 +1516,12 @@ void checkBlockNative(
                     role);
       return;
     }
+    const PointerAbstractValue pv =
+        CombinedQuery<BaseDomainT>::queryPointer(cur, ptr, oracle);
     if (hasGuaranteedNonNullBase(ptr) ||
         CombinedQuery<BaseDomainT>::queryZeroFact(cur, ptr) ==
-            NonZeroFact::NonZero) {
+            NonZeroFact::NonZero ||
+        pv.isDefinitelyNonNull()) {
       report.addFinding({PropertyKind::NullDereference, PropertyVerdict::Safe,
                          &F, bb, &I, role});
       return;
@@ -1059,11 +1585,42 @@ void checkBlockNative(
     }
 
     auto targetOpt = resolveStaticTargetInterval<BaseDomainT>(cur, ptr, DL);
+    const PointerAbstractValue ptrPv =
+        CombinedQuery<BaseDomainT>::queryPointer(cur, ptr, oracle);
+    const Interval ptrRem =
+        CombinedQuery<BaseDomainT>::queryPtrRemainingBytes(cur, ptr, oracle);
+    const bool nonEmptyAccess = !accessBytes.lo || *accessBytes.lo > 0;
+    auto tryPointerDomainBounds = [&]() -> std::optional<PropertyVerdict> {
+      if (ptrPv.isBottom() || ptrPv.isDefinitelyNull())
+        return std::nullopt;
+      if (ptrPv.offset.lo && *ptrPv.offset.lo >= 0 && !ptrRem.isBottom() &&
+          ptrRem.lo && accessBytes.hi &&
+          *accessBytes.hi <= static_cast<__int128>(*ptrRem.lo)) {
+        return PropertyVerdict::Safe;
+      }
+      if (nonEmptyAccess && (!ptrPv.regionIds.empty() || !ptrPv.mayBeNull) &&
+          ((ptrPv.offset.hi && *ptrPv.offset.hi < 0) ||
+           (!ptrRem.isBottom() && ptrRem.hi && accessBytes.lo &&
+            static_cast<__int128>(*ptrRem.hi) < *accessBytes.lo))) {
+        return PropertyVerdict::Error;
+      }
+      return std::nullopt;
+    };
+
     if (!targetOpt) {
+      if (auto domVerdict = tryPointerDomainBounds()) {
+        if (*domVerdict == PropertyVerdict::Error) {
+          recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error, I,
+                        role);
+        } else {
+          report.addFinding({PropertyKind::BufferOverflow, *domVerdict, &F, bb,
+                             &I, std::string(role) + " (ptr-domain bounds)"});
+        }
+        return;
+      }
       if (oracle) {
         const symabs_ai::PointerObjectFacts facts =
             oracle->getPointerObjectFacts(F, ptr);
-        const bool nonEmptyAccess = !accessBytes.lo || *accessBytes.lo > 0;
         const Bounds128 &accessEnd = accessBytes;
         if (facts.exactRemainingBytes.has_value()) {
           const __int128 rem =
@@ -1103,7 +1660,6 @@ void checkBlockNative(
     }
 
     const Bounds128 &off = targetOpt->offsetBytes;
-    const bool nonEmptyAccess = !accessBytes.lo || *accessBytes.lo > 0;
     const Bounds128 accessEnd = off.add(accessBytes);
 
     if (targetOpt->hasExactSize) {
@@ -1121,6 +1677,16 @@ void checkBlockNative(
                       role);
         return;
       }
+      if (auto domVerdict = tryPointerDomainBounds()) {
+        if (*domVerdict == PropertyVerdict::Error) {
+          recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error, I,
+                        role);
+        } else {
+          report.addFinding({PropertyKind::BufferOverflow, *domVerdict, &F, bb,
+                             &I, std::string(role) + " (ptr-domain bounds)"});
+        }
+        return;
+      }
       report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
                          &F, bb, &I, role});
       return;
@@ -1133,11 +1699,31 @@ void checkBlockNative(
                            &F, bb, &I, role});
         return;
       }
+      if (auto domVerdict = tryPointerDomainBounds()) {
+        if (*domVerdict == PropertyVerdict::Error) {
+          recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error, I,
+                        role);
+        } else {
+          report.addFinding({PropertyKind::BufferOverflow, *domVerdict, &F, bb,
+                             &I, std::string(role) + " (ptr-domain bounds)"});
+        }
+        return;
+      }
       report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
                          &F, bb, &I, role});
       return;
     }
 
+    if (auto domVerdict = tryPointerDomainBounds()) {
+      if (*domVerdict == PropertyVerdict::Error) {
+        recordFinding(PropertyKind::BufferOverflow, PropertyVerdict::Error, I,
+                      role);
+      } else {
+        report.addFinding({PropertyKind::BufferOverflow, *domVerdict, &F, bb,
+                           &I, std::string(role) + " (ptr-domain bounds)"});
+      }
+      return;
+    }
     report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
                        &F, bb, &I, role});
   };
@@ -1341,6 +1927,59 @@ void checkBlockNative(
       }
     }
 
+    if (wantUnsignedOverflow) {
+      if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        const unsigned op = BO->getOpcode();
+        if (op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
+            op == llvm::Instruction::Mul) {
+          PropertyVerdict v = PropertyVerdict::Warning;
+          if (BO->getType()->isIntegerTy() &&
+              BO->getType()->getIntegerBitWidth() <= 64) {
+            const unsigned bw = BO->getType()->getIntegerBitWidth();
+            const __int128 maxU = (static_cast<__int128>(1) << bw) - 1;
+            auto unsignedInterval = [&](const llvm::Value *val) {
+              Interval iv = CombinedQuery<BaseDomainT>::queryInterval(cur, val);
+              // Native Interval is signed. A negative endpoint may denote a
+              // high unsigned bit-pattern, so it cannot be clamped to zero
+              // without a wrapped-domain fact.
+              if ((iv.lo && *iv.lo < 0) || (iv.hi && *iv.hi < 0))
+                return Bounds128{};
+              Bounds128 b = Bounds128::fromInterval(iv);
+              if (b.hi && *b.hi > maxU)
+                b.hi = maxU;
+              return b;
+            };
+            const Bounds128 L = unsignedInterval(BO->getOperand(0));
+            const Bounds128 R = unsignedInterval(BO->getOperand(1));
+            if (L.lo && L.hi && R.lo && R.hi) {
+              if (op == llvm::Instruction::Add) {
+                const __int128 lo = *L.lo + *R.lo;
+                const __int128 hi = *L.hi + *R.hi;
+                if (hi <= maxU)
+                  v = PropertyVerdict::Safe;
+                else if (lo > maxU)
+                  v = PropertyVerdict::Error;
+              } else if (op == llvm::Instruction::Sub) {
+                if (*L.lo >= *R.hi)
+                  v = PropertyVerdict::Safe;
+                else if (*L.hi < *R.lo)
+                  v = PropertyVerdict::Error;
+              } else {
+                const __int128 lo = *L.lo * *R.lo;
+                const __int128 hi = *L.hi * *R.hi;
+                if (hi <= maxU)
+                  v = PropertyVerdict::Safe;
+                else if (lo > maxU)
+                  v = PropertyVerdict::Error;
+              }
+            }
+          }
+          recordFinding(PropertyKind::UnsignedIntOverflow, v, I,
+                        I.getOpcodeName());
+        }
+      }
+    }
+
     // 5 & 6. NullDereference & BufferOverflow
     auto resolveTypeStoreBytes = [&](llvm::Type *ty,
                                      uint64_t &outBytes) -> bool {
@@ -1408,6 +2047,10 @@ void checkBlockNative(
           checkDerefBounds(I, MT->getRawSource(), 0, len, "mem-src");
       }
     } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      if (!CB->isInlineAsm() && CB->getCalledOperand() &&
+          !getDirectCalledFunction(*CB)) {
+        checkDerefNull(I, CB->getCalledOperand(), "indirect-call", nullptr);
+      }
       const auto libKind = symabs_ai::classifyLibcMemoryOp(*CB);
       auto checkUnboundedCStringPtr = [&](const llvm::Value *ptr,
                                           const char *role) {
@@ -1523,6 +2166,136 @@ void checkBlockNative(
         }
         break;
       }
+      case symabs_ai::LibcMemoryOpKind::Strnlen: {
+        const llvm::Value *s = CB->getArgOperand(0);
+        const llvm::Value *maxlen = CB->getArgOperand(1);
+        checkDerefNull(I, s, "strnlen", maxlen);
+        if (wantBof) {
+          if (auto sBytes = symabs_ai::getConstantCStringBytes(s)) {
+            if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(maxlen);
+                CI && CI->getBitWidth() <= 64) {
+              checkDerefBounds(
+                  I, s, std::min<uint64_t>(*sBytes, CI->getZExtValue()),
+                  nullptr, "strnlen");
+            } else {
+              checkDerefBounds(I, s, *sBytes, nullptr, "strnlen");
+            }
+          } else {
+            checkUnboundedCStringPtr(s, "strnlen");
+          }
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strchr: {
+        const llvm::Value *s = CB->getArgOperand(0);
+        checkDerefNull(I, s, "strchr", nullptr);
+        if (wantBof) {
+          if (auto sBytes = symabs_ai::getConstantCStringBytes(s))
+            checkDerefBounds(I, s, *sBytes, nullptr, "strchr");
+          else
+            checkUnboundedCStringPtr(s, "strchr");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Memchr: {
+        const llvm::Value *s = CB->getArgOperand(0);
+        const llvm::Value *len = CB->getArgOperand(2);
+        checkDerefNull(I, s, "memchr", len);
+        if (wantBof)
+          checkDerefBounds(I, s, 0, len, "memchr");
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Strstr: {
+        const llvm::Value *h = CB->getArgOperand(0);
+        const llvm::Value *n = CB->getArgOperand(1);
+        checkDerefNull(I, h, "strstr-haystack", nullptr);
+        checkDerefNull(I, n, "strstr-needle", nullptr);
+        if (wantBof) {
+          if (auto hb = symabs_ai::getConstantCStringBytes(h))
+            checkDerefBounds(I, h, *hb, nullptr, "strstr-haystack");
+          else
+            checkUnboundedCStringPtr(h, "strstr-haystack");
+          if (auto nb = symabs_ai::getConstantCStringBytes(n))
+            checkDerefBounds(I, n, *nb, nullptr, "strstr-needle");
+          else
+            checkUnboundedCStringPtr(n, "strstr-needle");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Fgets: {
+        const llvm::Value *buf = CB->getArgOperand(0);
+        const llvm::Value *sz = CB->getArgOperand(1);
+        const llvm::Value *stream = CB->getArgOperand(2);
+        checkDerefNull(I, buf, "fgets-buf", sz);
+        checkDerefNull(I, stream, "fgets-stream", nullptr);
+        if (wantBof)
+          checkDerefBounds(I, buf, 0, sz, "fgets-buf");
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Fread: {
+        const llvm::Value *buf = CB->getArgOperand(0);
+        const llvm::Value *es = CB->getArgOperand(1);
+        const llvm::Value *nm = CB->getArgOperand(2);
+        const llvm::Value *stream = CB->getArgOperand(3);
+        const llvm::Value *nonNullLen = nullptr;
+        if (const auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(es);
+            C1 && C1->isZero())
+          nonNullLen = es;
+        else if (const auto *C2 = llvm::dyn_cast<llvm::ConstantInt>(nm);
+                 C2 && C2->isZero())
+          nonNullLen = nm;
+        checkDerefNull(I, buf, "fread-buf", nonNullLen);
+        checkDerefNull(I, stream, "fread-stream", nullptr);
+        if (wantBof) {
+          if (const auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(es);
+              C1 && C1->getBitWidth() <= 64 && C1->getZExtValue() == 1) {
+            checkDerefBounds(I, buf, 0, nm, "fread-buf");
+          } else if (const auto *C2 = llvm::dyn_cast<llvm::ConstantInt>(nm);
+                     C2 && C2->getBitWidth() <= 64 && C2->getZExtValue() == 1) {
+            checkDerefBounds(I, buf, 0, es, "fread-buf");
+          } else if (const auto *C1b = llvm::dyn_cast<llvm::ConstantInt>(es),
+                     *C2b = llvm::dyn_cast<llvm::ConstantInt>(nm);
+                     C1b && C2b && C1b->getBitWidth() <= 32 &&
+                     C2b->getBitWidth() <= 32) {
+            checkDerefBounds(I, buf, C1b->getZExtValue() * C2b->getZExtValue(),
+                             nullptr, "fread-buf");
+          } else {
+            report.addFinding({PropertyKind::BufferOverflow,
+                               PropertyVerdict::Warning, &F, bb, &I,
+                               "fread-buf (symbolic element*count)"});
+          }
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::ReadFd: {
+        const llvm::Value *buf = CB->getArgOperand(1);
+        const llvm::Value *cnt = CB->getArgOperand(2);
+        checkDerefNull(I, buf, "read-buf", cnt);
+        if (wantBof)
+          checkDerefBounds(I, buf, 0, cnt, "read-buf");
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Snprintf: {
+        const llvm::Value *dst = CB->getArgOperand(0);
+        const llvm::Value *sz = CB->getArgOperand(1);
+        checkDerefNull(I, dst, "snprintf-dst", sz);
+        if (wantBof)
+          checkDerefBounds(I, dst, 0, sz, "snprintf-dst");
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Atoi: {
+        const llvm::Value *s = CB->getArgOperand(0);
+        checkDerefNull(I, s, "atoi", nullptr);
+        if (wantBof) {
+          if (auto sb = symabs_ai::getConstantCStringBytes(s))
+            checkDerefBounds(I, s, *sb, nullptr, "atoi");
+          else
+            checkUnboundedCStringPtr(s, "atoi");
+        }
+        break;
+      }
+      case symabs_ai::LibcMemoryOpKind::Realloc:
+        break;
       case symabs_ai::LibcMemoryOpKind::Strcmp: {
         const llvm::Value *s1 = CB->getArgOperand(0);
         const llvm::Value *s2 = CB->getArgOperand(1);
@@ -1631,6 +2404,192 @@ void checkBlockNative(
       }
     }
 
+    auto trackRead = [&](const llvm::Value *ptr, uint64_t bytes,
+                         llvm::Type *ty, llvm::StringRef role) {
+      if (!ptr)
+        return;
+      if (wantUaf)
+        memoryRecord(PropertyKind::UseAfterFree,
+                     memoryLifetimeVerdict(I, ptr), I, role);
+      if (wantUninit)
+        memoryRecord(PropertyKind::UninitializedRead,
+                     memoryInitVerdict(I, ptr, bytes, ty), I, role);
+    };
+    auto trackWrite = [&](const llvm::Value *ptr, llvm::StringRef role) {
+      if (wantUaf && ptr)
+        memoryRecord(PropertyKind::UseAfterFree,
+                     memoryLifetimeVerdict(I, ptr), I, role);
+    };
+    auto trackAlignment = [&](const llvm::Value *ptr, llvm::StringRef role) {
+      if (!wantAlign || !ptr)
+        return;
+      llvm::Type *ty = nullptr;
+      llvm::MaybeAlign requested;
+      if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        ty = LI->getType();
+        requested = LI->getAlign();
+      } else if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        ty = SI->getValueOperand()->getType();
+        requested = SI->getAlign();
+      } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+        ty = AI->getAllocatedType();
+        requested = AI->getAlign();
+      }
+      if (!ty || !ty->isSized()) {
+        memoryRecord(PropertyKind::PointerAlignment, PropertyVerdict::Warning,
+                     I, role);
+        return;
+      }
+      const uint64_t req = requested ? requested->value()
+                                    : DL.getABITypeAlign(ty).value();
+      const llvm::Value *root = nativePointerRoot(ptr);
+      bool known = false;
+      bool aligned = false;
+      if (const auto *AI = llvm::dyn_cast_or_null<llvm::AllocaInst>(root)) {
+        const uint64_t base = AI->getAlign().value();
+        aligned = base % std::max<uint64_t>(1, req) == 0;
+        known = true;
+      } else if (const auto *GV = llvm::dyn_cast_or_null<llvm::GlobalVariable>(root)) {
+        const llvm::MaybeAlign ga = GV->getAlign();
+        const uint64_t base = ga ? ga->value() : DL.getPreferredAlign(GV).value();
+        aligned = base % std::max<uint64_t>(1, req) == 0;
+        known = true;
+      }
+      memoryRecord(PropertyKind::PointerAlignment,
+                   req <= 1 ? PropertyVerdict::Safe
+                            : (known ? (aligned ? PropertyVerdict::Safe
+                                                : PropertyVerdict::Error)
+                                     : PropertyVerdict::Warning),
+                   I, role);
+    };
+
+    if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+      const uint64_t bytes = LI->getType()->isSized()
+                                 ? DL.getTypeStoreSize(LI->getType()).getFixedSize()
+                                 : 0;
+      trackRead(LI->getPointerOperand(), bytes, LI->getType(), "load");
+      trackAlignment(LI->getPointerOperand(), "load");
+    } else if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+      trackWrite(SI->getPointerOperand(), "store");
+      trackAlignment(SI->getPointerOperand(), "store");
+    } else if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      const uint64_t bytes = RMW->getValOperand()->getType()->isSized()
+                                 ? DL.getTypeStoreSize(RMW->getValOperand()->getType()).getFixedSize()
+                                 : 0;
+      trackRead(RMW->getPointerOperand(), bytes,
+                RMW->getValOperand()->getType(), "atomicrmw");
+      trackAlignment(RMW->getPointerOperand(), "atomicrmw");
+    } else if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      const uint64_t bytes = CX->getCompareOperand()->getType()->isSized()
+                                 ? DL.getTypeStoreSize(CX->getCompareOperand()->getType()).getFixedSize()
+                                 : 0;
+      trackRead(CX->getPointerOperand(), bytes,
+                CX->getCompareOperand()->getType(), "cmpxchg");
+      trackAlignment(CX->getPointerOperand(), "cmpxchg");
+    } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+      trackAlignment(AI, "alloca");
+    } else if (const auto *MI = llvm::dyn_cast<llvm::AnyMemIntrinsic>(&I)) {
+      if (const auto *MT = llvm::dyn_cast<llvm::MemTransferInst>(MI)) {
+        uint64_t bytes = 0;
+        if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(MT->getLength()))
+          bytes = CI->getLimitedValue();
+        trackRead(MT->getRawSource(), bytes, nullptr, "mem-src");
+      }
+      trackWrite(MI->getRawDest(), "mem-dest");
+    } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      const auto kind = symabs_ai::classifyLibcMemoryOp(*CB);
+      auto readArg = [&](unsigned idx, llvm::StringRef role) {
+        if (idx < CB->arg_size())
+          trackRead(CB->getArgOperand(idx), 0, nullptr, role);
+      };
+      auto writeArg = [&](unsigned idx, llvm::StringRef role) {
+        if (idx < CB->arg_size())
+          trackWrite(CB->getArgOperand(idx), role);
+      };
+      switch (kind) {
+      case symabs_ai::LibcMemoryOpKind::MemcpyLike:
+        readArg(1, "memcpy-src");
+        writeArg(0, "memcpy-dest");
+        break;
+      case symabs_ai::LibcMemoryOpKind::Memset:
+        writeArg(0, "memset-dest");
+        break;
+      case symabs_ai::LibcMemoryOpKind::Strcpy:
+      case symabs_ai::LibcMemoryOpKind::Strncpy:
+      case symabs_ai::LibcMemoryOpKind::Strcat:
+      case symabs_ai::LibcMemoryOpKind::Strncat:
+      case symabs_ai::LibcMemoryOpKind::Strcmp:
+      case symabs_ai::LibcMemoryOpKind::Strncmp:
+        readArg(0, "str-arg0");
+        readArg(1, "str-arg1");
+        if (kind == symabs_ai::LibcMemoryOpKind::Strcpy ||
+            kind == symabs_ai::LibcMemoryOpKind::Strncpy ||
+            kind == symabs_ai::LibcMemoryOpKind::Strcat ||
+            kind == symabs_ai::LibcMemoryOpKind::Strncat)
+          writeArg(0, "str-dest");
+        break;
+      case symabs_ai::LibcMemoryOpKind::Strlen:
+      case symabs_ai::LibcMemoryOpKind::Strnlen:
+      case symabs_ai::LibcMemoryOpKind::Strchr:
+      case symabs_ai::LibcMemoryOpKind::Memchr:
+      case symabs_ai::LibcMemoryOpKind::Strstr:
+      case symabs_ai::LibcMemoryOpKind::Atoi:
+        readArg(0, "string-arg");
+        if (kind == symabs_ai::LibcMemoryOpKind::Strstr)
+          readArg(1, "string-needle");
+        break;
+      case symabs_ai::LibcMemoryOpKind::Fgets:
+      case symabs_ai::LibcMemoryOpKind::Fread:
+      case symabs_ai::LibcMemoryOpKind::ReadFd:
+      case symabs_ai::LibcMemoryOpKind::Snprintf:
+        writeArg(0, "call-dest");
+        break;
+      case symabs_ai::LibcMemoryOpKind::Free:
+        if (wantDoubleFree && CB->arg_size() > 0) {
+          const auto life = currentMemory.queryPointerLifetime(
+              F, &I, CB->getArgOperand(0), oracle);
+          memoryRecord(PropertyKind::DoubleFree,
+                       life == symabs_ai::RegionLifetime::Freed ||
+                               life == symabs_ai::RegionLifetime::DeadStack
+                           ? PropertyVerdict::Error
+                           : (life == symabs_ai::RegionLifetime::MayInvalid ||
+                                      life == symabs_ai::RegionLifetime::Unknown
+                                  ? PropertyVerdict::Warning
+                                  : PropertyVerdict::Safe),
+                       I, "free");
+        }
+        break;
+      case symabs_ai::LibcMemoryOpKind::Realloc:
+      case symabs_ai::LibcMemoryOpKind::None:
+        break;
+      }
+    }
+
+    if (wantPtrCompare) {
+      if (const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        if (IC->getOperand(0)->getType()->isPointerTy() && IC->isRelational()) {
+          const auto same = nativeSameBacking(IC->getOperand(0), IC->getOperand(1));
+          memoryRecord(PropertyKind::PointerCompare,
+                       same ? (*same ? PropertyVerdict::Safe
+                                     : PropertyVerdict::Error)
+                            : PropertyVerdict::Warning,
+                       I, "ordered pointer comparison");
+        }
+      } else if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I);
+                 BO && BO->getOpcode() == llvm::Instruction::Sub) {
+        const auto *P0 = llvm::dyn_cast<llvm::PtrToIntInst>(BO->getOperand(0));
+        const auto *P1 = llvm::dyn_cast<llvm::PtrToIntInst>(BO->getOperand(1));
+        if (P0 && P1) {
+          const auto same = nativeSameBacking(P0->getPointerOperand(), P1->getPointerOperand());
+          memoryRecord(PropertyKind::PointerCompare,
+                       same ? (*same ? PropertyVerdict::Safe
+                                     : PropertyVerdict::Error)
+                            : PropertyVerdict::Warning,
+                       I, "pointer subtraction");
+        }
+      }
+    }
+
     if (forceRemainingUnreachable) {
       emitRemainingUnreachable(std::next(it));
       return;
@@ -1658,8 +2617,8 @@ void checkBlockNative(
             0, bb, bb, 0, 1, callee, CB);
         const ProductState stateAfterCall =
             compoundDomain.postCall(callT, cur);
-        const ProductState summary =
-            callSum->summarize(callee->getName().str(), stateAfterCall);
+        const ProductState summary = callSum->summarizeCall(
+            callT, callee->getName().str(), stateAfterCall);
         cur = compoundDomain.postReturn(callT, cur, summary);
       } else {
         const Transition stepT =
@@ -1675,6 +2634,8 @@ void checkBlockNative(
           Transition::makeEdge(0, bb, bb, 0, 1, &I, nextInst);
       cur = compoundDomain.post(stepT, cur);
     }
+    if (oracle)
+      currentMemory.applyInstruction(F, I, oracle, DL);
   }
 }
 
@@ -1684,7 +2645,8 @@ PropertyCheckReport runNativePropertyChecks(
     llvm::ArrayRef<const llvm::Function *> entryFunctions,
     const llvm::Function *filterFunction, const BaseDomainT &baseDom,
     llvm::ArrayRef<PropertyKind> properties, bool interprocedural,
-    const symabs_ai::HeapRegionOracle *oracle = nullptr) {
+    const symabs_ai::HeapRegionOracle *oracle = nullptr,
+    const SifaPropertyOptions *propOpts = nullptr) {
   using BaseState = typename BaseDomainT::State;
   using ProductState = std::pair<BaseState, NonZeroState>;
 
@@ -1709,6 +2671,25 @@ PropertyCheckReport runNativePropertyChecks(
   if (lois.empty())
     return report;
 
+  std::unordered_map<
+      const llvm::Function *,
+      std::map<const llvm::BasicBlock *, symabs_ai::MemorySafetyState>>
+      memoryStatesByFunction;
+  const bool needsMemoryTracker =
+      wantsProp(properties, PropertyKind::UseAfterFree) ||
+      wantsProp(properties, PropertyKind::DoubleFree) ||
+      wantsProp(properties, PropertyKind::UninitializedRead) ||
+      wantsProp(properties, PropertyKind::PointerAlignment) ||
+      wantsProp(properties, PropertyKind::PointerCompare);
+  if (oracle && needsMemoryTracker) {
+    for (const llvm::Function *tf : targetFuncs) {
+      if (tf && !tf->isDeclaration() && !tf->empty())
+        memoryStatesByFunction.emplace(
+            tf, symabs_ai::computeFunctionMemorySafetyStates(
+                    *tf, oracle, M.getDataLayout()));
+    }
+  }
+
   const std::unordered_set<const llvm::BasicBlock *> mustBlocks =
       interprocedural
           ? symabs_ai::computeMustReachableBlocks(entryFunctions)
@@ -1727,28 +2708,54 @@ PropertyCheckReport runNativePropertyChecks(
     auto inits =
         oracle->collectEntryGlobalInitializers(*entryFunctions.front());
     if (!inits.empty()) {
-      seedBaseEntryGlobals(entryInit.first, inits);
+      seedBaseEntryGlobals(entryInit.first, inits, oracle);
       seedNonZeroEntryGlobals(entryInit.second, inits);
     }
   }
 
+  const SifaEngineKind engine =
+      propOpts ? propOpts->engine : SifaEngineKind::Regex;
+  LoopFixpointOptions loopOpts;
+  CallSummarizerOptions callOpts;
+  if (propOpts) {
+    loopOpts.widenDelay = propOpts->loopWidenDelay;
+    loopOpts.enableNarrowing = propOpts->enableNarrowing;
+    loopOpts.narrowingIterations = propOpts->narrowingIterations;
+    callOpts.callStringDepth = propOpts->callStringDepth;
+    callOpts.maxCacheEntriesPerCallee = propOpts->maxCallCacheEntries;
+    callOpts.widenDelay = propOpts->loopWidenDelay;
+  }
+
   if (!interprocedural) {
     const llvm::Function &F = *entryFunctions.front();
+    if (!propOpts || propOpts->useLoopThresholds)
+      loopOpts.thresholds = collectLoopThresholds(F);
     std::vector<llvm::BasicBlock *> loiBlocks;
     loiBlocks.reserve(lois.size());
     for (const auto &loi : lois)
       loiBlocks.push_back(const_cast<llvm::BasicBlock *>(loi.second));
 
-    ProcedureResources res(stats, F, loiBlocks);
-    DagInterpreter<Transition, ProductState> ipr(stats, compoundDomain, fluid);
-    FixpointLoopSummarizer<Transition, ProductState> loopSum(
-        stats, compoundDomain, fluid, ipr);
-    ipr.setLoopSummarizer(loopSum);
-
     MapBasedStorage<const llvm::BasicBlock *, ProductState> storage;
     NoOpEnterCallRegistrar<ProductState> noop;
-    ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
-                           entryInit, storage, noop);
+    if (engine == SifaEngineKind::Wto) {
+      WtoInterpreter<ProductState> wtoIpr(stats, compoundDomain, fluid,
+                                          loopOpts);
+      std::unordered_set<const llvm::BasicBlock *> loiSet(loiBlocks.begin(),
+                                                          loiBlocks.end());
+      std::unordered_set<const llvm::Function *> emptyEnters;
+      wtoIpr.interpretProcedure(F, entryInit, loiSet, emptyEnters, storage,
+                                noop, nullptr);
+    } else {
+      ProcedureResources res(stats, F, loiBlocks);
+      DagInterpreter<Transition, ProductState> ipr(stats, compoundDomain,
+                                                   fluid);
+      FixpointLoopSummarizer<Transition, ProductState> loopSum(
+          stats, compoundDomain, fluid, ipr, nullptr, loopOpts);
+      ipr.setLoopSummarizer(loopSum);
+
+      ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
+                             entryInit, storage, noop);
+    }
     storage.addDefaultsAndGetMap(loiBlocks, compoundDomain.bottom());
 
     for (const auto &loi : lois) {
@@ -1756,9 +2763,17 @@ PropertyCheckReport runNativePropertyChecks(
       const ProductState st = (it != storage.getMap().end())
                                   ? it->second
                                   : compoundDomain.bottom();
+      const symabs_ai::MemorySafetyState *memoryState = nullptr;
+      auto msIt = memoryStatesByFunction.find(loi.first);
+      if (msIt != memoryStatesByFunction.end()) {
+        auto blockIt = msIt->second.find(loi.second);
+        if (blockIt != msIt->second.end())
+          memoryState = &blockIt->second;
+      }
       checkBlockNative(M, *loi.first, const_cast<llvm::BasicBlock *>(loi.second),
                        baseDom, nzDom, st, properties, /*callSum=*/nullptr,
-                       false, report, mustBlocks.count(loi.second) > 0, oracle);
+                       false, report, mustBlocks.count(loi.second) > 0, oracle,
+                       memoryState);
     }
     return report;
   }
@@ -1767,27 +2782,73 @@ PropertyCheckReport runNativePropertyChecks(
                                                   entryFunctions.end());
   for (const llvm::Function *indFn : reachableFns.indirectEntries)
     icfgEntries.push_back(indFn);
+  if (!propOpts || propOpts->useLoopThresholds) {
+    std::vector<int64_t> modThresholds;
+    for (const llvm::Function *tf : targetFuncs) {
+      if (!tf || tf->isDeclaration() || tf->empty())
+        continue;
+      auto ft = collectLoopThresholds(*tf, 32);
+      modThresholds.insert(modThresholds.end(), ft.begin(), ft.end());
+      if (modThresholds.size() > 256)
+        break;
+    }
+    std::sort(modThresholds.begin(), modThresholds.end());
+    modThresholds.erase(std::unique(modThresholds.begin(), modThresholds.end()),
+                        modThresholds.end());
+    if (modThresholds.size() > 64)
+      modThresholds.resize(64);
+    loopOpts.thresholds = std::move(modThresholds);
+  }
 
-  IcfgInterpreter<ProductState> icfg(M, icfgEntries, lois, stats,
-                                     compoundDomain, fluid, entryInit, oracle);
   MapBasedStorage<const llvm::BasicBlock *, ProductState> storage;
-  icfg.interpret(
-      storage,
-      [&](const ProcedureResourceCache &,
-          DagInterpreter<Transition, ProductState> &,
-          ICallSummarizer<ProductState> *callSum,
+  auto emitChecked =
+      [&](ICallSummarizer<ProductState> *callSum,
           const MapBasedStorage<const llvm::BasicBlock *, ProductState> &stMap) {
         for (const auto &loi : lois) {
           auto it = stMap.getMap().find(loi.second);
           const ProductState st = (it != stMap.getMap().end())
                                       ? it->second
                                       : compoundDomain.bottom();
+          const symabs_ai::MemorySafetyState *memoryState = nullptr;
+          auto msIt = memoryStatesByFunction.find(loi.first);
+          if (msIt != memoryStatesByFunction.end()) {
+            auto blockIt = msIt->second.find(loi.second);
+            if (blockIt != msIt->second.end())
+              memoryState = &blockIt->second;
+          }
           checkBlockNative(M, *loi.first,
                            const_cast<llvm::BasicBlock *>(loi.second), baseDom,
                            nzDom, st, properties, callSum, true, report,
-                           mustBlocks.count(loi.second) > 0, oracle);
+                           mustBlocks.count(loi.second) > 0, oracle,
+                           memoryState);
         }
-      });
+      };
+
+  if (engine == SifaEngineKind::Wto) {
+    WtoIcfgInterpreter<ProductState> icfg(
+        M, icfgEntries, lois, stats, compoundDomain, fluid, entryInit, oracle,
+        std::move(loopOpts), callOpts);
+    icfg.interpret(
+        storage,
+        [&](WtoInterpreter<ProductState> &,
+            ICallSummarizer<ProductState> *callSum,
+            const MapBasedStorage<const llvm::BasicBlock *, ProductState> &stMap) {
+          emitChecked(callSum, stMap);
+        });
+  } else {
+    IcfgInterpreter<ProductState> icfg(M, icfgEntries, lois, stats,
+                                       compoundDomain, fluid, entryInit, oracle);
+    icfg.setLoopFixpointOptions(std::move(loopOpts));
+    icfg.setCallSummarizerOptions(callOpts);
+    icfg.interpret(
+        storage,
+        [&](const ProcedureResourceCache &,
+            DagInterpreter<Transition, ProductState> &,
+            ICallSummarizer<ProductState> *callSum,
+            const MapBasedStorage<const llvm::BasicBlock *, ProductState> &stMap) {
+          emitChecked(callSum, stMap);
+        });
+  }
   return report;
 }
 
@@ -2298,7 +3359,7 @@ PropertyCheckReport runSymAbsPropertyChecks(
   OctagonDomain octDom(nullptr, aa.get(), oracle.get());
   PropertyCheckReport nativeReport = runNativePropertyChecks(
       M, entryFunctions, filterFunction, octDom, properties,
-      options.interprocedural, oracle.get());
+      options.interprocedural, oracle.get(), &options);
   std::unordered_set<const llvm::BasicBlock *> seenNativeBlocks;
   std::unordered_set<const llvm::BasicBlock *> unresolvedBlocks;
   for (const auto &f : nativeReport.findings) {
@@ -2402,20 +3463,29 @@ PropertyCheckReport runSymAbsPropertyChecks(
     for (const auto &loi : unresolvedLois)
       loiBlocks.push_back(const_cast<llvm::BasicBlock *>(loi.second));
 
-    ProcedureResources res(stats, *rootFn, loiBlocks);
-    DagInterpreter<Transition, SymAbsState> ipr(stats, symDom, fluid);
-    FixpointLoopSummarizer<Transition, SymAbsState> loopSum(stats, symDom,
-                                                            fluid, ipr);
-    ipr.setLoopSummarizer(loopSum);
-
     MapBasedStorage<const llvm::BasicBlock *, SymAbsState> storage;
     NoOpEnterCallRegistrar<SymAbsState> noop;
     SymAbsState initial =
         symDom.makeTopAt(&rootFn->getEntryBlock(), /*after=*/false);
     symabs_ai::domains::seedEntryGlobalsInAbstractState(initial.get(),
                                                         *rootFctx);
-    ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
-                           initial, storage, noop);
+    if (options.engine == SifaEngineKind::Wto) {
+      WtoInterpreter<SymAbsState> wtoIpr(stats, symDom, fluid);
+      std::unordered_set<const llvm::BasicBlock *> loiSet(loiBlocks.begin(),
+                                                          loiBlocks.end());
+      std::unordered_set<const llvm::Function *> emptyEnters;
+      wtoIpr.interpretProcedure(*rootFn, initial, loiSet, emptyEnters, storage,
+                                noop, nullptr);
+    } else {
+      ProcedureResources res(stats, *rootFn, loiBlocks);
+      DagInterpreter<Transition, SymAbsState> ipr(stats, symDom, fluid);
+      FixpointLoopSummarizer<Transition, SymAbsState> loopSum(stats, symDom,
+                                                              fluid, ipr);
+      ipr.setLoopSummarizer(loopSum);
+
+      ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
+                             initial, storage, noop);
+    }
     storage.addDefaultsAndGetMap(loiBlocks, symDom.bottom());
 
     for (const auto &loi : unresolvedLois) {
@@ -2446,14 +3516,25 @@ PropertyCheckReport runSymAbsPropertyChecks(
     symabs_ai::domains::seedEntryGlobalsInAbstractState(icfgInitial.get(),
                                                         *rootFctx);
   }
-  IcfgInterpreter<SymAbsState> icfg(M, entryFunctions, unresolvedLois, stats,
-                                    symDom, fluid, icfgInitial, oracle.get());
-  icfg.setCallSummarizerFactory([&](DagInterpreter<Transition, SymAbsState> &) {
-    return std::unique_ptr<ICallSummarizer<SymAbsState>>(
-        new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
-  });
   MapBasedStorage<const llvm::BasicBlock *, SymAbsState> storage;
-  icfg.interpret(storage);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoIcfgInterpreter<SymAbsState> icfg(
+        M, entryFunctions, unresolvedLois, stats, symDom, fluid, icfgInitial,
+        oracle.get());
+    icfg.setCallSummarizerFactory([&](WtoInterpreter<SymAbsState> &) {
+      return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+          new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
+    });
+    icfg.interpret(storage);
+  } else {
+    IcfgInterpreter<SymAbsState> icfg(M, entryFunctions, unresolvedLois, stats,
+                                      symDom, fluid, icfgInitial, oracle.get());
+    icfg.setCallSummarizerFactory([&](DagInterpreter<Transition, SymAbsState> &) {
+      return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+          new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
+    });
+    icfg.interpret(storage);
+  }
 
   std::unordered_map<const llvm::BasicBlock *, SymAbsState> mergedStates;
   for (const auto &kv : storage.getMap()) {
@@ -2474,15 +3555,25 @@ PropertyCheckReport runSymAbsPropertyChecks(
     auto *mutIndFn = const_cast<llvm::Function *>(indFn);
     SymAbsState indInit =
         symDom.makeTopAt(&mutIndFn->getEntryBlock(), /*after=*/false);
-    IcfgInterpreter<SymAbsState> indIcfg(M, indFn, indLois, stats, symDom, fluid,
-                                         indInit, oracle.get());
-    indIcfg.setCallSummarizerFactory(
-        [&](DagInterpreter<Transition, SymAbsState> &) {
-          return std::unique_ptr<ICallSummarizer<SymAbsState>>(
-              new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
-        });
     MapBasedStorage<const llvm::BasicBlock *, SymAbsState> indStorage;
-    indIcfg.interpret(indStorage);
+    if (options.engine == SifaEngineKind::Wto) {
+      WtoIcfgInterpreter<SymAbsState> indIcfg(
+          M, indFn, indLois, stats, symDom, fluid, indInit, oracle.get());
+      indIcfg.setCallSummarizerFactory([&](WtoInterpreter<SymAbsState> &) {
+        return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+            new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
+      });
+      indIcfg.interpret(indStorage);
+    } else {
+      IcfgInterpreter<SymAbsState> indIcfg(
+          M, indFn, indLois, stats, symDom, fluid, indInit, oracle.get());
+      indIcfg.setCallSummarizerFactory(
+          [&](DagInterpreter<Transition, SymAbsState> &) {
+            return std::unique_ptr<ICallSummarizer<SymAbsState>>(
+                new ForwardingSymAbsCallSummarizer(*sharedSummarizer));
+          });
+      indIcfg.interpret(indStorage);
+    }
     for (const auto &loi : indLois) {
       auto it = indStorage.getMap().find(loi.second);
       if (it == indStorage.getMap().end() || symDom.isBottom(it->second))
@@ -2600,26 +3691,65 @@ lotus::sifa::analyzeFunctionProperties(const llvm::Module &M,
   if (domSpec.empty() || domSpec.equals_insensitive("Interval")) {
     IntervalDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get());
+                                   oracle.get(), &options);
   }
   if (domSpec.equals_insensitive("Octagon")) {
     OctagonDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get());
+                                   oracle.get(), &options);
+  }
+  if (domSpec.equals_insensitive("Wrapped") ||
+      domSpec.equals_insensitive("WrappedInterval")) {
+    WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get(), &options);
+  }
+  if (domSpec.equals_insensitive("Congruence")) {
+    CongruenceDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get(), &options);
+  }
+  if (domSpec.equals_insensitive("Gauge")) {
+    GaugeDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get(), &options);
+  }
+  if (domSpec.equals_insensitive("IntervalCongruence")) {
+    IntervalDomain iDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get(), &options);
+  }
+  if (domSpec.equals_insensitive("WrappedCongruence")) {
+    WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get(), &options);
+  }
+  if (domSpec.equals_insensitive("OctagonCongruence")) {
+    OctagonDomain oDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get(), &options);
   }
   if (domSpec.equals_insensitive("Eq")) {
     EqDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get());
+                                   oracle.get(), &options);
   }
   if (domSpec.equals_insensitive("ExplicitValue")) {
     ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get());
+                                   oracle.get(), &options);
   }
-  throw std::invalid_argument("Unsupported native domain for property checking: '" +
-                              domSpec.str() +
-                              "'. Supported: Interval, Octagon, Eq, ExplicitValue.");
+  throw std::invalid_argument(
+      "Unsupported native domain for property checking: '" + domSpec.str() +
+      "'. Supported: Interval, Octagon, Wrapped, Congruence, Gauge, "
+      "IntervalCongruence, WrappedCongruence, OctagonCongruence, Eq, "
+      "ExplicitValue.");
 }
 
 PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
@@ -2655,24 +3785,63 @@ PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
   if (domSpec.empty() || domSpec.equals_insensitive("Interval")) {
     IntervalDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get());
+                                   properties, true, oracle.get(), &ipOpts);
   }
   if (domSpec.equals_insensitive("Octagon")) {
     OctagonDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get());
+                                   properties, true, oracle.get(), &ipOpts);
+  }
+  if (domSpec.equals_insensitive("Wrapped") ||
+      domSpec.equals_insensitive("WrappedInterval")) {
+    WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, true, oracle.get(), &ipOpts);
+  }
+  if (domSpec.equals_insensitive("Congruence")) {
+    CongruenceDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, true, oracle.get(), &ipOpts);
+  }
+  if (domSpec.equals_insensitive("Gauge")) {
+    GaugeDomain dom(nullptr, aa.get(), oracle.get());
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, true, oracle.get(), &ipOpts);
+  }
+  if (domSpec.equals_insensitive("IntervalCongruence")) {
+    IntervalDomain iDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, true, oracle.get(), &ipOpts);
+  }
+  if (domSpec.equals_insensitive("WrappedCongruence")) {
+    WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, true, oracle.get(), &ipOpts);
+  }
+  if (domSpec.equals_insensitive("OctagonCongruence")) {
+    OctagonDomain oDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, true, oracle.get(), &ipOpts);
   }
   if (domSpec.equals_insensitive("Eq")) {
     EqDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get());
+                                   properties, true, oracle.get(), &ipOpts);
   }
   if (domSpec.equals_insensitive("ExplicitValue")) {
     ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get());
+                                   properties, true, oracle.get(), &ipOpts);
   }
-  throw std::invalid_argument("Unsupported native domain for property checking: '" +
-                              domSpec.str() +
-                              "'. Supported: Interval, Octagon, Eq, ExplicitValue.");
+  throw std::invalid_argument(
+      "Unsupported native domain for property checking: '" + domSpec.str() +
+      "'. Supported: Interval, Octagon, Wrapped, Congruence, Gauge, "
+      "IntervalCongruence, WrappedCongruence, OctagonCongruence, Eq, "
+      "ExplicitValue.");
 }

@@ -7,6 +7,7 @@ llvm_map_components_to_libnames(symabs_ai_tool_llvm_libs
 
 target_link_libraries(lotus-verify-symabs-ai PRIVATE
     SymAbsAIAnalysis
+    VerificationPreprocessLib
     ${symabs_ai_tool_llvm_libs}
     ${Z3_LIBRARIES}
 )

@@ -17,6 +17,7 @@
 #include "Verification/Sifa/Domain/AbstractDomain.h"
 #include "Verification/Sifa/Domain/IntervalDomain.h"
 #include "Verification/Sifa/Domain/OctagonMatrix.h"
+#include "Verification/Sifa/Domain/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
 
@@ -58,6 +59,19 @@ public:
         varToIndex_(std::move(varToIndex)),
         regionToIndex_(std::move(regionToIndex)), matrix_(std::move(matrix)) {}
 
+  OctagonState(
+      std::unordered_map<const llvm::Value *, std::size_t> varToIndex,
+      std::map<RegionKey, std::size_t> regionToIndex,
+      std::unordered_map<const llvm::Value *, std::size_t> ptrOffsetToIndex,
+      std::unordered_map<const llvm::Value *, std::size_t> allocSizeToIndex,
+      OctagonMatrix matrix, bool isBottom = false, bool isClosed = false)
+      : isBottom_(isBottom), isMatrixClosed_(isClosed),
+        varToIndex_(std::move(varToIndex)),
+        regionToIndex_(std::move(regionToIndex)),
+        ptrOffsetToIndex_(std::move(ptrOffsetToIndex)),
+        allocSizeToIndex_(std::move(allocSizeToIndex)),
+        matrix_(std::move(matrix)) {}
+
   bool isBottom() const { return isBottom_; }
   void setBottom(bool b) { isBottom_ = b; }
 
@@ -67,6 +81,14 @@ public:
   }
   const std::map<RegionKey, std::size_t> &regionToIndex() const {
     return regionToIndex_;
+  }
+  const std::unordered_map<const llvm::Value *, std::size_t> &
+  ptrOffsetToIndex() const {
+    return ptrOffsetToIndex_;
+  }
+  const std::unordered_map<const llvm::Value *, std::size_t> &
+  allocSizeToIndex() const {
+    return allocSizeToIndex_;
   }
   const OctagonMatrix &matrix() const { return matrix_; }
 
@@ -89,12 +111,39 @@ public:
   using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
   RegionMap &regionMemory() { return regionMemory_; }
   const RegionMap &regionMemory() const { return regionMemory_; }
+  using PointerRegionMap =
+      RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
+  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  const PointerRegionMap &pointerRegionMemory() const {
+    return pointerRegionMemory_;
+  }
+  std::optional<PointerAbstractValue>
+  getPointer(const llvm::Value *v) const {
+    auto it = pointers_.find(v);
+    if (it == pointers_.end())
+      return std::nullopt;
+    return it->second;
+  }
+  void setPointer(const llvm::Value *v, PointerAbstractValue p) {
+    if (p.isTop())
+      pointers_.erase(v);
+    else
+      pointers_[v] = std::move(p);
+  }
+  std::unordered_map<const llvm::Value *, PointerAbstractValue> &pointers() {
+    return pointers_;
+  }
+  const std::unordered_map<const llvm::Value *, PointerAbstractValue> &
+  pointers() const {
+    return pointers_;
+  }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
   const std::set<uint32_t> &zeroInitRegions() const {
     return zeroInitRegions_;
   }
   void clearRegionMemory() {
     regionMemory_.clear();
+    pointerRegionMemory_.clear();
     zeroInitRegions_.clear();
   }
 
@@ -104,32 +153,33 @@ public:
     if (other.isBottom_ || other.hasNegativeSelfLoop())
       return *this;
 
-    // Absent variables denote +inf (top). Element-wise max with +inf leaves
-    // a variable completely unconstrained, so only variables present in BOTH
-    // states can retain finite bounds after join.
     std::vector<const llvm::Value *> sharedVars;
     std::vector<RegionKey> sharedRegs;
+    std::vector<const llvm::Value *> sharedPtrOffs;
+    std::vector<const llvm::Value *> sharedAllocSizes;
     std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
     const std::size_t limit =
         std::min(varToIndex_.size(), other.varToIndex_.size()) +
-        std::min(regionToIndex_.size(), other.regionToIndex_.size());
+        std::min(regionToIndex_.size(), other.regionToIndex_.size()) +
+        std::min(ptrOffsetToIndex_.size(), other.ptrOffsetToIndex_.size()) +
+        std::min(allocSizeToIndex_.size(), other.allocSizeToIndex_.size());
     sharedVars.reserve(limit);
     sharedPairs.reserve(limit);
-    const auto &smaller = (varToIndex_.size() <= other.varToIndex_.size())
-                              ? varToIndex_
-                              : other.varToIndex_;
-    const auto &larger = (varToIndex_.size() <= other.varToIndex_.size())
-                             ? other.varToIndex_
-                             : varToIndex_;
-    const bool thisSmaller = (varToIndex_.size() <= other.varToIndex_.size());
-    for (const auto &kv : smaller) {
-      auto it = larger.find(kv.first);
-      if (it == larger.end())
-        continue;
-      sharedVars.push_back(kv.first);
-      sharedPairs.emplace_back(thisSmaller ? kv.second : it->second,
-                               thisSmaller ? it->second : kv.second);
-    }
+    auto collectSharedValMap = [&](const auto &m1, const auto &m2,
+                                   std::vector<const llvm::Value *> &keys) {
+      const auto &smaller = (m1.size() <= m2.size()) ? m1 : m2;
+      const auto &larger = (m1.size() <= m2.size()) ? m2 : m1;
+      const bool thisSmaller = (m1.size() <= m2.size());
+      for (const auto &kv : smaller) {
+        auto it = larger.find(kv.first);
+        if (it == larger.end())
+          continue;
+        keys.push_back(kv.first);
+        sharedPairs.emplace_back(thisSmaller ? kv.second : it->second,
+                                 thisSmaller ? it->second : kv.second);
+      }
+    };
+    collectSharedValMap(varToIndex_, other.varToIndex_, sharedVars);
     for (const auto &kv : regionToIndex_) {
       auto it = other.regionToIndex_.find(kv.first);
       if (it == other.regionToIndex_.end())
@@ -137,6 +187,10 @@ public:
       sharedRegs.push_back(kv.first);
       sharedPairs.emplace_back(kv.second, it->second);
     }
+    collectSharedValMap(ptrOffsetToIndex_, other.ptrOffsetToIndex_,
+                        sharedPtrOffs);
+    collectSharedValMap(allocSizeToIndex_, other.allocSizeToIndex_,
+                        sharedAllocSizes);
 
     const OctagonMatrix &c1 = closedMatrix();
     const OctagonMatrix &c2 = other.closedMatrix();
@@ -146,17 +200,21 @@ public:
 
     OctagonState out;
     out.varToIndex_.reserve(keptPositions.size());
-    const std::size_t numVars = sharedVars.size();
+    const std::size_t bReg = sharedVars.size();
+    const std::size_t bPtrOff = bReg + sharedRegs.size();
+    const std::size_t bAlloc = bPtrOff + sharedPtrOffs.size();
     for (std::size_t a = 0; a < keptPositions.size(); ++a) {
       const std::size_t pos = keptPositions[a];
-      if (pos < numVars)
+      if (pos < bReg)
         out.varToIndex_[sharedVars[pos]] = a;
+      else if (pos < bPtrOff)
+        out.regionToIndex_[sharedRegs[pos - bReg]] = a;
+      else if (pos < bAlloc)
+        out.ptrOffsetToIndex_[sharedPtrOffs[pos - bPtrOff]] = a;
       else
-        out.regionToIndex_[sharedRegs[pos - numVars]] = a;
+        out.allocSizeToIndex_[sharedAllocSizes[pos - bAlloc]] = a;
     }
     out.matrix_ = std::move(joinedMat);
-    // Absent memory region denotes top; join only intersects regions present in
-    // both states.
     for (const auto &kv : memory_) {
       auto it = other.memory_.find(kv.first);
       if (it == other.memory_.end())
@@ -165,6 +223,14 @@ public:
     }
     out.regionMemory_ = regionMemory_;
     out.regionMemory_.joinWith(other.regionMemory_);
+    out.pointerRegionMemory_ = pointerRegionMemory_;
+    out.pointerRegionMemory_.joinWith(other.pointerRegionMemory_);
+    for (const auto &kv : pointers_) {
+      auto it = other.pointers_.find(kv.first);
+      if (it == other.pointers_.end())
+        continue;
+      out.setPointer(kv.first, kv.second.join(it->second));
+    }
     for (uint32_t z : zeroInitRegions_) {
       if (other.zeroInitRegions_.count(z) != 0)
         out.zeroInitRegions_.insert(z);
@@ -181,9 +247,12 @@ public:
     const OctagonMatrix &otherClosed = other.closedMatrix();
     std::vector<const llvm::Value *> sharedVars;
     std::vector<RegionKey> sharedRegs;
+    std::vector<const llvm::Value *> sharedPtrOffs;
+    std::vector<const llvm::Value *> sharedAllocSizes;
     std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
     sharedVars.reserve(varToIndex_.size());
-    sharedPairs.reserve(varToIndex_.size() + regionToIndex_.size());
+    sharedPairs.reserve(varToIndex_.size() + regionToIndex_.size() +
+                        ptrOffsetToIndex_.size() + allocSizeToIndex_.size());
     for (const auto &kv : varToIndex_) {
       auto it = other.varToIndex_.find(kv.first);
       if (it != other.varToIndex_.end()) {
@@ -198,6 +267,20 @@ public:
         sharedPairs.emplace_back(kv.second, it->second);
       }
     }
+    for (const auto &kv : ptrOffsetToIndex_) {
+      auto it = other.ptrOffsetToIndex_.find(kv.first);
+      if (it != other.ptrOffsetToIndex_.end()) {
+        sharedPtrOffs.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
+      }
+    }
+    for (const auto &kv : allocSizeToIndex_) {
+      auto it = other.allocSizeToIndex_.find(kv.first);
+      if (it != other.allocSizeToIndex_.end()) {
+        sharedAllocSizes.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
+      }
+    }
 
     // Keep LHS unclosed per Miné's octagon widening to ensure termination.
     std::vector<std::size_t> keptPositions;
@@ -206,13 +289,19 @@ public:
 
     OctagonState out;
     out.varToIndex_.reserve(keptPositions.size());
-    const std::size_t numVars = sharedVars.size();
+    const std::size_t bReg = sharedVars.size();
+    const std::size_t bPtrOff = bReg + sharedRegs.size();
+    const std::size_t bAlloc = bPtrOff + sharedPtrOffs.size();
     for (std::size_t a = 0; a < keptPositions.size(); ++a) {
       const std::size_t pos = keptPositions[a];
-      if (pos < numVars)
+      if (pos < bReg)
         out.varToIndex_[sharedVars[pos]] = a;
+      else if (pos < bPtrOff)
+        out.regionToIndex_[sharedRegs[pos - bReg]] = a;
+      else if (pos < bAlloc)
+        out.ptrOffsetToIndex_[sharedPtrOffs[pos - bPtrOff]] = a;
       else
-        out.regionToIndex_[sharedRegs[pos - numVars]] = a;
+        out.allocSizeToIndex_[sharedAllocSizes[pos - bAlloc]] = a;
     }
     out.matrix_ = std::move(widenedMat);
     for (const auto &kv : memory_) {
@@ -223,10 +312,228 @@ public:
     }
     out.regionMemory_ = regionMemory_;
     out.regionMemory_.widenWith(other.regionMemory_);
+    out.pointerRegionMemory_ = pointerRegionMemory_;
+    out.pointerRegionMemory_.widenWith(other.pointerRegionMemory_);
+    for (const auto &kv : other.pointers_) {
+      auto it = pointers_.find(kv.first);
+      if (it == pointers_.end())
+        continue;
+      out.setPointer(kv.first, it->second.widen(kv.second));
+    }
     for (uint32_t z : zeroInitRegions_) {
       if (other.zeroInitRegions_.count(z) != 0)
         out.zeroInitRegions_.insert(z);
     }
+    return out;
+  }
+
+  OctagonState
+  widenWithThresholds(const OctagonState &other,
+                      const std::vector<int64_t> &thresholds) const {
+    if (thresholds.empty())
+      return widen(other);
+    if (isBottom_ || hasNegativeSelfLoop())
+      return other;
+    if (other.isBottom_ || other.hasNegativeSelfLoop())
+      return *this;
+
+    const OctagonMatrix &otherClosed = other.closedMatrix();
+    std::vector<const llvm::Value *> sharedVars;
+    std::vector<RegionKey> sharedRegs;
+    std::vector<const llvm::Value *> sharedPtrOffs;
+    std::vector<const llvm::Value *> sharedAllocSizes;
+    std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
+    sharedVars.reserve(varToIndex_.size());
+    sharedPairs.reserve(varToIndex_.size() + regionToIndex_.size() +
+                        ptrOffsetToIndex_.size() + allocSizeToIndex_.size());
+    for (const auto &kv : varToIndex_) {
+      auto it = other.varToIndex_.find(kv.first);
+      if (it != other.varToIndex_.end()) {
+        sharedVars.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
+      }
+    }
+    for (const auto &kv : regionToIndex_) {
+      auto it = other.regionToIndex_.find(kv.first);
+      if (it != other.regionToIndex_.end()) {
+        sharedRegs.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
+      }
+    }
+    for (const auto &kv : ptrOffsetToIndex_) {
+      auto it = other.ptrOffsetToIndex_.find(kv.first);
+      if (it != other.ptrOffsetToIndex_.end()) {
+        sharedPtrOffs.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
+      }
+    }
+    for (const auto &kv : allocSizeToIndex_) {
+      auto it = other.allocSizeToIndex_.find(kv.first);
+      if (it != other.allocSizeToIndex_.end()) {
+        sharedAllocSizes.push_back(kv.first);
+        sharedPairs.emplace_back(kv.second, it->second);
+      }
+    }
+
+    std::vector<std::size_t> keptPositions;
+    OctagonMatrix widenedMat = OctagonMatrix::fusedWidenWithThresholds(
+        matrix_, otherClosed, sharedPairs, keptPositions, thresholds);
+
+    OctagonState out;
+    out.varToIndex_.reserve(keptPositions.size());
+    const std::size_t bReg = sharedVars.size();
+    const std::size_t bPtrOff = bReg + sharedRegs.size();
+    const std::size_t bAlloc = bPtrOff + sharedPtrOffs.size();
+    for (std::size_t a = 0; a < keptPositions.size(); ++a) {
+      const std::size_t pos = keptPositions[a];
+      if (pos < bReg)
+        out.varToIndex_[sharedVars[pos]] = a;
+      else if (pos < bPtrOff)
+        out.regionToIndex_[sharedRegs[pos - bReg]] = a;
+      else if (pos < bAlloc)
+        out.ptrOffsetToIndex_[sharedPtrOffs[pos - bPtrOff]] = a;
+      else
+        out.allocSizeToIndex_[sharedAllocSizes[pos - bAlloc]] = a;
+    }
+    out.matrix_ = std::move(widenedMat);
+    for (const auto &kv : memory_) {
+      auto it = other.memory_.find(kv.first);
+      if (it == other.memory_.end())
+        continue;
+      out.setMemory(kv.first,
+                    kv.second.widenWithThresholds(it->second, thresholds));
+    }
+    out.regionMemory_ = regionMemory_;
+    out.regionMemory_.widenWithFn(other.regionMemory_,
+                                  [&](const Interval &a, const Interval &b) {
+                                    return a.widenWithThresholds(b, thresholds);
+                                  });
+    out.pointerRegionMemory_ = pointerRegionMemory_;
+    out.pointerRegionMemory().widenWithFn(
+        other.pointerRegionMemory_,
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          return a.widenWithThresholds(b, thresholds);
+        });
+    for (const auto &kv : other.pointers_) {
+      auto it = pointers_.find(kv.first);
+      if (it == pointers_.end())
+        continue;
+      out.setPointer(kv.first,
+                     it->second.widenWithThresholds(kv.second, thresholds));
+    }
+    for (uint32_t z : zeroInitRegions_) {
+      if (other.zeroInitRegions_.count(z) != 0)
+        out.zeroInitRegions_.insert(z);
+    }
+    return out;
+  }
+
+  OctagonState narrow(const OctagonState &other) const {
+    if (isBottom_ || hasNegativeSelfLoop() || other.isBottom_ ||
+        other.hasNegativeSelfLoop())
+      return OctagonState(true);
+
+    constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+    std::vector<const llvm::Value *> unionVars;
+    std::vector<RegionKey> unionRegs;
+    std::vector<const llvm::Value *> unionPtrOffs;
+    std::vector<const llvm::Value *> unionAllocSizes;
+    std::vector<std::pair<std::size_t, std::size_t>> unionPairs;
+
+    auto collectUnion = [&](const auto &m1, const auto &m2, auto &keys) {
+      for (const auto &kv : m1) {
+        auto it2 = m2.find(kv.first);
+        keys.push_back(kv.first);
+        unionPairs.emplace_back(kv.second,
+                                (it2 != m2.end()) ? it2->second : kNone);
+      }
+      for (const auto &kv : m2) {
+        if (m1.count(kv.first) == 0) {
+          keys.push_back(kv.first);
+          unionPairs.emplace_back(kNone, kv.second);
+        }
+      }
+    };
+    collectUnion(varToIndex_, other.varToIndex_, unionVars);
+    collectUnion(regionToIndex_, other.regionToIndex_, unionRegs);
+    collectUnion(ptrOffsetToIndex_, other.ptrOffsetToIndex_, unionPtrOffs);
+    collectUnion(allocSizeToIndex_, other.allocSizeToIndex_, unionAllocSizes);
+
+    const OctagonMatrix &c1 = closedMatrix();
+    const OctagonMatrix &c2 = other.closedMatrix();
+    std::vector<std::size_t> keptPositions;
+    OctagonMatrix narrowedMat =
+        OctagonMatrix::fusedNarrow(c1, c2, unionPairs, keptPositions);
+
+    OctagonState out;
+    out.varToIndex_.reserve(keptPositions.size());
+    const std::size_t bReg = unionVars.size();
+    const std::size_t bPtrOff = bReg + unionRegs.size();
+    const std::size_t bAlloc = bPtrOff + unionPtrOffs.size();
+    for (std::size_t a = 0; a < keptPositions.size(); ++a) {
+      const std::size_t pos = keptPositions[a];
+      if (pos < bReg)
+        out.varToIndex_[unionVars[pos]] = a;
+      else if (pos < bPtrOff)
+        out.regionToIndex_[unionRegs[pos - bReg]] = a;
+      else if (pos < bAlloc)
+        out.ptrOffsetToIndex_[unionPtrOffs[pos - bPtrOff]] = a;
+      else
+        out.allocSizeToIndex_[unionAllocSizes[pos - bAlloc]] = a;
+    }
+    out.matrix_ = std::move(narrowedMat);
+    if (out.hasNegativeSelfLoop())
+      return OctagonState(true);
+
+    for (const auto &kv : memory_) {
+      auto oit = other.memory_.find(kv.first);
+      Interval iv =
+          (oit != other.memory_.end()) ? kv.second.narrow(oit->second) : kv.second;
+      if (iv.isBottom())
+        return OctagonState(true);
+      out.setMemory(kv.first, iv);
+    }
+    for (const auto &kv : other.memory_) {
+      if (memory_.count(kv.first) == 0)
+        out.setMemory(kv.first, kv.second);
+    }
+    bool hitBottom = false;
+    out.regionMemory_ = regionMemory_;
+    out.regionMemory_.narrowWithFn(other.regionMemory_,
+                                   [&](const Interval &a, const Interval &b) {
+                                     Interval n = a.narrow(b);
+                                     if (n.isBottom())
+                                       hitBottom = true;
+                                     return n;
+                                   });
+    if (hitBottom)
+      return OctagonState(true);
+    out.pointerRegionMemory_ = pointerRegionMemory_;
+    out.pointerRegionMemory_.narrowWithFn(
+        other.pointerRegionMemory_,
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          PointerAbstractValue n = a.narrow(b);
+          if (n.isBottom())
+            hitBottom = true;
+          return n;
+        });
+    if (hitBottom)
+      return OctagonState(true);
+    for (const auto &kv : pointers_) {
+      auto oit = other.pointers_.find(kv.first);
+      PointerAbstractValue pv =
+          (oit != other.pointers_.end()) ? kv.second.narrow(oit->second) : kv.second;
+      if (pv.isBottom())
+        return OctagonState(true);
+      out.setPointer(kv.first, pv);
+    }
+    for (const auto &kv : other.pointers_) {
+      if (pointers_.count(kv.first) == 0)
+        out.setPointer(kv.first, kv.second);
+    }
+    out.zeroInitRegions_ = zeroInitRegions_;
+    out.zeroInitRegions_.insert(other.zeroInitRegions_.begin(),
+                                other.zeroInitRegions_.end());
     return out;
   }
 
@@ -244,7 +551,8 @@ public:
       std::size_t idxB = 0;
     };
     std::vector<IndexPair> bVars;
-    bVars.reserve(b.varToIndex_.size() + b.regionToIndex_.size());
+    bVars.reserve(b.varToIndex_.size() + b.regionToIndex_.size() +
+                  b.ptrOffsetToIndex_.size() + b.allocSizeToIndex_.size());
     for (const auto &kv : b.varToIndex_) {
       auto itA = varToIndex_.find(kv.first);
       bVars.push_back({itA != varToIndex_.end(),
@@ -254,6 +562,18 @@ public:
       auto itA = regionToIndex_.find(kv.first);
       bVars.push_back({itA != regionToIndex_.end(),
                        itA != regionToIndex_.end() ? itA->second : 0, kv.second});
+    }
+    for (const auto &kv : b.ptrOffsetToIndex_) {
+      auto itA = ptrOffsetToIndex_.find(kv.first);
+      bVars.push_back({itA != ptrOffsetToIndex_.end(),
+                       itA != ptrOffsetToIndex_.end() ? itA->second : 0,
+                       kv.second});
+    }
+    for (const auto &kv : b.allocSizeToIndex_) {
+      auto itA = allocSizeToIndex_.find(kv.first);
+      bVars.push_back({itA != allocSizeToIndex_.end(),
+                       itA != allocSizeToIndex_.end() ? itA->second : 0,
+                       kv.second});
     }
     for (const auto &p1 : bVars) {
       for (const auto &p2 : bVars) {
@@ -283,6 +603,13 @@ public:
     }
     if (!regionMemory_.leq(b.regionMemory_))
       return false;
+    if (!pointerRegionMemory_.leq(b.pointerRegionMemory_))
+      return false;
+    for (const auto &kv : b.pointers_) {
+      auto pa = getPointer(kv.first).value_or(PointerAbstractValue::top());
+      if (!pa.leq(kv.second))
+        return false;
+    }
     for (uint32_t z : b.zeroInitRegions_) {
       if (zeroInitRegions_.count(z) == 0)
         return false;
@@ -330,11 +657,17 @@ public:
   /// Drop variables that carry no finite off-diagonal constraints (or negative
   /// self-loops) so unconstrained SSA temporaries do not bloat matrix_ dim.
   void compactUnconstrainedVars() {
-    if (isBottom_ || (varToIndex_.empty() && regionToIndex_.empty()))
+    if (isBottom_ ||
+        (varToIndex_.empty() && regionToIndex_.empty() &&
+         ptrOffsetToIndex_.empty() && allocSizeToIndex_.empty()))
       return;
-    const std::size_t totalVars = varToIndex_.size() + regionToIndex_.size();
+    const std::size_t totalVars = varToIndex_.size() + regionToIndex_.size() +
+                                  ptrOffsetToIndex_.size() +
+                                  allocSizeToIndex_.size();
     std::vector<const llvm::Value *> idxToVar(totalVars, nullptr);
     std::vector<std::optional<RegionKey>> idxToReg(totalVars);
+    std::vector<const llvm::Value *> idxToPtrOff(totalVars, nullptr);
+    std::vector<const llvm::Value *> idxToAllocSize(totalVars, nullptr);
     for (const auto &kv : varToIndex_) {
       if (kv.second < totalVars)
         idxToVar[kv.second] = kv.first;
@@ -343,10 +676,19 @@ public:
       if (kv.second < totalVars)
         idxToReg[kv.second] = kv.first;
     }
+    for (const auto &kv : ptrOffsetToIndex_) {
+      if (kv.second < totalVars)
+        idxToPtrOff[kv.second] = kv.first;
+    }
+    for (const auto &kv : allocSizeToIndex_) {
+      if (kv.second < totalVars)
+        idxToAllocSize[kv.second] = kv.first;
+    }
     std::vector<std::size_t> keptOldIndices;
     keptOldIndices.reserve(totalVars);
     for (std::size_t i = 0; i < totalVars; ++i) {
-      if ((idxToVar[i] || idxToReg[i].has_value()) &&
+      if ((idxToVar[i] || idxToReg[i].has_value() || idxToPtrOff[i] ||
+           idxToAllocSize[i]) &&
           matrix_.hasAnyConstraintOnVar(i))
         keptOldIndices.push_back(i);
     }
@@ -357,6 +699,8 @@ public:
     std::vector<std::size_t> copy(2 * keptOldIndices.size(), matrix_.dim());
     std::unordered_map<const llvm::Value *, std::size_t> nextVarMap;
     std::map<RegionKey, std::size_t> nextRegMap;
+    std::unordered_map<const llvm::Value *, std::size_t> nextPtrOffMap;
+    std::unordered_map<const llvm::Value *, std::size_t> nextAllocSizeMap;
     nextVarMap.reserve(keptOldIndices.size());
     for (std::size_t newIdx = 0; newIdx < keptOldIndices.size(); ++newIdx) {
       const std::size_t oldIdx = keptOldIndices[newIdx];
@@ -364,12 +708,18 @@ public:
         nextVarMap[idxToVar[oldIdx]] = newIdx;
       else if (idxToReg[oldIdx].has_value())
         nextRegMap[*idxToReg[oldIdx]] = newIdx;
+      else if (idxToPtrOff[oldIdx])
+        nextPtrOffMap[idxToPtrOff[oldIdx]] = newIdx;
+      else if (idxToAllocSize[oldIdx])
+        nextAllocSizeMap[idxToAllocSize[oldIdx]] = newIdx;
       copy[2 * newIdx] = 2 * oldIdx;
       copy[2 * newIdx + 1] = 2 * oldIdx + 1;
     }
     matrix_ = matrix_.rearrange(copy);
     varToIndex_ = std::move(nextVarMap);
     regionToIndex_ = std::move(nextRegMap);
+    ptrOffsetToIndex_ = std::move(nextPtrOffMap);
+    allocSizeToIndex_ = std::move(nextAllocSizeMap);
     if (closureCache_) {
       closureCache_ = closureCache_->rearrange(copy);
     }
@@ -403,9 +753,13 @@ private:
   bool isMatrixClosed_ = false;
   std::unordered_map<const llvm::Value *, std::size_t> varToIndex_;
   std::map<RegionKey, std::size_t> regionToIndex_;
+  std::unordered_map<const llvm::Value *, std::size_t> ptrOffsetToIndex_;
+  std::unordered_map<const llvm::Value *, std::size_t> allocSizeToIndex_;
   OctagonMatrix matrix_;
   std::unordered_map<const llvm::Value *, Interval> memory_;
   RegionMap regionMemory_;
+  std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
+  PointerRegionMap pointerRegionMemory_;
   std::set<uint32_t> zeroInitRegions_;
   /// Lazily computed strong closure cache. Mutable so hasNegativeSelfLoop() is
   /// const.
@@ -463,6 +817,16 @@ public:
                      const OctagonState &next) const override {
     return prev.widen(next);
   }
+  OctagonState
+  widenWithThresholds(const OctagonState &prev, const OctagonState &next,
+                      const std::vector<int64_t> &thresholds) const override {
+    return prev.widenWithThresholds(next, thresholds);
+  }
+  OctagonState narrow(const OctagonState &prev,
+                      const OctagonState &next) const override {
+    return prev.narrow(next);
+  }
+  bool supportsNarrowing() const override { return true; }
   /// Apply block transfer (copy/constant/affine; non-linear ops havoc).
   /// Implemented in OctagonDomain.cpp.
   OctagonState applyBlockTransfer(llvm::BasicBlock *bb,
@@ -486,6 +850,16 @@ public:
   /// Query the sound interval for \p v in \p state via octagon closure.
   static Interval queryInterval(const OctagonState &state,
                                 const llvm::Value *v);
+
+  /// Query abstract pointer (bases, nullability, offset, allocBytes) for \p v.
+  static PointerAbstractValue
+  queryPointer(const OctagonState &state, const llvm::Value *v,
+               const HeapRegionOracle *oracle = nullptr);
+
+  /// Query sound remaining bytes (`allocSize - ptrOffset`) via DBM closure.
+  static Interval
+  queryPtrRemainingBytes(const OctagonState &state, const llvm::Value *v,
+                         const HeapRegionOracle *oracle = nullptr);
 
   /// Narrow \p in by assuming \p condition evaluates to \p truthy.
   OctagonState assumeCondition(const OctagonState &in,

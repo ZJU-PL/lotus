@@ -3,7 +3,9 @@
  * @brief Route-B assertion and runtime/memory-safety property checkers for SymAbsAI.
  *
  * Evaluates downstream safety properties (Assertions, DivisionByZero,
- * ShiftOutOfBounds, SignedIntOverflow, NullDereference, BufferOverflow) directly
+ * ShiftOutOfBounds, SignedIntOverflow, NullDereference, BufferOverflow,
+ * UseAfterFree, DoubleFree, UninitializedRead, PointerAlignment,
+ * PointerCompare, UnsignedIntOverflow) directly
  * against fixpoint invariants at each block entry by incrementally stepping an
  * SMT solver along block instructions—without splitting blocks or inflating the
  * control-flow / RegexDAG representation.
@@ -19,6 +21,7 @@
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
 #include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
+#include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
@@ -27,6 +30,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -34,8 +38,10 @@
 #include <vector>
 
 #include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalValue.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -518,9 +524,12 @@ resolveStaticTargetZ3(const FunctionContext &fctx, const llvm::Value *ptr,
       if (callee->isDeclaration()) {
         llvm::StringRef cname = callee->getName();
         llvm::Value *szVal = nullptr;
-        if (cname == "malloc" && CB->arg_size() >= 1)
+        if ((cname == "malloc" || cname == "xmalloc" || cname == "xzalloc") &&
+            CB->arg_size() >= 1)
           szVal = CB->getArgOperand(0);
-        else if (cname == "aligned_alloc" && CB->arg_size() >= 2)
+        else if ((cname == "aligned_alloc" || cname == "realloc" ||
+                  cname == "xrealloc" || cname == "reallocf") &&
+                 CB->arg_size() >= 2)
           szVal = CB->getArgOperand(1);
         if (szVal && isSupportedScalarIntType(szVal->getType())) {
           if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(szVal)) {
@@ -577,9 +586,129 @@ bool wantsProperty(llvm::ArrayRef<PropertyKind> properties, PropertyKind k) {
   return std::find(properties.begin(), properties.end(), k) != properties.end();
 }
 
+const llvm::Value *comparisonPointerRoot(const llvm::Value *V) {
+  llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+  const llvm::Value *cur = V;
+  while (cur && seen.insert(cur).second) {
+    if (const auto *BC = llvm::dyn_cast<llvm::BitCastOperator>(cur)) {
+      cur = BC->getOperand(0);
+      continue;
+    }
+    if (const auto *ASC = llvm::dyn_cast<llvm::AddrSpaceCastOperator>(cur)) {
+      cur = ASC->getOperand(0);
+      continue;
+    }
+    if (const auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+      cur = GEP->getPointerOperand();
+      continue;
+    }
+    return cur;
+  }
+  return nullptr;
+}
+
+std::optional<bool> sameBackingObject(const llvm::Value *A,
+                                      const llvm::Value *B) {
+  const llvm::Value *ra = comparisonPointerRoot(A);
+  const llvm::Value *rb = comparisonPointerRoot(B);
+  if (!ra || !rb)
+    return std::nullopt;
+  if (ra == rb)
+    return true;
+  const bool knownA = llvm::isa<llvm::AllocaInst>(ra) ||
+                      llvm::isa<llvm::GlobalValue>(ra) ||
+                      llvm::isa<llvm::CallBase>(ra);
+  const bool knownB = llvm::isa<llvm::AllocaInst>(rb) ||
+                      llvm::isa<llvm::GlobalValue>(rb) ||
+                      llvm::isa<llvm::CallBase>(rb);
+  if (knownA && knownB)
+    return false;
+  return std::nullopt;
+}
+
+std::optional<uint64_t> requiredAlignment(const llvm::Instruction &I,
+                                          const llvm::DataLayout &DL) {
+  llvm::Type *accessTy = nullptr;
+  llvm::MaybeAlign explicitAlign;
+  if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+    accessTy = LI->getType();
+    explicitAlign = LI->getAlign();
+  } else if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+    accessTy = SI->getValueOperand()->getType();
+    explicitAlign = SI->getAlign();
+  } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+    accessTy = AI->getAllocatedType();
+    explicitAlign = AI->getAlign();
+  } else if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+    accessTy = RMW->getValOperand()->getType();
+    explicitAlign = RMW->getAlign();
+  } else if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+    accessTy = CX->getCompareOperand()->getType();
+    explicitAlign = CX->getAlign();
+  }
+  if (!accessTy || !accessTy->isSized())
+    return std::nullopt;
+  if (explicitAlign)
+    return explicitAlign->value();
+  return DL.getABITypeAlign(accessTy).value();
+}
+
+std::optional<bool> staticallyAligned(const llvm::Value *Ptr, uint64_t Align,
+                                      const llvm::DataLayout &DL) {
+  if (!Ptr || Align <= 1)
+    return true;
+  const llvm::Value *root = comparisonPointerRoot(Ptr);
+  if (!root)
+    return std::nullopt;
+  uint64_t baseAlign = 0;
+  if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(root)) {
+    baseAlign = AI->getAlign().value();
+    if (baseAlign == 1 && AI->getAllocatedType()->isSized())
+      baseAlign = DL.getABITypeAlign(AI->getAllocatedType()).value();
+  } else if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(root)) {
+    const llvm::MaybeAlign ga = GV->getAlign();
+    baseAlign = ga ? ga->value() : DL.getPreferredAlign(GV).value();
+  } else if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(root)) {
+    const llvm::MaybeAlign aa = Arg->getParamAlign();
+    baseAlign = aa ? aa->value() : 1;
+  } else {
+    return std::nullopt;
+  }
+  if (baseAlign == 0 || baseAlign % Align != 0)
+    return false;
+  llvm::APInt off(DL.getIndexTypeSizeInBits(Ptr->getType()), 0);
+  const llvm::Value *cur = Ptr;
+  while (const auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(cur)) {
+    llvm::APInt gepOff(off.getBitWidth(), 0);
+    if (!GEP->accumulateConstantOffset(DL, gepOff))
+      return std::nullopt;
+    off += gepOff;
+    cur = GEP->getPointerOperand();
+  }
+  const llvm::APInt modulus(off.getBitWidth(), Align);
+  const uint64_t mod = off.urem(modulus).getZExtValue();
+  return mod == 0;
+}
+
 } // namespace
 
 void PropertyCheckReport::addFinding(PropertyCheckFinding finding) {
+  if (finding.instruction && finding.instruction->getDebugLoc()) {
+    const llvm::DILocation *loc = finding.instruction->getDebugLoc();
+    const std::string dir = loc->getDirectory().str();
+    finding.sourceFile = dir.empty() ? loc->getFilename().str()
+                                     : dir + "/" + loc->getFilename().str();
+    finding.sourceLine = loc->getLine();
+    finding.sourceColumn = loc->getColumn();
+    for (const llvm::DILocation *inlineLoc = loc->getInlinedAt(); inlineLoc;
+         inlineLoc = inlineLoc->getInlinedAt()) {
+      std::string frame = inlineLoc->getFilename().str();
+      if (inlineLoc->getScope() && !inlineLoc->getScope()->getName().empty())
+        frame += "::" + inlineLoc->getScope()->getName().str();
+      frame += ":" + std::to_string(inlineLoc->getLine());
+      finding.callStack.push_back(std::move(frame));
+    }
+  }
   auto &c = byProperty[finding.kind];
   switch (finding.verdict) {
   case PropertyVerdict::Safe:
@@ -613,6 +742,18 @@ void PropertyCheckReport::print(llvm::raw_ostream &out,
     out << "[" << propertyVerdictName(f.verdict) << "] "
         << propertyKindName(f.kind) << " at "
         << formatLocationTag(f.function, f.block, f.instruction);
+    if (!f.sourceFile.empty())
+      out << " {" << f.sourceFile << ":" << f.sourceLine << ":"
+          << f.sourceColumn << "}";
+    if (!f.callStack.empty()) {
+      out << " [inlined-at ";
+      for (std::size_t i = 0; i < f.callStack.size(); ++i) {
+        if (i)
+          out << " <- ";
+        out << f.callStack[i];
+      }
+      out << "]";
+    }
     if (!f.detail.empty())
       out << " (" << f.detail << ")";
     out << "\n";
@@ -646,6 +787,18 @@ const char *propertyKindName(PropertyKind kind) {
     return "NullDereference";
   case PropertyKind::BufferOverflow:
     return "BufferOverflow";
+  case PropertyKind::UseAfterFree:
+    return "UseAfterFree";
+  case PropertyKind::DoubleFree:
+    return "DoubleFree";
+  case PropertyKind::UninitializedRead:
+    return "UninitializedRead";
+  case PropertyKind::PointerAlignment:
+    return "PointerAlignment";
+  case PropertyKind::PointerCompare:
+    return "PointerCompare";
+  case PropertyKind::UnsignedIntOverflow:
+    return "UnsignedIntOverflow";
   }
   return "Unknown";
 }
@@ -696,6 +849,36 @@ bool parseSymAbsPropertySpecs(llvm::StringRef spec,
                tok.equals_insensitive("mem")) {
       addUnique(PropertyKind::NullDereference);
       addUnique(PropertyKind::BufferOverflow);
+    } else if (tok.equals_insensitive("memory-all") ||
+               tok.equals_insensitive("all-memory")) {
+      addUnique(PropertyKind::NullDereference);
+      addUnique(PropertyKind::BufferOverflow);
+      addUnique(PropertyKind::UseAfterFree);
+      addUnique(PropertyKind::DoubleFree);
+      addUnique(PropertyKind::UninitializedRead);
+      addUnique(PropertyKind::PointerAlignment);
+      addUnique(PropertyKind::PointerCompare);
+    } else if (tok.equals_insensitive("uoverflow") ||
+               tok.equals_insensitive("unsigned-overflow") ||
+               tok.equals_insensitive("unsigned-int-overflow")) {
+      addUnique(PropertyKind::UnsignedIntOverflow);
+    } else if (tok.equals_insensitive("uaf") ||
+               tok.equals_insensitive("use-after-free")) {
+      addUnique(PropertyKind::UseAfterFree);
+    } else if (tok.equals_insensitive("double-free") ||
+               tok.equals_insensitive("doublefree")) {
+      addUnique(PropertyKind::DoubleFree);
+    } else if (tok.equals_insensitive("uninit") ||
+               tok.equals_insensitive("uninitialized") ||
+               tok.equals_insensitive("uninitialized-read")) {
+      addUnique(PropertyKind::UninitializedRead);
+    } else if (tok.equals_insensitive("alignment") ||
+               tok.equals_insensitive("pointer-alignment")) {
+      addUnique(PropertyKind::PointerAlignment);
+    } else if (tok.equals_insensitive("ptrcompare") ||
+               tok.equals_insensitive("pointer-compare") ||
+               tok.equals_insensitive("pointer-comparison")) {
+      addUnique(PropertyKind::PointerCompare);
     } else if (tok.equals_insensitive("assert") ||
                tok.equals_insensitive("assertion") ||
                tok.equals_insensitive("assertions") ||
@@ -728,8 +911,9 @@ bool parseSymAbsPropertySpecs(llvm::StringRef spec,
     } else {
       errorMsg =
           "Unknown property check '" + tok.str() +
-          "'. Supported: assert, divzero, shift, overflow, null, bof, "
-          "memsafety, runtime, all.";
+          "'. Supported: assert, divzero, shift, overflow, uoverflow, null, "
+          "bof, uaf, double-free, uninitialized-read, alignment, ptrcompare, "
+          "memsafety, memory-all, runtime, all.";
       return false;
     }
   }
@@ -754,14 +938,77 @@ LibcMemoryOpKind classifyLibcMemoryOp(const llvm::CallBase &CB) {
   if (!callee || !callee->isDeclaration())
     return LibcMemoryOpKind::None;
   llvm::StringRef name = callee->getName();
-  if (name == "free") {
+  if (name == "free" || name == "xfree") {
     return (CB.arg_size() >= 1 && CB.getArgOperand(0)->getType()->isPointerTy())
                ? LibcMemoryOpKind::Free
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "realloc" || name == "xrealloc" || name == "reallocf") {
+    return (CB.arg_size() >= 2 && CB.getArgOperand(0)->getType()->isPointerTy() &&
+            CB.getArgOperand(1)->getType()->isIntegerTy())
+               ? LibcMemoryOpKind::Realloc
                : LibcMemoryOpKind::None;
   }
   if (name == "strlen") {
     return (CB.arg_size() >= 1 && CB.getArgOperand(0)->getType()->isPointerTy())
                ? LibcMemoryOpKind::Strlen
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "strnlen") {
+    return (CB.arg_size() >= 2 && CB.getArgOperand(0)->getType()->isPointerTy() &&
+            CB.getArgOperand(1)->getType()->isIntegerTy())
+               ? LibcMemoryOpKind::Strnlen
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "strchr" || name == "strrchr" || name == "index" ||
+      name == "rindex") {
+    return (CB.arg_size() >= 2 && CB.getArgOperand(0)->getType()->isPointerTy())
+               ? LibcMemoryOpKind::Strchr
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "memchr" || name == "memrchr") {
+    return (CB.arg_size() >= 3 && CB.getArgOperand(0)->getType()->isPointerTy() &&
+            CB.getArgOperand(2)->getType()->isIntegerTy())
+               ? LibcMemoryOpKind::Memchr
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "strstr" || name == "strcasestr") {
+    return (CB.arg_size() >= 2 && CB.getArgOperand(0)->getType()->isPointerTy() &&
+            CB.getArgOperand(1)->getType()->isPointerTy())
+               ? LibcMemoryOpKind::Strstr
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "fgets" || name == "fgets_unlocked") {
+    return (CB.arg_size() >= 3 && CB.getArgOperand(0)->getType()->isPointerTy() &&
+            CB.getArgOperand(1)->getType()->isIntegerTy() &&
+            CB.getArgOperand(2)->getType()->isPointerTy())
+               ? LibcMemoryOpKind::Fgets
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "fread" || name == "fread_unlocked") {
+    return (CB.arg_size() >= 4 && CB.getArgOperand(0)->getType()->isPointerTy() &&
+            CB.getArgOperand(1)->getType()->isIntegerTy() &&
+            CB.getArgOperand(2)->getType()->isIntegerTy() &&
+            CB.getArgOperand(3)->getType()->isPointerTy())
+               ? LibcMemoryOpKind::Fread
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "read") {
+    return (CB.arg_size() >= 3 && CB.getArgOperand(1)->getType()->isPointerTy() &&
+            CB.getArgOperand(2)->getType()->isIntegerTy())
+               ? LibcMemoryOpKind::ReadFd
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "snprintf" || name == "vsnprintf" || name == "__snprintf_chk" ||
+      name == "__vsnprintf_chk") {
+    return (CB.arg_size() >= 3 && CB.getArgOperand(0)->getType()->isPointerTy() &&
+            CB.getArgOperand(1)->getType()->isIntegerTy())
+               ? LibcMemoryOpKind::Snprintf
+               : LibcMemoryOpKind::None;
+  }
+  if (name == "atoi" || name == "atol" || name == "atoll") {
+    return (CB.arg_size() >= 1 && CB.getArgOperand(0)->getType()->isPointerTy())
+               ? LibcMemoryOpKind::Atoi
                : LibcMemoryOpKind::None;
   }
   if (name == "memcpy" || name == "memmove" || name == "memcmp" ||
@@ -1057,7 +1304,8 @@ void checkBlockWithSymAbsState(
     const AbstractValue *entryState, llvm::ArrayRef<PropertyKind> properties,
     PropertyCheckReport &report,
     const SymAbsCallAssumptionHook &callAssumptionHook,
-    bool blockMustReachable, const HeapRegionOracle *oracle) {
+    bool blockMustReachable, const HeapRegionOracle *oracle,
+    const MemorySafetyState *memoryState) {
   if (!bb || properties.empty())
     return;
   const llvm::Function *F = bb->getParent();
@@ -1072,6 +1320,20 @@ void checkBlockWithSymAbsState(
       wantsProperty(properties, PropertyKind::SignedIntOverflow);
   const bool wantNull = wantsProperty(properties, PropertyKind::NullDereference);
   const bool wantBof = wantsProperty(properties, PropertyKind::BufferOverflow);
+  const bool wantUaf = wantsProperty(properties, PropertyKind::UseAfterFree);
+  const bool wantDoubleFree =
+      wantsProperty(properties, PropertyKind::DoubleFree);
+  const bool wantUninit =
+      wantsProperty(properties, PropertyKind::UninitializedRead);
+  const bool wantAlign =
+      wantsProperty(properties, PropertyKind::PointerAlignment);
+  const bool wantPtrCompare =
+      wantsProperty(properties, PropertyKind::PointerCompare);
+  const bool wantUnsignedOverflow =
+      wantsProperty(properties, PropertyKind::UnsignedIntOverflow);
+
+  MemorySafetyState currentMemory =
+      memoryState ? *memoryState : MemorySafetyState(false);
 
   auto recordUnreachableSite = [&](PropertyKind kind,
                                    const llvm::Instruction *I,
@@ -1124,6 +1386,47 @@ void checkBlockWithSymAbsState(
           }
         }
       }
+      if (wantUnsignedOverflow) {
+        if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          const unsigned op = BO->getOpcode();
+          if (op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
+              op == llvm::Instruction::Mul)
+            recordUnreachableSite(PropertyKind::UnsignedIntOverflow, &I,
+                                  I.getOpcodeName());
+        }
+      }
+      if (wantPtrCompare) {
+        if (const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+          if (IC->getOperand(0)->getType()->isPointerTy() && IC->isRelational())
+            recordUnreachableSite(PropertyKind::PointerCompare, &I,
+                                  "ordered pointer comparison");
+        } else if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          if (BO->getOpcode() == llvm::Instruction::Sub &&
+              llvm::isa<llvm::PtrToIntInst>(BO->getOperand(0)) &&
+              llvm::isa<llvm::PtrToIntInst>(BO->getOperand(1)))
+            recordUnreachableSite(PropertyKind::PointerCompare, &I,
+                                  "pointer subtraction");
+        }
+      }
+      if (wantUaf || wantUninit || wantAlign) {
+        const bool memorySite = llvm::isa<llvm::LoadInst>(&I) ||
+                                llvm::isa<llvm::StoreInst>(&I) ||
+                                llvm::isa<llvm::AtomicRMWInst>(&I) ||
+                                llvm::isa<llvm::AtomicCmpXchgInst>(&I) ||
+                                llvm::isa<llvm::AllocaInst>(&I) ||
+                                llvm::isa<llvm::AnyMemIntrinsic>(&I);
+        if (memorySite) {
+          if (wantUaf)
+            recordUnreachableSite(PropertyKind::UseAfterFree, &I,
+                                  "memory access");
+          if (wantUninit)
+            recordUnreachableSite(PropertyKind::UninitializedRead, &I,
+                                  "memory access");
+          if (wantAlign)
+            recordUnreachableSite(PropertyKind::PointerAlignment, &I,
+                                  "memory access");
+        }
+      }
       auto emitMemUnreachable = [&](const llvm::Value *ptr, const char *role) {
         if (!ptr)
           return;
@@ -1163,13 +1466,52 @@ void checkBlockWithSymAbsState(
           emitMemUnreachable(CB->getArgOperand(1), "str-arg1");
           break;
         case LibcMemoryOpKind::Strlen:
+        case LibcMemoryOpKind::Strnlen:
           emitMemUnreachable(CB->getArgOperand(0), "strlen");
+          break;
+        case LibcMemoryOpKind::Strchr:
+          emitMemUnreachable(CB->getArgOperand(0), "strchr");
+          break;
+        case LibcMemoryOpKind::Memchr:
+          emitMemUnreachable(CB->getArgOperand(0), "memchr");
+          break;
+        case LibcMemoryOpKind::Strstr:
+          emitMemUnreachable(CB->getArgOperand(0), "strstr-haystack");
+          emitMemUnreachable(CB->getArgOperand(1), "strstr-needle");
+          break;
+        case LibcMemoryOpKind::Fgets:
+          emitMemUnreachable(CB->getArgOperand(0), "fgets-buf");
+          if (wantNull)
+            recordUnreachableSite(PropertyKind::NullDereference, &I,
+                                  "fgets-stream");
+          break;
+        case LibcMemoryOpKind::Fread:
+          emitMemUnreachable(CB->getArgOperand(0), "fread-buf");
+          if (wantNull)
+            recordUnreachableSite(PropertyKind::NullDereference, &I,
+                                  "fread-stream");
+          break;
+        case LibcMemoryOpKind::ReadFd:
+          emitMemUnreachable(CB->getArgOperand(1), "read-buf");
+          break;
+        case LibcMemoryOpKind::Snprintf:
+          emitMemUnreachable(CB->getArgOperand(0), "snprintf-dst");
+          break;
+        case LibcMemoryOpKind::Atoi:
+          emitMemUnreachable(CB->getArgOperand(0), "atoi");
           break;
         case LibcMemoryOpKind::Free:
           if (wantBof)
             recordUnreachableSite(PropertyKind::BufferOverflow, &I, "free");
           break;
+        case LibcMemoryOpKind::Realloc:
+          break;
         case LibcMemoryOpKind::None:
+          if (wantNull && !CB->isInlineAsm() && CB->getCalledOperand() &&
+              !getDirectCalledFunction(*CB)) {
+            recordUnreachableSite(PropertyKind::NullDereference, &I,
+                                  "indirect-call");
+          }
           break;
         }
       }
@@ -1234,6 +1576,34 @@ void checkBlockWithSymAbsState(
                            const llvm::Instruction &I, std::string detail) {
     report.addFinding({kind, finalizeVerdict(rawVerdict), F, bb, &I,
                        std::move(detail)});
+  };
+
+  auto recordMemoryProperty = [&](PropertyKind kind, PropertyVerdict verdict,
+                                  const llvm::Instruction &I,
+                                  llvm::StringRef role) {
+    recordFinding(kind, verdict, I, role.str());
+  };
+
+  auto lifetimeVerdict = [&](const llvm::Value *ptr) {
+    const RegionLifetime life = currentMemory.queryPointerLifetime(
+        *F, nullptr, ptr, effectiveOracle);
+    if (life == RegionLifetime::Freed || life == RegionLifetime::DeadStack)
+      return PropertyVerdict::Error;
+    if (life == RegionLifetime::MayInvalid ||
+        life == RegionLifetime::Unknown)
+      return PropertyVerdict::Warning;
+    return PropertyVerdict::Safe;
+  };
+
+  auto initVerdict = [&](const llvm::Instruction &I, const llvm::Value *ptr,
+                         uint64_t bytes, llvm::Type *ty) {
+    const InitState init = currentMemory.queryPointerInit(
+        *F, &I, ptr, bytes, ty, effectiveOracle, DL);
+    if (init == InitState::MustUninit)
+      return PropertyVerdict::Error;
+    if (init == InitState::MayUninit || init == InitState::Unknown)
+      return PropertyVerdict::Warning;
+    return PropertyVerdict::Safe;
   };
 
   auto checkDerefNull = [&](llvm::Instruction &I, const llvm::Value *ptr,
@@ -1388,7 +1758,7 @@ void checkBlockWithSymAbsState(
     }
 
     if (const auto *nullBase = resolveNullDerivedBase(ptr);
-        nullBase && llvm::isa<llvm::ConstantPointerNull>(nullBase)) {
+        llvm::isa_and_nonnull<llvm::ConstantPointerNull>(nullBase)) {
       report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
                          F, bb, &I, std::string(role) + " (null pointer)"});
       return;
@@ -1448,6 +1818,44 @@ void checkBlockWithSymAbsState(
 
     report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
                        F, bb, &I, std::string(role) + " (unknown object size)"});
+  };
+
+  auto checkTrackedRead = [&](llvm::Instruction &I, const llvm::Value *ptr,
+                              uint64_t bytes, llvm::Type *ty,
+                              llvm::StringRef role) {
+    if (!ptr)
+      return;
+    if (wantUaf)
+      recordMemoryProperty(PropertyKind::UseAfterFree,
+                           lifetimeVerdict(ptr), I, role);
+    if (wantUninit)
+      recordMemoryProperty(PropertyKind::UninitializedRead,
+                           initVerdict(I, ptr, bytes, ty), I, role);
+  };
+
+  auto checkTrackedWrite = [&](llvm::Instruction &I, const llvm::Value *ptr,
+                               llvm::StringRef role) {
+    if (wantUaf && ptr)
+      recordMemoryProperty(PropertyKind::UseAfterFree, lifetimeVerdict(ptr), I,
+                           role);
+  };
+
+  auto checkAlignment = [&](llvm::Instruction &I, const llvm::Value *ptr,
+                            llvm::StringRef role) {
+    if (!wantAlign || !ptr)
+      return;
+    const auto align = requiredAlignment(I, DL);
+    if (!align || *align <= 1)
+      recordMemoryProperty(PropertyKind::PointerAlignment,
+                           PropertyVerdict::Safe, I, role);
+    else {
+      const auto known = staticallyAligned(ptr, *align, DL);
+      recordMemoryProperty(
+          PropertyKind::PointerAlignment,
+          known ? (*known ? PropertyVerdict::Safe : PropertyVerdict::Error)
+                : PropertyVerdict::Warning,
+          I, role);
+    }
   };
 
   for (auto it = bb->begin(), end = bb->end(); it != end; ++it) {
@@ -1606,6 +2014,41 @@ void checkBlockWithSymAbsState(
       }
     }
 
+    // 4b. Optional unsigned overflow. LLVM's nuw flag is the precise
+    // contract for unsigned arithmetic; the explicit checker is also useful
+    // for source-level C arithmetic, so it checks add/sub/mul sites directly.
+    if (wantUnsignedOverflow) {
+      if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        const unsigned op = BO->getOpcode();
+        if ((op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
+             op == llvm::Instruction::Mul) &&
+            isSupportedScalarIntType(BO->getType())) {
+          z3::expr lhs = instSem.evaluateAt(BO->getOperand(0), &I);
+          solver.add(instSem.takeAssumptions());
+          z3::expr rhs = instSem.evaluateAt(BO->getOperand(1), &I);
+          solver.add(instSem.takeAssumptions());
+          z3::expr noOvf = ctx.bool_val(true);
+          if (op == llvm::Instruction::Add)
+            noOvf = z3_ext::add_nof(lhs, rhs, false) &&
+                    z3_ext::add_nuf(lhs, rhs);
+          else if (op == llvm::Instruction::Sub)
+            noOvf = z3_ext::sub_nof(lhs, rhs) &&
+                    z3_ext::sub_nuf(lhs, rhs, false);
+          else
+            noOvf = z3_ext::mul_nof(lhs, rhs, false) &&
+                    z3_ext::mul_nuf(lhs, rhs);
+          recordFinding(PropertyKind::UnsignedIntOverflow,
+                        evaluateSafeExpr(solver, noOvf), I, I.getOpcodeName());
+        } else if ((op == llvm::Instruction::Add ||
+                    op == llvm::Instruction::Sub ||
+                    op == llvm::Instruction::Mul) &&
+                   !isSupportedScalarIntType(BO->getType())) {
+          recordFinding(PropertyKind::UnsignedIntOverflow,
+                        PropertyVerdict::Warning, I, I.getOpcodeName());
+        }
+      }
+    }
+
     // 5 & 6. NullDereference & BufferOverflow
     auto resolveTypeStoreBytes = [&](llvm::Type *ty,
                                      uint64_t &outBytes) -> bool {
@@ -1673,6 +2116,10 @@ void checkBlockWithSymAbsState(
           checkDerefBounds(I, MT->getRawSource(), 0, len, "mem-src");
       }
     } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      if (!CB->isInlineAsm() && CB->getCalledOperand() &&
+          !getDirectCalledFunction(*CB)) {
+        checkDerefNull(I, CB->getCalledOperand(), "indirect-call", nullptr);
+      }
       const LibcMemoryOpKind libKind = classifyLibcMemoryOp(*CB);
       auto checkUnboundedCStringPtr = [&](llvm::Value *ptr, const char *role) {
         if (!wantBof)
@@ -1794,6 +2241,137 @@ void checkBlockWithSymAbsState(
         }
         break;
       }
+      case LibcMemoryOpKind::Strnlen: {
+        llvm::Value *s = CB->getArgOperand(0);
+        llvm::Value *maxlen = CB->getArgOperand(1);
+        checkDerefNull(I, s, "strnlen", maxlen);
+        if (wantBof) {
+          if (auto sBytes = getConstantCStringBytes(s)) {
+            if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(maxlen);
+                CI && CI->getBitWidth() <= 64) {
+              checkDerefBounds(I, s, std::min<uint64_t>(*sBytes, CI->getZExtValue()),
+                               nullptr, "strnlen");
+            } else {
+              checkDerefBounds(I, s, *sBytes, nullptr, "strnlen");
+            }
+          } else {
+            checkUnboundedCStringPtr(s, "strnlen");
+          }
+        }
+        break;
+      }
+      case LibcMemoryOpKind::Strchr: {
+        llvm::Value *s = CB->getArgOperand(0);
+        checkDerefNull(I, s, "strchr", nullptr);
+        if (wantBof) {
+          if (auto sBytes = getConstantCStringBytes(s))
+            checkDerefBounds(I, s, *sBytes, nullptr, "strchr");
+          else
+            checkUnboundedCStringPtr(s, "strchr");
+        }
+        break;
+      }
+      case LibcMemoryOpKind::Memchr: {
+        llvm::Value *s = CB->getArgOperand(0);
+        llvm::Value *len = CB->getArgOperand(2);
+        checkDerefNull(I, s, "memchr", len);
+        if (wantBof)
+          checkDerefBounds(I, s, 0, len, "memchr");
+        break;
+      }
+      case LibcMemoryOpKind::Strstr: {
+        llvm::Value *h = CB->getArgOperand(0);
+        llvm::Value *n = CB->getArgOperand(1);
+        checkDerefNull(I, h, "strstr-haystack", nullptr);
+        checkDerefNull(I, n, "strstr-needle", nullptr);
+        if (wantBof) {
+          if (auto hb = getConstantCStringBytes(h))
+            checkDerefBounds(I, h, *hb, nullptr, "strstr-haystack");
+          else
+            checkUnboundedCStringPtr(h, "strstr-haystack");
+          if (auto nb = getConstantCStringBytes(n))
+            checkDerefBounds(I, n, *nb, nullptr, "strstr-needle");
+          else
+            checkUnboundedCStringPtr(n, "strstr-needle");
+        }
+        break;
+      }
+      case LibcMemoryOpKind::Fgets: {
+        llvm::Value *buf = CB->getArgOperand(0);
+        llvm::Value *sz = CB->getArgOperand(1);
+        llvm::Value *stream = CB->getArgOperand(2);
+        checkDerefNull(I, buf, "fgets-buf", sz);
+        checkDerefNull(I, stream, "fgets-stream", nullptr);
+        if (wantBof)
+          checkDerefBounds(I, buf, 0, sz, "fgets-buf");
+        break;
+      }
+      case LibcMemoryOpKind::Fread: {
+        llvm::Value *buf = CB->getArgOperand(0);
+        llvm::Value *es = CB->getArgOperand(1);
+        llvm::Value *nm = CB->getArgOperand(2);
+        llvm::Value *stream = CB->getArgOperand(3);
+        const llvm::Value *nonNullLen = nullptr;
+        if (const auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(es);
+            C1 && C1->isZero())
+          nonNullLen = es;
+        else if (const auto *C2 = llvm::dyn_cast<llvm::ConstantInt>(nm);
+                 C2 && C2->isZero())
+          nonNullLen = nm;
+        checkDerefNull(I, buf, "fread-buf", nonNullLen);
+        checkDerefNull(I, stream, "fread-stream", nullptr);
+        if (wantBof) {
+          if (const auto *C1 = llvm::dyn_cast<llvm::ConstantInt>(es);
+              C1 && C1->getBitWidth() <= 64 && C1->getZExtValue() == 1) {
+            checkDerefBounds(I, buf, 0, nm, "fread-buf");
+          } else if (const auto *C2 = llvm::dyn_cast<llvm::ConstantInt>(nm);
+                     C2 && C2->getBitWidth() <= 64 && C2->getZExtValue() == 1) {
+            checkDerefBounds(I, buf, 0, es, "fread-buf");
+          } else if (const auto *C1b = llvm::dyn_cast<llvm::ConstantInt>(es),
+                     *C2b = llvm::dyn_cast<llvm::ConstantInt>(nm);
+                     C1b && C2b && C1b->getBitWidth() <= 32 &&
+                     C2b->getBitWidth() <= 32) {
+            checkDerefBounds(I, buf, C1b->getZExtValue() * C2b->getZExtValue(),
+                             nullptr, "fread-buf");
+          } else {
+            report.addFinding({PropertyKind::BufferOverflow,
+                               PropertyVerdict::Warning, F, bb, &I,
+                               "fread-buf (symbolic element*count)"});
+          }
+        }
+        break;
+      }
+      case LibcMemoryOpKind::ReadFd: {
+        llvm::Value *buf = CB->getArgOperand(1);
+        llvm::Value *cnt = CB->getArgOperand(2);
+        checkDerefNull(I, buf, "read-buf", cnt);
+        if (wantBof)
+          checkDerefBounds(I, buf, 0, cnt, "read-buf");
+        break;
+      }
+      case LibcMemoryOpKind::Snprintf: {
+        llvm::Value *dst = CB->getArgOperand(0);
+        llvm::Value *sz = CB->getArgOperand(1);
+        checkDerefNull(I, dst, "snprintf-dst", sz);
+        if (wantBof)
+          checkDerefBounds(I, dst, 0, sz, "snprintf-dst");
+        break;
+      }
+      case LibcMemoryOpKind::Atoi: {
+        llvm::Value *s = CB->getArgOperand(0);
+        checkDerefNull(I, s, "atoi", nullptr);
+        if (wantBof) {
+          if (auto sb = getConstantCStringBytes(s))
+            checkDerefBounds(I, s, *sb, nullptr, "atoi");
+          else
+            checkUnboundedCStringPtr(s, "atoi");
+        }
+        break;
+      }
+      case LibcMemoryOpKind::Realloc:
+        // realloc(NULL, size) is valid C semantics; non-heap argument checks are
+        // handled conservatively without flagging null inputs.
+        break;
       case LibcMemoryOpKind::Strcmp: {
         llvm::Value *s1 = CB->getArgOperand(0);
         llvm::Value *s2 = CB->getArgOperand(1);
@@ -1904,6 +2482,142 @@ void checkBlockWithSymAbsState(
       }
     }
 
+    // Lifetime, initialization, alignment, and pointer provenance checks use
+    // the shared region tracker in parallel with the SMT-backed checks above.
+    if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+      const uint64_t bytes = LI->getType()->isSized()
+                                 ? DL.getTypeStoreSize(LI->getType()).getFixedSize()
+                                 : 0;
+      checkTrackedRead(I, LI->getPointerOperand(), bytes, LI->getType(), "load");
+      checkAlignment(I, LI->getPointerOperand(), "load");
+    } else if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+      checkTrackedWrite(I, SI->getPointerOperand(), "store");
+      checkAlignment(I, SI->getPointerOperand(), "store");
+    } else if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      const uint64_t bytes = RMW->getValOperand()->getType()->isSized()
+                                 ? DL.getTypeStoreSize(RMW->getValOperand()->getType()).getFixedSize()
+                                 : 0;
+      checkTrackedRead(I, RMW->getPointerOperand(), bytes,
+                       RMW->getValOperand()->getType(), "atomicrmw");
+      checkAlignment(I, RMW->getPointerOperand(), "atomicrmw");
+    } else if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      const uint64_t bytes = CX->getCompareOperand()->getType()->isSized()
+                                 ? DL.getTypeStoreSize(CX->getCompareOperand()->getType()).getFixedSize()
+                                 : 0;
+      checkTrackedRead(I, CX->getPointerOperand(), bytes,
+                       CX->getCompareOperand()->getType(), "cmpxchg");
+      checkAlignment(I, CX->getPointerOperand(), "cmpxchg");
+    } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+      checkAlignment(I, AI, "alloca");
+    } else if (const auto *MI = llvm::dyn_cast<llvm::AnyMemIntrinsic>(&I)) {
+      if (const auto *MT = llvm::dyn_cast<llvm::MemTransferInst>(MI)) {
+        uint64_t bytes = 0;
+        if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(MT->getLength()))
+          bytes = CI->getLimitedValue();
+        checkTrackedRead(I, MT->getRawSource(), bytes, nullptr, "mem-src");
+      }
+      checkTrackedWrite(I, MI->getRawDest(), "mem-dest");
+    } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      const LibcMemoryOpKind kind = classifyLibcMemoryOp(*CB);
+      auto readArg = [&](unsigned idx, llvm::StringRef role,
+                         uint64_t bytes = 0) {
+        if (idx < CB->arg_size())
+          checkTrackedRead(I, CB->getArgOperand(idx), bytes, nullptr, role);
+      };
+      auto writeArg = [&](unsigned idx, llvm::StringRef role) {
+        if (idx < CB->arg_size())
+          checkTrackedWrite(I, CB->getArgOperand(idx), role);
+      };
+      switch (kind) {
+      case LibcMemoryOpKind::MemcpyLike:
+        readArg(1, "memcpy-src");
+        writeArg(0, "memcpy-dest");
+        break;
+      case LibcMemoryOpKind::Memset:
+        writeArg(0, "memset-dest");
+        break;
+      case LibcMemoryOpKind::Strcpy:
+      case LibcMemoryOpKind::Strncpy:
+      case LibcMemoryOpKind::Strcat:
+      case LibcMemoryOpKind::Strncat:
+      case LibcMemoryOpKind::Strcmp:
+      case LibcMemoryOpKind::Strncmp:
+        readArg(0, "str-arg0");
+        readArg(1, "str-arg1");
+        if (kind == LibcMemoryOpKind::Strcpy ||
+            kind == LibcMemoryOpKind::Strncpy ||
+            kind == LibcMemoryOpKind::Strcat ||
+            kind == LibcMemoryOpKind::Strncat)
+          writeArg(0, "str-dest");
+        break;
+      case LibcMemoryOpKind::Strlen:
+      case LibcMemoryOpKind::Strnlen:
+      case LibcMemoryOpKind::Strchr:
+      case LibcMemoryOpKind::Memchr:
+      case LibcMemoryOpKind::Strstr:
+      case LibcMemoryOpKind::Atoi:
+        readArg(0, "string-arg");
+        if (kind == LibcMemoryOpKind::Strstr)
+          readArg(1, "string-needle");
+        break;
+      case LibcMemoryOpKind::Fgets:
+      case LibcMemoryOpKind::Fread:
+      case LibcMemoryOpKind::ReadFd:
+      case LibcMemoryOpKind::Snprintf:
+        writeArg(0, "call-dest");
+        break;
+      case LibcMemoryOpKind::Free:
+        if (wantDoubleFree && CB->arg_size() > 0) {
+          const RegionLifetime life = currentMemory.queryPointerLifetime(
+              *F, &I, CB->getArgOperand(0), effectiveOracle);
+          if (life == RegionLifetime::Freed ||
+              life == RegionLifetime::DeadStack)
+            recordMemoryProperty(PropertyKind::DoubleFree,
+                                 PropertyVerdict::Error, I, "free");
+          else if (life == RegionLifetime::MayInvalid ||
+                   life == RegionLifetime::Unknown)
+            recordMemoryProperty(PropertyKind::DoubleFree,
+                                 PropertyVerdict::Warning, I, "free");
+          else
+            recordMemoryProperty(PropertyKind::DoubleFree,
+                                 PropertyVerdict::Safe, I, "free");
+        }
+        break;
+      case LibcMemoryOpKind::Realloc:
+      case LibcMemoryOpKind::None:
+        break;
+      }
+    }
+
+    if (wantPtrCompare) {
+      if (const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        if (IC->getOperand(0)->getType()->isPointerTy() &&
+            IC->isRelational()) {
+          const auto same = sameBackingObject(IC->getOperand(0),
+                                              IC->getOperand(1));
+          recordMemoryProperty(PropertyKind::PointerCompare,
+                               same ? (*same ? PropertyVerdict::Safe
+                                             : PropertyVerdict::Error)
+                                    : PropertyVerdict::Warning,
+                               I, "ordered pointer comparison");
+        }
+      } else if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+        if (BO->getOpcode() == llvm::Instruction::Sub) {
+          const auto *P0 = llvm::dyn_cast<llvm::PtrToIntInst>(BO->getOperand(0));
+          const auto *P1 = llvm::dyn_cast<llvm::PtrToIntInst>(BO->getOperand(1));
+          if (P0 && P1) {
+            const auto same = sameBackingObject(P0->getPointerOperand(),
+                                                P1->getPointerOperand());
+            recordMemoryProperty(PropertyKind::PointerCompare,
+                                 same ? (*same ? PropertyVerdict::Safe
+                                               : PropertyVerdict::Error)
+                                      : PropertyVerdict::Warning,
+                                 I, "pointer subtraction");
+          }
+        }
+      }
+    }
+
     if (forceRemainingUnreachable) {
       emitAllUnreachableInBlock(std::next(it));
       return;
@@ -1940,6 +2654,8 @@ void checkBlockWithSymAbsState(
         }
       }
     }
+    if (effectiveOracle)
+      currentMemory.applyInstruction(*F, I, effectiveOracle, DL);
   }
 }
 
@@ -1954,9 +2670,17 @@ checkFunctionProperties(Analyzer *analyzer, llvm::Function *targetFunc,
   const FunctionContext &fctx = analyzer->getFunctionContext();
   const std::unordered_set<const llvm::BasicBlock *> mustBlocks =
       computeMustReachableBlocks(llvm::ArrayRef<const llvm::Function *>{targetFunc});
+  const llvm::DataLayout *dl = fctx.getModuleContext().getDataLayout();
+  std::map<const llvm::BasicBlock *, MemorySafetyState> memoryStates;
+  if (oracle && dl)
+    memoryStates = computeFunctionMemorySafetyStates(*targetFunc, oracle, *dl);
   for (auto &bb : *targetFunc) {
+    const MemorySafetyState *memoryState = nullptr;
+    if (auto it = memoryStates.find(&bb); it != memoryStates.end())
+      memoryState = &it->second;
     checkBlockWithSymAbsState(fctx, &bb, analyzer->at(&bb), properties, report,
-                              {}, mustBlocks.count(&bb) > 0, oracle);
+                              {}, mustBlocks.count(&bb) > 0, oracle,
+                              memoryState);
   }
   return report;
 }

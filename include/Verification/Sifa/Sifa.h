@@ -25,17 +25,20 @@
 #include "Verification/Sifa/Domain/IntervalDomain.h"
 #include "Verification/Sifa/Domain/OctagonDomain.h"
 #include "Verification/Sifa/Domain/ReachabilityDomain.h"
+#include "Verification/Sifa/EngineKind.h"
 #include "Verification/Sifa/Fluid/IFluid.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
 #include "Verification/Sifa/Interpreter/RegexInterpreter.h"
+#include "Verification/Sifa/Interpreter/WtoInterpreter.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 #include "Verification/Sifa/Procedure/ProcedureResources.h"
 #include "Verification/Sifa/Statistics/SifaStats.h"
 #include "Verification/Sifa/Storage/MapBasedStorage.h"
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/Summarizers/InterpretCallSummarizer.h"
+#include "Verification/Sifa/Summarizers/LoopThresholds.h"
 
 #include <cstddef>
 #include <optional>
@@ -89,6 +92,19 @@ struct SifaOptions {
 
   /// Log verbosity for Sifa analysis. Use SifaLogger::setLevel/setOutputStream.
   SifaLogLevel logLevel = SifaLogLevel::None;
+
+  /// Fixpoint engine selection (explicit only; no implicit fallback/mixing).
+  SifaEngineKind engine = SifaEngineKind::Regex;
+
+  /// Loop fixpoint configuration (delay, threshold widening, narrowing).
+  unsigned loopWidenDelay = 2;
+  bool enableNarrowing = true;
+  unsigned narrowingIterations = 2;
+  bool useLoopThresholds = true;
+
+  /// Interprocedural call-string sensitivity & bounded caching.
+  unsigned callStringDepth = 1;
+  std::size_t maxCallCacheEntries = 8;
 };
 
 /// Analyze all paths from entry to \p target and return the resulting abstract
@@ -101,8 +117,21 @@ StateT analyzeTo(const llvm::Function &F, const llvm::BasicBlock &target,
   SifaLogger::setLevel(options.logLevel);
 
   SifaStats stats;
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  if (options.useLoopThresholds)
+    loopOpts.thresholds = collectLoopThresholds(F);
+
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoInterpreter<StateT> wto(stats, domain, fluid, std::move(loopOpts));
+    return wto.interpretToBlock(F, target, initial);
+  }
+
   DagInterpreter<Transition, StateT> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr);
+  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr,
+                                                     nullptr, loopOpts);
   ipr.setLoopSummarizer(loopSum);
 
   const ProcedureResources res(stats, F,
@@ -137,10 +166,30 @@ StateT analyzeInterproceduralTo(
 
   SifaStats stats;
   std::vector<CallGraph::LOI> lois = {{&targetFunc, &targetBlock}};
-  IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial,
-                               options.regionOracle);
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  if (options.useLoopThresholds)
+    loopOpts.thresholds = collectLoopThresholds(targetFunc, 64);
+  CallSummarizerOptions callOpts;
+  callOpts.callStringDepth = options.callStringDepth;
+  callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
+  callOpts.widenDelay = options.loopWidenDelay;
+
   MapBasedStorage<const llvm::BasicBlock *, StateT> storage;
-  icfg.interpret(storage);
+  if (options.engine == SifaEngineKind::Wto) {
+    WtoIcfgInterpreter<StateT> icfg(
+        M, entries, lois, stats, domain, fluid, initial, options.regionOracle,
+        std::move(loopOpts), callOpts);
+    icfg.interpret(storage);
+  } else {
+    IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial,
+                                 options.regionOracle);
+    icfg.setLoopFixpointOptions(std::move(loopOpts));
+    icfg.setCallSummarizerOptions(callOpts);
+    icfg.interpret(storage);
+  }
 
   auto *bb = const_cast<llvm::BasicBlock *>(&targetBlock);
   auto it = storage.getMap().find(bb);
@@ -204,8 +253,42 @@ StateT analyzeInterproceduralToReturn(
       const_cast<llvm::BasicBlock *>(&targetFunc.getEntryBlock());
   SifaStats stats;
   std::vector<CallGraph::LOI> lois = {{&targetFunc, targetEntry}};
+  LoopFixpointOptions loopOpts;
+  loopOpts.widenDelay = options.loopWidenDelay;
+  loopOpts.enableNarrowing = options.enableNarrowing;
+  loopOpts.narrowingIterations = options.narrowingIterations;
+  if (options.useLoopThresholds)
+    loopOpts.thresholds = collectLoopThresholds(targetFunc, 64);
+  CallSummarizerOptions callOpts;
+  callOpts.callStringDepth = options.callStringDepth;
+  callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
+  callOpts.widenDelay = options.loopWidenDelay;
+
+  if (options.engine == SifaEngineKind::Wto) {
+    MapBasedStorage<const llvm::BasicBlock *, StateT> storage;
+    WtoIcfgInterpreter<StateT> icfg(
+        M, entries, lois, stats, domain, fluid, initial, options.regionOracle,
+        loopOpts, callOpts);
+    icfg.interpret(storage);
+    auto it = storage.getMap().find(targetEntry);
+    if (it == storage.getMap().end() || domain.isBottom(it->second))
+      return domain.bottom();
+
+    WtoInterpreter<StateT> wto(stats, domain, fluid, std::move(loopOpts));
+    InterpretCallSummarizer<StateT> callSum(
+        stats, M, domain,
+        [&wto, &callSum](const llvm::Function &callee,
+                         const StateT &entryIn) -> StateT {
+          return wto.interpretForReturn(callee, entryIn, &callSum);
+        },
+        callOpts);
+    return wto.interpretForReturn(targetFunc, it->second, &callSum);
+  }
+
   IcfgInterpreter<StateT> icfg(M, entries, lois, stats, domain, fluid, initial,
                                options.regionOracle);
+  icfg.setLoopFixpointOptions(loopOpts);
+  icfg.setCallSummarizerOptions(callOpts);
   MapBasedStorage<const llvm::BasicBlock *, StateT> storage;
   icfg.interpret(storage);
 
@@ -215,10 +298,11 @@ StateT analyzeInterproceduralToReturn(
   }
 
   DagInterpreter<Transition, StateT> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr);
+  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr,
+                                                     nullptr, loopOpts);
   ipr.setLoopSummarizer(loopSum);
   InterpretCallSummarizer<StateT> callSum(
-      stats, M, icfg.procedureResourceCache(), ipr, domain);
+      stats, M, icfg.procedureResourceCache(), ipr, domain, callOpts);
   ipr.setCallSummarizer(&callSum);
 
   const ProcedureResources res(stats, targetFunc,

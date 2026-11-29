@@ -26,6 +26,7 @@ set(SYMABS_AI_SOURCES
     Core/Foundation/FloatingPointModel.cpp
     Core/Integration/FunctionContext.cpp
     Core/Integration/HeapRegionOracle.cpp
+    Core/Integration/MemorySafetyTracker.cpp
     Core/Integration/ModuleContext.cpp
     Core/Foundation/RepresentedValue.cpp
     Core/Foundation/ValueMapping.cpp
@@ -63,9 +64,18 @@ llvm_map_components_to_libnames(symabs_ai_llvm_libs
 
 target_link_libraries(SymAbsAIAnalysis PUBLIC
     CanaryAliasAnalysisWrapper
+    CanaryParallel
     ${Z3_LIBRARIES}
     ${symabs_ai_llvm_libs}
 )
+
+find_path(LOTUS_SQLITE3_INCLUDE_DIR NAMES sqlite3.h)
+find_library(LOTUS_SQLITE3_LIB NAMES sqlite3)
+if(LOTUS_SQLITE3_INCLUDE_DIR AND LOTUS_SQLITE3_LIB)
+    target_include_directories(SymAbsAIAnalysis PRIVATE ${LOTUS_SQLITE3_INCLUDE_DIR})
+    target_link_libraries(SymAbsAIAnalysis PUBLIC ${LOTUS_SQLITE3_LIB})
+    target_compile_definitions(SymAbsAIAnalysis PUBLIC LOTUS_HAS_SQLITE3=1)
+endif()
 
 # Installation
 install(TARGETS SymAbsAIAnalysis DESTINATION lib)

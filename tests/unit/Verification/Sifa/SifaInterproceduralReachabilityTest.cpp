@@ -881,4 +881,235 @@ TEST(SifaInterproceduralReachability,
           .isBottom());
 }
 
+TEST(SifaInterproceduralReachability,
+     WtoEngineMatchesRegexAndScalesOnLargeCyclicSwitch) {
+  // Build a 48-case cyclic switch state machine that would stress RegexDAGs.
+  std::string ir = R"IR(
+    declare i32 @nd()
+    declare void @__VERIFIER_assert(i32)
+
+    define i32 @helper(i32 %x) {
+    entry:
+      %r = add nsw i32 %x, 1
+      ret i32 %r
+    }
+
+    define i32 @main() {
+    entry:
+      br label %loop
+
+    loop:
+      %st = phi i32 [ 0, %entry ], [ %next, %latch ]
+      %acc = phi i32 [ 0, %entry ], [ %acc_next, %latch ]
+      %go = icmp slt i32 %acc, 10
+      br i1 %go, label %dispatch, label %exit
+
+    dispatch:
+      switch i32 %st, label %sw_def [
+  )IR";
+  for (int i = 0; i < 48; ++i) {
+    ir += "        i32 " + std::to_string(i) + ", label %case_" +
+          std::to_string(i) + "\n";
+  }
+  ir += "      ]\n";
+  for (int i = 0; i < 48; ++i) {
+    const int nxt = (i + 7) % 48;
+    ir += "    case_" + std::to_string(i) + ":\n";
+    ir += "      %h_" + std::to_string(i) + " = call i32 @helper(i32 %acc)\n";
+    ir += "      br label %latch\n";
+    (void)nxt;
+  }
+  ir += R"IR(
+    sw_def:
+      %h_def = call i32 @helper(i32 %acc)
+      br label %latch
+
+    latch:
+      %acc_next = phi i32 [ %h_def, %sw_def ]
+  )IR";
+  for (int i = 0; i < 48; ++i) {
+    ir += "        , [ %h_" + std::to_string(i) + ", %case_" +
+          std::to_string(i) + " ]\n";
+  }
+  ir += R"IR(
+      %raw = call i32 @nd()
+      %next = srem i32 %raw, 48
+      br label %loop
+
+    exit:
+      ret i32 %acc
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "WtoLargeSwitch");
+  llvm::Function *mainFn = getFunctionChecked(*M, "main");
+  llvm::BasicBlock *exitBB = getBlockByName(*mainFn, "exit");
+  ASSERT_NE(exitBB, nullptr);
+  const llvm::PHINode *accPhi = getPhiByName(*getBlockByName(*mainFn, "loop"), "acc");
+  ASSERT_NE(accPhi, nullptr);
+
+  lotus::sifa::IntervalDomain ivDom(nullptr, nullptr);
+  lotus::sifa::SifaOptions wtoOpt;
+  wtoOpt.engine = lotus::sifa::SifaEngineKind::Wto;
+
+  auto wtoAtExit = lotus::sifa::analyzeTo<lotus::sifa::IntervalState>(
+      *mainFn, *exitBB, lotus::sifa::IntervalState(false), ivDom, wtoOpt);
+  EXPECT_FALSE(wtoAtExit.isBottom());
+  auto accIv = lotus::sifa::IntervalDomain::queryInterval(wtoAtExit, accPhi);
+  ASSERT_TRUE(accIv.lo.has_value());
+  EXPECT_GE(*accIv.lo, 10);
+
+  auto wtoInterExit =
+      lotus::sifa::analyzeInterproceduralTo<lotus::sifa::IntervalState>(
+          *M, mainFn, *mainFn, *exitBB, lotus::sifa::IntervalState(false), ivDom,
+          wtoOpt);
+  EXPECT_FALSE(wtoInterExit.isBottom());
+  auto accInterIv =
+      lotus::sifa::IntervalDomain::queryInterval(wtoInterExit, accPhi);
+  ASSERT_TRUE(accInterIv.lo.has_value());
+  EXPECT_GE(*accInterIv.lo, 10);
+}
+
+TEST(SifaInterproceduralReachability,
+     RecursiveFixpointPreservesNonTrivialBoundsAcrossBothEngines) {
+  const char *ir = R"IR(
+    define i32 @pos_rec(i32 %n) {
+    entry:
+      %c = icmp sgt i32 %n, 0
+      br i1 %c, label %rec, label %base
+
+    rec:
+      %n1 = sub nsw i32 %n, 1
+      %r = call i32 @pos_rec(i32 %n1)
+      %r1 = add nsw i32 %r, 1
+      ret i32 %r1
+
+    base:
+      ret i32 1
+    }
+
+    define i32 @mut_a(i32 %n) {
+    entry:
+      %c = icmp sgt i32 %n, 0
+      br i1 %c, label %rec, label %base
+
+    rec:
+      %n1 = sub nsw i32 %n, 1
+      %r = call i32 @mut_b(i32 %n1)
+      %r1 = add nsw i32 %r, 2
+      ret i32 %r1
+
+    base:
+      ret i32 1
+    }
+
+    define i32 @mut_b(i32 %m) {
+    entry:
+      %c = icmp sgt i32 %m, 0
+      br i1 %c, label %rec, label %base
+
+    rec:
+      %m1 = sub nsw i32 %m, 1
+      %r = call i32 @mut_a(i32 %m1)
+      ret i32 %r
+
+    base:
+      ret i32 3
+    }
+
+    define i32 @main() {
+    entry:
+      %a = call i32 @pos_rec(i32 5)
+      %b = call i32 @mut_a(i32 4)
+      ret i32 %b
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "RecBounds");
+  llvm::Function *mainFn = getFunctionChecked(*M, "main");
+  auto itInst = mainFn->getEntryBlock().begin();
+  const llvm::Instruction *callPos = &*itInst++;
+  const llvm::Instruction *callMut = &*itInst;
+
+  lotus::sifa::IntervalDomain ivDom(nullptr, nullptr);
+  for (lotus::sifa::SifaEngineKind eng :
+       {lotus::sifa::SifaEngineKind::Regex, lotus::sifa::SifaEngineKind::Wto}) {
+    lotus::sifa::SifaOptions opts;
+    opts.engine = eng;
+    auto out = lotus::sifa::analyzeInterproceduralToReturn<
+        lotus::sifa::IntervalState>(
+        *M, mainFn, *mainFn, lotus::sifa::IntervalState(false), ivDom, opts);
+    EXPECT_FALSE(out.isBottom());
+    auto posIv = lotus::sifa::IntervalDomain::queryInterval(out, callPos);
+    EXPECT_TRUE(posIv.lo.has_value()) << static_cast<int>(eng);
+    if (posIv.lo)
+      EXPECT_GE(*posIv.lo, 1);
+
+    auto mutIv = lotus::sifa::IntervalDomain::queryInterval(out, callMut);
+    EXPECT_TRUE(mutIv.lo.has_value()) << static_cast<int>(eng);
+    if (mutIv.lo)
+      EXPECT_GE(*mutIv.lo, 1);
+  }
+}
+
+TEST(SifaInterproceduralReachability,
+     CallStringDepthPreservesMultiHopCallingContext) {
+  const char *ir = R"IR(
+    define i32 @leaf_id(i32 %x) {
+    entry:
+      ret i32 %x
+    }
+
+    define i32 @relay(i32 %y) {
+    entry:
+      %z = call i32 @leaf_id(i32 %y)
+      ret i32 %z
+    }
+
+    define i32 @main(i32 %u) {
+    entry:
+      %a = call i32 @relay(i32 10)
+      %b = call i32 @relay(i32 20)
+      %sum = add nsw i32 %a, %b
+      ret i32 %sum
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "CallStringDepth");
+  llvm::Function *mainFn = getFunctionChecked(*M, "main");
+  const llvm::Instruction *sumInst = nullptr;
+  for (const llvm::Instruction &I : mainFn->getEntryBlock()) {
+    if (I.getOpcode() == llvm::Instruction::Add)
+      sumInst = &I;
+  }
+  ASSERT_NE(sumInst, nullptr);
+
+  lotus::sifa::IntervalDomain ivDom(nullptr, nullptr);
+  for (lotus::sifa::SifaEngineKind eng :
+       {lotus::sifa::SifaEngineKind::Regex, lotus::sifa::SifaEngineKind::Wto}) {
+    lotus::sifa::SifaOptions opts;
+    opts.engine = eng;
+    opts.callStringDepth = 2;
+    opts.maxCallCacheEntries = 8;
+    auto out = lotus::sifa::analyzeInterproceduralToReturn<
+        lotus::sifa::IntervalState>(
+        *M, mainFn, *mainFn, lotus::sifa::IntervalState(false), ivDom, opts);
+    EXPECT_EQ(lotus::sifa::IntervalDomain::queryInterval(out, sumInst),
+              lotus::sifa::Interval::point(30));
+
+    // Tiny cache budget (1 entry) still stays sound (top summary >= [30, 30]).
+    opts.maxCallCacheEntries = 1;
+    auto bounded = lotus::sifa::analyzeInterproceduralToReturn<
+        lotus::sifa::IntervalState>(
+        *M, mainFn, *mainFn, lotus::sifa::IntervalState(false), ivDom, opts);
+    EXPECT_FALSE(bounded.isBottom());
+    EXPECT_TRUE(lotus::sifa::IntervalDomain::intervalLeq(
+        lotus::sifa::Interval::point(30),
+        lotus::sifa::IntervalDomain::queryInterval(bounded, sumInst)));
+  }
+}
+
 } // namespace

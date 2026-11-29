@@ -55,19 +55,25 @@ void ThreadPool::registerCurrentWorkerThread() {
 }
 
 // Constructs the thread pool and launches worker threads.
-ThreadPool::ThreadPool() : IsStop(false) {
+ThreadPool::ThreadPool() : IsStop(false), NumRunningTask(0) {
+  initWorkers(NumWorkers.getValue());
+}
+
+ThreadPool::ThreadPool(unsigned numWorkers) : IsStop(false), NumRunningTask(0) {
+  initWorkers(numWorkers);
+}
+
+void ThreadPool::initWorkers(unsigned numWorkers) {
   unsigned NCores = std::thread::hardware_concurrency();
-  if (NumWorkers == 0) {
+  if (numWorkers == 0) {
     // We do not fork any threads, just use the main thread
-  } else if (NumWorkers > NCores) {
-    errs() << "Warning: requested " << NumWorkers
+  } else if (NCores > 0 && numWorkers > NCores) {
+    errs() << "Warning: requested " << numWorkers
            << " workers but only detected " << NCores
            << " hardware threads; oversubscription may degrade performance.\n";
   }
 
-  NumRunningTask = 0;
-
-  for (unsigned I = 0; I < NumWorkers.getValue(); ++I) {
+  for (unsigned I = 0; I < numWorkers; ++I) {
     Workers.emplace_back([this] {
       registerCurrentWorkerThread();
 

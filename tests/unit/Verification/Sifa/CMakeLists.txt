@@ -5,4 +5,5 @@ lotus_collect_test_sources(verification_tests
   SifaSymAbsSmokeTest.cpp
   SifaSymAbsLlvmSubsetTest.cpp
   SifaDagInterpreterTest.cpp
-  SifaVerificationTest.cpp)
+  SifaVerificationTest.cpp
+  VerificationPreprocessTest.cpp)

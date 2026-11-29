@@ -7,6 +7,7 @@
 
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Caches/TopsortCache.h"
+#include "Verification/Sifa/Domain/OctagonMatrix.h"
 #include "Verification/Sifa/Domain/ReachabilityDomain.h"
 #include "Verification/Sifa/Fluid/AlwaysFluid.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
@@ -1454,6 +1455,39 @@ TEST(SifaDagInterpreter, BitwiseAndXorSignedTruncationAndI1SignedCmpSoundness) {
   EXPECT_TRUE(lotus::sifa::analyzeToWithEqDomain(
                   *signedI1Fn, *sDead, lotus::sifa::EqState(false))
                   .isBottom());
+}
+
+TEST(SifaDagInterpreter, OctagonMatrixConnectedComponentPackingClosure) {
+  lotus::sifa::OctagonMatrix m(5);
+  // Cluster {0, 1}: v1 - v0 <= 3, v0 <= 10 (-2v0? no, +2v0 = -10..10), -v1 <= 4.
+  m.setMin(2 * 0, 2 * 1, 3);     // v1 - v0 <= 3
+  m.setMin(2 * 0 + 1, 2 * 0, 20); // +v0 <= 10 (2*v0 <= 20)
+  m.setMin(2 * 1, 2 * 1 + 1, 8);  // -v1 <= 4 (-2*v1 <= 8)
+  // Unary cluster {2}: v2 in [1, 5] => 2*v2 <= 10, -2*v2 <= -2
+  m.setMin(2 * 2 + 1, 2 * 2, 10);
+  m.setMin(2 * 2, 2 * 2 + 1, -2);
+  // Cluster {3, 4}: v4 - v3 <= 2 and v3 - v4 <= -1 (inconsistent: -1 + 2 = 1 OK; check closure)
+  m.setMin(2 * 3, 2 * 4, 2);
+  m.setMin(2 * 4, 2 * 3, -1);
+
+  const auto comps = m.connectedComponents();
+  ASSERT_EQ(comps.size(), 3u);
+  EXPECT_EQ(comps[0], (std::vector<std::size_t>{0, 1}));
+  EXPECT_EQ(comps[1], (std::vector<std::size_t>{2}));
+  EXPECT_EQ(comps[2], (std::vector<std::size_t>{3, 4}));
+
+  EXPECT_TRUE(m.hasBinaryConstraintOnVar(0));
+  EXPECT_FALSE(m.hasBinaryConstraintOnVar(2));
+  EXPECT_TRUE(m.hasBinaryConstraintOnVar(3));
+
+  const auto closed = m.strongClosure();
+  EXPECT_FALSE(closed.hasNegativeSelfLoop());
+  EXPECT_EQ(closed.get(2 * 2 + 1, 2 * 2), std::optional<int64_t>(10));
+  EXPECT_EQ(closed.get(2 * 2, 2 * 2 + 1), std::optional<int64_t>(-2));
+  // Transitive self/binary checks within {0,1} and {3,4}: v4 - v3 <= 2 and v3 - v4 <= -1 => v3 - v3 >= 0, v4 - v4 >= 0
+  EXPECT_EQ(closed.get(2 * 3, 2 * 4), std::optional<int64_t>(2));
+  EXPECT_EQ(closed.get(2 * 4, 2 * 3), std::optional<int64_t>(-1));
+  EXPECT_EQ(closed.get(2 * 0, 2 * 2), std::nullopt);
 }
 
 } // namespace

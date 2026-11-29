@@ -60,10 +60,12 @@ private:
   friend struct llvm::object_deleter<ThreadPool>;
 
   ThreadPool();
-  ~ThreadPool();
+  void initWorkers(unsigned numWorkers);
   bool runOnePendingTaskOrWait();
 
 public:
+  explicit ThreadPool(unsigned numWorkers);
+  ~ThreadPool();
   class TaskGroup {
   private:
     struct SharedState {

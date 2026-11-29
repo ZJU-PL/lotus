@@ -29,12 +29,16 @@ set(SIFA_SOURCES
   # Cfg
   Cfg/Transition.cpp
   # Domain (instruction-level block transfer)
+  Domain/CongruenceDomain.cpp
+  Domain/GaugeDomain.cpp
   Domain/IntervalDomain.cpp
   Domain/OctagonDomain.cpp
+  Domain/WrappedIntervalDomain.cpp
   # Fluid (explicit instantiations)
   Fluid/Instances.cpp
-  # Interpreter (explicit instantiations)
+  # Interpreter (explicit instantiations + WTO engine)
   Interpreter/Instances.cpp
+  Interpreter/WtoInterpreter.cpp
   # Procedure (procedure graph + builder + resources)
   Procedure/ProcedureGraph.cpp
   Procedure/ProcedureGraphBuilder.cpp
@@ -58,6 +62,6 @@ set(SIFA_SOURCES
 )
 
 add_library(SifaAnalysis STATIC ${SIFA_SOURCES})
-target_link_libraries(SifaAnalysis PUBLIC SymAbsAIAnalysis)
+target_link_libraries(SifaAnalysis PUBLIC SymAbsAIAnalysis VerificationPreprocessLib)
 
 install(TARGETS SifaAnalysis DESTINATION lib)

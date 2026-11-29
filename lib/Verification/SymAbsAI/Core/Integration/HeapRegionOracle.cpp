@@ -234,6 +234,11 @@ getFixedTypeAllocBytes(const Type *ty, const DataLayout &dl) {
   return ts.getFixedSize();
 }
 
+bool isKnownPosixExternalGlobal(StringRef name) {
+  return name == "optind" || name == "optarg" || name == "optopt" ||
+         name == "opterr";
+}
+
 bool isVerificationNoEffectHelper(StringRef name) {
   if (name.empty())
     return false;
@@ -834,15 +839,33 @@ std::optional<uint64_t> getConstantAllocationSize(
     if (!callee)
       return std::nullopt;
     const StringRef name = callee->getName();
-    if (name == "malloc" && CB->arg_size() >= 1) {
+    if ((name == "malloc" || name == "xmalloc" || name == "xzalloc") &&
+        CB->arg_size() >= 1) {
       if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(0))) {
         if (CI->getValue().isNonNegative() &&
             CI->getValue().getActiveBits() <= 63)
           return CI->getZExtValue();
       }
-    } else if (name == "calloc" && CB->arg_size() >= 2) {
+    } else if ((name == "realloc" || name == "xrealloc" || name == "reallocf" ||
+                name == "aligned_alloc" || name == "memalign") &&
+               CB->arg_size() >= 2) {
+      if (const auto *CI = dyn_cast<ConstantInt>(CB->getArgOperand(1))) {
+        if (CI->getValue().isNonNegative() &&
+            CI->getValue().getActiveBits() <= 63)
+          return CI->getZExtValue();
+      }
+    } else if ((name == "calloc" || name == "xcalloc") && CB->arg_size() >= 2) {
       const auto *nC = dyn_cast<ConstantInt>(CB->getArgOperand(0));
       const auto *sC = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+      if (nC && sC && nC->getValue().isNonNegative() &&
+          sC->getValue().isNonNegative() &&
+          nC->getValue().getActiveBits() <= 32 &&
+          sC->getValue().getActiveBits() <= 32) {
+        return nC->getZExtValue() * sC->getZExtValue();
+      }
+    } else if (name == "reallocarray" && CB->arg_size() >= 3) {
+      const auto *nC = dyn_cast<ConstantInt>(CB->getArgOperand(1));
+      const auto *sC = dyn_cast<ConstantInt>(CB->getArgOperand(2));
       if (nC && sC && nC->getValue().isNonNegative() &&
           sC->getValue().isNonNegative() &&
           nC->getValue().getActiveBits() <= 32 &&
@@ -1024,6 +1047,11 @@ bool functionMayAllocateExternally(const Function *F,
     return true;
   if (calleeIsReallocator(F, specs))
     return false;
+  const StringRef name = F->getName();
+  if (name == "xmalloc" || name == "xzalloc" || name == "xcalloc" ||
+      name == "valloc" || name == "pvalloc" || name == "aligned_alloc" ||
+      name == "memalign")
+    return true;
   if (specs) {
     if (specs->isAllocator(F)) {
       auto info = specs->getAllocatorInfo(F);
@@ -1045,7 +1073,8 @@ bool calleeIsCallocLike(const Function *F, const CallBase &,
                         const lotus::alias::AliasSpecManager *specs) {
   if (!F)
     return false;
-  if (F->getName() == "calloc")
+  const StringRef name = F->getName();
+  if (name == "calloc" || name == "xcalloc" || name == "xzalloc")
     return true;
   if (tli) {
     LibFunc lf;
@@ -1071,8 +1100,8 @@ bool calleeIsReallocator(const Function *F,
       name == "valloc" || name == "pvalloc") {
     return false;
   }
-  if (name == "realloc" || name == "reallocarray" || name == "xrealloc" ||
-      name == "x2realloc" || name == "x2nrealloc") {
+  if (name == "realloc" || name == "reallocf" || name == "reallocarray" ||
+      name == "xrealloc" || name == "x2realloc" || name == "x2nrealloc") {
     return true;
   }
   if (specs &&
@@ -1262,6 +1291,153 @@ const RegionMeta *HeapRegionOracle::getRegionMeta(uint32_t regionId) const {
   return (it != regionMeta_.end()) ? &it->second : nullptr;
 }
 
+uint32_t
+HeapRegionOracle::getOrCreateRecentRegion(uint32_t summaryRegionId) const {
+  if (summaryRegionId == 0)
+    return 0;
+  const RegionMeta *meta = getRegionMeta(summaryRegionId);
+  if (!meta)
+    return 0;
+  if (meta->isRecentInstance)
+    return summaryRegionId;
+  if (meta->isGlobal)
+    return summaryRegionId;
+  auto sit = summaryToRecent_.find(summaryRegionId);
+  if (sit != summaryToRecent_.end())
+    return sit->second;
+  const uint32_t recentId = nextRegionId_++;
+  RegionMeta rmeta = *meta;
+  rmeta.regionId = recentId;
+  rmeta.isRecentInstance = true;
+  rmeta.pairedSummaryRegionId = summaryRegionId;
+  regionMeta_[recentId] = rmeta;
+  summaryToRecent_[summaryRegionId] = recentId;
+  return recentId;
+}
+
+std::optional<uint32_t>
+HeapRegionOracle::findRecentRegion(uint32_t summaryRegionId) const {
+  auto it = summaryToRecent_.find(summaryRegionId);
+  if (it != summaryToRecent_.end())
+    return it->second;
+  return std::nullopt;
+}
+
+bool HeapRegionOracle::isSingleLiveObjectRegion(uint32_t regionId) const {
+  const RegionMeta *m = getRegionMeta(regionId);
+  if (!m)
+    return false;
+  if (m->isRecentInstance)
+    return true;
+  if (m->isGlobal) {
+    if (const auto *GV = dyn_cast_or_null<GlobalVariable>(m->canonicalAlloc)) {
+      return (!GV->isDeclaration() ||
+              isKnownPosixExternalGlobal(GV->getName())) &&
+             !GV->isInterposable() && !GV->hasExternalWeakLinkage();
+    }
+    return false;
+  }
+  if (m->owningFunction && isFunctionRecursive(m->owningFunction))
+    return false;
+  if (const auto *AI = dyn_cast_or_null<AllocaInst>(m->canonicalAlloc)) {
+    return AI->isStaticAlloca() || !isBlockInLoop(AI->getParent());
+  }
+  if (const auto *CB = dyn_cast_or_null<CallBase>(m->canonicalAlloc)) {
+    return !isBlockInLoop(CB->getParent());
+  }
+  return false;
+}
+
+std::optional<uint32_t> HeapRegionOracle::getCanonicalAllocationRegionId(
+    const Function &F, const Instruction &allocInst) const {
+  if (!allocInst.getType() || !allocInst.getType()->isPointerTy())
+    return std::nullopt;
+  ResolvedAccess ra = resolveAccess(F, &allocInst, &allocInst, 0, nullptr);
+  if (ra.kind == AccessResolutionKind::ExactTargets && ra.targets.size() == 1 &&
+      ra.targets.front().isValid()) {
+    const uint32_t rid = ra.targets.front().regionId;
+    if (const RegionMeta *m = getRegionMeta(rid))
+      return m->isRecentInstance ? m->pairedSummaryRegionId : rid;
+    return rid;
+  }
+  return std::nullopt;
+}
+
+std::optional<uint32_t>
+HeapRegionOracle::getGlobalRegionId(const GlobalVariable *GV) const {
+  if (!GV || (GV->isDeclaration() && !isKnownPosixExternalGlobal(GV->getName())))
+    return std::nullopt;
+  return getOrCreateValueRegion(GV, nullptr, false);
+}
+
+std::optional<uint64_t>
+HeapRegionOracle::getConstantObjectSizeBytes(uint32_t regionId) const {
+  auto it = regionMeta_.find(regionId);
+  if (it == regionMeta_.end())
+    return std::nullopt;
+  if (it->second.constantSizeBytes.has_value())
+    return it->second.constantSizeBytes;
+  const Value *alloc = it->second.canonicalAlloc;
+  if (!alloc)
+    return std::nullopt;
+  const Function *fn = it->second.owningFunction;
+  const TargetLibraryInfo *tli =
+      (aa_ && aa_->getTargetLibraryInfo() && fn)
+          ? &const_cast<llvm::TargetLibraryInfoWrapperPass *>(
+                 aa_->getTargetLibraryInfo())
+                 ->getTLI(*fn)
+          : nullptr;
+  const seadsa::AllocWrapInfo *awi =
+      aa_ ? aa_->getSeaDsaAllocWrapInfo() : nullptr;
+  auto sz = getConstantAllocationSize(alloc, dl_, tli, specs_, awi);
+  if (sz.has_value())
+    it->second.constantSizeBytes = sz;
+  return sz;
+}
+
+DynamicAllocSizeArgs
+HeapRegionOracle::getDynamicAllocSizeArgs(const CallBase &CB) const {
+  DynamicAllocSizeArgs args;
+  const Value *op = CB.getCalledOperand()
+                        ? CB.getCalledOperand()->stripPointerCasts()
+                        : nullptr;
+  const auto *callee = dyn_cast_or_null<Function>(op);
+  if (!callee)
+    return args;
+  const StringRef name = callee->getName();
+  if ((name == "calloc" || name == "xcalloc") && CB.arg_size() >= 2) {
+    args.countArgIdx = 0;
+    args.sizeArgIdx = 1;
+    return args;
+  }
+  if (name == "reallocarray" && CB.arg_size() >= 3) {
+    args.countArgIdx = 1;
+    args.sizeArgIdx = 2;
+    return args;
+  }
+  if (name == "malloc" || name == "xmalloc" || name == "xzalloc" ||
+      name == "valloc" || name == "pvalloc") {
+    if (CB.arg_size() >= 1)
+      args.sizeArgIdx = 0;
+    return args;
+  }
+  if ((name == "aligned_alloc" || name == "memalign" || name == "realloc" ||
+       name == "xrealloc" || name == "reallocf") &&
+      CB.arg_size() >= 2) {
+    args.sizeArgIdx = 1;
+    return args;
+  }
+  if (specs_ && specs_->isAllocator(callee)) {
+    if (auto info = specs_->getAllocatorInfo(callee)) {
+      if (info->returnsPointer && info->sizeArgIndex >= 0 &&
+          static_cast<unsigned>(info->sizeArgIndex) < CB.arg_size()) {
+        args.sizeArgIdx = info->sizeArgIndex;
+      }
+    }
+  }
+  return args;
+}
+
 bool HeapRegionOracle::isStackConfinedTo(uint32_t regionId,
                                          const Function &F) const {
   const RegionMeta *m = getRegionMeta(regionId);
@@ -1294,7 +1470,7 @@ HeapRegionOracle::getFallbackCandidateObjects(const Function &F) const {
     }
   }
   for (const GlobalVariable &G : module_.globals()) {
-    if (!G.isDeclaration())
+    if (!G.isDeclaration() || isKnownPosixExternalGlobal(G.getName()))
       vec.push_back(&G);
   }
   return vec;
@@ -1351,8 +1527,16 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
 
     if (haveCell && cell.getNode()) {
       const seadsa::Node *n = cell.getNode();
-      if (n->isUnknown() || n->isIntToPtr() || n->isPtrToInt() ||
-          n->isExternal() || n->isIncomplete()) {
+      const auto &allocSites = n->getAllocSites();
+      const Value *uniqueSite =
+          (allocSites.size() == 1) ? *allocSites.begin() : nullptr;
+      const auto *posixExtGV = dyn_cast_or_null<GlobalVariable>(uniqueSite);
+      const bool allowPosixExtGlobal =
+          posixExtGV && isKnownPosixExternalGlobal(posixExtGV->getName()) &&
+          !n->isUnknown() && !n->isIntToPtr() && !n->isPtrToInt();
+      if (!allowPosixExtGlobal &&
+          (n->isUnknown() || n->isIntToPtr() || n->isPtrToInt() ||
+           n->isExternal() || n->isIncomplete())) {
         return out; // Unknown -> conservative
       }
 
@@ -1364,10 +1548,6 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
             static_cast<uint64_t>(rawOff + extraOffset) < n->size()))
               ? (rawOff + extraOffset)
               : -1;
-
-      const auto &allocSites = n->getAllocSites();
-      const Value *uniqueSite =
-          (allocSites.size() == 1) ? *allocSites.begin() : nullptr;
 
       const TargetLibraryInfo *tli =
           (aa_ && aa_->getTargetLibraryInfo())
@@ -1426,15 +1606,15 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
       const bool ntGlobal =
           n->getNodeType().global || n->getNodeType().externGlobal;
       const bool stackConfined =
-          uniqueSite && isa<AllocaInst>(uniqueSite) &&
+          isa_and_nonnull<AllocaInst>(uniqueSite) &&
           cast<AllocaInst>(uniqueSite)->getFunction() == &F &&
           !ntGlobal && !n->isExternal() && !n->isIncomplete() &&
           !n->isUnknown() && !n->isIntToPtr() && !n->isPtrToInt();
 
       uint32_t regionId = 0;
-      if (uniqueSite && isa<GlobalVariable>(uniqueSite)) {
+      if (isa_and_nonnull<GlobalVariable>(uniqueSite)) {
         regionId = getOrCreateValueRegion(uniqueSite, nullptr, false);
-      } else if (uniqueSite && isa<AllocaInst>(uniqueSite)) {
+      } else if (isa_and_nonnull<AllocaInst>(uniqueSite)) {
         const auto *AI = cast<AllocaInst>(uniqueSite);
         regionId =
             getOrCreateValueRegion(AI, AI->getFunction(), stackConfined);
@@ -1463,8 +1643,9 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
       bool singletonObject = false;
       if (!n->isArray() && uniqueSite) {
         if (const auto *GV = dyn_cast<GlobalVariable>(uniqueSite)) {
-          singletonObject = !GV->isDeclaration() && !GV->isInterposable() &&
-                            !GV->hasExternalWeakLinkage();
+          singletonObject =
+              (!GV->isDeclaration() || isKnownPosixExternalGlobal(GV->getName())) &&
+              !GV->isInterposable() && !GV->hasExternalWeakLinkage();
         } else if (const auto *AI = dyn_cast<AllocaInst>(uniqueSite)) {
           singletonObject = !isFunctionRecursive(AI->getFunction()) &&
                             AI->isStaticAlloca();
@@ -1537,8 +1718,9 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
         }
       }
     } else if (const auto *GV = dyn_cast<GlobalVariable>(rp.base)) {
-      if (!GV->isDeclaration() && !GV->isInterposable() &&
-          !GV->hasExternalWeakLinkage() && hasOnlyDirectLoadStoreUses(GV)) {
+      if ((!GV->isDeclaration() || isKnownPosixExternalGlobal(GV->getName())) &&
+          !GV->isInterposable() && !GV->hasExternalWeakLinkage() &&
+          hasOnlyDirectLoadStoreUses(GV)) {
         const uint32_t rid = getOrCreateValueRegion(GV, nullptr, false);
         RegionKey rk;
         rk.regionId = rid;
@@ -1648,10 +1830,61 @@ CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
   if (CB.isInlineAsm())
     return eff;
 
+  auto extractConstCStr = [&](const Value *p) -> std::optional<StringRef> {
+    if (!p)
+      return std::nullopt;
+    const Value *cur = p->stripPointerCasts();
+    if (const auto *GEP = dyn_cast<GEPOperator>(cur)) {
+      if (GEP->hasAllZeroIndices())
+        cur = GEP->getPointerOperand()->stripPointerCasts();
+    }
+    const auto *GV = dyn_cast_or_null<GlobalVariable>(cur);
+    if (!GV || !GV->isConstant() || !GV->hasInitializer())
+      return std::nullopt;
+    const auto *CDS = dyn_cast<ConstantDataSequential>(GV->getInitializer());
+    if (!CDS || !CDS->isCString())
+      return std::nullopt;
+    return CDS->getAsCString();
+  };
+
+  auto applyKnownDeclMetadata = [&](const Function *fn) {
+    if (!fn)
+      return;
+    const StringRef n = fn->getName();
+    if (n == "strchr" || n == "strrchr" || n == "memchr" || n == "memrchr" ||
+        n == "rawmemchr" || n == "__rawmemchr" || n == "strstr" ||
+        n == "strcasestr" || n == "strpbrk" || n == "index" || n == "rindex") {
+      eff.returnsAliasToArg0 = true;
+      eff.returnsAliasSubpointer = true;
+      eff.returnsArg0OrNull = true;
+    } else if (n == "strlen" || n == "strnlen" || n == "wcslen") {
+      eff.returnIntMin = 0;
+    } else if (n == "snprintf" || n == "vsnprintf" ||
+               n == "__snprintf_chk" || n == "__vsnprintf_chk") {
+      eff.returnIntMin = -1;
+    } else if (n == "fread" || n == "fread_unlocked") {
+      eff.returnIntMin = 0;
+      eff.returnIntMaxArgIdx = 2;
+    } else if (n == "read" || n == "pread") {
+      eff.returnIntMin = -1;
+      eff.returnIntMaxArgIdx = 2;
+    } else if (n == "getopt" || n == "rpl_getopt") {
+      eff.returnIntMin = -1;
+      eff.returnIntMax = 255;
+    }
+  };
+
+  const Value *directCalleeOp0 =
+      CB.getCalledOperand() ? CB.getCalledOperand()->stripPointerCasts()
+                            : nullptr;
+  const Function *directCallee0 = dyn_cast_or_null<Function>(directCalleeOp0);
+
   const Function *caller = CB.getFunction();
   if (isLifetimeOrDbgIntrinsic(&CB) || CB.doesNotAccessMemory() ||
       CB.onlyReadsMemory()) {
     eff.modifiesUnknownMemory = false;
+    if (directCallee0)
+      applyKnownDeclMetadata(directCallee0);
     return eff;
   }
 
@@ -1740,6 +1973,222 @@ CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
       if (isVerificationNoEffectHelper(callee->getName())) {
         eff.modifiesUnknownMemory = false;
         return eff;
+      }
+
+      // Explicit POSIX & standard C library models (sound ModRef + return facts)
+      {
+        const StringRef cname = callee->getName();
+        applyKnownDeclMetadata(callee);
+
+        auto addWholeTargets = [&](const Value *ptr, bool &resolvedAll) {
+          if (!ptr || !ptr->getType()->isPointerTy()) {
+            resolvedAll = false;
+            return;
+          }
+          const Value *st = ptr->stripPointerCasts();
+          if (isa<ConstantPointerNull>(st))
+            return;
+          auto ra = resolveAccess(*caller, &CB, ptr, 0);
+          if (ra.kind == AccessResolutionKind::NullOnly)
+            return;
+          if (ra.kind == AccessResolutionKind::ExactTargets) {
+            for (const RegionKey &k : ra.targets) {
+              RegionKey whole = k;
+              whole.offset = -1;
+              whole.size = 0;
+              eff.modifiedRegions.push_back(whole);
+            }
+            return;
+          }
+          resolvedAll = false;
+        };
+
+        if (calleeIsReallocator(callee, specs_)) {
+          eff.returnsFreshAllocation = CB.getType()->isPointerTy();
+          eff.returnsZeroInitialized = false;
+          eff.freshAllocSizeBytes =
+              getConstantAllocationSize(&CB, dl_, tli, specs_, awi);
+          bool oldResolved = true;
+          if (CB.arg_size() >= 1)
+            addWholeTargets(CB.getArgOperand(0), oldResolved);
+          eff.modifiesUnknownMemory = !oldResolved;
+          return eff;
+        }
+
+        if (cname == "strchr" || cname == "strrchr" || cname == "memchr" ||
+            cname == "memrchr" || cname == "rawmemchr" ||
+            cname == "__rawmemchr" || cname == "strstr" ||
+            cname == "strcasestr" || cname == "strpbrk" || cname == "index" ||
+            cname == "rindex" || cname == "strlen" || cname == "strnlen" ||
+            cname == "wcslen" || cname == "strcmp" || cname == "strncmp" ||
+            cname == "strcasecmp" || cname == "strncasecmp" ||
+            cname == "memcmp" || cname == "bcmp" || cname == "strspn" ||
+            cname == "strcspn" || cname == "atoi" || cname == "atol" ||
+            cname == "atoll" || cname == "atof" ||
+            cname == "__errno_location" || cname == "__error" ||
+            cname == "__ctype_b_loc" || cname == "__ctype_tolower_loc" ||
+            cname == "__ctype_toupper_loc" || cname == "isdigit" ||
+            cname == "isalpha" || cname == "isalnum" || cname == "isspace" ||
+            cname == "isupper" || cname == "islower" || cname == "isprint" ||
+            cname == "iscntrl" || cname == "isxdigit" || cname == "ispunct" ||
+            cname == "isgraph" || cname == "isblank" || cname == "tolower" ||
+            cname == "toupper" || cname == "ferror" || cname == "feof" ||
+            cname == "fileno" || cname == "puts" || cname == "fputs" ||
+            cname == "fputc" || cname == "putc" || cname == "putchar" ||
+            cname == "fwrite") {
+          eff.modifiesUnknownMemory = false;
+          return eff;
+        }
+
+        if (cname == "strtol" || cname == "strtoll" || cname == "strtoul" ||
+            cname == "strtoull" || cname == "strtoimax" || cname == "strtoumax" ||
+            cname == "strtod" || cname == "strtof" || cname == "strtold") {
+          bool ok = true;
+          if (CB.arg_size() >= 2)
+            addWholeTargets(CB.getArgOperand(1), ok);
+          eff.modifiesUnknownMemory = !ok;
+          return eff;
+        }
+
+        if ((cname == "fgets" || cname == "fgets_unlocked") &&
+            CB.arg_size() >= 1) {
+          bool ok = true;
+          addWholeTargets(CB.getArgOperand(0), ok);
+          eff.modifiesUnknownMemory = !ok;
+          eff.returnsAliasToArg0 = true;
+          eff.returnsArg0OrNull = true;
+          return eff;
+        }
+
+        if ((cname == "fread" || cname == "fread_unlocked") &&
+            CB.arg_size() >= 1) {
+          bool ok = true;
+          addWholeTargets(CB.getArgOperand(0), ok);
+          eff.modifiesUnknownMemory = !ok;
+          return eff;
+        }
+
+        if ((cname == "read" || cname == "pread") && CB.arg_size() >= 2) {
+          bool ok = true;
+          addWholeTargets(CB.getArgOperand(1), ok);
+          eff.modifiesUnknownMemory = !ok;
+          return eff;
+        }
+
+        if ((cname == "stat" || cname == "fstat" || cname == "lstat" ||
+             cname == "stat64" || cname == "fstat64" || cname == "lstat64") &&
+            CB.arg_size() >= 2) {
+          bool ok = true;
+          addWholeTargets(CB.getArgOperand(1), ok);
+          eff.modifiesUnknownMemory = !ok;
+          return eff;
+        }
+
+        if ((cname == "memcpy" || cname == "__memcpy_chk" ||
+             cname == "memmove" || cname == "__memmove_chk" ||
+             cname == "memset" || cname == "__memset_chk" ||
+             cname == "strcpy" || cname == "__strcpy_chk" ||
+             cname == "strncpy" || cname == "__strncpy_chk" ||
+             cname == "strcat" || cname == "__strcat_chk" ||
+             cname == "strncat" || cname == "__strncat_chk" ||
+             cname == "bzero") &&
+            CB.arg_size() >= 1) {
+          bool ok = true;
+          addWholeTargets(CB.getArgOperand(0), ok);
+          eff.modifiesUnknownMemory = !ok;
+          if (CB.getType()->isPointerTy()) {
+            eff.returnsAliasToArg0 = true;
+            eff.returnsArg0OrNull = false;
+          }
+          return eff;
+        }
+
+        auto fmtSafeNoPercentN = [&](unsigned fmtArgIdx) -> bool {
+          if (fmtArgIdx >= CB.arg_size())
+            return false;
+          auto fmt = extractConstCStr(CB.getArgOperand(fmtArgIdx));
+          return fmt.has_value() && !fmt->contains("%n");
+        };
+
+        if ((cname == "snprintf" || cname == "vsnprintf" || cname == "sprintf") &&
+            CB.arg_size() >= 2) {
+          const unsigned fmtIdx = (cname == "sprintf") ? 1u : 2u;
+          if (fmtSafeNoPercentN(fmtIdx)) {
+            bool ok = true;
+            addWholeTargets(CB.getArgOperand(0), ok);
+            eff.modifiesUnknownMemory = !ok;
+            return eff;
+          }
+        } else if ((cname == "__snprintf_chk" || cname == "__vsnprintf_chk" ||
+                    cname == "__sprintf_chk") &&
+                   CB.arg_size() >= 4) {
+          const unsigned fmtIdx = (cname == "__sprintf_chk") ? 3u : 4u;
+          if (fmtSafeNoPercentN(fmtIdx)) {
+            bool ok = true;
+            addWholeTargets(CB.getArgOperand(0), ok);
+            eff.modifiesUnknownMemory = !ok;
+            return eff;
+          }
+        } else if ((cname == "printf" || cname == "vprintf") &&
+                   fmtSafeNoPercentN(0)) {
+          eff.modifiesUnknownMemory = false;
+          return eff;
+        } else if ((cname == "fprintf" || cname == "vfprintf" ||
+                    cname == "__printf_chk") &&
+                   fmtSafeNoPercentN(1)) {
+          eff.modifiesUnknownMemory = false;
+          return eff;
+        } else if ((cname == "__fprintf_chk" || cname == "error") &&
+                   fmtSafeNoPercentN(2)) {
+          eff.modifiesUnknownMemory = false;
+          return eff;
+        } else if (cname == "error_at_line" && fmtSafeNoPercentN(4)) {
+          eff.modifiesUnknownMemory = false;
+          return eff;
+        }
+
+        if (cname == "getopt" || cname == "rpl_getopt" ||
+            cname == "getopt_long" || cname == "rpl_getopt_long" ||
+            cname == "getopt_long_only" || cname == "rpl_getopt_long_only") {
+          for (const char *gname : {"optind", "optarg", "optopt", "opterr"}) {
+            if (const GlobalVariable *GV = module_.getGlobalVariable(gname)) {
+              if (!GV->isDeclaration() ||
+                  isKnownPosixExternalGlobal(GV->getName())) {
+                uint64_t gBytes = 0;
+                if (auto sz = getFixedTypeAllocBytes(GV->getValueType(), dl_))
+                  gBytes = *sz;
+                ResolvedAccess gra =
+                    resolveAccess(*caller, &CB, GV, gBytes, GV->getValueType());
+                if (gra.kind == AccessResolutionKind::ExactTargets) {
+                  for (const RegionKey &k : gra.targets) {
+                    RegionKey whole = k;
+                    whole.offset = -1;
+                    whole.size = 0;
+                    eff.modifiedRegions.push_back(whole);
+                  }
+                  if (StringRef(gname) == "optind" && gra.canStrongUpdate()) {
+                    eff.updatesOptind = true;
+                    eff.optindRegion = gra.targets.front();
+                  }
+                } else if (auto grid = getGlobalRegionId(GV)) {
+                  eff.modifiedRegions.push_back(RegionKey{*grid, -1, 0, true});
+                }
+              }
+            }
+          }
+          bool argsOk = true;
+          if (CB.arg_size() >= 2) {
+            const Value *argvV = CB.getArgOperand(1)->stripPointerCasts();
+            if (!isa<Argument>(argvV))
+              addWholeTargets(CB.getArgOperand(1), argsOk);
+          }
+          const bool isLong = cname.contains("long");
+          if (isLong && CB.arg_size() >= 5) {
+            addWholeTargets(CB.getArgOperand(4), argsOk);
+          }
+          eff.modifiesUnknownMemory = !argsOk;
+          return eff;
+        }
       }
       if (specs_) {
         if (specs_->isDeallocator(callee) || specs_->isNoEffect(callee) ||
@@ -1922,9 +2371,9 @@ CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
           const Value *uniqueSite =
               (allocs.size() == 1) ? *allocs.begin() : nullptr;
           uint32_t rid = 0;
-          if (uniqueSite && isa<GlobalVariable>(uniqueSite)) {
+          if (isa_and_nonnull<GlobalVariable>(uniqueSite)) {
             rid = getOrCreateValueRegion(uniqueSite, nullptr, false);
-          } else if (uniqueSite && isa<AllocaInst>(uniqueSite)) {
+          } else if (isa_and_nonnull<AllocaInst>(uniqueSite)) {
             const auto *AI = cast<AllocaInst>(uniqueSite);
             const bool ntGlobal =
                 cn->getNodeType().global || cn->getNodeType().externGlobal;
@@ -2122,6 +2571,76 @@ HeapRegionOracle::lookupGlobalInitForRegion(const RegionKey &key,
     return lookupConstantGlobalValue(GV, key.offset, key.size, expectedType);
   if (atProgramEntry)
     return lookupEntryGlobalValue(GV, key.offset, key.size, expectedType);
+  return std::nullopt;
+}
+
+std::optional<std::pair<int64_t, int64_t>>
+HeapRegionOracle::lookupConstantGlobalArrayRange(
+    uint32_t regionId, const Type *expectedScalarType) const {
+  if (!expectedScalarType || !expectedScalarType->isIntegerTy() ||
+      expectedScalarType->getIntegerBitWidth() == 0 ||
+      expectedScalarType->getIntegerBitWidth() > 64) {
+    return std::nullopt;
+  }
+  const RegionMeta *meta = getRegionMeta(regionId);
+  if (!meta || !meta->canonicalAlloc)
+    return std::nullopt;
+  const auto *GV = dyn_cast<GlobalVariable>(meta->canonicalAlloc);
+  if (!GV || !GV->isConstant() || GV->isDeclaration() ||
+      !GV->hasInitializer()) {
+    return std::nullopt;
+  }
+  const Constant *init = GV->getInitializer();
+  if (!init)
+    return std::nullopt;
+  const unsigned bw = expectedScalarType->getIntegerBitWidth();
+  auto ciToI64 = [&](const ConstantInt *CI) -> std::optional<int64_t> {
+    if (!CI || CI->getBitWidth() != bw)
+      return std::nullopt;
+    if (bw == 1)
+      return CI->isZero() ? int64_t{0} : int64_t{1};
+    return CI->getSExtValue();
+  };
+
+  if (isa<ConstantAggregateZero>(init))
+    return std::make_pair(int64_t{0}, int64_t{0});
+
+  if (const auto *CDS = dyn_cast<ConstantDataSequential>(init)) {
+    if (CDS->getElementType() != expectedScalarType)
+      return std::nullopt;
+    const unsigned n = CDS->getNumElements();
+    if (n == 0 || n > 4096)
+      return std::nullopt;
+    int64_t minV = std::numeric_limits<int64_t>::max();
+    int64_t maxV = std::numeric_limits<int64_t>::min();
+    for (unsigned i = 0; i < n; ++i) {
+      auto v = ciToI64(dyn_cast<ConstantInt>(CDS->getElementAsConstant(i)));
+      if (!v)
+        return std::nullopt;
+      minV = std::min(minV, *v);
+      maxV = std::max(maxV, *v);
+    }
+    return std::make_pair(minV, maxV);
+  }
+
+  if (const auto *CA = dyn_cast<ConstantArray>(init)) {
+    if (CA->getType()->getElementType() != expectedScalarType)
+      return std::nullopt;
+    const unsigned n = CA->getNumOperands();
+    if (n == 0 || n > 4096)
+      return std::nullopt;
+    int64_t minV = std::numeric_limits<int64_t>::max();
+    int64_t maxV = std::numeric_limits<int64_t>::min();
+    for (unsigned i = 0; i < n; ++i) {
+      auto v = ciToI64(dyn_cast<ConstantInt>(CA->getOperand(i)));
+      if (!v)
+        return std::nullopt;
+      minV = std::min(minV, *v);
+      maxV = std::max(maxV, *v);
+    }
+    return std::make_pair(minV, maxV);
+  }
+
   return std::nullopt;
 }
 

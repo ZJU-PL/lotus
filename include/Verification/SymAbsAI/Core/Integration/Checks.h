@@ -3,7 +3,9 @@
  * @brief Checker helpers for assertion violation and runtime/memory-safety reporting.
  *
  * Provides structured Route-B post-analysis checkers (Assertion, DivisionByZero,
- * ShiftOutOfBounds, SignedIntOverflow, NullDereference, BufferOverflow) on top
+ * ShiftOutOfBounds, SignedIntOverflow, NullDereference, BufferOverflow,
+ * UseAfterFree, DoubleFree, UninitializedRead, PointerAlignment,
+ * PointerCompare, UnsignedIntOverflow) on top
  * of SymAbsAI abstract states, plus backward-compatible CLI helper functions.
  */
 #pragma once
@@ -38,6 +40,7 @@ class Analyzer;
 class Fragment;
 class FunctionContext;
 class HeapRegionOracle;
+class MemorySafetyState;
 class InstructionSemantics;
 class ValueMapping;
 
@@ -48,6 +51,12 @@ enum class PropertyKind {
   SignedIntOverflow,
   NullDereference,
   BufferOverflow,
+  UseAfterFree,
+  DoubleFree,
+  UninitializedRead,
+  PointerAlignment,
+  PointerCompare,
+  UnsignedIntOverflow,
 };
 
 enum class PropertyVerdict {
@@ -64,6 +73,13 @@ struct PropertyCheckFinding {
   const llvm::BasicBlock *block = nullptr;
   const llvm::Instruction *instruction = nullptr;
   std::string detail;
+  // Populated from the instruction's DILocation when debug information is
+  // available. Keeping this detached from LLVM metadata makes JSON/SARIF
+  // frontends independent of an LLVM context lifetime.
+  std::string sourceFile;
+  unsigned sourceLine = 0;
+  unsigned sourceColumn = 0;
+  std::vector<std::string> callStack;
 };
 
 struct PropertyKindCounts {
@@ -97,8 +113,11 @@ const char *propertyVerdictName(PropertyVerdict verdict);
 ///   null | nullderef | null-deref
 ///   bof | buffer-overflow | bounds
 ///   memsafety (NullDereference, BufferOverflow)
-///   runtime (DivisionByZero, ShiftOutOfBounds, SignedIntOverflow, NullDereference, BufferOverflow)
-///   all (all 6 property kinds)
+///   memory-all (all memory/lifetime checks)
+///   runtime (DivisionByZero, ShiftOutOfBounds, SignedIntOverflow,
+///            NullDereference, BufferOverflow, UnsignedIntOverflow)
+///   uoverflow (UnsignedIntOverflow)
+///   all (the original six checks; use memory-all for the extended memory set)
 bool parseSymAbsPropertySpecs(llvm::StringRef spec,
                               std::vector<PropertyKind> &out,
                               std::string &errorMsg);
@@ -122,9 +141,19 @@ enum class LibcMemoryOpKind {
   Strcat,
   Strncat,
   Strlen,
+  Strnlen,
   Strcmp,
   Strncmp,
+  Strchr,
+  Memchr,
+  Strstr,
+  Fgets,
+  Fread,
+  ReadFd,
+  Snprintf,
+  Atoi,
   Free,
+  Realloc,
 };
 
 LibcMemoryOpKind classifyLibcMemoryOp(const llvm::CallBase &CB);
@@ -164,7 +193,8 @@ void checkBlockWithSymAbsState(
     PropertyCheckReport &report,
     const SymAbsCallAssumptionHook &callAssumptionHook = {},
     bool blockMustReachable = false,
-    const HeapRegionOracle *oracle = nullptr);
+    const HeapRegionOracle *oracle = nullptr,
+    const MemorySafetyState *memoryState = nullptr);
 
 /// Run Route-B property checks over all basic blocks in \p targetFunc using
 /// \p analyzer->at(&BB).

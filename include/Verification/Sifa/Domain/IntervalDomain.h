@@ -14,6 +14,8 @@
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/IntervalValue.h"
+#include "Verification/Sifa/Domain/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
 
@@ -37,257 +39,8 @@ class AliasAnalysisWrapper;
 namespace lotus {
 namespace sifa {
 
-struct SatisfyingInputs;
-
-/// Single interval [lo, hi]; unbounded when optional is nullopt
-/// (Ultimate-aligned). Bottom = empty set; top = [-inf, +inf] (no bounds).
-struct Interval {
-  std::optional<int64_t> lo;
-  std::optional<int64_t> hi;
-  /// True iff this interval represents bottom (empty set). When false and both
-  /// lo/hi nullopt, interval is top.
-  bool isBottom_ = false;
-
-  static Interval bottom() {
-    Interval i;
-    i.isBottom_ = true;
-    return i;
-  }
-  static Interval top() { return {std::nullopt, std::nullopt, false}; }
-  static Interval point(int64_t p) { return {p, p, false}; }
-  bool isBottom() const { return isBottom_; }
-  bool isTop() const { return !isBottom_ && !lo && !hi; }
-  bool isUnbounded() const { return !lo || !hi; }
-
-  /// Ultimate: hasLower/hasUpper — finite bound.
-  bool hasLower() const { return lo.has_value(); }
-  bool hasUpper() const { return hi.has_value(); }
-  int64_t getLower() const { return lo.value_or(0); }
-  int64_t getUpper() const { return hi.value_or(0); }
-  bool isPoint() const { return lo && hi && *lo == *hi; }
-  bool containsZero() const {
-    if (isBottom_)
-      return false;
-    return (!lo || *lo <= 0) && (!hi || *hi >= 0);
-  }
-
-  /// Hull (join): [min(lo,rhs.lo), max(hi,rhs.hi)]. Bottom is identity for
-  /// join.
-  Interval join(const Interval &rhs) const {
-    if (isBottom())
-      return rhs;
-    if (rhs.isBottom())
-      return *this;
-    Interval r;
-    r.lo = (lo && rhs.lo) ? std::optional<int64_t>(std::min(*lo, *rhs.lo))
-                          : std::nullopt;
-    r.hi = (hi && rhs.hi) ? std::optional<int64_t>(std::max(*hi, *rhs.hi))
-                          : std::nullopt;
-    return r;
-  }
-  /// Standard widening (Ultimate-aligned). Bottom is identity.
-  Interval widen(const Interval &rhs) const {
-    if (isBottom())
-      return rhs;
-    if (rhs.isBottom())
-      return *this;
-    Interval r;
-    r.lo = (!lo || !rhs.lo || *rhs.lo < *lo) ? std::nullopt : lo;
-    r.hi = (!hi || !rhs.hi || *rhs.hi > *hi) ? std::nullopt : hi;
-    return r;
-  }
-  Interval negate() const {
-    if (isBottom())
-      return bottom();
-    Interval r;
-    if (hi) {
-      int64_t negHi;
-      if (!__builtin_sub_overflow(int64_t{0}, *hi, &negHi))
-        r.lo = negHi;
-    }
-    if (lo) {
-      int64_t negLo;
-      if (!__builtin_sub_overflow(int64_t{0}, *lo, &negLo))
-        r.hi = negLo;
-    }
-    return r;
-  }
-  Interval add(const Interval &rhs) const {
-    if (isBottom() || rhs.isBottom())
-      return bottom();
-    Interval r;
-    if (lo && rhs.lo) {
-      int64_t sum;
-      r.lo = __builtin_add_overflow(*lo, *rhs.lo, &sum)
-                 ? std::nullopt
-                 : std::optional<int64_t>(sum);
-    }
-    if (hi && rhs.hi) {
-      int64_t sum;
-      r.hi = __builtin_add_overflow(*hi, *rhs.hi, &sum)
-                 ? std::nullopt
-                 : std::optional<int64_t>(sum);
-    }
-    return r;
-  }
-  Interval subtract(const Interval &rhs) const {
-    if (isBottom() || rhs.isBottom())
-      return bottom();
-    Interval r;
-    if (lo && rhs.hi) {
-      int64_t diff;
-      r.lo = __builtin_sub_overflow(*lo, *rhs.hi, &diff)
-                 ? std::nullopt
-                 : std::optional<int64_t>(diff);
-    }
-    if (hi && rhs.lo) {
-      int64_t diff;
-      r.hi = __builtin_sub_overflow(*hi, *rhs.lo, &diff)
-                 ? std::nullopt
-                 : std::optional<int64_t>(diff);
-    }
-    return r;
-  }
-  /// Ultimate-aligned: [a,b]*[c,d] = [min(ac,ad,bc,bd), max(ac,ad,bc,bd)].
-  /// Uses overflow-safe multiplication; returns top on any overflow.
-  Interval multiply(const Interval &rhs) const {
-    if (isBottom() || rhs.isBottom())
-      return bottom();
-    if (!lo || !hi || !rhs.lo || !rhs.hi)
-      return top();
-    int64_t v00, v01, v10, v11;
-    if (__builtin_mul_overflow(*lo, *rhs.lo, &v00) ||
-        __builtin_mul_overflow(*lo, *rhs.hi, &v01) ||
-        __builtin_mul_overflow(*hi, *rhs.lo, &v10) ||
-        __builtin_mul_overflow(*hi, *rhs.hi, &v11))
-      return top();
-    return {std::min({v00, v01, v10, v11}), std::max({v00, v01, v10, v11}),
-            false};
-  }
-  /// Ultimate: divide; containsZero(rhs) => top.
-  Interval divide(const Interval &rhs) const {
-    if (isBottom() || rhs.isBottom())
-      return bottom();
-    if (rhs.containsZero())
-      return top();
-    if (!lo || !hi || !rhs.lo || !rhs.hi)
-      return top();
-    auto safeDiv = [](int64_t a, int64_t b, int64_t &out) -> bool {
-      if (b == 0 || (a == std::numeric_limits<int64_t>::min() && b == -1))
-        return false;
-      out = a / b;
-      return true;
-    };
-    int64_t v00, v01, v10, v11;
-    if (!safeDiv(*lo, *rhs.lo, v00) || !safeDiv(*lo, *rhs.hi, v01) ||
-        !safeDiv(*hi, *rhs.lo, v10) || !safeDiv(*hi, *rhs.hi, v11))
-      return top();
-    return {std::min({v00, v01, v10, v11}), std::max({v00, v01, v10, v11}),
-            false};
-  }
-  /// Ultimate: intersect — [max(lo,rhs.lo), min(hi,rhs.hi)]; unbounded sides
-  /// preserved.
-  Interval intersect(const Interval &rhs) const {
-    if (isBottom() || rhs.isBottom())
-      return bottom();
-    std::optional<int64_t> l =
-        (lo && rhs.lo) ? std::max(*lo, *rhs.lo) : (lo ? lo : rhs.lo);
-    std::optional<int64_t> h =
-        (hi && rhs.hi) ? std::min(*hi, *rhs.hi) : (hi ? hi : rhs.hi);
-    if (l && h && *l > *h)
-      return bottom();
-    Interval r;
-    r.lo = l;
-    r.hi = h;
-    r.isBottom_ = false;
-    return r;
-  }
-  /// Ultimate: complement — one half when half-unbounded; top when fully
-  /// unbounded; bottom when empty.
-  Interval complement() const {
-    if (isBottom())
-      return top();
-    if (!hasLower() && !hasUpper())
-      return bottom();
-    if (hasLower() && !hasUpper()) {
-      if (*lo == std::numeric_limits<int64_t>::min())
-        return bottom();
-      return {std::nullopt, std::optional<int64_t>(*lo - 1), false};
-    }
-    if (!hasLower() && hasUpper()) {
-      if (*hi == std::numeric_limits<int64_t>::max())
-        return bottom();
-      return {std::optional<int64_t>(*hi + 1), std::nullopt, false};
-    }
-    return top();
-  }
-  SatisfyingInputs satisfyEqual(const Interval &rhs) const;
-  SatisfyingInputs satisfyDistinct(const Interval &rhs) const;
-  SatisfyingInputs satisfyLessOrEqual(const Interval &rhs) const;
-  SatisfyingInputs satisfyGreaterOrEqual(const Interval &rhs) const;
-
-  bool operator==(const Interval &rhs) const {
-    return isBottom_ == rhs.isBottom_ && lo == rhs.lo && hi == rhs.hi;
-  }
-};
-
-struct IntervalRegionOps {
-  static Interval top() { return Interval::top(); }
-  static bool isTop(const Interval &i) { return i.isTop(); }
-  static Interval join(const Interval &a, const Interval &b) {
-    return a.join(b);
-  }
-  static Interval widen(const Interval &a, const Interval &b) {
-    return a.widen(b);
-  }
-  static bool leq(const Interval &ia, const Interval &ib) {
-    if (ia.isBottom())
-      return true;
-    if (ib.isBottom())
-      return false;
-    if (ib.lo.has_value() && (!ia.lo.has_value() || *ia.lo < *ib.lo))
-      return false;
-    if (ib.hi.has_value() && (!ia.hi.has_value() || *ia.hi > *ib.hi))
-      return false;
-    return true;
-  }
-  static bool equals(const Interval &a, const Interval &b) { return a == b; }
-};
-
-/// Ultimate-aligned: SatisfyingInputs for satisfyEqual/satisfyLessOrEqual etc.
-struct SatisfyingInputs {
-  Interval lhs;
-  Interval rhs;
-  SatisfyingInputs() = default;
-  explicit SatisfyingInputs(const Interval &lhsAndRhs)
-      : lhs(lhsAndRhs), rhs(lhsAndRhs) {}
-  SatisfyingInputs(const Interval &l, const Interval &r) : lhs(l), rhs(r) {}
-  const Interval &getLhs() const { return lhs; }
-  const Interval &getRhs() const { return rhs; }
-  SatisfyingInputs swap() const { return SatisfyingInputs(rhs, lhs); }
-};
-
-inline SatisfyingInputs Interval::satisfyEqual(const Interval &rhs) const {
-  return SatisfyingInputs(intersect(rhs));
-}
-inline SatisfyingInputs Interval::satisfyDistinct(const Interval &rhs) const {
-  if (isPoint() && rhs.isPoint() && *lo == *rhs.lo)
-    return SatisfyingInputs(bottom());
-  return SatisfyingInputs(*this, rhs);
-}
-inline SatisfyingInputs
-Interval::satisfyLessOrEqual(const Interval &rhs) const {
-  return SatisfyingInputs(
-      {lo, hi && rhs.hi ? std::min(*hi, *rhs.hi) : hi},
-      {rhs.lo && lo ? std::max(*rhs.lo, *lo) : rhs.lo, rhs.hi});
-}
-inline SatisfyingInputs
-Interval::satisfyGreaterOrEqual(const Interval &rhs) const {
-  return rhs.satisfyLessOrEqual(*this).swap();
-}
-
 /// Interval state: map from Value* to Interval (registers) + optional region
-/// memory (region -> Interval for Load/Store when alias analysis is used).
+/// memory (region -> Interval for Load/Store) + first-class pointer tracking.
 class IntervalState {
 public:
   IntervalState() = default;
@@ -333,18 +86,47 @@ public:
   using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
   RegionMap &regionMemory() { return regionMemory_; }
   const RegionMap &regionMemory() const { return regionMemory_; }
+  using PointerRegionMap =
+      RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
+  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  const PointerRegionMap &pointerRegionMemory() const {
+    return pointerRegionMemory_;
+  }
+  std::optional<PointerAbstractValue>
+  getPointer(const llvm::Value *v) const {
+    auto it = pointers_.find(v);
+    if (it == pointers_.end())
+      return std::nullopt;
+    return it->second;
+  }
+  void setPointer(const llvm::Value *v, PointerAbstractValue p) {
+    if (p.isTop())
+      pointers_.erase(v);
+    else
+      pointers_[v] = std::move(p);
+  }
+  std::unordered_map<const llvm::Value *, PointerAbstractValue> &pointers() {
+    return pointers_;
+  }
+  const std::unordered_map<const llvm::Value *, PointerAbstractValue> &
+  pointers() const {
+    return pointers_;
+  }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
   const std::set<uint32_t> &zeroInitRegions() const {
     return zeroInitRegions_;
   }
   void clearRegionMemory() {
     regionMemory_.clear();
+    pointerRegionMemory_.clear();
     zeroInitRegions_.clear();
   }
 
   bool operator==(const IntervalState &o) const {
     return isBottom_ == o.isBottom_ && intervals_ == o.intervals_ &&
            memory_ == o.memory_ && regionMemory_ == o.regionMemory_ &&
+           pointers_ == o.pointers_ &&
+           pointerRegionMemory_ == o.pointerRegionMemory_ &&
            zeroInitRegions_ == o.zeroInitRegions_;
   }
 
@@ -356,6 +138,8 @@ private:
   std::unordered_map<const llvm::Value *, Interval> intervals_;
   std::unordered_map<const llvm::Value *, Interval> memory_;
   RegionMap regionMemory_;
+  std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
+  PointerRegionMap pointerRegionMemory_;
   std::set<uint32_t> zeroInitRegions_;
 };
 
@@ -448,6 +232,13 @@ public:
     }
     if (!a.regionMemory().leq(b.regionMemory()))
       return false;
+    if (!a.pointerRegionMemory().leq(b.pointerRegionMemory()))
+      return false;
+    for (const auto &kv : b.pointers()) {
+      auto pa = a.getPointer(kv.first).value_or(PointerAbstractValue::top());
+      if (!pa.leq(kv.second))
+        return false;
+    }
     for (uint32_t z : b.zeroInitRegions()) {
       if (a.zeroInitRegions().count(z) == 0)
         return false;
@@ -476,6 +267,14 @@ public:
     }
     r.regionMemory() = a.regionMemory();
     r.regionMemory().joinWith(b.regionMemory());
+    r.pointerRegionMemory() = a.pointerRegionMemory();
+    r.pointerRegionMemory().joinWith(b.pointerRegionMemory());
+    for (const auto &kv : a.pointers()) {
+      auto ob = b.getPointer(kv.first);
+      if (!ob)
+        continue;
+      r.setPointer(kv.first, kv.second.join(*ob));
+    }
     for (uint32_t z : a.zeroInitRegions()) {
       if (b.zeroInitRegions().count(z) != 0)
         r.zeroInitRegions().insert(z);
@@ -508,12 +307,133 @@ public:
     }
     r.regionMemory() = previous.regionMemory();
     r.regionMemory().widenWith(next.regionMemory());
+    r.pointerRegionMemory() = previous.pointerRegionMemory();
+    r.pointerRegionMemory().widenWith(next.pointerRegionMemory());
+    for (const auto &kv : next.pointers()) {
+      auto op = previous.getPointer(kv.first);
+      if (!op)
+        continue;
+      r.setPointer(kv.first, op->widen(kv.second));
+    }
     for (uint32_t z : previous.zeroInitRegions()) {
       if (next.zeroInitRegions().count(z) != 0)
         r.zeroInitRegions().insert(z);
     }
     return r;
   }
+
+  State
+  widenWithThresholds(const State &previous, const State &next,
+                      const std::vector<int64_t> &thresholds) const override {
+    if (next.isBottom())
+      return previous;
+    if (previous.isBottom())
+      return next;
+    if (thresholds.empty())
+      return widen(previous, next);
+    State r(false);
+    for (const auto &kv : next.intervals()) {
+      auto op = previous.get(kv.first);
+      if (!op)
+        continue;
+      r.set(kv.first, op->widenWithThresholds(kv.second, thresholds));
+    }
+    for (const auto &kv : next.memory()) {
+      auto op = previous.getMemory(kv.first);
+      if (!op)
+        continue;
+      r.setMemory(kv.first, op->widenWithThresholds(kv.second, thresholds));
+    }
+    r.regionMemory() = previous.regionMemory();
+    r.regionMemory().widenWithFn(next.regionMemory(),
+                                 [&](const Interval &a, const Interval &b) {
+                                   return a.widenWithThresholds(b, thresholds);
+                                 });
+    r.pointerRegionMemory() = previous.pointerRegionMemory();
+    r.pointerRegionMemory().widenWithFn(
+        next.pointerRegionMemory(),
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          return a.widenWithThresholds(b, thresholds);
+        });
+    for (const auto &kv : next.pointers()) {
+      auto op = previous.getPointer(kv.first);
+      if (!op)
+        continue;
+      r.setPointer(kv.first, op->widenWithThresholds(kv.second, thresholds));
+    }
+    for (uint32_t z : previous.zeroInitRegions()) {
+      if (next.zeroInitRegions().count(z) != 0)
+        r.zeroInitRegions().insert(z);
+    }
+    return r;
+  }
+
+  State narrow(const State &previous, const State &next) const override {
+    if (previous.isBottom() || next.isBottom())
+      return bottom();
+    State r(false);
+    for (const auto &kv : previous.intervals()) {
+      auto on = next.get(kv.first);
+      Interval iv = on ? kv.second.narrow(*on) : kv.second;
+      if (iv.isBottom())
+        return bottom();
+      r.set(kv.first, iv);
+    }
+    for (const auto &kv : next.intervals()) {
+      if (!previous.get(kv.first).has_value())
+        r.set(kv.first, kv.second);
+    }
+    for (const auto &kv : previous.memory()) {
+      auto on = next.getMemory(kv.first);
+      Interval iv = on ? kv.second.narrow(*on) : kv.second;
+      if (iv.isBottom())
+        return bottom();
+      r.setMemory(kv.first, iv);
+    }
+    for (const auto &kv : next.memory()) {
+      if (!previous.getMemory(kv.first).has_value())
+        r.setMemory(kv.first, kv.second);
+    }
+    bool hitBottom = false;
+    r.regionMemory() = previous.regionMemory();
+    r.regionMemory().narrowWithFn(next.regionMemory(),
+                                  [&](const Interval &a, const Interval &b) {
+                                    Interval n = a.narrow(b);
+                                    if (n.isBottom())
+                                      hitBottom = true;
+                                    return n;
+                                  });
+    if (hitBottom)
+      return bottom();
+    r.pointerRegionMemory() = previous.pointerRegionMemory();
+    r.pointerRegionMemory().narrowWithFn(
+        next.pointerRegionMemory(),
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          PointerAbstractValue n = a.narrow(b);
+          if (n.isBottom())
+            hitBottom = true;
+          return n;
+        });
+    if (hitBottom)
+      return bottom();
+    for (const auto &kv : previous.pointers()) {
+      auto on = next.getPointer(kv.first);
+      PointerAbstractValue pv = on ? kv.second.narrow(*on) : kv.second;
+      if (pv.isBottom())
+        return bottom();
+      r.setPointer(kv.first, pv);
+    }
+    for (const auto &kv : next.pointers()) {
+      if (!previous.getPointer(kv.first).has_value())
+        r.setPointer(kv.first, kv.second);
+    }
+    r.zeroInitRegions() = previous.zeroInitRegions();
+    r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
+                               next.zeroInitRegions().end());
+    return r;
+  }
+
+  bool supportsNarrowing() const override { return true; }
 
   State post(const Transition &t, const State &in) const override;
   State postCall(const Transition &t, const State &callerState) const override;
@@ -530,6 +450,11 @@ public:
 
   /// Query the sound interval for \p v in \p state (evaluating constants cleanly).
   static Interval queryInterval(const State &state, const llvm::Value *v);
+
+  /// Query abstract pointer (bases, nullability, offset, allocBytes) for \p v.
+  static PointerAbstractValue
+  queryPointer(const State &state, const llvm::Value *v,
+               const HeapRegionOracle *oracle = nullptr);
 
   /// Narrow \p in by assuming \p condition evaluates to \p truthy.
   State assumeCondition(const State &in, const llvm::Value *condition,

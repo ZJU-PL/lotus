@@ -93,6 +93,7 @@ public:
   }
 
   State post(const Label &t, const State &in) const override;
+  bool supportsSplitBlockTransfer() const override { return false; }
   State postCall(const Label &t, const State &callerState) const override;
   State postReturn(const Label &t, const State &callerState,
                    const State &calleeSummary) const override;

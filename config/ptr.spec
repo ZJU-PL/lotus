@@ -366,6 +366,14 @@ reallocf COPY Ret V Arg0 V
 aligned_alloc ALLOC Arg1
 pvalloc ALLOC Arg0
 kmalloc ALLOC Arg0
+xmalloc ALLOC Arg0
+xzalloc ALLOC Arg0
+xzalloc COPY Ret R NULL V
+xcalloc ALLOC Arg1
+xcalloc COPY Ret R NULL V
+xnmalloc ALLOC Arg0
+xrealloc ALLOC Arg1
+xrealloc COPY Ret V Arg0 V
 mmap ALLOC
 mmap64 ALLOC
 getline ALLOC

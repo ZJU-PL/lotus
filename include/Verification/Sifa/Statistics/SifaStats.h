@@ -75,6 +75,12 @@ public:
 
     // Legacy / convenience alias (same as FLUID_YES_ANSWERS usage in wrappers)
     FLUID_ABSTRACTIONS_APPLIED, // COUNTER
+
+    // Soundness / truncation audit counters
+    LOOP_WIDENING_TOP_FALLBACKS,       // COUNTER
+    CALL_DEPTH_TRUNCATIONS,            // COUNTER
+    CALL_CACHE_TRUNCATIONS,            // COUNTER
+    RECURSION_FIXPOINT_TOP_FALLBACKS,  // COUNTER
   };
 
   void increment(Key k, std::uint64_t by = 1);
