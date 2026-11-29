@@ -156,6 +156,11 @@ struct GraphTraits<const aser::GraphBase<NodeType, EdgeType>> {
     return *(graph->begin());
   }
 
+  // LLVM graph iterators pass value-typed graphs by reference.
+  static NodeRef getEntryNode(const GraphType &graph) {
+    return getEntryNode(&graph);
+  }
+
   // Return iterators that point to the beginning and ending of the child
   // node list for the specified node.
   static ChildIteratorType child_begin(NodeRef node) {
