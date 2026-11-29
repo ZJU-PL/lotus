@@ -243,12 +243,13 @@ private:
   }
 
   __attribute__((warn_unused_result)) static inline const CallGraphNode<ctx> *
-  getDirectNode(LangModelTy *model, const ctx *C, const llvm::Function *F) {
+  getDirectNode(const LangModelTy *model, const ctx *C,
+                const llvm::Function *F) {
     return model->getDirectNode(C, F);
   }
 
   __attribute__((warn_unused_result)) static inline const CallGraphNode<ctx> *
-  getDirectNodeOrNull(LangModelTy *model, const ctx *C,
+  getDirectNodeOrNull(const LangModelTy *model, const ctx *C,
                       const llvm::Function *F) {
     return model->getDirectNodeOrNull(C, F);
   }
@@ -256,20 +257,21 @@ private:
   __attribute__((warn_unused_result)) __attribute__((
       deprecated("use getInDirectCallSite(ctx, instruction) "
                  "instead"))) static inline const CallGraphNode<ctx> *
-  getInDirectNode(LangModelTy *model, const ctx *C,
+  getInDirectNode(const LangModelTy *model, const ctx *C,
                   const llvm::Instruction *I) {
     return model->getInDirectNode(C, I);
   }
 
   __attribute__((
       warn_unused_result)) static inline const InDirectCallSite<ctx> *
-  getInDirectCallSite(LangModelTy *model, const ctx *C,
+  getInDirectCallSite(const LangModelTy *model, const ctx *C,
                       const llvm::Instruction *I) {
     const CallGraphNode<ctx> *node = model->getInDirectNode(C, I);
     return node ? node->getTargetFunPtr() : nullptr;
   }
 
-  static inline NodeID getSuperNodeIDForValue(LangModelTy *model, const ctx *C,
+  static inline NodeID getSuperNodeIDForValue(const LangModelTy *model,
+                                              const ctx *C,
                                               const llvm::Value *V) {
     auto result = model->getPtrNodeOrNull(C, V);
     if (result) {

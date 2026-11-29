@@ -50,6 +50,10 @@ public:
 
   __attribute__((warn_unused_result)) inline ObjNode *getObjNode() const { return objNode; }
 
+  __attribute__((warn_unused_result)) inline ObjNode *getObjNodeOrNull() const {
+    return objNode;
+  }
+
   __attribute__((warn_unused_result)) inline AllocType getAllocType() const {
     return this->getAllocSite().getAllocType();
   }
@@ -72,6 +76,18 @@ public:
 
   __attribute__((warn_unused_result)) inline bool isHeapObj() const {
     return this->getAllocType() == AllocType::Heap;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isNullObj() const {
+    return this->getAllocType() == AllocType::Null;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isUniversalObj() const {
+    return this->getAllocType() == AllocType::Universal;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isSpecialObj() const {
+    return isNullObj() || isUniversalObj();
   }
 
   __attribute__((warn_unused_result)) inline std::string toString(bool detailed = true) const {

@@ -752,13 +752,21 @@ public:
     return (*consGraph)[id];
   }
 
+  NodeID getSuperNodeIDForValue(const ctx *context,
+                                const llvm::Value *V) const {
+    if (!V || !V->getType()->isPointerTy() || !langModel) {
+      return INVALID_NODE_ID;
+    }
+    return LMT::getSuperNodeIDForValue(langModel.get(), context, V);
+  }
+
   void getPointsTo(const ctx *context, const llvm::Value *V,
                    std::vector<const ObjTy *> &result) const {
     assert(V->getType()->isPointerTy());
 
     // get the node value
     NodeID node = LMT::getSuperNodeIDForValue(langModel.get(), context, V);
-    if (node == INVALID_NODE_ID) {
+    if (node == INVALID_NODE_ID || PT::isEmpty(node)) {
       return;
     }
 
@@ -861,20 +869,20 @@ public:
 
   __attribute__((warn_unused_result))
   inline const CallGraphNode<ctx> *getDirectNode(const ctx *C,
-                                                 const llvm::Function *F) {
+                                                 const llvm::Function *F) const {
     return LMT::getDirectNode(this->getLangModel(), C,
                               F); //->getDirectNode(C, F);
   }
 
   __attribute__((warn_unused_result))
   inline const CallGraphNode<ctx> *
-  getDirectNodeOrNull(const ctx *C, const llvm::Function *F) {
+  getDirectNodeOrNull(const ctx *C, const llvm::Function *F) const {
     return LMT::getDirectNodeOrNull(this->getLangModel(), C, F);
   }
 
   __attribute__((warn_unused_result))
   inline const InDirectCallSite<ctx> *
-  getInDirectCallSite(const ctx *C, const llvm::Instruction *I) {
+  getInDirectCallSite(const ctx *C, const llvm::Instruction *I) const {
     return LMT::getInDirectCallSite(this->getLangModel(), C, I);
   }
 };

@@ -139,7 +139,7 @@ protected:
     return this->get(C, V)->getPtrNode();
   }
 
-  inline PtrNode *getPtrNodeOrNull(const ctx *C, const llvm::Value *V) {
+  inline PtrNode *getPtrNodeOrNull(const ctx *C, const llvm::Value *V) const {
     V = Canonicalizer::canonicalize(V);
     if (LLVM_UNLIKELY(V == uniPtrNode->getPointer()->getValue())) {
       return uniPtrNode;

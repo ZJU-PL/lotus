@@ -59,6 +59,10 @@ static cl::opt<bool>
 static cl::opt<bool> DumpStats("dump-stats",
                                cl::desc("Print analysis statistics"),
                                cl::init(true));
+static cl::opt<bool> DumpModRef(
+    "dump-modref",
+    cl::desc("Run Mod/Ref analysis over solved AserPTA and dump summaries"),
+    cl::init(false));
 
 static cl::opt<std::string> OutputFile("o", cl::desc("Output file for results"),
                                        cl::value_desc("filename"));
@@ -188,14 +192,14 @@ int main(int argc, char **argv) {
         if (AnalysisMode == "ci") {
           // Context-insensitive
           if (SolverType == "basic") {
-            runAnalysis<CIBasicSolver<Pts>>(*module, analysisOptions,
-                                            DumpStats);
+            runAnalysis<CIBasicSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                            DumpModRef, specManager.get());
           } else if (SolverType == "wave") {
-            runAnalysis<CIWaveSolver<Pts>>(*module, analysisOptions,
-                                           DumpStats);
+            runAnalysis<CIWaveSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                           DumpModRef, specManager.get());
           } else if (SolverType == "deep") {
-            runAnalysis<CIDeepSolver<Pts>>(*module, analysisOptions,
-                                           DumpStats);
+            runAnalysis<CIDeepSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                           DumpModRef, specManager.get());
           } else {
             errs() << "Unknown solver type: " << SolverType << "\n";
             return 1;
@@ -203,14 +207,14 @@ int main(int argc, char **argv) {
         } else if (AnalysisMode == "1-cfa") {
           // 1-call-site sensitive
           if (SolverType == "basic") {
-            runAnalysis<CS1BasicSolver<Pts>>(*module, analysisOptions,
-                                             DumpStats);
+            runAnalysis<CS1BasicSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                             DumpModRef, specManager.get());
           } else if (SolverType == "wave") {
-            runAnalysis<CS1WaveSolver<Pts>>(*module, analysisOptions,
-                                            DumpStats);
+            runAnalysis<CS1WaveSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                            DumpModRef, specManager.get());
           } else if (SolverType == "deep") {
-            runAnalysis<CS1DeepSolver<Pts>>(*module, analysisOptions,
-                                            DumpStats);
+            runAnalysis<CS1DeepSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                            DumpModRef, specManager.get());
           } else {
             errs() << "Unknown solver type: " << SolverType << "\n";
             return 1;
@@ -218,14 +222,14 @@ int main(int argc, char **argv) {
         } else if (AnalysisMode == "2-cfa") {
           // 2-call-site sensitive
           if (SolverType == "basic") {
-            runAnalysis<CS2BasicSolver<Pts>>(*module, analysisOptions,
-                                             DumpStats);
+            runAnalysis<CS2BasicSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                             DumpModRef, specManager.get());
           } else if (SolverType == "wave") {
-            runAnalysis<CS2WaveSolver<Pts>>(*module, analysisOptions,
-                                            DumpStats);
+            runAnalysis<CS2WaveSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                            DumpModRef, specManager.get());
           } else if (SolverType == "deep") {
-            runAnalysis<CS2DeepSolver<Pts>>(*module, analysisOptions,
-                                            DumpStats);
+            runAnalysis<CS2DeepSolver<Pts>>(*module, DumpStats, analysisOptions,
+                                            DumpModRef, specManager.get());
           } else {
             errs() << "Unknown solver type: " << SolverType << "\n";
             return 1;
@@ -233,14 +237,17 @@ int main(int argc, char **argv) {
         } else if (AnalysisMode == "origin") {
           // Origin-sensitive
           if (SolverType == "basic") {
-            runAnalysis<OriginBasicSolver<Pts>>(*module, analysisOptions,
-                                                DumpStats);
+            runAnalysis<OriginBasicSolver<Pts>>(*module, DumpStats,
+                                                analysisOptions, DumpModRef,
+                                                specManager.get());
           } else if (SolverType == "wave") {
-            runAnalysis<OriginWaveSolver<Pts>>(*module, analysisOptions,
-                                               DumpStats);
+            runAnalysis<OriginWaveSolver<Pts>>(*module, DumpStats,
+                                               analysisOptions, DumpModRef,
+                                               specManager.get());
           } else if (SolverType == "deep") {
-            runAnalysis<OriginDeepSolver<Pts>>(*module, analysisOptions,
-                                               DumpStats);
+            runAnalysis<OriginDeepSolver<Pts>>(*module, DumpStats,
+                                               analysisOptions, DumpModRef,
+                                               specManager.get());
           } else {
             errs() << "Unknown solver type: " << SolverType << "\n";
             return 1;

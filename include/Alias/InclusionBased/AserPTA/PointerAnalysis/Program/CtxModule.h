@@ -430,21 +430,22 @@ public:
   }
 
   __attribute__((warn_unused_result)) inline const llvm::Module *
-  getLLVMModule() {
+  getLLVMModule() const {
     return this->llvmModule;
   }
 
   __attribute__((warn_unused_result)) inline const llvm::DataLayout &
-  getDataLayout() {
+  getDataLayout() const {
     return this->llvmModule->getDataLayout();
   }
 
-  __attribute__((warn_unused_result)) inline const CallGraphTy *getCallGraph() {
+  __attribute__((warn_unused_result)) inline const CallGraphTy *
+  getCallGraph() const {
     return callGraph.get();
   }
 
   __attribute__((warn_unused_result)) inline const CallGraphNode<ctx> *
-  getDirectNode(const ctx *C, const llvm::Function *F) {
+  getDirectNode(const ctx *C, const llvm::Function *F) const {
     auto it = ctxFunMap.find(std::make_pair(C, F));
     assert(it != ctxFunMap.end());
 
@@ -452,7 +453,7 @@ public:
   }
 
   __attribute__((warn_unused_result)) inline const CallGraphNode<ctx> *
-  getDirectNodeOrNull(const ctx *C, const llvm::Function *F) {
+  getDirectNodeOrNull(const ctx *C, const llvm::Function *F) const {
     auto it = ctxFunMap.find(std::make_pair(C, F));
     if (it == ctxFunMap.end()) {
       return nullptr;
@@ -462,7 +463,7 @@ public:
   }
 
   __attribute__((warn_unused_result)) inline const CallGraphNode<ctx> *
-  getInDirectNode(const ctx *C, const llvm::Instruction *I) {
+  getInDirectNode(const ctx *C, const llvm::Instruction *I) const {
     auto it = ctxFunPtrMap.find(std::make_pair(C, I));
     if (it == ctxFunPtrMap.end()) {
       return nullptr;

@@ -29,8 +29,6 @@ private:
     objNode = node;
   }
 
-  __attribute__((warn_unused_result)) inline ObjNode *getObjNodeOrNull() const { return objNode; }
-
   inline const FSObject<ctx> *getObjIndexedByVar(size_t stepSize) const {
     // when we encounter an object that indexed by variable, we need to ensure
     // that we are indexing an array although C++/C allows using variable to
@@ -88,6 +86,22 @@ public:
     return objNode;
   }
 
+  __attribute__((warn_unused_result)) inline ObjNode *getObjNodeOrNull() const {
+    return objNode;
+  }
+
+  __attribute__((warn_unused_result)) inline const MemBlock<ctx> *getMemBlock() const {
+    return memBlock;
+  }
+
+  __attribute__((warn_unused_result)) inline size_t getPhysicalOffset() const {
+    return pOffset;
+  }
+
+  __attribute__((warn_unused_result)) inline size_t getLayoutOffset() const {
+    return lOffset;
+  }
+
   __attribute__((warn_unused_result)) inline AllocType getAllocType() const {
     return this->getAllocSite().getAllocType();
   }
@@ -110,6 +124,26 @@ public:
 
   __attribute__((warn_unused_result)) inline bool isHeapObj() const {
     return this->getAllocType() == AllocType::Heap;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isNullObj() const {
+    return this->getAllocType() == AllocType::Null;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isUniversalObj() const {
+    return this->getAllocType() == AllocType::Universal;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isSpecialObj() const {
+    return isNullObj() || isUniversalObj();
+  }
+
+  __attribute__((warn_unused_result)) inline bool isAggregateObj() const {
+    return this->memBlock->isAggregateBlock();
+  }
+
+  __attribute__((warn_unused_result)) inline bool isScalarObj() const {
+    return this->memBlock->isScalarBlock();
   }
 
   __attribute__((warn_unused_result)) inline bool isFIObject() const {

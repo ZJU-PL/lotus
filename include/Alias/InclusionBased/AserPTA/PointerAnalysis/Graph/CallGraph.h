@@ -3,6 +3,7 @@
 //
 #pragma once
 
+#include "Alias/InclusionBased/AserPTA/PointerAnalysis/Context/CtxTrait.h"
 #include "Alias/InclusionBased/AserPTA/PointerAnalysis/Graph/GraphBase/GraphBase.h"
 #include "Alias/InclusionBased/AserPTA/PointerAnalysis/Program/CtxFunction.h"
 #include "Alias/InclusionBased/AserPTA/PointerAnalysis/Program/Program.h"

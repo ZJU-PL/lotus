@@ -57,6 +57,14 @@ public:
     return allocSite;
   }
 
+  __attribute__((warn_unused_result)) inline AllocType getAllocType() const {
+    return allocSite.getAllocType();
+  }
+
+  __attribute__((warn_unused_result)) inline MemBlockKind getKind() const {
+    return kind;
+  }
+
   __attribute__((warn_unused_result)) inline bool validateStepSize(size_t pOffset, size_t stepSize) {
     switch (kind) {
     case MemBlockKind::Aggregate:
@@ -73,8 +81,56 @@ public:
     }
   }
 
-  __attribute__((warn_unused_result)) inline bool isFIBlock() {
+  __attribute__((warn_unused_result)) inline bool isAggregateBlock() const {
+    return kind == MemBlockKind::Aggregate;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isFIBlock() const {
     return kind == MemBlockKind::FIBlock;
+  }
+
+  __attribute__((warn_unused_result)) inline bool isScalarBlock() const {
+    return kind == MemBlockKind::Scalar;
+  }
+
+  __attribute__((warn_unused_result)) inline const MemLayout *getLayout() const {
+    if (kind == MemBlockKind::Aggregate) {
+      return static_cast<const AggregateMemBlock<ctx> *>(this)->getLayout();
+    }
+    return nullptr;
+  }
+
+  __attribute__((warn_unused_result)) inline const FSObject<ctx> *getExistingObjectAt(size_t offset) const {
+    switch (kind) {
+    case MemBlockKind::Aggregate:
+      return static_cast<const AggregateMemBlock<ctx> *>(this)
+          ->findExistingObject(offset);
+    case MemBlockKind::FIBlock:
+      return &static_cast<const FIMemBlock<ctx> *>(this)->object;
+    case MemBlockKind::Scalar:
+      return offset == 0 ? &static_cast<const ScalarMemBlock<ctx> *>(this)->object
+                         : nullptr;
+    default:
+      llvm_unreachable("Unknown MemBlockKind");
+    }
+  }
+
+  template <typename Callback>
+  inline void forEachInstantiatedObject(Callback &&cb) const {
+    switch (kind) {
+    case MemBlockKind::Aggregate:
+      static_cast<const AggregateMemBlock<ctx> *>(this)
+          ->forEachInstantiatedObject(std::forward<Callback>(cb));
+      break;
+    case MemBlockKind::FIBlock:
+      cb(&static_cast<const FIMemBlock<ctx> *>(this)->object);
+      break;
+    case MemBlockKind::Scalar:
+      cb(&static_cast<const ScalarMemBlock<ctx> *>(this)->object);
+      break;
+    default:
+      llvm_unreachable("Unknown MemBlockKind");
+    }
   }
 
   // nullptr if the memory block can not be indexed (scalar memory object) and
@@ -151,6 +207,33 @@ private:
 
   // this vector is indexed by logical indices
   std::vector<std::unique_ptr<FSObject<ctx>>> fieldObjs;
+  // offset is the physical offset
+  const FSObject<ctx> *findExistingObject(size_t pOffset) const {
+    if (fieldObjs.empty()) {
+      return nullptr;
+    }
+    if (pOffset == 0) {
+      return fieldObjs[0].get();
+    }
+    size_t lOffset = layout->indexPhysicalOffset(pOffset);
+    int fieldNum = layout->getLogicalOffset(lOffset);
+    if (fieldNum >= 0 && static_cast<size_t>(fieldNum) < fieldObjs.size()) {
+      return fieldObjs[fieldNum].get();
+    }
+    return nullptr;
+  }
+
+  template <typename Callback>
+  void forEachInstantiatedObject(Callback &&cb) const {
+    for (const auto &obj : fieldObjs) {
+      if (obj) {
+        cb(obj.get());
+      }
+    }
+  }
+
+  const MemLayout *getLayout() const { return layout; }
+
   // offset is the physical offset
   FSObject<ctx> *indexMemoryBlock(size_t pOffset) {
     if (pOffset == 0) {

@@ -1,1 +1,1 @@
-lotus_collect_test_sources(alias_tests AserPTATest.cpp)
+lotus_collect_test_sources(alias_tests AserPTATest.cpp AserPTAModRefTest.cpp)

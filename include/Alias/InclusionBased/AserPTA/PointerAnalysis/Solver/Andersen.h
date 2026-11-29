@@ -10,17 +10,26 @@ namespace aser {
 
 template <typename LangModel>
 class Andersen : public SolverBase<LangModel, Andersen<LangModel>> {
-private:
+public:
   using super = SolverBase<LangModel, Andersen<LangModel>>;
+  using PT = typename super::PT;
+  using LMT = typename super::LMT;
+  using MMT = typename super::MMT;
   using ctx = typename super::ctx;
-
+  using CT = typename super::CT;
+  using ObjTy = typename super::ObjTy;
+  using PtsTy = typename super::PtsTy;
+  using MemModel = typename super::MemModel;
   using CGNodeTy = typename super::CGNodeTy;
+  using ObjNodeTy = typename super::ObjNodeTy;
+  using PtrNodeTy = typename super::PtrNodeTy;
+  using CallNodeTy = typename super::CallNodeTy;
+  using CallGraphTy = typename super::CallGraphTy;
   using ConsGraphTy = typename super::ConsGraphTy;
-  using WorkListTy = std::queue<CGNodeTy *>;
 
-  using LMT = LangModelTrait<LangModel>;
+private:
+  using WorkListTy = std::queue<CGNodeTy *>;
   using GT = llvm::GraphTraits<ConsGraphTy>;
-  using PT = PTSTrait<typename super::PtsTy>;
 
 protected:
   void processNode(CGNodeTy *src, WorkListTy &workList) {

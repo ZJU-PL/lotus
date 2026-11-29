@@ -8,6 +8,7 @@
 #pragma once
 
 #include "Alias/InclusionBased/AserPTA/AnalysisOptions.h"
+#include "Alias/InclusionBased/AserPTA/PointerAnalysis/ModRefAnalysis.h"
 #include "Alias/InclusionBased/AserPTA/PointerAnalysis/PointerAnalysisPass.h"
 #include "Alias/InclusionBased/AserPTA/PreProcessing/Passes/CanonicalizeGEPPass.h"
 #include "Alias/InclusionBased/AserPTA/PreProcessing/Passes/LoweringMemCpyPass.h"
@@ -27,13 +28,18 @@ namespace aser {
 template <typename PTASolver> class PTADriverPass : public llvm::ModulePass {
 private:
   bool dumpStats;
+  bool dumpModRef;
   AnalysisOptions options;
+  const lotus::alias::AliasSpecManager *specMgr;
 
 public:
   static char ID;
   PTADriverPass(bool dumpStats = true,
-                const AnalysisOptions &options = AnalysisOptions())
-      : ModulePass(ID), dumpStats(dumpStats), options(options) {}
+                const AnalysisOptions &options = AnalysisOptions(),
+                bool dumpModRef = false,
+                const lotus::alias::AliasSpecManager *specMgr = nullptr)
+      : ModulePass(ID), dumpStats(dumpStats), dumpModRef(dumpModRef),
+        options(options), specMgr(specMgr) {}
 
   void getAnalysisUsage(llvm::AnalysisUsage &AU) const override {
     AU.addRequired<PointerAnalysisPass<PTASolver>>();
@@ -44,15 +50,20 @@ public:
       llvm::ResetStatistics();
     }
 
-    getAnalysis<PointerAnalysisPass<PTASolver>>().analyze(&M, "main",
-                                                          options);
+    auto &ptaPass = getAnalysis<PointerAnalysisPass<PTASolver>>();
+    ptaPass.analyze(&M, "main", options);
+
+    if (dumpModRef) {
+      ModRefAnalysis<PTASolver> modRef(*ptaPass.getPTA(), specMgr);
+      modRef.dump(llvm::outs());
+    }
 
     if (dumpStats) {
       llvm::PrintStatistics(llvm::outs());
       llvm::ResetStatistics();
     }
 
-    getAnalysis<PointerAnalysisPass<PTASolver>>().release();
+    ptaPass.release();
     return false;
   }
 };
@@ -65,7 +76,8 @@ template <typename PTASolver> char PTADriverPass<PTASolver>::ID = 0;
 /// @param dumpStats Whether to dump analysis statistics.
 template <typename Solver>
 void runAnalysis(llvm::Module &M, bool dumpStats,
-                 const AnalysisOptions &options) {
+                 const AnalysisOptions &options, bool dumpModRef = false,
+                 const lotus::alias::AliasSpecManager *specMgr = nullptr) {
   llvm::legacy::PassManager passes;
 
   // Preprocessing passes
@@ -79,7 +91,7 @@ void runAnalysis(llvm::Module &M, bool dumpStats,
   // Analysis passes
   auto *ptaPass = new PointerAnalysisPass<Solver>(options);
   passes.add(ptaPass);
-  passes.add(new PTADriverPass<Solver>(dumpStats, options));
+  passes.add(new PTADriverPass<Solver>(dumpStats, options, dumpModRef, specMgr));
 
   llvm::errs() << "Running pointer analysis...\n";
   passes.run(M);
