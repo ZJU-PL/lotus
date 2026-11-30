@@ -1,10 +1,7 @@
 //===-- Verification/Sifa/Summarizers/ICallSummarizer.h -------------------===//
 //
-// Call summarization interface (ported from Ultimate Library-Sifa).
+// Call summarization interface
 //
-// Paper (TACAS 2020 "Ultimate Taipan..."): the call summarization operator
-// computes a summary for a procedure call. IcfgInterpreter uses this when
-// interpreting ReturnSummary transitions.
 //
 //===----------------------------------------------------------------------===//
 

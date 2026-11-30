@@ -1,12 +1,9 @@
 //===-- Verification/Sifa/CallGraph.h -------------------------------------===//
 //
-// Call graph for interprocedural Sifa (ported from Ultimate Library-Sifa).
+// Call graph for interprocedural Sifa.
 //
 // Detects which procedures have to be interpreted to reach a given set of
-// locations of interest (LOIs). Aligns with Ultimate's CallGraph:
-// - LOIs per procedure, mCalls/mCalledBy, successorsOfInterest,
-// - initialProceduresOfInterest, callClosure, relevantProceduresTopsorted.
-// Throws if the program is recursive (no topological order).
+// locations of interest (LOIs). 
 //
 //===----------------------------------------------------------------------===//
 
@@ -38,7 +35,6 @@ class CallGraph {
 public:
   using LOI = std::pair<const llvm::Function *, const llvm::BasicBlock *>;
 
-  /// Ultimate-aligned: gather LOIs from all "error" blocks in the module.
   /// Returns (Function, BasicBlock) for each block that contains a call to an
   /// error-like function (e.g. __VERIFIER_error, abort, __assert_fail).
   /// Optional \p errorFunctionNames: additional names to treat as error
@@ -54,9 +50,6 @@ public:
             const std::vector<LOI> &locationsOfInterest,
             const symabs_ai::HeapRegionOracle *oracle = nullptr);
 
-  /// Ultimate-aligned: build call graph from all given initial procedures.
-  /// Procedures outside \p initialProcedures are ignored unless they are in the
-  /// forward call closure of one of those entries.
   CallGraph(const llvm::Module &M,
             llvm::ArrayRef<const llvm::Function *> initialProcedures,
             const std::vector<LOI> &locationsOfInterest,

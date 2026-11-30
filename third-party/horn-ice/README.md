@@ -15,5 +15,4 @@ OOPSLA 18: Horn-ICE learning for synthesizing invariants and contracts https://d
 
 ## Other Baselines
 
-- Ultimate Automizer
 - Z3:  PDR (the Spacer engine)

@@ -5,8 +5,6 @@
 // labels, compute a regular expression describing all paths between two
 // nodes (Tarjan, "Fast Algorithms for Solving Path Problems", 1981).
 //
-// Migrated from Ultimate Library-PathExpressions (v0.3.1).
-//
 //===----------------------------------------------------------------------===//
 
 #pragma once

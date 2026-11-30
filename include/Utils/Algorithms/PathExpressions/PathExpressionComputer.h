@@ -4,7 +4,6 @@
 // all paths between two nodes). Algorithm: Tarjan, "Fast Algorithms for
 // Solving Path Problems", 1981, Chapter 2.
 //
-// Migrated from Ultimate Library-PathExpressions (v0.3.1).
 //
 //===----------------------------------------------------------------------===//
 

@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Worklist/PriorityWorklist.h ---------------------===//
 //
-// Priority worklist based on a custom order (ported from Ultimate Sifa).
+// Priority worklist based on a custom order.
 //
 // Only work items present in the custom order can be inserted.
 //
@@ -74,7 +74,6 @@ public:
     return currentInput_;
   }
 
-  /// Ultimate-aligned: toString() — string representation (e.g. for logging).
   std::string toString() const {
     return "PriorityWorklist(size=" +
            std::to_string(pq_.size() + (hasCurrent_ ? 1u : 0u)) + ")";

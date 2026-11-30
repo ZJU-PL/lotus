@@ -1,9 +1,5 @@
 //===-- PathExpressions/Regex.h - Regular expressions for path labels ---===//
 //
-// Migrated from Ultimate Library-PathExpressions (v0.3.1).
-// Original Java package:
-// de.uni_freiburg.informatik.ultimate.lib.pathexpressions.regex
-//
 // Provides the regex AST, structural equality, a visitor interface, Tarjan's
 // simplification operators, and faithful string renderings.
 //
@@ -273,8 +269,6 @@ template <typename L> struct Regex {
     if (b->isEmptySet()) {
       return a;
     }
-    // Not part of Tarjan's simplification operator "[R]" but present in
-    // Ultimate.
     if (a->equals(*b)) {
       return a;
     }

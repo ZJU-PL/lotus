@@ -1,15 +1,6 @@
 //===-- Verification/Sifa/Interpreter/DagInterpreter.h --------------------===//
 //
-// DAG interpreter (ported from Ultimate Library-Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan with Symbolic Interpretation and Fluid
-// Abstractions"): analyzes a RegexDAG in topological order, applying the post
-// operator (domain_.post) for literals, loop summarization for Star, and call
-// summarization for ReturnSummary transitions. Uses IFluid to decide when to
-// apply abstraction (domain_.alpha). Multiple incoming edges -> join (∨).
-//
-// The DAG encodes a regex; interpretation propagates an abstract state from
-// overlay sources to overlay sinks.
+// DAG interpreter.
 //
 //===----------------------------------------------------------------------===//
 
@@ -144,8 +135,6 @@ public:
   }
 
 private:
-  /// Ultimate-aligned: isBottomLiteral first (cheap), then isEqBottom only at
-  /// branches.
   bool earlyExitAfterStep(const IDagOverlay<L> &overlay, Node *curNode,
                           const State &curOut) {
     bool earlyExit = domain_.isBottomLiteral(curOut);

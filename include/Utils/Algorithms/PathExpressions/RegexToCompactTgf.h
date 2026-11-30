@@ -1,8 +1,5 @@
 //===-- PathExpressions/RegexToCompactTgf.h - Compressed regex TGF --------===//
 //
-// Migrated from Ultimate Library-PathExpressions (v0.3.1):
-// de.uni_freiburg.informatik.ultimate.lib.pathexpressions.regex.RegexToCompactTgf
-//
 // Like RegexToTgf, but compresses nested unions/concatenations into a single
 // node with multiple children (lossy w.r.t. parenthesization).
 //

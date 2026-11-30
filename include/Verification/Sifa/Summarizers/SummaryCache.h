@@ -1,11 +1,7 @@
 //===-- Verification/Sifa/Summarizers/SummaryCache.h
 //-----------------------===//
 //
-// Standalone re-use summary cache (ported from Ultimate Library-Sifa).
-//
-// Ultimate SummaryCache is not an ICallSummarizer: it stores (input, summary)
-// and reUseOrCompute(input, isSubsetEq, computeSummary, tools) finds cached
-// entries where input ⊆ knownInput, returns meet(supersets) or compute & cache.
+// Standalone re-use summary cache
 //
 //===----------------------------------------------------------------------===//
 

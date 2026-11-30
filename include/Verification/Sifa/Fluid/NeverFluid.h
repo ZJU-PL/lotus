@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Fluid/NeverFluid.h ------------------------------===//
 //
-// Never abstract (ported from Ultimate Sifa).
+// Never abstract.
 //
 //===----------------------------------------------------------------------===//
 

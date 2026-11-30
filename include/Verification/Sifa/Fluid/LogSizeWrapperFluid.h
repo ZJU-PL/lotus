@@ -1,10 +1,6 @@
 //===-- Verification/Sifa/Fluid/LogSizeWrapperFluid.h ---------------------===//
 //
-// Fluid wrapper that logs size before delegating (Ultimate-aligned).
-//
-// Ultimate's LogSizeWrapperFluid logs "Predicate has dag size %s and %d
-// disjunct(s). Abstraction will/won't be applied." when debug enabled. Optional
-// size/disjunct functions and log callback enable the same.
+// Fluid wrapper that logs size before delegating.
 //
 //===----------------------------------------------------------------------===//
 
@@ -29,8 +25,6 @@ public:
 
   explicit LogSizeWrapperFluid(IFluid<StateT> &inner) : inner_(inner) {}
 
-  /// Ultimate-aligned: optional size/disjunct and log callback for debug
-  /// logging.
   LogSizeWrapperFluid(IFluid<StateT> &inner, std::optional<SizeFn> sizeFn,
                       std::optional<SizeFn> disjunctFn,
                       std::optional<LogFn> logFn)

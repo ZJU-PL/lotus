@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/Fluid/IFluid.h ----------------------------------===//
 //
-// Fluid abstraction policy interface (ported from Ultimate Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan..."): fluids are heuristics that govern
-// the choice of abstraction function and when to apply it. They decide when
-// to abstract (domain_.alpha) to avoid blow-up; different fluids (NeverFluid,
-// SizeLimitFluid, LogSizeWrapperFluid) can be swapped.
+// Fluid abstraction policy interface.
 //
 //===----------------------------------------------------------------------===//
 

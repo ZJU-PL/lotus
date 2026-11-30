@@ -40,7 +40,7 @@ Include paths mirror these subdirectories directly, e.g. `Concurrency/Core/Concu
 - **JoinTargetAnalysis**: For each pthread_join, computes the set of pthread_create calls that may be joined (join's arg0 may alias fork's arg0). Supports unambiguous-join reasoning for MHP refinement.
 
 
-## Data-race checker (Ultimate-style witness schema)
+## Data-race checker
 
 - **Sync object exclusion**: Accesses to lock/cond/barrier objects (first arg of pthread_mutex_*, pthread_cond_*, pthread_barrier_*) are excluded from race checking.
 - **Data-race report schema**: ConcurrencyBugReport supports optional **DataRaceInfo** (access path, read/write, conflicting pair) for witness/SARIF.

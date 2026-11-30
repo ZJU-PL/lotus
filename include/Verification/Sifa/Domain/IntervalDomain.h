@@ -1,7 +1,7 @@
 //===-- Verification/Sifa/Domain/IntervalDomain.h
 //--------------------------===//
 //
-// Interval domain for Sifa (ported from Ultimate Library-Sifa).
+// Interval domain for Sifa
 //
 // State: map from LLVM Value* to [lo, hi]. Join = interval hull, widen =
 // standard. post(Edge): applies instruction-level transfer over the source

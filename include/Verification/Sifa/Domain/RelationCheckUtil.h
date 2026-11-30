@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/Domain/RelationCheckUtil.h ----------------------===//
 //
-// Relation checks isEqBottom / isSubsetEq (Ultimate RelationCheckUtil-aligned).
-//
-// Ultimate: isEqBottom_SolverAlphaSolver(tools, domain, pred),
-// isSubsetEq_SolverAlphaSolver(tools, domain, left, right) using SymbolicTools
-// (isFalse, implies) and domain.alpha in a loop. Lotus: no solver; we delegate
-// to domain.isBottom and domain.leq; tools overload for API alignment.
+// Relation checks isEqBottom / isSubsetEq.
 //
 //===----------------------------------------------------------------------===//
 
@@ -18,8 +13,6 @@
 namespace lotus {
 namespace sifa {
 
-/// Ultimate RelationCheckUtil: static methods isEqBottom_SolverAlphaSolver,
-/// isSubsetEq_SolverAlphaSolver.
 template <typename LabelT, typename StateT> class RelationCheckUtil {
 public:
   using Domain = AbstractDomain<LabelT, StateT>;
@@ -27,8 +20,6 @@ public:
   using Result = ResultForAlteredInputs<State>;
   using Tools = SymbolicTools<LabelT, StateT>;
 
-  /// Ultimate: isEqBottom_SolverAlphaSolver(tools, domain, pred). Lotus: no
-  /// solver; one-shot domain.isBottom.
   static Result isEqBottom_SolverAlphaSolver(const Tools &,
                                              const Domain &domain,
                                              const State &s) {
@@ -39,9 +30,7 @@ public:
     Result r(s, domain.bottom(), domain.isBottom(s), false);
     return r;
   }
-
-  /// Ultimate: isSubsetEq_SolverAlphaSolver(tools, domain, left, right). Lotus:
-  /// one-shot domain.leq.
+  
   static Result isSubsetEq_SolverAlphaSolver(const Tools &,
                                              const Domain &domain,
                                              const State &subset,

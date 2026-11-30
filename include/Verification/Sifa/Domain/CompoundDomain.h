@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/Domain/CompoundDomain.h -------------------------===//
 //
-// Product of multiple domains (Ultimate CompoundDomain-aligned).
-//
-// Ultimate's CompoundDomain(SymbolicTools, Collection<IDomain>) delegates
-// join/widen/isEqBottom/isSubsetEq/alpha to each subdomain and combines
-// results with and(...). In lotus we use a product state: join and widen
-// are component-wise; bottom is (bottom_1,...,bottom_n).
+// Product of multiple domains.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,8 +14,6 @@
 namespace lotus {
 namespace sifa {
 
-/// Product of two domains (Ultimate CompoundDomain for N=2).
-/// State = (State1, State2); all operations component-wise.
 template <typename LabelT, typename State1, typename State2>
 class CompoundDomain final
     : public AbstractDomain<LabelT, std::pair<State1, State2>> {

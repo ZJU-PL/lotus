@@ -169,5 +169,3 @@ Algorithm references
   <https://www.cis.upenn.edu/~alur/Stoc04.pdf>`_.
 * Carayol and Hague, `Saturation algorithms for model-checking pushdown systems
   <https://www.cs.rhul.ac.uk/~uxac009/files/papers/afl2014.pdf>`_, Sections 4.2–4.3.
-* Ultimate ``Library-Automata`` nested-word operations and simulation game code
-  were inspected as references. The C++ implementation is independently written.

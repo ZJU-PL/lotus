@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Interpreter/ErrorOnEnterCall.h ------------------===//
 //
-// IEnterCallRegistrar that throws on registerEnterCall (Ultimate-aligned).
+// IEnterCallRegistrar that throws on registerEnterCall.
 //
 // Use when not expecting any enter-call transitions (e.g. intraprocedural).
 //
@@ -19,8 +19,6 @@ namespace sifa {
 template <typename StateT>
 class ErrorOnEnterCall final : public IEnterCallRegistrar<StateT> {
 public:
-  /// Ultimate-aligned: ErrorOnEnterCall.instance() — singleton for
-  /// intraprocedural use.
   static ErrorOnEnterCall &instance() {
     static ErrorOnEnterCall inst;
     return inst;

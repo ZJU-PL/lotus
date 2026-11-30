@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/RegexDag/RegexDagNode.h -------------------------===//
 //
-// Regex DAG node (ported from Ultimate Library-Sifa).
+// Regex DAG node
 //
 // A RegexDag represents a regex where:
 //  - concatenation is represented by edges (a linear chain),

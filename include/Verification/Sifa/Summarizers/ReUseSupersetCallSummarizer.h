@@ -2,7 +2,6 @@
 //--------===//
 //
 // Call summarizer that re-uses summaries when input ⊆ knownInput
-// (Ultimate-aligned).
 //
 // Uses SummaryCache per callee; reUseOrCompute: if ∃ cached (knownInput,
 // summary) with leq(input, knownInput), return meet of such summaries; else
@@ -32,8 +31,6 @@ public:
                               ICallSummarizer<StateT> &inner)
       : domain_(domain), inner_(inner) {}
 
-  /// Ultimate-aligned: optional stats for CALL_SUMMARIZER_OVERALL_TIME and
-  /// APPLICATIONS.
   ReUseSupersetCallSummarizer(SifaStats &stats, const Domain &domain,
                               ICallSummarizer<StateT> &inner)
       : stats_(&stats), domain_(domain), inner_(inner) {}

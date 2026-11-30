@@ -1,12 +1,6 @@
 //===-- Verification/Sifa/Fluid/SizeLimitFluid.h --------------------------===//
 //
-// Abstract when a state exceeds size/disjunct limits (ported from Ultimate
-// Sifa).
-//
-// Ultimate: maxDagSize + DAGSize.size(term), maxDisjuncts +
-// numberOfDisjuncts(term). Negative limit disables that check; caller provides
-// sizeFn and optionally disjunctFn.
-//
+// Abstract when a state exceeds size/disjunct limits
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -28,8 +22,6 @@ public:
   SizeLimitFluid(std::ptrdiff_t maxDagSize, SizeFn sizeFn)
       : maxDagSize_(maxDagSize), sizeFn_(std::move(sizeFn)) {}
 
-  /// Ultimate-aligned: both maxDagSize and maxDisjuncts. Negative value
-  /// disables.
   SizeLimitFluid(std::ptrdiff_t maxDagSize, SizeFn sizeFn,
                  std::ptrdiff_t maxDisjuncts,
                  std::function<std::size_t(const StateT &)> disjunctFn)

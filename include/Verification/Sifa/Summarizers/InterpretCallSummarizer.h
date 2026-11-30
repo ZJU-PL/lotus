@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/Summarizers/InterpretCallSummarizer.h -----------===//
 //
-// Call summarization operator (ported from Ultimate Library-Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan..."): the call summarization operator
-// computes a summary for a procedure call, with CLAM-style full call-site
-// contexts by default and optional bounded recursive fixpoint refinement.
-//
+// Call summarization operator
 //===----------------------------------------------------------------------===//
 
 #pragma once

@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Caches/StarDagCache.h ---------------------------===//
 //
-// Cache DAGs for the inner regex of stars (ported from Ultimate Sifa).
+// Cache DAGs for the inner regex of stars.
 //
 // Builds: compress(regexToDag(markRegex(inner, nullptr))).
 //

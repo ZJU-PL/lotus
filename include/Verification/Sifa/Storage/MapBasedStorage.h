@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Storage/MapBasedStorage.h -----------------------===//
 //
-// Map-based LOI storage (ported from Ultimate Library-Sifa).
+// Map-based LOI storage.
 //
 // Stores each location at most once; inserting twice is an error (as in Java).
 //
@@ -29,8 +29,6 @@ public:
 
   const std::unordered_map<LocationT, StateT> &getMap() const { return map_; }
 
-  /// Ultimate-aligned: put default for each location not yet stored; return
-  /// map.
   template <typename Container>
   const std::unordered_map<LocationT, StateT> &
   addDefaultsAndGetMap(const Container &locations, const StateT &defaultState) {

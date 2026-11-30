@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Domain/IDomain.h --------------------------------===//
 //
-// Abstract domain interface for Sifa (ported from Ultimate Library-Sifa).
+// Abstract domain interface for Sifa.
 //
 // Unlike classical abstract interpretation, Sifa domains may work with
 // arbitrary state representations and over-approximate on demand (alpha,
@@ -14,8 +14,7 @@ namespace lotus {
 namespace sifa {
 
 /// Result of a relation check (isEqBottom / isSubsetEq) that may have
-/// over-approximated the inputs. Ported from Ultimate
-/// IDomain.ResultForAlteredInputs.
+/// over-approximated the inputs. 
 template <typename StateT> struct ResultForAlteredInputs {
   StateT lhs;
   StateT rhs;

@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/RegexDag/RegexDag.h -----------------------------===//
 //
-// RegexDAG container (ported from Ultimate Library-Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan..."): a directed acyclic graph whose
-// vertices are labeled with regular expressions over the program's transitions
-// (without calls/returns but with summary and enter statements for interproc.).
-// Exactly one sink node per location of interest.
+// RegexDAG container
 //
 // Owns all nodes and keeps track of a single source and sink.
 //
@@ -54,7 +49,6 @@ public:
     return makeNode(lotus::pathexpressions::Regex<L>::emptySet());
   }
 
-  /// Ultimate-aligned: singleNodeDag(label). DAG with one node (source = sink).
   static RegexDag singleNodeDag(RegexRef sourceSinkLabel) {
     RegexDag dag;
     Node *n = dag.makeNode(std::move(sourceSinkLabel));
@@ -62,20 +56,14 @@ public:
     dag.setSink(n);
     return dag;
   }
-
-  /// Ultimate-aligned: makeEpsilon(). DAG representing the empty word ε.
   static RegexDag makeEpsilon() {
     return singleNodeDag(lotus::pathexpressions::Regex<L>::epsilon());
   }
 
-  /// Ultimate-aligned: makeEmptySet(). DAG representing the never-matching
-  /// regex ∅.
   static RegexDag makeEmptySet() {
     return singleNodeDag(lotus::pathexpressions::Regex<L>::emptySet());
   }
 
-  /// Ultimate-aligned: collectNodes(). All nodes reachable from source (each
-  /// once).
   std::vector<Node *> collectNodes() const {
     std::vector<Node *> out;
     std::unordered_set<Node *> visited;

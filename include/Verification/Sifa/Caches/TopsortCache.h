@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Caches/TopsortCache.h ---------------------------===//
 //
-// Topological sort cache for RegexDags (ported from Ultimate Sifa).
+// Topological sort cache for RegexDags.
 //
 //===----------------------------------------------------------------------===//
 

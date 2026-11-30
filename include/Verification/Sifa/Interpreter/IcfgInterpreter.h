@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/Interpreter/IcfgInterpreter.h ------------------===//
 //
-// ICFG interpreter (ported from Ultimate Library-Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan with Symbolic Interpretation and Fluid
-// Abstractions"): generates for a (partial) ICFG and LOIs (locations of
-// interest) a set of path expressions as RegexDAGs. Coordinates DagInterpreter
-// per procedure, enter-call registration, and call summarization.
+// ICFG interpreter.
 //
 // Interprets from entry procedures, fills storage for LOIs, and uses
 // IEnterCallRegistrar + ICallSummarizer for call/return handling.
@@ -41,10 +36,6 @@ class HeapRegionOracle;
 namespace lotus {
 namespace sifa {
 
-/// Interprocedural Sifa interpreter: worklist of (procedure, input state),
-/// DagInterpreter per procedure, enter-call registration and call
-/// summarization. Ultimate-aligned: optional logging hooks (logStartingSifa,
-/// logEnterProcedure, etc.).
 template <typename StateT> class IcfgInterpreter {
 public:
   using LOI = CallGraph::LOI;
@@ -57,8 +48,7 @@ public:
   using CallSummarizerFactory =
       std::function<std::unique_ptr<CallSummarizer>(DagIpr &)>;
 
-  /// Ultimate-aligned: allErrorLocations(icfg). Returns LOIs for all blocks
-  /// that call error-like functions (e.g. __VERIFIER_error, abort). Use as LOI
+  /// Returns LOIs for all blocks that call error-like functions (e.g. __VERIFIER_error, abort). Use as LOI
   /// set for interpret() when targeting error locations.
   static std::vector<LOI> allErrorLocations(const llvm::Module &M) {
     return CallGraph::gatherErrorLocations(M);
@@ -88,7 +78,6 @@ public:
     resetSummarizerFactories();
   }
 
-  /// Ultimate-aligned: optional logging. No-op if not set.
   void setOnStartingInterpretation(std::function<void()> f) {
     onStartingInterpretation_ = std::move(f);
   }
@@ -116,17 +105,12 @@ public:
     callSummarizerOptions_ = std::move(opts);
     resetSummarizerFactories();
   }
-
-  /// Ultimate-aligned: callGraph(), procedureResourceCache().
   const CallGraph &callGraph() const { return cg_; }
   const ProcedureResourceCache &procedureResourceCache() const {
     return procResCache_;
   }
   ProcedureResourceCache &procedureResourceCache() { return procResCache_; }
 
-  /// Run interprocedural interpretation; fill \p storage with states at LOIs.
-  /// Ultimate-aligned: OVERALL_TIME start/stop,
-  /// ICFG_INTERPRETER_ENTERED_PROCEDURES.
   void interpret(MapBasedStorage<const llvm::BasicBlock *, StateT> &storage) {
     interpret(storage,
               [](const ProcedureResourceCache &, DagIpr &, CallSummarizer *,

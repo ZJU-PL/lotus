@@ -1,12 +1,7 @@
 //===-- Verification/Sifa/Caches/ProcedureResourceCache.h
 //------------------===//
 //
-// Cache for ProcedureResources per procedure (ported from Ultimate Sifa).
-//
-// Ultimate's ProcedureResourceCache is keyed by procedure name and uses
-// CallGraph for LOIs/enter-calls. In lotus we key by llvm::Function* and
-// accept LOIs (and optionally enter-calls) per request; results are cached
-// so repeated resourcesOf() for the same function and LOIs reuse the DAG.
+// Cache for ProcedureResources per procedure.
 //
 //===----------------------------------------------------------------------===//
 
@@ -29,16 +24,11 @@ class Module;
 namespace lotus {
 namespace sifa {
 
-/// Cache for ProcedureResources keyed by function (and optionally CallGraph).
-/// Ultimate-aligned: when constructed with CallGraph, resourcesOf(F) uses
-/// CallGraph.locationsOfInterest(F) and CallGraph.successorsOfInterest(F).
 class ProcedureResourceCache {
 public:
   explicit ProcedureResourceCache(SifaStats &stats)
       : stats_(stats), callGraph_(nullptr), M_(nullptr) {}
 
-  /// Ultimate-aligned: use CallGraph for LOIs and enterCallsOfInterest per
-  /// procedure.
   ProcedureResourceCache(SifaStats &stats, const CallGraph &cg,
                          const llvm::Module &M)
       : stats_(stats), callGraph_(&cg), M_(&M) {}
@@ -48,8 +38,6 @@ public:
   /// cg.successorsOfInterest(F). Otherwise use the overload with explicit LOIs.
   const ProcedureResources &resourcesOf(const llvm::Function &F);
 
-  /// Ultimate-aligned: resourcesOf(procedureName). Requires M and CallGraph.
-  /// Looks up function by name and returns resourcesOf(*F).
   const ProcedureResources &resourcesOf(const std::string &procedureName);
 
   /// Overload: explicit \p locationsOfInterest (e.g. when not using CallGraph).

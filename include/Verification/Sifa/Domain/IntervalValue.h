@@ -70,8 +70,6 @@ inline Endpoint divide(Endpoint a, Endpoint b) {
 
 struct SatisfyingInputs;
 
-/// Single interval [lo, hi]; unbounded when optional is nullopt
-/// (Ultimate-aligned). Bottom = empty set; top = [-inf, +inf] (no bounds).
 struct Interval {
   std::optional<int64_t> lo;
   std::optional<int64_t> hi;
@@ -90,7 +88,6 @@ struct Interval {
   bool isTop() const { return !isBottom_ && !lo && !hi; }
   bool isUnbounded() const { return !lo || !hi; }
 
-  /// Ultimate: hasLower/hasUpper — finite bound.
   bool hasLower() const { return lo.has_value(); }
   bool hasUpper() const { return hi.has_value(); }
   int64_t getLower() const { return lo.value_or(0); }
@@ -116,7 +113,7 @@ struct Interval {
                           : std::nullopt;
     return r;
   }
-  /// Standard widening (Ultimate-aligned). Bottom is identity.
+
   Interval widen(const Interval &rhs) const {
     if (isBottom())
       return rhs;
@@ -252,8 +249,7 @@ struct Interval {
                 *std::max_element(std::begin(corners), std::end(corners))),
             false};
   }
-  /// Ultimate: intersect — [max(lo,rhs.lo), min(hi,rhs.hi)]; unbounded sides
-  /// preserved.
+
   Interval intersect(const Interval &rhs) const {
     if (isBottom() || rhs.isBottom())
       return bottom();
@@ -269,8 +265,7 @@ struct Interval {
     r.isBottom_ = false;
     return r;
   }
-  /// Ultimate: complement — one half when half-unbounded; top when fully
-  /// unbounded; bottom when empty.
+
   Interval complement() const {
     if (isBottom())
       return top();
@@ -325,7 +320,6 @@ struct IntervalRegionOps {
   static bool equals(const Interval &a, const Interval &b) { return a == b; }
 };
 
-/// Ultimate-aligned: SatisfyingInputs for satisfyEqual/satisfyLessOrEqual etc.
 struct SatisfyingInputs {
   Interval lhs;
   Interval rhs;

@@ -1,9 +1,6 @@
 //===-- Verification/Sifa/Statistics/SifaStats.h --------------------------===//
 //
-// Statistics for Sifa (Ultimate-aligned).
-//
-// Ultimate's SifaStats uses counters, stopwatches, and max-timers. We support
-// nested start/stop for stopwatches and add/startMax/stopMax for alignment.
+// Statistics for Sifa.
 //
 //===----------------------------------------------------------------------===//
 
@@ -21,7 +18,6 @@ namespace sifa {
 
 class SifaStats {
 public:
-  /// Ultimate-aligned statistics keys (KeyType: COUNTER, TIMER, MAX_TIMER).
   enum class Key : std::uint16_t {
     OVERALL_TIME, // TIMER
 
@@ -95,29 +91,16 @@ public:
   void start(Key k);
   /// Stop (or un-nest) a stopwatch for \p k. If \p k was not running, no-op.
   void stop(Key k);
-  /// Start a MAX_TIMER interval for \p k (Ultimate-aligned).
-  ///
-  /// Semantics are the same as start(), but stopMax() additionally updates the
-  /// maximum single-interval duration observed so far for \p k.
   void startMax(Key k);
-  /// Stop a MAX_TIMER interval for \p k (Ultimate-aligned). If \p k was not
-  /// running, no-op.
   void stopMax(Key k);
 
   std::uint64_t counter(Key k) const;
   std::chrono::nanoseconds duration(Key k) const;
   std::chrono::nanoseconds maxDuration(Key k) const;
 
-  /// Ultimate-aligned: getValue(keyName). Returns counter value or duration
-  /// (ns) as uint64_t.
   std::uint64_t getValue(const std::string &keyName) const;
-  /// Ultimate-aligned: getValue(Key). Same as counter(k) for COUNTER, duration
-  /// count for TIMER.
   std::uint64_t getValue(Key k) const;
-  /// Ultimate-aligned: getKeys() — all key names.
   std::vector<std::string> getKeys() const;
-  /// Ultimate-aligned: getStopwatches() — key names that are stopwatches
-  /// (TIMER/MAX_TIMER).
   std::vector<std::string> getStopwatches() const;
 
 private:

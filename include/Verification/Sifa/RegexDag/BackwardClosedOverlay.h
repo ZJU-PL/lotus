@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/RegexDag/BackwardClosedOverlay.h ----------------===//
 //
-// Backward-closed overlay (ported from Ultimate Library-Sifa).
+// Backward-closed overlay.
 //
 // predecessorsOf() always returns all predecessors included in the overlay.
 // The overlay has exactly one source (the DAG source) but can have multiple

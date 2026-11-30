@@ -1,7 +1,7 @@
 //===-- Verification/Sifa/Procedure/ProcedureGraphBuilder.h
 //----------------===//
 //
-// Builds procedure graphs from LLVM functions (ported from Ultimate Sifa).
+// Builds procedure graphs from LLVM functions.
 //
 // Optionally restricts the graph to nodes backward-reachable from exit and
 // locations of interest. For future ICFG integration, enter-calls-of-interest

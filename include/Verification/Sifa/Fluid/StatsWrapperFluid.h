@@ -1,11 +1,7 @@
 //===-- Verification/Sifa/Fluid/StatsWrapperFluid.h
 //------------------------===//
 //
-// Fluid wrapper that records stats before delegating (Ultimate-aligned).
-//
-// Ultimate's StatsWrapperFluid increments statistics when shallBeAbstracted
-// is called and/or when abstraction is applied.
-//
+// Fluid wrapper that records stats before delegating.
 //===----------------------------------------------------------------------===//
 
 #pragma once

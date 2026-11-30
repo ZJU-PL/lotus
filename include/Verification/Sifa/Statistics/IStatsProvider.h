@@ -1,9 +1,6 @@
 //===-- Verification/Sifa/Statistics/IStatsProvider.h ---------------------===//
 //
-// Stats provider interface (Ultimate-aligned).
-//
-// Ultimate's IStatsProvider returns IStatisticsDataProvider.getStats().
-// In lotus we expose SifaStats.
+// Stats provider interface.
 //
 //===----------------------------------------------------------------------===//
 

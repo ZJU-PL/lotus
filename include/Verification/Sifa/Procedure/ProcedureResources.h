@@ -1,13 +1,6 @@
 //===-- Verification/Sifa/Procedure/ProcedureResources.h ------------------===//
 //
-// Procedure-level resources: RegexDag and overlays (ported from Ultimate Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan..."): builds path expressions from entry
-// to LOIs/EXIT as RegexDAGs. A RegexDAG has vertices labeled with regular
-// expressions over transitions (summary/enter for interprocedural paths);
-// each sink represents a location of interest.
-//
-// This is the LLVM intraprocedural analogue of Java's ProcedureResources.
+// Procedure-level resources: RegexDag and overlays.
 //
 //===----------------------------------------------------------------------===//
 
@@ -36,9 +29,6 @@ public:
       SifaStats &stats, const llvm::Function &F,
       const std::vector<llvm::BasicBlock *> &locationsOfInterest);
 
-  /// Ultimate-aligned: LOIs + \p enterCallsOfInterest (callees). Overlay
-  /// includes paths to LOIs (inclusive), to return (inclusive), and to
-  /// enter-calls (exclusive).
   ProcedureResources(
       SifaStats &stats, const llvm::Function &F,
       const std::vector<llvm::BasicBlock *> &locationsOfInterest,
@@ -63,8 +53,6 @@ public:
   /// interpretWithCalls).
   const BackwardClosedOverlay<Transition> &
   getDagOverlayPathToLoisAndReturn() const;
-  /// Ultimate-aligned name: overlay for LOIs and enter-calls (same as
-  /// PathToLoisAndReturn).
   const BackwardClosedOverlay<Transition> &
   getDagOverlayPathToLoisAndEnterCalls() const;
 

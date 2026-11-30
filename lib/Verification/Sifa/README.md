@@ -1,6 +1,6 @@
 # Sifa (Verification/Sifa)
 
-C++/LLVM port of **Ultimate Library-Sifa** (Symbolic Interpretation with Fluid Abstractions) for lotus, aligned with `ultimate-0.3.1/trunk/source/Library-Sifa`.
+Symbolic Interpretation with Fluid Abstractions) for lotus
 
 ## Algorithm overview
 
@@ -20,8 +20,6 @@ The approach is inspired by **Algebraic Program Analysis** (Tarjan, Brzozowski) 
 When a vertex has multiple incoming edges, the input states are joined (logical disjunction). The **fluid** abstraction policy decides when to apply abstraction to avoid blow-up; different heuristics (NeverFluid, SizeLimitFluid, etc.) can be swapped.
 
 ## Abstract domains (include/Verification/Sifa/Domain/)
-
-Domain implementations are Ultimate-aligned and follow the same roles as in Ultimate's Library-Sifa and Sifa plugin.
 
 ### Domain choice (convenience APIs)
 

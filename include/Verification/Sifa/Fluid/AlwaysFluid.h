@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Fluid/AlwaysFluid.h -----------------------------===//
 //
-// Always abstract (ported from Ultimate Sifa).
+// Always abstract.
 //
 //===----------------------------------------------------------------------===//
 

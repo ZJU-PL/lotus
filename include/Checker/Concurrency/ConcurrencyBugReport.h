@@ -103,7 +103,7 @@ struct ConcurrencyBugStep {
 };
 
 /**
- * Data-race-specific annotation for witness/SARIF (Ultimate-style).
+ * Data-race-specific annotation for witness/SARIF.
  * Access path and read/write flag for each conflicting access.
  */
 struct DataRaceInfo {

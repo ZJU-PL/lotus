@@ -1,7 +1,7 @@
 //===-- Verification/Sifa/Domain/OctagonDomain.h
 //---------------------------===//
 //
-// Octagon domain (ported from Ultimate Library-Sifa). Miné's octagon:
+// Octagon domain. Miné's octagon:
 // ±vi ± vj ≤ c; OctagonState holds varToIndex + OctagonMatrix; join = max,
 // widen = widenSimple, isBottom = strongClosure then hasNegativeSelfLoop.
 //
@@ -39,7 +39,6 @@ class AliasAnalysisWrapper;
 namespace sifa {
 
 /// Octagon state: varToIndex (Value* -> block index), matrix
-/// (Ultimate-aligned).
 class OctagonState {
 public:
   OctagonState() = default;

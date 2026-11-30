@@ -2,10 +2,6 @@
 //
 // ICallSummarizer wrapper that caches (callee, input) -> result by exact match.
 //
-// Use when you need an ICallSummarizer that avoids recomputing the same
-// (calleeName, inputAfterCall) summary. Ultimate uses SummaryCache only for
-// reUseOrCompute (subset-based re-use); this class provides exact-match
-// caching.
 //
 //===----------------------------------------------------------------------===//
 

@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/RegexDag/RegexDagCompressor.h -------------------===//
 //
-// RegexDag compression by node merging (ported from Ultimate Library-Sifa).
+// RegexDag compression by node merging.
 //
 // Best-effort compression:
 //  - not necessarily minimal,

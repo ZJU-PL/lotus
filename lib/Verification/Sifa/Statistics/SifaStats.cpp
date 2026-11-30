@@ -1,8 +1,5 @@
 //===-- Verification/Sifa/Statistics/SifaStats.cpp
 //-------------------------===//
-//
-// Implementation of SifaStats (Ultimate-aligned).
-//
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Sifa/Statistics/SifaStats.h"

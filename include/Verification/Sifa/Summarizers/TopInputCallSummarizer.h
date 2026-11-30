@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/Summarizers/TopInputCallSummarizer.h ------------===//
 //
 // Call summarizer that interprets callee with top input and caches
-// (Ultimate-aligned).
-//
-// Ultimate's TopInputCallSummarizer: per-callee cache; summarize(callee, input)
-// returns cached summary or interpretForSingleMarker(dag, pathToReturn,
-// tools.top()).
 //
 //===----------------------------------------------------------------------===//
 
@@ -36,9 +31,6 @@ public:
   explicit TopInputCallSummarizer(StateT topState)
       : useStub_(true), topState_(std::move(topState)) {}
 
-  /// Ultimate-aligned: interpret callee with domain.top(), cache per callee.
-  /// Requires ProcedureResourceCache built with Module and CallGraph for
-  /// resourcesOf(name).
   TopInputCallSummarizer(SifaStats &stats, const Domain &domain,
                          ProcedureResourceCache &cache,
                          DagInterpreter<Transition, StateT> &dagIpr)

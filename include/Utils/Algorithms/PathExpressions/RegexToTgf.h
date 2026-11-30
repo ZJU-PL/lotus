@@ -1,8 +1,5 @@
 //===-- PathExpressions/RegexToTgf.h - Regex syntax tree to TGF -----------===//
 //
-// Migrated from Ultimate Library-PathExpressions (v0.3.1):
-// de.uni_freiburg.informatik.ultimate.lib.pathexpressions.regex.RegexToTgf
-//
 // Converts a regex syntax tree into a string in Trivial Graph Format (TGF).
 //
 //===----------------------------------------------------------------------===//

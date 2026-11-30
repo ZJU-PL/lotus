@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/RegexDag/IDagOverlay.h --------------------------===//
 //
-// Overlay interface for RegexDag traversal (ported from Ultimate Library-Sifa).
+// Overlay interface for RegexDag traversal.
 //
 // An overlay restricts which edges of a RegexDag are visible to an algorithm.
 //

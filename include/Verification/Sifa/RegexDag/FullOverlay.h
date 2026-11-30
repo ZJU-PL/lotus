@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/RegexDag/FullOverlay.h --------------------------===//
 //
-// Overlay exposing all edges of a RegexDag (ported from Ultimate Library-Sifa).
+// Overlay exposing all edges of a RegexDag.
 //
 //===----------------------------------------------------------------------===//
 

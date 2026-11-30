@@ -1,7 +1,7 @@
 //===-- Verification/Sifa/CallGraph.cpp
 //------------------------------------===//
 //
-// Call graph for interprocedural Sifa (Ultimate Library-Sifa port).
+// Call graph for interprocedural Sifa.
 //
 //===----------------------------------------------------------------------===//
 

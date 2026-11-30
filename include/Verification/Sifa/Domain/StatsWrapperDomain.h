@@ -1,12 +1,7 @@
 //===-- Verification/Sifa/Domain/StatsWrapperDomain.h
 //----------------------===//
 //
-// Domain wrapper that updates SifaStats (Ultimate StatsWrapperDomain-aligned).
-//
-// Ultimate's StatsWrapperDomain(stats, IDomain) wraps join, widen, isEqBottom,
-// isSubsetEq, alpha with start/stop and increment. Lotus: same for
-// AbstractDomain operations.
-//
+// Domain wrapper that updates SifaStats.
 //===----------------------------------------------------------------------===//
 
 #pragma once

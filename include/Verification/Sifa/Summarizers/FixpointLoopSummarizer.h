@@ -1,19 +1,13 @@
 //===-- Verification/Sifa/Summarizers/FixpointLoopSummarizer.h ------------===//
 //
-// Loop summarization operator (ported from Ultimate Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan..."): computes a summary for the
-// Kleene-star operator of regular expressions by fixpoint iteration; nested
-// loops resolved by recursively inserting summaries. "Our current
-// implementation does this by computing a fixpoint and resolving nested loops
-// by recursively inserting summaries."
+// Loop summarization operator.
 //
 // Summarizes (inner)* by iterating:
 //   pre := input
 //   post := interpret(inner, pre)
 //   until post ⊑ pre (using subsetEq for possibly altered states), then return
 //   pre.
-// Ultimate-aligned: cache (Star, input)->result, fixpoint iteration timeout.
+//  cache (Star, input)->result, fixpoint iteration timeout.
 //
 //===----------------------------------------------------------------------===//
 
@@ -52,9 +46,6 @@ public:
   using Domain = AbstractDomain<L, State>;
   using RegexRef = lotus::pathexpressions::RegexRef<L>;
 
-  /// \p fixpointTimeout: optional; when set, called each fixpoint iteration;
-  /// return false to stop and use domain.top() as summary (Ultimate
-  /// mFixpointIterationTimeout).
   FixpointLoopSummarizer(SifaStats &stats, const Domain &domain,
                          const IFluid<State> &fluid,
                          DagInterpreter<L, State> &dagIpr,

@@ -1,16 +1,6 @@
 //===-- Verification/Sifa/Sifa.h ------------------------------------------===//
 //
-// Sifa: Symbolic Interpretation with Fluid Abstractions (ported from Ultimate
-// Library-Sifa). Implements the symbolic interpretation engine from TACAS 2020
-// "Ultimate Taipan with Symbolic Interpretation and Fluid Abstractions"
-// (Dietsch et al.), combining algebraic program analysis and logical
-// interpretation.
-//
-// Domain selection (Ultimate-aligned): isReachable/isReachableInterprocedural
-// use ReachabilityDomain by default. Value domains (Interval, Octagon, etc.)
-// in include/Verification/Sifa/Domain/ are available via analyzeTo<StateT>(...)
-// or the convenience APIs (e.g. analyzeToWithIntervalDomain).
-//
+// Sifa: Symbolic Interpretation with Fluid Abstractions. Implements the symbolic interpretation engine from TACAS 2020
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -57,11 +47,6 @@ namespace lotus {
 class AliasAnalysisWrapper;
 namespace sifa {
 
-/// Domain kind for Sifa (Ultimate-aligned:
-/// SifaPreferences.LABEL_ABSTRACT_DOMAIN). isReachable /
-/// isReachableInterprocedural use Reachability only. For value domains, call
-/// the corresponding analyzeToWith*Domain API or switch on domainKind to choose
-/// (e.g. in a driver that dispatches to the right API).
 enum class SifaDomainKind {
   Reachability,
   Interval,

@@ -2,17 +2,6 @@
 //
 // Transition labels used for path expressions and Sifa's regex/DAG
 // interpretation.
-//
-// Ultimate-aligned: Ultimate has separate classes LocationMarkerTransition and
-// CallReturnSummary (cfgpreprocessing). We provide those as named structs and
-// a unified Transition (tagged union) for the path-expression alphabet.
-//
-// In lotus, Transition::id is typically assigned by the producer:
-// - ProcedureGraph assigns dense ids to CFG edges (and ReturnSummary edges).
-// - ProcedureResources assigns ids to marker transitions used to denote
-// LOIs/EXIT. The id is used for hashing/comparison and as an index into
-// side-tables such as ProcedureGraph::transitions().
-//
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -40,10 +29,6 @@ enum class TransitionKind : std::uint8_t {
   EnterCall = 3,
 };
 
-//--- Ultimate cfgpreprocessing/LocationMarkerTransition (aligned) -------------
-/// Transition to mark paths uniquely in RegexDag (Ultimate
-/// LocationMarkerTransition). getSource() returns nullptr for markers;
-/// getTarget() returns the marked location.
 struct LocationMarkerTransition {
   llvm::BasicBlock *markedTarget = nullptr;
   std::uint32_t uniqueId = 0;
@@ -53,10 +38,6 @@ struct LocationMarkerTransition {
   std::uint32_t getUniqueId() const { return uniqueId; }
 };
 
-//--- Ultimate cfgpreprocessing/CallReturnSummary (aligned) -------------------
-/// One transition representing: enter callee, execute body, return (Ultimate
-/// CallReturnSummary). correspondingCall() / correspondingReturn() in Ultimate
-/// return ICFG edges; we expose callee.
 struct CallReturnSummary {
   llvm::BasicBlock *source = nullptr;
   llvm::BasicBlock *target = nullptr;
@@ -67,7 +48,6 @@ struct CallReturnSummary {
   llvm::BasicBlock *getSource() const { return source; }
   llvm::BasicBlock *getTarget() const { return target; }
   llvm::Function *getCallee() const { return callee; }
-  /// Ultimate: calledProcedure() / getSucceedingProcedure()
   std::string calledProcedure() const;
 };
 
@@ -115,9 +95,7 @@ struct Transition {
                                   const llvm::Function *calleeFn,
                                   const llvm::CallBase *callSite = nullptr);
 
-  /// Ultimate-aligned: build from LocationMarkerTransition.
   static Transition from(const LocationMarkerTransition &m);
-  /// Ultimate-aligned: build from CallReturnSummary.
   static Transition from(const CallReturnSummary &c);
 
   /// When kind == Marker, view as LocationMarkerTransition.

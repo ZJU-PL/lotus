@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Worklist/IWorklistWithInputs.h ------------------===//
 //
-// Worklist interface (ported from Ultimate Library-Sifa).
+// Worklist interface
 //
 // Stores pairs (work, input) and provides an iteration protocol via advance().
 //

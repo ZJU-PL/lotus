@@ -136,7 +136,6 @@ public:
                      // it corresponds to some local variable in the current
                      // procedure
 
-  // stuff related to the instance we'll ultimately return
   vector<pair<int, int>> edgeListH;
   vector<pair<pair<int, int>, bdd>> edgeListG;
   vector<int> vertexTypeG, procOf;

@@ -1,12 +1,6 @@
 //===-- Verification/Sifa/Domain/TermToInterval.h -------------------------===//
 //
-// Term/Value to interval conversion (Ultimate TermToInterval-aligned).
-//
-// Ultimate's TermToInterval evaluates an SMT term to one interval given
-// variable -> interval assignments. In lotus we provide:
-//   - evaluate(Value*, varToInterval): LLVM path for ConstantInt, add, sub,
-//   etc.
-//   - SMT overload throws for API parity (SMT-only in Ultimate).
+// Term/Value to interval conversion.
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,12 +18,7 @@
 namespace lotus {
 namespace sifa {
 
-/// Ultimate TermToInterval: evaluate(term, varToInterval) -> one Interval.
-/// LLVM path: ConstantInt/add/sub supported; otherwise returns top.
 struct TermToInterval {
-  /// LLVM path (Ultimate-aligned): evaluate \p V using \p varToInterval for
-  /// operands. ConstantInt -> point interval; Add/Sub -> interval arithmetic;
-  /// unknown -> top.
   static Interval evaluate(
       const llvm::Value *V,
       const std::unordered_map<const llvm::Value *, Interval> &varToInterval) {
@@ -66,8 +55,6 @@ struct TermToInterval {
     }
     return Interval::top();
   }
-
-  /// SMT path: Ultimate API; throws in lotus (no SMT).
   template <typename Term>
   static Interval evaluate(const Term &,
                            const std::unordered_map<const void *, Interval> &) {

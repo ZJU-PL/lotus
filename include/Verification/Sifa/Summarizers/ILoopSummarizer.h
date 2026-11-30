@@ -1,8 +1,6 @@
 //===-- Verification/Sifa/Summarizers/ILoopSummarizer.h -------------------===//
 //
-// Loop summarization interface (ported from Ultimate Library-Sifa).
-//
-// Paper (TACAS 2020 "Ultimate Taipan..."): the loop summarization operator
+// Loop summarization interface operator
 // computes a summary for the Kleene-star (re)*. DagInterpreter delegates
 // Star nodes to the loop summarizer (FixpointLoopSummarizer).
 //

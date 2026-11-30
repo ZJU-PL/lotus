@@ -1,10 +1,7 @@
 //===-- Verification/Sifa/Domain/INonrelationalValue.h --------------------===//
 //
-// Interface for values in a NonrelationalState (Ultimate-aligned).
+// Interface for values in a NonrelationalState.
 //
-// Ultimate's NonrelationalState<VALUE> requires VALUE to extend
-// INonrelationalValue: join(other), widen(other), isTop(), isBottom().
-// Used for Interval, ExplicitValue (constant), etc.
 //
 //===----------------------------------------------------------------------===//
 
@@ -15,8 +12,6 @@
 namespace lotus {
 namespace sifa {
 
-/// Concept for non-relational value (Ultimate INonrelationalValue).
-/// Requirements: join(other), widen(other), isTop(), isBottom().
 template <typename V>
 concept INonrelationalValue = requires(const V &a, const V &b) {
   { a.join(b) } -> std::same_as<V>;

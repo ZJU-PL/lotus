@@ -1,4 +1,4 @@
-# Sifa: Symbolic Interpretation with Fluid Abstractions (Ultimate Library-Sifa port)
+# Sifa: Symbolic Interpretation with Fluid Abstractions
 # Layout mirrors include/Verification/Sifa/ for clarity.
 #
 # Subdirs with sources:

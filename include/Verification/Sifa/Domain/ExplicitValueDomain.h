@@ -1,12 +1,6 @@
 //===-- Verification/Sifa/Domain/ExplicitValueDomain.h --------------------===//
 //
-// Domain of explicit variable valuations (Ultimate
-// ExplicitValueDomain-aligned).
-//
-// Ultimate's ExplicitValueDomain(SymbolicTools, maxDisjuncts) represents
-// states as DNF of variable = constant; join limits disjuncts. In lotus we
-// use a single map Value* -> optional constant (constant propagation style);
-// join: same constant => keep, different => top (drop binding).
+// Domain of explicit variable valuations
 //
 //===----------------------------------------------------------------------===//
 
@@ -46,8 +40,6 @@ namespace lotus {
 class AliasAnalysisWrapper;
 namespace sifa {
 
-/// Single explicit value: constant or top (no info). Ultimate
-/// INonrelationalValue for constants.
 struct ExplicitValue {
   std::optional<int64_t> value;
 

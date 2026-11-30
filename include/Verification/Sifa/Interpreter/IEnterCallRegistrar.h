@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Interpreter/IEnterCallRegistrar.h ---------------===//
 //
-// Registrar for "enter call" events during DAG interpretation (Ultimate Sifa).
+// Registrar for "enter call" events during DAG interpretation.
 //
 // When the interpreter hits a call edge (enter call) it can register the
 // callee and the abstract state at entry for later processing (e.g. by
@@ -16,8 +16,6 @@
 namespace lotus {
 namespace sifa {
 
-/// Interface for registering enter-call (callee + input state) during
-/// interpretation. Ported from Ultimate IEnterCallRegistrar.
 template <typename StateT> class IEnterCallRegistrar {
 public:
   virtual ~IEnterCallRegistrar() = default;

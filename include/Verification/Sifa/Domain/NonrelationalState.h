@@ -1,9 +1,6 @@
 //===-- Verification/Sifa/Domain/NonrelationalState.h ---------------------===//
 //
-// State as map from variables to non-relational values (Ultimate-aligned).
-//
-// Ultimate's NonrelationalState<VALUE> implements IAbstractState: join/widen
-// by merging maps (variable-wise join/widen); isBottom if any value is bottom.
+// State as map from variables to non-relational values.
 //
 //===----------------------------------------------------------------------===//
 
@@ -19,9 +16,6 @@
 namespace lotus {
 namespace sifa {
 
-/// Non-relational state: map from Value* to V. Ultimate
-/// NonrelationalState<VALUE>. V must satisfy INonrelationalValue (join, widen,
-/// isTop, isBottom).
 template <typename V>
   requires INonrelationalValue<V>
 class NonrelationalState {

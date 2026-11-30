@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Worklist/FifoWorklist.h -------------------------===//
 //
-// FIFO worklist with merge-on-reinsert (ported from Ultimate Library-Sifa).
+// FIFO worklist with merge-on-reinsert.
 //
 //===----------------------------------------------------------------------===//
 
@@ -58,7 +58,6 @@ public:
     return currentInput_;
   }
 
-  /// Ultimate-aligned: toString() — string representation (e.g. for logging).
   std::string toString() const {
     std::size_t n = order_.size() + (hasCurrent_ ? 1u : 0u);
     return "FifoWorklist(size=" + std::to_string(n) + ")";

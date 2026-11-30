@@ -1,10 +1,7 @@
 //===-- Verification/Sifa/Storage/ILoiStorage.h ---------------------------===//
 //
-// Storage for predicates/states at "locations of interest" (ported from Sifa).
+// Storage for predicates/states at "locations of interest".
 //
-// In Ultimate, LOIs are IcfgLocations and stored predicates are IPredicates.
-// In lotus we store generic states keyed by an LLVM BasicBlock (nullable for
-// "anonymous" markers, e.g. in StarDagCache).
 //
 //===----------------------------------------------------------------------===//
 

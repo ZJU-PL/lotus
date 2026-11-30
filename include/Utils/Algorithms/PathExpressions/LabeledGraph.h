@@ -1,7 +1,6 @@
 //===-- PathExpressions/LabeledGraph.h - Labeled graph interface ----------===//
 //
 // Directed labeled graph for path expression computation.
-// Migrated from Ultimate Library-PathExpressions (v0.3.1).
 //
 //===----------------------------------------------------------------------===//
 
@@ -51,7 +50,6 @@ template <typename N, typename L> struct EdgePtrEq {
 } // namespace detail
 
 /// Directed labeled graph: nodes and edges with labels.
-/// Faithfully mirrors Ultimate's Java interface: both nodes and edges are sets.
 template <typename N, typename L> struct ILabeledGraph {
   using EdgePtr = std::shared_ptr<const ILabeledEdge<N, L>>;
 

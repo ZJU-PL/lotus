@@ -112,7 +112,6 @@ The Horn-ICE distribution includes benchmarks from the HOLA benchmark suite
 
 **Baselines**:
 
-- Ultimate Automizer
 - Z3 PDR (the Spacer engine)
 
 For more information, see the Horn-ICE README at ``third-party/horn-ice/README.md``.

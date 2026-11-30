@@ -1,11 +1,6 @@
 //===-- Verification/Sifa/Domain/EqDomain.h -------------------------------===//
 //
-// Equality domain (ported from Ultimate Library-Sifa).
-//
-// Ultimate's EqDomain is StateBasedDomain<EqState> with EqConstraint<EqNode>.
-// Lotus uses union-find over LLVM Value* for equality classes; join merges
-// classes from both states; post(Edge) applies block transfer (copy/phi/select
-// equality).
+// Equality domain.
 //
 //===----------------------------------------------------------------------===//
 
@@ -43,8 +38,6 @@ namespace lotus {
 class AliasAnalysisWrapper;
 namespace sifa {
 
-/// Equality state: union-find over Value* (Ultimate EqState wraps
-/// EqConstraint).
 class EqState {
 public:
   EqState() = default;

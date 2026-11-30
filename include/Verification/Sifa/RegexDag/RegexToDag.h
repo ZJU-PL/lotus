@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/RegexDag/RegexToDag.h ---------------------------===//
 //
-// Convert a PathExpressions regex into a RegexDag (ported from Ultimate Sifa).
+// Convert a PathExpressions regex into a RegexDag.
 //
 //===----------------------------------------------------------------------===//
 

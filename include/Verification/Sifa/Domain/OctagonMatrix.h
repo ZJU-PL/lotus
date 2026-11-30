@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Domain/OctagonMatrix.h --------------------------===//
 //
-// Octagon matrix (Ultimate OctagonMatrix-aligned). Miné's octagon domain:
+// Octagon matrix. Miné's octagon domain:
 // 2n×2n matrix for constraints ±vi ± vj ≤ c; indices 2i = +vi, 2i+1 = -vi.
 // nullopt = +∞ (no constraint). strongClosure, max (join), widenSimple.
 //

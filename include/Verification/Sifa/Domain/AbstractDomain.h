@@ -2,16 +2,6 @@
 //
 // Minimal abstract domain interface for Sifa's regex interpreter.
 //
-// Paper (TACAS 2020 "Ultimate Taipan..."): the post operator computes strongest
-// post for star-free regular expressions and optionally applies an abstraction
-// (α) when the fluid policy decides. Sifa interprets path-expression regexes:
-//  - Literal: post
-//  - Union: join
-//  - Star: loop summarization (fixpoint + widen)
-//
-// Ultimate-aligned: IDomain.isEqBottom/isSubsetEq return ResultForAlteredInputs
-// so that relation checks may over-approximate and feed back altered states.
-//
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -23,7 +13,7 @@
 namespace lotus {
 namespace sifa {
 
-/// Ultimate-aligned: result of isEqBottom or isSubsetEq when the check may
+/// Result of isEqBottom or isSubsetEq when the check may
 /// over-approximate inputs. getLhs/getRhs are the (possibly altered) states
 /// used for the check; isTrueForAbstraction() is the boolean result.
 template <typename StateT> struct ResultForAlteredInputs {
@@ -52,15 +42,10 @@ public:
 
   virtual ~AbstractDomain() = default;
 
-  /// Top element (over-approximation of all states). Ultimate:
-  /// SymbolicTools.top() = true.
   virtual State top() const = 0;
   virtual State bottom() const = 0;
   virtual bool isBottom(const State &s) const = 0;
 
-  /// Ultimate-aligned: cheap check for "state is bottom" (e.g. literal
-  /// comparison). Default: isBottom(s). Override if domain has a faster literal
-  /// check.
   virtual bool isBottomLiteral(const State &s) const { return isBottom(s); }
 
   /// Over-approximation for fluid abstraction: α(s) ⊇ s. Default: identity.
@@ -70,9 +55,6 @@ public:
   /// isBottom(s).
   virtual bool isEqBottom(const State &s) const { return isBottom(s); }
 
-  /// Ultimate-aligned: isEqBottom returning altered state (for early exit in
-  /// DagInterpreter). Default: returns (s, s, isBottom(s), false); override if
-  /// domain over-approximates.
   virtual EqBottomResult isEqBottomResult(const State &s) const {
     return EqBottomResult(s, s, isBottom(s), false);
   }
@@ -85,9 +67,6 @@ public:
     return leq(a, b) && leq(b, a);
   }
 
-  /// Ultimate-aligned: isSubsetEq returning possibly altered lhs/rhs for
-  /// fixpoint loop. Default: returns (subset, superset, leq(subset, superset),
-  /// false).
   virtual SubsetEqResult subsetEq(const State &subset,
                                   const State &superset) const {
     return SubsetEqResult(subset, superset, leq(subset, superset), false);

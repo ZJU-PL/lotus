@@ -1,7 +1,6 @@
 //===-- Verification/Sifa/RegexDag/RegexDagUtils.h ------------------------===//
 //
-// Utility functions for RegexDag overlays and marking (ported from Ultimate
-// Sifa).
+// Utility functions for RegexDag overlays and marking
 //
 //===----------------------------------------------------------------------===//
 
@@ -24,8 +23,6 @@ class BasicBlock;
 namespace lotus {
 namespace sifa {
 
-// Loop point visitor (Ultimate's LoopPointVisitor): returns the loop point
-// (BasicBlock*) of a starred regex over Transition labels.
 class LoopPointVisitorTransition final
     : public lotus::pathexpressions::IRegexVisitor<
           Transition, const llvm::BasicBlock *, void *> {
