@@ -15,12 +15,16 @@
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/Domain/IntervalDomain.h"
+#include "Verification/Sifa/Domain/LinearConstraints.h"
+#include "Verification/Sifa/Domain/MachineInteger.h"
+#include "Verification/Sifa/Domain/MemoryEffects.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <vector>
 
 using namespace lotus::sifa;
@@ -76,25 +80,22 @@ std::optional<int64_t> constantIntValue(const llvm::Value *v) {
 }
 
 Interval evalBoundInterval(const GaugeValue &gv,
-                           const std::map<uint32_t, Interval> &cBounds) {
+                           const std::map<uintptr_t, Interval> &cBounds) {
   return gv.toInterval(cBounds);
 }
 
-uint32_t stableCounterId(const llvm::Value *anchor) {
-  if (!anchor)
-    return 1;
-  uintptr_t p = reinterpret_cast<uintptr_t>(anchor);
-  uint32_t h = static_cast<uint32_t>(p ^ (p >> 32) ^ (p >> 16));
-  return h == 0 ? 1u : h;
+uintptr_t stableCounterId(const llvm::Value *anchor) {
+  return reinterpret_cast<uintptr_t>(anchor);
 }
 
 } // namespace
 
 std::optional<int64_t>
-GaugeBound::evalMin(const std::map<uint32_t, Interval> &cBounds) const {
+GaugeBound::evalMin(const std::map<uintptr_t, Interval> &cBounds) const {
   if (!finite)
-    return isLower ? std::nullopt
-                   : std::optional<int64_t>(std::numeric_limits<int64_t>::min());
+    return isLower
+               ? std::nullopt
+               : std::optional<int64_t>(std::numeric_limits<int64_t>::min());
   __int128 acc = constant;
   for (const auto &kv : coeffs) {
     auto it = cBounds.find(kv.first);
@@ -119,7 +120,7 @@ GaugeBound::evalMin(const std::map<uint32_t, Interval> &cBounds) const {
 }
 
 std::optional<int64_t>
-GaugeBound::evalMax(const std::map<uint32_t, Interval> &cBounds) const {
+GaugeBound::evalMax(const std::map<uintptr_t, Interval> &cBounds) const {
   if (!finite)
     return std::nullopt;
   __int128 acc = constant;
@@ -214,7 +215,7 @@ GaugeBound GaugeBound::scale(int64_t factor, bool resultIsLower) const {
   return out;
 }
 
-GaugeBound GaugeBound::shiftCounter(uint32_t cid, int64_t delta) const {
+GaugeBound GaugeBound::shiftCounter(uintptr_t cid, int64_t delta) const {
   if (!finite)
     return *this;
   auto it = coeffs.find(cid);
@@ -230,7 +231,8 @@ GaugeBound GaugeBound::shiftCounter(uint32_t cid, int64_t delta) const {
   return out;
 }
 
-Interval GaugeValue::toInterval(const std::map<uint32_t, Interval> &cBounds) const {
+Interval
+GaugeValue::toInterval(const std::map<uintptr_t, Interval> &cBounds) const {
   if (isBottom_)
     return Interval::bottom();
   auto lo = lb.evalMin(cBounds);
@@ -273,7 +275,7 @@ GaugeValue GaugeValue::scale(int64_t k) const {
   return out;
 }
 
-GaugeValue GaugeValue::shiftCounter(uint32_t cid, int64_t delta) const {
+GaugeValue GaugeValue::shiftCounter(uintptr_t cid, int64_t delta) const {
   if (isBottom_)
     return bottom();
   GaugeValue out;
@@ -282,36 +284,41 @@ GaugeValue GaugeValue::shiftCounter(uint32_t cid, int64_t delta) const {
   return out;
 }
 
-GaugeValue GaugeValue::join(const GaugeValue &rhs,
-                            const std::map<uint32_t, Interval> &aBounds,
-                            const std::map<uint32_t, Interval> &bBounds) const {
+GaugeValue
+GaugeValue::join(const GaugeValue &rhs,
+                 const std::map<uintptr_t, Interval> &aBounds,
+                 const std::map<uintptr_t, Interval> &bBounds) const {
   if (isBottom_)
     return rhs;
   if (rhs.isBottom_)
     return *this;
   GaugeValue out;
-  if (lb == rhs.lb) {
-    out.lb = lb;
-  } else if (lb.finite && rhs.lb.finite && lb.coeffs == rhs.lb.coeffs) {
-    out.lb = lb;
-    out.lb.constant = std::min(lb.constant, rhs.lb.constant);
-  } else {
-    auto la = lb.evalMin(aBounds);
-    auto lbv = rhs.lb.evalMin(bBounds);
-    out.lb = (la && lbv) ? GaugeBound::point(std::min(*la, *lbv), true)
-                         : GaugeBound::negInf();
-  }
-  if (ub == rhs.ub) {
-    out.ub = ub;
-  } else if (ub.finite && rhs.ub.finite && ub.coeffs == rhs.ub.coeffs) {
-    out.ub = ub;
-    out.ub.constant = std::max(ub.constant, rhs.ub.constant);
-  } else {
-    auto ua = ub.evalMax(aBounds);
-    auto ubv = rhs.ub.evalMax(bBounds);
-    out.ub = (ua && ubv) ? GaugeBound::point(std::max(*ua, *ubv), false)
-                         : GaugeBound::posInf();
-  }
+  auto combine = [](const GaugeBound &a, const GaugeBound &b, bool lower) {
+    if (!a.finite || !b.finite)
+      return lower ? GaugeBound::negInf() : GaugeBound::posInf();
+    GaugeBound result =
+        GaugeBound::point(lower ? std::min(a.constant, b.constant)
+                                : std::max(a.constant, b.constant),
+                          lower);
+    std::set<uintptr_t> counters;
+    for (const auto &term : a.coeffs)
+      counters.insert(term.first);
+    for (const auto &term : b.coeffs)
+      counters.insert(term.first);
+    for (auto id : counters) {
+      auto ai = a.coeffs.find(id), bi = b.coeffs.find(id);
+      int64_t av = ai == a.coeffs.end() ? 0 : ai->second;
+      int64_t bv = bi == b.coeffs.end() ? 0 : bi->second;
+      int64_t coefficient = lower ? std::min(av, bv) : std::max(av, bv);
+      if (coefficient)
+        result.coeffs[id] = coefficient;
+    }
+    return result;
+  };
+  // Counters are nonnegative, so coefficient-wise min/max soundly bounds
+  // both affine forms without dropping their counter dependence.
+  out.lb = combine(lb, rhs.lb, true);
+  out.ub = combine(ub, rhs.ub, false);
   return out;
 }
 
@@ -387,90 +394,16 @@ PointerAbstractValue resolvePointerValue(const GaugeState &state,
       const auto *GEP = llvm::cast<llvm::GEPOperator>(CE);
       PointerAbstractValue base =
           resolvePointerValue(state, GEP->getPointerOperand(), oracle, dl, F);
-      if (base.isBottom() || base.isDefinitelyNull())
+      if (base.isBottom())
         return base;
-      Interval delta = computeGepByteDelta(
-          *GEP, *dl, [&](const llvm::Value *idx) {
+      Interval delta =
+          computeGepByteDelta(*GEP, *dl, [&](const llvm::Value *idx) {
             return queryGaugeInterval(state, idx);
           });
-      if (delta.isBottom())
-        return PointerAbstractValue::bottom();
-      base.offset = base.offset.add(delta);
-      return base;
+      return addPointerOffset(base, delta, GEP->isInBounds());
     }
   }
   return PointerAbstractValue::top();
-}
-
-void tightenCounterAgainstUpper(GaugeState &out, const GaugeValue &gv,
-                                int64_t maxVal) {
-  if (out.isBottom() || !gv.lb.finite || gv.lb.coeffs.size() != 1)
-    return;
-  const auto kv = *gv.lb.coeffs.begin();
-  const uint32_t cid = kv.first;
-  const int64_t coeff = kv.second;
-  if (coeff <= 0)
-    return;
-  // constant + coeff * lambda <= maxVal  ==>  lambda <= floor((maxVal - constant)/coeff)
-  const __int128 num =
-      static_cast<__int128>(maxVal) - static_cast<__int128>(gv.lb.constant);
-  if (num < 0) {
-    out.setBottom(true);
-    return;
-  }
-  const int64_t upperLambda = static_cast<int64_t>(num / coeff);
-  Interval cb = out.getCounterBound(cid);
-  Interval narrowed = cb.intersect(Interval{int64_t{0}, upperLambda, false});
-  if (narrowed.isBottom()) {
-    out.setBottom(true);
-    return;
-  }
-  out.setCounterBound(cid, narrowed);
-}
-
-void tightenCounterAgainstLower(GaugeState &out, const GaugeValue &gv,
-                                int64_t minVal) {
-  if (out.isBottom())
-    return;
-  if (gv.ub.finite && gv.ub.coeffs.size() == 1) {
-    const auto kv = *gv.ub.coeffs.begin();
-    const uint32_t cid = kv.first;
-    const int64_t coeff = kv.second;
-    if (coeff < 0) {
-      // constant + coeff * lambda >= minVal (coeff < 0)
-      // ==> (-coeff) * lambda <= constant - minVal
-      const __int128 num =
-          static_cast<__int128>(gv.ub.constant) - static_cast<__int128>(minVal);
-      if (num < 0) {
-        out.setBottom(true);
-        return;
-      }
-      const int64_t upperLambda = static_cast<int64_t>(num / (-coeff));
-      Interval cb = out.getCounterBound(cid);
-      Interval narrowed = cb.intersect(Interval{int64_t{0}, upperLambda, false});
-      if (narrowed.isBottom()) {
-        out.setBottom(true);
-        return;
-      }
-      out.setCounterBound(cid, narrowed);
-    } else if (coeff > 0 && gv.ub.constant < minVal) {
-      // constant + coeff * lambda >= minVal (coeff > 0)
-      // ==> lambda >= ceil((minVal - constant) / coeff)
-      const __int128 diff =
-          static_cast<__int128>(minVal) - static_cast<__int128>(gv.ub.constant);
-      const __int128 ceilL = (diff + coeff - 1) / coeff;
-      if (ceilL <= std::numeric_limits<int64_t>::max()) {
-        Interval cb = out.getCounterBound(cid);
-        Interval narrowed = cb.intersect(
-            Interval{static_cast<int64_t>(ceilL), std::nullopt, false});
-        if (narrowed.isBottom()) {
-          out.setBottom(true);
-          return;
-        }
-        out.setCounterBound(cid, narrowed);
-      }
-    }
-  }
 }
 
 GaugeState refineForPredicate(GaugeState out, const llvm::ICmpInst &cmp,
@@ -506,7 +439,8 @@ GaugeState refineForPredicate(GaugeState out, const llvm::ICmpInst &cmp,
     return out;
   }
 
-  if (!lhs->getType()->isIntegerTy() || lhs->getType()->getIntegerBitWidth() > 64)
+  if (!lhs->getType()->isIntegerTy() ||
+      lhs->getType()->getIntegerBitWidth() > 64)
     return out;
 
   const GaugeValue gL = queryGauge(out, lhs);
@@ -516,13 +450,22 @@ GaugeState refineForPredicate(GaugeState out, const llvm::ICmpInst &cmp,
   if (iL.isBottom() || iR.isBottom())
     return GaugeState(true);
 
+  const unsigned width = lhs->getType()->getIntegerBitWidth();
+  if (iL.isPoint() && iR.isPoint())
+    return llvm::ICmpInst::compare(llvm::APInt(width, *iL.lo),
+                                   llvm::APInt(width, *iR.lo), pred)
+               ? out
+               : GaugeState(true);
+  if (width == 1 && llvm::CmpInst::isSigned(pred))
+    return out;
+
   if (llvm::CmpInst::isUnsigned(pred) &&
       ((!iL.lo || *iL.lo < 0) || (!iR.lo || *iR.lo < 0))) {
     return out;
   }
 
   auto applyUpperL = [&](int64_t u) {
-    tightenCounterAgainstUpper(out, gL, u);
+    GaugeDomain::refineInterval(out, lhs, {std::nullopt, u, false});
     if (out.isBottom())
       return;
     Interval refined = iL.intersect(Interval{std::nullopt, u, false});
@@ -536,7 +479,7 @@ GaugeState refineForPredicate(GaugeState out, const llvm::ICmpInst &cmp,
     }
   };
   auto applyLowerL = [&](int64_t l) {
-    tightenCounterAgainstLower(out, gL, l);
+    GaugeDomain::refineInterval(out, lhs, {l, std::nullopt, false});
     if (out.isBottom())
       return;
     Interval refined = iL.intersect(Interval{l, std::nullopt, false});
@@ -553,13 +496,16 @@ GaugeState refineForPredicate(GaugeState out, const llvm::ICmpInst &cmp,
   if (pred == llvm::CmpInst::ICMP_SLT || pred == llvm::CmpInst::ICMP_ULT) {
     if (iR.hi && *iR.hi > std::numeric_limits<int64_t>::min())
       applyUpperL(*iR.hi - 1);
-  } else if (pred == llvm::CmpInst::ICMP_SLE || pred == llvm::CmpInst::ICMP_ULE) {
+  } else if (pred == llvm::CmpInst::ICMP_SLE ||
+             pred == llvm::CmpInst::ICMP_ULE) {
     if (iR.hi)
       applyUpperL(*iR.hi);
-  } else if (pred == llvm::CmpInst::ICMP_SGT || pred == llvm::CmpInst::ICMP_UGT) {
+  } else if (pred == llvm::CmpInst::ICMP_SGT ||
+             pred == llvm::CmpInst::ICMP_UGT) {
     if (iR.lo && *iR.lo < std::numeric_limits<int64_t>::max())
       applyLowerL(*iR.lo + 1);
-  } else if (pred == llvm::CmpInst::ICMP_SGE || pred == llvm::CmpInst::ICMP_UGE) {
+  } else if (pred == llvm::CmpInst::ICMP_SGE ||
+             pred == llvm::CmpInst::ICMP_UGE) {
     if (iR.lo)
       applyLowerL(*iR.lo);
   } else if (pred == llvm::CmpInst::ICMP_EQ) {
@@ -568,7 +514,8 @@ GaugeState refineForPredicate(GaugeState out, const llvm::ICmpInst &cmp,
       if (!out.isBottom())
         applyLowerL(*iR.lo);
     } else if (iL.isPoint() && iL.lo && !llvm::isa<llvm::Constant>(rhs)) {
-      Interval r = iR.intersect(*iL.lo ? Interval::point(*iL.lo) : Interval::point(0));
+      Interval r =
+          iR.intersect(*iL.lo ? Interval::point(*iL.lo) : Interval::point(0));
       if (r.isBottom())
         out.setBottom(true);
     }
@@ -585,6 +532,15 @@ GaugeState refineForCondition(GaugeState out, const llvm::Value *cond,
     return ((!C->isZero()) == truthy) ? out : GaugeState(true);
   if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(cond)) {
     out = refineForPredicate(std::move(out), *cmp, truthy, oracle, dl);
+    if (!out.isBottom() &&
+        !propagateComparison(
+            *cmp, truthy,
+            [&](const llvm::Value *v) { return queryGaugeInterval(out, v); },
+            [&](const llvm::Value *v, const Interval &iv) {
+              GaugeDomain::refineInterval(out, v, iv);
+              return !out.isBottom();
+            }))
+      return GaugeState(true);
   } else if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(cond);
              bo && bo->getType()->isIntegerTy(1) && depth < 8) {
     if (bo->getOpcode() == llvm::Instruction::And && truthy) {
@@ -593,10 +549,10 @@ GaugeState refineForCondition(GaugeState out, const llvm::Value *cond,
       out = refineForCondition(std::move(out), bo->getOperand(1), true, oracle,
                                dl, depth + 1);
     } else if (bo->getOpcode() == llvm::Instruction::Or && !truthy) {
-      out = refineForCondition(std::move(out), bo->getOperand(0), false,
-                               oracle, dl, depth + 1);
-      out = refineForCondition(std::move(out), bo->getOperand(1), false,
-                               oracle, dl, depth + 1);
+      out = refineForCondition(std::move(out), bo->getOperand(0), false, oracle,
+                               dl, depth + 1);
+      out = refineForCondition(std::move(out), bo->getOperand(1), false, oracle,
+                               dl, depth + 1);
     }
   }
   if (!out.isBottom() && cond->getType()->isIntegerTy(1)) {
@@ -604,8 +560,8 @@ GaugeState refineForCondition(GaugeState out, const llvm::Value *cond,
     Interval req = cur.intersect(Interval::point(truthy ? 1 : 0));
     if (req.isBottom())
       return GaugeState(true);
-    if (!llvm::isa<llvm::Constant>(cond) &&
-        out.get(cond).lb.coeffs.empty() && out.get(cond).ub.coeffs.empty())
+    if (!llvm::isa<llvm::Constant>(cond) && out.get(cond).lb.coeffs.empty() &&
+        out.get(cond).ub.coeffs.empty())
       out.set(cond, GaugeValue::fromInterval(req));
   }
   return out;
@@ -634,7 +590,7 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
 
   auto checkDirect = [&](const State &candA, const State &origA,
                          int64_t counterDelta) -> bool {
-    std::set<uint32_t> referencedCounters;
+    std::set<uintptr_t> referencedCounters;
     for (const auto &kv : b.values()) {
       const GaugeValue va = candA.get(kv.first);
       const GaugeValue &vb = kv.second;
@@ -668,7 +624,19 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
       if (!linearMatch)
         return false;
     }
-    for (uint32_t cid : referencedCounters) {
+    for (const auto &entry : b.regionMemory().entries()) {
+      for (const auto &term : entry.second.lb.coeffs)
+        referencedCounters.insert(term.first);
+      for (const auto &term : entry.second.ub.coeffs)
+        referencedCounters.insert(term.first);
+    }
+    for (const auto &entry : b.regionMemory().smashedEntries()) {
+      for (const auto &term : entry.second.val.lb.coeffs)
+        referencedCounters.insert(term.first);
+      for (const auto &term : entry.second.val.ub.coeffs)
+        referencedCounters.insert(term.first);
+    }
+    for (uintptr_t cid : referencedCounters) {
       Interval cbA = origA.getCounterBound(cid);
       if (counterDelta != 0 && !cbA.isBottom()) {
         if (cbA.lo) {
@@ -694,14 +662,16 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
   };
 
   bool valsOk = checkDirect(a, a, 0);
-  if (!valsOk && !b.counterBounds().empty()) {
+  if (!valsOk && !b.counterBounds().empty() && a.regionMemory().empty() &&
+      b.regionMemory().empty()) {
     // Check inductive step lambda_b = lambda_a + 1 for shared loop counters.
     State shifted = a;
     for (const auto &ckv : b.counterBounds()) {
       for (const auto &vkv : a.values()) {
         if (vkv.second.lb.coeffs.count(ckv.first) ||
             vkv.second.ub.coeffs.count(ckv.first)) {
-          shifted.set(vkv.first, vkv.second.shiftCounter(ckv.first, -1));
+          shifted.set(vkv.first,
+                      shifted.get(vkv.first).shiftCounter(ckv.first, -1));
         }
       }
     }
@@ -732,13 +702,12 @@ GaugeState GaugeDomain::join(const State &a, const State &b) const {
   if (b.isBottom())
     return a;
   State r(false);
-  std::set<uint32_t> liveCounters;
+  std::set<uintptr_t> liveCounters;
   for (const auto &kv : a.values()) {
     GaugeValue gb = b.get(kv.first);
     if (gb.isTop())
       continue;
-    GaugeValue j =
-        kv.second.join(gb, a.counterBounds(), b.counterBounds());
+    GaugeValue j = kv.second.join(gb, a.counterBounds(), b.counterBounds());
     if (!j.isTop()) {
       for (const auto &c : j.lb.coeffs)
         liveCounters.insert(c.first);
@@ -747,7 +716,19 @@ GaugeState GaugeDomain::join(const State &a, const State &b) const {
       r.set(kv.first, j);
     }
   }
-  for (uint32_t cid : liveCounters) {
+  auto memoryJoin = a.regionMemory();
+  memoryJoin.joinWith(b.regionMemory());
+  auto collectMemoryCounters = [&](const GaugeValue &value) {
+    for (const auto &term : value.lb.coeffs)
+      liveCounters.insert(term.first);
+    for (const auto &term : value.ub.coeffs)
+      liveCounters.insert(term.first);
+  };
+  for (const auto &entry : memoryJoin.entries())
+    collectMemoryCounters(entry.second);
+  for (const auto &entry : memoryJoin.smashedEntries())
+    collectMemoryCounters(entry.second.val);
+  for (uintptr_t cid : liveCounters) {
     r.setCounterBound(cid, a.getCounterBound(cid).join(b.getCounterBound(cid)));
   }
   r.regionMemory() = a.regionMemory();
@@ -771,25 +752,37 @@ GaugeState GaugeDomain::widen(const State &previous, const State &next) const {
   return widenWithThresholds(previous, next, {});
 }
 
-GaugeState GaugeDomain::widenWithThresholds(
-    const State &previous, const State &next,
-    const std::vector<int64_t> &thresholds) const {
+GaugeState
+GaugeDomain::widenWithThresholds(const State &previous, const State &next,
+                                 const std::vector<int64_t> &thresholds) const {
   if (next.isBottom())
     return previous;
   if (previous.isBottom())
     return next;
   State r(false);
 
-  // Assign one fresh shared counter ID for variables whose constant/linear bounds
-  // stepped uniformly between `previous` and `next` (interpolation widening).
+  // Assign one fresh shared counter ID for variables whose constant/linear
+  // bounds stepped uniformly between `previous` and `next` (interpolation
+  // widening).
   const llvm::Value *anchor = nullptr;
   for (const auto &kv : next.values()) {
-    if (!previous.get(kv.first).isTop()) {
-      anchor = kv.first;
-      break;
+    auto before = previous.get(kv.first);
+    const auto &after = kv.second;
+    if (before.lb.isConstant() && before.ub.isConstant() &&
+        after.lb.isConstant() && after.ub.isConstant() && !(before == after)) {
+      const bool phi = llvm::isa<llvm::PHINode>(kv.first);
+      const bool oldPhi = anchor && llvm::isa<llvm::PHINode>(anchor);
+      if (!anchor || (phi && !oldPhi) ||
+          (phi == oldPhi && std::less<const llvm::Value *>{}(kv.first, anchor)))
+        anchor = kv.first;
     }
   }
-  const uint32_t loopCid = stableCounterId(anchor);
+  uintptr_t loopCid = stableCounterId(anchor);
+  // Do not identify a new loop section with a still-live counter, including
+  // counters retained in memory or imported through a call summary.
+  while (previous.counterBounds().count(loopCid) ||
+         next.counterBounds().count(loopCid))
+    ++loopCid;
   bool usedLoopCid = false;
 
   for (const auto &kv : next.values()) {
@@ -800,9 +793,10 @@ GaugeState GaugeDomain::widenWithThresholds(
     const GaugeValue &gn = kv.second;
 
     if (gp.lb.finite && gn.lb.finite && gp.ub.finite && gn.ub.finite &&
-        gp.lb.coeffs.empty() && gp.ub.coeffs.empty() &&
-        gn.lb.coeffs.empty() && gn.ub.coeffs.empty() &&
-        (gp.lb.constant != gn.lb.constant || gp.ub.constant != gn.ub.constant)) {
+        gp.lb.coeffs.empty() && gp.ub.coeffs.empty() && gn.lb.coeffs.empty() &&
+        gn.ub.coeffs.empty() &&
+        (gp.lb.constant != gn.lb.constant ||
+         gp.ub.constant != gn.ub.constant)) {
       const __int128 dLo = static_cast<__int128>(gn.lb.constant) -
                            static_cast<__int128>(gp.lb.constant);
       const __int128 dHi = static_cast<__int128>(gn.ub.constant) -
@@ -825,7 +819,8 @@ GaugeState GaugeDomain::widenWithThresholds(
       }
     }
 
-    // Fallback to interval threshold widening if counters did not match cleanly.
+    // Fallback to interval threshold widening if counters did not match
+    // cleanly.
     Interval ip = gp.toInterval(previous.counterBounds());
     Interval in = gn.toInterval(next.counterBounds());
     if (gp == gn) {
@@ -839,9 +834,8 @@ GaugeState GaugeDomain::widenWithThresholds(
                               next.getCounterBound(c.first), thresholds));
       r.set(v, gp);
     } else {
-      Interval iw = thresholds.empty()
-                        ? ip.widen(in)
-                        : ip.widenWithThresholds(in, thresholds);
+      Interval iw = thresholds.empty() ? ip.widen(in)
+                                       : ip.widenWithThresholds(in, thresholds);
       r.set(v, GaugeValue::fromInterval(iw));
     }
   }
@@ -849,12 +843,12 @@ GaugeState GaugeDomain::widenWithThresholds(
     r.setCounterBound(loopCid, Interval{int64_t{0}, std::nullopt, false});
   }
   r.regionMemory() = previous.regionMemory();
-  r.regionMemory().widenWithFn(next.regionMemory(),
-                               [&](const Interval &a, const Interval &b) {
-                                 return thresholds.empty()
-                                            ? a.widen(b)
-                                            : a.widenWithThresholds(b, thresholds);
-                               });
+  r.regionMemory().widenWith(next.regionMemory());
+  for (const auto &counter : previous.counterBounds())
+    if (!r.counterBounds().count(counter.first))
+      r.setCounterBound(
+          counter.first,
+          counter.second.widen(next.getCounterBound(counter.first)));
   r.pointerRegionMemory() = previous.pointerRegionMemory();
   r.pointerRegionMemory().widenWithFn(
       next.pointerRegionMemory(),
@@ -866,10 +860,9 @@ GaugeState GaugeDomain::widenWithThresholds(
     auto op = previous.getPointer(kv.first);
     if (!op)
       continue;
-    r.setPointer(kv.first,
-                 thresholds.empty()
-                     ? op->widen(kv.second)
-                     : op->widenWithThresholds(kv.second, thresholds));
+    r.setPointer(kv.first, thresholds.empty() ? op->widen(kv.second)
+                                              : op->widenWithThresholds(
+                                                    kv.second, thresholds));
   }
   for (uint32_t z : previous.zeroInitRegions()) {
     if (next.zeroInitRegions().count(z) != 0)
@@ -933,6 +926,9 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
     const llvm::Instruction &I = *it;
     if (&I == t.stopBefore || I.isTerminator())
       break;
+    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+      out.clearRegionMemory();
+    }
     if (I.getType()->isVoidTy()) {
       if (O && dl && llvm::isa<llvm::StoreInst>(&I)) {
         const auto *SI = llvm::cast<llvm::StoreInst>(&I);
@@ -941,15 +937,15 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         if (ts.isScalable()) {
           havocNonConfined();
         } else {
-          ResolvedAccess ra = O->resolveAccess(
-              F, &I, SI->getPointerOperand(), ts.getFixedSize(), valTy);
+          ResolvedAccess ra = O->resolveAccess(F, &I, SI->getPointerOperand(),
+                                               ts.getFixedSize(), valTy);
           if (ra.kind == AccessResolutionKind::ExactTargets) {
             for (const RegionKey &rk : ra.targets)
               out.zeroInitRegions().erase(rk.regionId);
             if (!SI->isVolatile() && valTy->isIntegerTy() &&
                 valTy->getIntegerBitWidth() <= 64) {
-              out.regionMemory().store(
-                  ra.targets, queryGaugeInterval(out, SI->getValueOperand()));
+              out.regionMemory().store(ra.targets,
+                                       queryGauge(out, SI->getValueOperand()));
             } else if (!SI->isVolatile() && valTy->isPointerTy()) {
               out.pointerRegionMemory().store(
                   ra.targets,
@@ -966,9 +962,10 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(
             CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
                                    : nullptr);
-        if (callee && (callee->getName() == "llvm.assume" ||
-                       callee->getName() == "__VERIFIER_assume" ||
-                       callee->getName() == "__CPROVER_assume") &&
+        if (callee &&
+            (callee->getName() == "llvm.assume" ||
+             callee->getName() == "__VERIFIER_assume" ||
+             callee->getName() == "__CPROVER_assume") &&
             CB->arg_size() >= 1) {
           out = refineForCondition(std::move(out), CB->getArgOperand(0), true,
                                    O, dl);
@@ -984,7 +981,8 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
           }
           ResolvedAccess ra =
               O->resolveAccess(F, &I, MSI->getRawDest(), lenConst, nullptr);
-          const auto *ValCI = llvm::dyn_cast<llvm::ConstantInt>(MSI->getValue());
+          const auto *ValCI =
+              llvm::dyn_cast<llvm::ConstantInt>(MSI->getValue());
           const bool isZeroByte = ValCI && ValCI->isZero();
           if (ra.kind == AccessResolutionKind::ExactTargets) {
             for (const RegionKey &rk : ra.targets) {
@@ -1058,15 +1056,16 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
             if (args.sizeArgIdx >= 0 &&
                 static_cast<unsigned>(args.sizeArgIdx) < CB->arg_size()) {
               Interval s = queryGaugeInterval(
-                  out, CB->getArgOperand(static_cast<unsigned>(args.sizeArgIdx)));
+                  out,
+                  CB->getArgOperand(static_cast<unsigned>(args.sizeArgIdx)));
               if (!s.isBottom() && s.lo && *s.lo >= 0)
                 allocIv = s;
             }
           }
           const PointerObjectFacts pof = O->getPointerObjectFacts(F, CB);
-          out.setPointer(CB, PointerAbstractValue::singleton(
-                                 effId, Interval::point(0), allocIv,
-                                 pof.mayBeNull));
+          out.setPointer(
+              CB, PointerAbstractValue::singleton(effId, Interval::point(0),
+                                                  allocIv, pof.mayBeNull));
           continue;
         }
         if (CB->getType()->isPointerTy()) {
@@ -1101,9 +1100,9 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
             retIv.hi = *eff.returnIntMax;
           if (eff.returnIntMaxArgIdx >= 0 &&
               static_cast<unsigned>(eff.returnIntMaxArgIdx) < CB->arg_size()) {
-            const Interval argIv = queryGaugeInterval(
-                out,
-                CB->getArgOperand(static_cast<unsigned>(eff.returnIntMaxArgIdx)));
+            const Interval argIv =
+                queryGaugeInterval(out, CB->getArgOperand(static_cast<unsigned>(
+                                            eff.returnIntMaxArgIdx)));
             if (!argIv.isBottom() && argIv.lo && *argIv.lo >= 0 && argIv.hi) {
               retIv.hi = retIv.hi ? std::min(*retIv.hi, *argIv.hi) : argIv.hi;
             }
@@ -1136,7 +1135,8 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
             allocIv = cnt.multiply(elemSz);
         }
       }
-      uint32_t rid = O ? O->getCanonicalAllocationRegionId(F, *AI).value_or(0) : 0;
+      uint32_t rid =
+          O ? O->getCanonicalAllocationRegionId(F, *AI).value_or(0) : 0;
       if (rid != 0) {
         out.regionMemory().havocRegionId(rid);
         out.pointerRegionMemory().havocRegionId(rid);
@@ -1147,19 +1147,13 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
     } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
       PointerAbstractValue bp =
           resolvePointerValue(out, GEP->getPointerOperand(), O, dl, &F);
-      if (dl && !bp.isBottom() && !bp.isDefinitelyNull()) {
-        Interval delta = computeGepByteDelta(
-            *llvm::cast<llvm::GEPOperator>(GEP), *dl,
-            [&](const llvm::Value *idx) {
-              return queryGaugeInterval(out, idx);
-            });
-        bp.offset = bp.offset.add(delta);
-        if (!GEP->isInBounds() && !GEP->hasAllZeroIndices()) {
-          const bool ok = bp.offset.lo && bp.offset.hi && bp.allocBytes.lo &&
-                          *bp.offset.lo >= 0 && *bp.offset.hi < *bp.allocBytes.lo;
-          if (!ok)
-            bp.mayBeNull = true;
-        }
+      if (dl && !bp.isBottom()) {
+        Interval delta =
+            computeGepByteDelta(*llvm::cast<llvm::GEPOperator>(GEP), *dl,
+                                [&](const llvm::Value *idx) {
+                                  return queryGaugeInterval(out, idx);
+                                });
+        bp = addPointerOffset(bp, delta, GEP->isInBounds());
       }
       out.setPointer(&I, bp);
     } else if (I.getType()->isPointerTy()) {
@@ -1170,9 +1164,9 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         if (O && dl && !LI->isVolatile()) {
           const auto ts = dl->getTypeStoreSize(LI->getType());
           if (!ts.isScalable()) {
-            ResolvedAccess ra = O->resolveAccess(
-                F, &I, LI->getPointerOperand(), ts.getFixedSize(),
-                LI->getType());
+            ResolvedAccess ra =
+                O->resolveAccess(F, &I, LI->getPointerOperand(),
+                                 ts.getFixedSize(), LI->getType());
             if (ra.kind == AccessResolutionKind::ExactTargets &&
                 !ra.targets.empty()) {
               pv = out.pointerRegionMemory().load(ra.targets);
@@ -1197,9 +1191,11 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
                I.getType()->getIntegerBitWidth() <= 64) {
       GaugeValue gv = GaugeValue::top();
       if (I.getOpcode() == llvm::Instruction::Add) {
-        gv = queryGauge(out, I.getOperand(0)).add(queryGauge(out, I.getOperand(1)));
+        gv = queryGauge(out, I.getOperand(0))
+                 .add(queryGauge(out, I.getOperand(1)));
       } else if (I.getOpcode() == llvm::Instruction::Sub) {
-        gv = queryGauge(out, I.getOperand(0)).sub(queryGauge(out, I.getOperand(1)));
+        gv = queryGauge(out, I.getOperand(0))
+                 .sub(queryGauge(out, I.getOperand(1)));
       } else if (I.getOpcode() == llvm::Instruction::Mul) {
         if (auto k1 = constantIntValue(I.getOperand(1)))
           gv = queryGauge(out, I.getOperand(0)).scale(*k1);
@@ -1210,64 +1206,10 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
           Interval b = queryGaugeInterval(out, I.getOperand(1));
           gv = GaugeValue::fromInterval(a.multiply(b));
         }
-      } else if (I.getOpcode() == llvm::Instruction::SDiv) {
-        Interval a = queryGaugeInterval(out, I.getOperand(0));
-        Interval b = queryGaugeInterval(out, I.getOperand(1));
-        if (!a.isBottom() && !b.isBottom() && !b.containsZero() &&
-            b.isPoint() && b.lo && *b.lo != 0 && a.lo && a.hi) {
-          int64_t v1 = *a.lo / *b.lo;
-          int64_t v2 = *a.hi / *b.lo;
-          gv = GaugeValue::fromInterval(
-              Interval{std::min(v1, v2), std::max(v1, v2), false});
-        }
-      } else if (I.getOpcode() == llvm::Instruction::UDiv) {
-        Interval a = queryGaugeInterval(out, I.getOperand(0));
-        Interval b = queryGaugeInterval(out, I.getOperand(1));
-        if (!a.isBottom() && !b.isBottom() && a.lo && *a.lo >= 0 && b.lo &&
-            *b.lo > 0 && a.hi) {
-          gv = GaugeValue::fromInterval(
-              Interval{*a.lo / (b.hi ? *b.hi : *b.lo), *a.hi / *b.lo, false});
-        }
-      } else if (I.getOpcode() == llvm::Instruction::SRem ||
-                 I.getOpcode() == llvm::Instruction::URem) {
-        Interval b = queryGaugeInterval(out, I.getOperand(1));
-        if (!b.isBottom() && b.hi && *b.hi > 0 && b.lo && *b.lo > 0) {
-          if (I.getOpcode() == llvm::Instruction::URem)
-            gv = GaugeValue::fromInterval(Interval{0, *b.hi - 1, false});
-          else {
-            Interval a = queryGaugeInterval(out, I.getOperand(0));
-            if (a.lo && *a.lo >= 0)
-              gv = GaugeValue::fromInterval(Interval{0, *b.hi - 1, false});
-            else
-              gv = GaugeValue::fromInterval(
-                  Interval{-(*b.hi - 1), *b.hi - 1, false});
-          }
-        }
       } else if (I.getOpcode() == llvm::Instruction::Shl) {
         if (auto sh = constantIntValue(I.getOperand(1));
-            sh && *sh >= 0 && *sh < 62) {
+            sh && *sh >= 0 && *sh < 63)
           gv = queryGauge(out, I.getOperand(0)).scale(int64_t{1} << *sh);
-        }
-      } else if (I.getOpcode() == llvm::Instruction::ZExt ||
-                 I.getOpcode() == llvm::Instruction::SExt ||
-                 I.getOpcode() == llvm::Instruction::BitCast ||
-                 I.getOpcode() == llvm::Instruction::PtrToInt ||
-                 I.getOpcode() == llvm::Instruction::IntToPtr) {
-        gv = queryGauge(out, I.getOperand(0));
-      } else if (I.getOpcode() == llvm::Instruction::Trunc) {
-        Interval a = queryGaugeInterval(out, I.getOperand(0));
-        const unsigned w = I.getType()->getIntegerBitWidth();
-        if (w == 64) {
-          gv = queryGauge(out, I.getOperand(0));
-        } else if (a.lo && a.hi) {
-          const int64_t minS =
-              (w == 1) ? -1 : -static_cast<int64_t>(uint64_t{1} << (w - 1));
-          const int64_t maxS =
-              (w == 1) ? 0
-                       : static_cast<int64_t>((uint64_t{1} << (w - 1)) - 1);
-          if (*a.lo >= minS && *a.hi <= maxS)
-            gv = queryGauge(out, I.getOperand(0));
-        }
       } else if (const auto *SI = llvm::dyn_cast<llvm::SelectInst>(&I)) {
         Interval cond = queryGaugeInterval(out, SI->getCondition());
         GaugeValue tv = queryGauge(out, SI->getTrueValue());
@@ -1293,15 +1235,34 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         if (O && dl && !LI->isVolatile()) {
           const auto ts = dl->getTypeStoreSize(LI->getType());
           if (!ts.isScalable()) {
-            ResolvedAccess ra = O->resolveAccess(
-                F, &I, LI->getPointerOperand(), ts.getFixedSize(),
-                LI->getType());
+            ResolvedAccess ra =
+                O->resolveAccess(F, &I, LI->getPointerOperand(),
+                                 ts.getFixedSize(), LI->getType());
             if (ra.kind == AccessResolutionKind::ExactTargets &&
                 !ra.targets.empty()) {
-              gv = GaugeValue::fromInterval(out.regionMemory().load(ra.targets));
+              gv = out.regionMemory().load(ra.targets);
             }
           }
         }
+      }
+      if (auto scalar = machine_integer::transfer(I, [&](const llvm::Value *v) {
+            return queryGaugeInterval(out, v);
+          })) {
+        const auto *overflow =
+            llvm::dyn_cast<llvm::OverflowingBinaryOperator>(&I);
+        const Interval mathematical = gv.toInterval(out.counterBounds());
+        const unsigned bits = I.getType()->getIntegerBitWidth();
+        const bool noWrap = bits > 1 && overflow && overflow->hasNoSignedWrap();
+        const bool inRange =
+            !mathematical.isBottom() && mathematical.lo && mathematical.hi &&
+            IntervalDomain::intervalLeq(mathematical,
+                                        machine_integer::range(bits));
+        // Keep affine gauges only for non-wrapping arithmetic. Casts and
+        // other operations use the shared machine-integer transfer.
+        if ((!noWrap && !inRange) || gv.isTop() ||
+            llvm::isa<llvm::CastInst>(I) ||
+            mathematical.intersect(machine_integer::range(bits)).isBottom())
+          gv = GaugeValue::fromInterval(*scalar);
       }
       out.set(&I, gv);
     }
@@ -1315,9 +1276,11 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         if (br->getSuccessor(0) != t.target)
           return bottom();
       } else if (br->getSuccessor(0) == t.target) {
-        out = refineForCondition(std::move(out), br->getCondition(), true, O, dl);
+        out =
+            refineForCondition(std::move(out), br->getCondition(), true, O, dl);
       } else if (br->getSuccessor(1) == t.target) {
-        out = refineForCondition(std::move(out), br->getCondition(), false, O, dl);
+        out = refineForCondition(std::move(out), br->getCondition(), false, O,
+                                 dl);
       } else {
         return bottom();
       }
@@ -1364,8 +1327,7 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
                      : nullptr;
         if (phi->getType()->isPointerTy()) {
           ptrUpdates.emplace_back(
-              phi,
-              resolvePointerValue(out, inc, O, dl, t.target->getParent()));
+              phi, resolvePointerValue(out, inc, O, dl, t.target->getParent()));
         } else if (phi->getType()->isIntegerTy() &&
                    phi->getType()->getIntegerBitWidth() <= 64) {
           updates.emplace_back(phi, queryGauge(out, inc));
@@ -1412,6 +1374,11 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
   if (callerState.isBottom() || calleeSummary.isBottom())
     return bottom();
   State out = callerState;
+  for (const auto &counter : calleeSummary.counterBounds()) {
+    if (out.counterBounds().count(counter.first))
+      counterForget(out, counter.first);
+    out.setCounterBound(counter.first, counter.second);
+  }
   out.regionMemory() = calleeSummary.regionMemory();
   out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
   if (t.call && t.callee && !t.call->getType()->isVoidTy() &&
@@ -1426,7 +1393,8 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
         acc = acc.isBottom() ? iv : acc.join(iv);
       }
     }
-    out.set(t.call, GaugeValue::fromInterval(acc.isBottom() ? Interval::top() : acc));
+    out.set(t.call,
+            GaugeValue::fromInterval(acc.isBottom() ? Interval::top() : acc));
   }
   return out;
 }
@@ -1435,9 +1403,9 @@ Interval GaugeDomain::queryInterval(const State &state, const llvm::Value *v) {
   return queryGaugeInterval(state, v);
 }
 
-PointerAbstractValue
-GaugeDomain::queryPointer(const State &state, const llvm::Value *v,
-                          const HeapRegionOracle *oracle) {
+PointerAbstractValue GaugeDomain::queryPointer(const State &state,
+                                               const llvm::Value *v,
+                                               const HeapRegionOracle *oracle) {
   const llvm::Module *M = nullptr;
   const llvm::Function *F = nullptr;
   if (const auto *I = llvm::dyn_cast_or_null<llvm::Instruction>(v)) {
@@ -1489,4 +1457,105 @@ void GaugeState::print(llvm::raw_ostream &out) const {
       out << " (gauge)";
     out << "\n";
   }
+}
+
+void GaugeDomain::refineInterval(State &state, const llvm::Value *v,
+                                 const Interval &iv) {
+  if (state.isBottom())
+    return;
+  auto gv = queryGauge(state, v);
+  auto bounds = gv.toInterval(state.counterBounds()).intersect(iv);
+  if (bounds.isBottom()) {
+    state.setBottom(true);
+    return;
+  }
+  auto constrain = [&](const GaugeBound &bound, int64_t limit, bool upper) {
+    if (!bound.finite)
+      return;
+    LinearExpressionT<uintptr_t> expression;
+    expression.constant = Integer(bound.constant) - Integer(limit);
+    for (const auto &term : bound.coeffs)
+      expression.terms[term.first] = Integer(term.second);
+    if (!upper) {
+      LinearExpressionT<uintptr_t> inverse;
+      inverse.add(expression, -1);
+      expression = inverse;
+    }
+    for (unsigned cycle = 0; cycle < 8 && !state.isBottom(); ++cycle) {
+      bool changed = false;
+      bool feasible = solveLinearInequality(
+          expression, [&](uintptr_t id) { return state.getCounterBound(id); },
+          [&](uintptr_t id, const Interval &limit) {
+            auto before = state.getCounterBound(id);
+            auto after = before.intersect(limit);
+            changed |= !(before == after);
+            state.setCounterBound(id, after);
+            return !state.isBottom();
+          });
+      if (!feasible)
+        state.setBottom(true);
+      if (!changed)
+        break;
+    }
+  };
+  if (bounds.hi)
+    constrain(gv.lb, *bounds.hi, true);
+  if (bounds.lo)
+    constrain(gv.ub, *bounds.lo, false);
+  if (gv.lb.coeffs.empty() && gv.ub.coeffs.empty() && v &&
+      !llvm::isa<llvm::Constant>(v))
+    state.set(v, GaugeValue::fromInterval(bounds));
+}
+
+void GaugeDomain::counterForget(State &state, uintptr_t counter) {
+  const Interval bounds = state.getCounterBound(counter);
+  auto eliminate = [&](GaugeValue value) {
+    auto bound = [&](GaugeBound &expression, bool lower) {
+      auto it = expression.coeffs.find(counter);
+      if (!expression.finite || it == expression.coeffs.end())
+        return;
+      auto endpoint = (lower == (it->second >= 0)) ? bounds.lo : bounds.hi;
+      if (!endpoint) {
+        expression = lower ? GaugeBound::negInf() : GaugeBound::posInf();
+        return;
+      }
+      Integer constant = Integer(expression.constant) +
+                         Integer(it->second) * Integer(*endpoint);
+      expression.coeffs.erase(it);
+      if (!constant.fitsInt64())
+        expression = lower ? GaugeBound::negInf() : GaugeBound::posInf();
+      else
+        expression.constant = constant.int64();
+    };
+    bound(value.lb, true);
+    bound(value.ub, false);
+    return value;
+  };
+  auto values = state.values();
+  for (const auto &entry : values)
+    state.set(entry.first, eliminate(entry.second));
+  state.regionMemory().transformValues(
+      [&](GaugeValue &value) { value = eliminate(value); });
+  state.counterBounds().erase(counter);
+}
+void GaugeDomain::counterInit(State &state, uintptr_t counter, int64_t value) {
+  if (value < 0)
+    throw std::invalid_argument("Gauge counters must be nonnegative");
+  counterForget(state, counter);
+  state.setCounterBound(counter, Interval::point(value));
+}
+void GaugeDomain::counterIncrement(State &state, uintptr_t counter,
+                                   int64_t delta) {
+  if (delta < 0)
+    throw std::invalid_argument("Gauge counter increments must be nonnegative");
+  if (state.isBottom())
+    return;
+  const Interval bounds =
+      state.getCounterBound(counter).add(Interval::point(delta));
+  auto values = state.values();
+  for (const auto &entry : values)
+    state.set(entry.first, entry.second.shiftCounter(counter, -delta));
+  state.regionMemory().transformValues(
+      [&](GaugeValue &value) { value = value.shiftCounter(counter, -delta); });
+  state.setCounterBound(counter, bounds);
 }

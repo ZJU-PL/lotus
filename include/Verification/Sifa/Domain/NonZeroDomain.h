@@ -22,6 +22,7 @@
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/MemoryEffects.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
 
@@ -278,6 +279,10 @@ public:
       const llvm::Instruction &I = *it;
       if (&I == t.stopBefore || I.isTerminator())
         break;
+      if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+        out.regionMemory().clear();
+        out.zeroInitRegions().clear();
+      }
       if (I.getType()->isVoidTy()) {
         if (O && llvm::isa<llvm::StoreInst>(&I)) {
           const auto *SI = llvm::cast<llvm::StoreInst>(&I);

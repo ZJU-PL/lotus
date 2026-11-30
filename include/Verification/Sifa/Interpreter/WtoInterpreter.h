@@ -141,7 +141,6 @@ public:
   }
 
 private:
-  static constexpr unsigned kMaxCycleIterations = 256;
 
   struct CycleSink {
     std::vector<std::pair<const llvm::BasicBlock *, StateT>> exitEdges;
@@ -492,7 +491,7 @@ private:
         break;
       }
 
-      if (widenIter >= kMaxCycleIterations) {
+      if (widenIter >= loopOptions_.maxAscendingIterations) {
         stats_.increment(SifaStats::Key::LOOP_WIDENING_TOP_FALLBACKS);
         pre = domain_.top();
         StateT dummyNext = domain_.bottom();

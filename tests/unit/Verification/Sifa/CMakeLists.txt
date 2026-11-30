@@ -1,4 +1,6 @@
 lotus_collect_test_sources(verification_tests
+  SifaDomainTest.cpp
+  SifaDomainSoundnessTest.cpp
   SifaReachabilityTest.cpp
   SifaInterproceduralReachabilityTest.cpp
   SifaPropertyCheckerTest.cpp

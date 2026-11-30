@@ -27,6 +27,7 @@ namespace lotus {
 class AliasAnalysisWrapper;
 } // namespace lotus
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Value.h"
 
 #include <algorithm>
@@ -56,6 +57,13 @@ public:
     return it->second;
   }
   void set(const llvm::Value *v, Interval i) {
+    if (!v || isBottom_)
+      return;
+    if (i.isBottom()) {
+      isBottom_ = true;
+      intervals_.clear();
+      return;
+    }
     if (i.isTop())
       intervals_.erase(v);
     else
@@ -73,6 +81,13 @@ public:
     return it->second;
   }
   void setMemory(const llvm::Value *region, Interval i) {
+    if (!region || isBottom_)
+      return;
+    if (i.isBottom()) {
+      isBottom_ = true;
+      memory_.clear();
+      return;
+    }
     if (i.isTop())
       memory_.erase(region);
     else
@@ -92,8 +107,7 @@ public:
   const PointerRegionMap &pointerRegionMemory() const {
     return pointerRegionMemory_;
   }
-  std::optional<PointerAbstractValue>
-  getPointer(const llvm::Value *v) const {
+  std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
     auto it = pointers_.find(v);
     if (it == pointers_.end())
       return std::nullopt;
@@ -113,9 +127,7 @@ public:
     return pointers_;
   }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const {
-    return zeroInitRegions_;
-  }
+  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -150,6 +162,12 @@ private:
 class IntervalDomain final : public AbstractDomain<Transition, IntervalState> {
 public:
   using State = IntervalState;
+  static std::vector<const llvm::Value *> trackedVariables(const State &state) {
+    std::vector<const llvm::Value *> result;
+    for (const auto &entry : state.intervals())
+      result.push_back(entry.first);
+    return result;
+  }
 
   IntervalDomain() = default;
   explicit IntervalDomain(const BlockTransferPolicy *policy)
@@ -434,6 +452,18 @@ public:
   }
 
   bool supportsNarrowing() const override { return true; }
+  State meet(const State &a, const State &b) const override {
+    return narrow(a, b);
+  }
+  bool supportsMeet() const override { return true; }
+  static void refineInterval(State &state, const llvm::Value *v,
+                             const Interval &iv) {
+    Interval refined = queryInterval(state, v).intersect(iv);
+    if (refined.isBottom())
+      state.setBottom(true);
+    else if (v && !llvm::isa<llvm::Constant>(v))
+      state.set(v, refined);
+  }
 
   State post(const Transition &t, const State &in) const override;
   State postCall(const Transition &t, const State &callerState) const override;
@@ -448,7 +478,8 @@ public:
     return join(callerState, calleeSummary);
   }
 
-  /// Query the sound interval for \p v in \p state (evaluating constants cleanly).
+  /// Query the sound interval for \p v in \p state (evaluating constants
+  /// cleanly).
   static Interval queryInterval(const State &state, const llvm::Value *v);
 
   /// Query abstract pointer (bases, nullability, offset, allocBytes) for \p v.
@@ -470,4 +501,3 @@ private:
 
 } // namespace sifa
 } // namespace lotus
-

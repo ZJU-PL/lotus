@@ -16,6 +16,7 @@
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/AbstractDomain.h"
 #include "Verification/Sifa/Domain/IntervalDomain.h"
+#include "Verification/Sifa/Domain/LinearConstraints.h"
 #include "Verification/Sifa/Domain/OctagonMatrix.h"
 #include "Verification/Sifa/Domain/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
@@ -117,8 +118,7 @@ public:
   const PointerRegionMap &pointerRegionMemory() const {
     return pointerRegionMemory_;
   }
-  std::optional<PointerAbstractValue>
-  getPointer(const llvm::Value *v) const {
+  std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
     auto it = pointers_.find(v);
     if (it == pointers_.end())
       return std::nullopt;
@@ -138,9 +138,7 @@ public:
     return pointers_;
   }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const {
-    return zeroInitRegions_;
-  }
+  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -284,8 +282,8 @@ public:
 
     // Keep LHS unclosed per Miné's octagon widening to ensure termination.
     std::vector<std::size_t> keptPositions;
-    OctagonMatrix widenedMat =
-        OctagonMatrix::fusedWiden(matrix_, otherClosed, sharedPairs, keptPositions);
+    OctagonMatrix widenedMat = OctagonMatrix::fusedWiden(
+        matrix_, otherClosed, sharedPairs, keptPositions);
 
     OctagonState out;
     out.varToIndex_.reserve(keptPositions.size());
@@ -487,8 +485,8 @@ public:
 
     for (const auto &kv : memory_) {
       auto oit = other.memory_.find(kv.first);
-      Interval iv =
-          (oit != other.memory_.end()) ? kv.second.narrow(oit->second) : kv.second;
+      Interval iv = (oit != other.memory_.end()) ? kv.second.narrow(oit->second)
+                                                 : kv.second;
       if (iv.isBottom())
         return OctagonState(true);
       out.setMemory(kv.first, iv);
@@ -521,8 +519,9 @@ public:
       return OctagonState(true);
     for (const auto &kv : pointers_) {
       auto oit = other.pointers_.find(kv.first);
-      PointerAbstractValue pv =
-          (oit != other.pointers_.end()) ? kv.second.narrow(oit->second) : kv.second;
+      PointerAbstractValue pv = (oit != other.pointers_.end())
+                                    ? kv.second.narrow(oit->second)
+                                    : kv.second;
       if (pv.isBottom())
         return OctagonState(true);
       out.setPointer(kv.first, pv);
@@ -561,7 +560,8 @@ public:
     for (const auto &kv : b.regionToIndex_) {
       auto itA = regionToIndex_.find(kv.first);
       bVars.push_back({itA != regionToIndex_.end(),
-                       itA != regionToIndex_.end() ? itA->second : 0, kv.second});
+                       itA != regionToIndex_.end() ? itA->second : 0,
+                       kv.second});
     }
     for (const auto &kv : b.ptrOffsetToIndex_) {
       auto itA = ptrOffsetToIndex_.find(kv.first);
@@ -597,7 +597,8 @@ public:
     }
     for (const auto &kv : b.memory_) {
       auto itA = memory_.find(kv.first);
-      const Interval ia = (itA == memory_.end()) ? Interval::top() : itA->second;
+      const Interval ia =
+          (itA == memory_.end()) ? Interval::top() : itA->second;
       if (!IntervalDomain::intervalLeq(ia, kv.second))
         return false;
     }
@@ -657,13 +658,10 @@ public:
   /// Drop variables that carry no finite off-diagonal constraints (or negative
   /// self-loops) so unconstrained SSA temporaries do not bloat matrix_ dim.
   void compactUnconstrainedVars() {
-    if (isBottom_ ||
-        (varToIndex_.empty() && regionToIndex_.empty() &&
-         ptrOffsetToIndex_.empty() && allocSizeToIndex_.empty()))
+    if (isBottom_)
       return;
-    const std::size_t totalVars = varToIndex_.size() + regionToIndex_.size() +
-                                  ptrOffsetToIndex_.size() +
-                                  allocSizeToIndex_.size();
+    // Projection and parallel renaming can leave holes in the index maps.
+    const std::size_t totalVars = matrix_.numVars();
     std::vector<const llvm::Value *> idxToVar(totalVars, nullptr);
     std::vector<std::optional<RegionKey>> idxToReg(totalVars);
     std::vector<const llvm::Value *> idxToPtrOff(totalVars, nullptr);
@@ -771,6 +769,12 @@ private:
 /// applyBlockWiseHavoc (add all defined values as unconstrained).
 class OctagonDomain final : public AbstractDomain<Transition, OctagonState> {
 public:
+  static std::vector<const llvm::Value *> trackedVariables(const State &state) {
+    std::vector<const llvm::Value *> result;
+    for (const auto &entry : state.varToIndex())
+      result.push_back(entry.first);
+    return result;
+  }
   OctagonDomain() = default;
   explicit OctagonDomain(const BlockTransferPolicy *policy)
       : blockTransferPolicy_(policy) {}
@@ -827,6 +831,15 @@ public:
     return prev.narrow(next);
   }
   bool supportsNarrowing() const override { return true; }
+  State meet(const State &a, const State &b) const override {
+    return a.narrow(b);
+  }
+  bool supportsMeet() const override { return true; }
+  static void refineInterval(State &state, const llvm::Value *v,
+                             const Interval &iv);
+  static void addConstraints(State &state,
+                             const std::vector<LinearConstraint> &constraints);
+
   /// Apply block transfer (copy/constant/affine; non-linear ops havoc).
   /// Implemented in OctagonDomain.cpp.
   OctagonState applyBlockTransfer(llvm::BasicBlock *bb,
@@ -876,4 +889,3 @@ private:
 
 } // namespace sifa
 } // namespace lotus
-

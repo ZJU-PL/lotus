@@ -7,13 +7,18 @@
 
 #pragma once
 
+#include "llvm/IR/Instructions.h"
+
 #include "Verification/Sifa/Domain/AbstractDomain.h"
 #include "Verification/Sifa/Domain/CongruenceDomain.h"
+#include "Verification/Sifa/Domain/GaugeDomain.h"
 #include "Verification/Sifa/Domain/IntervalDomain.h"
 #include "Verification/Sifa/Domain/WrappedIntervalDomain.h"
 
 #include <cstdint>
+#include <set>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -40,10 +45,30 @@ public:
     return isBottomImpl(s, std::index_sequence_for<DomainTs...>{});
   }
   bool leq(const State &a, const State &b) const override {
+    if (isBottom(a))
+      return true;
+    if (isBottom(b))
+      return false;
     return leqImpl(a, b, std::index_sequence_for<DomainTs...>{});
   }
   State join(const State &a, const State &b) const override {
+    if (isBottom(a))
+      return b;
+    if (isBottom(b))
+      return a;
     return joinImpl(a, b, std::index_sequence_for<DomainTs...>{});
+  }
+  State meet(const State &a, const State &b) const override {
+    if (isBottom(a) || isBottom(b))
+      return bottom();
+    return meetImpl(a, b, std::index_sequence_for<DomainTs...>{});
+  }
+  bool supportsMeet() const override {
+    return std::apply(
+        [](const auto &...d) { return (d.supportsMeet() && ...); }, domains_);
+  }
+  State alpha(const State &s) const override {
+    return alphaImpl(s, std::index_sequence_for<DomainTs...>{});
   }
   State widen(const State &prev, const State &next) const override {
     return widenImpl(prev, next, std::index_sequence_for<DomainTs...>{});
@@ -79,6 +104,16 @@ public:
   }
 
 private:
+  template <std::size_t... Is>
+  State meetImpl(const State &a, const State &b,
+                 std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        std::get<Is>(domains_).meet(std::get<Is>(a), std::get<Is>(b))...);
+  }
+  template <std::size_t... Is>
+  State alphaImpl(const State &s, std::index_sequence<Is...>) const {
+    return std::make_tuple(std::get<Is>(domains_).alpha(std::get<Is>(s))...);
+  }
   template <std::size_t... Is> State topImpl(std::index_sequence<Is...>) const {
     return std::make_tuple(std::get<Is>(domains_).top()...);
   }
@@ -96,8 +131,8 @@ private:
   bool leqImpl(const State &a, const State &b,
                std::index_sequence<Is...>) const {
     bool res = true;
-    ((res = res &&
-            std::get<Is>(domains_).leq(std::get<Is>(a), std::get<Is>(b))),
+    ((res =
+          res && std::get<Is>(domains_).leq(std::get<Is>(a), std::get<Is>(b))),
      ...);
     return res;
   }
@@ -149,8 +184,7 @@ private:
   template <std::size_t... Is>
   State postImpl(const Label &t, const State &in,
                  std::index_sequence<Is...>) const {
-    return std::make_tuple(
-        std::get<Is>(domains_).post(t, std::get<Is>(in))...);
+    return std::make_tuple(std::get<Is>(domains_).post(t, std::get<Is>(in))...);
   }
   template <std::size_t... Is>
   State postCallImpl(const Label &t, const State &callerState,
@@ -173,9 +207,8 @@ private:
 /// Octagon) with CongruenceDomain, exchanging interval <-> congruence bounds.
 template <typename NumDomainT>
 class ReducedNumericCongruenceDomain final
-    : public AbstractDomain<Transition,
-                            std::pair<typename NumDomainT::State,
-                                      CongruenceState>> {
+    : public AbstractDomain<
+          Transition, std::pair<typename NumDomainT::State, CongruenceState>> {
 public:
   using NumState = typename NumDomainT::State;
   using State = std::pair<NumState, CongruenceState>;
@@ -185,7 +218,9 @@ public:
       : numDom_(numDom), congDom_(congDom) {}
 
   State top() const override { return {numDom_.top(), congDom_.top()}; }
-  State bottom() const override { return {numDom_.bottom(), congDom_.bottom()}; }
+  State bottom() const override {
+    return {numDom_.bottom(), congDom_.bottom()};
+  }
   bool isBottom(const State &s) const override {
     return numDom_.isBottom(s.first) || congDom_.isBottom(s.second);
   }
@@ -203,10 +238,19 @@ public:
       return b;
     if (isBottom(b))
       return a;
-    return {numDom_.join(a.first, b.first), congDom_.join(a.second, b.second)};
+    return reduce(
+        {numDom_.join(a.first, b.first), congDom_.join(a.second, b.second)});
   }
 
+  State meet(const State &a, const State &b) const override {
+    return reduce(
+        {numDom_.meet(a.first, b.first), congDom_.meet(a.second, b.second)});
+  }
+  bool supportsMeet() const override {
+    return numDom_.supportsMeet() && congDom_.supportsMeet();
+  }
   State widen(const State &prev, const State &next) const override {
+    // Reduction is delayed until transfer so component widening terminates.
     return {numDom_.widen(prev.first, next.first),
             congDom_.widen(prev.second, next.second)};
   }
@@ -237,7 +281,31 @@ public:
   State post(const Transition &t, const State &in) const override {
     if (isBottom(in))
       return bottom();
-    return reduce({numDom_.post(t, in.first), congDom_.post(t, in.second)});
+    State out = reduce(in);
+    if (t.kind != TransitionKind::Edge || !t.source)
+      return reduce({numDom_.post(t, out.first), congDom_.post(t, out.second)});
+    auto it =
+        t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
+    for (; it != t.source->end() && &*it != t.stopBefore && !it->isTerminator();
+         ++it) {
+      if (llvm::isa<llvm::PHINode>(*it))
+        continue;
+      Transition step = t;
+      step.segmentStart = &*it;
+      step.stopBefore = it->getNextNode();
+      step.target = nullptr;
+      out = reduce(
+          {numDom_.post(step, out.first), congDom_.post(step, out.second)});
+      if (isBottom(out))
+        return bottom();
+    }
+    if (!t.stopBefore && it != t.source->end()) {
+      Transition edge = t;
+      edge.segmentStart = &*it;
+      out = reduce(
+          {numDom_.post(edge, out.first), congDom_.post(edge, out.second)});
+    }
+    return out;
   }
 
   State postCall(const Transition &t, const State &caller) const override {
@@ -295,13 +363,64 @@ private:
   State reduce(State s) const {
     if (numDom_.isBottom(s.first) || congDom_.isBottom(s.second))
       return bottom();
-    for (const auto &kv : s.second.values()) {
-      Interval iv = NumDomainT::queryInterval(s.first, kv.first);
-      Interval ref = kv.second.refineInterval(iv);
+    std::set<const llvm::Value *> variables;
+    for (auto *v : NumDomainT::trackedVariables(s.first))
+      variables.insert(v);
+    for (const auto &kv : s.second.values())
+      variables.insert(kv.first);
+    // Bounded reduction cycles also propagate newly exposed octagonal bounds.
+    for (unsigned cycle = 0; cycle < 8; ++cycle) {
+      bool changed = false;
+      for (auto *v : variables) {
+        Interval iv = NumDomainT::queryInterval(s.first, v);
+        Congruence c = CongruenceDomain::queryCongruence(s.second, v);
+        Interval ref = c.refineInterval(iv);
+        if (ref.isBottom())
+          return bottom();
+        if (!(ref == iv)) {
+          NumDomainT::refineInterval(s.first, v, ref);
+          changed = true;
+        }
+        if (ref.isPoint() && !c.isConstant()) {
+          s.second.set(v, Congruence::constant(*ref.lo));
+          changed = true;
+        }
+      }
+      if (numDom_.isBottom(s.first) || congDom_.isBottom(s.second))
+        return bottom();
+      if (!changed)
+        break;
+    }
+    std::set<RegionKey> cells;
+    for (const auto &kv : s.first.regionMemory().entries())
+      cells.insert(kv.first);
+    for (const auto &kv : s.second.regionMemory().entries())
+      cells.insert(kv.first);
+    for (const auto &key : cells) {
+      Interval iv;
+      if constexpr (std::is_same<NumState, GaugeState>::value)
+        iv = s.first.regionMemory().lookup(key).toInterval(
+            s.first.counterBounds());
+      else
+        iv = s.first.regionMemory().lookup(key);
+      auto c = s.second.regionMemory().lookup(key);
+      auto ref = c.refineInterval(iv);
       if (ref.isBottom())
         return bottom();
-      if (ref.isPoint() && ref.lo && kv.second.mod() != 0)
-        s.second.set(kv.first, Congruence::constant(*ref.lo));
+      if (!(ref == iv)) {
+        if constexpr (std::is_same<NumState, GaugeState>::value) {
+          const auto value = s.first.regionMemory().lookup(key);
+          // Preserve symbolic relations; constant-only cells can be refined
+          // directly, while scalar counter propagation handles affine cells.
+          if (value.lb.coeffs.empty() && value.ub.coeffs.empty())
+            s.first.regionMemory().strongUpdate(key,
+                                                GaugeValue::fromInterval(ref));
+        } else
+          s.first.regionMemory().strongUpdate(key, ref);
+      }
+      if (ref.isPoint() && !c.isConstant())
+        s.second.regionMemory().strongUpdate(key,
+                                             Congruence::constant(*ref.lo));
     }
     return s;
   }

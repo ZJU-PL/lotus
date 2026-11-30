@@ -181,9 +181,7 @@ public:
   WrappedInterval truncTo(unsigned dstW) const;
   WrappedInterval bitNot() const;
 
-  bool crossesNorthPole() const {
-    return kind_ == Kind::Range && lo_ > hi_;
-  }
+  bool crossesNorthPole() const { return kind_ == Kind::Range && lo_ > hi_; }
   bool crossesSouthPole() const {
     if (kind_ != Kind::Range)
       return kind_ == Kind::Top;
@@ -317,8 +315,7 @@ public:
   const PointerRegionMap &pointerRegionMemory() const {
     return pointerRegionMemory_;
   }
-  std::optional<PointerAbstractValue>
-  getPointer(const llvm::Value *v) const {
+  std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
     auto it = pointers_.find(v);
     if (it == pointers_.end())
       return std::nullopt;
@@ -338,9 +335,7 @@ public:
     return pointers_;
   }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const {
-    return zeroInitRegions_;
-  }
+  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -371,6 +366,12 @@ class WrappedIntervalDomain final
     : public AbstractDomain<Transition, WrappedIntervalState> {
 public:
   using State = WrappedIntervalState;
+  static std::vector<const llvm::Value *> trackedVariables(const State &state) {
+    std::vector<const llvm::Value *> result;
+    for (const auto &entry : state.values())
+      result.push_back(entry.first);
+    return result;
+  }
 
   WrappedIntervalDomain() = default;
   explicit WrappedIntervalDomain(const BlockTransferPolicy *policy)
@@ -407,14 +408,15 @@ public:
                       const std::vector<int64_t> &thresholds) const override;
   State narrow(const State &previous, const State &next) const override;
   bool supportsNarrowing() const override { return true; }
+  static void refineInterval(State &state, const llvm::Value *v,
+                             const Interval &iv);
 
   State post(const Transition &t, const State &in) const override;
   State postCall(const Transition &t, const State &callerState) const override;
   State postReturn(const Transition &t, const State &callerState,
                    const State &calleeSummary) const override;
 
-  static WrappedInterval queryWrapped(const State &state,
-                                      const llvm::Value *v);
+  static WrappedInterval queryWrapped(const State &state, const llvm::Value *v);
   static Interval queryInterval(const State &state, const llvm::Value *v);
   static PointerAbstractValue
   queryPointer(const State &state, const llvm::Value *v,

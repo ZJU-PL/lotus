@@ -77,7 +77,7 @@ static cl::opt<std::string>
 
 static cl::opt<std::string>
     DomainOpt("abstract-domain",
-              cl::desc("Native: Interval, Octagon, Wrapped, Congruence, Gauge, "
+              cl::desc("Native: Interval, Octagon, Wrapped, Congruence, Gauge, GaugeCongruence, "
                        "IntervalCongruence, WrappedCongruence, OctagonCongruence, "
                        "Eq, ExplicitValue, both; or SymAbsAI domain(s) with --symabs"),
               cl::value_desc("domain"), cl::init("Interval"));
@@ -535,6 +535,7 @@ int main(int argc, char **argv) {
            << "  Wrapped\n"
            << "  Congruence\n"
            << "  Gauge\n"
+           << "  GaugeCongruence\n"
            << "  IntervalCongruence\n"
            << "  WrappedCongruence\n"
            << "  OctagonCongruence\n"
@@ -759,6 +760,7 @@ int main(int argc, char **argv) {
                               domSpec.equals_insensitive("WrappedInterval") ||
                               domSpec.equals_insensitive("Congruence") ||
                               domSpec.equals_insensitive("Gauge") ||
+                              domSpec.equals_insensitive("GaugeCongruence") ||
                               domSpec.equals_insensitive("IntervalCongruence") ||
                               domSpec.equals_insensitive("WrappedCongruence") ||
                               domSpec.equals_insensitive("OctagonCongruence") ||
@@ -1110,6 +1112,8 @@ int main(int argc, char **argv) {
           !isPureReachability && domSpec.equals_insensitive("Congruence");
       const bool isGauge =
           !isPureReachability && domSpec.equals_insensitive("Gauge");
+      const bool isGaugeCong =
+          !isPureReachability && domSpec.equals_insensitive("GaugeCongruence");
       const bool isIntervalCong =
           !isPureReachability &&
           domSpec.equals_insensitive("IntervalCongruence");
@@ -1126,7 +1130,7 @@ int main(int argc, char **argv) {
           !isPureReachability && domSpec.equals_insensitive("both");
 
       if (!isPureReachability && !isInterval && !isOctagon && !isWrapped &&
-          !isCongruence && !isGauge && !isIntervalCong && !isWrappedCong &&
+          !isCongruence && !isGauge && !isGaugeCong && !isIntervalCong && !isWrappedCong &&
           !isOctagonCong && !isEq && !isExplicit && !isBoth) {
         errs() << "Error: unknown native abstract domain '" << DomainOpt.getValue()
                << "'. Use --list-domains to see supported native domains.\n";
@@ -1279,6 +1283,21 @@ int main(int argc, char **argv) {
               },
               oracle.get());
         }
+        if (isGaugeCong) {
+          GaugeDomain iDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
+          using S = ReducedNumericCongruenceDomain<GaugeDomain>::State;
+          runInterproceduralErrorLocations<
+              ReducedNumericCongruenceDomain<GaugeDomain>, S>(
+              *module, entryFuncs, lois, dom, dom.top(), "gauge+congruence",
+              ReachabilityOnly, sifaOpts,
+              [&](const std::string &lbl, const S &st) {
+                reportNative(lbl, dom.isBottom(st), st.first,
+                             "gauge+congruence");
+              },
+              oracle.get());
+        }
         if (isIntervalCong) {
           IntervalDomain iDom(nullptr, aa.get(), oracle.get());
           CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
@@ -1420,6 +1439,22 @@ int main(int argc, char **argv) {
                         dom, sifaOpts);
           reportNative(label, dom.isBottom(state), state, "gauge");
         }
+        if (isGaugeCong) {
+          GaugeDomain iDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
+          using S = ReducedNumericCongruenceDomain<GaugeDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
+                                                *targetBlock, dom.top(), dom,
+                                                sifaOpts)
+                  : analyzeInterproceduralToReturn<S>(
+                        *module, entryFuncs, *targetFunc, dom.top(), dom,
+                        sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "gauge+congruence");
+        }
         if (isIntervalCong) {
           IntervalDomain iDom(nullptr, aa.get(), oracle.get());
           CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
@@ -1553,6 +1588,20 @@ int main(int argc, char **argv) {
                                                    GaugeState(false), dom,
                                                    sifaOpts);
           reportNative(label, dom.isBottom(state), state, "gauge");
+        }
+        if (isGaugeCong) {
+          GaugeDomain iDom(nullptr, aa.get(), oracle.get());
+          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+          ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
+          using S = ReducedNumericCongruenceDomain<GaugeDomain>::State;
+          S state =
+              targetBlock
+                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
+                                 sifaOpts)
+                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
+                                           sifaOpts);
+          reportNative(label, dom.isBottom(state), state.first,
+                       "gauge+congruence");
         }
         if (isIntervalCong) {
           IntervalDomain iDom(nullptr, aa.get(), oracle.get());

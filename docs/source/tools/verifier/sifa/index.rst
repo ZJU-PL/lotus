@@ -31,7 +31,7 @@ Important options
   ``main`` when available, otherwise the first defined function.
 - ``--block=<label>`` analyzes to a named block instead of the function return.
 - ``--abstract-domain=<name>`` selects a native domain (for example ``Interval``,
-  ``Octagon``, ``Wrapped``, ``Congruence``, ``Gauge``, ``Eq``, or
+  ``Octagon``, ``Wrapped``, ``Congruence``, ``Gauge``, ``GaugeCongruence``, ``Eq``, or
   ``ExplicitValue``), or a SymAbsAI domain when ``--symabs`` is enabled.
 - ``--symabs`` enables SMT-backed symbolic abstraction.
 - ``--represent-all`` includes unnamed SSA values in the printed invariant.

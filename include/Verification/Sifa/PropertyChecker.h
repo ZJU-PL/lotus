@@ -61,7 +61,7 @@ inline SifaSymAbsOptions defaultPropertySymAbsOptions() {
 
 struct SifaPropertyOptions {
   /// Native: "Interval", "Octagon", "Wrapped", "Congruence",
-  /// "IntervalCongruence", "WrappedCongruence", "OctagonCongruence", "Gauge",
+  /// "IntervalCongruence", "WrappedCongruence", "OctagonCongruence", "Gauge", "GaugeCongruence",
   /// "Eq", "ExplicitValue".
   /// With useSymAbs=true: comma-separated SymAbsAI domains (e.g. "Interval").
   std::string abstractDomain = "Interval";

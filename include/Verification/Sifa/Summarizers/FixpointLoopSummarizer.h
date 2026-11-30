@@ -38,6 +38,8 @@ namespace sifa {
 
 struct LoopFixpointOptions {
   unsigned widenDelay = 2;
+  // Resource bound, shared by regex and WTO. Exhaustion soundly yields top.
+  unsigned maxAscendingIterations = 256;
   bool enableNarrowing = true;
   unsigned narrowingIterations = 2;
   std::vector<int64_t> thresholds;
@@ -84,8 +86,7 @@ public:
   }
 
   State summarize(const lotus::pathexpressions::Star<L> &star,
-                  const RegexDag<L> *prebuiltDag,
-                  const State &input) override {
+                  const RegexDag<L> *prebuiltDag, const State &input) override {
     if (!prebuiltDag) {
       return summarize(star, input);
     }
@@ -152,7 +153,8 @@ private:
         domain_.prefersImmediateInterpolationWidening() ? 0
                                                         : options_.widenDelay;
     while (true) {
-      if (fixpointTimeout_ && !fixpointTimeout_()) {
+      if (iter >= options_.maxAscendingIterations ||
+          (fixpointTimeout_ && !fixpointTimeout_())) {
         stats_.increment(SifaStats::Key::LOOP_WIDENING_TOP_FALLBACKS);
         return domain_.top();
       }
@@ -215,4 +217,3 @@ extern template class lotus::sifa::FixpointLoopSummarizer<
     lotus::sifa::Transition, bool>;
 extern template class lotus::sifa::FixpointLoopSummarizer<
     lotus::sifa::Transition, lotus::sifa::SymAbsState>;
-

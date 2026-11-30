@@ -38,13 +38,14 @@ namespace lotus {
 class AliasAnalysisWrapper;
 namespace sifa {
 
-/// Linear expression over non-negative counters: constant + sum(c_k * lambda_k).
-/// An absent `isFinite` denotes -infinity (for lower) or +infinity (for upper).
+/// Linear expression over non-negative counters: constant + sum(c_k *
+/// lambda_k). An absent `isFinite` denotes -infinity (for lower) or +infinity
+/// (for upper).
 struct GaugeBound {
   bool finite = false;
   bool isLower = true;
   int64_t constant = 0;
-  std::map<uint32_t, int64_t> coeffs;
+  std::map<uintptr_t, int64_t> coeffs;
 
   static GaugeBound negInf() {
     GaugeBound g;
@@ -68,14 +69,16 @@ struct GaugeBound {
 
   bool isConstant() const { return finite && coeffs.empty(); }
 
-  std::optional<int64_t> evalMin(const std::map<uint32_t, Interval> &cBounds) const;
-  std::optional<int64_t> evalMax(const std::map<uint32_t, Interval> &cBounds) const;
+  std::optional<int64_t>
+  evalMin(const std::map<uintptr_t, Interval> &cBounds) const;
+  std::optional<int64_t>
+  evalMax(const std::map<uintptr_t, Interval> &cBounds) const;
 
   GaugeBound add(const GaugeBound &rhs) const;
   GaugeBound sub(const GaugeBound &rhs, bool resultIsLower) const;
   GaugeBound negate(bool resultIsLower) const;
   GaugeBound scale(int64_t factor, bool resultIsLower) const;
-  GaugeBound shiftCounter(uint32_t cid, int64_t delta) const;
+  GaugeBound shiftCounter(uintptr_t cid, int64_t delta) const;
 
   bool operator==(const GaugeBound &o) const {
     return finite == o.finite && isLower == o.isLower &&
@@ -85,6 +88,8 @@ struct GaugeBound {
 };
 
 struct GaugeValue {
+  GaugeValue() = default;
+  GaugeValue(const Interval &iv) { *this = fromInterval(iv); }
   bool isBottom_ = false;
   GaugeBound lb = GaugeBound::negInf();
   GaugeBound ub = GaugeBound::posInf();
@@ -113,14 +118,14 @@ struct GaugeValue {
   bool isBottom() const { return isBottom_; }
   bool isTop() const { return !isBottom_ && !lb.finite && !ub.finite; }
 
-  Interval toInterval(const std::map<uint32_t, Interval> &cBounds) const;
+  Interval toInterval(const std::map<uintptr_t, Interval> &cBounds) const;
   GaugeValue join(const GaugeValue &rhs,
-                  const std::map<uint32_t, Interval> &aBounds,
-                  const std::map<uint32_t, Interval> &bBounds) const;
+                  const std::map<uintptr_t, Interval> &aBounds,
+                  const std::map<uintptr_t, Interval> &bBounds) const;
   GaugeValue add(const GaugeValue &rhs) const;
   GaugeValue sub(const GaugeValue &rhs) const;
   GaugeValue scale(int64_t k) const;
-  GaugeValue shiftCounter(uint32_t cid, int64_t delta) const;
+  GaugeValue shiftCounter(uintptr_t cid, int64_t delta) const;
 
   bool operator==(const GaugeValue &o) const {
     if (isBottom_ || o.isBottom_)
@@ -129,9 +134,33 @@ struct GaugeValue {
   }
 };
 
+struct GaugeRegionOps {
+  static GaugeValue top() { return GaugeValue::top(); }
+  static bool isTop(const GaugeValue &v) { return v.isTop(); }
+  static GaugeValue join(const GaugeValue &a, const GaugeValue &b) {
+    return a.join(b, {}, {});
+  }
+  static GaugeValue widen(const GaugeValue &a, const GaugeValue &b) {
+    return a == b ? a : GaugeValue::top();
+  }
+  static bool leq(const GaugeValue &a, const GaugeValue &b) {
+    if (a.isBottom() || b.isTop())
+      return true;
+    if (b.isBottom())
+      return false;
+    return (!b.lb.finite || (a.lb.finite && a.lb.coeffs == b.lb.coeffs &&
+                             a.lb.constant >= b.lb.constant)) &&
+           (!b.ub.finite || (a.ub.finite && a.ub.coeffs == b.ub.coeffs &&
+                             a.ub.constant <= b.ub.constant));
+  }
+  static bool equals(const GaugeValue &a, const GaugeValue &b) {
+    return a == b;
+  }
+};
+
 class GaugeState {
 public:
-  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
+  using RegionMap = RegionMemoryMap<GaugeValue, GaugeRegionOps>;
   using PointerRegionMap =
       RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
 
@@ -164,16 +193,18 @@ public:
     return values_;
   }
 
-  std::map<uint32_t, Interval> &counterBounds() { return counterBounds_; }
-  const std::map<uint32_t, Interval> &counterBounds() const {
+  std::map<uintptr_t, Interval> &counterBounds() { return counterBounds_; }
+  const std::map<uintptr_t, Interval> &counterBounds() const {
     return counterBounds_;
   }
-  Interval getCounterBound(uint32_t cid) const {
+  Interval getCounterBound(uintptr_t cid) const {
     auto it = counterBounds_.find(cid);
-    return (it == counterBounds_.end()) ? Interval{int64_t{0}, std::nullopt, false}
-                                        : it->second;
+    return (it == counterBounds_.end())
+               ? Interval{int64_t{0}, std::nullopt, false}
+               : it->second;
   }
-  void setCounterBound(uint32_t cid, Interval iv) {
+  void setCounterBound(uintptr_t cid, Interval iv) {
+    iv = iv.intersect(Interval{0, std::nullopt, false});
     if (iv.isBottom()) {
       isBottom_ = true;
       return;
@@ -189,8 +220,7 @@ public:
   const PointerRegionMap &pointerRegionMemory() const {
     return pointerRegionMemory_;
   }
-  std::optional<PointerAbstractValue>
-  getPointer(const llvm::Value *v) const {
+  std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
     auto it = pointers_.find(v);
     if (it == pointers_.end())
       return std::nullopt;
@@ -210,9 +240,7 @@ public:
     return pointers_;
   }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const {
-    return zeroInitRegions_;
-  }
+  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -232,7 +260,7 @@ public:
 private:
   bool isBottom_ = false;
   std::unordered_map<const llvm::Value *, GaugeValue> values_;
-  std::map<uint32_t, Interval> counterBounds_;
+  std::map<uintptr_t, Interval> counterBounds_;
   RegionMap regionMemory_;
   std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
   PointerRegionMap pointerRegionMemory_;
@@ -242,11 +270,18 @@ private:
 class GaugeDomain final : public AbstractDomain<Transition, GaugeState> {
 public:
   using State = GaugeState;
+  static std::vector<const llvm::Value *> trackedVariables(const State &state) {
+    std::vector<const llvm::Value *> result;
+    for (const auto &entry : state.values())
+      result.push_back(entry.first);
+    return result;
+  }
 
   GaugeDomain() = default;
   explicit GaugeDomain(const BlockTransferPolicy *policy)
       : blockTransferPolicy_(policy) {}
-  GaugeDomain(const BlockTransferPolicy *policy, lotus::AliasAnalysisWrapper *aa,
+  GaugeDomain(const BlockTransferPolicy *policy,
+              lotus::AliasAnalysisWrapper *aa,
               const HeapRegionOracle *oracle = nullptr)
       : blockTransferPolicy_(policy), aliasAnalysis_(aa), oracle_(oracle) {}
 
@@ -277,6 +312,11 @@ public:
   State postReturn(const Transition &t, const State &callerState,
                    const State &calleeSummary) const override;
 
+  static void counterInit(State &state, uintptr_t counter, int64_t value = 0);
+  static void counterIncrement(State &state, uintptr_t counter, int64_t delta);
+  static void counterForget(State &state, uintptr_t counter);
+  static void refineInterval(State &state, const llvm::Value *v,
+                             const Interval &iv);
   static Interval queryInterval(const State &state, const llvm::Value *v);
   static PointerAbstractValue
   queryPointer(const State &state, const llvm::Value *v,

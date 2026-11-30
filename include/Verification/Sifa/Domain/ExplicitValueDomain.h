@@ -21,6 +21,7 @@
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/MemoryEffects.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemory.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
@@ -124,6 +125,7 @@ struct ExplicitValueState {
     else
       memory_[region] = std::move(val);
   }
+  void clearMemory() { memory_.clear(); }
   RegionMap &regionMemory() { return regionMemory_; }
   const RegionMap &regionMemory() const { return regionMemory_; }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
@@ -270,6 +272,11 @@ public:
         const llvm::Instruction &I = *it;
         if (&I == t.stopBefore || I.isTerminator())
           break;
+        if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+          out.clearMemory();
+          out.regionMemory().clear();
+          out.zeroInitRegions().clear();
+        }
         if (O) {
           if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
             const auto ts = dl.getTypeStoreSize(SI->getValueOperand()->getType());
@@ -347,6 +354,11 @@ public:
       const llvm::Instruction &I = *it;
       if (&I == t.stopBefore || I.isTerminator())
         break;
+      if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+        out.clearMemory();
+        out.regionMemory().clear();
+        out.zeroInitRegions().clear();
+      }
       if (I.getType()->isVoidTy()) {
         if (O && llvm::isa<llvm::StoreInst>(&I)) {
           auto *SI = llvm::cast<llvm::StoreInst>(&I);

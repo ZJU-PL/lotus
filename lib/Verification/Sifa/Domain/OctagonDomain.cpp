@@ -18,14 +18,17 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
-#include <optional>
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Verification/Sifa/Domain/LinearConstraints.h"
+#include "Verification/Sifa/Domain/MachineInteger.h"
+#include "Verification/Sifa/Domain/MemoryEffects.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemory.h"
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 #include <set>
 #include <unordered_map>
 
@@ -220,6 +223,7 @@ void setIndexConstant(WorkingOctagon &w, std::size_t r, int64_t c) {
       return;
   }
   w.matrix.relaxVarInPlace(r);
+  w.isClosed = false;
   int64_t twoC, negTwoC;
   if (__builtin_mul_overflow(c, int64_t{2}, &twoC) ||
       __builtin_sub_overflow(int64_t{0}, twoC, &negTwoC))
@@ -244,6 +248,7 @@ void setIndexInterval(WorkingOctagon &w, std::size_t r,
       return;
   }
   w.matrix.relaxVarInPlace(r);
+  w.isClosed = false;
   if (interval.isTop())
     return;
   if (interval.hi) {
@@ -297,6 +302,17 @@ void relaxOverlappingRegionVars(WorkingOctagon &w, const RegionKey &k,
     if (k.overlaps(kv.first))
       w.matrix.relaxVarInPlace(kv.second);
   }
+}
+
+void havocAllWorkingMemory(WorkingOctagon &w) {
+  w.ensureClosed();
+  for (const auto &entry : w.regionToIndex)
+    w.matrix.relaxVarInPlace(entry.second);
+  w.memory.clear();
+  w.regionMemory.clear();
+  w.pointerRegionMemory.clear();
+  w.zeroInitRegions.clear();
+  w.isClosed = false;
 }
 
 void havocWorkingRegionId(WorkingOctagon &w, uint32_t regionId) {
@@ -399,8 +415,8 @@ Interval intervalForWorkingValue(WorkingOctagon &w, const llvm::Value *v) {
 /// Difference constraint v_lhs - v_rhs <= bound in DBM form:
 ///   (+v_lhs) - (+v_rhs) <= bound  ==> m[2*rhs, 2*lhs]     <= bound
 ///   (-v_rhs) - (-v_lhs) <= bound  ==> m[2*lhs+1, 2*rhs+1] <= bound
-void setDifferenceMin(OctagonMatrix &m, std::size_t lhsIdx,
-                      std::size_t rhsIdx, int64_t bound) {
+void setDifferenceMin(OctagonMatrix &m, std::size_t lhsIdx, std::size_t rhsIdx,
+                      int64_t bound) {
   m.setMin(2 * rhsIdx, 2 * lhsIdx, bound);
   m.setMin(2 * lhsIdx + 1, 2 * rhsIdx + 1, bound);
 }
@@ -493,26 +509,8 @@ void assignWorkingInterval(WorkingOctagon &w, const llvm::Value *res,
     havocWorkingVar(w, res);
     return;
   }
-  if (interval.isPoint() && interval.lo) {
-    assignWorkingConstant(w, res, *interval.lo);
-    return;
-  }
-  auto ri = ensureVar(w, res);
-  if (!ri)
-    return;
-  std::size_t r = *ri;
-  w.matrix.relaxVarInPlace(r);
-  if (interval.hi) {
-    int64_t twoHi;
-    if (!__builtin_mul_overflow(*interval.hi, int64_t{2}, &twoHi))
-      w.matrix.set(2 * r + 1, 2 * r, twoHi);
-  }
-  if (interval.lo) {
-    int64_t twoLo, negTwoLo;
-    if (!__builtin_mul_overflow(*interval.lo, int64_t{2}, &twoLo) &&
-        !__builtin_sub_overflow(int64_t{0}, twoLo, &negTwoLo))
-      w.matrix.set(2 * r, 2 * r + 1, negTwoLo);
-  }
+  if (auto index = ensureVar(w, res))
+    setIndexInterval(w, *index, interval);
 }
 
 void tightenWorkingInterval(WorkingOctagon &w, const llvm::Value *value,
@@ -546,8 +544,9 @@ void tightenWorkingInterval(WorkingOctagon &w, const llvm::Value *value,
   }
 }
 
-/// Get constant from \p V if ConstantInt (fits in 64 bits) or nullptr (addrspace 0), else None.
-/// Canonicalize i1 booleans to {0, 1} so ret i1 true agrees with ICmp/br i1.
+/// Get constant from \p V if ConstantInt (fits in 64 bits) or nullptr
+/// (addrspace 0), else None. Canonicalize i1 booleans to {0, 1} so ret i1 true
+/// agrees with ICmp/br i1.
 std::optional<int64_t> getConstant(const llvm::Value *V) {
   if (!V)
     return std::nullopt;
@@ -704,10 +703,9 @@ void foldRecencyForWorkingRegion(WorkingOctagon &w, uint32_t summaryId,
   w.zeroInitRegions.erase(recentId);
   for (auto &kv : w.pointers)
     kv.second.replaceRegionId(recentId, summaryId);
-  w.pointerRegionMemory.transformValues(
-      [&](PointerAbstractValue &pv) {
-        pv.replaceRegionId(recentId, summaryId);
-      });
+  w.pointerRegionMemory.transformValues([&](PointerAbstractValue &pv) {
+    pv.replaceRegionId(recentId, summaryId);
+  });
   if (!w.isClosed && w.matrix.hasAnyNegativeEntry()) {
     w.ensureClosed();
     if (w.isBottom)
@@ -720,11 +718,11 @@ void foldRecencyForWorkingRegion(WorkingOctagon &w, uint32_t summaryId,
 }
 
 template <typename PtrLookupFn, typename IntLookupFn, typename MatCloseFn>
-PointerAbstractValue resolvePointerGeneric(
-    const llvm::Value *V, const HeapRegionOracle *oracle,
-    const llvm::DataLayout *dl, const llvm::Function *F,
-    PtrLookupFn &&ptrLookup, IntLookupFn &&intLookup,
-    MatCloseFn &&intersectMatrix) {
+PointerAbstractValue
+resolvePointerGeneric(const llvm::Value *V, const HeapRegionOracle *oracle,
+                      const llvm::DataLayout *dl, const llvm::Function *F,
+                      PtrLookupFn &&ptrLookup, IntLookupFn &&intLookup,
+                      MatCloseFn &&intersectMatrix) {
   if (!dl && oracle)
     dl = &oracle->getDataLayout();
   if (!V || !V->getType()->isPointerTy())
@@ -779,8 +777,7 @@ PointerAbstractValue resolvePointerGeneric(
     if (deref > 0 &&
         deref <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
       p.offset = Interval::point(0);
-      p.allocBytes =
-          Interval{static_cast<int64_t>(deref), std::nullopt, false};
+      p.allocBytes = Interval{static_cast<int64_t>(deref), std::nullopt, false};
     }
     intersectMatrix(V, p);
     return p;
@@ -802,26 +799,17 @@ PointerAbstractValue resolvePointerGeneric(
     }
     if (CE->getOpcode() == llvm::Instruction::GetElementPtr && dl) {
       const auto *GEP = llvm::cast<llvm::GEPOperator>(CE);
-      PointerAbstractValue base = resolvePointerGeneric(
-          GEP->getPointerOperand(), oracle, dl, F, ptrLookup, intLookup,
-          intersectMatrix);
-      if (base.isBottom() || base.isDefinitelyNull())
+      PointerAbstractValue base =
+          resolvePointerGeneric(GEP->getPointerOperand(), oracle, dl, F,
+                                ptrLookup, intLookup, intersectMatrix);
+      if (base.isBottom())
         return base;
       const Interval delta = computeGepByteDelta(*GEP, *dl, intLookup);
-      if (delta.isBottom())
-        return PointerAbstractValue::bottom();
-      base.offset = base.offset.add(delta);
-      if (!GEP->isInBounds() && !GEP->hasAllZeroIndices()) {
-        const bool strictlyInBounds =
-            base.offset.lo && base.offset.hi && base.allocBytes.lo &&
-            *base.offset.lo >= 0 && *base.offset.hi < *base.allocBytes.lo;
-        if (!strictlyInBounds)
-          base.mayBeNull = true;
-      }
-      return base;
+      return addPointerOffset(base, delta, GEP->isInBounds());
     }
     if (CE->getOpcode() == llvm::Instruction::IntToPtr) {
-      if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(0))) {
+      if (const auto *CI =
+              llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(0))) {
         if (CI->isZero())
           return PointerAbstractValue::nullPtr();
         PointerAbstractValue p = PointerAbstractValue::top();
@@ -901,11 +889,11 @@ PointerAbstractValue resolveStatePointerValue(const OctagonState &s,
           return;
         }
         if (oIt != s.ptrOffsetToIndex().end())
-          p.offset = p.offset.intersect(
-              intervalForClosedVar(closed, oIt->second));
+          p.offset =
+              p.offset.intersect(intervalForClosedVar(closed, oIt->second));
         if (aIt != s.allocSizeToIndex().end())
-          p.allocBytes = p.allocBytes.intersect(
-              intervalForClosedVar(closed, aIt->second));
+          p.allocBytes =
+              p.allocBytes.intersect(intervalForClosedVar(closed, aIt->second));
       });
 }
 
@@ -1153,7 +1141,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
   if (!truthy)
     predicate = cmp.getInversePredicate();
 
-  if (lhsValue->getType()->isPointerTy() && rhsValue->getType()->isPointerTy()) {
+  if (lhsValue->getType()->isPointerTy() &&
+      rhsValue->getType()->isPointerTy()) {
     const llvm::Function *F = cmp.getFunction();
     PointerAbstractValue pL =
         resolveWorkingPointerValue(w, lhsValue, oracle, dl, F);
@@ -1255,9 +1244,9 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
     if (llvm::CmpInst::isUnsigned(predicate)) {
       auto baseL = pL.singleKnownRegionId();
       auto baseR = pR.singleKnownRegionId();
-      if (baseL && baseR && *baseL == *baseR &&
-          pL.offset.lo.has_value() && *pL.offset.lo >= 0 &&
-          pR.offset.lo.has_value() && *pR.offset.lo >= 0) {
+      if (baseL && baseR && *baseL == *baseR && pL.offset.lo.has_value() &&
+          *pL.offset.lo >= 0 && pR.offset.lo.has_value() &&
+          *pR.offset.lo >= 0) {
         auto lOff = ensurePtrOffsetVar(w, lhsValue);
         auto rOff = ensurePtrOffsetVar(w, rhsValue);
         if (lOff)
@@ -1279,7 +1268,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
         if (w.isBottom)
           return;
         if (lOff && !llvm::isa<llvm::Constant>(lhsValue)) {
-          pL.offset = pL.offset.intersect(intervalForClosedVar(w.matrix, *lOff));
+          pL.offset =
+              pL.offset.intersect(intervalForClosedVar(w.matrix, *lOff));
           if (pL.offset.isBottom()) {
             w.isBottom = true;
             return;
@@ -1287,7 +1277,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
           w.pointers[lhsValue] = pL;
         }
         if (rOff && !llvm::isa<llvm::Constant>(rhsValue)) {
-          pR.offset = pR.offset.intersect(intervalForClosedVar(w.matrix, *rOff));
+          pR.offset =
+              pR.offset.intersect(intervalForClosedVar(w.matrix, *rOff));
           if (pR.offset.isBottom()) {
             w.isBottom = true;
             return;
@@ -1425,7 +1416,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
 }
 
 void refineForConditionInto(WorkingOctagon &w, const llvm::Value *condition,
-                            bool truthy, const HeapRegionOracle *oracle = nullptr,
+                            bool truthy,
+                            const HeapRegionOracle *oracle = nullptr,
                             const llvm::DataLayout *dl = nullptr,
                             unsigned depth = 0) {
   if (w.isBottom || !condition)
@@ -1437,6 +1429,16 @@ void refineForConditionInto(WorkingOctagon &w, const llvm::Value *condition,
   }
   if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
     refineForPredicateInto(w, *cmp, truthy, oracle, dl);
+    if (!w.isBottom &&
+        !propagateComparison(
+            *cmp, truthy,
+            [&](const llvm::Value *v) { return intervalForWorkingValue(w, v); },
+            [&](const llvm::Value *v, const Interval &iv) {
+              tightenWorkingInterval(w, v, iv);
+              w.ensureClosed();
+              return !w.isBottom;
+            }))
+      w.isBottom = true;
     if (w.isBottom)
       return;
   } else if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(condition)) {
@@ -1480,7 +1482,7 @@ void refineForConditionInto(WorkingOctagon &w, const llvm::Value *condition,
   } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
     if (zext->getSrcTy()->isIntegerTy(1) && depth < 8) {
       refineForConditionInto(w, zext->getOperand(0), truthy, oracle, dl,
-                               depth + 1);
+                             depth + 1);
       if (!w.isBottom)
         tightenWorkingInterval(w, condition, Interval::point(truthy ? 1 : 0));
       return;
@@ -1488,7 +1490,7 @@ void refineForConditionInto(WorkingOctagon &w, const llvm::Value *condition,
   } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
     if (sext->getSrcTy()->isIntegerTy(1) && depth < 8) {
       refineForConditionInto(w, sext->getOperand(0), truthy, oracle, dl,
-                               depth + 1);
+                             depth + 1);
       if (!w.isBottom)
         tightenWorkingInterval(w, condition, Interval::point(truthy ? -1 : 0));
       return;
@@ -1546,8 +1548,8 @@ void refineForSwitchInto(const Transition &t, WorkingOctagon &w,
             nonDefaultVals.end());
         std::optional<int64_t> minMiss, maxMiss;
         for (int64_t v = *condition.lo;; ++v) {
-          if (!std::binary_search(nonDefaultVals.begin(),
-                                  nonDefaultVals.end(), v)) {
+          if (!std::binary_search(nonDefaultVals.begin(), nonDefaultVals.end(),
+                                  v)) {
             if (!minMiss)
               minMiss = v;
             maxMiss = v;
@@ -1579,7 +1581,8 @@ void refineForSwitchInto(const Transition &t, WorkingOctagon &w,
     if (!val.has_value())
       return;
     hull = hull.join(Interval::point(*val));
-    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == *val)
+    if (condition.isPoint() && condition.lo.has_value() &&
+        *condition.lo == *val)
       hasPointMatch = true;
   }
 
@@ -1628,8 +1631,8 @@ OctagonState projectCallState(const Transition &t,
                               const OctagonState &callerState,
                               const HeapRegionOracle *oracle,
                               const llvm::DataLayout *dl) {
-  if (callerState.isBottom() || callerState.hasNegativeSelfLoop() ||
-      !t.call || !t.callee)
+  if (callerState.isBottom() || callerState.hasNegativeSelfLoop() || !t.call ||
+      !t.callee)
     return callerState.isBottom() || callerState.hasNegativeSelfLoop()
                ? OctagonState(true)
                : callerState;
@@ -1708,8 +1711,8 @@ OctagonState projectCallState(const Transition &t,
       break;
     const llvm::Value *actual = t.call->getArgOperand(actualIndex);
     if (formal.getType()->isPointerTy()) {
-      const PointerAbstractValue pv = resolveStatePointerValue(
-          callerState, actual, oracle, dl, caller);
+      const PointerAbstractValue pv =
+          resolveStatePointerValue(callerState, actual, oracle, dl, caller);
       if (pv.isTop())
         projected.pointers.erase(&formal);
       else
@@ -1809,8 +1812,8 @@ OctagonState mergeReturnState(const Transition &t,
   }
   for (const auto &kv : calleeSummary.pointers()) {
     if (!isFunctionLocalValue(callee, kv.first)) {
-      const PointerAbstractValue pv = resolveStatePointerValue(
-          calleeSummary, kv.first, oracle, dl, callee);
+      const PointerAbstractValue pv =
+          resolveStatePointerValue(calleeSummary, kv.first, oracle, dl, callee);
       assignWorkingPtrCopy(out, kv.first, nullptr, pv);
     }
   }
@@ -1891,10 +1894,12 @@ OctagonState mergeReturnState(const Transition &t,
   for (const auto &kv : calleeSummary.regionToIndex()) {
     if (oracle && callee && oracle->isLocalAllocaOf(kv.first.regionId, *callee))
       continue;
-    if (oracle && caller && oracle->isStrictlyLocalTo(kv.first.regionId, *caller))
+    if (oracle && caller &&
+        oracle->isStrictlyLocalTo(kv.first.regionId, *caller))
       continue;
     if (auto dstIdx = ensureRegionVar(out, kv.first)) {
-      setIndexInterval(out, *dstIdx, intervalForClosedVar(sumClosed, kv.second));
+      setIndexInterval(out, *dstIdx,
+                       intervalForClosedVar(sumClosed, kv.second));
       importedPairs.emplace_back(kv.second, *dstIdx);
     }
   }
@@ -2049,8 +2054,9 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
         if (singleBase && constOff) {
           rk.offset = *pv.offset.lo;
           rk.size = accessBytes;
-          rk.isSummary =
-              rm && rm->isRecentInstance ? false : !O->isSingleLiveObjectRegion(rid);
+          rk.isSummary = rm && rm->isRecentInstance
+                             ? false
+                             : !O->isSingleLiveObjectRegion(rid);
         } else {
           rk.offset = -1;
           rk.size = 0;
@@ -2138,8 +2144,8 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
         if (eff.freshAllocSizeBytes.has_value() &&
             *eff.freshAllocSizeBytes <=
                 static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-          allocIv = Interval::point(
-              static_cast<int64_t>(*eff.freshAllocSizeBytes));
+          allocIv =
+              Interval::point(static_cast<int64_t>(*eff.freshAllocSizeBytes));
         } else {
           auto bindSizeArg = [&](unsigned idx) {
             if (idx >= CB.arg_size())
@@ -2238,7 +2244,8 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
       if (eff.returnIntMaxArgIdx >= 0 &&
           static_cast<unsigned>(eff.returnIntMaxArgIdx) < CB.arg_size()) {
         const Interval argIv = intervalForWorkingValue(
-            out, CB.getArgOperand(static_cast<unsigned>(eff.returnIntMaxArgIdx)));
+            out,
+            CB.getArgOperand(static_cast<unsigned>(eff.returnIntMaxArgIdx)));
         if (!argIv.isBottom() && argIv.lo && *argIv.lo >= 0 && argIv.hi) {
           retIv.hi = retIv.hi ? std::min(*retIv.hi, *argIv.hi) : argIv.hi;
         }
@@ -2253,6 +2260,9 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
     const llvm::Instruction &I = *it;
     if (&I == stopBefore || I.isTerminator())
       break;
+    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+      havocAllWorkingMemory(out);
+    }
     if (I.getType()->isVoidTy()) {
       if (O && llvm::isa<llvm::StoreInst>(&I)) {
         auto *SI = llvm::cast<llvm::StoreInst>(&I);
@@ -2419,10 +2429,11 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
                 Interval byteIv = intervalForWorkingValue(out, MSI->getValue());
                 if (!byteIv.isBottom() && !byteIv.isTop()) {
                   if (byteIv.isPoint() && byteIv.lo) {
-                    const uint64_t u = static_cast<uint64_t>(*byteIv.lo) & 0xffU;
-                    const int64_t s8 =
-                        (u & 0x80U) ? static_cast<int64_t>(u | ~0xffULL)
-                                    : static_cast<int64_t>(u);
+                    const uint64_t u =
+                        static_cast<uint64_t>(*byteIv.lo) & 0xffU;
+                    const int64_t s8 = (u & 0x80U)
+                                           ? static_cast<int64_t>(u | ~0xffULL)
+                                           : static_cast<int64_t>(u);
                     byteIv = Interval::point(s8);
                   } else if (!byteIv.lo || !byteIv.hi || *byteIv.lo < -128 ||
                              *byteIv.hi > 127) {
@@ -2498,10 +2509,11 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
           if (!AI->isArrayAllocation()) {
             allocIv = Interval::point(static_cast<int64_t>(elemSz));
           } else {
-            const Interval cnt = intervalForWorkingValue(out, AI->getArraySize());
+            const Interval cnt =
+                intervalForWorkingValue(out, AI->getArraySize());
             if (!cnt.isBottom() && cnt.lo && *cnt.lo >= 0) {
-              allocIv = cnt.multiply(
-                  Interval::point(static_cast<int64_t>(elemSz)));
+              allocIv =
+                  cnt.multiply(Interval::point(static_cast<int64_t>(elemSz)));
               if (elemSz == 1 && !llvm::isa<llvm::Constant>(AI->getArraySize()))
                 dynByteVar = AI->getArraySize();
             }
@@ -2518,9 +2530,9 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
           summaryId = ra.targets.front().regionId;
         }
         if (summaryId) {
-          const bool needRecency = !AI->isStaticAlloca() &&
-                                   (ra.targets.empty() ||
-                                    ra.targets.front().isSummary);
+          const bool needRecency =
+              !AI->isStaticAlloca() &&
+              (ra.targets.empty() || ra.targets.front().isSummary);
           if (needRecency) {
             const uint32_t recentId = O->getOrCreateRecentRegion(*summaryId);
             if (recentId != 0) {
@@ -2703,25 +2715,26 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
       PointerAbstractValue basePtr =
           resolveWorkingPointerValue(out, srcPtr, O, &dl, &F);
       const Interval delta = computeGepByteDelta(
-          *llvm::cast<llvm::GEPOperator>(GEP), dl,
-          [&](const llvm::Value *idx) { return intervalForWorkingValue(out, idx); });
+          *llvm::cast<llvm::GEPOperator>(GEP), dl, [&](const llvm::Value *idx) {
+            return intervalForWorkingValue(out, idx);
+          });
       if (out.isBottom || basePtr.isBottom() || delta.isBottom()) {
         out.isBottom = true;
         return;
       }
-      if (basePtr.isDefinitelyNull()) {
-        assignWorkingPtrCopy(out, res, srcPtr, PointerAbstractValue::nullPtr());
-        assignWorkingConstant(out, res, 0);
+      PointerAbstractValue gepPtr =
+          addPointerOffset(basePtr, delta, GEP->isInBounds());
+      if (basePtr.isDefinitelyNull() ||
+          (basePtr.mayBeNull && !GEP->isInBounds() &&
+           !(delta.isPoint() && *delta.lo == 0))) {
+        havocWorkingPtrVars(out, res);
+        if (!gepPtr.isTop())
+          out.pointers[res] = gepPtr;
+        if (gepPtr.isDefinitelyNull())
+          assignWorkingConstant(out, res, 0);
+        else
+          havocWorkingVar(out, res);
         continue;
-      }
-      PointerAbstractValue gepPtr = basePtr;
-      gepPtr.offset = gepPtr.offset.add(delta);
-      if (!GEP->isInBounds() && !GEP->hasAllZeroIndices()) {
-        const bool strictlyInBounds =
-            gepPtr.offset.lo && gepPtr.offset.hi && gepPtr.allocBytes.lo &&
-            *gepPtr.offset.lo >= 0 && *gepPtr.offset.hi < *gepPtr.allocBytes.lo;
-        if (!strictlyInBounds)
-          gepPtr.mayBeNull = true;
       }
       if (gepPtr.isTop())
         out.pointers.erase(res);
@@ -2743,6 +2756,19 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
 
       // Propagate ptrOffset relational difference or stride-1 index tie
       const llvm::Value *unitIdxVar = nullptr;
+      auto preservesIndex = [&](const llvm::Value *index, const Interval &iv) {
+        const unsigned width = index->getType()->getIntegerBitWidth();
+        const unsigned indexWidth =
+            dl.getIndexSizeInBits(GEP->getPointerAddressSpace());
+        if (width == 1 || indexWidth > 64)
+          return false;
+        return width <= indexWidth ||
+               (iv.lo && iv.hi &&
+                *iv.lo >=
+                    llvm::APInt::getSignedMinValue(indexWidth).getSExtValue() &&
+                *iv.hi <=
+                    llvm::APInt::getSignedMaxValue(indexWidth).getSExtValue());
+      };
       if (basePtr.offset.isPoint() && basePtr.offset.lo &&
           *basePtr.offset.lo == 0) {
         if (GEP->getNumIndices() == 1) {
@@ -2755,7 +2781,8 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
                   idx->getType()->isIntegerTy() &&
                   idx->getType()->getIntegerBitWidth() <= 64) {
                 const Interval iv = intervalForWorkingValue(out, idx);
-                if (!iv.isBottom() && iv.lo && *iv.lo >= 0)
+                if (!iv.isBottom() && iv.lo && *iv.lo >= 0 &&
+                    preservesIndex(idx, iv))
                   unitIdxVar = idx;
               }
             }
@@ -2764,8 +2791,8 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
           if (const auto *c0 =
                   llvm::dyn_cast<llvm::ConstantInt>(GEP->getOperand(1));
               c0 && c0->isZero()) {
-            if (const auto *AT =
-                    llvm::dyn_cast<llvm::ArrayType>(GEP->getSourceElementType())) {
+            if (const auto *AT = llvm::dyn_cast<llvm::ArrayType>(
+                    GEP->getSourceElementType())) {
               llvm::Type *elTy = AT->getElementType();
               if (elTy && elTy->isSized()) {
                 const auto ets = dl.getTypeAllocSize(elTy);
@@ -2775,7 +2802,8 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
                       idx->getType()->isIntegerTy() &&
                       idx->getType()->getIntegerBitWidth() <= 64) {
                     const Interval iv = intervalForWorkingValue(out, idx);
-                    if (!iv.isBottom() && iv.lo && *iv.lo >= 0)
+                    if (!iv.isBottom() && iv.lo && *iv.lo >= 0 &&
+                        preservesIndex(idx, iv))
                       unitIdxVar = idx;
                   }
                 }
@@ -2851,8 +2879,9 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
               out, Phi->getIncomingValue(pi), O, &dl, &F);
           acc = acc.isBottom() ? pv : acc.join(pv);
         }
-        assignWorkingPtrCopy(
-            out, res, nullptr, acc.isBottom() ? PointerAbstractValue::top() : acc);
+        assignWorkingPtrCopy(out, res, nullptr,
+                             acc.isBottom() ? PointerAbstractValue::top()
+                                            : acc);
       }
       break;
     case llvm::Instruction::Select: {
@@ -3041,8 +3070,22 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
       };
       auto restrictValue = [&](const Interval &iv,
                                bool noSignedWrap = false) -> Interval {
-        return (bw == 1) ? restrictUnsigned(iv)
-                         : restrictSigned(iv, noSignedWrap);
+        if (iv.isBottom())
+          return iv;
+        const Interval limits = machine_integer::range(bw);
+        if (iv.lo && iv.hi && IntervalDomain::intervalLeq(iv, limits))
+          return iv;
+        if (noSignedWrap && bw > 1) {
+          auto bounded = iv.intersect(limits);
+          if (!bounded.isBottom())
+            return bounded;
+        }
+        return machine_integer::transfer(I,
+                                         [&](const llvm::Value *v) {
+                                           return intervalForWorkingValue(out,
+                                                                          v);
+                                         })
+            .value_or(limits);
       };
       auto fitsSignedExact = [&](const Interval &iv) -> bool {
         if (!iv.lo || !iv.hi)
@@ -3086,11 +3129,13 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
         if (auto li = getVarIndex(out, I.getOperand(0)),
             ri = getVarIndex(out, I.getOperand(1));
             li && ri) {
-          std::optional<int64_t> relHi = out.matrix.get(2 * (*ri) + 1, 2 * (*li));
+          std::optional<int64_t> relHi =
+              out.matrix.get(2 * (*ri) + 1, 2 * (*li));
           if (auto h2 = out.matrix.get(2 * (*li) + 1, 2 * (*ri)))
             relHi = relHi ? std::min(*relHi, *h2) : h2;
           std::optional<int64_t> relLo;
-          std::optional<int64_t> negHi = out.matrix.get(2 * (*ri), 2 * (*li) + 1);
+          std::optional<int64_t> negHi =
+              out.matrix.get(2 * (*ri), 2 * (*li) + 1);
           if (auto n2 = out.matrix.get(2 * (*li), 2 * (*ri) + 1))
             negHi = negHi ? std::min(*negHi, *n2) : n2;
           if (negHi) {
@@ -3179,8 +3224,22 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
       };
       auto restrictValue = [&](const Interval &iv,
                                bool noSignedWrap = false) -> Interval {
-        return (bw == 1) ? restrictUnsigned(iv)
-                         : restrictSigned(iv, noSignedWrap);
+        if (iv.isBottom())
+          return iv;
+        const Interval limits = machine_integer::range(bw);
+        if (iv.lo && iv.hi && IntervalDomain::intervalLeq(iv, limits))
+          return iv;
+        if (noSignedWrap && bw > 1) {
+          auto bounded = iv.intersect(limits);
+          if (!bounded.isBottom())
+            return bounded;
+        }
+        return machine_integer::transfer(I,
+                                         [&](const llvm::Value *v) {
+                                           return intervalForWorkingValue(out,
+                                                                          v);
+                                         })
+            .value_or(limits);
       };
       auto fitsSignedExact = [&](const Interval &iv) -> bool {
         if (!iv.lo || !iv.hi)
@@ -3477,188 +3536,10 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
     case llvm::Instruction::And:
     case llvm::Instruction::Or:
     case llvm::Instruction::Xor: {
-      if (!I.getType()->isIntegerTy() ||
-          I.getType()->getIntegerBitWidth() == 0 ||
-          I.getType()->getIntegerBitWidth() > 64) {
-        havocWorkingVar(out, res);
-        break;
-      }
-      const unsigned w = I.getType()->getIntegerBitWidth();
-      auto restrictSigned = [&](const Interval &iv,
-                                bool noSignedWrap = false) -> Interval {
-        if (iv.isBottom())
-          return iv;
-        if (w >= 64)
-          return iv;
-        int64_t minVal = -static_cast<int64_t>(uint64_t{1} << (w - 1));
-        int64_t maxVal = static_cast<int64_t>((uint64_t{1} << (w - 1)) - 1);
-        if (iv.lo && iv.hi && *iv.lo >= minVal && *iv.hi <= maxVal)
-          return iv;
-        if (iv.isPoint()) {
-          uint64_t mask = (uint64_t{1} << w) - 1;
-          uint64_t v = static_cast<uint64_t>(*iv.lo) & mask;
-          if (v & (uint64_t{1} << (w - 1)))
-            v |= ~mask;
-          return Interval::point(static_cast<int64_t>(v));
-        }
-        if (noSignedWrap) {
-          Interval clamped = iv.intersect(Interval{minVal, maxVal, false});
-          if (!clamped.isBottom())
-            return clamped;
-        }
-        return Interval{minVal, maxVal, false};
-      };
-      auto restrictUnsigned = [&](const Interval &iv) -> Interval {
-        if (iv.isBottom())
-          return iv;
-        if (w >= 64)
-          return (iv.lo && *iv.lo >= 0) ? iv : Interval::top();
-        int64_t maxVal = static_cast<int64_t>((uint64_t{1} << w) - 1);
-        if (iv.lo && iv.hi && *iv.lo >= 0 && *iv.hi <= maxVal)
-          return iv;
-        if (iv.isPoint()) {
-          uint64_t mask = (uint64_t{1} << w) - 1;
-          return Interval::point(
-              static_cast<int64_t>(static_cast<uint64_t>(*iv.lo) & mask));
-        }
-        return Interval{int64_t{0}, maxVal, false};
-      };
-      auto restrictValue = [&](const Interval &iv,
-                               bool noSignedWrap = false) -> Interval {
-        return (w == 1) ? restrictUnsigned(iv)
-                        : restrictSigned(iv, noSignedWrap);
-      };
-
-      const Interval L = intervalForWorkingValue(out, I.getOperand(0));
-      const Interval R = intervalForWorkingValue(out, I.getOperand(1));
-      if (out.isBottom || L.isBottom() || R.isBottom()) {
-        out.isBottom = true;
-        return;
-      }
-
-      Interval ivRes = restrictValue(Interval::top());
-      switch (I.getOpcode()) {
-      case llvm::Instruction::Mul:
-        ivRes = restrictValue(L.multiply(R), I.hasNoSignedWrap());
-        break;
-      case llvm::Instruction::SDiv:
-        ivRes = restrictValue(L.divide(R));
-        break;
-      case llvm::Instruction::UDiv:
-        if (!R.containsZero() && L.lo && L.hi && R.lo && R.hi && *L.lo >= 0 &&
-            *R.lo >= 0) {
-          uint64_t u00 =
-              static_cast<uint64_t>(*L.lo) / static_cast<uint64_t>(*R.hi);
-          uint64_t u10 =
-              static_cast<uint64_t>(*L.hi) / static_cast<uint64_t>(*R.lo);
-          ivRes = restrictValue(
-              Interval{static_cast<int64_t>(u00), static_cast<int64_t>(u10),
-                       false});
-        }
-        break;
-      case llvm::Instruction::SRem:
-        if (!R.containsZero() && R.lo && R.hi) {
-          auto absU64 = [](int64_t v) -> uint64_t {
-            return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
-                         : static_cast<uint64_t>(v);
-          };
-          uint64_t maxAbs = std::max(absU64(*R.lo), absU64(*R.hi));
-          if (maxAbs > 0 &&
-              maxAbs - 1 <=
-                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
-            int64_t b = static_cast<int64_t>(maxAbs - 1);
-            ivRes = restrictValue(Interval{-b, b, false});
-          }
-        }
-        break;
-      case llvm::Instruction::URem:
-        if (!R.containsZero() && R.lo && R.hi && *R.lo > 0)
-          ivRes = restrictValue(Interval{int64_t{0}, *R.hi - 1, false});
-        break;
-      case llvm::Instruction::Shl:
-        if (L.lo && L.hi && R.lo && R.hi && *R.lo >= 0 && *R.hi <= 63 &&
-            !(w < 64 && static_cast<unsigned>(*R.hi) >= w)) {
-          if (L.isPoint() && R.isPoint()) {
-            uint64_t uv =
-                static_cast<uint64_t>(*L.lo) << static_cast<unsigned>(*R.lo);
-            ivRes = restrictValue(Interval::point(static_cast<int64_t>(uv)));
-          } else if (*R.hi < 63) {
-            Interval scale{
-                static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(*R.lo)),
-                static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(*R.hi)),
-                false};
-            ivRes = restrictValue(L.multiply(scale));
-          }
-        }
-        break;
-      case llvm::Instruction::LShr:
-        if (L.lo && L.hi && R.lo && R.hi && *R.lo >= 0 && *R.hi <= 63 &&
-            !(w < 64 && static_cast<unsigned>(*R.hi) >= w) && *L.lo >= 0) {
-          uint64_t uLo = static_cast<uint64_t>(*L.lo);
-          uint64_t uHi = static_cast<uint64_t>(*L.hi);
-          uint64_t rLo = uLo >> static_cast<unsigned>(*R.hi);
-          uint64_t rHi = uHi >> static_cast<unsigned>(*R.lo);
-          if (rLo > rHi)
-            std::swap(rLo, rHi);
-          ivRes = restrictValue(Interval{static_cast<int64_t>(rLo),
-                                         static_cast<int64_t>(rHi), false});
-        }
-        break;
-      case llvm::Instruction::AShr:
-        if (L.lo && L.hi && R.lo && R.hi && *R.lo >= 0 && *R.hi <= 63 &&
-            !(w < 64 && static_cast<unsigned>(*R.hi) >= w)) {
-          auto safeAShr = [](int64_t val, int64_t amt) -> int64_t {
-            unsigned s = static_cast<unsigned>(amt);
-            if (s == 0)
-              return val;
-            uint64_t uv = static_cast<uint64_t>(val) >> s;
-            if (val < 0)
-              uv |= (~uint64_t{0} << (64 - s));
-            return static_cast<int64_t>(uv);
-          };
-          int64_t sLo = *R.lo, sHi = *R.hi;
-          int64_t v00 = safeAShr(*L.lo, sLo), v01 = safeAShr(*L.lo, sHi);
-          int64_t v10 = safeAShr(*L.hi, sLo), v11 = safeAShr(*L.hi, sHi);
-          ivRes = restrictValue(
-              Interval{std::min({v00, v01, v10, v11}),
-                       std::max({v00, v01, v10, v11}), false});
-        }
-        break;
-      case llvm::Instruction::And:
-        if (L.isPoint() && R.isPoint()) {
-          uint64_t uv =
-              static_cast<uint64_t>(*L.lo) & static_cast<uint64_t>(*R.lo);
-          ivRes = restrictValue(Interval::point(static_cast<int64_t>(uv)));
-        } else if (w == 1) {
-          ivRes = Interval{0, 1, false};
-        } else {
-          std::optional<int64_t> upper;
-          if (L.lo && L.hi && *L.lo >= 0 && *L.hi >= 0)
-            upper = *L.hi;
-          if (R.lo && R.hi && *R.lo >= 0 && *R.hi >= 0)
-            upper = upper ? std::min(*upper, *R.hi) : *R.hi;
-          if (upper.has_value())
-            ivRes = restrictValue(Interval{int64_t{0}, *upper, false});
-        }
-        break;
-      case llvm::Instruction::Or:
-        if (L.isPoint() && R.isPoint()) {
-          uint64_t uv =
-              static_cast<uint64_t>(*L.lo) | static_cast<uint64_t>(*R.lo);
-          ivRes = restrictValue(Interval::point(static_cast<int64_t>(uv)));
-        }
-        break;
-      case llvm::Instruction::Xor:
-        if (L.isPoint() && R.isPoint()) {
-          uint64_t uv =
-              static_cast<uint64_t>(*L.lo) ^ static_cast<uint64_t>(*R.lo);
-          ivRes = restrictValue(Interval::point(static_cast<int64_t>(uv)));
-        }
-        break;
-      default:
-        break;
-      }
-      assignWorkingInterval(out, res, ivRes);
+      auto result = machine_integer::transfer(I, [&](const llvm::Value *v) {
+        return intervalForWorkingValue(out, v);
+      });
+      assignWorkingInterval(out, res, result.value_or(Interval::top()));
       break;
     }
     case llvm::Instruction::PtrToInt:
@@ -3715,6 +3596,9 @@ void applyBlockWiseHavocInto(WorkingOctagon &out, llvm::BasicBlock *bb,
     const llvm::Instruction &I = *it;
     if (&I == stopBefore || I.isTerminator())
       break;
+    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+      havocAllWorkingMemory(out);
+    }
     if (O) {
       if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
         const auto ts = dl.getTypeStoreSize(SI->getValueOperand()->getType());
@@ -3767,7 +3651,8 @@ OctagonDomain::applyBlockTransfer(llvm::BasicBlock *bb, const OctagonState &in,
   if (in.isBottom() || in.hasNegativeSelfLoop())
     return OctagonState(true);
   WorkingOctagon out(in);
-  const llvm::Module *M = bb && bb->getParent() ? bb->getParent()->getParent() : nullptr;
+  const llvm::Module *M =
+      bb && bb->getParent() ? bb->getParent()->getParent() : nullptr;
   applyBlockTransferInto(out, bb, segmentStart, stopBefore, resolveOracle(M));
   return std::move(out).toState(/*closeAndCheck=*/true);
 }
@@ -3784,7 +3669,8 @@ OctagonDomain::applyBlockWiseHavoc(llvm::BasicBlock *bb, const OctagonState &in,
   if (in.isBottom() || in.hasNegativeSelfLoop())
     return OctagonState(true);
   WorkingOctagon out(in);
-  const llvm::Module *M = bb && bb->getParent() ? bb->getParent()->getParent() : nullptr;
+  const llvm::Module *M =
+      bb && bb->getParent() ? bb->getParent()->getParent() : nullptr;
   applyBlockWiseHavocInto(out, bb, segmentStart, stopBefore, resolveOracle(M));
   return std::move(out).toState(/*closeAndCheck=*/false);
 }
@@ -3817,11 +3703,10 @@ OctagonState OctagonDomain::post(const Transition &t,
 
 OctagonState OctagonDomain::postCall(const Transition &t,
                                      const OctagonState &callerState) const {
-  const llvm::Module *M =
-      t.callee ? t.callee->getParent()
-               : (t.source && t.source->getParent()
-                      ? t.source->getParent()->getParent()
-                      : nullptr);
+  const llvm::Module *M = t.callee ? t.callee->getParent()
+                                   : (t.source && t.source->getParent()
+                                          ? t.source->getParent()->getParent()
+                                          : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   return projectCallState(t, callerState, O, dl);
@@ -3830,11 +3715,10 @@ OctagonState OctagonDomain::postCall(const Transition &t,
 OctagonState
 OctagonDomain::postReturn(const Transition &t, const OctagonState &callerState,
                           const OctagonState &calleeSummary) const {
-  const llvm::Module *M =
-      t.callee ? t.callee->getParent()
-               : (t.source && t.source->getParent()
-                      ? t.source->getParent()->getParent()
-                      : nullptr);
+  const llvm::Module *M = t.callee ? t.callee->getParent()
+                                   : (t.source && t.source->getParent()
+                                          ? t.source->getParent()->getParent()
+                                          : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   return mergeReturnState(t, callerState, calleeSummary, O, dl);
@@ -3881,10 +3765,9 @@ OctagonDomain::queryPointer(const OctagonState &state, const llvm::Value *v,
   return resolveStatePointerValue(state, v, oracle, dl, F);
 }
 
-Interval
-OctagonDomain::queryPtrRemainingBytes(const OctagonState &state,
-                                      const llvm::Value *v,
-                                      const HeapRegionOracle *oracle) {
+Interval OctagonDomain::queryPtrRemainingBytes(const OctagonState &state,
+                                               const llvm::Value *v,
+                                               const HeapRegionOracle *oracle) {
   if (state.isBottom() || state.hasNegativeSelfLoop())
     return Interval::bottom();
   const PointerAbstractValue pv = queryPointer(state, v, oracle);
@@ -3935,4 +3818,60 @@ OctagonState OctagonDomain::assumeCondition(const OctagonState &in,
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   refineForConditionInto(out, condition, truthy, O, dl);
   return std::move(out).toState(/*closeAndCheck=*/true);
+}
+
+void OctagonDomain::refineInterval(State &state, const llvm::Value *v,
+                                   const Interval &iv) {
+  WorkingOctagon work(state);
+  if (iv.isBottom()) {
+    state = State(true);
+    return;
+  }
+  if (auto index = ensureVar(work, v))
+    tightenIndexInterval(work, *index, iv);
+  state = std::move(work).toState();
+}
+
+void OctagonDomain::addConstraints(
+    State &state, const std::vector<LinearConstraint> &constraints) {
+  WorkingOctagon work(state);
+  auto addOctagonal = [&](const LinearExpression &expression) {
+    if (expression.terms.size() != 2 || !expression.constant.fitsInt64())
+      return;
+    auto a = expression.terms.begin(), b = std::next(a);
+    if (abs(a->second) != 1 || abs(b->second) != 1)
+      return;
+    Integer limit = -expression.constant;
+    if (!limit.fitsInt64())
+      return;
+    auto ai = ensureVar(work, a->first), bi = ensureVar(work, b->first);
+    if (!ai || !bi)
+      return;
+    std::size_t row = 2 * *ai + (a->second > 0 ? 1 : 0);
+    std::size_t col = 2 * *bi + (b->second > 0 ? 0 : 1);
+    work.matrix.setMin(row, col, limit.int64());
+    work.matrix.setMin(col ^ 1, row ^ 1, limit.int64());
+    work.isClosed = false;
+  };
+  for (const auto &constraint : constraints) {
+    if (constraint.relation == LinearRelation::NotEqual)
+      continue;
+    addOctagonal(constraint.expression);
+    if (constraint.relation == LinearRelation::Equal) {
+      LinearExpression inverse;
+      inverse.add(constraint.expression, -1);
+      addOctagonal(inverse);
+    }
+  }
+  bool feasible = solveLinearConstraints(
+      constraints,
+      [&](const llvm::Value *v) { return intervalForWorkingValue(work, v); },
+      [&](const llvm::Value *v, const Interval &iv) {
+        tightenWorkingInterval(work, v, iv);
+        work.ensureClosed();
+        return !work.isBottom;
+      });
+  if (!feasible)
+    work.isBottom = true;
+  state = std::move(work).toState();
 }

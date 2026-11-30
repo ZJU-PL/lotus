@@ -33,7 +33,7 @@ struct Interval {
   }
   static Interval top() { return {std::nullopt, std::nullopt, false}; }
   static Interval point(int64_t p) { return {p, p, false}; }
-  bool isBottom() const { return isBottom_; }
+  bool isBottom() const { return isBottom_ || (lo && hi && *lo > *hi); }
   bool isTop() const { return !isBottom_ && !lo && !hi; }
   bool isUnbounded() const { return !lo || !hi; }
 
@@ -42,9 +42,9 @@ struct Interval {
   bool hasUpper() const { return hi.has_value(); }
   int64_t getLower() const { return lo.value_or(0); }
   int64_t getUpper() const { return hi.value_or(0); }
-  bool isPoint() const { return lo && hi && *lo == *hi; }
+  bool isPoint() const { return !isBottom() && lo && hi && *lo == *hi; }
   bool containsZero() const {
-    if (isBottom_)
+    if (isBottom())
       return false;
     return (!lo || *lo <= 0) && (!hi || *hi >= 0);
   }
@@ -255,7 +255,9 @@ struct Interval {
   SatisfyingInputs satisfyGreaterOrEqual(const Interval &rhs) const;
 
   bool operator==(const Interval &rhs) const {
-    return isBottom_ == rhs.isBottom_ && lo == rhs.lo && hi == rhs.hi;
+    if (isBottom() || rhs.isBottom())
+      return isBottom() == rhs.isBottom();
+    return lo == rhs.lo && hi == rhs.hi;
   }
 };
 

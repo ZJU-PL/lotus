@@ -19,8 +19,8 @@
 namespace lotus {
 namespace sifa {
 
-/// Octagon matrix: 2n×2n, entry (i,j) = c means constraint term(j) - term(i) ≤ c
-/// where term(2k) = +v_k and term(2k+1) = -v_k; finite_ == 0 denotes +∞.
+/// Octagon matrix: 2n×2n, entry (i,j) = c means constraint term(j) - term(i) ≤
+/// c where term(2k) = +v_k and term(2k+1) = -v_k; finite_ == 0 denotes +∞.
 class OctagonMatrix {
 public:
   explicit OctagonMatrix(std::size_t nVars = 0)
@@ -106,6 +106,48 @@ public:
     if (d == 0)
       return;
 
+    // Coherence identifies the two graph encodings of each octagonal
+    // constraint. It is required by both strong and integer tight closure.
+    for (std::size_t i = 0; i < d; ++i) {
+      setMin(i, i, 0);
+      for (std::size_t j = 0; j < d; ++j)
+        if (auto c = get(i, j))
+          setMin(j ^ 1, i ^ 1, *c);
+    }
+    auto tightenAndStrengthen = [&]() {
+      auto floorHalf = [](int64_t x) {
+        return x / 2 - ((x < 0 && x % 2 != 0) ? 1 : 0);
+      };
+      for (std::size_t i = 0; i < d; ++i) {
+        if (auto c = get(i, i ^ 1))
+          set(i, i ^ 1, 2 * floorHalf(*c));
+      }
+      for (std::size_t i = 0; i < d; ++i) {
+        auto a = get(i, i ^ 1), b = get(i ^ 1, i);
+        if (a && b && static_cast<__int128>(*a) + *b < 0) {
+          set(i, i, -1);
+          return;
+        }
+      }
+      // Includes pairs in different graph components: independent unary
+      // bounds still imply binary octagonal constraints.
+      for (std::size_t i = 0; i < d; ++i) {
+        auto a = get(i, i ^ 1);
+        if (!a)
+          continue;
+        for (std::size_t j = 0; j < d; ++j) {
+          auto b = get(j ^ 1, j);
+          if (!b)
+            continue;
+          const __int128 bound =
+              static_cast<__int128>(floorHalf(*a)) + floorHalf(*b);
+          if (bound >= std::numeric_limits<int64_t>::min() &&
+              bound <= std::numeric_limits<int64_t>::max())
+            setMin(i, j, static_cast<int64_t>(bound));
+        }
+      }
+    };
+
     if (n_ == 1) {
       auto relaxSelf = [&](std::size_t a, std::size_t b) {
         if (finite_[a * s + b] && finite_[b * s + a]) {
@@ -122,6 +164,7 @@ public:
       };
       relaxSelf(0, 1);
       relaxSelf(1, 0);
+      tightenAndStrengthen();
       return;
     }
 
@@ -230,6 +273,7 @@ public:
         }
       }
     }
+    tightenAndStrengthen();
   }
 
   /// Return connected variable packs (each vector lists variable indices 0..n-1
@@ -631,7 +675,8 @@ public:
             const std::size_t col1 = 2 * j1 + sv;
             const std::size_t col2 = 2 * j2 + sv;
             if (survives(r1, col1, r2, col2) ||
-                survives(col1 * lhs.stride_, d1, col2 * rhsClosed.stride_, d2)) {
+                survives(col1 * lhs.stride_, d1, col2 * rhsClosed.stride_,
+                         d2)) {
               constrained = true;
               break;
             }
@@ -716,12 +761,16 @@ public:
       }
       if (u == v && su != sv) {
         if (su == 1 && sv == 0) {
-          // +2v <= rVal => v <= floor(rVal / 2). Jump to smallest T >= ceil(rVal / 2).
-          const int64_t needed = (rVal >= 0) ? ((rVal + 1) / 2) : (rVal / 2);
-          auto it = std::lower_bound(thresholds.begin(), thresholds.end(), needed);
+          // +2v <= rVal => v <= floor(rVal / 2). Jump to smallest T >=
+          // ceil(rVal / 2).
+          const int64_t needed =
+              (rVal >= 0) ? (rVal / 2 + rVal % 2) : (rVal / 2);
+          auto it =
+              std::lower_bound(thresholds.begin(), thresholds.end(), needed);
           if (it != thresholds.end()) {
             int64_t twoT;
-            if (!__builtin_mul_overflow(*it, int64_t{2}, &twoT) && twoT >= rVal) {
+            if (!__builtin_mul_overflow(*it, int64_t{2}, &twoT) &&
+                twoT >= rVal) {
               outVal = twoT;
               return true;
             }
@@ -732,7 +781,8 @@ public:
           int64_t negR;
           if (!__builtin_sub_overflow(int64_t{0}, rVal, &negR)) {
             const int64_t maxT = floorDiv2(negR);
-            auto it = std::upper_bound(thresholds.begin(), thresholds.end(), maxT);
+            auto it =
+                std::upper_bound(thresholds.begin(), thresholds.end(), maxT);
             if (it != thresholds.begin()) {
               const int64_t T = *std::prev(it);
               int64_t twoT, negTwoT;
@@ -818,14 +868,16 @@ public:
       bool has1 = (i1 != kNone && j1 != kNone);
       int64_t v1 = 0;
       if (has1) {
-        const std::size_t idx1 = (2 * i1 + su) * aClosed.stride_ + (2 * j1 + sv);
+        const std::size_t idx1 =
+            (2 * i1 + su) * aClosed.stride_ + (2 * j1 + sv);
         has1 = aClosed.finite_[idx1] != 0;
         v1 = aClosed.data_[idx1];
       }
       bool has2 = (i2 != kNone && j2 != kNone);
       int64_t v2 = 0;
       if (has2) {
-        const std::size_t idx2 = (2 * i2 + su) * bClosed.stride_ + (2 * j2 + sv);
+        const std::size_t idx2 =
+            (2 * i2 + su) * bClosed.stride_ + (2 * j2 + sv);
         has2 = bClosed.finite_[idx2] != 0;
         v2 = bClosed.data_[idx2];
       }
@@ -901,4 +953,3 @@ private:
 
 } // namespace sifa
 } // namespace lotus
-

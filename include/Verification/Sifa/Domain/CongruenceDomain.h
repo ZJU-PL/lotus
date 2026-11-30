@@ -10,12 +10,15 @@
 #pragma once
 
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Value.h"
 
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Integer.h"
 #include "Verification/Sifa/Domain/IntervalValue.h"
+#include "Verification/Sifa/Domain/LinearConstraints.h"
 #include "Verification/Sifa/Domain/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
@@ -52,17 +55,19 @@ public:
   static Congruence constant(int64_t val) {
     Congruence c;
     c.mod_ = 0;
-    c.rem_ = static_cast<uint64_t>(val);
+    c.rem_ = Integer(val);
     return c;
   }
   static Congruence create(uint64_t mod, int64_t rem);
 
   bool isBottom() const { return isBottom_; }
   bool isTop() const { return !isBottom_ && mod_ == 1; }
-  bool isConstant() const { return !isBottom_ && mod_ == 0; }
-  int64_t constantValue() const { return static_cast<int64_t>(rem_); }
-  uint64_t mod() const { return mod_; }
-  uint64_t rem() const { return rem_; }
+  bool isConstant() const {
+    return !isBottom_ && mod_ == 0 && rem_.fitsInt64();
+  }
+  int64_t constantValue() const { return rem_.int64(); }
+  const Integer &mod() const { return mod_; }
+  const Integer &rem() const { return rem_; }
 
   bool contains(int64_t v) const;
   bool leq(const Congruence &other) const;
@@ -74,13 +79,20 @@ public:
   Congruence sub(const Congruence &other) const;
   Congruence mul(const Congruence &other) const;
   Congruence shl(const Congruence &other) const;
+  Congruence scale(const Integer &factor) const;
+  Congruence preimageMultiply(const Integer &factor) const;
+  Congruence divide(const Congruence &other) const;
+  Congruence ashr(const Congruence &other) const;
+  Congruence remainder(const Congruence &other) const;
+  Congruence bitwise(unsigned opcode, const Congruence &other,
+                     unsigned width) const;
   Congruence wrapToBitWidth(unsigned w, bool noSignedWrap = false) const;
 
   Interval toInterval() const {
     if (isBottom_)
       return Interval::bottom();
     if (mod_ == 0)
-      return Interval::point(static_cast<int64_t>(rem_));
+      return rem_.fitsInt64() ? Interval::point(rem_.int64()) : Interval::top();
     return Interval::top();
   }
 
@@ -97,8 +109,9 @@ public:
 
 private:
   bool isBottom_ = false;
-  uint64_t mod_ = 1;
-  uint64_t rem_ = 0;
+  Integer mod_ = 1;
+  Integer rem_ = 0;
+  static Congruence fromIntegers(Integer mod, Integer rem);
 };
 
 struct CongruenceRegionOps {
@@ -110,9 +123,7 @@ struct CongruenceRegionOps {
   static Congruence widen(const Congruence &a, const Congruence &b) {
     return a.widen(b);
   }
-  static bool leq(const Congruence &a, const Congruence &b) {
-    return a.leq(b);
-  }
+  static bool leq(const Congruence &a, const Congruence &b) { return a.leq(b); }
   static bool equals(const Congruence &a, const Congruence &b) {
     return a == b;
   }
@@ -194,6 +205,22 @@ class CongruenceDomain final
     : public AbstractDomain<Transition, CongruenceState> {
 public:
   using State = CongruenceState;
+  static std::vector<const llvm::Value *> trackedVariables(const State &state) {
+    std::vector<const llvm::Value *> result;
+    for (const auto &entry : state.values())
+      result.push_back(entry.first);
+    return result;
+  }
+  static void addConstraints(State &state,
+                             const std::vector<LinearConstraint> &constraints);
+  static void refineInterval(State &state, const llvm::Value *v,
+                             const Interval &iv) {
+    auto value = queryCongruence(state, v).refineInterval(iv);
+    if (value.isBottom())
+      state.setBottom(true);
+    else if (value.isPoint() && v && !llvm::isa<llvm::Constant>(v))
+      state.set(v, Congruence::constant(*value.lo));
+  }
 
   CongruenceDomain() = default;
   explicit CongruenceDomain(const BlockTransferPolicy *policy)
@@ -222,6 +249,10 @@ public:
   }
   State meet(const State &a, const State &b) const override;
   bool supportsMeet() const override { return true; }
+  State narrow(const State &a, const State &b) const override {
+    return meet(a, b);
+  }
+  bool supportsNarrowing() const override { return true; }
 
   State post(const Transition &t, const State &in) const override;
   State postCall(const Transition &t, const State &callerState) const override;
@@ -229,9 +260,9 @@ public:
                    const State &calleeSummary) const override;
 
   static Congruence queryCongruence(const State &state, const llvm::Value *v);
-  static Congruence queryPointerAlignment(const State &state,
-                                            const llvm::Value *v,
-                                            const HeapRegionOracle *oracle = nullptr);
+  static Congruence
+  queryPointerAlignment(const State &state, const llvm::Value *v,
+                        const HeapRegionOracle *oracle = nullptr);
   static Interval queryInterval(const State &state, const llvm::Value *v) {
     return queryCongruence(state, v).toInterval();
   }

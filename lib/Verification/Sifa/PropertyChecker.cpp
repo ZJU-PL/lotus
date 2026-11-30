@@ -3323,6 +3323,13 @@ lotus::sifa::analyzeFunctionProperties(const llvm::Module &M,
     return runNativePropertyChecks(M, entry, &F, dom, properties, false,
                                    oracle.get(), &options);
   }
+  if (domSpec.equals_insensitive("GaugeCongruence")) {
+    GaugeDomain iDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
+    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
+                                   oracle.get(), &options);
+  }
   if (domSpec.equals_insensitive("IntervalCongruence")) {
     IntervalDomain iDom(nullptr, aa.get(), oracle.get());
     CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
@@ -3357,7 +3364,7 @@ lotus::sifa::analyzeFunctionProperties(const llvm::Module &M,
   throw std::invalid_argument(
       "Unsupported native domain for property checking: '" + domSpec.str() +
       "'. Supported: Interval, Octagon, Wrapped, Congruence, Gauge, "
-      "IntervalCongruence, WrappedCongruence, OctagonCongruence, Eq, "
+      "IntervalCongruence, WrappedCongruence, OctagonCongruence, GaugeCongruence, Eq, "
       "ExplicitValue.");
 }
 
@@ -3417,6 +3424,13 @@ PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, true, oracle.get(), &ipOpts);
   }
+  if (domSpec.equals_insensitive("GaugeCongruence")) {
+    GaugeDomain iDom(nullptr, aa.get(), oracle.get());
+    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+    ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, true, oracle.get(), &ipOpts);
+  }
   if (domSpec.equals_insensitive("IntervalCongruence")) {
     IntervalDomain iDom(nullptr, aa.get(), oracle.get());
     CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
@@ -3451,6 +3465,6 @@ PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
   throw std::invalid_argument(
       "Unsupported native domain for property checking: '" + domSpec.str() +
       "'. Supported: Interval, Octagon, Wrapped, Congruence, Gauge, "
-      "IntervalCongruence, WrappedCongruence, OctagonCongruence, Eq, "
+      "IntervalCongruence, WrappedCongruence, OctagonCongruence, GaugeCongruence, Eq, "
       "ExplicitValue.");
 }

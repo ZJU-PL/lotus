@@ -7,13 +7,14 @@
 
 #pragma once
 
-#include "Verification/Sifa/Domain/IntervalValue.h"
-#include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
-
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Operator.h"
+
+#include "Verification/Sifa/Domain/IntervalValue.h"
+#include "Verification/Sifa/Domain/MachineInteger.h"
+#include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -110,6 +111,10 @@ struct PointerAbstractValue {
       return false;
     if (other.isTop())
       return true;
+    // Null is a separate disjunct; offset and allocation bounds describe only
+    // non-null pointers, including when the base is unknown.
+    if (isDefinitelyNull())
+      return other.mayBeNull;
     if (mayBeNull && !other.mayBeNull)
       return false;
     if (kind == BaseKind::Unknown && other.kind != BaseKind::Unknown)
@@ -134,6 +139,17 @@ struct PointerAbstractValue {
       return other;
     if (other.isBottom())
       return *this;
+
+    if (isDefinitelyNull()) {
+      auto r = other;
+      r.mayBeNull = true;
+      return r;
+    }
+    if (other.isDefinitelyNull()) {
+      auto r = *this;
+      r.mayBeNull = true;
+      return r;
+    }
 
     PointerAbstractValue r;
     r.mayBeNull = mayBeNull || other.mayBeNull;
@@ -169,6 +185,17 @@ struct PointerAbstractValue {
       return next;
     if (next.isBottom())
       return *this;
+
+    if (isDefinitelyNull()) {
+      auto r = next;
+      r.mayBeNull = true;
+      return r;
+    }
+    if (next.isDefinitelyNull()) {
+      auto r = *this;
+      r.mayBeNull = true;
+      return r;
+    }
 
     PointerAbstractValue r;
     r.mayBeNull = mayBeNull || next.mayBeNull;
@@ -206,6 +233,17 @@ struct PointerAbstractValue {
       return next;
     if (next.isBottom())
       return *this;
+
+    if (isDefinitelyNull()) {
+      auto r = next;
+      r.mayBeNull = true;
+      return r;
+    }
+    if (next.isDefinitelyNull()) {
+      auto r = *this;
+      r.mayBeNull = true;
+      return r;
+    }
 
     PointerAbstractValue r;
     r.mayBeNull = mayBeNull || next.mayBeNull;
@@ -252,21 +290,12 @@ struct PointerAbstractValue {
       }
       r.regionIds = std::move(inter);
     }
-    if (!r.regionIds.empty() || r.kind == BaseKind::Unknown) {
-      if (!regionIds.empty() && !next.regionIds.empty()) {
-        r.offset = offset.narrow(next.offset);
-        r.allocBytes = allocBytes.narrow(next.allocBytes);
-      } else if (kind == BaseKind::Unknown) {
-        r.offset = offset.narrow(next.offset);
-        r.allocBytes = allocBytes.narrow(next.allocBytes);
-      }
-      if (r.offset.isBottom() || r.allocBytes.isBottom())
-        return bottom();
-    } else if (r.mayBeNull) {
-      return nullPtr();
-    } else {
-      return bottom();
-    }
+    if (r.kind == BaseKind::KnownSet && r.regionIds.empty())
+      return r.mayBeNull ? nullPtr() : bottom();
+    r.offset = offset.intersect(next.offset);
+    r.allocBytes = allocBytes.intersect(next.allocBytes);
+    if (r.offset.isBottom() || r.allocBytes.isBottom())
+      return r.mayBeNull ? nullPtr() : bottom();
     return r;
   }
 
@@ -293,6 +322,34 @@ struct PointerAbstractValue {
     return !(*this == other);
   }
 };
+
+// GEP is byte-address arithmetic. A nonzero displacement from null is not
+// null; a nullable base also has an integer-address alternative that cannot
+// be represented by its known allocation regions.
+inline PointerAbstractValue addPointerOffset(const PointerAbstractValue &base,
+                                             const Interval &delta,
+                                             bool inBounds) {
+  if (base.isBottom() || delta.isBottom())
+    return PointerAbstractValue::bottom();
+  if (delta.isPoint() && *delta.lo == 0)
+    return base;
+  if (base.isDefinitelyNull() || (base.mayBeNull && !inBounds)) {
+    auto result = PointerAbstractValue::top();
+    if (base.isDefinitelyNull() && !inBounds && !delta.containsZero())
+      result.mayBeNull = false;
+    return result;
+  }
+  auto result = base;
+  result.offset = result.offset.add(delta);
+  if (!inBounds) {
+    const bool inside = result.offset.lo && result.offset.hi &&
+                        result.allocBytes.lo && *result.offset.lo >= 0 &&
+                        *result.offset.hi < *result.allocBytes.lo;
+    if (!inside)
+      result.mayBeNull = true;
+  }
+  return result;
+}
 
 struct PointerRegionOps {
   static PointerAbstractValue top() { return PointerAbstractValue::top(); }
@@ -322,29 +379,26 @@ inline Interval computeGepByteDelta(const llvm::GEPOperator &GEP,
                                     QueryIvFn &&queryIv) {
   Interval total = Interval::point(0);
   llvm::Type *curTy = GEP.getSourceElementType();
+  const unsigned indexWidth =
+      DL.getIndexSizeInBits(GEP.getPointerAddressSpace());
+  if (!indexWidth || indexWidth > 64)
+    return Interval::top();
   auto signedIdx = [&](const llvm::Value *idxVal) -> Interval {
-    if (!idxVal || !idxVal->getType()->isIntegerTy() ||
-        idxVal->getType()->getIntegerBitWidth() > 64) {
+    if (!idxVal || !idxVal->getType()->isIntegerTy())
       return Interval::top();
-    }
-    const unsigned iw = idxVal->getType()->getIntegerBitWidth();
-    if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(idxVal)) {
-      return Interval::point(CI->getSExtValue());
-    }
-    Interval iv = queryIv(idxVal);
-    if (iv.isBottom())
+    if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(idxVal))
+      return Interval::point(
+          constant->getValue().sextOrTrunc(indexWidth).getSExtValue());
+    const unsigned width = idxVal->getType()->getIntegerBitWidth();
+    if (width > 64)
+      return Interval::top();
+    auto bits = machine_integer::toRange(queryIv(idxVal), width);
+    bits = bits.sextOrTrunc(indexWidth);
+    if (bits.isEmptySet())
       return Interval::bottom();
-    if (iw == 1 && iv.isPoint() && iv.lo) {
-      return Interval::point((*iv.lo & 1) ? int64_t{-1} : int64_t{0});
-    }
-    if (iw < 64) {
-      const int64_t minS = -(int64_t{1} << (iw - 1));
-      const int64_t maxS = (int64_t{1} << (iw - 1)) - 1;
-      if (iv.lo && iv.hi && *iv.lo >= minS && *iv.hi <= maxS)
-        return iv;
-      return Interval{minS, maxS, false};
-    }
-    return iv;
+    // Unlike scalar i1 values, GEP indices are always interpreted as signed.
+    return {bits.getSignedMin().getSExtValue(),
+            bits.getSignedMax().getSExtValue(), false};
   };
 
   for (unsigned idxPos = 0, idxEnd = GEP.getNumIndices(); idxPos < idxEnd;
@@ -393,6 +447,14 @@ inline Interval computeGepByteDelta(const llvm::GEPOperator &GEP,
     } else {
       return Interval::top();
     }
+  }
+  if (!total.isBottom()) {
+    const int64_t lower =
+        llvm::APInt::getSignedMinValue(indexWidth).getSExtValue();
+    const int64_t upper =
+        llvm::APInt::getSignedMaxValue(indexWidth).getSExtValue();
+    if (!total.lo || !total.hi || *total.lo < lower || *total.hi > upper)
+      return Interval::top();
   }
   return total;
 }

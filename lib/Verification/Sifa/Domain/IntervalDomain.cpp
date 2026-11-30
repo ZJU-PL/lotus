@@ -10,8 +10,6 @@
 
 #include "Verification/Sifa/Domain/IntervalDomain.h"
 
-#include <optional>
-
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -23,6 +21,9 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Verification/Sifa/Domain/LinearConstraints.h"
+#include "Verification/Sifa/Domain/MachineInteger.h"
+#include "Verification/Sifa/Domain/MemoryEffects.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemory.h"
 
@@ -31,6 +32,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <optional>
 
 using namespace lotus::sifa;
 
@@ -141,8 +143,7 @@ PointerAbstractValue resolvePointerValue(const IntervalState &state,
     if (deref > 0 &&
         deref <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
       p.offset = Interval::point(0);
-      p.allocBytes =
-          Interval{static_cast<int64_t>(deref), std::nullopt, false};
+      p.allocBytes = Interval{static_cast<int64_t>(deref), std::nullopt, false};
     }
     return p;
   }
@@ -164,24 +165,17 @@ PointerAbstractValue resolvePointerValue(const IntervalState &state,
       const auto *GEP = llvm::cast<llvm::GEPOperator>(CE);
       PointerAbstractValue base =
           resolvePointerValue(state, GEP->getPointerOperand(), oracle, dl, F);
-      if (base.isBottom() || base.isDefinitelyNull())
+      if (base.isBottom())
         return base;
-      const Interval delta = computeGepByteDelta(
-          *GEP, *dl, [&](const llvm::Value *idx) { return getInterval(state, idx); });
-      if (delta.isBottom())
-        return PointerAbstractValue::bottom();
-      base.offset = base.offset.add(delta);
-      if (!GEP->isInBounds() && !GEP->hasAllZeroIndices()) {
-        const bool strictlyInBounds =
-            base.offset.lo && base.offset.hi && base.allocBytes.lo &&
-            *base.offset.lo >= 0 && *base.offset.hi < *base.allocBytes.lo;
-        if (!strictlyInBounds)
-          base.mayBeNull = true;
-      }
-      return base;
+      const Interval delta =
+          computeGepByteDelta(*GEP, *dl, [&](const llvm::Value *idx) {
+            return getInterval(state, idx);
+          });
+      return addPointerOffset(base, delta, GEP->isInBounds());
     }
     if (CE->getOpcode() == llvm::Instruction::IntToPtr) {
-      if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(0))) {
+      if (const auto *CI =
+              llvm::dyn_cast<llvm::ConstantInt>(CE->getOperand(0))) {
         if (CI->isZero())
           return PointerAbstractValue::nullPtr();
         PointerAbstractValue p = PointerAbstractValue::top();
@@ -203,10 +197,9 @@ void foldRecencyForRegion(IntervalState &state, uint32_t summaryId,
   state.zeroInitRegions().erase(recentId);
   for (auto &kv : state.pointers())
     kv.second.replaceRegionId(recentId, summaryId);
-  state.pointerRegionMemory().transformValues(
-      [&](PointerAbstractValue &pv) {
-        pv.replaceRegionId(recentId, summaryId);
-      });
+  state.pointerRegionMemory().transformValues([&](PointerAbstractValue &pv) {
+    pv.replaceRegionId(recentId, summaryId);
+  });
 }
 
 IntervalState applyIncomingPhis(const Transition &t, IntervalState out,
@@ -246,8 +239,8 @@ IntervalState applyIncomingPhis(const Transition &t, IntervalState out,
       break;
     const llvm::Value *inc = incomingValueForPredecessor(*phi, t.source);
     if (phi->getType()->isPointerTy()) {
-      ptrUpdates.emplace_back(
-          phi, resolvePointerValue(out, inc, oracle, dl, t.target->getParent()));
+      ptrUpdates.emplace_back(phi, resolvePointerValue(out, inc, oracle, dl,
+                                                       t.target->getParent()));
       const Interval iv = getInterval(out, inc);
       updates.emplace_back(phi, iv);
     } else {
@@ -308,7 +301,7 @@ bool isFunctionLocalValue(const llvm::Function *F, const llvm::Value *V) {
 }
 
 std::optional<int64_t> decrementBound(const std::optional<int64_t> &bound,
-                                       bool &overflowed) {
+                                      bool &overflowed) {
   if (!bound.has_value())
     return std::nullopt;
   if (*bound == std::numeric_limits<int64_t>::min()) {
@@ -319,7 +312,7 @@ std::optional<int64_t> decrementBound(const std::optional<int64_t> &bound,
 }
 
 std::optional<int64_t> incrementBound(const std::optional<int64_t> &bound,
-                                       bool &overflowed) {
+                                      bool &overflowed) {
   if (!bound.has_value())
     return std::nullopt;
   if (*bound == std::numeric_limits<int64_t>::max()) {
@@ -405,8 +398,7 @@ IntervalState setOperandInterval(IntervalState state,
   return state;
 }
 
-IntervalState setOperandPointer(IntervalState state,
-                                const llvm::Value *operand,
+IntervalState setOperandPointer(IntervalState state, const llvm::Value *operand,
                                 const PointerAbstractValue &ptr) {
   if (!operand || llvm::isa<llvm::Constant>(operand))
     return state;
@@ -428,11 +420,10 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
   if (!truthy)
     predicate = cmp.getInversePredicate();
 
-  if (lhsValue->getType()->isPointerTy() && rhsValue->getType()->isPointerTy()) {
-    PointerAbstractValue pL =
-        resolvePointerValue(out, lhsValue, oracle, dl, F);
-    PointerAbstractValue pR =
-        resolvePointerValue(out, rhsValue, oracle, dl, F);
+  if (lhsValue->getType()->isPointerTy() &&
+      rhsValue->getType()->isPointerTy()) {
+    PointerAbstractValue pL = resolvePointerValue(out, lhsValue, oracle, dl, F);
+    PointerAbstractValue pR = resolvePointerValue(out, rhsValue, oracle, dl, F);
     if (pL.isBottom() || pR.isBottom())
       return bottomState();
 
@@ -504,20 +495,20 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
         bool overflowed = false;
         switch (predicate) {
         case llvm::CmpInst::ICMP_ULT:
-          offL = intersectWithUpper(
-              offL, decrementBound(pR.offset.hi, overflowed));
-          offR = intersectWithLower(
-              offR, incrementBound(pL.offset.lo, overflowed));
+          offL = intersectWithUpper(offL,
+                                    decrementBound(pR.offset.hi, overflowed));
+          offR = intersectWithLower(offR,
+                                    incrementBound(pL.offset.lo, overflowed));
           break;
         case llvm::CmpInst::ICMP_ULE:
           offL = intersectWithUpper(offL, pR.offset.hi);
           offR = intersectWithLower(offR, pL.offset.lo);
           break;
         case llvm::CmpInst::ICMP_UGT:
-          offL = intersectWithLower(
-              offL, incrementBound(pR.offset.lo, overflowed));
-          offR = intersectWithUpper(
-              offR, decrementBound(pL.offset.hi, overflowed));
+          offL = intersectWithLower(offL,
+                                    incrementBound(pR.offset.lo, overflowed));
+          offR = intersectWithUpper(offR,
+                                    decrementBound(pL.offset.hi, overflowed));
           break;
         case llvm::CmpInst::ICMP_UGE:
           offL = intersectWithLower(offL, pR.offset.lo);
@@ -659,6 +650,15 @@ IntervalState refineForCondition(IntervalState out,
   }
   if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
     out = refineForPredicate(std::move(out), *cmp, truthy, oracle, dl);
+    if (!out.isBottom() &&
+        !propagateComparison(
+            *cmp, truthy,
+            [&](const llvm::Value *v) { return getInterval(out, v); },
+            [&](const llvm::Value *v, const Interval &iv) {
+              IntervalDomain::refineInterval(out, v, iv);
+              return !out.isBottom();
+            }))
+      return IntervalState(true);
     if (out.isBottom())
       return out;
   } else if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(condition)) {
@@ -770,8 +770,8 @@ IntervalState refineForSwitch(const Transition &t, IntervalState out,
             nonDefaultVals.end());
         std::optional<int64_t> minMiss, maxMiss;
         for (int64_t v = *condition.lo;; ++v) {
-          if (!std::binary_search(nonDefaultVals.begin(),
-                                  nonDefaultVals.end(), v)) {
+          if (!std::binary_search(nonDefaultVals.begin(), nonDefaultVals.end(),
+                                  v)) {
             if (!minMiss)
               minMiss = v;
             maxMiss = v;
@@ -801,7 +801,8 @@ IntervalState refineForSwitch(const Transition &t, IntervalState out,
     if (!val.has_value())
       return out;
     hull = hull.join(Interval::point(*val));
-    if (condition.isPoint() && condition.lo.has_value() && *condition.lo == *val)
+    if (condition.isPoint() && condition.lo.has_value() &&
+        *condition.lo == *val)
       hasPointMatch = true;
   }
 
@@ -889,9 +890,8 @@ IntervalState projectCallState(const Transition &t,
       break;
     const llvm::Value *actual = t.call->getArgOperand(actualIndex);
     if (formal.getType()->isPointerTy()) {
-      projected.setPointer(
-          &formal,
-          resolvePointerValue(callerState, actual, oracle, dl, caller));
+      projected.setPointer(&formal, resolvePointerValue(callerState, actual,
+                                                        oracle, dl, caller));
       const Interval iv = getInterval(callerState, actual);
       if (iv.isPoint() && iv.lo && *iv.lo == 0)
         projected.set(&formal, iv);
@@ -1018,8 +1018,8 @@ IntervalState mergeReturnState(const Transition &t,
       PointerAbstractValue rp =
           returnedPointer(*callee, calleeSummary, oracle, dl);
       out.setPointer(t.call, rp);
-      out.set(t.call, rp.isDefinitelyNull() ? Interval::point(0)
-                                            : Interval::top());
+      out.set(t.call,
+              rp.isDefinitelyNull() ? Interval::point(0) : Interval::top());
     } else {
       out.set(t.call, returnedInterval(*callee, calleeSummary));
     }
@@ -1027,9 +1027,9 @@ IntervalState mergeReturnState(const Transition &t,
   return out;
 }
 
-/// Wrap/widen interval to signed range of \p bits (e.g. i32 -> [-2^31, 2^31-1]).
-/// Two's-complement arithmetic/casts wrap on overflow; never returns bottom
-/// unless \p i itself is bottom.
+/// Wrap/widen interval to signed range of \p bits (e.g. i32 -> [-2^31,
+/// 2^31-1]). Two's-complement arithmetic/casts wrap on overflow; never returns
+/// bottom unless \p i itself is bottom.
 Interval restrictToSigned(const Interval &i, unsigned bits,
                           bool noSignedWrap = false) {
   if (i.isBottom())
@@ -1040,7 +1040,8 @@ Interval restrictToSigned(const Interval &i, unsigned bits,
     return i;
   int64_t minVal = -static_cast<int64_t>(uint64_t{1} << (bits - 1));
   int64_t maxVal = static_cast<int64_t>((uint64_t{1} << (bits - 1)) - 1);
-  if (i.lo.has_value() && i.hi.has_value() && *i.lo >= minVal && *i.hi <= maxVal)
+  if (i.lo.has_value() && i.hi.has_value() && *i.lo >= minVal &&
+      *i.hi <= maxVal)
     return i;
   if (i.isPoint()) {
     uint64_t mask = (uint64_t{1} << bits) - 1;
@@ -1075,7 +1076,8 @@ Interval restrictToUnsigned(const Interval &i, unsigned bits) {
     return i;
   if (i.isPoint()) {
     uint64_t mask = (uint64_t{1} << bits) - 1;
-    return Interval::point(static_cast<int64_t>(static_cast<uint64_t>(*i.lo) & mask));
+    return Interval::point(
+        static_cast<int64_t>(static_cast<uint64_t>(*i.lo) & mask));
   }
   return Interval{int64_t{0}, maxVal, false};
 }
@@ -1099,6 +1101,10 @@ unsigned getBitWidth(const llvm::Value *V) {
 /// Transfer for a single instruction: compute result interval from operands.
 Interval transferInstruction(const llvm::Instruction &I,
                              const IntervalState &state) {
+  if (auto scalar = machine_integer::transfer(
+          I, [&](const llvm::Value *v) { return getInterval(state, v); }))
+    return *scalar;
+
   if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(&I)) {
     if (const auto val = constantIntValue(C))
       return Interval::point(*val);
@@ -1106,212 +1112,6 @@ Interval transferInstruction(const llvm::Instruction &I,
   }
 
   switch (I.getOpcode()) {
-  case llvm::Instruction::Add: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    const bool nsw =
-        llvm::isa<llvm::OverflowingBinaryOperator>(&I) &&
-        llvm::cast<llvm::OverflowingBinaryOperator>(&I)->hasNoSignedWrap();
-    return restrictToValueRange(L.add(R), getBitWidth(&I), nsw);
-  }
-  case llvm::Instruction::Sub: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    const bool nsw =
-        llvm::isa<llvm::OverflowingBinaryOperator>(&I) &&
-        llvm::cast<llvm::OverflowingBinaryOperator>(&I)->hasNoSignedWrap();
-    return restrictToValueRange(L.subtract(R), getBitWidth(&I), nsw);
-  }
-  case llvm::Instruction::Mul: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    const bool nsw =
-        llvm::isa<llvm::OverflowingBinaryOperator>(&I) &&
-        llvm::cast<llvm::OverflowingBinaryOperator>(&I)->hasNoSignedWrap();
-    return restrictToValueRange(L.multiply(R), getBitWidth(&I), nsw);
-  }
-  case llvm::Instruction::SDiv: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    return restrictToValueRange(L.divide(R), getBitWidth(&I));
-  }
-  case llvm::Instruction::UDiv: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    unsigned w = getBitWidth(&I);
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    if (R.containsZero() || !L.lo || !L.hi || !R.lo || !R.hi ||
-        *L.lo < 0 || *R.lo < 0)
-      return restrictToValueRange(Interval::top(), w);
-    uint64_t u00 = static_cast<uint64_t>(*L.lo) / static_cast<uint64_t>(*R.hi);
-    uint64_t u10 = static_cast<uint64_t>(*L.hi) / static_cast<uint64_t>(*R.lo);
-    int64_t lo = static_cast<int64_t>(u00);
-    int64_t hi = static_cast<int64_t>(u10);
-    return restrictToValueRange(Interval{lo, hi, false}, w);
-  }
-  case llvm::Instruction::SRem: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    unsigned w = getBitWidth(&I);
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    if (R.containsZero() || !R.lo || !R.hi)
-      return restrictToValueRange(Interval::top(), w);
-    auto absU64 = [](int64_t v) -> uint64_t {
-      return v < 0 ? (uint64_t{0} - static_cast<uint64_t>(v))
-                   : static_cast<uint64_t>(v);
-    };
-    uint64_t maxAbs = std::max(absU64(*R.lo), absU64(*R.hi));
-    if (maxAbs == 0)
-      return restrictToValueRange(Interval::top(), w);
-    uint64_t bound = maxAbs - 1;
-    if (bound > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
-      return restrictToValueRange(Interval::top(), w);
-    int64_t b = static_cast<int64_t>(bound);
-    return restrictToValueRange(Interval{-b, b, false}, w);
-  }
-  case llvm::Instruction::URem: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    unsigned w = getBitWidth(&I);
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    if (!R.containsZero() && R.lo && R.hi && *R.lo > 0)
-      return restrictToValueRange(Interval{int64_t{0}, *R.hi - 1, false}, w);
-    return restrictToValueRange(Interval::top(), w);
-  }
-  case llvm::Instruction::Shl: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    unsigned w = getBitWidth(&I);
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    if (!L.lo || !L.hi || !R.lo || !R.hi || *R.lo < 0 || *R.hi > 63 ||
-        (w < 64 && static_cast<unsigned>(*R.hi) >= w))
-      return restrictToValueRange(Interval::top(), w);
-    if (L.isPoint() && R.isPoint()) {
-      uint64_t uv =
-          static_cast<uint64_t>(*L.lo) << static_cast<unsigned>(*R.lo);
-      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
-                                  w);
-    }
-    if (*R.hi == 63)
-      return restrictToValueRange(Interval::top(), w);
-    Interval scale{
-        static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(*R.lo)),
-        static_cast<int64_t>(uint64_t{1} << static_cast<unsigned>(*R.hi)),
-        false};
-    return restrictToValueRange(L.multiply(scale), w);
-  }
-  case llvm::Instruction::LShr: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    unsigned w = getBitWidth(&I);
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    if (!L.lo || !L.hi || !R.lo || !R.hi || *R.lo < 0 || *R.hi > 63 ||
-        (w < 64 && static_cast<unsigned>(*R.hi) >= w) || *L.lo < 0)
-      return restrictToValueRange(Interval::top(), w);
-    uint64_t uLo = static_cast<uint64_t>(*L.lo);
-    uint64_t uHi = static_cast<uint64_t>(*L.hi);
-    uint64_t rLo = uLo >> static_cast<unsigned>(*R.hi);
-    uint64_t rHi = uHi >> static_cast<unsigned>(*R.lo);
-    if (rLo > rHi)
-      std::swap(rLo, rHi);
-    return restrictToValueRange(
-        Interval{static_cast<int64_t>(rLo), static_cast<int64_t>(rHi), false},
-        w);
-  }
-  case llvm::Instruction::AShr: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    unsigned w = getBitWidth(&I);
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    if (!L.lo || !L.hi || !R.lo || !R.hi || *R.lo < 0 || *R.hi > 63 ||
-        (w < 64 && static_cast<unsigned>(*R.hi) >= w))
-      return restrictToValueRange(Interval::top(), w);
-    auto safeAShr = [](int64_t val, int64_t amt) -> int64_t {
-      unsigned s = static_cast<unsigned>(amt);
-      if (s == 0)
-        return val;
-      uint64_t uv = static_cast<uint64_t>(val) >> s;
-      if (val < 0)
-        uv |= (~uint64_t{0} << (64 - s));
-      return static_cast<int64_t>(uv);
-    };
-    int64_t shAmtLo = *R.lo, shAmtHi = *R.hi;
-    int64_t v00 = safeAShr(*L.lo, shAmtLo), v01 = safeAShr(*L.lo, shAmtHi);
-    int64_t v10 = safeAShr(*L.hi, shAmtLo), v11 = safeAShr(*L.hi, shAmtHi);
-    return restrictToValueRange(Interval{std::min({v00, v01, v10, v11}),
-                                         std::max({v00, v01, v10, v11}), false},
-                                w);
-  }
-  case llvm::Instruction::And: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    unsigned w = getBitWidth(&I);
-    if (w > 64)
-      return Interval::top();
-    if (L.isPoint() && R.isPoint()) {
-      uint64_t uv = static_cast<uint64_t>(*L.lo) & static_cast<uint64_t>(*R.lo);
-      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
-                                  w);
-    }
-    if (w == 1)
-      return Interval{0, 1, false};
-    std::optional<int64_t> upper;
-    if (L.lo && L.hi && *L.lo >= 0 && *L.hi >= 0)
-      upper = *L.hi;
-    if (R.lo && R.hi && *R.lo >= 0 && *R.hi >= 0)
-      upper = upper ? std::min(*upper, *R.hi) : *R.hi;
-    if (upper.has_value())
-      return restrictToValueRange(Interval{int64_t{0}, *upper, false}, w);
-    return restrictToValueRange(Interval::top(), w);
-  }
-  case llvm::Instruction::Or: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    unsigned w = getBitWidth(&I);
-    if (L.isPoint() && R.isPoint() && w <= 64) {
-      uint64_t uv = static_cast<uint64_t>(*L.lo) | static_cast<uint64_t>(*R.lo);
-      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
-                                  w);
-    }
-    return restrictToValueRange(Interval::top(), w);
-  }
-  case llvm::Instruction::Xor: {
-    auto L = getInterval(state, I.getOperand(0));
-    auto R = getInterval(state, I.getOperand(1));
-    if (L.isBottom() || R.isBottom())
-      return Interval::bottom();
-    unsigned w = getBitWidth(&I);
-    if (L.isPoint() && R.isPoint() && w <= 64) {
-      uint64_t uv = static_cast<uint64_t>(*L.lo) ^ static_cast<uint64_t>(*R.lo);
-      return restrictToValueRange(Interval::point(static_cast<int64_t>(uv)),
-                                  w);
-    }
-    return restrictToValueRange(Interval::top(), w);
-  }
-  case llvm::Instruction::Trunc: {
-    auto Op = getInterval(state, I.getOperand(0));
-    return restrictToValueRange(Op, getBitWidth(&I));
-  }
-  case llvm::Instruction::ZExt: {
-    auto Op = getInterval(state, I.getOperand(0));
-    unsigned wIn = getBitWidth(I.getOperand(0));
-    return restrictToUnsigned(Op, wIn);
-  }
-  case llvm::Instruction::SExt: {
-    auto Op = getInterval(state, I.getOperand(0));
-    unsigned wIn = getBitWidth(I.getOperand(0));
-    return restrictToSigned(Op, wIn);
-  }
   case llvm::Instruction::PtrToInt:
   case llvm::Instruction::IntToPtr:
   case llvm::Instruction::BitCast:
@@ -1508,8 +1308,7 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
                                   std::vector<RegionKey> &targetsOut) -> bool {
     if (!O)
       return false;
-    const PointerAbstractValue pv =
-        resolvePointerValue(out, ptr, O, &dl, &F);
+    const PointerAbstractValue pv = resolvePointerValue(out, ptr, O, &dl, &F);
     ResolvedAccess ra =
         O->resolveAccess(F, ctxInst, ptr, accessBytes, accessType);
     if (ra.kind == AccessResolutionKind::NullOnly || pv.isDefinitelyNull()) {
@@ -1593,8 +1392,9 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
         if (singleBase && constOff) {
           rk.offset = *pv.offset.lo;
           rk.size = accessBytes;
-          rk.isSummary =
-              rm && rm->isRecentInstance ? false : !O->isSingleLiveObjectRegion(rid);
+          rk.isSummary = rm && rm->isRecentInstance
+                             ? false
+                             : !O->isSingleLiveObjectRegion(rid);
         } else {
           rk.offset = -1;
           rk.size = 0;
@@ -1618,7 +1418,8 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
       if (idx >= CB.arg_size())
         return Interval::top();
       const llvm::Value *v = CB.getArgOperand(idx);
-      if (!v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > 64)
+      if (!v->getType()->isIntegerTy() ||
+          v->getType()->getIntegerBitWidth() > 64)
         return Interval::top();
       Interval iv = getInterval(out, v);
       if (!iv.isBottom() && iv.lo && *iv.lo >= 0)
@@ -1702,9 +1503,9 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
         const Interval allocIv = computeDynamicAllocBytes(CB, eff);
         const PointerObjectFacts pof = O->getPointerObjectFacts(F, &CB);
         const bool mayBeNull = pof.mayBeNull;
-        out.setPointer(&CB, PointerAbstractValue::singleton(
-                                effectiveRid, Interval::point(0), allocIv,
-                                mayBeNull));
+        out.setPointer(
+            &CB, PointerAbstractValue::singleton(
+                     effectiveRid, Interval::point(0), allocIv, mayBeNull));
       } else if (eff.returnsAliasToArg0 && CB.arg_size() >= 1) {
         PointerAbstractValue pv =
             resolvePointerValue(out, CB.getArgOperand(0), O, &dl, &F);
@@ -1738,7 +1539,8 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
       if (eff.returnIntMaxArgIdx >= 0 &&
           static_cast<unsigned>(eff.returnIntMaxArgIdx) < CB.arg_size()) {
         const Interval argIv = getInterval(
-            out, CB.getArgOperand(static_cast<unsigned>(eff.returnIntMaxArgIdx)));
+            out,
+            CB.getArgOperand(static_cast<unsigned>(eff.returnIntMaxArgIdx)));
         if (!argIv.isBottom() && argIv.lo && *argIv.lo >= 0 && argIv.hi) {
           retIv.hi = retIv.hi ? std::min(*retIv.hi, *argIv.hi) : argIv.hi;
         }
@@ -1755,6 +1557,10 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
     const llvm::Instruction &I = *it;
     if (&I == stopBefore || I.isTerminator())
       break;
+    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+      out.clearMemory();
+      out.clearRegionMemory();
+    }
     if (I.getType()->isVoidTy()) {
       if (O && llvm::isa<llvm::StoreInst>(&I)) {
         auto *SI = llvm::cast<llvm::StoreInst>(&I);
@@ -1827,8 +1633,8 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
               const Interval lenIv = getInterval(out, MSI->getLength());
               if (offIsZero && maxObjBytes && lenIv.lo &&
                   *lenIv.lo >= *maxObjBytes) {
-                const Interval byteIv = restrictToValueRange(
-                    getInterval(out, MSI->getValue()), 8);
+                const Interval byteIv =
+                    restrictToValueRange(getInterval(out, MSI->getValue()), 8);
                 if (byteIv.isPoint() && byteIv.lo && *byteIv.lo == 0) {
                   out.regionMemory().setSmashed(*smashRid, Interval::point(0),
                                                 0);
@@ -1901,9 +1707,9 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
             summaryId = ra.targets.front().regionId;
           }
           if (summaryId) {
-            const bool needRecency = !AI->isStaticAlloca() &&
-                                     (ra.targets.empty() ||
-                                      ra.targets.front().isSummary);
+            const bool needRecency =
+                !AI->isStaticAlloca() &&
+                (ra.targets.empty() || ra.targets.front().isSummary);
             if (needRecency) {
               const uint32_t recentId = O->getOrCreateRecentRegion(*summaryId);
               if (recentId != 0) {
@@ -1995,11 +1801,11 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
                       } else if (init->kind ==
                                      ConstantScalarInit::Kind::Integer &&
                                  init->intVal.getBitWidth() <= 64) {
-                        v = Interval::point(
-                            init->intVal.getBitWidth() == 1
-                                ? (init->intVal.isZero() ? int64_t{0}
-                                                         : int64_t{1})
-                                : init->intVal.getSExtValue());
+                        v = Interval::point(init->intVal.getBitWidth() == 1
+                                                ? (init->intVal.isZero()
+                                                       ? int64_t{0}
+                                                       : int64_t{1})
+                                                : init->intVal.getSExtValue());
                       }
                     }
                   }
@@ -2018,32 +1824,24 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
             }
           }
         }
-      } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
-        PointerAbstractValue basePtr = resolvePointerValue(
-            out, GEP->getPointerOperand(), O, &dl, &F);
+      } else if (const auto *GEP =
+                     llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+        PointerAbstractValue basePtr =
+            resolvePointerValue(out, GEP->getPointerOperand(), O, &dl, &F);
         const Interval delta = computeGepByteDelta(
             *llvm::cast<llvm::GEPOperator>(GEP), dl,
             [&](const llvm::Value *idx) { return getInterval(out, idx); });
         if (basePtr.isBottom() || delta.isBottom())
           return bottomState();
-        if (!basePtr.isDefinitelyNull()) {
-          basePtr.offset = basePtr.offset.add(delta);
-          if (!GEP->isInBounds() && !GEP->hasAllZeroIndices()) {
-            const bool strictlyInBounds =
-                basePtr.offset.lo && basePtr.offset.hi &&
-                basePtr.allocBytes.lo && *basePtr.offset.lo >= 0 &&
-                *basePtr.offset.hi < *basePtr.allocBytes.lo;
-            if (!strictlyInBounds)
-              basePtr.mayBeNull = true;
-          }
-        }
+        basePtr = addPointerOffset(basePtr, delta, GEP->isInBounds());
         out.setPointer(&I, basePtr);
         res = basePtr.isDefinitelyNull() ? Interval::point(0) : Interval::top();
       } else if (I.getType()->isPointerTy()) {
         PointerAbstractValue ptrRes = PointerAbstractValue::top();
         if (llvm::isa<llvm::BitCastInst>(&I)) {
           ptrRes = resolvePointerValue(out, I.getOperand(0), O, &dl, &F);
-        } else if (const auto *ASC = llvm::dyn_cast<llvm::AddrSpaceCastInst>(&I)) {
+        } else if (const auto *ASC =
+                       llvm::dyn_cast<llvm::AddrSpaceCastInst>(&I)) {
           if (ASC->getSrcAddressSpace() == 0 && ASC->getDestAddressSpace() == 0)
             ptrRes = resolvePointerValue(out, I.getOperand(0), O, &dl, &F);
         } else if (llvm::isa<llvm::IntToPtrInst>(&I)) {
@@ -2070,8 +1868,8 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
           PointerAbstractValue acc = PointerAbstractValue::bottom();
           for (unsigned pi = 0, pe = Phi->getNumIncomingValues(); pi < pe;
                ++pi) {
-            PointerAbstractValue pv = resolvePointerValue(
-                out, Phi->getIncomingValue(pi), O, &dl, &F);
+            PointerAbstractValue pv =
+                resolvePointerValue(out, Phi->getIncomingValue(pi), O, &dl, &F);
             acc = acc.isBottom() ? pv : acc.join(pv);
           }
           ptrRes = acc.isBottom() ? PointerAbstractValue::top() : acc;
@@ -2143,6 +1941,10 @@ IntervalDomain::applyBlockWiseHavoc(llvm::BasicBlock *bb,
     const llvm::Instruction &I = *it;
     if (&I == stopBefore || I.isTerminator())
       break;
+    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+      out.clearMemory();
+      out.clearRegionMemory();
+    }
     if (O) {
       if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
         const auto ts = dl.getTypeStoreSize(SI->getValueOperand()->getType());
@@ -2218,11 +2020,10 @@ IntervalState IntervalDomain::post(const Transition &t,
 
 IntervalState IntervalDomain::postCall(const Transition &t,
                                        const IntervalState &callerState) const {
-  const llvm::Module *M =
-      t.callee ? t.callee->getParent()
-               : (t.source && t.source->getParent()
-                      ? t.source->getParent()->getParent()
-                      : nullptr);
+  const llvm::Module *M = t.callee ? t.callee->getParent()
+                                   : (t.source && t.source->getParent()
+                                          ? t.source->getParent()->getParent()
+                                          : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   return projectCallState(t, callerState, O, dl);
@@ -2232,11 +2033,10 @@ IntervalState
 IntervalDomain::postReturn(const Transition &t,
                            const IntervalState &callerState,
                            const IntervalState &calleeSummary) const {
-  const llvm::Module *M =
-      t.callee ? t.callee->getParent()
-               : (t.source && t.source->getParent()
-                      ? t.source->getParent()->getParent()
-                      : nullptr);
+  const llvm::Module *M = t.callee ? t.callee->getParent()
+                                   : (t.source && t.source->getParent()
+                                          ? t.source->getParent()->getParent()
+                                          : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   return mergeReturnState(t, callerState, calleeSummary, O, dl);
@@ -2258,9 +2058,9 @@ const llvm::Module *getModuleForValue(const llvm::Value *V) {
   return nullptr;
 }
 
-std::string formatIntervalValueName(
-    const llvm::Value *V, const llvm::Module *&cachedModule,
-    std::unique_ptr<llvm::ModuleSlotTracker> &mst) {
+std::string
+formatIntervalValueName(const llvm::Value *V, const llvm::Module *&cachedModule,
+                        std::unique_ptr<llvm::ModuleSlotTracker> &mst) {
   if (!V)
     return "<null>";
   std::string name = V->getName().str();

@@ -1487,7 +1487,8 @@ TEST(SifaDagInterpreter, OctagonMatrixConnectedComponentPackingClosure) {
   // Transitive self/binary checks within {0,1} and {3,4}: v4 - v3 <= 2 and v3 - v4 <= -1 => v3 - v3 >= 0, v4 - v4 >= 0
   EXPECT_EQ(closed.get(2 * 3, 2 * 4), std::optional<int64_t>(2));
   EXPECT_EQ(closed.get(2 * 4, 2 * 3), std::optional<int64_t>(-1));
-  EXPECT_EQ(closed.get(2 * 0, 2 * 2), std::nullopt);
+  // Strong closure combines unary bounds across graph components.
+  EXPECT_EQ(closed.get(2 * 0, 2 * 2), std::optional<int64_t>(12));
 }
 
 } // namespace

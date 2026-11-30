@@ -2539,7 +2539,8 @@ TEST(SifaPropertyChecker, CongruenceImpossibleBranchAndReducedProduct) {
 
   // Reduced products additionally prune `%even in [1, 1]` as impossible (unreachable == 2!).
   for (const char *dom :
-       {"IntervalCongruence", "WrappedCongruence", "OctagonCongruence"}) {
+       {"IntervalCongruence", "WrappedCongruence", "OctagonCongruence",
+        "GaugeCongruence"}) {
     SifaPropertyOptions opt;
     opt.abstractDomain = dom;
     PropertyCheckReport rep =

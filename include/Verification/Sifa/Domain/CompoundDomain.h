@@ -39,9 +39,17 @@ public:
   }
 
   bool leq(const State &a, const State &b) const override {
+    if (isBottom(a))
+      return true;
+    if (isBottom(b))
+      return false;
     return d1_.leq(a.first, b.first) && d2_.leq(a.second, b.second);
   }
   State join(const State &a, const State &b) const override {
+    if (isBottom(a))
+      return b;
+    if (isBottom(b))
+      return a;
     return {d1_.join(a.first, b.first), d2_.join(a.second, b.second)};
   }
   State widen(const State &prev, const State &next) const override {
@@ -69,6 +77,8 @@ public:
     return d1_.supportsSplitBlockTransfer() && d2_.supportsSplitBlockTransfer();
   }
   State meet(const State &a, const State &b) const override {
+    if (isBottom(a) || isBottom(b))
+      return bottom();
     return {d1_.meet(a.first, b.first), d2_.meet(a.second, b.second)};
   }
   bool supportsMeet() const override {
@@ -110,4 +120,3 @@ private:
 
 } // namespace sifa
 } // namespace lotus
-
