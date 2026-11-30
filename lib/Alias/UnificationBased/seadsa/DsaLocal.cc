@@ -61,8 +61,6 @@ static llvm::cl::opt<bool> AssumeExternalFunctonsAllocators(
 
 namespace {
 /**
-   adapted from SeaHorn
-
    Keeps track of pair of basic blocks and reports a saved pair as blocked
 **/
 class BlockedEdges {

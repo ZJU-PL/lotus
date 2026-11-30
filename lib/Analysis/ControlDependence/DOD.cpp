@@ -1,8 +1,5 @@
 //===- DOD.cpp - Decisive-order dependence algorithms --------------------===//
 //
-// Adapted from dg's generic DOD algorithms (MIT license).
-// The implementation uses a small Lotus-owned graph and standard containers.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Analysis/ControlDependence/DOD.h"

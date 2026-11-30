@@ -1,13 +1,3 @@
-/**
- * @file DIBasedTypeHierarchySerializationTest.cpp
- * @brief Unit tests for DIBasedTypeHierarchy serialization/deserialization
- *
- * This file contains comprehensive tests for the serialization and
- * deserialization of DIBasedTypeHierarchy, ensuring that type hierarchy
- * information can be correctly saved to JSON and restored without loss of
- * information. Tests are migrated from PhasarLLVM TypeHierarchy tests.
- */
-
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/Error.h"

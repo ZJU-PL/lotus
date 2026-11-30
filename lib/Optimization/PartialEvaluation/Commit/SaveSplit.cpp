@@ -282,7 +282,7 @@ void InlineAttempt::inheritCommitFunctionCall(bool onlyAdd) {
 // Return a rough estimate of the number of residual instructions that will
 // result from this context and its children. Notionally this could split the
 // residual code other than at source program function boundaries, hence the
-// name, but in practice at present splits always align with source program
+// name, but in practice at present splits always  source program
 // functions, for which see InlineAttempt::findSaveSplits.
 uint64_t IntegrationAttempt::findSaveSplits() {
 

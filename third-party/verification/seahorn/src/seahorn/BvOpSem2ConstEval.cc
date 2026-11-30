@@ -7,7 +7,6 @@ using namespace llvm;
 namespace seahorn {
 namespace details {
 
-/// Adapted from llvm::ExecutionEngine::getConstantValue
 Optional<GenericValue> ConstantExprEvaluator::evaluate(const Constant *C) {
   // If its undefined, return the garbage.
   if (isa<UndefValue>(C)) {

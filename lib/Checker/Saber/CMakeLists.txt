@@ -1,5 +1,4 @@
 # Saber Checker Library
-# Migrated from SVF's SABER engine to Lotus
 
 set(Saber_SOURCES
   SaberSVFGBuilder.cpp

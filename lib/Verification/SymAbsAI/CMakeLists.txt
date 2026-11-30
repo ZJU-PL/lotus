@@ -1,6 +1,5 @@
 # SymAbsAI: Static Program Analysis Toolkit Using Symbolic Abstraction + Abstract Interpretation
-# Integrated into Lotus framework
-#
+
 # This is a PROGRAM-LEVEL analysis framework for LLVM IR with abstract interpretation.
 # It provides fixpoint engines, abstract domains, and LLVM pass integration.
 #

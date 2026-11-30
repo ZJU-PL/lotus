@@ -455,10 +455,7 @@ public:
   /// Decides whether a store through a pointer with address set @p targets may
   /// *replace* the pointed-to object rather than be joined into it.
   ///
-  /// Ports the guard from SVF's `AbstractInterpretation::isStrongUpdate`
-  /// (`svf/lib/AE/Svfexe/AbstractStateManager.cpp`): only a singleton,
-  /// non-summary object may be strongly updated. Heap objects, objects whose
-  /// fields were merged by a variant GEP, and oversized aggregates are all
+  /// Only a singleton, non-summary object may be strongly updated. Heap objects, objects whose fields were merged by a variant GEP, and oversized aggregates are all
   /// summaries and must be joined. The checks that need call-graph and type
   /// information (recursive-function locals, array bases) live in
   /// `AbstractInterpretation::isStrongUpdateForStore`.

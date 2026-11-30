@@ -1,6 +1,5 @@
 /**
    Memory related functions from Bv2OpSem.
-   Adapted from llvm::ExecutionEngine
  */
 
 #include "BvOpSem2Context.hh"

@@ -1,6 +1,3 @@
-// Adapted from PhASAR (88366fc69). Copyright (c) 2018, 2020 Philipp
-// Schubert, Fabian Schiebel and others. MIT; see
-// third-party/phasar/LICENSE.txt.
 #include "Dataflow/IFDS/Analyses/TypeStateDescriptions.h"
 
 #include <stdexcept>

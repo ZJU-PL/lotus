@@ -1,9 +1,3 @@
-// Regression scenarios adapted from PhASAR 88366fc69, including
-// typestate_analysis_fileio/typestate_{01,02,05,06}.c and the OpenSSL
-// protocol tests. Copyright (c) 2020 Philipp Schubert and others.
-// MIT; see third-party/phasar/LICENSE.txt. Fixtures use LLVM 14 typed pointers
-// and declarations only, so tests do not require libc or OpenSSL development
-// files.
 #include "Dataflow/IFDS/Analyses/IDEConstantPropagation.h"
 #include "Dataflow/IFDS/Analyses/IFDSTaintAnalysis.h"
 #include "Dataflow/IFDS/Analyses/TypeStateDescriptions.h"

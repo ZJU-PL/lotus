@@ -1,6 +1,3 @@
-// Adapted from PhASAR's DFIExplodedSupergraph (88366fc69).
-// Copyright (c) 2026 Fabian Schiebel and others. MIT; see
-// third-party/phasar/LICENSE.txt.
 #include "Dataflow/IFDS/Solver/DFI/DFIExplodedSupergraph.h"
 
 #include <algorithm>

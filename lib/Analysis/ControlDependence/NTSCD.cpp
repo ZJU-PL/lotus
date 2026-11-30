@@ -1,7 +1,5 @@
 //===- NTSCD.cpp - Non-termination-sensitive control dependence ----------===//
 //
-// Adapted from dg's generic NTSCD algorithms (MIT license).
-//
 //===----------------------------------------------------------------------===//
 
 #include "Analysis/ControlDependence/NTSCD.h"

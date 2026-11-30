@@ -1,6 +1,3 @@
-// Adapted from PhASAR's DFIExplodedSupergraph (88366fc69).
-// Copyright (c) 2026 Fabian Schiebel and others. MIT; see
-// third-party/phasar/LICENSE.txt.
 #pragma once
 
 #include "Utils/Algorithms/Graph/IntervalReachability.h"

@@ -38,10 +38,6 @@ enum class ContradictionKind {
 // Forward declaration
 class CallState;
 
-/**
- * Contradiction information for summary application.
- * Enhanced to align with Infer's contradiction types.
- */
 struct Contradiction {
   ContradictionKind kind;
 

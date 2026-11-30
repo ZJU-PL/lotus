@@ -1,7 +1,6 @@
 /**
  * \file ExpandAssume.h
  * \brief Pass for expanding assume intrinsics into explicit control flow
- * \author Adapted from pagai for Lotus framework
  */
 #pragma once
 

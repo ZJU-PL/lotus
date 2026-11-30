@@ -174,9 +174,6 @@ inline expr::mpz_class toMpz(const Value *v) {
   return mpz_class();
 }
 
-/** Adapted from
-    https://llvm.org/svn/llvm-project/polly/branches/release_34/lib/Support/GICHelper.cpp
-*/
 inline APInt toAPInt(const expr::mpz_class &v) {
   uint64_t *p = nullptr;
   size_t sz;

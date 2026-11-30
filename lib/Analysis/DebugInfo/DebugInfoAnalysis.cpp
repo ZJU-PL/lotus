@@ -190,7 +190,7 @@ static const DIFile *getDIFileFromIR(const Value *V) {
 }
 
 //===----------------------------------------------------------------------===//
-// Source File Handling (adapted from prior implementation)
+// Source File Handling
 //===----------------------------------------------------------------------===//
 
 bool DebugInfoAnalysis::loadSourceFile(const std::string &filepath) {

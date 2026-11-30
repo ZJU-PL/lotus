@@ -1,10 +1,3 @@
-/*
- * Prototype IDE Analysis (ported from Phasar IDEProtoAnalysis)
- *
- * This client is intentionally minimal and mainly serves as a reference
- * implementation for the IDEProblem interface.
- */
-
 #pragma once
 
 #include "Dataflow/IFDS/Core/IFDSFramework.h"

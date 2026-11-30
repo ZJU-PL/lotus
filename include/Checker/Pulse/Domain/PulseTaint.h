@@ -98,10 +98,6 @@ struct TaintValueTuple {
   ~TaintValueTuple() = default;
 };
 
-/**
- * Taint item: represents a specific instance of taint on a value
- * Enhanced to align with Infer's TaintItem structure
- */
 struct TaintItem {
   std::vector<TaintKind> kinds; // Multiple kinds can apply
   TaintValueTuple value_tuple;  // Structured representation
@@ -238,10 +234,6 @@ public:
   }
 };
 
-/**
- * Taint operations: high-level taint analysis logic
- * Enhanced to use TaintConfig and align with Infer's PulseTaintOperations
- */
 class TaintOperations {
 private:
   static unsigned global_timestamp_; // Global timestamp counter

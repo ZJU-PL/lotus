@@ -1,10 +1,6 @@
 extern void __ikos_assert(int);
 extern int __ikos_nondet_int(void);
 
-/*
- * Adapted from ex20 from NECLA Static Analysis Benchmarks
- */
-
 int main() {
   int k = __ikos_nondet_int();
   int flag = __ikos_nondet_int();

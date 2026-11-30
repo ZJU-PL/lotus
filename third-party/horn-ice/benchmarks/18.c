@@ -2,9 +2,6 @@
 
 int __VERIFIER_nondet_int();
 
-/*
- * Adapted from ex17.c in NECLA test suite
- */
 
 int main () {
 

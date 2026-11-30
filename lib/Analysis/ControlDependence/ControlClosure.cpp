@@ -1,7 +1,5 @@
 //===- ControlClosure.cpp - Strong control closure ------------------------===//
 //
-// Adapted from dg's strong-control-closure algorithm (MIT license).
-//
 //===----------------------------------------------------------------------===//
 
 #include "Analysis/ControlDependence/ControlClosure.h"

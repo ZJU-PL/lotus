@@ -1,7 +1,3 @@
-/*
- * Adapted from ex20 from NECLA Static Analysis Benchmarks
- */
-
 #include "seahorn/seahorn.h"
 
 int __VERIFIER_nondet_int();

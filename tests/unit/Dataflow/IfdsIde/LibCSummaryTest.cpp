@@ -1,5 +1,3 @@
-// Models adapted from PhASAR 88366fc69, lib/Utils/LibCSummary.cpp.
-// Copyright (c) PhASAR contributors. MIT: third-party/phasar/LICENSE.txt.
 #include "Dataflow/IFDS/Analyses/IFDSTaintAnalysis.h"
 #include "TestUtils/LLVMHelpers.h"
 

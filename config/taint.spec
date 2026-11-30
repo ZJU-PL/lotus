@@ -260,8 +260,6 @@ PIPE std::unordered_map::at Ret V Arg0 V
 # SANITIZE strncat Arg0 D
 # SANITIZE snprintf Arg0 D
 
-# Additional dependencies adapted from PhASAR 88366fc69, LibCSummary.cpp.
-# Copyright (c) PhASAR contributors. MIT: third-party/phasar/LICENSE.txt.
 # Scalar math uses value dependencies. String conversions read input data;
 # endptr receives an input pointer, not a copy of the input string.
 # Deliberately excludes unreviewed varargs, callbacks and output structures.
