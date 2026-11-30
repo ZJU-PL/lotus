@@ -83,6 +83,11 @@ public:
   Congruence preimageMultiply(const Integer &factor) const;
   Congruence divide(const Congruence &other) const;
   Congruence ashr(const Congruence &other) const;
+  Congruence logicalShiftRight(unsigned amount, unsigned width) const;
+  Congruence shift(unsigned opcode, const Congruence &amount, unsigned width,
+                   bool noSignedWrap = false) const;
+  Congruence unsignedDivide(const Congruence &other, unsigned width) const;
+  Congruence unsignedRemainder(const Congruence &other, unsigned width) const;
   Congruence remainder(const Congruence &other) const;
   Congruence bitwise(unsigned opcode, const Congruence &other,
                      unsigned width) const;
@@ -122,6 +127,9 @@ struct CongruenceRegionOps {
   }
   static Congruence widen(const Congruence &a, const Congruence &b) {
     return a.widen(b);
+  }
+  static Congruence meet(const Congruence &a, const Congruence &b) {
+    return a.meet(b);
   }
   static bool leq(const Congruence &a, const Congruence &b) { return a.leq(b); }
   static bool equals(const Congruence &a, const Congruence &b) {
@@ -264,7 +272,14 @@ public:
   queryPointerAlignment(const State &state, const llvm::Value *v,
                         const HeapRegionOracle *oracle = nullptr);
   static Interval queryInterval(const State &state, const llvm::Value *v) {
-    return queryCongruence(state, v).toInterval();
+    const auto value = queryCongruence(state, v);
+    if (v && v->getType()->isIntegerTy()) {
+      const unsigned width = v->getType()->getIntegerBitWidth();
+      if (width > 64)
+        return value.isBottom() ? Interval::bottom() : Interval::top();
+      return value.refineInterval(machine_integer::range(width));
+    }
+    return value.toInterval();
   }
   static PointerAbstractValue
   queryPointer(const State &state, const llvm::Value *v,

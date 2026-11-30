@@ -112,14 +112,27 @@ forgetting, projection, parallel renaming, and constraint export. Renaming must
 be injective and preserve integer types; invalid requests throw
 ``std::invalid_argument``. Forgetting and projection preserve memory state.
 Octagon renaming and projection retain relations among the surviving variables.
-Assignment in the generic adapter is an interval abstraction of the expression;
-LLVM transfer retains additional domain-specific relations.
+Backward unit-affine assignment substitutes through the closed octagon matrix,
+including memory nodes and self assignments. Constant assignments refine the
+post-state before projection, so relations to unchanged variables survive.
+Assignment dispatches to the existing domain's representation: octagons retain
+non-wrapping unit-affine relations (including self assignments), congruences
+retain modular coefficients, gauges retain safe counter expressions, and wrapped
+intervals retain circular ranges. Coefficients are normalized modulo the result
+width before evaluation. General expressions still use a sound abstraction when
+the chosen domain cannot represent their relations.
 
-``LinearConstraints.h`` provides bounded iterative propagation with exact
-coefficient arithmetic. LLVM affine expressions are expanded only when signed
+``LinearConstraints.h`` provides dependency-driven propagation with exact
+coefficient arithmetic and a bounded number of constraint visits. Local interval
+refinement schedules only dependent constraints; relational refiners also watch
+indirect changes. Disequalities can exclude interval endpoints. LLVM affine expressions are expanded only when signed
 overflow is excluded by flags or established operand bounds. Modular expressions
-are not treated as ordinary mathematical equalities. Backward assignment also
-requires a non-wrapping expression; otherwise it retains a conservative result.
+are not treated as ordinary mathematical equalities. Backward assignment uses
+modular congruence preimages, circular range inversion for unit-affine operations,
+and endpoint refinement for constant outputs and truncating assignments. A
+uniform wrap by one fixed multiple of the modulus is treated as an affine map.
+General constraints use mathematical propagation only after establishing that
+one affine interpretation applies throughout the current input range.
 
 Regex and WTO loop iteration share ``LoopFixpointOptions``. Widening delay,
 thresholds, and bounded narrowing are supported. The default ascending resource
@@ -176,3 +189,53 @@ pairs for join/meet/widening containment, and nullable pointer lattice checks.
 It also tests memory-write invalidation through the property checker, alignment,
 target index widths, and coefficient-growth bounds. Run these focused checks
 with ``--gtest_filter='SifaDomain*.*'`` on ``verification_tests``.
+
+Existing-domain parity work
+---------------------------
+
+Mathematical interval primitives preserve single-sided and infinite bounds and
+round unrepresentable finite bounds outward; machine wrapping remains the job
+of the typed transfer layer. Congruence operators preserve algebraic identities,
+join the finite set of defined shift counts, and distinguish signed from
+unsigned division and remainder. Wrapped value operations and LLVM instruction
+transfer share their arithmetic implementation, including explicit identities
+where a generic range operation would lose precision.
+
+``SifaExistingDomainParityTest.cpp`` checks these operations against concrete
+values, tests dependency-driven propagation, and verifies relation-preserving
+assignment and modular backward assignment. Wrapped comparison refinement
+propagates through affine chains, two-operand addition/subtraction, and
+extension/truncation casts using a bounded worklist.
+Boolean conjunctions are revisited when another conjunct enables refinement.
+Origin relations participate in inclusion checks and are invalidated when their
+operands are redefined; static LLVM expression expansion requires a still-valid
+producer definition. Potentially poisonous no-wrap definitions are not used as
+unconditional forward relations for unrelated input guards. Circular narrowing
+never enlarges the previous arc when an intersection is disconnected.
+
+Eq, ExplicitValue, and NonZero provide state intersection, narrowing, copying,
+projection, forgetting, and simultaneous injective renaming. Intersections retain
+overlapping memory constraints and every access-width summary without applying
+the forward-store eviction budget. Typed memory summaries describe naturally
+aligned elements relative to the region base; unknown offsets retain their known
+access width, and unaligned writes invalidate incompatible summaries. Function
+return restoration copies caller-private constraints without replaying stores.
+
+Reduced numerical/congruence products use a bounded worklist for scalars, exact
+cells, and typed summaries, including affine Gauge memory and Octagon DBM cells.
+``reduceWithStatus`` distinguishes a fixed point, bottom, and budget exhaustion.
+Component widenings remain unreduced. Gauge call summaries preserve pointer and
+affine return facts while separating counter interpretations across invocations;
+narrowing refines the previous section using next-state projections.
+
+Closed Octagon states use quadratic incremental closure for individual bound
+updates, with differential tests against full closure. Extreme arithmetic bounds
+fall back to full closure. Unary-bound encoding retains representable sides
+independently, including ``INT64_MIN`` constraints.
+
+These changes do not establish complete IKOS/CLAM parity. Gauge still lacks
+general section alignment and richer symbolic-memory widening. Octagon storage
+is dense; int64 bound storage and overflow-skipping full closure still lose
+precision at extreme coefficients. Worklist reduction exchanges supported
+projections rather than arbitrary relational constraints, and typed memory
+summaries do not reconstruct values across different access widths.

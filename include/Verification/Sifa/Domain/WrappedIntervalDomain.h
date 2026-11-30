@@ -27,6 +27,7 @@
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace llvm {
@@ -172,6 +173,12 @@ public:
                       const std::vector<int64_t> &thresholds) const;
   WrappedInterval narrow(const WrappedInterval &next) const;
 
+  llvm::ConstantRange toConstantRange() const;
+
+  /// Common value transfer used by both the public arithmetic API and LLVM
+  /// instruction transfer. Empty sets represent no defined scalar result.
+  WrappedInterval binary(unsigned opcode, const WrappedInterval &other,
+                         unsigned noWrapFlags = 0) const;
   WrappedInterval add(const WrappedInterval &other) const;
   WrappedInterval sub(const WrappedInterval &other) const;
   WrappedInterval negate() const;
@@ -254,9 +261,21 @@ class WrappedIntervalState {
 public:
   struct AffineOrigin {
     const llvm::Value *base = nullptr;
-    int64_t delta = 0; // this == base + delta
+    enum class Kind { Affine, ZExt, SExt, Trunc, Add, Sub, Definition };
+    int64_t delta = 0; // this == sign*base + delta (modulo the result width)
+    int sign = 1;
+    Kind kind = Kind::Affine;
+    const llvm::Value *other = nullptr;
+    bool fromInstruction = false;
+    bool sameRelation(const AffineOrigin &o) const {
+      return base == o.base && delta == o.delta && sign == o.sign &&
+             kind == o.kind && other == o.other;
+    }
+    bool implies(const AffineOrigin &o) const {
+      return sameRelation(o) && (!o.fromInstruction || fromInstruction);
+    }
     bool operator==(const AffineOrigin &o) const {
-      return base == o.base && delta == o.delta;
+      return sameRelation(o) && fromInstruction == o.fromInstruction;
     }
   };
 
@@ -300,11 +319,54 @@ public:
       return std::nullopt;
     return it->second;
   }
-  void setOrigin(const llvm::Value *v, AffineOrigin o) {
-    if (v && o.base && o.base != v)
-      origins_[v] = o;
+  void setOrigin(const llvm::Value *v, AffineOrigin origin) {
+    clearOrigin(v);
+    if (!v || !origin.base || origin.base == v ||
+        llvm::isa<llvm::Constant>(origin.base) ||
+        !v->getType()->isIntegerTy() ||
+        !origin.base->getType()->isIntegerTy() ||
+        v->getType()->getIntegerBitWidth() > 64 ||
+        origin.base->getType()->getIntegerBitWidth() > 64 ||
+        (origin.sign != 1 && origin.sign != -1))
+      return;
+    if (origin.other &&
+        (origin.other == v || !origin.other->getType()->isIntegerTy() ||
+         origin.other->getType()->getIntegerBitWidth() > 64))
+      return;
+    origins_[v] = origin;
+    originUsers_[origin.base].insert(v);
+    if (origin.other)
+      originUsers_[origin.other].insert(v);
   }
-  void clearOrigin(const llvm::Value *v) { origins_.erase(v); }
+  void clearOrigin(const llvm::Value *v) {
+    auto found = origins_.find(v);
+    if (found == origins_.end())
+      return;
+    for (const auto *source : {found->second.base, found->second.other}) {
+      auto users = originUsers_.find(source);
+      if (users != originUsers_.end()) {
+        users->second.erase(v);
+        if (users->second.empty())
+          originUsers_.erase(users);
+      }
+    }
+    origins_.erase(found);
+  }
+  void forgetOriginRelations(const llvm::Value *v) {
+    auto users = originUsers_.find(v);
+    if (users != originUsers_.end()) {
+      const auto dependents = users->second;
+      for (auto *dependent : dependents)
+        clearOrigin(dependent);
+    }
+    clearOrigin(v);
+  }
+  const std::unordered_set<const llvm::Value *> &
+  originUsers(const llvm::Value *v) const {
+    static const std::unordered_set<const llvm::Value *> empty;
+    auto found = originUsers_.find(v);
+    return found == originUsers_.end() ? empty : found->second;
+  }
   const std::unordered_map<const llvm::Value *, AffineOrigin> &origins() const {
     return origins_;
   }
@@ -356,6 +418,9 @@ private:
   bool isBottom_ = false;
   std::unordered_map<const llvm::Value *, WrappedInterval> values_;
   std::unordered_map<const llvm::Value *, AffineOrigin> origins_;
+  std::unordered_map<const llvm::Value *,
+                     std::unordered_set<const llvm::Value *>>
+      originUsers_;
   RegionMap regionMemory_;
   std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
   PointerRegionMap pointerRegionMemory_;

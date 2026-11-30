@@ -86,6 +86,21 @@ struct WorkingOctagon {
       isBottom = true;
   }
 
+  /// Preserve closure when adding an individual constraint to a closed state.
+  /// An open matrix may contain a batch of assignments or imported relations;
+  /// keep accumulating those until its next query requests full closure.
+  void tightenConstraint(std::size_t row, std::size_t col, int64_t bound) {
+    if (isBottom)
+      return;
+    if (isClosed) {
+      matrix.tightenAndClose(row, col, bound);
+      isBottom = matrix.hasNegativeSelfLoop();
+      return;
+    }
+    matrix.setMin(row, col, bound);
+    matrix.setMin(col ^ 1, row ^ 1, bound);
+  }
+
   OctagonState toState(bool closeAndCheck = true) && {
     if (isBottom)
       return OctagonState(true);
@@ -216,24 +231,40 @@ Interval intervalForWorkingRegion(WorkingOctagon &w, const RegionKey &k) {
   return res.isTop() ? octIv : (octIv.isTop() ? res : res.intersect(octIv));
 }
 
+/// Encode an upper DBM bound without wrapping or strengthening it. A bound
+/// below INT64_MIN can be weakened to INT64_MIN; one above INT64_MAX has no
+/// finite outward representation. Unary doubling needs the wide intermediate
+/// even when its final signed bound (notably -2 * 2^62) is representable.
+std::optional<int64_t> outwardOctagonBound(__int128 bound) {
+  if (bound > std::numeric_limits<int64_t>::max())
+    return std::nullopt;
+  return bound < std::numeric_limits<int64_t>::min()
+             ? std::numeric_limits<int64_t>::min()
+             : static_cast<int64_t>(bound);
+}
+
 void setIndexConstant(WorkingOctagon &w, std::size_t r, int64_t c) {
+  if (w.isBottom)
+    return;
   if (!w.isClosed && w.matrix.hasAnyNegativeEntry()) {
     w.ensureClosed();
     if (w.isBottom)
       return;
   }
+  // Forgetting a variable preserves closure among the remaining variables.
+  // The unconstrained replacement has implicit diagonal zeros, which the
+  // incremental primitive accepts without a preliminary full closure.
   w.matrix.relaxVarInPlace(r);
-  w.isClosed = false;
-  int64_t twoC, negTwoC;
-  if (__builtin_mul_overflow(c, int64_t{2}, &twoC) ||
-      __builtin_sub_overflow(int64_t{0}, twoC, &negTwoC))
-    return;
-  w.matrix.set(2 * r + 1, 2 * r, twoC);
-  w.matrix.set(2 * r, 2 * r + 1, negTwoC);
+  if (auto upper = outwardOctagonBound(2 * static_cast<__int128>(c)))
+    w.tightenConstraint(2 * r + 1, 2 * r, *upper);
+  if (auto lower = outwardOctagonBound(-2 * static_cast<__int128>(c)))
+    w.tightenConstraint(2 * r, 2 * r + 1, *lower);
 }
 
 void setIndexInterval(WorkingOctagon &w, std::size_t r,
                       const Interval &interval) {
+  if (w.isBottom)
+    return;
   if (interval.isBottom()) {
     w.isBottom = true;
     return;
@@ -248,20 +279,16 @@ void setIndexInterval(WorkingOctagon &w, std::size_t r,
       return;
   }
   w.matrix.relaxVarInPlace(r);
-  w.isClosed = false;
   if (interval.isTop())
     return;
-  if (interval.hi) {
-    int64_t twoHi;
-    if (!__builtin_mul_overflow(*interval.hi, int64_t{2}, &twoHi))
-      w.matrix.set(2 * r + 1, 2 * r, twoHi);
-  }
-  if (interval.lo) {
-    int64_t twoLo, negTwoLo;
-    if (!__builtin_mul_overflow(*interval.lo, int64_t{2}, &twoLo) &&
-        !__builtin_sub_overflow(int64_t{0}, twoLo, &negTwoLo))
-      w.matrix.set(2 * r, 2 * r + 1, negTwoLo);
-  }
+  if (interval.hi)
+    if (auto upper =
+            outwardOctagonBound(2 * static_cast<__int128>(*interval.hi)))
+      w.tightenConstraint(2 * r + 1, 2 * r, *upper);
+  if (interval.lo)
+    if (auto lower =
+            outwardOctagonBound(-2 * static_cast<__int128>(*interval.lo)))
+      w.tightenConstraint(2 * r, 2 * r + 1, *lower);
 }
 
 void tightenIndexInterval(WorkingOctagon &w, std::size_t r,
@@ -272,21 +299,14 @@ void tightenIndexInterval(WorkingOctagon &w, std::size_t r,
   }
   if (interval.isTop() || w.isBottom)
     return;
-  if (interval.hi) {
-    int64_t twoHi;
-    if (!__builtin_mul_overflow(*interval.hi, int64_t{2}, &twoHi)) {
-      w.matrix.setMin(2 * r + 1, 2 * r, twoHi);
-      w.isClosed = false;
-    }
-  }
-  if (interval.lo) {
-    int64_t twoLo, negTwoLo;
-    if (!__builtin_mul_overflow(*interval.lo, int64_t{2}, &twoLo) &&
-        !__builtin_sub_overflow(int64_t{0}, twoLo, &negTwoLo)) {
-      w.matrix.setMin(2 * r, 2 * r + 1, negTwoLo);
-      w.isClosed = false;
-    }
-  }
+  if (interval.hi)
+    if (auto upper =
+            outwardOctagonBound(2 * static_cast<__int128>(*interval.hi)))
+      w.tightenConstraint(2 * r + 1, 2 * r, *upper);
+  if (interval.lo)
+    if (auto lower =
+            outwardOctagonBound(-2 * static_cast<__int128>(*interval.lo)))
+      w.tightenConstraint(2 * r, 2 * r + 1, *lower);
 }
 
 void relaxOverlappingRegionVars(WorkingOctagon &w, const RegionKey &k,
@@ -421,6 +441,11 @@ void setDifferenceMin(OctagonMatrix &m, std::size_t lhsIdx, std::size_t rhsIdx,
   m.setMin(2 * lhsIdx + 1, 2 * rhsIdx + 1, bound);
 }
 
+void tightenDifference(WorkingOctagon &w, std::size_t lhsIdx,
+                       std::size_t rhsIdx, int64_t bound) {
+  w.tightenConstraint(2 * rhsIdx, 2 * lhsIdx, bound);
+}
+
 void havocWorkingVar(WorkingOctagon &w, const llvm::Value *v) {
   if (!v)
     return;
@@ -526,22 +551,7 @@ void tightenWorkingInterval(WorkingOctagon &w, const llvm::Value *value,
   auto ri = ensureVar(w, value);
   if (!ri)
     return;
-  std::size_t r = *ri;
-  if (interval.hi) {
-    int64_t twoHi;
-    if (!__builtin_mul_overflow(*interval.hi, int64_t{2}, &twoHi)) {
-      w.matrix.setMin(2 * r + 1, 2 * r, twoHi);
-      w.isClosed = false;
-    }
-  }
-  if (interval.lo) {
-    int64_t twoLo, negTwoLo;
-    if (!__builtin_mul_overflow(*interval.lo, int64_t{2}, &twoLo) &&
-        !__builtin_sub_overflow(int64_t{0}, twoLo, &negTwoLo)) {
-      w.matrix.setMin(2 * r, 2 * r + 1, negTwoLo);
-      w.isClosed = false;
-    }
-  }
+  tightenIndexInterval(w, *ri, interval);
 }
 
 /// Get constant from \p V if ConstantInt (fits in 64 bits) or nullptr
@@ -1128,8 +1138,7 @@ void addDifferenceConstraintInto(WorkingOctagon &w, const llvm::Value *lhs,
   auto rhsIndex = ensureVar(w, rhs);
   if (!lhsIndex || !rhsIndex)
     return;
-  setDifferenceMin(w.matrix, *lhsIndex, *rhsIndex, bound);
-  w.isClosed = false;
+  tightenDifference(w, *lhsIndex, *rhsIndex, bound);
 }
 
 void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
@@ -1211,9 +1220,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
         if (rOff && !off.isTop())
           tightenIndexInterval(w, *rOff, off);
         if (lOff && rOff) {
-          setDifferenceMin(w.matrix, *lOff, *rOff, 0);
-          setDifferenceMin(w.matrix, *rOff, *lOff, 0);
-          w.isClosed = false;
+          tightenDifference(w, *lOff, *rOff, 0);
+          tightenDifference(w, *rOff, *lOff, 0);
         }
       }
       return;
@@ -1255,14 +1263,13 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
           tightenIndexInterval(w, *rOff, pR.offset);
         if (lOff && rOff) {
           if (predicate == llvm::CmpInst::ICMP_ULT)
-            setDifferenceMin(w.matrix, *lOff, *rOff, -1);
+            tightenDifference(w, *lOff, *rOff, -1);
           else if (predicate == llvm::CmpInst::ICMP_ULE)
-            setDifferenceMin(w.matrix, *lOff, *rOff, 0);
+            tightenDifference(w, *lOff, *rOff, 0);
           else if (predicate == llvm::CmpInst::ICMP_UGT)
-            setDifferenceMin(w.matrix, *rOff, *lOff, -1);
+            tightenDifference(w, *rOff, *lOff, -1);
           else if (predicate == llvm::CmpInst::ICMP_UGE)
-            setDifferenceMin(w.matrix, *rOff, *lOff, 0);
-          w.isClosed = false;
+            tightenDifference(w, *rOff, *lOff, 0);
         }
         w.ensureClosed();
         if (w.isBottom)
@@ -1332,9 +1339,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
       auto l = ensureVar(w, lhsValue);
       auto r = ensureVar(w, rhsValue);
       if (l && r) {
-        setDifferenceMin(w.matrix, *l, *r, 0);
-        setDifferenceMin(w.matrix, *r, *l, 0);
-        w.isClosed = false;
+        tightenDifference(w, *l, *r, 0);
+        tightenDifference(w, *r, *l, 0);
       }
       return;
     }
@@ -1823,33 +1829,27 @@ OctagonState mergeReturnState(const Transition &t,
       out.memory[kv.first] = kv.second;
   }
 
-  std::vector<std::pair<RegionKey, Interval>> strictlyLocalMem;
-  std::vector<std::pair<uint32_t, OctagonState::RegionMap::SmashedEntry>>
-      strictlyLocalSmashed;
-  std::vector<std::pair<RegionKey, PointerAbstractValue>> strictlyLocalPtrMem;
-  std::vector<std::pair<uint32_t, OctagonState::PointerRegionMap::SmashedEntry>>
-      strictlyLocalPtrSmashed;
-  std::vector<uint32_t> strictlyLocalZero;
+  std::set<uint32_t> strictlyLocalRegions;
   if (oracle && caller) {
     for (const auto &kv : callerState.regionMemory().entries()) {
       if (oracle->isStrictlyLocalTo(kv.first.regionId, *caller))
-        strictlyLocalMem.push_back(kv);
+        strictlyLocalRegions.insert(kv.first.regionId);
     }
     for (const auto &kv : callerState.regionMemory().smashedEntries()) {
       if (oracle->isStrictlyLocalTo(kv.first, *caller))
-        strictlyLocalSmashed.push_back(kv);
+        strictlyLocalRegions.insert(kv.first);
     }
     for (const auto &kv : callerState.pointerRegionMemory().entries()) {
       if (oracle->isStrictlyLocalTo(kv.first.regionId, *caller))
-        strictlyLocalPtrMem.push_back(kv);
+        strictlyLocalRegions.insert(kv.first.regionId);
     }
     for (const auto &kv : callerState.pointerRegionMemory().smashedEntries()) {
       if (oracle->isStrictlyLocalTo(kv.first, *caller))
-        strictlyLocalPtrSmashed.push_back(kv);
+        strictlyLocalRegions.insert(kv.first);
     }
     for (uint32_t zid : callerState.zeroInitRegions()) {
       if (oracle->isStrictlyLocalTo(zid, *caller))
-        strictlyLocalZero.push_back(zid);
+        strictlyLocalRegions.insert(zid);
     }
   }
 
@@ -1863,31 +1863,37 @@ OctagonState mergeReturnState(const Transition &t,
   out.regionMemory = calleeSummary.regionMemory();
   out.pointerRegionMemory = calleeSummary.pointerRegionMemory();
   out.zeroInitRegions = calleeSummary.zeroInitRegions();
-  if (oracle && callee) {
-    auto isCalleeLocal = [&](const RegionKey &k) {
-      return oracle->isLocalAllocaOf(k.regionId, *callee);
+  if (oracle) {
+    auto isPrivateFrameRegion = [&](uint32_t regionId) {
+      return (callee && oracle->isLocalAllocaOf(regionId, *callee)) ||
+             (caller && oracle->isStrictlyLocalTo(regionId, *caller));
     };
-    out.regionMemory.eraseIf(isCalleeLocal);
-    out.pointerRegionMemory.eraseIf(isCalleeLocal);
+    auto isPrivateFrameMemory = [&](const RegionKey &key) {
+      return isPrivateFrameRegion(key.regionId);
+    };
+    // A summary cannot establish caller-private facts even when the caller
+    // has no saved entry for that region. Filter both private frames first,
+    // then restore only facts actually present in the caller's original state.
+    out.regionMemory.eraseIf(isPrivateFrameMemory);
+    out.pointerRegionMemory.eraseIf(isPrivateFrameMemory);
     for (auto zit = out.zeroInitRegions.begin();
          zit != out.zeroInitRegions.end();) {
-      if (oracle->isLocalAllocaOf(*zit, *callee))
+      if (isPrivateFrameRegion(*zit))
         zit = out.zeroInitRegions.erase(zit);
       else
         ++zit;
     }
   }
-  for (const auto &kv : strictlyLocalMem)
-    out.regionMemory.strongUpdate(kv.first, kv.second);
-  for (const auto &kv : strictlyLocalSmashed)
-    out.regionMemory.setSmashed(kv.first, kv.second.val, kv.second.elemBytes);
-  for (const auto &kv : strictlyLocalPtrMem)
-    out.pointerRegionMemory.strongUpdate(kv.first, kv.second);
-  for (const auto &kv : strictlyLocalPtrSmashed)
-    out.pointerRegionMemory.setSmashed(kv.first, kv.second.val,
-                                       kv.second.elemBytes);
-  for (uint32_t zid : strictlyLocalZero)
-    out.zeroInitRegions.insert(zid);
+  // Restore the entire conjunction for a private region. Replaying stores
+  // would erase exact cells and previous summaries of other element widths.
+  for (uint32_t regionId : strictlyLocalRegions) {
+    out.regionMemory.copyRegionFrom(callerState.regionMemory(), regionId);
+    out.pointerRegionMemory.copyRegionFrom(callerState.pointerRegionMemory(),
+                                         regionId);
+    out.zeroInitRegions.erase(regionId);
+    if (callerState.zeroInitRegions().count(regionId))
+      out.zeroInitRegions.insert(regionId);
+  }
 
   const OctagonMatrix &sumClosed = calleeSummary.closedMatrix();
   std::vector<std::pair<std::size_t, std::size_t>> importedPairs;
@@ -3180,6 +3186,12 @@ void applyBlockTransferInto(WorkingOctagon &out, llvm::BasicBlock *bb,
       break;
     }
     case llvm::Instruction::Sub: {
+      if (I.getOperand(0) == I.getOperand(1) &&
+          !llvm::isa<llvm::UndefValue>(I.getOperand(0)) &&
+          !llvm::isa<llvm::PoisonValue>(I.getOperand(0))) {
+        assignWorkingConstant(out, res, 0);
+        break;
+      }
       const unsigned bw = I.getType()->getIntegerBitWidth();
       if (bw == 0 || bw > 64) {
         havocWorkingVar(out, res);
@@ -3832,25 +3844,75 @@ void OctagonDomain::refineInterval(State &state, const llvm::Value *v,
   state = std::move(work).toState();
 }
 
+std::vector<RegionKey> OctagonDomain::trackedRegionMemory(const State &state) {
+  std::set<RegionKey> keys;
+  for (const auto &entry : state.regionMemory().entries())
+    keys.insert(entry.first);
+  for (const auto &entry : state.regionToIndex())
+    keys.insert(entry.first);
+  return {keys.begin(), keys.end()};
+}
+
+Interval OctagonDomain::queryRegionMemory(const State &state,
+                                         const RegionKey &key) {
+  if (state.isBottom() || state.hasNegativeSelfLoop())
+    return Interval::bottom();
+  if (!key.isValid())
+    return Interval::top();
+  auto result = state.regionMemory().lookup(key);
+  const auto cell = state.regionToIndex().find(key);
+  if (cell != state.regionToIndex().end())
+    result = result.intersect(
+        intervalForClosedVar(state.closedMatrix(), cell->second));
+  return result;
+}
+
+void OctagonDomain::refineRegionMemory(State &state, const RegionKey &key,
+                                      const Interval &interval) {
+  if (!key.isValid() || interval.isTop())
+    return;
+  WorkingOctagon work(state);
+  if (work.isBottom || interval.isBottom()) {
+    state = State(true);
+    return;
+  }
+  const auto refined = intervalForWorkingRegion(work, key).intersect(interval);
+  if (refined.isBottom()) {
+    state = State(true);
+    return;
+  }
+  work.regionMemory.refineCellWithFn(
+      key, refined,
+      [](const Interval &a, const Interval &b) { return a.intersect(b); });
+  if (auto index = ensureRegionVar(work, key))
+    tightenIndexInterval(work, *index, refined);
+  state = std::move(work).toState();
+}
+
 void OctagonDomain::addConstraints(
     State &state, const std::vector<LinearConstraint> &constraints) {
   WorkingOctagon work(state);
   auto addOctagonal = [&](const LinearExpression &expression) {
-    if (expression.terms.size() != 2 || !expression.constant.fitsInt64())
+    if (expression.terms.size() != 2)
       return;
     auto a = expression.terms.begin(), b = std::next(a);
     if (abs(a->second) != 1 || abs(b->second) != 1)
       return;
     Integer limit = -expression.constant;
-    if (!limit.fitsInt64())
+    if (limit > Integer(std::numeric_limits<int64_t>::max()))
       return;
+    // Check the negated bound, not its constant operand: +2^63 is outside
+    // int64, while the corresponding DBM limit -2^63 is representable.
+    const int64_t bound = limit < Integer(std::numeric_limits<int64_t>::min())
+                              ? std::numeric_limits<int64_t>::min()
+                              : limit.int64();
     auto ai = ensureVar(work, a->first), bi = ensureVar(work, b->first);
     if (!ai || !bi)
       return;
     std::size_t row = 2 * *ai + (a->second > 0 ? 1 : 0);
     std::size_t col = 2 * *bi + (b->second > 0 ? 0 : 1);
-    work.matrix.setMin(row, col, limit.int64());
-    work.matrix.setMin(col ^ 1, row ^ 1, limit.int64());
+    work.matrix.setMin(row, col, bound);
+    work.matrix.setMin(col ^ 1, row ^ 1, bound);
     work.isClosed = false;
   };
   for (const auto &constraint : constraints) {
@@ -3874,4 +3936,122 @@ void OctagonDomain::addConstraints(
   if (!feasible)
     work.isBottom = true;
   state = std::move(work).toState();
+}
+
+void OctagonDomain::assignLinear(State &state, const llvm::Value *destination,
+                                 const LinearExpression &inputExpression) {
+  WorkingOctagon work(state);
+  if (work.isBottom) {
+    state = State(true);
+    return;
+  }
+  const unsigned width = destination->getType()->getIntegerBitWidth();
+  const auto expression = normalizeMachineExpression(inputExpression, width);
+  auto query = [&](const llvm::Value *v) {
+    return intervalForWorkingValue(work, v);
+  };
+  const auto bounds = evaluateLinearBounds(expression, query, true);
+  if (bounds.bottom) {
+    state = State(true);
+    return;
+  }
+  const Interval image = bounds.wrapped(width);
+  const llvm::Value *source = nullptr;
+  int sign = 1;
+  bool unitAffine = true;
+  for (const auto &term : expression.terms) {
+    if (term.second == 0)
+      continue;
+    if (source || abs(term.second) != 1) {
+      unitAffine = false;
+      break;
+    }
+    source = term.first;
+    sign = term.second < 0 ? -1 : 1;
+  }
+  if (unitAffine && source && width <= 64) {
+    auto offsetBits = expression.constant.bits(width);
+    const int64_t offset = width == 1
+                               ? static_cast<int64_t>(offsetBits.getZExtValue())
+                               : offsetBits.getSExtValue();
+    LinearExpression normalized;
+    normalized.constant = offset;
+    normalized.terms[source] = sign;
+    const auto affineBounds = evaluateLinearBounds(normalized, query, true);
+    const auto adjustment = uniformWrapAdjustment(affineBounds, width);
+    const Integer affineOffset =
+        Integer(offset) + adjustment.value_or(Integer(0));
+    if (adjustment && affineOffset.fitsInt64()) {
+      auto src = ensureVar(work, source), dst = ensureVar(work, destination);
+      if (src && dst) {
+        work.ensureClosed();
+        if (!work.isBottom) {
+          work.matrix.assignAffineFromClosed(*dst, *src, sign,
+                                             affineOffset.int64());
+          work.isClosed = false;
+          tightenIndexInterval(work, *dst, image);
+        }
+        state = std::move(work).toState();
+        return;
+      }
+    }
+  }
+  assignWorkingInterval(work, destination, image);
+  state = std::move(work).toState();
+}
+
+void OctagonDomain::preimageAffine(State &post, const llvm::Value *destination,
+                                   const llvm::Value *source, int sign,
+                                   int64_t offset) {
+  WorkingOctagon work(post);
+  if (work.isBottom) {
+    post = State(true);
+    return;
+  }
+  const auto destinationIndex = getVarIndex(work, destination);
+  if (!destinationIndex)
+    return;
+  const auto sourceIndex = ensureVar(work, source);
+  if (!sourceIndex) {
+    havocWorkingVar(work, destination);
+    post = std::move(work).toState();
+    return;
+  }
+  work.isClosed = false; // ensure a newly introduced source has zero diagonals
+  work.ensureClosed();
+  if (work.isBottom) {
+    post = State(true);
+    return;
+  }
+  const OctagonMatrix before = work.matrix;
+  work.matrix.relaxVarInPlace(*destinationIndex);
+  for (std::size_t i = 0; i < before.dim(); ++i) {
+    for (std::size_t j = 0; j < before.dim(); ++j) {
+      const bool substituteI = i / 2 == *destinationIndex;
+      const bool substituteJ = j / 2 == *destinationIndex;
+      if (!substituteI && !substituteJ)
+        continue;
+      auto bound = before.get(i, j);
+      if (!bound)
+        continue;
+      const std::size_t mappedI =
+          substituteI ? 2 * *sourceIndex + ((i & 1) ^ (sign < 0)) : i;
+      const std::size_t mappedJ =
+          substituteJ ? 2 * *sourceIndex + ((j & 1) ^ (sign < 0)) : j;
+      const __int128 deltaI =
+          substituteI ? ((i & 1) ? -static_cast<__int128>(offset) : offset) : 0;
+      const __int128 deltaJ =
+          substituteJ ? ((j & 1) ? -static_cast<__int128>(offset) : offset) : 0;
+      const __int128 value = static_cast<__int128>(*bound) + deltaI - deltaJ;
+      if (value > INT64_MAX)
+        continue;
+      work.matrix.setMin(mappedI, mappedJ,
+                         value < INT64_MIN ? INT64_MIN
+                                           : static_cast<int64_t>(value));
+    }
+  }
+  if (destination != source)
+    work.varToIndex.erase(destination);
+  work.isClosed = false;
+  post = std::move(work).toState();
 }

@@ -28,6 +28,8 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
+#include <stdexcept>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -49,25 +51,40 @@ public:
   explicit EqState(bool isBottom) : isBottom_(isBottom) {}
 
   bool isBottom() const { return isBottom_; }
-  void setBottom(bool b) { isBottom_ = b; }
+  void setBottom(bool b) {
+    isBottom_ = b;
+    if (b) {
+      parent_.clear();
+      integerConstants_.clear();
+      memory_.clear();
+      regionMemory_.clear();
+    }
+  }
 
   /// Representative of \p v (path compression). If \p v not seen, returns v.
   const llvm::Value *find(const llvm::Value *v) const {
     if (!v)
       return v;
-    auto it = parent_.find(v);
-    if (it == parent_.end())
-      return v;
-    if (it->second == v)
-      return v;
-    const llvm::Value *root = find(it->second);
-    parent_[v] = root;
+    const llvm::Value *root = v;
+    auto it = parent_.find(root);
+    while (it != parent_.end() && it->second != root) {
+      root = it->second;
+      it = parent_.find(root);
+    }
+    // Iterative compression also handles long chains without recursive stack
+    // growth when many equalities are conjoined.
+    while (v != root) {
+      auto current = parent_.find(v);
+      const llvm::Value *next = current->second;
+      current->second = root;
+      v = next;
+    }
     return root;
   }
 
   /// Union-find link: make \p a and \p b equivalent.
   void unite(const llvm::Value *a, const llvm::Value *b) {
-    if (!a || !b)
+    if (isBottom_ || !a || !b)
       return;
     const llvm::Value *ra = find(a);
     const llvm::Value *rb = find(b);
@@ -75,13 +92,49 @@ public:
       return;
     ensure(ra);
     ensure(rb);
+    auto ca = integerConstants_.find(ra);
+    auto cb = integerConstants_.find(rb);
+    if (ca != integerConstants_.end() && cb != integerConstants_.end()) {
+      for (const auto &constant : ca->second) {
+        auto other = cb->second.find(constant.first);
+        if (other != cb->second.end() &&
+            constant.second->getValue() != other->second->getValue()) {
+          setBottom(true);
+          return;
+        }
+      }
+    }
+    if (ca != integerConstants_.end()) {
+      auto constants = std::move(ca->second);
+      integerConstants_.erase(ca);
+      auto &target = integerConstants_[rb];
+      target.insert(constants.begin(), constants.end());
+    }
     parent_[ra] = rb;
   }
 
   /// Ensure \p v is in the map (self-loop).
   void ensure(const llvm::Value *v) {
-    if (v && parent_.find(v) == parent_.end())
+    if (!isBottom_ && v && parent_.find(v) == parent_.end()) {
       parent_[v] = v;
+      if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(v))
+        integerConstants_[v][constant->getBitWidth()] = constant;
+    }
+  }
+
+  /// Integer value of a class, independent of union-find representative choice.
+  /// Only constants of the queried width are used; pointer constants are never
+  /// assumed distinct merely because LLVM gives them different Value objects.
+  const llvm::ConstantInt *knownInteger(const llvm::Value *v) const {
+    if (isBottom_ || !v || !v->getType()->isIntegerTy())
+      return nullptr;
+    if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(v))
+      return constant;
+    auto it = integerConstants_.find(find(v));
+    if (it == integerConstants_.end())
+      return nullptr;
+    auto constant = it->second.find(v->getType()->getIntegerBitWidth());
+    return constant == it->second.end() ? nullptr : constant->second;
   }
 
   /// Remove \p v from its equivalence class while preserving equivalences among
@@ -157,6 +210,7 @@ public:
       }
     }
     parent_.erase(v);
+    rebuildIntegerConstants();
   }
 
   /// All keys (values that have been seen).
@@ -164,7 +218,48 @@ public:
     std::unordered_set<const llvm::Value *> k;
     for (const auto &p : parent_)
       k.insert(p.first);
+    for (const auto &p : memory_)
+      k.insert(p.second);
+    for (const auto &p : regionMemory_)
+      k.insert(p.second);
     return k;
+  }
+
+  /// Existentially remove scalar names; constants and memory cells remain.
+  void project(const std::set<const llvm::Value *> &keep) {
+    *this = transformNames([&](const llvm::Value *v) {
+      return llvm::isa<llvm::Constant>(v) || keep.count(v) ? v : nullptr;
+    });
+  }
+
+  /// Simultaneous substitution. A destination's old value is discarded unless
+  /// that destination is also a source, which makes cycles well-defined.
+  void rename(const std::map<const llvm::Value *, const llvm::Value *> &names) {
+    std::unordered_set<const llvm::Value *> targets;
+    for (const auto &entry : names) {
+      requireVariable(entry.first);
+      requireVariable(entry.second);
+      if (entry.first->getType() != entry.second->getType() ||
+          !targets.insert(entry.second).second)
+        throw std::invalid_argument(
+            "Equality renaming must be injective and preserve types");
+    }
+    *this = transformNames([&](const llvm::Value *v) {
+      auto it = names.find(v);
+      return it != names.end() ? it->second : (targets.count(v) ? nullptr : v);
+    });
+  }
+
+  void assignCopy(const llvm::Value *destination, const llvm::Value *source) {
+    requireVariable(destination);
+    if (!source || destination->getType() != source->getType())
+      throw std::invalid_argument("Equality copy must preserve types");
+    if (isBottom_ || destination == source)
+      return;
+    isolate(destination);
+    if (!llvm::isa<llvm::UndefValue>(source) &&
+        !llvm::isa<llvm::PoisonValue>(source))
+      unite(destination, source);
   }
 
   /// Region memory: content of region is equivalent to representative.
@@ -175,6 +270,8 @@ public:
     return find(it->second);
   }
   void setMemory(const llvm::Value *region, const llvm::Value *rep) {
+    if (isBottom_)
+      return;
     if (rep)
       memory_[region] = find(rep);
     else
@@ -195,7 +292,7 @@ public:
     return find(it->second);
   }
   void setRegionMemory(const RegionKey &k, const llvm::Value *rep) {
-    if (!k.isValid())
+    if (isBottom_ || !k.isValid())
       return;
     for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
       if (k.overlaps(it->first))
@@ -204,6 +301,17 @@ public:
         ++it;
     }
     if (rep)
+      regionMemory_[k] = find(rep);
+  }
+  /// Conjoin a cell equality without treating it as a write. Different
+  /// overlapping accesses can both be constrained after a meet or frame copy.
+  void constrainRegionMemory(const RegionKey &k, const llvm::Value *rep) {
+    if (isBottom_ || !k.isValid() || !rep)
+      return;
+    ensure(rep);
+    if (const llvm::Value *previous = getRegionMemory(k))
+      unite(previous, rep);
+    if (!isBottom_)
       regionMemory_[k] = find(rep);
   }
   void havocRegionKey(const RegionKey &k) {
@@ -253,8 +361,10 @@ public:
     std::unordered_map<std::pair<const llvm::Value *, const llvm::Value *>,
                        const llvm::Value *, PairHash>
         repByPair;
-    for (const auto &kv : parent_) {
-      const llvm::Value *v = kv.first;
+    auto allKeys = keys();
+    const auto otherKeys = other.keys();
+    allKeys.insert(otherKeys.begin(), otherKeys.end());
+    for (const llvm::Value *v : allKeys) {
       if (!v)
         continue;
       auto key = std::make_pair(find(v), other.find(v));
@@ -286,15 +396,44 @@ public:
       auto key = std::make_pair(find(kv.second), other.find(itO->second));
       auto repIt = repByPair.find(key);
       if (repIt != repByPair.end()) {
-        out.setRegionMemory(kv.first, repIt->second);
+        out.regionMemory_[kv.first] = out.find(repIt->second);
       } else if (key.first == key.second && key.first) {
-        out.setRegionMemory(kv.first, key.first);
+        out.regionMemory_[kv.first] = out.find(key.first);
       }
     }
     return out;
   }
 
   EqState widen(const EqState &other) const { return join(other); }
+
+  /// Conjunction of scalar equalities and exact memory-cell equalities. Unlike
+  /// a store, conjunction must retain facts on distinct overlapping byte ranges.
+  EqState meet(const EqState &other) const {
+    if (isBottom_ || other.isBottom_)
+      return EqState(true);
+    EqState out = *this;
+    for (const auto &kv : other.parent_)
+      out.unite(kv.first, other.find(kv.first));
+    for (const auto &kv : other.memory_) {
+      if (const llvm::Value *previous = out.getMemory(kv.first))
+        out.unite(previous, kv.second);
+      if (out.isBottom_)
+        return out;
+      out.memory_[kv.first] = out.find(kv.second);
+    }
+    for (const auto &kv : other.regionMemory_) {
+      if (const llvm::Value *previous = out.getRegionMemory(kv.first))
+        out.unite(previous, kv.second);
+      if (out.isBottom_)
+        return out;
+      out.regionMemory_[kv.first] = out.find(kv.second);
+    }
+    return out;
+  }
+
+  // For the fixed set of LLVM names and memory cells, equality conjunction
+  // forms a finite descending chain, so meet is also a terminating narrowing.
+  EqState narrow(const EqState &other) const { return meet(other); }
 
   bool isContainedIn(const EqState &b) const {
     if (isBottom_)
@@ -335,9 +474,54 @@ public:
   }
 
 private:
+  static void requireVariable(const llvm::Value *v) {
+    if (!v || llvm::isa<llvm::Constant>(v) ||
+        (!v->getType()->isIntegerTy() && !v->getType()->isPointerTy()))
+      throw std::invalid_argument("Expected an integer or pointer variable");
+  }
+
+  void rebuildIntegerConstants() {
+    integerConstants_.clear();
+    for (const auto &entry : parent_)
+      if (const auto *constant =
+              llvm::dyn_cast<llvm::ConstantInt>(entry.first))
+        integerConstants_[find(constant)][constant->getBitWidth()] = constant;
+  }
+
+  template <typename Transform> EqState transformNames(Transform transform) const {
+    if (isBottom_)
+      return EqState(true);
+    EqState out;
+    std::unordered_map<const llvm::Value *, const llvm::Value *> surviving;
+    for (const llvm::Value *v : keys()) {
+      const llvm::Value *replacement = transform(v);
+      if (!replacement)
+        continue;
+      auto result = surviving.emplace(find(v), replacement);
+      if (!result.second)
+        out.unite(replacement, result.first->second);
+      else
+        out.ensure(replacement);
+    }
+    for (const auto &entry : memory_) {
+      auto it = surviving.find(find(entry.second));
+      if (it != surviving.end())
+        out.memory_[entry.first] = out.find(it->second);
+    }
+    for (const auto &entry : regionMemory_) {
+      auto it = surviving.find(find(entry.second));
+      if (it != surviving.end())
+        out.regionMemory_[entry.first] = out.find(it->second);
+    }
+    return out;
+  }
+
   bool isBottom_ = false;
   mutable std::unordered_map<const llvm::Value *, const llvm::Value *>
       parent_; // path compression in find()
+  std::unordered_map<const llvm::Value *,
+                     std::map<unsigned, const llvm::ConstantInt *>>
+      integerConstants_; // representative -> constants, indexed by bit width
   std::unordered_map<const llvm::Value *, const llvm::Value *>
       memory_; // region -> representative
   std::map<RegionKey, const llvm::Value *> regionMemory_;
@@ -388,6 +572,43 @@ public:
   }
   EqState widen(const EqState &prev, const EqState &next) const override {
     return prev.widen(next);
+  }
+  EqState meet(const EqState &a, const EqState &b) const override {
+    return a.meet(b);
+  }
+  bool supportsMeet() const override { return true; }
+  EqState narrow(const EqState &prev, const EqState &next) const override {
+    return prev.narrow(next);
+  }
+  bool supportsNarrowing() const override { return true; }
+
+  static std::vector<const llvm::Value *> trackedVariables(const EqState &s) {
+    std::vector<const llvm::Value *> variables;
+    for (const llvm::Value *v : s.keys())
+      if (!llvm::isa<llvm::Constant>(v))
+        variables.push_back(v);
+    return variables;
+  }
+  EqState forget(EqState s, const llvm::Value *v) const {
+    if (!v || llvm::isa<llvm::Constant>(v))
+      throw std::invalid_argument("Expected an equality variable");
+    s.isolate(v);
+    return s;
+  }
+  EqState project(EqState s, const std::set<const llvm::Value *> &keep) const {
+    s.project(keep);
+    return s;
+  }
+  EqState rename(
+      EqState s,
+      const std::map<const llvm::Value *, const llvm::Value *> &renaming) const {
+    s.rename(renaming);
+    return s;
+  }
+  EqState assignCopy(EqState s, const llvm::Value *destination,
+                     const llvm::Value *source) const {
+    s.assignCopy(destination, source);
+    return s;
   }
   EqState applyBlockWiseHavoc(llvm::BasicBlock *bb, const EqState &in) const {
     if (in.isBottom())
@@ -720,7 +941,8 @@ public:
     if (callerState.isBottom() || !t.call || !t.callee)
       return callerState;
     EqState projected;
-    const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+    const llvm::Function *caller =
+        t.source ? t.source->getParent() : t.call->getFunction();
     std::unordered_map<const llvm::Value *, const llvm::Value *> canonByRoot;
     auto bindNonLocal = [&](const llvm::Value *value) {
       if (!value || isFunctionLocalValue(caller, value))
@@ -765,7 +987,7 @@ public:
               : (!isFunctionLocalValue(caller, root) ? root : nullptr);
       if (rep) {
         projected.ensure(rep);
-        projected.setRegionMemory(kv.first, rep);
+        projected.constrainRegionMemory(kv.first, rep);
         canonByRoot.emplace(root, rep);
       }
     }
@@ -794,7 +1016,9 @@ public:
     if (callerState.isBottom() || calleeSummary.isBottom())
       return bottom();
     EqState out = callerState;
-    const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+    const llvm::Function *caller =
+        t.source ? t.source->getParent()
+                 : (t.call ? t.call->getFunction() : nullptr);
     const llvm::Function *callee = t.callee;
     std::unordered_map<const llvm::Value *, const llvm::Value *> canonByRoot;
     for (const llvm::Value *value : calleeSummary.keys()) {
@@ -829,7 +1053,8 @@ public:
     const HeapRegionOracle *O =
         callee ? resolveOracle(callee->getParent()) : oracle_;
     for (const auto &kv : calleeSummary.regionMemory()) {
-      if (O && callee && O->isLocalAllocaOf(kv.first.regionId, *callee))
+      if (O && ((callee && O->isLocalAllocaOf(kv.first.regionId, *callee)) ||
+                (caller && O->isStrictlyLocalTo(kv.first.regionId, *caller))))
         continue;
       const llvm::Value *root = calleeSummary.find(kv.second);
       auto it = canonByRoot.find(root);
@@ -839,7 +1064,7 @@ public:
               : (!isFunctionLocalValue(callee, root) ? root : nullptr);
       if (rep) {
         out.ensure(rep);
-        out.setRegionMemory(kv.first, rep);
+        out.constrainRegionMemory(kv.first, rep);
       }
     }
     if (O && caller) {
@@ -848,12 +1073,14 @@ public:
           const llvm::Value *rep = callerState.find(kv.second);
           if (rep) {
             out.ensure(rep);
-            out.setRegionMemory(kv.first, rep);
+            out.constrainRegionMemory(kv.first, rep);
           }
         }
       }
     }
-    if (t.call && !t.call->getType()->isVoidTy()) {
+    if (t.call && !t.call->getType()->isVoidTy())
+      out.isolate(t.call);
+    if (t.call && callee && !t.call->getType()->isVoidTy()) {
       out.ensure(t.call);
       if (const llvm::Value *rep =
               returnedRepresentative(*callee, calleeSummary, canonByRoot)) {
@@ -880,9 +1107,15 @@ public:
                  ? std::optional<int64_t>(0)
                  : std::nullopt;
     }
-    const llvm::ConstantInt *ci = llvm::dyn_cast_or_null<llvm::ConstantInt>(rep);
-    if (!ci)
-      ci = llvm::dyn_cast<llvm::ConstantInt>(v);
+    if (v->getType()->isPointerTy() &&
+        v->getType()->getPointerAddressSpace() == 0) {
+      for (const llvm::Value *member : state.keys())
+        if (const auto *null = llvm::dyn_cast<llvm::ConstantPointerNull>(member))
+          if (null->getType()->getPointerAddressSpace() == 0 &&
+              state.find(member) == rep)
+            return int64_t{0};
+    }
+    const llvm::ConstantInt *ci = state.knownInteger(v);
     if (!ci || ci->getBitWidth() > 64)
       return std::nullopt;
     if (ci->getBitWidth() == 1)
@@ -924,11 +1157,7 @@ private:
 
   static const llvm::ConstantInt *knownConstant(const EqState &state,
                                                 const llvm::Value *value) {
-    if (!value)
-      return nullptr;
-    if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(value))
-      return constant;
-    return llvm::dyn_cast<llvm::ConstantInt>(state.find(value));
+    return state.knownInteger(value);
   }
 
   static bool evaluateAPIntPredicate(llvm::CmpInst::Predicate predicate,

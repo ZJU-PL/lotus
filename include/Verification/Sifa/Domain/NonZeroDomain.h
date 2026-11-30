@@ -27,8 +27,10 @@
 #include "Verification/Sifa/RegionMemoryMap.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 #include <vector>
 
@@ -76,7 +78,20 @@ public:
     }
   }
 
+  static NonZeroFact literalFact(const llvm::Value *v) {
+    if (!v)
+      return NonZeroFact::Top;
+    if (const auto *integer = llvm::dyn_cast<llvm::ConstantInt>(v))
+      return integer->isZero() ? NonZeroFact::Zero : NonZeroFact::NonZero;
+    if (const auto *null = llvm::dyn_cast<llvm::ConstantPointerNull>(v))
+      return null->getType()->getPointerAddressSpace() == 0 ? NonZeroFact::Zero
+                                                          : NonZeroFact::Top;
+    return NonZeroFact::Top;
+  }
+
   NonZeroFact get(const llvm::Value *v) const {
+    if (isBottom_)
+      return NonZeroFact::Top;
     auto it = facts_.find(v);
     return (it == facts_.end()) ? NonZeroFact::Top : it->second;
   }
@@ -101,12 +116,106 @@ public:
   }
 
   bool operator==(const NonZeroState &rhs) const {
+    if (isBottom_ || rhs.isBottom_)
+      return isBottom_ == rhs.isBottom_;
     return isBottom_ == rhs.isBottom_ && facts_ == rhs.facts_ &&
            regionMemory_ == rhs.regionMemory_ &&
            zeroInitRegions_ == rhs.zeroInitRegions_;
   }
 
+  NonZeroState meet(const NonZeroState &other) const {
+    if (isBottom_ || other.isBottom_)
+      return NonZeroState(true);
+    bool conflict = false;
+    auto intersect = [&](NonZeroFact a, NonZeroFact b) {
+      if (a == NonZeroFact::Top)
+        return b;
+      if (b == NonZeroFact::Top || a == b)
+        return a;
+      conflict = true;
+      return NonZeroFact::Top;
+    };
+    NonZeroState out;
+    for (const auto *state : {this, &other}) {
+      for (const auto &entry : state->facts_) {
+        out.set(entry.first, intersect(out.get(entry.first), entry.second));
+        if (conflict || out.isBottom_)
+          return NonZeroState(true);
+      }
+      out.zeroInitRegions_.insert(state->zeroInitRegions_.begin(),
+                                  state->zeroInitRegions_.end());
+    }
+    out.regionMemory_ = regionMemory_;
+    out.regionMemory_.meetWithFn(other.regionMemory_, intersect);
+    for (const auto &entry : out.regionMemory_.entries())
+      if (out.zeroInitRegions_.count(entry.first.regionId))
+        intersect(entry.second, NonZeroFact::Zero);
+    for (const auto &entry : out.regionMemory_.smashedEntries())
+      if (out.zeroInitRegions_.count(entry.first))
+        intersect(entry.second.val, NonZeroFact::Zero);
+    return conflict ? NonZeroState(true) : out;
+  }
+  // Conjunction adds at most one flat-domain fact per name/cell before bottom.
+  NonZeroState narrow(const NonZeroState &other) const { return meet(other); }
+
+  void forget(const llvm::Value *v) {
+    requireVariable(v);
+    facts_.erase(v);
+  }
+  void project(const std::set<const llvm::Value *> &keep) {
+    for (auto it = facts_.begin(); it != facts_.end();)
+      if (!llvm::isa<llvm::Constant>(it->first) && !keep.count(it->first))
+        it = facts_.erase(it);
+      else
+        ++it;
+  }
+  void rename(const std::map<const llvm::Value *, const llvm::Value *> &names) {
+    std::set<const llvm::Value *> targets;
+    for (const auto &entry : names) {
+      requireVariable(entry.first);
+      requireVariable(entry.second);
+      if (entry.first->getType() != entry.second->getType() ||
+          !targets.insert(entry.second).second)
+        throw std::invalid_argument(
+            "Nonzero renaming must be injective and preserve types");
+    }
+    if (isBottom_)
+      return;
+    const auto before = facts_;
+    for (const auto &entry : names) {
+      facts_.erase(entry.first);
+      facts_.erase(entry.second);
+    }
+    for (const auto &entry : names) {
+      const auto value = before.find(entry.first);
+      set(entry.second, value == before.end() ? NonZeroFact::Top : value->second);
+    }
+  }
+  void assignCopy(const llvm::Value *destination, const llvm::Value *source) {
+    requireVariable(destination);
+    if (!source || destination->getType() != source->getType())
+      throw std::invalid_argument("Nonzero copy must preserve types");
+    if (!isBottom_) {
+      // Generic copy treats LLVM values as mutable names. Only literal
+      // constants contribute facts not already present in the input state.
+      if (llvm::isa<llvm::UndefValue>(source) ||
+          llvm::isa<llvm::PoisonValue>(source)) {
+        set(destination, NonZeroFact::Top);
+        return;
+      }
+      const bool literal = llvm::isa<llvm::ConstantInt>(source) ||
+                           llvm::isa<llvm::ConstantPointerNull>(source);
+      const auto value = literal ? literalFact(source) : get(source);
+      set(destination, value);
+    }
+  }
+
 private:
+  static void requireVariable(const llvm::Value *v) {
+    if (!v || llvm::isa<llvm::Constant>(v) ||
+        (!v->getType()->isIntegerTy() && !v->getType()->isPointerTy()))
+      throw std::invalid_argument("Expected an integer or pointer variable");
+  }
   bool isBottom_ = false;
   std::unordered_map<const llvm::Value *, NonZeroFact> facts_;
   RegionMap regionMemory_;
@@ -190,14 +299,45 @@ public:
   State widen(const State &prev, const State &next) const override {
     return join(prev, next);
   }
+  State meet(const State &a, const State &b) const override { return a.meet(b); }
+  bool supportsMeet() const override { return true; }
+  State narrow(const State &a, const State &b) const override {
+    return a.narrow(b);
+  }
+  bool supportsNarrowing() const override { return true; }
+
+  static std::vector<const llvm::Value *> trackedVariables(const State &s) {
+    std::vector<const llvm::Value *> variables;
+    for (const auto &entry : s.facts())
+      if (!llvm::isa<llvm::Constant>(entry.first))
+        variables.push_back(entry.first);
+    return variables;
+  }
+  State forget(State s, const llvm::Value *v) const {
+    s.forget(v);
+    return s;
+  }
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    s.project(keep);
+    return s;
+  }
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    s.rename(names);
+    return s;
+  }
+  State assignCopy(State s, const llvm::Value *destination,
+                   const llvm::Value *source) const {
+    s.assignCopy(destination, source);
+    return s;
+  }
 
   static NonZeroFact queryFact(const State &state, const llvm::Value *v) {
     if (!v || state.isBottom())
       return NonZeroFact::Top;
     const NonZeroFact stored = state.get(v);
-    if (stored != NonZeroFact::Top)
-      return stored;
-    return intrinsicFact(v);
+    return stored == NonZeroFact::Top ? intrinsicFact(v) : stored;
   }
 
   /// Narrow \p in by assuming \p condition evaluates to \p truthy.
@@ -465,26 +605,40 @@ public:
     }
     out.regionMemory() = calleeSummary.regionMemory();
     out.zeroInitRegions() = calleeSummary.zeroInitRegions();
-    if (O && callee) {
+    if (O) {
+      auto privateFrame = [&](uint32_t id) {
+        return (callee && O->isLocalAllocaOf(id, *callee)) ||
+               (caller && O->isStrictlyLocalTo(id, *caller));
+      };
       out.regionMemory().eraseIf(
-          [&](const RegionKey &k) { return O->isLocalAllocaOf(k.regionId, *callee); });
+          [&](const RegionKey &k) { return privateFrame(k.regionId); });
       for (auto zit = out.zeroInitRegions().begin();
            zit != out.zeroInitRegions().end();) {
-        if (O->isLocalAllocaOf(*zit, *callee))
+        if (privateFrame(*zit))
           zit = out.zeroInitRegions().erase(zit);
         else
           ++zit;
       }
     }
     if (O && caller) {
+      std::set<uint32_t> privateRegions;
       for (const auto &kv : callerState.regionMemory().entries()) {
         if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-          out.regionMemory().strongUpdate(kv.first, kv.second);
+          privateRegions.insert(kv.first.regionId);
       }
+      for (const auto &kv : callerState.regionMemory().smashedEntries())
+        if (O->isStrictlyLocalTo(kv.first, *caller))
+          privateRegions.insert(kv.first);
       for (uint32_t zid : callerState.zeroInitRegions()) {
-        if (O->isStrictlyLocalTo(zid, *caller))
+        if (O->isStrictlyLocalTo(zid, *caller)) {
+          privateRegions.insert(zid);
           out.zeroInitRegions().insert(zid);
+        }
       }
+      // Frame restoration copies constraints, including overlapping cells and
+      // all access-width summaries; it does not perform memory writes.
+      for (uint32_t region : privateRegions)
+        out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
     }
     if (t.call && !t.call->getType()->isVoidTy() && callee) {
       out.set(t.call, returnedFact(*callee, calleeSummary));
@@ -496,27 +650,19 @@ private:
   static NonZeroFact intrinsicFact(const llvm::Value *v) {
     if (!v)
       return NonZeroFact::Top;
-    if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(v))
-      return CI->isZero() ? NonZeroFact::Zero : NonZeroFact::NonZero;
-    if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(v)) {
-      if (CPN->getType()->getPointerAddressSpace() == 0)
-        return NonZeroFact::Zero;
-      return NonZeroFact::Top;
-    }
+    const auto literal = State::literalFact(v);
+    if (literal != NonZeroFact::Top)
+      return literal;
     if (llvm::isa<llvm::AllocaInst>(v))
       return NonZeroFact::NonZero;
-    if (const auto *GV = llvm::dyn_cast<llvm::GlobalValue>(v)) {
-      if (!GV->hasExternalWeakLinkage())
+    if (const auto *global = llvm::dyn_cast<llvm::GlobalValue>(v))
+      return global->hasExternalWeakLinkage() ? NonZeroFact::Top
+                                            : NonZeroFact::NonZero;
+    if (const auto *argument = llvm::dyn_cast<llvm::Argument>(v))
+      if (argument->getType()->isPointerTy() &&
+          argument->getType()->getPointerAddressSpace() == 0 &&
+          (argument->hasNonNullAttr() || argument->getDereferenceableBytes() > 0))
         return NonZeroFact::NonZero;
-      return NonZeroFact::Top;
-    }
-    if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(v)) {
-      if (Arg->getType()->isPointerTy() &&
-          Arg->getType()->getPointerAddressSpace() == 0 &&
-          (Arg->hasNonNullAttr() || Arg->getDereferenceableBytes() > 0))
-        return NonZeroFact::NonZero;
-    }
-
     return NonZeroFact::Top;
   }
 

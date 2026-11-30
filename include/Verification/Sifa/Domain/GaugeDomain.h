@@ -148,10 +148,23 @@ struct GaugeRegionOps {
       return true;
     if (b.isBottom())
       return false;
-    return (!b.lb.finite || (a.lb.finite && a.lb.coeffs == b.lb.coeffs &&
-                             a.lb.constant >= b.lb.constant)) &&
-           (!b.ub.finite || (a.ub.finite && a.ub.coeffs == b.ub.coeffs &&
-                             a.ub.constant <= b.ub.constant));
+    // Counters are nonnegative. Coefficientwise domination is sufficient
+    // even when a join changed the affine coefficients of a memory bound.
+    auto boundLeq = [](const GaugeBound &left, const GaugeBound &right) {
+      if (left.constant > right.constant)
+        return false;
+      for (const auto &term : left.coeffs) {
+        const auto other = right.coeffs.find(term.first);
+        if (term.second > (other == right.coeffs.end() ? 0 : other->second))
+          return false;
+      }
+      for (const auto &term : right.coeffs)
+        if (!left.coeffs.count(term.first) && term.second < 0)
+          return false;
+      return true;
+    };
+    return (!b.lb.finite || (a.lb.finite && boundLeq(b.lb, a.lb))) &&
+           (!b.ub.finite || (a.ub.finite && boundLeq(a.ub, b.ub)));
   }
   static bool equals(const GaugeValue &a, const GaugeValue &b) {
     return a == b;
@@ -315,6 +328,11 @@ public:
   static void counterInit(State &state, uintptr_t counter, int64_t value = 0);
   static void counterIncrement(State &state, uintptr_t counter, int64_t delta);
   static void counterForget(State &state, uintptr_t counter);
+  /// Refine a scalar or memory gauge and its counters by an interval constraint.
+  /// Affine bounds remain symbolic when the conjunction is not representable
+  /// by a single tighter bound.
+  static GaugeValue refineValue(State &state, GaugeValue value,
+                                const Interval &iv);
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
   static Interval queryInterval(const State &state, const llvm::Value *v);

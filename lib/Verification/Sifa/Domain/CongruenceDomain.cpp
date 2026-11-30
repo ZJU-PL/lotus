@@ -22,6 +22,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <set>
 
 using namespace lotus::sifa;
 
@@ -147,10 +148,31 @@ Congruence Congruence::preimageMultiply(const Integer &factor) const {
 Congruence Congruence::divide(const Congruence &other) const {
   if (isBottom_ || other.isBottom_)
     return bottom();
-  if (other.mod_ != 0 || other.rem_ == 0)
+  if (other.mod_ == 0 && other.rem_ == 0)
     return top();
-  // Exact divisibility avoids the two residue classes introduced by signed
-  // truncation toward zero on opposite sides of zero.
+  if (mod_ == 0 && rem_ == 0)
+    return constant(0);
+  if (other.mod_ != 0) {
+    if (mod_ != 0)
+      return top();
+    const Integer magnitude = abs(rem_);
+    // Large divisors give quotient zero. If the divisor progression has two
+    // or more steps in [0, |numerator|], a quotient +/-1 also occurs.
+    if (other.mod_ <= magnitude / 2)
+      return top();
+    Congruence result = constant(0);
+    Integer positive = other.rem_ == 0 ? other.mod_ : other.rem_;
+    for (; positive <= magnitude; positive = positive + other.mod_)
+      result = result.join(fromIntegers(0, rem_ / positive));
+    for (Integer negative = other.rem_ - other.mod_; -negative <= magnitude;
+         negative = negative - other.mod_)
+      result = result.join(fromIntegers(0, rem_ / negative));
+    return result;
+  }
+  if (mod_ == 0)
+    return fromIntegers(0, rem_ / other.rem_);
+  // Exact divisibility avoids the extra residue class from truncating
+  // negative and positive quotients towards zero.
   if (mod_ % other.rem_ != 0 || rem_ % other.rem_ != 0)
     return top();
   return fromIntegers(mod_ / other.rem_, rem_ / other.rem_);
@@ -158,10 +180,31 @@ Congruence Congruence::divide(const Congruence &other) const {
 Congruence Congruence::remainder(const Congruence &other) const {
   if (isBottom_ || other.isBottom_)
     return bottom();
-  if (other.mod_ != 0 || other.rem_ == 0)
+  if (other.mod_ == 0 && other.rem_ == 0)
     return top();
+  if (mod_ == 0 && rem_ == 0)
+    return constant(0);
+  if (other.mod_ != 0) {
+    if (mod_ != 0)
+      return fromIntegers(gcd(mod_, gcd(other.mod_, other.rem_)), rem_);
+    const Integer magnitude = abs(rem_);
+    // Two consecutive divisors in (|n|/2, |n|] force the gcd of the
+    // progression. Otherwise at most eight finite divisors need inspection.
+    if (other.mod_ <= magnitude / 4)
+      return fromIntegers(gcd(other.mod_, other.rem_), rem_);
+    Congruence result = *this;
+    Integer positive = other.rem_ == 0 ? other.mod_ : other.rem_;
+    for (; positive <= magnitude; positive = positive + other.mod_)
+      result = result.join(fromIntegers(0, rem_ % positive));
+    for (Integer negative = other.rem_ - other.mod_; -negative <= magnitude;
+         negative = negative - other.mod_)
+      result = result.join(fromIntegers(0, rem_ % negative));
+    return result;
+  }
   if (mod_ == 0)
     return fromIntegers(0, rem_ % other.rem_);
+  if (mod_ % other.rem_ == 0 && rem_ % other.rem_ == 0)
+    return constant(0);
   return fromIntegers(gcd(mod_, other.rem_), rem_);
 }
 Congruence Congruence::bitwise(unsigned opcode, const Congruence &other,
@@ -170,6 +213,35 @@ Congruence Congruence::bitwise(unsigned opcode, const Congruence &other,
     return bottom();
   if (!width || width > 64)
     return top();
+  auto isBits = [width](const Congruence &value, bool allOnes) {
+    if (value.mod_ != 0)
+      return false;
+    auto bits = value.rem_.bits(width);
+    return allOnes ? bits.isAllOnes() : bits.isZero();
+  };
+  if (opcode == llvm::Instruction::And) {
+    if (isBits(*this, false) || isBits(other, false))
+      return constant(0);
+    if (isBits(other, true))
+      return *this;
+    if (isBits(*this, true))
+      return other;
+  } else if (opcode == llvm::Instruction::Or) {
+    if (isBits(other, false))
+      return *this;
+    if (isBits(*this, false))
+      return other;
+  } else if (opcode == llvm::Instruction::Xor) {
+    if (isBits(other, false))
+      return *this;
+    if (isBits(*this, false))
+      return other;
+    const Integer intercept = width == 1 ? 1 : -1;
+    if (isBits(other, true))
+      return fromIntegers(mod_, intercept - rem_);
+    if (isBits(*this, true))
+      return fromIntegers(other.mod_, intercept - other.rem_);
+  }
   unsigned leftKnown =
       mod_ == 0 ? width
                 : std::min(width, mod_.bits(width + 1).countTrailingZeros());
@@ -235,6 +307,138 @@ Congruence Congruence::shl(const Congruence &other) const {
   Integer scale = Integer::powerOfTwo(other.constantValue());
   return fromIntegers(mod_ * scale, rem_ * scale);
 }
+Congruence Congruence::logicalShiftRight(unsigned amount,
+                                         unsigned width) const {
+  if (isBottom_)
+    return bottom();
+  if (!width || width > 64 || amount >= width)
+    return top();
+  if (amount == 0)
+    return *this;
+  if (mod_ == 0) {
+    auto bits = rem_.bits(width).lshr(amount);
+    return constant(width == 1 ? static_cast<int64_t>(bits.getZExtValue())
+                               : bits.getSExtValue());
+  }
+  // Unsigned reinterpretation may add 2^width to negative values. Reduce
+  // modulo that translation before taking the quotient by 2^amount.
+  const Integer modulus = gcd(mod_, Integer::powerOfTwo(width));
+  const Integer divisor = Integer::powerOfTwo(amount);
+  if (modulus % divisor != 0)
+    return top();
+  return fromIntegers(modulus / divisor, modulo(rem_, modulus) / divisor);
+}
+
+Congruence Congruence::shift(unsigned opcode, const Congruence &amount,
+                             unsigned width, bool noSignedWrap) const {
+  if (isBottom_ || amount.isBottom_)
+    return bottom();
+  if (!width || width > 64)
+    return top();
+  Congruence result = bottom();
+  // There are at most 64 defined shift counts, even if the abstract count is
+  // non-singleton. Join only defined results, matching ConstantRange transfer.
+  for (unsigned count = 0; count < width; ++count) {
+    if (!amount.contains(count))
+      continue;
+    Congruence shifted;
+    if (count == 0)
+      shifted = *this;
+    else if (opcode == llvm::Instruction::LShr)
+      shifted = logicalShiftRight(count, width);
+    else if (opcode == llvm::Instruction::AShr)
+      shifted = ashr(constant(count));
+    else
+      shifted = shl(constant(count)).wrapToBitWidth(width, noSignedWrap);
+    result = result.join(shifted);
+    if (result.isTop())
+      break;
+  }
+  return result.isBottom() ? top() : result;
+}
+
+Congruence Congruence::unsignedDivide(const Congruence &other,
+                                      unsigned width) const {
+  if (isBottom_ || other.isBottom_)
+    return bottom();
+  if (!width || width > 64)
+    return top();
+  if (mod_ != 0) {
+    const auto values = refineInterval(machine_integer::range(width));
+    if (values.isBottom())
+      return top();
+    if (values.isPoint())
+      return constant(*values.lo).unsignedDivide(other, width);
+  }
+  if (other.mod_ != 0) {
+    const auto values = other.refineInterval(machine_integer::range(width));
+    if (values.isBottom())
+      return top();
+    if (values.isPoint())
+      return unsignedDivide(constant(*values.lo), width);
+  }
+  if (other.mod_ != 0)
+    return mod_ == 0 && rem_ == 0 ? constant(0) : top();
+  const auto divisor = other.rem_.bits(width);
+  if (divisor.isZero())
+    return top();
+  if (divisor.isOne())
+    return *this;
+  if (mod_ == 0) {
+    auto quotient = rem_.bits(width).udiv(divisor);
+    return constant(width == 1 ? static_cast<int64_t>(quotient.getZExtValue())
+                               : quotient.getSExtValue());
+  }
+  if (divisor.isPowerOf2())
+    return logicalShiftRight(divisor.logBase2(), width);
+  return top();
+}
+
+Congruence Congruence::unsignedRemainder(const Congruence &other,
+                                         unsigned width) const {
+  if (isBottom_ || other.isBottom_)
+    return bottom();
+  if (!width || width > 64)
+    return top();
+  if (mod_ != 0) {
+    const auto values = refineInterval(machine_integer::range(width));
+    if (values.isBottom())
+      return top();
+    if (values.isPoint())
+      return constant(*values.lo).unsignedRemainder(other, width);
+  }
+  if (other.mod_ != 0) {
+    const auto values = other.refineInterval(machine_integer::range(width));
+    if (values.isBottom())
+      return top();
+    if (values.isPoint())
+      return unsignedRemainder(constant(*values.lo), width);
+  }
+  if (other.mod_ != 0) {
+    const auto lhs = mod_ == 0
+                         ? fromIntegers(0, Integer::unsignedValue(
+                                               rem_.bits(width).getZExtValue()))
+                         : wrapToBitWidth(width, false);
+    return lhs.remainder(other.wrapToBitWidth(width, false))
+        .wrapToBitWidth(width, false);
+  }
+  const auto divisorBits = other.rem_.bits(width);
+  if (divisorBits.isZero())
+    return top();
+  if (mod_ == 0) {
+    auto result = rem_.bits(width).urem(divisorBits);
+    return constant(width == 1 ? static_cast<int64_t>(result.getZExtValue())
+                               : result.getSExtValue());
+  }
+  const Integer divisor = Integer::unsignedValue(divisorBits.getZExtValue());
+  const Congruence unsignedValue = wrapToBitWidth(width, false);
+  if (unsignedValue.mod_ % divisor == 0)
+    return fromIntegers(0, modulo(unsignedValue.rem_, divisor))
+        .wrapToBitWidth(width);
+  return unsignedValue.remainder(fromIntegers(0, divisor))
+      .wrapToBitWidth(width);
+}
+
 Congruence Congruence::wrapToBitWidth(unsigned w, bool noSignedWrap) const {
   if (isBottom_)
     return bottom();
@@ -256,7 +460,9 @@ Congruence Congruence::wrapToBitWidth(unsigned w, bool noSignedWrap) const {
       return constant(*feasible.lo);
     return *this;
   }
-  return fromIntegers(gcd(mod_, Integer::powerOfTwo(w)), rem_);
+  const auto wrapped = fromIntegers(gcd(mod_, Integer::powerOfTwo(w)), rem_);
+  const auto represented = wrapped.refineInterval(machine_integer::range(w));
+  return represented.isPoint() ? constant(*represented.lo) : wrapped;
 }
 Interval Congruence::refineInterval(const Interval &iv) const {
   if (isBottom_ || iv.isBottom())
@@ -542,12 +748,13 @@ CongruenceState CongruenceDomain::meet(const State &a, const State &b) const {
       return bottom();
     r.setPtrAlignment(kv.first, m);
   }
-  for (const auto &kv : b.regionMemory().entries()) {
-    Congruence m = r.regionMemory().lookup(kv.first).meet(kv.second);
-    if (m.isBottom())
-      return bottom();
-    r.regionMemory().strongUpdate(kv.first, m);
-  }
+  bool inconsistent = false;
+  r.regionMemory().meetWithFn(b.regionMemory(), [&](const Congruence &left, const Congruence &right) {
+    const auto value = left.meet(right);
+    inconsistent |= value.isBottom();
+    return value;
+  });
+  if (inconsistent) return bottom();
   return r;
 }
 
@@ -726,16 +933,15 @@ CongruenceState CongruenceDomain::post(const Transition &t,
                 .wrapToBitWidth(w, nsw);
         break;
       case llvm::Instruction::Shl:
-        c = queryScalar(out, op0)
-                .shl(queryScalar(out, op1))
-                .wrapToBitWidth(w, nsw);
+        c = queryScalar(out, op0).shift(I.getOpcode(), queryScalar(out, op1), w,
+                                        nsw);
         break;
       case llvm::Instruction::SDiv:
       case llvm::Instruction::UDiv: {
         Congruence c0 = queryScalar(out, op0);
         Congruence c1 = queryScalar(out, op1);
-        if (I.getOpcode() == llvm::Instruction::SDiv)
-          c = c0.divide(c1);
+        c = I.getOpcode() == llvm::Instruction::SDiv ? c0.divide(c1)
+                                                     : c0.unsignedDivide(c1, w);
         if (c0.isConstant() && c1.isConstant() && c1.constantValue() != 0) {
           if (I.getOpcode() == llvm::Instruction::UDiv) {
             uint64_t mask = (w >= 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
@@ -755,39 +961,17 @@ CongruenceState CongruenceDomain::post(const Transition &t,
       }
       case llvm::Instruction::URem:
       case llvm::Instruction::SRem: {
-        auto dividend = queryScalar(out, op0);
-        if (I.getOpcode() == llvm::Instruction::URem)
-          dividend = dividend.wrapToBitWidth(w, false);
-        auto divisor = queryScalar(out, op1);
-        c = dividend.remainder(divisor);
-        if (divisor.isConstant() && divisor.constantValue() > 0 &&
-            dividend.mod() % divisor.rem() == 0) {
-          Integer residue = modulo(dividend.rem(), divisor.rem());
-          if (I.getOpcode() == llvm::Instruction::URem || residue == 0)
-            c = Congruence::constant(residue.int64());
-        }
+        auto dividend = queryScalar(out, op0), divisor = queryScalar(out, op1);
+        c = I.getOpcode() == llvm::Instruction::URem
+                ? dividend.unsignedRemainder(divisor, w)
+                : dividend.remainder(divisor);
         break;
       }
       case llvm::Instruction::LShr:
-      case llvm::Instruction::AShr: {
-        Congruence c0 = queryScalar(out, op0);
-        Congruence c1 = queryScalar(out, op1);
-        if (I.getOpcode() == llvm::Instruction::AShr)
-          c = c0.ashr(c1);
-        if (c0.isConstant() && c1.isConstant() && c1.constantValue() >= 0 &&
-            c1.constantValue() < static_cast<int64_t>(w)) {
-          if (I.getOpcode() == llvm::Instruction::AShr) {
-            c = Congruence::constant(c0.constantValue() >> c1.constantValue());
-          } else {
-            uint64_t mask = (w >= 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
-            uint64_t u0 = static_cast<uint64_t>(c0.constantValue()) & mask;
-            c = Congruence::constant(
-                    static_cast<int64_t>(u0 >> c1.constantValue()))
-                    .wrapToBitWidth(w, false);
-          }
-        }
+      case llvm::Instruction::AShr:
+        c = queryScalar(out, op0).shift(I.getOpcode(), queryScalar(out, op1),
+                                        w);
         break;
-      }
       case llvm::Instruction::And:
       case llvm::Instruction::Or:
       case llvm::Instruction::Xor:
@@ -846,6 +1030,31 @@ CongruenceState CongruenceDomain::post(const Transition &t,
       default:
         break;
       }
+      if (op0 && op1) {
+        auto left = queryScalar(out, op0), right = queryScalar(out, op1);
+        if ((I.getOpcode() == llvm::Instruction::Add ||
+             I.getOpcode() == llvm::Instruction::Sub) &&
+            right.isConstant() && right.constantValue() == 0)
+          c = left;
+        if (I.getOpcode() == llvm::Instruction::Add && left.isConstant() &&
+            left.constantValue() == 0)
+          c = right;
+        if (I.getOpcode() == llvm::Instruction::Mul) {
+          if (right.isConstant() && right.constantValue() == 1)
+            c = left;
+          if (left.isConstant() && left.constantValue() == 1)
+            c = right;
+        }
+      }
+      if (op0 && op0 == op1 && !llvm::isa<llvm::UndefValue>(op0) &&
+          !llvm::isa<llvm::PoisonValue>(op0)) {
+        if (I.getOpcode() == llvm::Instruction::Xor ||
+            I.getOpcode() == llvm::Instruction::Sub)
+          c = Congruence::constant(0);
+        else if (I.getOpcode() == llvm::Instruction::And ||
+                 I.getOpcode() == llvm::Instruction::Or)
+          c = queryScalar(out, op0);
+      }
       if (I.isShift()) {
         auto amount = queryScalar(out, op1);
         if (amount.isConstant() &&
@@ -853,17 +1062,17 @@ CongruenceState CongruenceDomain::post(const Transition &t,
              static_cast<uint64_t>(amount.constantValue()) >= w))
           c = Congruence::top();
       }
-      // Exact singleton operations (including casts) share the same width
-      // and signedness rules as the interval and gauge domains.
-      if (op0 && queryScalar(out, op0).isConstant() &&
-          (!llvm::isa<llvm::BinaryOperator>(I) ||
-           (op1 && queryScalar(out, op1).isConstant()))) {
-        if (auto scalar =
-                machine_integer::transfer(I, [&](const llvm::Value *v) {
-                  return queryScalar(out, v).toInterval();
-                }))
-          c = scalar->isPoint() ? Congruence::constant(*scalar->lo)
-                                : Congruence::top();
+      // The interval projection can discover a singleton even when the
+      // congruence operand is not one (notably small-width nsw operations).
+      if (auto scalar = machine_integer::transfer(I, [&](const llvm::Value *v) {
+            return CongruenceDomain::queryInterval(out, v);
+          })) {
+        if (scalar->isPoint())
+          c = Congruence::constant(*scalar->lo);
+        else if (op0 && queryScalar(out, op0).isConstant() &&
+                 (!llvm::isa<llvm::BinaryOperator>(I) ||
+                  (op1 && queryScalar(out, op1).isConstant())))
+          c = Congruence::top();
       }
       out.set(&I, c);
     }
@@ -939,7 +1148,8 @@ CongruenceState CongruenceDomain::postCall(const Transition &t,
   if (callerState.isBottom() || !t.call || !t.callee)
     return callerState;
   State projected(false);
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const llvm::Function *caller =
+      t.source ? t.source->getParent() : t.call->getFunction();
   const llvm::Module *M = t.callee ? t.callee->getParent()
                                    : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
@@ -981,20 +1191,48 @@ CongruenceState CongruenceDomain::postReturn(const Transition &t,
   if (callerState.isBottom() || calleeSummary.isBottom())
     return bottom();
   State out = callerState;
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const llvm::Function *caller =
+      t.source ? t.source->getParent()
+               : (t.call ? t.call->getFunction() : nullptr);
   const llvm::Function *callee = t.callee;
-  const HeapRegionOracle *O =
-      callee ? resolveOracle(callee->getParent()) : oracle_;
+  const llvm::Module *M =
+      callee ? callee->getParent() : (caller ? caller->getParent() : nullptr);
+  const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   out.regionMemory() = calleeSummary.regionMemory();
+  if (O)
+    out.regionMemory().eraseIf([&](const RegionKey &key) {
+      return (callee && O->isLocalAllocaOf(key.regionId, *callee)) ||
+             (caller && O->isStrictlyLocalTo(key.regionId, *caller));
+    });
   if (O && caller) {
-    for (const auto &kv : callerState.regionMemory().entries()) {
+    std::set<uint32_t> privateRegions;
+    for (const auto &kv : callerState.regionMemory().entries())
       if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-        out.regionMemory().strongUpdate(kv.first, kv.second);
-    }
+        privateRegions.insert(kv.first.regionId);
+    for (const auto &kv : callerState.regionMemory().smashedEntries())
+      if (O->isStrictlyLocalTo(kv.first, *caller))
+        privateRegions.insert(kv.first);
+    for (uint32_t region : privateRegions)
+      out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
   }
-  if (t.call && callee && !t.call->getType()->isVoidTy() &&
-      t.call->getType()->isIntegerTy() &&
-      t.call->getType()->getIntegerBitWidth() <= 64) {
+  if (t.call) {
+    out.set(t.call, Congruence::top());
+    out.setPtrAlignment(t.call, Congruence::top());
+  }
+  if (t.call && callee && t.call->getType()->isPointerTy()) {
+    Congruence acc = Congruence::bottom();
+    for (const llvm::BasicBlock &bb : *callee) {
+      if (const auto *ret =
+              llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator());
+          ret && ret->getReturnValue())
+        acc = acc.join(
+            resolveAlignment(calleeSummary, ret->getReturnValue(), dl));
+    }
+    out.setPtrAlignment(t.call, acc.isBottom() ? Congruence::top() : acc);
+  } else if (t.call && callee && !t.call->getType()->isVoidTy() &&
+             t.call->getType()->isIntegerTy() &&
+             t.call->getType()->getIntegerBitWidth() <= 64) {
     Congruence acc = Congruence::bottom();
     for (const llvm::BasicBlock &bb : *callee) {
       if (const auto *ret =

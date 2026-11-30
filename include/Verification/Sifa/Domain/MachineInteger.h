@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llvm/IR/ConstantRange.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
 
@@ -58,6 +59,16 @@ std::optional<Interval> transfer(const llvm::Instruction &inst, Query query) {
     return Interval::top();
   std::optional<llvm::ConstantRange> result;
   if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&inst)) {
+    if (inst.getOperand(0) == inst.getOperand(1) &&
+        !llvm::isa<llvm::UndefValue>(inst.getOperand(0)) &&
+        !llvm::isa<llvm::PoisonValue>(inst.getOperand(0))) {
+      if (binary->getOpcode() == llvm::Instruction::Sub ||
+          binary->getOpcode() == llvm::Instruction::Xor)
+        return Interval::point(0);
+      if (binary->getOpcode() == llvm::Instruction::And ||
+          binary->getOpcode() == llvm::Instruction::Or)
+        return query(inst.getOperand(0));
+    }
     const auto lhs = toRange(query(inst.getOperand(0)), bits);
     const auto rhs = toRange(query(inst.getOperand(1)), bits);
     unsigned flags = 0;

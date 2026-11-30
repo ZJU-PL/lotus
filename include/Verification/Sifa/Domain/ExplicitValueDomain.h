@@ -29,9 +29,11 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <stdexcept>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -101,13 +103,38 @@ struct ExplicitValueState {
   explicit ExplicitValueState(bool isBottom) : isBottom_(isBottom) {}
 
   bool isBottom() const { return isBottom_; }
+  void setBottom(bool b) {
+    isBottom_ = b;
+    if (b) {
+      map_.clear();
+      memory_.clear();
+      regionMemory_.clear();
+      zeroInitRegions_.clear();
+    }
+  }
+  static ExplicitValue literalValue(const llvm::Value *v) {
+    if (const auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(v)) {
+      if (constant->getBitWidth() <= 64)
+        return ExplicitValue::constant(constant->getBitWidth() == 1
+                                           ? !constant->isZero()
+                                           : constant->getSExtValue());
+    }
+    if (const auto *null = llvm::dyn_cast_or_null<llvm::ConstantPointerNull>(v))
+      if (null->getType()->getPointerAddressSpace() == 0)
+        return ExplicitValue::constant(0);
+    return ExplicitValue::top();
+  }
   std::optional<ExplicitValue> get(const llvm::Value *v) const {
+    if (isBottom_)
+      return ExplicitValue::top();
     auto it = map_.find(v);
     if (it == map_.end())
       return ExplicitValue::top();
     return it->second;
   }
   void set(const llvm::Value *v, ExplicitValue val) {
+    if (!v || isBottom_)
+      return;
     if (val.isTop())
       map_.erase(v);
     else
@@ -120,6 +147,8 @@ struct ExplicitValueState {
     return it->second;
   }
   void setMemory(const llvm::Value *region, ExplicitValue val) {
+    if (isBottom_)
+      return;
     if (val.isTop())
       memory_.erase(region);
     else
@@ -134,9 +163,113 @@ struct ExplicitValueState {
   }
 
   bool operator==(const ExplicitValueState &rhs) const {
+    if (isBottom_ || rhs.isBottom_)
+      return isBottom_ == rhs.isBottom_;
     return isBottom_ == rhs.isBottom_ && map_ == rhs.map_ &&
            memory_ == rhs.memory_ && regionMemory_ == rhs.regionMemory_ &&
            zeroInitRegions_ == rhs.zeroInitRegions_;
+  }
+
+  ExplicitValueState meet(const ExplicitValueState &other) const {
+    if (isBottom_ || other.isBottom_)
+      return ExplicitValueState(true);
+    bool conflict = false;
+    auto intersect = [&](const ExplicitValue &a, const ExplicitValue &b) {
+      if (a.isTop())
+        return b;
+      if (b.isTop() || a == b)
+        return a;
+      conflict = true;
+      return ExplicitValue::top();
+    };
+    ExplicitValueState out;
+    for (const auto *state : {this, &other}) {
+      for (const auto &entry : state->map_) {
+        out.set(entry.first, intersect(*out.get(entry.first), entry.second));
+        if (out.isBottom_ || conflict)
+          return ExplicitValueState(true);
+      }
+      for (const auto &entry : state->memory_)
+        out.setMemory(entry.first,
+                      intersect(*out.getMemory(entry.first), entry.second));
+      out.zeroInitRegions_.insert(state->zeroInitRegions_.begin(),
+                                  state->zeroInitRegions_.end());
+    }
+    out.regionMemory_ = regionMemory_;
+    out.regionMemory_.meetWithFn(other.regionMemory_, intersect);
+    // A zero-initialized object is a constraint on every access width, even
+    // when its zero fact is not materialized as a smashed-memory entry.
+    for (const auto &entry : out.regionMemory_.entries())
+      if (out.zeroInitRegions_.count(entry.first.regionId))
+        intersect(entry.second, ExplicitValue::constant(0));
+    for (const auto &entry : out.regionMemory_.smashedEntries())
+      if (out.zeroInitRegions_.count(entry.first))
+        intersect(entry.second.val, ExplicitValue::constant(0));
+    return conflict ? ExplicitValueState(true) : out;
+  }
+  ExplicitValueState narrow(const ExplicitValueState &other) const {
+    // Conjunction can only add a flat-domain fact per tracked name/cell.
+    return meet(other);
+  }
+
+  void forget(const llvm::Value *v) {
+    requireVariable(v);
+    map_.erase(v);
+  }
+  void project(const std::set<const llvm::Value *> &keep) {
+    for (auto it = map_.begin(); it != map_.end();)
+      if (!llvm::isa<llvm::Constant>(it->first) && !keep.count(it->first))
+        it = map_.erase(it);
+      else
+        ++it;
+  }
+  void rename(const std::map<const llvm::Value *, const llvm::Value *> &names) {
+    std::set<const llvm::Value *> targets;
+    for (const auto &entry : names) {
+      requireVariable(entry.first);
+      requireVariable(entry.second);
+      if (entry.first->getType() != entry.second->getType() ||
+          !targets.insert(entry.second).second)
+        throw std::invalid_argument(
+            "Explicit-value renaming must be injective and preserve types");
+    }
+    if (isBottom_)
+      return;
+    const auto before = map_;
+    for (const auto &entry : names) {
+      map_.erase(entry.first);
+      map_.erase(entry.second);
+    }
+    for (const auto &entry : names) {
+      const auto value = before.find(entry.first);
+      set(entry.second,
+          value == before.end() ? ExplicitValue::top() : value->second);
+    }
+  }
+  void assignCopy(const llvm::Value *destination, const llvm::Value *source) {
+    requireVariable(destination);
+    if (!source || destination->getType() != source->getType())
+      throw std::invalid_argument("Explicit-value copy must preserve types");
+    if (!isBottom_) {
+      // LLVM definitions/attributes do not constrain mutable abstract names.
+      // Literal constants are immutable and can be interpreted directly.
+      if (llvm::isa<llvm::UndefValue>(source) ||
+          llvm::isa<llvm::PoisonValue>(source)) {
+        set(destination, ExplicitValue::top());
+        return;
+      }
+      const bool literal = llvm::isa<llvm::ConstantInt>(source) ||
+                           llvm::isa<llvm::ConstantPointerNull>(source);
+      const auto value = literal ? literalValue(source) : *get(source);
+      set(destination, value);
+    }
+  }
+
+private:
+  static void requireVariable(const llvm::Value *v) {
+    if (!v || llvm::isa<llvm::Constant>(v) ||
+        (!v->getType()->isIntegerTy() && !v->getType()->isPointerTy()))
+      throw std::invalid_argument("Expected an integer or pointer variable");
   }
 };
 
@@ -187,17 +320,11 @@ public:
     if (b.isBottom())
       return false;
     for (const auto &kv : b.map_) {
-      auto oa = a.get(kv.first);
-      if (!oa.has_value() || oa->isTop())
-        return false;
-      if (*oa->value != *kv.second.value)
+      if (!ExplicitRegionOps::leq(*a.get(kv.first), kv.second))
         return false;
     }
     for (const auto &kv : b.memory_) {
-      auto oa = a.getMemory(kv.first);
-      if (!oa.has_value() || oa->isTop())
-        return false;
-      if (*oa->value != *kv.second.value)
+      if (!ExplicitRegionOps::leq(*a.getMemory(kv.first), kv.second))
         return false;
     }
     if (!a.regionMemory().leq(b.regionMemory()))
@@ -216,12 +343,12 @@ public:
     State r;
     for (const auto &kv : a.map_) {
       auto ob = b.get(kv.first);
-      if (ob.has_value() && !ob->isTop() && *ob->value == *kv.second.value)
+      if (ob.has_value() && !ob->isTop() && *ob == kv.second)
         r.set(kv.first, kv.second);
     }
     for (const auto &kv : a.memory_) {
       auto ob = b.getMemory(kv.first);
-      if (ob.has_value() && !ob->isTop() && *ob->value == *kv.second.value)
+      if (ob.has_value() && !ob->isTop() && *ob == kv.second)
         r.setMemory(kv.first, kv.second);
     }
     r.regionMemory() = a.regionMemory();
@@ -234,6 +361,39 @@ public:
   }
   State widen(const State &prev, const State &next) const override {
     return join(prev, next);
+  }
+  State meet(const State &a, const State &b) const override { return a.meet(b); }
+  bool supportsMeet() const override { return true; }
+  State narrow(const State &a, const State &b) const override {
+    return a.narrow(b);
+  }
+  bool supportsNarrowing() const override { return true; }
+
+  static std::vector<const llvm::Value *> trackedVariables(const State &s) {
+    std::vector<const llvm::Value *> variables;
+    for (const auto &entry : s.map_)
+      if (!llvm::isa<llvm::Constant>(entry.first))
+        variables.push_back(entry.first);
+    return variables;
+  }
+  State forget(State s, const llvm::Value *v) const {
+    s.forget(v);
+    return s;
+  }
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    s.project(keep);
+    return s;
+  }
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    s.rename(names);
+    return s;
+  }
+  State assignCopy(State s, const llvm::Value *destination,
+                   const llvm::Value *source) const {
+    s.assignCopy(destination, source);
+    return s;
   }
 
   /// Block-wise fast path: do not track constants for this block (sound, less
@@ -542,26 +702,40 @@ public:
     }
     out.regionMemory() = calleeSummary.regionMemory();
     out.zeroInitRegions() = calleeSummary.zeroInitRegions();
-    if (O && callee) {
+    if (O) {
+      auto privateFrame = [&](uint32_t id) {
+        return (callee && O->isLocalAllocaOf(id, *callee)) ||
+               (caller && O->isStrictlyLocalTo(id, *caller));
+      };
       out.regionMemory().eraseIf(
-          [&](const RegionKey &k) { return O->isLocalAllocaOf(k.regionId, *callee); });
+          [&](const RegionKey &k) { return privateFrame(k.regionId); });
       for (auto zit = out.zeroInitRegions().begin();
            zit != out.zeroInitRegions().end();) {
-        if (O->isLocalAllocaOf(*zit, *callee))
+        if (privateFrame(*zit))
           zit = out.zeroInitRegions().erase(zit);
         else
           ++zit;
       }
     }
     if (O && caller) {
+      std::set<uint32_t> privateRegions;
       for (const auto &kv : callerState.regionMemory().entries()) {
         if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-          out.regionMemory().strongUpdate(kv.first, kv.second);
+          privateRegions.insert(kv.first.regionId);
       }
+      for (const auto &kv : callerState.regionMemory().smashedEntries())
+        if (O->isStrictlyLocalTo(kv.first, *caller))
+          privateRegions.insert(kv.first);
       for (uint32_t zid : callerState.zeroInitRegions()) {
-        if (O->isStrictlyLocalTo(zid, *caller))
+        if (O->isStrictlyLocalTo(zid, *caller)) {
+          privateRegions.insert(zid);
           out.zeroInitRegions().insert(zid);
+        }
       }
+      // Frame restoration copies constraints, including overlapping cells and
+      // all access-width summaries; it does not perform memory writes.
+      for (uint32_t region : privateRegions)
+        out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
     }
     if (t.call && !t.call->getType()->isVoidTy())
       out.set(t.call, returnedValue(*callee, calleeSummary));

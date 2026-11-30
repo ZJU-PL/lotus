@@ -1,6 +1,7 @@
 //===-- Verification/Sifa/Domain/IntervalValue.h --------------------------===//
 //
-// Core signed 64-bit Interval lattice value and RegionMemoryMap operations.
+// Mathematical intervals with signed 64-bit finite bounds. Machine arithmetic
+// is handled by MachineInteger.h; unrepresentable bounds round outward.
 //
 //===----------------------------------------------------------------------===//
 
@@ -8,12 +9,64 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <optional>
 #include <vector>
 
 namespace lotus {
 namespace sifa {
+
+namespace interval_detail {
+struct Endpoint {
+  int infinity = 0;
+  __int128 value = 0;
+  static Endpoint lower(std::optional<int64_t> value) {
+    return value ? Endpoint{0, *value} : Endpoint{-1, 0};
+  }
+  static Endpoint upper(std::optional<int64_t> value) {
+    return value ? Endpoint{0, *value} : Endpoint{1, 0};
+  }
+  int sign() const {
+    return infinity ? infinity : (value > 0 ? 1 : value < 0 ? -1 : 0);
+  }
+  bool operator<(const Endpoint &other) const {
+    if (infinity != other.infinity)
+      return infinity < other.infinity;
+    return infinity == 0 && value < other.value;
+  }
+};
+inline std::optional<int64_t> lowerBound(const Endpoint &bound) {
+  if (bound.infinity < 0 || bound.value < std::numeric_limits<int64_t>::min())
+    return std::nullopt;
+  if (bound.infinity > 0 || bound.value > std::numeric_limits<int64_t>::max())
+    return std::numeric_limits<int64_t>::max();
+  return static_cast<int64_t>(bound.value);
+}
+inline std::optional<int64_t> upperBound(const Endpoint &bound) {
+  if (bound.infinity > 0 || bound.value > std::numeric_limits<int64_t>::max())
+    return std::nullopt;
+  if (bound.infinity < 0 || bound.value < std::numeric_limits<int64_t>::min())
+    return std::numeric_limits<int64_t>::min();
+  return static_cast<int64_t>(bound.value);
+}
+inline Endpoint multiply(Endpoint a, Endpoint b) {
+  if (a.sign() == 0 || b.sign() == 0)
+    return {};
+  if (a.infinity || b.infinity)
+    return {a.sign() * b.sign(), 0};
+  return {0, a.value * b.value};
+}
+inline Endpoint divide(Endpoint a, Endpoint b) {
+  // The denominator interval excludes zero. Finite/infinite tends to zero;
+  // infinite/infinite corners do not introduce extrema beyond other corners.
+  if (b.infinity)
+    return {};
+  if (a.infinity)
+    return {a.sign() * b.sign(), 0};
+  return {0, a.value / b.value};
+}
+} // namespace interval_detail
 
 struct SatisfyingInputs;
 
@@ -127,90 +180,76 @@ struct Interval {
   Interval negate() const {
     if (isBottom())
       return bottom();
-    Interval r;
-    if (hi) {
-      int64_t negHi;
-      if (!__builtin_sub_overflow(int64_t{0}, *hi, &negHi))
-        r.lo = negHi;
-    }
-    if (lo) {
-      int64_t negLo;
-      if (!__builtin_sub_overflow(int64_t{0}, *lo, &negLo))
-        r.hi = negLo;
-    }
-    return r;
+    Interval result;
+    if (hi)
+      result.lo = interval_detail::lowerBound({0, -static_cast<__int128>(*hi)});
+    if (lo)
+      result.hi = interval_detail::upperBound({0, -static_cast<__int128>(*lo)});
+    return result;
   }
   Interval add(const Interval &rhs) const {
     if (isBottom() || rhs.isBottom())
       return bottom();
-    Interval r;
-    if (lo && rhs.lo) {
-      int64_t sum;
-      r.lo = __builtin_add_overflow(*lo, *rhs.lo, &sum)
-                 ? std::nullopt
-                 : std::optional<int64_t>(sum);
-    }
-    if (hi && rhs.hi) {
-      int64_t sum;
-      r.hi = __builtin_add_overflow(*hi, *rhs.hi, &sum)
-                 ? std::nullopt
-                 : std::optional<int64_t>(sum);
-    }
-    return r;
+    Interval result;
+    if (lo && rhs.lo)
+      result.lo = interval_detail::lowerBound(
+          {0, static_cast<__int128>(*lo) + *rhs.lo});
+    if (hi && rhs.hi)
+      result.hi = interval_detail::upperBound(
+          {0, static_cast<__int128>(*hi) + *rhs.hi});
+    return result;
   }
   Interval subtract(const Interval &rhs) const {
     if (isBottom() || rhs.isBottom())
       return bottom();
-    Interval r;
-    if (lo && rhs.hi) {
-      int64_t diff;
-      r.lo = __builtin_sub_overflow(*lo, *rhs.hi, &diff)
-                 ? std::nullopt
-                 : std::optional<int64_t>(diff);
-    }
-    if (hi && rhs.lo) {
-      int64_t diff;
-      r.hi = __builtin_sub_overflow(*hi, *rhs.lo, &diff)
-                 ? std::nullopt
-                 : std::optional<int64_t>(diff);
-    }
-    return r;
+    Interval result;
+    if (lo && rhs.hi)
+      result.lo = interval_detail::lowerBound(
+          {0, static_cast<__int128>(*lo) - *rhs.hi});
+    if (hi && rhs.lo)
+      result.hi = interval_detail::upperBound(
+          {0, static_cast<__int128>(*hi) - *rhs.lo});
+    return result;
   }
-  /// Ultimate-aligned: [a,b]*[c,d] = [min(ac,ad,bc,bd), max(ac,ad,bc,bd)].
-  /// Uses overflow-safe multiplication; returns top on any overflow.
   Interval multiply(const Interval &rhs) const {
     if (isBottom() || rhs.isBottom())
       return bottom();
-    if (!lo || !hi || !rhs.lo || !rhs.hi)
-      return top();
-    int64_t v00, v01, v10, v11;
-    if (__builtin_mul_overflow(*lo, *rhs.lo, &v00) ||
-        __builtin_mul_overflow(*lo, *rhs.hi, &v01) ||
-        __builtin_mul_overflow(*hi, *rhs.lo, &v10) ||
-        __builtin_mul_overflow(*hi, *rhs.hi, &v11))
-      return top();
-    return {std::min({v00, v01, v10, v11}), std::max({v00, v01, v10, v11}),
+    using interval_detail::Endpoint;
+    const Endpoint corners[] = {
+        interval_detail::multiply(Endpoint::lower(lo), Endpoint::lower(rhs.lo)),
+        interval_detail::multiply(Endpoint::lower(lo), Endpoint::upper(rhs.hi)),
+        interval_detail::multiply(Endpoint::upper(hi), Endpoint::lower(rhs.lo)),
+        interval_detail::multiply(Endpoint::upper(hi),
+                                  Endpoint::upper(rhs.hi))};
+    return {interval_detail::lowerBound(
+                *std::min_element(std::begin(corners), std::end(corners))),
+            interval_detail::upperBound(
+                *std::max_element(std::begin(corners), std::end(corners))),
             false};
   }
-  /// Ultimate: divide; containsZero(rhs) => top.
   Interval divide(const Interval &rhs) const {
     if (isBottom() || rhs.isBottom())
       return bottom();
-    if (rhs.containsZero())
-      return top();
-    if (!lo || !hi || !rhs.lo || !rhs.hi)
-      return top();
-    auto safeDiv = [](int64_t a, int64_t b, int64_t &out) -> bool {
-      if (b == 0 || (a == std::numeric_limits<int64_t>::min() && b == -1))
-        return false;
-      out = a / b;
-      return true;
-    };
-    int64_t v00, v01, v10, v11;
-    if (!safeDiv(*lo, *rhs.lo, v00) || !safeDiv(*lo, *rhs.hi, v01) ||
-        !safeDiv(*hi, *rhs.lo, v10) || !safeDiv(*hi, *rhs.hi, v11))
-      return top();
-    return {std::min({v00, v01, v10, v11}), std::max({v00, v01, v10, v11}),
+    if (rhs.containsZero()) {
+      if (rhs.isPoint())
+        return top();
+      Interval result = bottom();
+      if (!rhs.lo || *rhs.lo < 0)
+        result = result.join(divide({rhs.lo, -1, false}));
+      if (!rhs.hi || *rhs.hi > 0)
+        result = result.join(divide({1, rhs.hi, false}));
+      return result;
+    }
+    using interval_detail::Endpoint;
+    const Endpoint corners[] = {
+        interval_detail::divide(Endpoint::lower(lo), Endpoint::lower(rhs.lo)),
+        interval_detail::divide(Endpoint::lower(lo), Endpoint::upper(rhs.hi)),
+        interval_detail::divide(Endpoint::upper(hi), Endpoint::lower(rhs.lo)),
+        interval_detail::divide(Endpoint::upper(hi), Endpoint::upper(rhs.hi))};
+    return {interval_detail::lowerBound(
+                *std::min_element(std::begin(corners), std::end(corners))),
+            interval_detail::upperBound(
+                *std::max_element(std::begin(corners), std::end(corners))),
             false};
   }
   /// Ultimate: intersect — [max(lo,rhs.lo), min(hi,rhs.hi)]; unbounded sides
@@ -238,14 +277,13 @@ struct Interval {
     if (!hasLower() && !hasUpper())
       return bottom();
     if (hasLower() && !hasUpper()) {
-      if (*lo == std::numeric_limits<int64_t>::min())
-        return bottom();
-      return {std::nullopt, std::optional<int64_t>(*lo - 1), false};
+      return {std::nullopt,
+              interval_detail::upperBound({0, static_cast<__int128>(*lo) - 1}),
+              false};
     }
     if (!hasLower() && hasUpper()) {
-      if (*hi == std::numeric_limits<int64_t>::max())
-        return bottom();
-      return {std::optional<int64_t>(*hi + 1), std::nullopt, false};
+      return {interval_detail::lowerBound({0, static_cast<__int128>(*hi) + 1}),
+              std::nullopt, false};
     }
     return top();
   }
@@ -269,6 +307,9 @@ struct IntervalRegionOps {
   }
   static Interval widen(const Interval &a, const Interval &b) {
     return a.widen(b);
+  }
+  static Interval meet(const Interval &a, const Interval &b) {
+    return a.intersect(b);
   }
   static bool leq(const Interval &ia, const Interval &ib) {
     if (ia.isBottom())

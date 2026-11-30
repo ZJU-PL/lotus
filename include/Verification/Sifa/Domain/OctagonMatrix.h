@@ -56,6 +56,98 @@ public:
     }
   }
 
+  enum class ClosureUpdate { Unchanged, Incremental, FullClosure, Bottom };
+
+  /// Add term(j) - term(i) <= c, including its coherent counterpart, to an
+  /// integer tight-closed matrix. Except for an already inconsistent matrix,
+  /// the input must be consistent and closed; absent diagonal zeros are
+  /// allowed. A consistent fast-path result remains tight-closed. Bottom is
+  /// represented by a negative diagonal, as in strongClosureInPlace().
+  ///
+  /// Two directed-edge shortest-path updates followed by integer tightening
+  /// cost O(dim()^2), with O(dim()) temporary storage. At extreme bounds the
+  /// existing full closure's overflow-skipping policy is not equivalent to
+  /// mathematical shortest paths. In that case use full closure unchanged,
+  /// rather than silently changing its arithmetic semantics or promising
+  /// canonical closure at those bounds. FullClosure can also produce bottom;
+  /// callers can use hasNegativeSelfLoop() in every case.
+  ClosureUpdate tightenAndClose(std::size_t i, std::size_t j, int64_t c) {
+    if (i >= dim_ || j >= dim_)
+      return ClosureUpdate::Unchanged;
+    if (hasNegativeSelfLoop())
+      return ClosureUpdate::Bottom;
+
+    // With edge magnitudes bounded by B, a simple path has at most d-1
+    // edges, and Floyd's sums use at most 2(d-1) edges. The two incremental
+    // updates use at most three and then seven original bounds. This guard
+    // certifies that both algorithms can use exact int64 arithmetic. It also
+    // avoids relying on an overflow-skipping full closure being canonical.
+    const __int128 divisor =
+        std::max<__int128>(7, 2 * static_cast<__int128>(dim_));
+    const int64_t safeMagnitude =
+        static_cast<int64_t>(std::numeric_limits<int64_t>::max() / divisor);
+    bool safe = c >= -safeMagnitude && c <= safeMagnitude;
+    for (std::size_t row = 0; row < dim_ && safe; ++row)
+      for (std::size_t col = 0; col < dim_; ++col) {
+        const std::size_t at = row * stride_ + col;
+        if (finite_[at] &&
+            (data_[at] < -safeMagnitude || data_[at] > safeMagnitude)) {
+          safe = false;
+          break;
+        }
+      }
+    if (!safe) {
+      setMin(i, j, c);
+      setMin(j ^ 1, i ^ 1, c);
+      strongClosureInPlace();
+      return ClosureUpdate::FullClosure;
+    }
+
+    for (std::size_t node = 0; node < dim_; ++node)
+      setMin(node, node, 0);
+    const auto old = get(i, j), coherent = get(j ^ 1, i ^ 1);
+    if (old && *old <= c && coherent && *coherent <= c)
+      return ClosureUpdate::Unchanged;
+
+    std::vector<std::optional<int64_t>> incoming(dim_), outgoing(dim_);
+    auto addDirectedEdge = [&](std::size_t from, std::size_t to) {
+      if (auto previous = get(from, to))
+        if (*previous <= c)
+          return true;
+      if (auto reverse = get(to, from))
+        if (static_cast<__int128>(*reverse) + c < 0) {
+          set(from, from, -1);
+          return false;
+        }
+      // Snapshot both sides: each shortest path uses the new edge at most
+      // once when no negative cycle exists. Reading updated rows here would
+      // instead combine paths that already contain the newly added edge.
+      for (std::size_t node = 0; node < dim_; ++node) {
+        incoming[node] = get(node, from);
+        outgoing[node] = get(to, node);
+      }
+      for (std::size_t row = 0; row < dim_; ++row) {
+        if (!incoming[row])
+          continue;
+        for (std::size_t col = 0; col < dim_; ++col) {
+          if (!outgoing[col])
+            continue;
+          // The headroom certificate guarantees representability. Keep the
+          // intermediate wide so neither evaluation order can overflow.
+          const __int128 bound =
+              static_cast<__int128>(*incoming[row]) + c + *outgoing[col];
+          setMin(row, col, static_cast<int64_t>(bound));
+        }
+      }
+      return true;
+    };
+    if (!addDirectedEdge(i, j) || !addDirectedEdge(j ^ 1, i ^ 1))
+      return ClosureUpdate::Bottom;
+    tightenUnaryAndStrengthen();
+    return hasNegativeSelfLoop() ? ClosureUpdate::Bottom
+                                 : ClosureUpdate::Incremental;
+  }
+
   /// Element-wise max (join: looser bound). Same size only.
   /// +∞ is identity top: max(c, +∞) = +∞ (non-finite).
   OctagonMatrix max(const OctagonMatrix &other) const {
@@ -114,39 +206,6 @@ public:
         if (auto c = get(i, j))
           setMin(j ^ 1, i ^ 1, *c);
     }
-    auto tightenAndStrengthen = [&]() {
-      auto floorHalf = [](int64_t x) {
-        return x / 2 - ((x < 0 && x % 2 != 0) ? 1 : 0);
-      };
-      for (std::size_t i = 0; i < d; ++i) {
-        if (auto c = get(i, i ^ 1))
-          set(i, i ^ 1, 2 * floorHalf(*c));
-      }
-      for (std::size_t i = 0; i < d; ++i) {
-        auto a = get(i, i ^ 1), b = get(i ^ 1, i);
-        if (a && b && static_cast<__int128>(*a) + *b < 0) {
-          set(i, i, -1);
-          return;
-        }
-      }
-      // Includes pairs in different graph components: independent unary
-      // bounds still imply binary octagonal constraints.
-      for (std::size_t i = 0; i < d; ++i) {
-        auto a = get(i, i ^ 1);
-        if (!a)
-          continue;
-        for (std::size_t j = 0; j < d; ++j) {
-          auto b = get(j ^ 1, j);
-          if (!b)
-            continue;
-          const __int128 bound =
-              static_cast<__int128>(floorHalf(*a)) + floorHalf(*b);
-          if (bound >= std::numeric_limits<int64_t>::min() &&
-              bound <= std::numeric_limits<int64_t>::max())
-            setMin(i, j, static_cast<int64_t>(bound));
-        }
-      }
-    };
 
     if (n_ == 1) {
       auto relaxSelf = [&](std::size_t a, std::size_t b) {
@@ -164,7 +223,7 @@ public:
       };
       relaxSelf(0, 1);
       relaxSelf(1, 0);
-      tightenAndStrengthen();
+      tightenUnaryAndStrengthen();
       return;
     }
 
@@ -273,7 +332,7 @@ public:
         }
       }
     }
-    tightenAndStrengthen();
+    tightenUnaryAndStrengthen();
   }
 
   /// Return connected variable packs (each vector lists variable indices 0..n-1
@@ -418,6 +477,47 @@ public:
       }
     }
     return false;
+  }
+
+  /// Exact image of a closed matrix under dst = sign * src + offset.
+  /// Includes self assignments. Bounds outside int64_t are rounded outward;
+  /// unrepresentable unary bounds remain an independent precision limit of
+  /// the dense matrix representation. Node substitution preserves relations.
+  void assignAffineFromClosed(std::size_t dst, std::size_t src, int sign,
+                              int64_t offset) {
+    if (dst >= n_ || src >= n_ || (sign != 1 && sign != -1))
+      return;
+    const OctagonMatrix before = *this;
+    for (std::size_t i = 0; i < dim_; ++i)
+      for (std::size_t j = 0; j < dim_; ++j) {
+        if (i / 2 != dst && j / 2 != dst)
+          continue;
+        const bool replaceI = i / 2 == dst, replaceJ = j / 2 == dst;
+        const std::size_t oldI =
+            replaceI ? 2 * src + ((i & 1) ^ (sign < 0)) : i;
+        const std::size_t oldJ =
+            replaceJ ? 2 * src + ((j & 1) ^ (sign < 0)) : j;
+        auto old =
+            oldI == oldJ ? std::optional<int64_t>(0) : before.get(oldI, oldJ);
+        const std::size_t at = i * stride_ + j;
+        if (!old) {
+          finite_[at] = 0;
+          continue;
+        }
+        const __int128 deltaI =
+            replaceI ? ((i & 1) ? -static_cast<__int128>(offset) : offset) : 0;
+        const __int128 deltaJ =
+            replaceJ ? ((j & 1) ? -static_cast<__int128>(offset) : offset) : 0;
+        const __int128 value = static_cast<__int128>(*old) + deltaJ - deltaI;
+        if (value > std::numeric_limits<int64_t>::max()) {
+          finite_[at] = 0;
+          continue;
+        }
+        data_[at] = value < std::numeric_limits<int64_t>::min()
+                        ? std::numeric_limits<int64_t>::min()
+                        : static_cast<int64_t>(value);
+        finite_[at] = 1;
+      }
   }
 
   /// Append one unconstrained variable at the end in place using geometric
@@ -944,6 +1044,39 @@ public:
   }
 
 private:
+  void tightenUnaryAndStrengthen() {
+    auto floorHalf = [](int64_t x) {
+      return x / 2 - ((x < 0 && x % 2 != 0) ? 1 : 0);
+    };
+    for (std::size_t i = 0; i < dim_; ++i)
+      if (auto c = get(i, i ^ 1))
+        set(i, i ^ 1, 2 * floorHalf(*c));
+    for (std::size_t i = 0; i < dim_; ++i) {
+      auto a = get(i, i ^ 1), b = get(i ^ 1, i);
+      if (a && b && static_cast<__int128>(*a) + *b < 0) {
+        set(i, i, -1);
+        return;
+      }
+    }
+    // Includes pairs in different graph components: independent unary
+    // bounds still imply binary octagonal constraints.
+    for (std::size_t i = 0; i < dim_; ++i) {
+      auto a = get(i, i ^ 1);
+      if (!a)
+        continue;
+      for (std::size_t j = 0; j < dim_; ++j) {
+        auto b = get(j ^ 1, j);
+        if (!b)
+          continue;
+        const __int128 bound =
+            static_cast<__int128>(floorHalf(*a)) + floorHalf(*b);
+        if (bound >= std::numeric_limits<int64_t>::min() &&
+            bound <= std::numeric_limits<int64_t>::max())
+          setMin(i, j, static_cast<int64_t>(bound));
+      }
+    }
+  }
+
   std::size_t n_ = 0;
   std::size_t dim_ = 0;
   std::size_t stride_ = 0;

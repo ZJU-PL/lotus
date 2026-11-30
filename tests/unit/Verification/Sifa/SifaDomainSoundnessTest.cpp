@@ -161,13 +161,17 @@ TEST(SifaDomainSoundness, AllFourBitCircularIntervalsPreserveLatticeBounds) {
   for (const auto &a : values)
     for (const auto &b : values) {
       auto joined = a.join(b), widened = a.widen(b), met = a.meet(b);
+      const auto narrowed = a.narrow(b);
+      ASSERT_TRUE(narrowed.leq(a));
       for (unsigned x = 0; x < 16; ++x) {
         if (a.contains(x) || b.contains(x)) {
           ASSERT_TRUE(joined.contains(x));
           ASSERT_TRUE(widened.contains(x));
         }
-        if (a.contains(x) && b.contains(x))
+        if (a.contains(x) && b.contains(x)) {
           ASSERT_TRUE(met.contains(x));
+          ASSERT_TRUE(narrowed.contains(x));
+        }
         if (a.leq(b) && a.contains(x))
           ASSERT_TRUE(b.contains(x));
       }

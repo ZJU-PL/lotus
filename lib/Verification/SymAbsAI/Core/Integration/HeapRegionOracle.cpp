@@ -1884,6 +1884,10 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
                                                uint64_t accessBytes,
                                                const Type *) const {
   ResolvedAccess out;
+  // Access width is independent of offset precision. Preserve it even for
+  // collapsed/unknown-offset targets so typed memory summaries cannot be
+  // confused with other access widths. A negative offset still denotes a
+  // whole-object overlap and prevents strong updates.
   if (!ptr || !ptr->getType()->isPointerTy())
     return out;
 
@@ -2086,7 +2090,7 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
         rk.size = accessBytes;
       } else {
         rk.offset = -1;
-        rk.size = 0;
+        rk.size = accessBytes;
       }
       rk.isSummary = !singletonObject;
       out.kind = AccessResolutionKind::ExactTargets;
@@ -2111,7 +2115,7 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
             RegionKey rk;
             rk.regionId = rid;
             rk.offset = (rp.hasConstOffset && rp.offset >= 0) ? rp.offset : -1;
-            rk.size = (rk.offset >= 0) ? accessBytes : 0;
+            rk.size = accessBytes;
             rk.isSummary = !singleton;
             out.kind = AccessResolutionKind::ExactTargets;
             out.targets.push_back(rk);
@@ -2127,7 +2131,7 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
         RegionKey rk;
         rk.regionId = rid;
         rk.offset = (rp.hasConstOffset && rp.offset >= 0) ? rp.offset : -1;
-        rk.size = (rk.offset >= 0) ? accessBytes : 0;
+        rk.size = accessBytes;
         rk.isSummary = (rk.offset < 0 || accessBytes == 0);
         out.kind = AccessResolutionKind::ExactTargets;
         out.targets.push_back(rk);
@@ -2164,7 +2168,7 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
           RegionKey rk;
           rk.regionId = rid;
           rk.offset = (rp.hasConstOffset && rp.offset >= 0) ? rp.offset : -1;
-          rk.size = (rk.offset >= 0 && accessBytes > 0) ? accessBytes : 0;
+          rk.size = accessBytes;
           rk.isSummary = false;
           out.kind = AccessResolutionKind::ExactTargets;
           out.targets.push_back(rk);
@@ -2241,11 +2245,11 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
         rk.regionId = rid;
         if (uniqueDirectBase == base && rp.hasConstOffset && rp.offset >= 0) {
           rk.offset = rp.offset;
-          rk.size = (accessBytes > 0) ? accessBytes : 0;
+          rk.size = accessBytes;
           rk.isSummary = !singleton;
         } else {
           rk.offset = -1;
-          rk.size = 0;
+          rk.size = accessBytes;
           rk.isSummary = true;
         }
         out.targets.push_back(rk);
@@ -2270,7 +2274,7 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
           RegionKey rk;
           rk.regionId = rid;
           rk.offset = -1;
-          rk.size = 0;
+          rk.size = accessBytes;
           rk.isSummary = true;
           out.targets.push_back(rk);
         } else if (const auto *GV = dyn_cast<GlobalVariable>(base)) {
@@ -2282,7 +2286,7 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
           RegionKey rk;
           rk.regionId = rid;
           rk.offset = -1;
-          rk.size = 0;
+          rk.size = accessBytes;
           rk.isSummary = true;
           out.targets.push_back(rk);
         } else if (const auto *CB = dyn_cast<CallBase>(base)) {
@@ -2291,7 +2295,7 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
           RegionKey rk;
           rk.regionId = rid;
           rk.offset = -1;
-          rk.size = 0;
+          rk.size = accessBytes;
           rk.isSummary = true;
           out.targets.push_back(rk);
         } else {

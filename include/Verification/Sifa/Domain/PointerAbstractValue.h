@@ -362,6 +362,10 @@ struct PointerRegionOps {
                                     const PointerAbstractValue &b) {
     return a.widen(b);
   }
+  static PointerAbstractValue meet(const PointerAbstractValue &a,
+                                   const PointerAbstractValue &b) {
+    return a.narrow(b);
+  }
   static bool leq(const PointerAbstractValue &a,
                   const PointerAbstractValue &b) {
     return a.leq(b);

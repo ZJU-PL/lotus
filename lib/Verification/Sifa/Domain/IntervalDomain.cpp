@@ -975,39 +975,37 @@ IntervalState mergeReturnState(const Transition &t,
   out.regionMemory() = calleeSummary.regionMemory();
   out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
   out.zeroInitRegions() = calleeSummary.zeroInitRegions();
-  if (oracle && callee) {
-    auto isCalleeLocal = [&](const RegionKey &k) {
-      return oracle->isLocalAllocaOf(k.regionId, *callee);
+  if (oracle) {
+    auto privateFrame = [&](uint32_t id) {
+      return (callee && oracle->isLocalAllocaOf(id, *callee)) ||
+             (caller && oracle->isStrictlyLocalTo(id, *caller));
     };
-    out.regionMemory().eraseIf(isCalleeLocal);
-    out.pointerRegionMemory().eraseIf(isCalleeLocal);
+    auto isPrivateFrame = [&](const RegionKey &k) {
+      return privateFrame(k.regionId);
+    };
+    out.regionMemory().eraseIf(isPrivateFrame);
+    out.pointerRegionMemory().eraseIf(isPrivateFrame);
     for (auto zit = out.zeroInitRegions().begin();
          zit != out.zeroInitRegions().end();) {
-      if (oracle->isLocalAllocaOf(*zit, *callee))
+      if (privateFrame(*zit))
         zit = out.zeroInitRegions().erase(zit);
       else
         ++zit;
     }
   }
   if (oracle && caller) {
-    for (const auto &kv : callerState.regionMemory().entries()) {
-      if (oracle->isStrictlyLocalTo(kv.first.regionId, *caller))
-        out.regionMemory().strongUpdate(kv.first, kv.second);
-    }
-    for (const auto &kv : callerState.regionMemory().smashedEntries()) {
-      if (oracle->isStrictlyLocalTo(kv.first, *caller))
-        out.regionMemory().setSmashed(kv.first, kv.second.val,
-                                      kv.second.elemBytes);
-    }
-    for (const auto &kv : callerState.pointerRegionMemory().entries()) {
-      if (oracle->isStrictlyLocalTo(kv.first.regionId, *caller))
-        out.pointerRegionMemory().strongUpdate(kv.first, kv.second);
-    }
-    for (const auto &kv : callerState.pointerRegionMemory().smashedEntries()) {
-      if (oracle->isStrictlyLocalTo(kv.first, *caller))
-        out.pointerRegionMemory().setSmashed(kv.first, kv.second.val,
-                                             kv.second.elemBytes);
-    }
+    auto restorePrivate = [&](auto &destination, const auto &source) {
+      std::set<uint32_t> regions;
+      for (const auto &entry : source.entries())
+        regions.insert(entry.first.regionId);
+      for (const auto &entry : source.smashedEntries())
+        regions.insert(entry.first);
+      for (uint32_t region : regions)
+        if (oracle->isStrictlyLocalTo(region, *caller))
+          destination.copyRegionFrom(source, region);
+    };
+    restorePrivate(out.regionMemory(), callerState.regionMemory());
+    restorePrivate(out.pointerRegionMemory(), callerState.pointerRegionMemory());
     for (uint32_t zid : callerState.zeroInitRegions()) {
       if (oracle->isStrictlyLocalTo(zid, *caller))
         out.zeroInitRegions().insert(zid);

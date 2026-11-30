@@ -25,10 +25,7 @@ inline void forgetScalar(GaugeState &s, const llvm::Value *v) {
 }
 inline void forgetScalar(WrappedIntervalState &s, const llvm::Value *v) {
   s.set(v, WrappedInterval::top());
-  auto origins = s.origins();
-  for (const auto &entry : origins)
-    if (entry.first == v || entry.second.base == v)
-      s.clearOrigin(entry.first);
+  s.forgetOriginRelations(v);
 }
 inline OctagonState copyOctagonMetadata(OctagonState result,
                                         const OctagonState &source) {
@@ -133,6 +130,21 @@ inline void renameScalars(WrappedIntervalState &state,
       if (overwritten)
         continue;
     }
+    if (origin.other) {
+      auto other = renaming.find(origin.other);
+      if (other != renaming.end())
+        origin.other = other->second;
+      else {
+        bool overwritten = false;
+        for (const auto &r : renaming)
+          overwritten |= r.second == origin.other;
+        if (overwritten)
+          continue;
+      }
+    }
+    // The graph relation survives renaming, but the original LLVM definition
+    // still refers to its old operands and cannot justify static expansion.
+    origin.fromInstruction = false;
     state.setOrigin(key == renaming.end() ? entry.first : key->second, origin);
   }
 }
@@ -205,15 +217,20 @@ public:
             [&](const llvm::Value *v, const Interval &iv) {
               Domain::refineInterval(state, v, iv);
               return !domain_.isBottom(state);
-            }))
+            },
+            8, std::is_same<Domain, IntervalDomain>::value))
       return domain_.bottom();
     return state;
   }
   bool entails(const State &state, const LinearConstraint &constraint) const {
     LinearConstraint negation = constraint;
-    if (constraint.relation == LinearRelation::Equal)
-      negation.relation = LinearRelation::NotEqual;
-    else if (constraint.relation == LinearRelation::NotEqual)
+    if (constraint.relation == LinearRelation::Equal) {
+      LinearExpression inverse;
+      inverse.add(constraint.expression, -1);
+      return entails(state,
+                     {constraint.expression, LinearRelation::LessEqual}) &&
+             entails(state, {inverse, LinearRelation::LessEqual});
+    } else if (constraint.relation == LinearRelation::NotEqual)
       negation.relation = LinearRelation::Equal;
     else {
       negation.expression = {};
@@ -223,71 +240,309 @@ public:
     return domain_.isBottom(add(state, {negation}));
   }
   State assign(State state, const llvm::Value *v,
-               const LinearExpression &expression) const {
+               const LinearExpression &inputExpression) const {
     requireInteger(v, true);
-    validateExpression(expression);
-    Integer lower = expression.constant, upper = expression.constant;
-    bool finite = true;
-    for (const auto &term : expression.terms) {
-      if (term.second == 0)
-        continue;
-      auto value = query(state, term.first);
-      if (value.isBottom())
-        return domain_.bottom();
-      if (!value.lo || !value.hi) {
-        finite = false;
-        break;
-      }
-      lower = lower +
-              term.second * Integer(term.second >= 0 ? *value.lo : *value.hi);
-      upper = upper +
-              term.second * Integer(term.second >= 0 ? *value.hi : *value.lo);
-    }
-    forgetScalar(state, v);
-    unsigned width = v->getType()->getIntegerBitWidth();
-    if (width > 64 || !finite ||
-        upper - lower + 1 >= Integer::powerOfTwo(width))
+    validateExpression(inputExpression);
+    if (domain_.isBottom(state))
       return state;
-    auto result = llvm::ConstantRange::getNonEmpty(lower.bits(width),
-                                                   upper.bits(width) + 1);
-    Domain::refineInterval(state, v, machine_integer::fromRange(result));
-    return state;
-  }
-  State backwardAssign(State invariant, const State &post, const llvm::Value *v,
-                       const LinearExpression &expression) const {
-    requireInteger(v, true);
-    validateExpression(expression);
-    // Safe for self assignments: the output bound is read before constraints
-    // are applied to the invariant representing the old values.
-    auto desired = query(post, v);
-    if (domain_.isBottom(post) || desired.isBottom())
-      return domain_.bottom();
-    if (domain_.supportsMeet())
-      invariant = domain_.meet(invariant, forget(post, v));
-    // Linear inversion is valid only when the expression cannot wrap.
-    Integer lo = expression.constant, hi = expression.constant;
-    for (const auto &term : expression.terms) {
-      if (term.second == 0)
-        continue;
-      auto value = query(invariant, term.first);
-      if (!value.lo || !value.hi)
-        return invariant;
-      lo = lo + term.second * Integer(term.second >= 0 ? *value.lo : *value.hi);
-      hi = hi + term.second * Integer(term.second >= 0 ? *value.hi : *value.lo);
+    const unsigned width = v->getType()->getIntegerBitWidth();
+    const auto expression = normalizeMachineExpression(inputExpression, width);
+    if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+      Domain::assignLinear(state, v, expression);
+      return state;
     }
-    auto limits = machine_integer::range(v->getType()->getIntegerBitWidth());
-    if (!limits.lo || !limits.hi || lo < Integer(*limits.lo) ||
-        hi > Integer(*limits.hi))
+    const auto bounds = evaluateLinearBounds(
+        expression,
+        [&](const llvm::Value *source) { return query(state, source); }, true);
+    if (bounds.bottom)
+      return domain_.bottom();
+    if (width > 64)
+      return forget(std::move(state), v);
+    if constexpr (std::is_same<Domain, CongruenceDomain>::value) {
+      Congruence result = Congruence::constant(1).scale(expression.constant);
+      for (const auto &term : expression.terms)
+        if (term.second != 0)
+          result = result.add(
+              Domain::queryCongruence(state, term.first).scale(term.second));
+      state.set(v, result.wrapToBitWidth(
+                       width, bounds.fits(machine_integer::range(width))));
+      return state;
+    } else if constexpr (std::is_same<Domain, GaugeDomain>::value) {
+      auto machineCoefficient = [width](const Integer &coefficient) {
+        auto bits = coefficient.bits(width);
+        return width == 1 ? static_cast<int64_t>(bits.getZExtValue())
+                          : bits.getSExtValue();
+      };
+      LinearExpression normalized;
+      normalized.constant = machineCoefficient(expression.constant);
+      GaugeValue result = GaugeValue::point(normalized.constant.int64());
+      for (const auto &term : expression.terms) {
+        const int64_t coefficient = machineCoefficient(term.second);
+        if (coefficient == 0)
+          continue;
+        normalized.terms[term.first] = coefficient;
+        GaugeValue operand =
+            llvm::isa<llvm::Constant>(term.first)
+                ? GaugeValue::fromInterval(query(state, term.first))
+                : state.get(term.first);
+        result = result.add(operand.scale(coefficient));
+      }
+      const auto normalizedBounds = evaluateLinearBounds(
+          normalized,
+          [&](const llvm::Value *source) { return query(state, source); },
+          true);
+      // Counter cancellation can establish non-wrapping even when interval
+      // evaluation of the separate operands cannot.
+      const Interval gaugeBounds = result.toInterval(state.counterBounds());
+      const bool safe = normalizedBounds.fits(machine_integer::range(width)) ||
+                        (gaugeBounds.lo && gaugeBounds.hi &&
+                         IntervalDomain::intervalLeq(
+                             gaugeBounds, machine_integer::range(width)));
+      state.set(v, safe ? result
+                        : GaugeValue::fromInterval(bounds.wrapped(width)));
+      return state;
+    } else if constexpr (std::is_same<Domain, WrappedIntervalDomain>::value) {
+      WrappedInterval result = WrappedInterval::point(
+          expression.constant.bits(width).getZExtValue(), width);
+      const llvm::Value *origin = nullptr;
+      bool affineOrigin = true;
+      int originSign = 1;
+      for (const auto &term : expression.terms) {
+        if (term.second == 0)
+          continue;
+        auto operand = Domain::queryWrapped(state, term.first);
+        const unsigned sourceWidth =
+            term.first->getType()->getIntegerBitWidth();
+        if (sourceWidth > 64) {
+          result = WrappedInterval::top(width);
+          affineOrigin = false;
+          break;
+        }
+        if (sourceWidth < width)
+          operand =
+              sourceWidth == 1 ? operand.zextTo(width) : operand.sextTo(width);
+        else if (sourceWidth > width)
+          operand = operand.truncTo(width);
+        result = result.add(operand.mul(WrappedInterval::point(
+            term.second.bits(width).getZExtValue(), width)));
+        if (origin || abs(term.second) != 1 || sourceWidth != width)
+          affineOrigin = false;
+        originSign = term.second < 0 ? -1 : 1;
+        origin = term.first;
+      }
+      forgetScalar(state, v);
+      state.set(v, result);
+      if (affineOrigin && origin && origin != v &&
+          !llvm::isa<llvm::Constant>(origin)) {
+        auto offsetBits = expression.constant.bits(width);
+        const int64_t offset =
+            width == 1 ? static_cast<int64_t>(offsetBits.getZExtValue())
+                       : offsetBits.getSExtValue();
+        state.setOrigin(v, {origin, offset, originSign});
+      }
+      return state;
+    } else {
+      forgetScalar(state, v);
+      Domain::refineInterval(state, v, bounds.wrapped(width));
+      return state;
+    }
+  }
+
+  State backwardAssign(State invariant, const State &post, const llvm::Value *v,
+                       const LinearExpression &inputExpression) const {
+    requireInteger(v, true);
+    validateExpression(inputExpression);
+    if (domain_.isBottom(invariant) || domain_.isBottom(post))
+      return domain_.bottom();
+    const unsigned width = v->getType()->getIntegerBitWidth();
+    auto desired = query(post, v);
+    // Output bounds must be read before forgetting the assigned variable;
+    // the same LLVM name can denote its old value in a self assignment.
+    if (desired.isBottom())
+      return domain_.bottom();
+    auto intersectUnchanged = [&](State before, const State &after) {
+      if (domain_.supportsMeet())
+        return domain_.meet(before, forget(after, v));
+      for (auto *unchanged : Domain::trackedVariables(after))
+        if (unchanged != v)
+          Domain::refineInterval(before, unchanged, query(after, unchanged));
+      if constexpr (std::is_same<Domain, WrappedIntervalDomain>::value) {
+        for (const auto &entry : after.origins()) {
+          if (entry.first == v || entry.second.base == v ||
+              entry.second.other == v)
+            continue;
+          const auto old = before.getOrigin(entry.first);
+          if (!old)
+            before.setOrigin(entry.first, entry.second);
+          else if (old->sameRelation(entry.second)) {
+            auto combined = *old;
+            combined.fromInstruction =
+                combined.fromInstruction || entry.second.fromInstruction;
+            before.setOrigin(entry.first, combined);
+          }
+          Domain::refineInterval(before, entry.first,
+                                 query(before, entry.first));
+        }
+      }
+      return before;
+    };
+    invariant = intersectUnchanged(std::move(invariant), post);
+    if (domain_.isBottom(invariant))
+      return domain_.bottom();
+    if (width > 64)
       return invariant;
+    desired = desired.intersect(machine_integer::range(width));
+    if (desired.isBottom())
+      return domain_.bottom();
+    const auto expression = normalizeMachineExpression(inputExpression, width);
+    const auto bounds = evaluateLinearBounds(
+        expression,
+        [&](const llvm::Value *source) { return query(invariant, source); },
+        true);
+    if (bounds.bottom || bounds.wrapped(width).intersect(desired).isBottom())
+      return domain_.bottom();
+    const Interval image = bounds.wrapped(width);
+    if (image.isPoint()) {
+      State compatiblePost = post;
+      Domain::refineInterval(compatiblePost, v, image);
+      if (domain_.isBottom(compatiblePost))
+        return domain_.bottom();
+      return intersectUnchanged(std::move(invariant), compatiblePost);
+    }
+    const bool noWrap = bounds.fits(machine_integer::range(width));
+
+    if constexpr (std::is_same<Domain, CongruenceDomain>::value) {
+      Congruence target = Domain::queryCongruence(post, v);
+      if (!noWrap) {
+        const auto period =
+            Congruence::constant(1).scale(Integer::powerOfTwo(width));
+        target = target.join(target.add(period));
+      }
+      for (unsigned cycle = 0; cycle < 8; ++cycle) {
+        bool changed = false;
+        for (const auto &pivot : expression.terms) {
+          if (pivot.second == 0)
+            continue;
+          Congruence residual =
+              Congruence::constant(1).scale(expression.constant);
+          for (const auto &term : expression.terms)
+            if (term.first != pivot.first && term.second != 0)
+              residual =
+                  residual.add(Domain::queryCongruence(invariant, term.first)
+                                   .scale(term.second));
+          const auto before = Domain::queryCongruence(invariant, pivot.first);
+          auto refined =
+              before.meet(target.sub(residual).preimageMultiply(pivot.second));
+          const unsigned sourceWidth =
+              pivot.first->getType()->getIntegerBitWidth();
+          if (sourceWidth <= 64) {
+            const auto native =
+                refined.refineInterval(machine_integer::range(sourceWidth));
+            if (native.isBottom())
+              return domain_.bottom();
+            if (native.isPoint())
+              refined = Congruence::constant(*native.lo);
+          }
+          if (refined.isBottom())
+            return domain_.bottom();
+          if (refined != before && !llvm::isa<llvm::Constant>(pivot.first)) {
+            invariant.set(pivot.first, refined);
+            changed = true;
+          }
+        }
+        if (!changed)
+          break;
+      }
+      return invariant;
+    }
+
+    // Substitute known operands before inverting a modular affine operation.
+    LinearExpression folded;
+    folded.constant = expression.constant;
+    for (const auto &term : expression.terms) {
+      const auto value = query(invariant, term.first);
+      if (value.isPoint())
+        folded.constant = folded.constant + term.second * Integer(*value.lo);
+      else
+        folded.terms.emplace(term.first, term.second);
+    }
+    if (folded.terms.size() == 1) {
+      const auto &term = *folded.terms.begin();
+      const auto *source = term.first;
+      const unsigned sourceWidth = source->getType()->getIntegerBitWidth();
+      if (desired.isPoint()) {
+        // This also supports truncating assignments and non-unit coefficients:
+        // coefficient*source+offset == output (mod 2^width).
+        auto target = Congruence::constant(*desired.lo);
+        const auto period =
+            Congruence::constant(1).scale(Integer::powerOfTwo(width));
+        target = target.join(target.add(period));
+        auto solution =
+            target.sub(Congruence::constant(1).scale(folded.constant))
+                .preimageMultiply(term.second);
+        auto prior = query(invariant, source);
+        if (sourceWidth <= 64)
+          prior = prior.intersect(machine_integer::range(sourceWidth));
+        const auto refined = solution.refineInterval(prior);
+        if (refined.isBottom())
+          return domain_.bottom();
+        Domain::refineInterval(invariant, source, refined);
+      } else if (abs(term.second) == 1 && sourceWidth <= width) {
+        WrappedInterval output =
+            WrappedInterval::makeRange(*desired.lo, *desired.hi, width);
+        if constexpr (std::is_same<Domain, WrappedIntervalDomain>::value)
+          output = Domain::queryWrapped(post, v);
+        const auto offset = WrappedInterval::point(
+            folded.constant.bits(width).getZExtValue(), width);
+        auto solution =
+            term.second > 0 ? output.sub(offset) : output.negate().add(offset);
+        if constexpr (std::is_same<Domain, WrappedIntervalDomain>::value) {
+          if (sourceWidth < width)
+            solution = solution.truncTo(sourceWidth);
+          auto refined = Domain::queryWrapped(invariant, source).meet(solution);
+          if (refined.isBottom())
+            return domain_.bottom();
+          invariant.set(source, refined);
+        } else {
+          Domain::refineInterval(invariant, source,
+                                 solution.toSignedInterval().intersect(
+                                     machine_integer::range(sourceWidth)));
+        }
+      }
+    }
+    if (domain_.isBottom(invariant))
+      return domain_.bottom();
+    const auto refinedBounds = evaluateLinearBounds(
+        expression,
+        [&](const llvm::Value *source) { return query(invariant, source); },
+        true);
+    const auto adjustment = uniformWrapAdjustment(refinedBounds, width);
+    if (!adjustment)
+      return invariant;
+    auto effectiveExpression = expression;
+    effectiveExpression.constant = effectiveExpression.constant + *adjustment;
+    if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+      if (effectiveExpression.terms.size() == 1 &&
+          effectiveExpression.constant.fitsInt64()) {
+        const auto &term = *effectiveExpression.terms.begin();
+        if (abs(term.second) == 1 && !llvm::isa<llvm::Constant>(term.first)) {
+          State preimage = post;
+          Domain::preimageAffine(preimage, v, term.first,
+                                 term.second < 0 ? -1 : 1,
+                                 effectiveExpression.constant.int64());
+          return domain_.meet(invariant, preimage);
+        }
+      }
+    }
     std::vector<LinearConstraint> constraints;
     if (desired.hi) {
-      auto e = expression;
+      auto e = effectiveExpression;
       e.constant = e.constant - Integer(*desired.hi);
       constraints.push_back({e, LinearRelation::LessEqual});
     }
     if (desired.lo) {
       LinearExpression e;
-      e.add(expression, -1);
+      e.add(effectiveExpression, -1);
       e.constant = e.constant + Integer(*desired.lo);
       constraints.push_back({e, LinearRelation::LessEqual});
     }

@@ -775,6 +775,15 @@ public:
       result.push_back(entry.first);
     return result;
   }
+  /// Exact memory keys known either to the sparse map or the relational DBM.
+  /// Width-specific smashed summaries remain available through regionMemory().
+  static std::vector<RegionKey> trackedRegionMemory(const State &state);
+  /// Intersect the sparse-memory fact with the closed DBM cell projection.
+  static Interval queryRegionMemory(const State &state, const RegionKey &key);
+  /// Conjoin a memory fact without store invalidation. Singleton cells also
+  /// refine the DBM, propagating the bound through scalar and cell relations.
+  static void refineRegionMemory(State &state, const RegionKey &key,
+                                 const Interval &interval);
   OctagonDomain() = default;
   explicit OctagonDomain(const BlockTransferPolicy *policy)
       : blockTransferPolicy_(policy) {}
@@ -837,6 +846,13 @@ public:
   bool supportsMeet() const override { return true; }
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
+  static void assignLinear(State &state, const llvm::Value *destination,
+                           const LinearExpression &expression);
+  /// Substitute destination = sign*source+offset in a post-state. The caller
+  /// establishes non-wrapping semantics before intersecting with a pre-state.
+  static void preimageAffine(State &post, const llvm::Value *destination,
+                             const llvm::Value *source, int sign,
+                             int64_t offset);
   static void addConstraints(State &state,
                              const std::vector<LinearConstraint> &constraints);
 

@@ -387,6 +387,22 @@ PointerAbstractValue resolvePointerValue(const GaugeState &state,
     p.mayBeNull = nullable;
     return p;
   }
+  if (const auto *Fn = llvm::dyn_cast<llvm::Function>(V)) {
+    PointerAbstractValue p = PointerAbstractValue::top();
+    p.mayBeNull = Fn->hasExternalWeakLinkage();
+    return p;
+  }
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    PointerAbstractValue p = PointerAbstractValue::top();
+    const uint64_t deref = Arg->getDereferenceableBytes();
+    p.mayBeNull = !(Arg->hasNonNullAttr() || deref > 0);
+    if (deref > 0 &&
+        deref <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      p.offset = Interval::point(0);
+      p.allocBytes = Interval{static_cast<int64_t>(deref), std::nullopt, false};
+    }
+    return p;
+  }
   if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
     if (CE->getOpcode() == llvm::Instruction::BitCast)
       return resolvePointerValue(state, CE->getOperand(0), oracle, dl, F);
@@ -771,7 +787,7 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
     if (before.lb.isConstant() && before.ub.isConstant() &&
         after.lb.isConstant() && after.ub.isConstant() && !(before == after)) {
       const bool phi = llvm::isa<llvm::PHINode>(kv.first);
-      const bool oldPhi = anchor && llvm::isa<llvm::PHINode>(anchor);
+      const bool oldPhi = llvm::isa_and_nonnull<llvm::PHINode>(anchor);
       if (!anchor || (phi && !oldPhi) ||
           (phi == oldPhi && std::less<const llvm::Value *>{}(kv.first, anchor)))
         anchor = kv.first;
@@ -779,9 +795,27 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
   }
   uintptr_t loopCid = stableCounterId(anchor);
   // Do not identify a new loop section with a still-live counter, including
-  // counters retained in memory or imported through a call summary.
-  while (previous.counterBounds().count(loopCid) ||
-         next.counterBounds().count(loopCid))
+  // implicit counters whose bounds are absent from counterBounds().
+  std::set<uintptr_t> occupiedCounters;
+  auto collectValueCounters = [&](const GaugeValue &value) {
+    for (const auto &term : value.lb.coeffs)
+      occupiedCounters.insert(term.first);
+    for (const auto &term : value.ub.coeffs)
+      occupiedCounters.insert(term.first);
+  };
+  auto collectStateCounters = [&](const State &state) {
+    for (const auto &counter : state.counterBounds())
+      occupiedCounters.insert(counter.first);
+    for (const auto &entry : state.values())
+      collectValueCounters(entry.second);
+    for (const auto &entry : state.regionMemory().entries())
+      collectValueCounters(entry.second);
+    for (const auto &entry : state.regionMemory().smashedEntries())
+      collectValueCounters(entry.second.val);
+  };
+  collectStateCounters(previous);
+  collectStateCounters(next);
+  while (occupiedCounters.count(loopCid))
     ++loopCid;
   bool usedLoopCid = false;
 
@@ -875,24 +909,65 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
   if (previous.isBottom() || next.isBottom())
     return bottom();
   State r = previous;
-  for (const auto &ckv : next.counterBounds()) {
-    if (r.counterBounds().count(ckv.first)) {
-      r.setCounterBound(ckv.first,
-                        r.getCounterBound(ckv.first).narrow(ckv.second));
+  // The two operands independently quantify their counters. Even equal IDs
+  // and equal affine expressions do not justify intersecting their bounds:
+  // x=lambda+mu admits the same x with different counter decompositions.
+  // Preserve the previous section and refine it with concrete projections of
+  // next. This is a sound descending refinement, not a relational meet.
+  std::vector<std::pair<const llvm::Value *, Interval>> projectedValues;
+  for (const auto &entry : next.values())
+    projectedValues.emplace_back(
+        entry.first, entry.second.toInterval(next.counterBounds()));
+  auto projectedMemory = next.regionMemory();
+  projectedMemory.transformValues([&](GaugeValue &value) {
+    value = GaugeValue::fromInterval(value.toInterval(next.counterBounds()));
+  });
+
+  for (const auto &entry : next.pointers()) {
+    auto pointer = r.getPointer(entry.first)
+                       .value_or(PointerAbstractValue::top())
+                       .narrow(entry.second);
+    if (pointer.isBottom())
+      return bottom();
+    r.setPointer(entry.first, pointer);
+  }
+  r.pointerRegionMemory().meetWithFn(
+      next.pointerRegionMemory(),
+      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+        auto pointer = a.narrow(b);
+        if (pointer.isBottom())
+          r.setBottom(true);
+        return pointer;
+      });
+  r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
+                             next.zeroInitRegions().end());
+  if (r.isBottom())
+    return bottom();
+
+  // A memory constraint may narrow a counter used by an earlier scalar (and
+  // conversely). Stop after a bounded number of sound refinement rounds;
+  // convergence of this local propagation is not required for soundness.
+  for (unsigned cycle = 0; cycle < 8; ++cycle) {
+    const State before = r;
+    for (const auto &entry : projectedValues) {
+      refineInterval(r, entry.first, entry.second);
       if (r.isBottom())
         return bottom();
     }
-  }
-  for (const auto &kv : previous.values()) {
-    GaugeValue gn = next.get(kv.first);
-    if (kv.second.lb.coeffs.empty() && kv.second.ub.coeffs.empty() &&
-        !gn.isTop()) {
-      Interval n = kv.second.toInterval(previous.counterBounds())
-                       .narrow(gn.toInterval(next.counterBounds()));
-      if (n.isBottom())
-        return bottom();
-      r.set(kv.first, GaugeValue::fromInterval(n));
-    }
+    r.regionMemory().meetWithFn(
+        projectedMemory, [&](const GaugeValue &a, const GaugeValue &b) {
+          auto interval = a.toInterval(r.counterBounds())
+                              .intersect(b.toInterval(r.counterBounds()));
+          auto value = refineValue(r, a.isTop() ? b : a, interval);
+          // During map normalization, b may be a surviving previous affine
+          // summary rather than a projected next value.
+          (void)refineValue(r, b, interval);
+          return value;
+        });
+    if (r.isBottom())
+      return bottom();
+    if (r == before)
+      break;
   }
   return r;
 }
@@ -916,6 +991,13 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
     };
     out.regionMemory().eraseIf(notConfined);
     out.pointerRegionMemory().eraseIf(notConfined);
+    for (auto it = out.zeroInitRegions().begin();
+         it != out.zeroInitRegions().end();) {
+      if (!O->isStrictlyLocalTo(*it, F))
+        it = out.zeroInitRegions().erase(it);
+      else
+        ++it;
+    }
   };
 
   auto it = t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
@@ -926,6 +1008,13 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
     const llvm::Instruction &I = *it;
     if (&I == t.stopBefore || I.isTerminator())
       break;
+    // An empty memset writes no bytes, even when no region oracle is
+    // available. Recognize it before the generic memory-havoc fallback.
+    if (const auto *memset = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
+      const auto length = queryGaugeInterval(out, memset->getLength());
+      if (length.isPoint() && *length.lo == 0)
+        continue;
+    }
     if (needsConservativeMemoryHavoc(I, O != nullptr)) {
       out.clearRegionMemory();
     }
@@ -946,10 +1035,15 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
                 valTy->getIntegerBitWidth() <= 64) {
               out.regionMemory().store(ra.targets,
                                        queryGauge(out, SI->getValueOperand()));
+              out.pointerRegionMemory().havocRegions(ra.targets);
             } else if (!SI->isVolatile() && valTy->isPointerTy()) {
-              out.pointerRegionMemory().store(
-                  ra.targets,
-                  resolvePointerValue(out, SI->getValueOperand(), O, dl, &F));
+              const auto pointer =
+                  resolvePointerValue(out, SI->getValueOperand(), O, dl, &F);
+              out.pointerRegionMemory().store(ra.targets, pointer);
+              if (pointer.isDefinitelyNull())
+                out.regionMemory().store(ra.targets, GaugeValue::point(0));
+              else
+                out.regionMemory().havocRegions(ra.targets);
             } else {
               out.regionMemory().havocRegions(ra.targets);
               out.pointerRegionMemory().havocRegions(ra.targets);
@@ -973,33 +1067,60 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
             return out;
         } else if (O && llvm::isa<llvm::MemSetInst>(&I)) {
           const auto *MSI = llvm::cast<llvm::MemSetInst>(&I);
-          uint64_t lenConst = 0;
-          if (const auto *LCI =
-                  llvm::dyn_cast<llvm::ConstantInt>(MSI->getLength())) {
-            if (LCI->getBitWidth() <= 64)
-              lenConst = LCI->getZExtValue();
-          }
-          ResolvedAccess ra =
-              O->resolveAccess(F, &I, MSI->getRawDest(), lenConst, nullptr);
-          const auto *ValCI =
-              llvm::dyn_cast<llvm::ConstantInt>(MSI->getValue());
-          const bool isZeroByte = ValCI && ValCI->isZero();
-          if (ra.kind == AccessResolutionKind::ExactTargets) {
-            for (const RegionKey &rk : ra.targets) {
-              if (isZeroByte) {
-                out.zeroInitRegions().insert(rk.regionId);
-                out.regionMemory().setSmashed(rk.regionId, Interval::point(0),
-                                              0);
-                out.pointerRegionMemory().setSmashed(
-                    rk.regionId, PointerAbstractValue::nullPtr(), 0);
-              } else {
-                out.zeroInitRegions().erase(rk.regionId);
-                out.regionMemory().havocRegionId(rk.regionId);
-                out.pointerRegionMemory().havocRegionId(rk.regionId);
-              }
-            }
-          } else if (ra.kind == AccessResolutionKind::Unknown) {
+          const auto destination =
+              resolvePointerValue(out, MSI->getRawDest(), O, dl, &F);
+          const auto access =
+              O->resolveAccess(F, &I, MSI->getRawDest(), 0, nullptr);
+          std::set<uint32_t> targets;
+          if (access.kind == AccessResolutionKind::ExactTargets)
+            for (const auto &key : access.targets)
+              if (key.isValid())
+                targets.insert(key.regionId);
+          if (destination.kind == PointerAbstractValue::BaseKind::KnownSet)
+            targets.insert(destination.regionIds.begin(),
+                           destination.regionIds.end());
+          if (access.kind == AccessResolutionKind::NullOnly ||
+              destination.isDefinitelyNull())
+            continue;
+          if (targets.empty()) {
             havocNonConfined();
+            continue;
+          }
+          // A partial or may-target write invalidates facts about each
+          // possibly affected object. It cannot establish whole-object zero.
+          for (uint32_t region : targets) {
+            out.zeroInitRegions().erase(region);
+            out.regionMemory().havocRegionId(region);
+            out.pointerRegionMemory().havocRegionId(region);
+            if (auto recent = O->findRecentRegion(region)) {
+              out.zeroInitRegions().erase(*recent);
+              out.regionMemory().havocRegionId(*recent);
+              out.pointerRegionMemory().havocRegionId(*recent);
+            }
+          }
+          if (targets.size() != 1 || destination.mayBeNull || MSI->isVolatile())
+            continue;
+          const uint32_t region = *targets.begin();
+          if (!O->isSingleLiveObjectRegion(region))
+            continue;
+          std::optional<int64_t> maxObjectBytes;
+          if (auto size = O->getConstantObjectSizeBytes(region)) {
+            if (*size <=
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+              maxObjectBytes = static_cast<int64_t>(*size);
+          } else if (destination.allocBytes.lo && destination.allocBytes.hi &&
+                     *destination.allocBytes.lo >= 0) {
+            maxObjectBytes = *destination.allocBytes.hi;
+          }
+          const auto length = queryGaugeInterval(out, MSI->getLength());
+          const auto byte = queryGaugeInterval(out, MSI->getValue());
+          if (destination.offset.isPoint() && *destination.offset.lo == 0 &&
+              maxObjectBytes && length.lo && *length.lo >= *maxObjectBytes &&
+              byte.isPoint() && *byte.lo == 0) {
+            out.zeroInitRegions().insert(region);
+            out.regionMemory().setSmashed(region, GaugeValue::point(0), 0);
+            out.pointerRegionMemory().setSmashed(
+                region, PointerAbstractValue::nullPtr(), 0);
           }
         } else if (O) {
           const CallModRefEffect eff = O->resolveModRef(*CB);
@@ -1194,8 +1315,13 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         gv = queryGauge(out, I.getOperand(0))
                  .add(queryGauge(out, I.getOperand(1)));
       } else if (I.getOpcode() == llvm::Instruction::Sub) {
-        gv = queryGauge(out, I.getOperand(0))
-                 .sub(queryGauge(out, I.getOperand(1)));
+        if (I.getOperand(0) == I.getOperand(1) &&
+            !llvm::isa<llvm::UndefValue>(I.getOperand(0)) &&
+            !llvm::isa<llvm::PoisonValue>(I.getOperand(0)))
+          gv = GaugeValue::point(0);
+        else
+          gv = queryGauge(out, I.getOperand(0))
+                   .sub(queryGauge(out, I.getOperand(1)));
       } else if (I.getOpcode() == llvm::Instruction::Mul) {
         if (auto k1 = constantIntValue(I.getOperand(1)))
           gv = queryGauge(out, I.getOperand(0)).scale(*k1);
@@ -1268,6 +1394,20 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
     }
   }
 
+  // A single return slot survives joins of exits whose return operands are
+  // different SSA values. Keep its gauge (and pointer facts) in the summary.
+  if (!t.target && !t.stopBefore && t.targetOrdinal == 0) {
+    if (const auto *ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(
+            t.source->getTerminator())) {
+      if (const llvm::Value *value = ret->getReturnValue()) {
+        const auto *slot = &F.getEntryBlock();
+        out.set(slot, queryGauge(out, value));
+        out.setPointer(slot, value->getType()->isPointerTy()
+                                 ? resolvePointerValue(out, value, O, dl, &F)
+                                 : PointerAbstractValue::top());
+      }
+    }
+  }
   if (t.stopBefore == nullptr && t.landsAtBlockEntry()) {
     const llvm::Instruction *term = t.source->getTerminator();
     if (const auto *br = llvm::dyn_cast<llvm::BranchInst>(term);
@@ -1347,22 +1487,55 @@ GaugeState GaugeDomain::postCall(const Transition &t,
   if (callerState.isBottom() || !t.call || !t.callee)
     return callerState;
   State projected(false);
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const llvm::Function *caller =
+      t.source ? t.source->getParent() : t.call->getFunction();
+  const llvm::Module *M = t.callee->getParent();
+  const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   for (const auto &kv : callerState.values()) {
-    if (!isFunctionLocalValue(caller, kv.first))
+    if (!isFunctionLocalValue(caller, kv.first) &&
+        !isFunctionLocalValue(t.callee, kv.first))
       projected.set(kv.first, kv.second);
+  }
+  for (const auto &kv : callerState.pointers()) {
+    if (!isFunctionLocalValue(caller, kv.first) &&
+        !isFunctionLocalValue(t.callee, kv.first))
+      projected.setPointer(kv.first, kv.second);
   }
   projected.counterBounds() = callerState.counterBounds();
   projected.regionMemory() = callerState.regionMemory();
   projected.pointerRegionMemory() = callerState.pointerRegionMemory();
+  projected.zeroInitRegions() = callerState.zeroInitRegions();
+  if (O) {
+    auto inaccessible = [&](uint32_t id) {
+      return (caller && O->isStrictlyLocalTo(id, *caller)) ||
+             O->isLocalAllocaOf(id, *t.callee);
+    };
+    auto drop = [&](const RegionKey &key) { return inaccessible(key.regionId); };
+    projected.regionMemory().eraseIf(drop);
+    projected.pointerRegionMemory().eraseIf(drop);
+    for (auto it = projected.zeroInitRegions().begin();
+         it != projected.zeroInitRegions().end();) {
+      if (inaccessible(*it))
+        it = projected.zeroInitRegions().erase(it);
+      else
+        ++it;
+    }
+  }
   unsigned ai = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (ai >= t.call->arg_size())
       break;
     const llvm::Value *actual = t.call->getArgOperand(ai);
-    if (formal.getType()->isIntegerTy() &&
-        formal.getType()->getIntegerBitWidth() <= 64)
+    if (formal.getType()->isPointerTy()) {
+      const auto pointer = resolvePointerValue(callerState, actual, O, dl, caller);
+      projected.setPointer(&formal, pointer);
+      if (pointer.isDefinitelyNull())
+        projected.set(&formal, GaugeValue::point(0));
+    } else if (formal.getType()->isIntegerTy() &&
+               formal.getType()->getIntegerBitWidth() <= 64) {
       projected.set(&formal, queryGauge(callerState, actual));
+    }
     ++ai;
   }
   return projected;
@@ -1373,28 +1546,131 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
                                    const State &calleeSummary) const {
   if (callerState.isBottom() || calleeSummary.isBottom())
     return bottom();
+  const llvm::Function *caller = t.source ? t.source->getParent()
+      : (t.call ? t.call->getFunction() : nullptr);
+  const llvm::Function *callee = t.callee;
+  const llvm::Module *M =
+      callee ? callee->getParent() : (caller ? caller->getParent() : nullptr);
+  const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
+
+  // A summary may describe another invocation, including a recursive one.
+  // Equal counter IDs therefore do not establish equal existential counters.
+  // Eliminate the saved caller interpretation before importing the callee's.
+  // Include implicit counters: they need not appear in counterBounds().
+  std::set<uintptr_t> importedCounters;
+  for (const auto &counter : calleeSummary.counterBounds())
+    importedCounters.insert(counter.first);
+  auto collectCounters = [&](const GaugeValue &value) {
+    for (const auto &term : value.lb.coeffs)
+      importedCounters.insert(term.first);
+    for (const auto &term : value.ub.coeffs)
+      importedCounters.insert(term.first);
+  };
+  for (const auto &entry : calleeSummary.values())
+    collectCounters(entry.second);
+  for (const auto &entry : calleeSummary.regionMemory().entries())
+    collectCounters(entry.second);
+  for (const auto &entry : calleeSummary.regionMemory().smashedEntries())
+    collectCounters(entry.second.val);
   State out = callerState;
-  for (const auto &counter : calleeSummary.counterBounds()) {
-    if (out.counterBounds().count(counter.first))
-      counterForget(out, counter.first);
-    out.setCounterBound(counter.first, counter.second);
+  for (uintptr_t counter : importedCounters) {
+    counterForget(out, counter);
+    out.setCounterBound(counter, calleeSummary.getCounterBound(counter));
+  }
+  // Save caller-private gauges after eliminating colliding counters. Copying
+  // their original expressions would reinterpret them as callee counters.
+  const auto callerMemory = out.regionMemory();
+  const auto callerPointerMemory = out.pointerRegionMemory();
+  for (const auto &entry : calleeSummary.values()) {
+    if (!isFunctionLocalValue(callee, entry.first))
+      out.set(entry.first, entry.second);
+  }
+  for (const auto &entry : calleeSummary.pointers()) {
+    if (!isFunctionLocalValue(callee, entry.first))
+      out.setPointer(entry.first, entry.second);
   }
   out.regionMemory() = calleeSummary.regionMemory();
   out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
-  if (t.call && t.callee && !t.call->getType()->isVoidTy() &&
-      t.call->getType()->isIntegerTy() &&
-      t.call->getType()->getIntegerBitWidth() <= 64) {
-    Interval acc = Interval::bottom();
-    for (const llvm::BasicBlock &bb : *t.callee) {
-      if (const auto *ret =
-              llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator());
-          ret && ret->getNumOperands() > 0) {
-        Interval iv = queryGaugeInterval(calleeSummary, ret->getReturnValue());
-        acc = acc.isBottom() ? iv : acc.join(iv);
-      }
+  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
+  if (O) {
+    auto dropRegion = [&](uint32_t id) {
+      return (callee && O->isLocalAllocaOf(id, *callee)) ||
+             (caller && O->isStrictlyLocalTo(id, *caller));
+    };
+    auto drop = [&](const RegionKey &key) { return dropRegion(key.regionId); };
+    out.regionMemory().eraseIf(drop);
+    out.pointerRegionMemory().eraseIf(drop);
+    for (auto it = out.zeroInitRegions().begin();
+         it != out.zeroInitRegions().end();) {
+      if (dropRegion(*it))
+        it = out.zeroInitRegions().erase(it);
+      else
+        ++it;
     }
-    out.set(t.call,
-            GaugeValue::fromInterval(acc.isBottom() ? Interval::top() : acc));
+    if (caller) {
+      std::set<uint32_t> privateRegions;
+      auto collectPrivate = [&](uint32_t id) {
+        if (O->isStrictlyLocalTo(id, *caller))
+          privateRegions.insert(id);
+      };
+      for (const auto &entry : callerMemory.entries())
+        collectPrivate(entry.first.regionId);
+      for (const auto &entry : callerMemory.smashedEntries())
+        collectPrivate(entry.first);
+      for (const auto &entry : callerPointerMemory.entries())
+        collectPrivate(entry.first.regionId);
+      for (const auto &entry : callerPointerMemory.smashedEntries())
+        collectPrivate(entry.first);
+      for (uint32_t id : privateRegions) {
+        out.regionMemory().copyRegionFrom(callerMemory, id);
+        out.pointerRegionMemory().copyRegionFrom(callerPointerMemory, id);
+      }
+      for (uint32_t id : callerState.zeroInitRegions())
+        if (O->isStrictlyLocalTo(id, *caller))
+          out.zeroInitRegions().insert(id);
+    }
+  }
+  if (t.call) {
+    // Repeated visits to a call must replace every representation of its old
+    // result, even when the new summary has no supported return fact.
+    out.set(t.call, GaugeValue::top());
+    out.setPointer(t.call, PointerAbstractValue::top());
+  }
+  if (t.call && callee && !t.call->getType()->isVoidTy()) {
+    const auto *slot = callee->empty() ? nullptr : &callee->getEntryBlock();
+    if (t.call->getType()->isPointerTy()) {
+      auto result = slot ? calleeSummary.getPointer(slot) : std::nullopt;
+      if (!result) {
+        PointerAbstractValue acc = PointerAbstractValue::bottom();
+        for (const llvm::BasicBlock &bb : *callee) {
+          const auto *ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(
+              bb.getTerminator());
+          if (ret && ret->getReturnValue())
+            acc = acc.join(resolvePointerValue(
+                calleeSummary, ret->getReturnValue(), O, dl, callee));
+        }
+        result = acc.isBottom() ? PointerAbstractValue::top() : acc;
+      }
+      out.setPointer(t.call, *result);
+      if (result->isDefinitelyNull())
+        out.set(t.call, GaugeValue::point(0));
+    } else if (t.call->getType()->isIntegerTy() &&
+               t.call->getType()->getIntegerBitWidth() <= 64) {
+      GaugeValue result = slot ? calleeSummary.get(slot) : GaugeValue::top();
+      if (result.isTop()) {
+        result = GaugeValue::bottom();
+        for (const llvm::BasicBlock &bb : *callee) {
+          const auto *ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(
+              bb.getTerminator());
+          if (ret && ret->getReturnValue())
+            result = result.join(queryGauge(calleeSummary, ret->getReturnValue()),
+                                 calleeSummary.counterBounds(),
+                                 calleeSummary.counterBounds());
+        }
+      }
+      out.set(t.call, result.isBottom() ? GaugeValue::top() : result);
+    }
   }
   return out;
 }
@@ -1459,15 +1735,14 @@ void GaugeState::print(llvm::raw_ostream &out) const {
   }
 }
 
-void GaugeDomain::refineInterval(State &state, const llvm::Value *v,
-                                 const Interval &iv) {
+GaugeValue GaugeDomain::refineValue(State &state, GaugeValue gv,
+                                    const Interval &iv) {
   if (state.isBottom())
-    return;
-  auto gv = queryGauge(state, v);
+    return GaugeValue::bottom();
   auto bounds = gv.toInterval(state.counterBounds()).intersect(iv);
   if (bounds.isBottom()) {
     state.setBottom(true);
-    return;
+    return GaugeValue::bottom();
   }
   auto constrain = [&](const GaugeBound &bound, int64_t limit, bool upper) {
     if (!bound.finite)
@@ -1502,9 +1777,22 @@ void GaugeDomain::refineInterval(State &state, const llvm::Value *v,
     constrain(gv.lb, *bounds.hi, true);
   if (bounds.lo)
     constrain(gv.ub, *bounds.lo, false);
-  if (gv.lb.coeffs.empty() && gv.ub.coeffs.empty() && v &&
-      !llvm::isa<llvm::Constant>(v))
-    state.set(v, GaugeValue::fromInterval(bounds));
+  if (state.isBottom())
+    return GaugeValue::bottom();
+  // Each constant side can be tightened independently. Keeping an affine
+  // side preserves dependencies that a plain interval would discard.
+  if (gv.lb.coeffs.empty() && bounds.lo)
+    gv.lb = GaugeBound::point(*bounds.lo, true);
+  if (gv.ub.coeffs.empty() && bounds.hi)
+    gv.ub = GaugeBound::point(*bounds.hi, false);
+  return gv;
+}
+
+void GaugeDomain::refineInterval(State &state, const llvm::Value *v,
+                                 const Interval &iv) {
+  auto refined = refineValue(state, queryGauge(state, v), iv);
+  if (v && !llvm::isa<llvm::Constant>(v))
+    state.set(v, std::move(refined));
 }
 
 void GaugeDomain::counterForget(State &state, uintptr_t counter) {

@@ -5,7 +5,10 @@
 #include "Verification/Sifa/Domain/Integer.h"
 #include "Verification/Sifa/Domain/MachineInteger.h"
 
+#include <deque>
+#include <limits>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace lotus {
@@ -18,15 +21,16 @@ template <typename Variable> struct LinearExpressionT {
   Integer constant = 0;
   std::map<Variable, Integer> terms;
   void add(const LinearExpressionT &other, const Integer &scale = 1) {
+    const Integer factor = scale;
     if (this == &other) {
       const LinearExpressionT copy = other;
-      add(copy, scale);
+      add(copy, factor);
       return;
     }
-    constant = constant + scale * other.constant;
+    constant = constant + factor * other.constant;
     for (const auto &entry : other.terms) {
       auto &coefficient = terms[entry.first];
-      coefficient = coefficient + scale * entry.second;
+      coefficient = coefficient + factor * entry.second;
       if (coefficient == 0)
         terms.erase(entry.first);
     }
@@ -38,12 +42,108 @@ struct LinearConstraint {
   LinearExpression expression; // expression relation 0
   LinearRelation relation = LinearRelation::LessEqual;
 };
+// Affine arithmetic modulo the destination width permits reducing coefficients
+// before range evaluation. Preserve -1 for i1 so Boolean negation plus one
+// can still be recognized as a non-wrapping affine map.
+inline LinearExpression
+normalizeMachineExpression(const LinearExpression &input, unsigned width) {
+  if (!width || width > 64)
+    return input;
+  auto normalize = [width](const Integer &value, bool coefficient) {
+    if (width == 1 && coefficient && value == -1)
+      return Integer(-1);
+    auto bits = value.bits(width);
+    return Integer(width == 1 ? static_cast<int64_t>(bits.getZExtValue())
+                              : bits.getSExtValue());
+  };
+  LinearExpression result;
+  result.constant = normalize(input.constant, false);
+  for (const auto &term : input.terms) {
+    auto coefficient = normalize(term.second, true);
+    if (coefficient != 0)
+      result.terms.emplace(term.first, coefficient);
+  }
+  return result;
+}
+
+// Exact finite endpoints for evaluating affine expressions before a machine
+// cast. Keeping these as Integers avoids losing precision when an intermediate
+// exceeds int64_t but wraps back into a small, representable result.
+struct LinearExpressionBounds {
+  std::optional<Integer> lower;
+  std::optional<Integer> upper;
+  bool bottom = false;
+  bool fits(const Interval &range) const {
+    return !bottom && lower && upper && range.lo && range.hi &&
+           *lower >= Integer(*range.lo) && *upper <= Integer(*range.hi);
+  }
+  Interval wrapped(unsigned width) const {
+    if (bottom)
+      return Interval::bottom();
+    if (!width || width > 64)
+      return Interval::top();
+    if (!lower || !upper || *upper - *lower + 1 >= Integer::powerOfTwo(width))
+      return machine_integer::range(width);
+    return machine_integer::fromRange(llvm::ConstantRange::getNonEmpty(
+        lower->bits(width), upper->bits(width) + 1));
+  }
+};
+
+template <typename Query>
+LinearExpressionBounds evaluateLinearBounds(const LinearExpression &expression,
+                                            Query query,
+                                            bool useTypeBounds = false) {
+  LinearExpressionBounds bounds{expression.constant, expression.constant,
+                                false};
+  for (const auto &term : expression.terms) {
+    if (term.second == 0)
+      continue;
+    Interval value = query(term.first);
+    if (useTypeBounds && term.first->getType()->isIntegerTy()) {
+      const unsigned width = term.first->getType()->getIntegerBitWidth();
+      if (width <= 64)
+        value = value.intersect(machine_integer::range(width));
+    }
+    if (value.isBottom()) {
+      bounds.bottom = true;
+      return bounds;
+    }
+    auto low = term.second > 0 ? value.lo : value.hi;
+    auto high = term.second > 0 ? value.hi : value.lo;
+    if (bounds.lower && low)
+      *bounds.lower = *bounds.lower + term.second * Integer(*low);
+    else
+      bounds.lower.reset();
+    if (bounds.upper && high)
+      *bounds.upper = *bounds.upper + term.second * Integer(*high);
+    else
+      bounds.upper.reset();
+  }
+  return bounds;
+}
+
 inline Integer floorDivide(const Integer &a, const Integer &b) {
   Integer q = a / b, r = a % b;
   return r != 0 && ((r < 0) != (b < 0)) ? q - 1 : q;
 }
 inline Integer ceilDivide(const Integer &a, const Integer &b) {
   return -floorDivide(-a, b);
+}
+
+// If every possible mathematical result wraps by the same multiple of 2^w,
+// the wrapped assignment is still affine. Return the additive correction.
+inline std::optional<Integer>
+uniformWrapAdjustment(const LinearExpressionBounds &bounds, unsigned width) {
+  if (bounds.bottom || !bounds.lower || !bounds.upper || !width || width > 64)
+    return std::nullopt;
+  const Integer minimum =
+      width == 1 ? Integer(0) : -Integer::powerOfTwo(width - 1);
+  const Integer period = Integer::powerOfTwo(width);
+  const Integer lowerBucket = floorDivide(*bounds.lower - minimum, period);
+  const Integer upperBucket = floorDivide(*bounds.upper - minimum, period);
+  if (lowerBucket != upperBucket)
+    return std::nullopt;
+  return -lowerBucket * period;
 }
 
 template <typename Variable, typename Query, typename Refine>
@@ -96,39 +196,101 @@ bool solveLinearInequality(const LinearExpressionT<Variable> &expression,
   return true;
 }
 
+// Dependency-driven propagation. The budget is measured in constraint visits;
+// cycles * number-of-constraints preserves a predictable finite resource bound.
+// A local refiner changes only the named variable. Relational refiners default
+// to scanning watched values so closure/counter-induced changes are not missed.
 template <typename Query, typename Refine>
 bool solveLinearConstraints(const std::vector<LinearConstraint> &constraints,
-                            Query query, Refine refine, unsigned cycles = 8) {
-  for (unsigned cycle = 0; cycle < cycles; ++cycle) {
-    bool changed = false;
-    auto update = [&](const llvm::Value *v, const Interval &bound) {
-      Interval before = query(v), after = before.intersect(bound);
+                            Query query, Refine refine, unsigned cycles = 8,
+                            bool localRefinement = false) {
+  if (constraints.empty() || cycles == 0)
+    return true;
+  std::map<const llvm::Value *, std::vector<std::size_t>> dependencies;
+  for (std::size_t i = 0; i < constraints.size(); ++i)
+    for (const auto &term : constraints[i].expression.terms)
+      if (term.second != 0)
+        dependencies[term.first].push_back(i);
+  std::map<const llvm::Value *, Interval> observed;
+  for (const auto &entry : dependencies) {
+    auto value = query(entry.first);
+    if (value.isBottom())
+      return false;
+    observed.emplace(entry.first, value);
+  }
+  std::deque<std::size_t> pending;
+  std::vector<bool> queued(constraints.size(), true);
+  for (std::size_t i = 0; i < constraints.size(); ++i)
+    pending.push_back(i);
+  const std::size_t budget =
+      constraints.size() > std::numeric_limits<std::size_t>::max() / cycles
+          ? std::numeric_limits<std::size_t>::max()
+          : constraints.size() * cycles;
+  auto schedule = [&](const llvm::Value *variable) {
+    for (auto index : dependencies.at(variable)) {
+      if (!queued[index]) {
+        queued[index] = true;
+        pending.push_back(index);
+      }
+    }
+  };
+  for (std::size_t steps = 0; steps < budget && !pending.empty(); ++steps) {
+    const std::size_t index = pending.front();
+    pending.pop_front();
+    queued[index] = false;
+    const auto &constraint = constraints[index];
+    std::set<const llvm::Value *> touched;
+    auto update = [&](const llvm::Value *variable, const Interval &bound) {
+      const Interval before = query(variable), after = before.intersect(bound);
       if (after.isBottom())
         return false;
       if (!(before == after)) {
-        changed = true;
-        return refine(v, after);
+        if (!refine(variable, after))
+          return false;
+        touched.insert(variable);
       }
       return true;
     };
-    for (const auto &constraint : constraints) {
-      if (constraint.relation == LinearRelation::NotEqual) {
-        Integer value = constraint.expression.constant;
-        bool singleton = true;
-        for (const auto &term : constraint.expression.terms) {
-          if (term.second == 0)
-            continue;
-          Interval iv = query(term.first);
-          if (!iv.isPoint()) {
-            singleton = false;
-            break;
-          }
-          value = value + term.second * Integer(*iv.lo);
-        }
-        if (singleton && value == 0)
+    if (constraint.relation == LinearRelation::NotEqual) {
+      Integer residual = constraint.expression.constant;
+      const llvm::Value *unknown = nullptr;
+      Integer coefficient = 0;
+      bool multipleUnknown = false;
+      for (const auto &term : constraint.expression.terms) {
+        if (term.second == 0)
+          continue;
+        const Interval value = query(term.first);
+        if (value.isBottom())
           return false;
-        continue;
+        if (value.isPoint())
+          residual = residual + term.second * Integer(*value.lo);
+        else if (!unknown) {
+          unknown = term.first;
+          coefficient = term.second;
+        } else {
+          multipleUnknown = true;
+          break;
+        }
       }
+      if (!multipleUnknown) {
+        if (!unknown && residual == 0)
+          return false;
+        if (unknown && residual % coefficient == 0) {
+          const Integer excluded = -residual / coefficient;
+          if (excluded.fitsInt64()) {
+            const int64_t value = excluded.int64();
+            Interval bounds = query(unknown);
+            if (bounds.lo && *bounds.lo == value && value != INT64_MAX) {
+              if (!update(unknown, {value + 1, std::nullopt, false}))
+                return false;
+            } else if (bounds.hi && *bounds.hi == value && value != INT64_MIN) {
+              if (!update(unknown, {std::nullopt, value - 1, false}))
+                return false;
+            }
+          }
+        }
+      }
+    } else {
       if (!solveLinearInequality(constraint.expression, query, update))
         return false;
       if (constraint.relation == LinearRelation::Equal) {
@@ -138,15 +300,38 @@ bool solveLinearConstraints(const std::vector<LinearConstraint> &constraints,
           return false;
       }
     }
-    if (!changed)
-      break;
+    if (localRefinement) {
+      for (auto *variable : touched) {
+        auto after = query(variable);
+        if (after.isBottom())
+          return false;
+        if (!(observed.at(variable) == after)) {
+          observed.at(variable) = after;
+          schedule(variable);
+        }
+      }
+    } else {
+      for (auto &entry : observed) {
+        auto after = query(entry.first);
+        if (after.isBottom())
+          return false;
+        if (!(entry.second == after)) {
+          entry.second = after;
+          schedule(entry.first);
+        }
+      }
+    }
   }
   return true;
 }
 
-template <typename Query>
+struct AllowAllLinearDefinitions {
+  bool operator()(const llvm::Value *) const { return true; }
+};
+
+template <typename Query, typename Allow = AllowAllLinearDefinitions>
 LinearExpression extractLinearExpression(const llvm::Value *value, Query query,
-                                         unsigned depth = 0) {
+                                         unsigned depth = 0, Allow allow = {}) {
   LinearExpression result;
   if (const auto *c = llvm::dyn_cast<llvm::ConstantInt>(value)) {
     if (c->getBitWidth() <= 64) {
@@ -160,7 +345,7 @@ LinearExpression extractLinearExpression(const llvm::Value *value, Query query,
     e.terms[value] = 1;
     return e;
   };
-  if (depth >= 16 || !value->getType()->isIntegerTy() ||
+  if (depth >= 16 || !allow(value) || !value->getType()->isIntegerTy() ||
       value->getType()->getIntegerBitWidth() <= 1 ||
       value->getType()->getIntegerBitWidth() > 64)
     return leaf();
@@ -172,7 +357,7 @@ LinearExpression extractLinearExpression(const llvm::Value *value, Query query,
            !operand->getType()->isIntegerTy(1)) ||
           (cast->getOpcode() == llvm::Instruction::ZExt && iv.lo &&
            *iv.lo >= 0))
-        return extractLinearExpression(operand, query, depth + 1);
+        return extractLinearExpression(operand, query, depth + 1, allow);
     }
   }
   const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
@@ -195,28 +380,31 @@ LinearExpression extractLinearExpression(const llvm::Value *value, Query query,
     return leaf();
   if (op == llvm::Instruction::Mul) {
     if (a.isPoint()) {
-      result.add(
-          extractLinearExpression(binary->getOperand(1), query, depth + 1),
-          *a.lo);
+      result.add(extractLinearExpression(binary->getOperand(1), query,
+                                         depth + 1, allow),
+                 *a.lo);
       return result;
     }
     if (b.isPoint()) {
-      result.add(
-          extractLinearExpression(binary->getOperand(0), query, depth + 1),
-          *b.lo);
+      result.add(extractLinearExpression(binary->getOperand(0), query,
+                                         depth + 1, allow),
+                 *b.lo);
       return result;
     }
     return leaf();
   }
-  result = extractLinearExpression(binary->getOperand(0), query, depth + 1);
-  result.add(extractLinearExpression(binary->getOperand(1), query, depth + 1),
-             op == llvm::Instruction::Add ? 1 : -1);
+  result =
+      extractLinearExpression(binary->getOperand(0), query, depth + 1, allow);
+  result.add(
+      extractLinearExpression(binary->getOperand(1), query, depth + 1, allow),
+      op == llvm::Instruction::Add ? 1 : -1);
   return result;
 }
 
-template <typename Query>
+template <typename Query, typename Allow = AllowAllLinearDefinitions>
 std::optional<LinearConstraint> comparisonConstraint(const llvm::ICmpInst &cmp,
-                                                     bool truthy, Query query) {
+                                                     bool truthy, Query query,
+                                                     Allow allow = {}) {
   auto *a = cmp.getOperand(0), *b = cmp.getOperand(1);
   if (!a->getType()->isIntegerTy() || a->getType()->getIntegerBitWidth() > 64)
     return std::nullopt;
@@ -229,8 +417,8 @@ std::optional<LinearConstraint> comparisonConstraint(const llvm::ICmpInst &cmp,
       return std::nullopt;
   }
   LinearConstraint c;
-  c.expression = extractLinearExpression(a, query);
-  c.expression.add(extractLinearExpression(b, query), -1);
+  c.expression = extractLinearExpression(a, query, 0, allow);
+  c.expression.add(extractLinearExpression(b, query, 0, allow), -1);
   if (pred == llvm::CmpInst::ICMP_EQ)
     c.relation = LinearRelation::Equal;
   else if (pred == llvm::CmpInst::ICMP_NE)
@@ -249,10 +437,11 @@ std::optional<LinearConstraint> comparisonConstraint(const llvm::ICmpInst &cmp,
   return c;
 }
 
-template <typename Query, typename Refine>
+template <typename Query, typename Refine,
+          typename Allow = AllowAllLinearDefinitions>
 bool propagateComparison(const llvm::ICmpInst &cmp, bool truthy, Query query,
-                         Refine refine) {
-  auto c = comparisonConstraint(cmp, truthy, query);
+                         Refine refine, Allow allow = {}) {
+  auto c = comparisonConstraint(cmp, truthy, query, allow);
   return !c || solveLinearConstraints({*c}, query, refine);
 }
 } // namespace sifa

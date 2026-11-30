@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <iterator>
 #include <map>
+#include <set>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace symabs_ai {
@@ -28,7 +31,8 @@ struct RegionKey {
   uint32_t regionId = 0; // 0 = invalid / unknown
   int64_t offset = 0;    // Byte offset within object; -1 = unknown/collapsed
   uint64_t size = 0;     // Byte width of access; 0 = whole-object / unknown
-  bool isSummary = true; // True => weak updates only (arrays, loops, heap, multi-site)
+  bool isSummary =
+      true; // True => weak updates only (arrays, loops, heap, multi-site)
 
   bool isValid() const { return regionId != 0; }
 
@@ -69,7 +73,8 @@ struct RegionKey {
 /// Sparse map from RegionKey -> ValT where absent keys denote Top (unknown).
 ///
 /// Operations maintain soundness under partial/overlapping accesses:
-/// - Strong updates overwrite exact singleton keys and erase distinct overlapping
+/// - Strong updates overwrite exact singleton keys and erase distinct
+/// overlapping
 ///   keys (e.g. a whole-struct memset or union type punning).
 /// - Weak updates join with existing value at exact key (default Top => Top)
 ///   and erase distinct overlapping keys.
@@ -77,215 +82,201 @@ template <typename ValT, typename OpsT> class RegionMemoryMap {
 public:
   struct SmashedEntry {
     ValT val;
-    uint64_t elemBytes = 0; // 0 = zero/width-agnostic; >0 = element byte width
+    // A typed summary describes naturally aligned elements relative to the
+    // region base. Zero denotes every width and offset (e.g. zeroed bytes).
+    uint64_t elemBytes = 0;
   };
-
   using MapT = std::map<RegionKey, ValT>;
-  using SmashedMapT = std::map<uint32_t, SmashedEntry>;
+  // Conjunction can retain more than one access-width summary for a region.
+  // Iteration remains source-compatible with the previous region-keyed map.
+  using SmashedMapT = std::multimap<uint32_t, SmashedEntry>;
   static constexpr std::size_t kDefaultMaxEntries = 128;
 
   bool empty() const { return map_.empty() && smashed_.empty(); }
   std::size_t size() const { return map_.size() + smashed_.size(); }
   const MapT &entries() const { return map_; }
   const SmashedMapT &smashedEntries() const { return smashed_; }
-
   void clear() {
     map_.clear();
     smashed_.clear();
   }
 
   ValT lookupSmashed(uint32_t regionId, uint64_t readBytes = 0) const {
-    if (regionId == 0)
+    if (!regionId)
       return OpsT::top();
-    auto it = smashed_.find(regionId);
-    if (it == smashed_.end())
-      return OpsT::top();
-    if (it->second.elemBytes != 0 && readBytes != 0 &&
-        it->second.elemBytes != readBytes)
-      return OpsT::top();
-    return it->second.val;
+    const auto exact = findSmashed(regionId, readBytes);
+    const auto anyWidth = findSmashed(regionId, 0);
+    if (exact != smashed_.end()) {
+      if (anyWidth != smashed_.end())
+        return intersectFacts(exact->second.val, anyWidth->second.val);
+      return exact->second.val;
+    }
+    return anyWidth == smashed_.end() ? OpsT::top() : anyWidth->second.val;
   }
 
-  void setSmashed(uint32_t regionId, const ValT &val, uint64_t elemBytes = 0) {
-    if (regionId == 0)
+  /// Install a known summary constraint, without treating it as a memory write.
+  /// Callers replacing an existing fact must establish that the new fact holds.
+  void setSmashedConstraint(uint32_t regionId, const ValT &val,
+                            uint64_t elemBytes = 0) {
+    if (!regionId)
       return;
-    for (auto it = map_.begin(); it != map_.end();) {
-      if (it->first.regionId == regionId)
-        it = map_.erase(it);
-      else
-        ++it;
-    }
-    if (OpsT::isTop(val))
-      smashed_.erase(regionId);
-    else
-      smashed_.insert_or_assign(regionId, SmashedEntry{val, elemBytes});
+    const auto old = findSmashed(regionId, elemBytes);
+    if (old != smashed_.end())
+      smashed_.erase(old);
+    if (!OpsT::isTop(val))
+      smashed_.emplace(regionId, SmashedEntry{val, elemBytes});
+  }
+
+  /// Whole-region overwrite: unlike refinement, invalidates all prior cells.
+  void setSmashed(uint32_t regionId, const ValT &val, uint64_t elemBytes = 0) {
+    havocRegionId(regionId);
+    setSmashedConstraint(regionId, val, elemBytes);
+  }
+
+  void copyRegionFrom(const RegionMemoryMap &source, uint32_t regionId) {
+    if (!regionId || this == &source)
+      return;
+    havocRegionId(regionId);
+    for (const auto &entry : source.map_)
+      if (entry.first.regionId == regionId)
+        map_.emplace(entry);
+    auto range = source.smashed_.equal_range(regionId);
+    smashed_.insert(range.first, range.second);
   }
 
   void updateSmashedOnWrite(uint32_t regionId, const ValT &val,
-                            uint64_t writeBytes) {
-    if (regionId == 0)
+                            uint64_t writeBytes, int64_t offset = -1) {
+    if (!regionId)
       return;
-    auto it = smashed_.find(regionId);
-    if (it == smashed_.end())
-      return;
-    if (OpsT::isTop(val)) {
-      smashed_.erase(it);
-      return;
+    std::map<uint64_t, ValT> survivors;
+    auto range = smashed_.equal_range(regionId);
+    for (auto it = range.first; it != range.second; ++it) {
+      // A write crossing element boundaries cannot update an element summary
+      // by joining the stored scalar. Its bytes affect multiple read values.
+      if (!isAlignedAccess(offset, writeBytes) || OpsT::isTop(val) ||
+          (it->second.elemBytes != 0 &&
+           (writeBytes == 0 || writeBytes != it->second.elemBytes)))
+        continue;
+      auto joined = OpsT::join(it->second.val, val);
+      if (OpsT::isTop(joined))
+        continue;
+      const uint64_t width =
+          it->second.elemBytes ? it->second.elemBytes : writeBytes;
+      auto old = survivors.find(width);
+      if (old == survivors.end())
+        survivors.emplace(width, std::move(joined));
+      else if (OpsT::leq(joined, old->second))
+        old->second = std::move(joined);
     }
-    if (it->second.elemBytes != 0 &&
-        (writeBytes == 0 || writeBytes != it->second.elemBytes)) {
-      smashed_.erase(it);
-      return;
-    }
-    ValT joined = OpsT::join(it->second.val, val);
-    if (OpsT::isTop(joined)) {
-      smashed_.erase(it);
-      return;
-    }
-    it->second.val = std::move(joined);
-    if (it->second.elemBytes == 0 && writeBytes != 0)
-      it->second.elemBytes = writeBytes;
+    smashed_.erase(regionId);
+    for (const auto &entry : survivors)
+      smashed_.emplace(regionId, SmashedEntry{entry.second, entry.first});
   }
 
   ValT lookup(const RegionKey &key) const {
     if (!key.isValid())
       return OpsT::top();
-    if (key.isWholeObject()) {
-      auto sit = smashed_.find(key.regionId);
-      if (sit == smashed_.end())
-        return OpsT::top();
-      if (sit->second.elemBytes != 0 && key.size != 0 &&
-          sit->second.elemBytes != key.size)
-        return OpsT::top();
-      ValT acc = sit->second.val;
-      for (const auto &kv : map_) {
-        if (kv.first.regionId != key.regionId)
-          continue;
-        if (key.size != 0 && kv.first.size != 0 && kv.first.size != key.size)
-          return OpsT::top();
-        acc = OpsT::join(acc, kv.second);
-        if (OpsT::isTop(acc))
-          return OpsT::top();
-      }
-      return acc;
-    }
-
-    auto it = map_.find(key);
-    if (it != map_.end())
-      return it->second;
-    for (const auto &kv : map_) {
-      if (kv.first.regionId == key.regionId && key.overlaps(kv.first))
-        return OpsT::top();
-    }
-    return lookupSmashed(key.regionId, key.size);
+    const auto exact = map_.find(key);
+    if (exact != map_.end())
+      return intersectFacts(exact->second, summaryForKey(key));
+    return summaryForKey(key);
   }
 
-  /// Read-join over all candidate target keys; returns Top if targets empty
-  /// or any target is invalid.
   ValT load(const std::vector<RegionKey> &targets) const {
     if (targets.empty())
       return OpsT::top();
-    bool hasFirst = false;
-    ValT acc = OpsT::top();
-    for (const RegionKey &k : targets) {
-      if (!k.isValid())
-        return OpsT::top();
-      ValT v = lookup(k);
-      if (OpsT::isTop(v))
-        return OpsT::top();
-      if (!hasFirst) {
-        acc = std::move(v);
-        hasFirst = true;
-      } else {
-        acc = OpsT::join(acc, v);
-        if (OpsT::isTop(acc))
-          return OpsT::top();
-      }
-    }
-    return hasFirst ? acc : OpsT::top();
+    auto result = lookup(targets.front());
+    for (std::size_t i = 1; i < targets.size() && !OpsT::isTop(result); ++i)
+      result = OpsT::join(result, lookup(targets[i]));
+    return result;
   }
 
   void strongUpdate(const RegionKey &key, const ValT &val) {
     if (!key.isValid())
       return;
-    eraseOverlappingExcept(key, /*keepExact=*/false);
+    eraseOverlappingExcept(key, false);
     if (!OpsT::isTop(val))
       map_.insert_or_assign(key, val);
-    updateSmashedOnWrite(key.regionId, val, key.size);
+    updateSmashedOnWrite(key.regionId, val, key.size, key.offset);
     enforceCap();
   }
-
   void weakUpdate(const RegionKey &key, const ValT &val) {
     if (!key.isValid())
       return;
-    ValT oldVal = lookup(key);
-    eraseOverlappingExcept(key, /*keepExact=*/true);
-    ValT joined = OpsT::isTop(oldVal) ? OpsT::top() : OpsT::join(oldVal, val);
+    const auto old = lookup(key);
+    eraseOverlappingExcept(key, true);
+    const auto joined = OpsT::join(old, val);
     if (OpsT::isTop(joined))
       map_.erase(key);
     else
-      map_.insert_or_assign(key, std::move(joined));
-    updateSmashedOnWrite(key.regionId, val, key.size);
+      map_.insert_or_assign(key, joined);
+    updateSmashedOnWrite(key.regionId, val, key.size, key.offset);
     enforceCap();
   }
-
   void store(const std::vector<RegionKey> &targets, const ValT &val) {
-    if (targets.empty())
-      return;
-    if (targets.size() == 1 && targets.front().isSingletonScalar()) {
+    if (targets.size() == 1 && targets.front().isSingletonScalar())
       strongUpdate(targets.front(), val);
+    else
+      for (const auto &key : targets)
+        weakUpdate(key, val);
+  }
+
+  /// Constraint refinement must not invalidate overlapping facts as a write
+  /// would. It also must not evict an input constraint from a meet result.
+  template <typename MeetFn>
+  void refineCellWithFn(const RegionKey &key, const ValT &value, MeetFn meet) {
+    if (!key.isValid())
       return;
-    }
-    for (const RegionKey &k : targets) {
-      weakUpdate(k, val);
-    }
+    const auto refined = meet(lookup(key), value);
+    if (OpsT::isTop(refined))
+      map_.erase(key);
+    else
+      map_.insert_or_assign(key, refined);
+  }
+  template <typename MeetFn>
+  void refineSmashedWithFn(uint32_t regionId, uint64_t elemBytes,
+                           const ValT &value, MeetFn meet) {
+    if (!regionId)
+      return;
+    setSmashedConstraint(
+        regionId, meet(lookupSmashed(regionId, elemBytes), value), elemBytes);
+    normalizeIntersection(meet);
   }
 
   void havocRegionId(uint32_t regionId) {
-    if (regionId == 0)
+    if (!regionId)
       return;
-    for (auto it = map_.begin(); it != map_.end();) {
+    for (auto it = map_.begin(); it != map_.end();)
       if (it->first.regionId == regionId)
         it = map_.erase(it);
       else
         ++it;
-    }
     smashed_.erase(regionId);
   }
-
   void havocRegions(const std::vector<RegionKey> &keys) {
-    for (const RegionKey &k : keys) {
-      if (!k.isValid())
+    for (const auto &key : keys) {
+      if (!key.isValid())
         continue;
-      if (k.isWholeObject()) {
-        havocRegionId(k.regionId);
-      } else {
-        for (auto it = map_.begin(); it != map_.end();) {
-          if (k.overlaps(it->first))
-            it = map_.erase(it);
-          else
-            ++it;
-        }
-        smashed_.erase(k.regionId);
+      if (key.isWholeObject()) {
+        havocRegionId(key.regionId);
+        continue;
       }
+      eraseOverlappingExcept(key, false);
+      smashed_.erase(key.regionId);
     }
   }
-
   template <typename Pred> void eraseIf(Pred pred) {
-    for (auto it = map_.begin(); it != map_.end();) {
+    for (auto it = map_.begin(); it != map_.end();)
       if (pred(it->first))
         it = map_.erase(it);
       else
         ++it;
-    }
-    for (auto sit = smashed_.begin(); sit != smashed_.end();) {
-      if (pred(RegionKey{sit->first, -1, 0, true}))
-        sit = smashed_.erase(sit);
+    for (auto it = smashed_.begin(); it != smashed_.end();)
+      if (pred(RegionKey{it->first, -1, it->second.elemBytes, true}))
+        it = smashed_.erase(it);
       else
-        ++sit;
-    }
+        ++it;
   }
-
   template <typename Fn> void transformValues(Fn fn) {
     for (auto it = map_.begin(); it != map_.end();) {
       fn(it->second);
@@ -294,259 +285,90 @@ public:
       else
         ++it;
     }
-    for (auto sit = smashed_.begin(); sit != smashed_.end();) {
-      fn(sit->second.val);
-      if (OpsT::isTop(sit->second.val))
-        sit = smashed_.erase(sit);
+    for (auto it = smashed_.begin(); it != smashed_.end();) {
+      fn(it->second.val);
+      if (OpsT::isTop(it->second.val))
+        it = smashed_.erase(it);
       else
-        ++sit;
+        ++it;
     }
   }
 
-  /// Fold recent singleton allocation state into its paired summary region.
   void foldRecentToSummary(uint32_t recentId, uint32_t summaryId) {
-    if (recentId == 0 || summaryId == 0 || recentId == summaryId)
+    if (!recentId || !summaryId || recentId == summaryId)
       return;
-    std::vector<std::pair<RegionKey, ValT>> toFold;
-    for (auto it = map_.begin(); it != map_.end();) {
-      if (it->first.regionId == recentId) {
-        RegionKey sumKey = it->first;
-        sumKey.regionId = summaryId;
-        sumKey.isSummary = true;
-        toFold.emplace_back(sumKey, it->second);
-        it = map_.erase(it);
-      } else {
-        ++it;
-      }
+    RegionMemoryMap recent, summary;
+    recent.copyRegionFrom(*this, recentId);
+    summary.copyRegionFrom(*this, summaryId);
+    RegionMemoryMap renamed;
+    for (const auto &entry : recent.map_) {
+      RegionKey key = entry.first;
+      key.regionId = summaryId;
+      key.isSummary = true;
+      renamed.map_.emplace(key, entry.second);
     }
-    for (const auto &kv : toFold)
-      weakUpdate(kv.first, kv.second);
-
-    auto sit = smashed_.find(recentId);
-    if (sit != smashed_.end()) {
-      auto destIt = smashed_.find(summaryId);
-      if (destIt != smashed_.end()) {
-        if ((destIt->second.elemBytes == 0 || sit->second.elemBytes == 0 ||
-             destIt->second.elemBytes == sit->second.elemBytes)) {
-          ValT j = OpsT::join(destIt->second.val, sit->second.val);
-          if (OpsT::isTop(j)) {
-            smashed_.erase(destIt);
-          } else {
-            destIt->second.val = std::move(j);
-            if (destIt->second.elemBytes == 0)
-              destIt->second.elemBytes = sit->second.elemBytes;
-          }
-        } else {
-          smashed_.erase(destIt);
-        }
-      }
-      smashed_.erase(sit);
-    }
+    for (const auto &entry : recent.smashed_)
+      renamed.setSmashedConstraint(summaryId, entry.second.val,
+                                   entry.second.elemBytes);
+    summary.joinWith(renamed);
+    havocRegionId(recentId);
+    copyRegionFrom(summary, summaryId);
   }
 
   bool leq(const RegionMemoryMap &other) const {
-    // Missing entries mean Top. Therefore every key in `other` (non-Top)
-    // must be present in `*this` and satisfy leq(this[k], other[k]).
-    for (const auto &kv : other.map_) {
-      auto it = map_.find(kv.first);
-      if (it == map_.end())
+    for (const auto &entry : other.map_)
+      if (!OpsT::leq(lookup(entry.first), entry.second))
         return false;
-      if (!OpsT::leq(it->second, kv.second))
+    for (const auto &entry : other.smashed_)
+      if (!OpsT::leq(lookupSmashed(entry.first, entry.second.elemBytes),
+                     entry.second.val))
         return false;
-    }
-    for (const auto &kv : other.smashed_) {
-      auto it = smashed_.find(kv.first);
-      if (it == smashed_.end())
-        return false;
-      if (kv.second.elemBytes != 0 && it->second.elemBytes != 0 &&
-          it->second.elemBytes != kv.second.elemBytes)
-        return false;
-      if (it->second.elemBytes != 0 && kv.second.elemBytes == 0)
-        return false;
-      if (!OpsT::leq(it->second.val, kv.second.val))
-        return false;
-    }
     return true;
   }
-
   void joinWith(const RegionMemoryMap &other) {
-    if (!map_.empty()) {
-      if (other.map_.empty()) {
-        map_.clear();
-      } else {
-        for (auto it = map_.begin(); it != map_.end();) {
-          auto oit = other.map_.find(it->first);
-          if (oit == other.map_.end()) {
-            it = map_.erase(it);
-          } else {
-            ValT j = OpsT::join(it->second, oit->second);
-            if (OpsT::isTop(j))
-              it = map_.erase(it);
-            else {
-              it->second = std::move(j);
-              ++it;
-            }
-          }
-        }
-      }
-    }
-    if (!smashed_.empty()) {
-      if (other.smashed_.empty()) {
-        smashed_.clear();
-      } else {
-        for (auto it = smashed_.begin(); it != smashed_.end();) {
-          auto oit = other.smashed_.find(it->first);
-          if (oit == other.smashed_.end()) {
-            it = smashed_.erase(it);
-          } else if (it->second.elemBytes != 0 &&
-                     oit->second.elemBytes != 0 &&
-                     it->second.elemBytes != oit->second.elemBytes) {
-            it = smashed_.erase(it);
-          } else {
-            ValT j = OpsT::join(it->second.val, oit->second.val);
-            if (OpsT::isTop(j)) {
-              it = smashed_.erase(it);
-            } else {
-              it->second.val = std::move(j);
-              if (it->second.elemBytes != oit->second.elemBytes) {
-                if (it->second.elemBytes == 0)
-                  it->second.elemBytes = oit->second.elemBytes;
-              }
-              ++it;
-            }
-          }
-        }
-      }
-    }
+    if (*this == other)
+      return;
+    combineWith(other,
+                [](const ValT &a, const ValT &b) { return OpsT::join(a, b); });
   }
-
   void widenWith(const RegionMemoryMap &other) {
-    widenWithFn(other, [](const ValT &a, const ValT &b) {
-      return OpsT::widen(a, b);
-    });
+    widenWithFn(other,
+                [](const ValT &a, const ValT &b) { return OpsT::widen(a, b); });
   }
-
   template <typename WidenFn>
-  void widenWithFn(const RegionMemoryMap &other, WidenFn &&widenFn) {
-    if (!map_.empty()) {
-      if (other.map_.empty()) {
-        map_.clear();
-      } else {
-        for (auto it = map_.begin(); it != map_.end();) {
-          auto oit = other.map_.find(it->first);
-          if (oit == other.map_.end()) {
-            it = map_.erase(it);
-          } else {
-            ValT w = widenFn(it->second, oit->second);
-            if (OpsT::isTop(w))
-              it = map_.erase(it);
-            else {
-              it->second = std::move(w);
-              ++it;
-            }
-          }
-        }
-      }
-    }
-    if (!smashed_.empty()) {
-      if (other.smashed_.empty()) {
-        smashed_.clear();
-      } else {
-        for (auto it = smashed_.begin(); it != smashed_.end();) {
-          auto oit = other.smashed_.find(it->first);
-          if (oit == other.smashed_.end()) {
-            it = smashed_.erase(it);
-          } else if (it->second.elemBytes != 0 &&
-                     oit->second.elemBytes != 0 &&
-                     it->second.elemBytes != oit->second.elemBytes) {
-            it = smashed_.erase(it);
-          } else {
-            ValT w = widenFn(it->second.val, oit->second.val);
-            if (OpsT::isTop(w)) {
-              it = smashed_.erase(it);
-            } else {
-              it->second.val = std::move(w);
-              if (it->second.elemBytes == 0)
-                it->second.elemBytes = oit->second.elemBytes;
-              ++it;
-            }
-          }
-        }
-      }
-    }
-    enforceCap();
+  void widenWithFn(const RegionMemoryMap &other, WidenFn widen) {
+    if (*this == other)
+      return;
+    combineWith(other, std::forward<WidenFn>(widen));
   }
-
+  template <typename MeetFn>
+  void meetWithFn(const RegionMemoryMap &other, MeetFn meet) {
+    combineWith(other, meet);
+    normalizeIntersection(meet);
+  }
   template <typename NarrowFn>
-  void narrowWithFn(const RegionMemoryMap &other, NarrowFn &&narrowFn) {
-    for (auto it = map_.begin(); it != map_.end();) {
-      auto oit = other.map_.find(it->first);
-      if (oit != other.map_.end()) {
-        ValT n = narrowFn(it->second, oit->second);
-        if (OpsT::isTop(n))
-          it = map_.erase(it);
-        else {
-          it->second = std::move(n);
-          ++it;
-        }
-      } else {
-        ++it;
-      }
-    }
-    for (const auto &okv : other.map_) {
-      if (map_.count(okv.first) == 0) {
-        ValT n = narrowFn(OpsT::top(), okv.second);
-        if (!OpsT::isTop(n))
-          map_.emplace(okv.first, std::move(n));
-      }
-    }
-    for (auto it = smashed_.begin(); it != smashed_.end();) {
-      auto oit = other.smashed_.find(it->first);
-      if (oit != other.smashed_.end() &&
-          (it->second.elemBytes == 0 || oit->second.elemBytes == 0 ||
-           it->second.elemBytes == oit->second.elemBytes)) {
-        ValT n = narrowFn(it->second.val, oit->second.val);
-        if (OpsT::isTop(n))
-          it = smashed_.erase(it);
-        else {
-          it->second.val = std::move(n);
-          if (it->second.elemBytes == 0)
-            it->second.elemBytes = oit->second.elemBytes;
-          ++it;
-        }
-      } else {
-        ++it;
-      }
-    }
-    for (const auto &okv : other.smashed_) {
-      if (smashed_.count(okv.first) == 0) {
-        ValT n = narrowFn(OpsT::top(), okv.second.val);
-        if (!OpsT::isTop(n))
-          smashed_.emplace(okv.first, SmashedEntry{std::move(n), okv.second.elemBytes});
-      }
-    }
-    enforceCap();
+  void narrowWithFn(const RegionMemoryMap &other, NarrowFn narrow) {
+    meetWithFn(other, std::forward<NarrowFn>(narrow));
   }
 
   bool operator==(const RegionMemoryMap &other) const {
     if (map_.size() != other.map_.size() ||
         smashed_.size() != other.smashed_.size())
       return false;
-    for (const auto &kv : map_) {
-      auto it = other.map_.find(kv.first);
-      if (it == other.map_.end() || !OpsT::equals(kv.second, it->second))
+    for (const auto &entry : map_) {
+      auto found = other.map_.find(entry.first);
+      if (found == other.map_.end() ||
+          !OpsT::equals(entry.second, found->second))
         return false;
     }
-    for (const auto &kv : smashed_) {
-      auto it = other.smashed_.find(kv.first);
-      if (it == other.smashed_.end() ||
-          kv.second.elemBytes != it->second.elemBytes ||
-          !OpsT::equals(kv.second.val, it->second.val))
+    for (const auto &entry : smashed_) {
+      auto found = other.findSmashed(entry.first, entry.second.elemBytes);
+      if (found == other.smashed_.end() ||
+          !OpsT::equals(entry.second.val, found->second.val))
         return false;
     }
     return true;
   }
-
   bool operator!=(const RegionMemoryMap &other) const {
     return !(*this == other);
   }
@@ -554,25 +376,115 @@ public:
 private:
   MapT map_;
   SmashedMapT smashed_;
+  using SummaryKey = std::pair<uint32_t, uint64_t>;
 
-  void eraseOverlappingExcept(const RegionKey &key, bool keepExact) {
-    for (auto it = map_.begin(); it != map_.end();) {
-      if (keepExact && it->first == key) {
-        ++it;
+  static bool isAlignedAccess(int64_t offset, uint64_t width) {
+    return width == 1 || (width > 0 && offset >= 0 &&
+                          static_cast<uint64_t>(offset) % width == 0);
+  }
+
+  ValT summaryForKey(const RegionKey &key) const {
+    return lookupSmashed(key.regionId,
+                         isAlignedAccess(key.offset, key.size) ? key.size : 0);
+  }
+
+  template <typename Ops>
+  static auto intersectFactsImpl(const ValT &a, const ValT &b, int)
+      -> decltype(Ops::meet(a, b)) {
+    return Ops::meet(a, b);
+  }
+  template <typename Ops>
+  static ValT intersectFactsImpl(const ValT &a, const ValT &b, long) {
+    // Flat carriers lack a per-value bottom; every consistent pair of facts
+    // is comparable. Their enclosing state meet detects conflicting atoms.
+    // Symbolic carriers without exact intersection retain one sound fact.
+    return Ops::leq(b, a) ? b : a;
+  }
+  static ValT intersectFacts(const ValT &a, const ValT &b) {
+    return intersectFactsImpl<OpsT>(a, b, 0);
+  }
+
+  typename SmashedMapT::iterator findSmashed(uint32_t regionId,
+                                             uint64_t width) {
+    auto range = smashed_.equal_range(regionId);
+    for (auto it = range.first; it != range.second; ++it)
+      if (it->second.elemBytes == width)
+        return it;
+    return smashed_.end();
+  }
+  typename SmashedMapT::const_iterator findSmashed(uint32_t regionId,
+                                                   uint64_t width) const {
+    auto range = smashed_.equal_range(regionId);
+    for (auto it = range.first; it != range.second; ++it)
+      if (it->second.elemBytes == width)
+        return it;
+    return smashed_.end();
+  }
+
+  template <typename CombineFn>
+  void combineWith(const RegionMemoryMap &other, CombineFn combine) {
+    RegionMemoryMap result;
+    std::set<SummaryKey> summaries;
+    for (const auto &entry : smashed_)
+      summaries.emplace(entry.first, entry.second.elemBytes);
+    for (const auto &entry : other.smashed_)
+      summaries.emplace(entry.first, entry.second.elemBytes);
+    for (const auto &key : summaries) {
+      const auto value = combine(lookupSmashed(key.first, key.second),
+                                 other.lookupSmashed(key.first, key.second));
+      result.setSmashedConstraint(key.first, value, key.second);
+    }
+    std::set<RegionKey> cells;
+    for (const auto &entry : map_)
+      cells.insert(entry.first);
+    for (const auto &entry : other.map_)
+      cells.insert(entry.first);
+    for (const auto &key : cells) {
+      const auto value = combine(lookup(key), other.lookup(key));
+      if (!OpsT::isTop(value))
+        result.map_.emplace(key, value);
+    }
+    *this = std::move(result);
+    // Lattice operations preserve the carrier's facts even if a prior meet
+    // exceeds the forward-write budget. In particular, join(x,x) stays x.
+  }
+
+  template <typename MeetFn> void normalizeIntersection(MeetFn meet) {
+    for (auto it = smashed_.begin(); it != smashed_.end(); ++it) {
+      if (it->second.elemBytes == 0)
         continue;
-      }
-      if (key.overlaps(it->first))
+      auto anyWidth = findSmashed(it->first, 0);
+      if (anyWidth != smashed_.end())
+        it->second.val = meet(it->second.val, anyWidth->second.val);
+    }
+    for (auto &entry : map_) {
+      const auto summary = summaryForKey(entry.first);
+      entry.second = meet(entry.second, summary);
+    }
+    for (auto it = map_.begin(); it != map_.end();)
+      if (OpsT::isTop(it->second))
         it = map_.erase(it);
       else
         ++it;
-    }
+    for (auto it = smashed_.begin(); it != smashed_.end();)
+      if (OpsT::isTop(it->second.val))
+        it = smashed_.erase(it);
+      else
+        ++it;
+    // Do not impose the forward-transfer entry budget here. Evicting facts
+    // during intersection can violate result <= both inputs.
   }
 
+  void eraseOverlappingExcept(const RegionKey &key, bool keepExact) {
+    for (auto it = map_.begin(); it != map_.end();)
+      if ((!keepExact || it->first != key) && key.overlaps(it->first))
+        it = map_.erase(it);
+      else
+        ++it;
+  }
   void enforceCap() {
     while (map_.size() > kDefaultMaxEntries) {
-      auto last = map_.end();
-      --last;
-      map_.erase(last);
+      map_.erase(std::prev(map_.end()));
       ++regionMemoryEvictionCounter();
     }
   }
