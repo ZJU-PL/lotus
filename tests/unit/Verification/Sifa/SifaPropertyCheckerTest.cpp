@@ -135,7 +135,7 @@ TEST(SifaPropertyChecker, AssertionChecksAndPostAssertAssumption) {
     EXPECT_EQ(dc.error, 0u) << dom;
   }
 
-  // Sifa --symabs Route-B check
+  // Sifa --symabs check
   {
     SifaPropertyOptions symOpts;
     symOpts.useSymAbs = true;
@@ -151,7 +151,7 @@ TEST(SifaPropertyChecker, AssertionChecksAndPostAssertAssumption) {
         sifaSymRep.byProperty.at(PropertyKind::DivisionByZero).safe, 1u);
   }
 
-  // SymAbsAI direct Route-B check
+  // SymAbsAI direct check
   auto symRep = runDirectSymAbsChecks(*M, *F, props, "Interval");
   const auto &sac = symRep.byProperty.at(PropertyKind::Assertion);
   EXPECT_EQ(sac.safe, 1u);

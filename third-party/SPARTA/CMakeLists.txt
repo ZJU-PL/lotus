@@ -14,7 +14,6 @@ add_library(sparta::sparta ALIAS SPARTA)
 add_library(sparta ALIAS SPARTA)
 set_target_properties(SPARTA PROPERTIES EXPORT_NAME sparta)
 
-target_compile_features(SPARTA INTERFACE cxx_std_17)
 target_link_libraries(SPARTA INTERFACE Threads::Threads)
 target_include_directories(SPARTA INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

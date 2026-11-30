@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/PropertyChecker.cpp -----------------------------===//
 //
-// Route-B assertion and runtime/memory-safety property checker for Sifa.
+// Assertion and runtime/memory-safety property checker for Sifa.
 //
 //===----------------------------------------------------------------------===//
 
@@ -3016,7 +3016,7 @@ PropertyCheckReport runSymAbsPropertyChecks(
   }
   cfg.set("Analyzer", "Variant", symOpt.analyzerVariant);
   cfg.set("AbstractDomain", "Variant", effectiveDomain);
-  // Route-B SMT block checking correlates instructions by SSA Value*, so enable
+  // SMT block checking correlates instructions by SSA Value*, so enable
   // full SSA value representation consistently across FunctionContext & ValueMapping.
   cfg.set("FunctionContext", "RepresentAllInstructions",
           symOpt.representAllInstructions);

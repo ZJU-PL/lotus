@@ -492,8 +492,7 @@ int main(int argc, char **argv) {
       config.set("FunctionContext", "RepresentAllInstructions",
                  RepresentAll.getValue());
     } else if (runningChecks && !hasExternalConfig) {
-      // Preserve full precision/recall on unnamed/stripped SSA bitcode in
-      // Route-B property checking unless overridden explicitly.
+      // Preserve full precision/recall on unnamed/stripped SSA bitcode in property checking unless overridden explicitly.
       config.set("FunctionContext", "RepresentAllInstructions", true);
     }
 

@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/PropertyChecker.h -------------------------------===//
 //
-// Route-B assertion and runtime/memory-safety property checker for Sifa.
+// Assertion and runtime/memory-safety property checker for Sifa.
 //
 // Runs Sifa fixpoint interpretation (intraprocedural DagInterpreter or
 // interprocedural IcfgInterpreter, over native domains compounded with
@@ -82,13 +82,13 @@ struct SifaPropertyOptions {
 };
 
 /// Run intraprocedural (or interprocedural when options.interprocedural is set
-/// starting from \p F) Route-B property checks over \p F.
+/// starting from \p F) property checks over \p F.
 PropertyCheckReport analyzeFunctionProperties(
     const llvm::Module &M, const llvm::Function &F,
     llvm::ArrayRef<PropertyKind> properties,
     const SifaPropertyOptions &options = {});
 
-/// Run interprocedural Route-B property checks starting from \p entryFunctions.
+/// Run interprocedural property checks starting from \p entryFunctions.
 /// When \p filterFunction is non-null, only sites within \p filterFunction
 /// (under the interprocedural calling context from \p entryFunctions) are
 /// checked and reported; otherwise all reachable defined functions are checked.

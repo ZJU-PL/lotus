@@ -1,7 +1,7 @@
 //===-- Verification/Sifa/Domain/NonZeroDomain.h --------------------------===//
 //
 // Lightweight flat domain tracking definitely-zero/null and definitely-non-zero/
-// non-null scalar and pointer values (Route-B client support for NullDeref,
+// non-null scalar and pointer values (client support for NullDeref,
 // DivisionByZero, and Assertion checking).
 //
 // Lattice per Value*: Bottom < {Zero, NonZero} < Top (omitted from map).

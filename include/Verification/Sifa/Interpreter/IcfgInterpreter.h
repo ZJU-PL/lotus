@@ -135,7 +135,7 @@ public:
 
   /// Overload invoking \p onFinishedWithSummarizer after interprocedural
   /// interpretation finishes while ProcedureResourceCache, DagIpr, and the
-  /// warm CallSummarizer remain alive (used by Route-B post-interpretation
+  /// warm CallSummarizer remain alive (used by  post-interpretation
   /// block-step checking across interprocedural calls).
   template <typename PostFn>
   void interpret(MapBasedStorage<const llvm::BasicBlock *, StateT> &storage,

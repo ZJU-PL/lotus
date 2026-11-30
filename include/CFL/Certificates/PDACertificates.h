@@ -1,7 +1,6 @@
 #pragma once
 // Section 5 of Chistikov-Majumdar-Schepper, arXiv:2102.13095.
 // Pushdown non-reachability certificates (Proposition 19).
-// C++17, exact nonnegative integer arithmetic.
 #include "CFL/Certificates/DyckCertificates.h"
 
 #include <cmath>

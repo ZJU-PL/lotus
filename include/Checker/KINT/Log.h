@@ -81,8 +81,6 @@ struct is_streamable<
     T, void_t<decltype(std::declval<std::ostream &>() << std::declval<T>())>>
     : std::true_type {};
 
-// Removed C++17 variable template
-
 class log_wrapper {
 public:
   // Replace fold expression with C++14 compatible code

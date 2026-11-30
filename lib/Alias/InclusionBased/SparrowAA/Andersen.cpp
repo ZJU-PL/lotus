@@ -108,7 +108,7 @@ struct SerializedEdges {
   std::vector<uint32_t> columns;
 };
 
-// A lightweight, self-contained K-call-site context to avoid depending on
+// A lightweight, K-call-site context to avoid depending on
 // the buggy KCallSite equality from AserPTA while still honoring the
 // requested level of context sensitivity. Contexts are interned so that
 // pointer identity is stable and can be used directly as a map key.

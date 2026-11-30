@@ -1,6 +1,6 @@
 //===-- MemorySafetyTracker.h - Shared RegionLifetime & InitState tracker -===//
 //
-// Self-contained RegionLifetime (Alive/Freed/DeadStack/MayInvalid) and
+// RegionLifetime (Alive/Freed/DeadStack/MayInvalid) and
 // InitState (MustInit/MustUninit/MayUninit + StructLayout field padding
 // exclusion) abstract state & instruction transfer shared across Sifa native
 // domains, PropertyChecker, and SymAbsAI Checks.

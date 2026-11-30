@@ -5,8 +5,7 @@
  * Each NPAInterproceduralClient*Test.cpp translation unit includes this
  * header and defines a group of TEST(NPAInterproceduralClients, ...) cases.
  * Helpers that used to be textually shared by including .inc fragments into
- * a single wrapper TU are now inline helpers here so every test TU is
- * self-contained. Mirrors tests/unit/Checker/Pulse/PulseCheckerFixture.h.
+ * a single wrapper TU are now inline helpers here so every test TU is self-contained.
  */
 
 #pragma once

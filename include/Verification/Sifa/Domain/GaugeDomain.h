@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Domain/GaugeDomain.h ----------------------------===//
 //
-// Self-contained pure-C++17 Gauge abstract domain (Venet CAV 2012):
+// Gauge abstract domain (Venet CAV 2012):
 // Tracks per-variable linear counter bounds [c0 + sum c_k * lambda_k,
 // d0 + sum d_k * lambda_k] over non-negative loop trip-counters lambda_k >= 0,
 // plus region memory and pointer abstract values. Enables exact strided and

@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Domain/CongruenceDomain.h -----------------------===//
 //
-// Self-contained Congruence abstract domain (mZ + r, Granger 1989) for Sifa:
+// Congruence abstract domain (mZ + r, Granger 1989) for Sifa:
 // tracks affine modular congruences on scalars and pointer byte alignments,
 // supporting exact meet, Granger join, reduced product exchange with intervals,
 // and bitwidth wraparound soundness.

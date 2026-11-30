@@ -25,7 +25,7 @@ lotus-verify-sifa <bitcode.bc> [options]
 - **--interprocedural** – Enable interprocedural analysis across direct calls (ICFG interpreter).
 - **--entry &lt;names&gt;** – Entry function(s) for `--interprocedural`, comma-separated.
 - **--error-locations** – With `--interprocedural`, check reachability/states at all error calls (`__VERIFIER_error`, `abort`, `__assert_fail`, `llvm.trap`, etc.).
-- **--check &lt;spec&gt;** – Route-B property checker (`assert`, `divzero`, `shift`, `overflow`, `null`, `bof`, `memsafety`, `runtime`, `all`; comma-separated).
+- **--check &lt;spec&gt;** – property checker (`assert`, `divzero`, `shift`, `overflow`, `null`, `bof`, `memsafety`, `runtime`, `all`; comma-separated).
 - **--check-verbose** – Print `[SAFE]` and `[UNREACHABLE]` sites in addition to warnings/errors and summary counts.
 - **--abstract-domain &lt;domain&gt;** – Native: `Interval` (default), `Octagon`, `Eq`, `ExplicitValue`, or `both`. With **--symabs**: comma-separated SymAbsAI domains (e.g. `Interval`, `Zones`, `Interval, Zones`).
 - **--symabs** – Use SymbolicAbstraction backend (SMT solver). Omit for instruction-by-instruction transfer (no SMT).

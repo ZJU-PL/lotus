@@ -26,7 +26,6 @@ endif()
 target_include_directories(mde INTERFACE
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
 )
-target_compile_features(mde INTERFACE cxx_std_17)
 
 if(MDE_ENABLE_PERFORMANCE_METRICS)
   target_compile_definitions(mde INTERFACE MDE_ENABLE_PERFORMANCE_METRICS)

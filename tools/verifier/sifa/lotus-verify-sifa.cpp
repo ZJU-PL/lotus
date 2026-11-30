@@ -133,7 +133,7 @@ static cl::opt<bool> ErrorLocations(
 
 static cl::opt<std::string> CheckProperties(
     "check",
-    cl::desc("Run Route-B property checks: assert, divzero, shift, overflow, "
+    cl::desc("Run property checks: assert, divzero, shift, overflow, "
              "uoverflow, null, bof, uaf, double-free, uninitialized-read, "
              "alignment, ptrcompare, memsafety, memory-all, runtime, all "
              "(comma-separated)"),

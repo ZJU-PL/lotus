@@ -46,7 +46,7 @@ Important options
   ``--interprocedural-recursive`` to compute recursive summaries.
 - ``--callstring-depth=<N>`` and ``--max-call-cache=<N>`` bound interprocedural
   contexts and cached summaries; both are unbounded by default.
-- ``--check=<spec>`` runs Route-B property checks such as ``assert``, ``null``,
+- ``--check=<spec>`` runs property checks such as ``assert``, ``null``,
   ``bof``, ``uaf``, ``memsafety``, or ``all``. ``--error-locations`` checks
   module-wide error sites when interprocedural mode is enabled.
 - ``--alias-analysis=<name>`` selects the region-memory backend; ``seadsa-ci``

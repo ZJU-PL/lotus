@@ -1,5 +1,5 @@
 #pragma once
-// C++17 implementation of the Dyck-2 certificate systems in
+// Dyck-2 certificate systems in
 // Chistikov, Majumdar, Schepper, "Subcubic Certificates for CFL Reachability".
 // Vertices are [0,n). Labels: '(', ')', '[', ']'.
 

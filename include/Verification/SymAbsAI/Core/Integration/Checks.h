@@ -2,7 +2,7 @@
  * @file Checks.h
  * @brief Checker helpers for assertion violation and runtime/memory-safety reporting.
  *
- * Provides structured Route-B post-analysis checkers (Assertion, DivisionByZero,
+ * Provides structure post-analysis checkers (Assertion, DivisionByZero,
  * ShiftOutOfBounds, SignedIntOverflow, NullDereference, BufferOverflow,
  * UseAfterFree, DoubleFree, UninitializedRead, PointerAlignment,
  * PointerCompare, UnsignedIntOverflow) on top
@@ -131,7 +131,7 @@ using SymAbsCallAssumptionHook = std::function<void(
 const llvm::Function *getDirectCalledFunction(const llvm::CallBase &CB);
 
 /// Categories of declared C library memory/string/allocation calls checked by
-/// Route-B property checkers for NullDereference / BufferOverflow / invalid free.
+/// property checkers for NullDereference / BufferOverflow / invalid free.
 enum class LibcMemoryOpKind {
   None,
   MemcpyLike,
@@ -183,7 +183,7 @@ bool isCallBarriersMustReachability(const llvm::CallBase &CB);
 std::unordered_set<const llvm::BasicBlock *>
 computeMustReachableBlocks(llvm::ArrayRef<const llvm::Function *> entryFunctions);
 
-/// Route-B per-block checker: given an abstract state valid at entry to \p bb
+/// per-block checker: given an abstract state valid at entry to \p bb
 /// (after PHIs, before non-PHI instructions), incrementally steps a Z3 solver
 /// across \p bb and evaluates every requested property at each check site
 /// before stepping that instruction's transition.
@@ -196,7 +196,7 @@ void checkBlockWithSymAbsState(
     const HeapRegionOracle *oracle = nullptr,
     const MemorySafetyState *memoryState = nullptr);
 
-/// Run Route-B property checks over all basic blocks in \p targetFunc using
+/// Run property checks over all basic blocks in \p targetFunc using
 /// \p analyzer->at(&BB).
 PropertyCheckReport checkFunctionProperties(
     Analyzer *analyzer, llvm::Function *targetFunc,

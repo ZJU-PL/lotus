@@ -90,7 +90,6 @@ add_library(
   ${CMAKE_CURRENT_BINARY_DIR}/subset.cpp
   ${CMAKE_CURRENT_BINARY_DIR}/unification.cpp)
 
-target_compile_features(SoufflePAObject PUBLIC cxx_std_17)
 set_target_properties(SoufflePAObject PROPERTIES POSITION_INDEPENDENT_CODE True)
 
 set(SOUFFLE_COMPILE_FLAGS -fopenmp)
@@ -114,9 +113,6 @@ add_library(SoufflePA SHARED ${CMAKE_CURRENT_LIST_DIR}/src/PAInterface.cpp
 target_link_libraries(
   SoufflePA PRIVATE Boost::system Boost::filesystem Boost::program_options
                     Boost::iostreams ${OpenMP_CXX_LIBRARIES})
-
-# Use C++17 to compile our pass (i.e., supply -std=c++17).
-target_compile_features(SoufflePA PUBLIC cxx_std_17)
 
 # TODO(#113): -Werror=deprecated-declarations
 target_compile_options(
@@ -154,9 +150,6 @@ target_include_directories(PAPassInterface
 
 add_library(PAPass SHARED ${CMAKE_CURRENT_LIST_DIR}/src/PointerAnalysis.cpp)
 
-# Use C++17 to compile our pass (i.e., supply -std=c++17).
-target_compile_features(PAPass PUBLIC cxx_std_17)
-
 # LLVM is (typically) built with no C++ RTTI. We need to match that; otherwise,
 # we'll get linker errors about missing RTTI data.
 if(NOT LLVM_ENABLE_RTTI)
@@ -179,7 +172,6 @@ if(APPLE)
 endif(APPLE)
 
 add_executable(factgen-exe ${CMAKE_CURRENT_LIST_DIR}/FactGenerator/src/Main.cpp)
-target_compile_features(factgen-exe PUBLIC cxx_std_17)
 target_include_directories(
   factgen-exe SYSTEM PRIVATE ${CMAKE_CURRENT_LIST_DIR}/FactGenerator/include)
 llvm_map_components_to_libnames(factgen_llvm_libs support core irreader)

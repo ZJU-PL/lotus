@@ -1,6 +1,6 @@
 /**
  * @file Checks.cpp
- * @brief Route-B assertion and runtime/memory-safety property checkers for SymAbsAI.
+ * @brief Assertion and runtime/memory-safety property checkers for SymAbsAI.
  *
  * Evaluates downstream safety properties (Assertions, DivisionByZero,
  * ShiftOutOfBounds, SignedIntOverflow, NullDereference, BufferOverflow,

@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Domain/GaugeDomain.cpp --------------------------===//
 //
-// Self-contained pure-C++17 Gauge domain implementation.
+// Gauge domain implementation.
 //
 //===----------------------------------------------------------------------===//
 

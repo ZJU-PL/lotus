@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Domain/WrappedIntervalDomain.h ------------------===//
 //
-// Self-contained signedness-agnostic Wrapped Interval domain (Navas et al.
+// Signedness-agnostic Wrapped Interval domain (Navas et al.
 // VMCAI 2012) over modular bitvector circles Z / 2^w Z (w in [1, 64]) with
 // first-class pointer tracking, region memory, threshold widening, narrowing,
 // and affine sub/add backward refinement for unsigned range checks.

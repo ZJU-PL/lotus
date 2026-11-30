@@ -38,7 +38,7 @@ in `AliasAnalysisWrapper`.
   - Choose **`CclyzerAA`** for Datalog-backed Soufflé analyses (`-DLOTUS_ENABLE_CCLYZER=ON`).
 - **Flow-sensitive, context-insensitive (FSCI)**:
   - Choose **`SparsePTA`** (`FlowSensitivePTA` or `VersionedFlowSensitivePTA`) when field sensitivity, SVFG/MemorySSA integration, parallel evaluation, or concurrency (`FSMPTA`) is needed.
-  - Choose **`ValueFlowPTA`** when you want a self-contained, field-insensitive Li et al. (ESEC/FSE'11) solver directly over LLVM IR with no SVFG or flow-insensitive pre-analysis dependency.
+  - Choose **`ValueFlowPTA`** when you want a field-insensitive Li et al. (ESEC/FSE'11) solver directly over LLVM IR with no SVFG or flow-insensitive pre-analysis dependency.
 - **Flow- and context-sensitive (FSCS)**:
   - Choose **`TPA`** for semi-sparse `k-CFA` / selective context sensitivity, wrapper integration, or `TPATaint` clients.
   - Choose **`BootstrapAA`** for bootstrapped Steensgaard/Andersen-clustered guarded summaries with explicit call-path or all-context queries and optional ROBDD path sensitivity.

@@ -1,5 +1,5 @@
 /**********************************************************************
- * Newtonian Program Analysis (NPA) – generic C++17 interface
+ * Newtonian Program Analysis (NPA) – generic interface
  *
  * Implements three related layers over ω-continuous semirings:
  * - Kleene solving: solve `X = f(X)` directly by repeated evaluation.
