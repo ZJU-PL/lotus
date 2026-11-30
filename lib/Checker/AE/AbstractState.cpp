@@ -1,7 +1,5 @@
 //===- AbstractState.cpp -- Abstract State--------------------------//
 //
-// Migrated from SVF's AE engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/AE/AbstractState.h"
@@ -332,7 +330,7 @@ bool AbstractState::equals(const AbstractState &other) const {
 }
 
 uint32_t AbstractState::hash() const {
-  // Szudzik's pairing function from SVF - elegant way to combine two hash
+  // Szudzik's pairing function - elegant way to combine two hash
   // values
   auto szudzik = [](size_t a, size_t b) -> size_t {
     return a > b ? b * b + a : a * a + a + b;

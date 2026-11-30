@@ -36,7 +36,7 @@
 - Support: `#include "Dataflow/IFDS/Support/LLVMFlowHelpers.h"`
 - Analyses: `#include "Dataflow/IFDS/Analyses/IFDSTaintAnalysis.h"`
 
-### Solver features (aligned with Phasar where applicable)
+### Solver features
 
 - **Multiple return sites**: Each call can have several return sites (e.g. normal and unwind for `invoke`). The solver uses all CFG successors of the call.
 - **Unbalanced returns**: When `follow_returns_past_seeds()` is enabled, returns from functions that had no incoming call edge (e.g. entry-point returning) are still propagated to all callers' return sites with the zero fact.

@@ -2,7 +2,6 @@
 //===- SaberCondAllocator.h -- Path condition
 // manipulation---------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
 //
 //===----------------------------------------------------------------------===//
 

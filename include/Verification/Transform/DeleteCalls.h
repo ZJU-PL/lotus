@@ -1,7 +1,6 @@
 /**
  * @file DeleteCalls.h
  * @brief Pass for deleting specific function calls
- * @author Migrated from Symbiotic
  */
 
 #pragma once

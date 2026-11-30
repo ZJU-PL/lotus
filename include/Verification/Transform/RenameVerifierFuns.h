@@ -1,7 +1,6 @@
 /**
  * @file RenameVerifierFuns.h
  * @brief Pass for renaming verifier function calls with named versions
- * @author Migrated from Symbiotic
  */
 
 #pragma once

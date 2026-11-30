@@ -1,9 +1,5 @@
 //===- SaberSVFGBuilder.cpp -- SVFG builder in Saber-------------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-// rmDerefDirSVFGEdges, rmIncomingEdgeForSUStore, AddExtActualParmSVFGNodes
-// aligned with SVF semantics using Lotus SVFG APIs.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/SaberSVFGBuilder.h"

@@ -1,9 +1,5 @@
 //===- SrcSnkDDA.cpp -- Source-sink analyzer --------------------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-// Context-sensitive forward/backward traversal and isInAWrapper aligned with
-// SVF.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/SrcSnkDDA.h"

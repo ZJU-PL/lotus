@@ -1,7 +1,6 @@
 /**
  * @file InstrumentNontermination.h
  * @brief Pass for instrumenting loops with non-termination checks
- * @author Migrated from Symbiotic
  */
 
 #pragma once

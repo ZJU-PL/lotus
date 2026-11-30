@@ -1,7 +1,6 @@
 /**
  * @file ClassifyLoops.h
  * @brief Analysis pass for classifying loop types
- * @author Migrated from Symbiotic
  */
 
 #pragma once

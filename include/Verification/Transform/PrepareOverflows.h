@@ -1,7 +1,6 @@
 /**
  * @file PrepareOverflows.h
  * @brief Pass for instrumenting signed arithmetic with explicit overflow checks
- * @author Migrated from Symbiotic
  */
 
 #pragma once

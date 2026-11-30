@@ -2,8 +2,6 @@
  */
 //===- AEDetector.h -- Vulnerability Detectors-----------------------//
 //
-// Migrated from SVF's AE engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #pragma once

@@ -1,7 +1,6 @@
 /**
  * @file Unrolling.h
  * @brief Pass for unrolling loops with termination handling
- * @author Migrated from Symbiotic
  */
 
 #pragma once

@@ -2,7 +2,6 @@
  * @file InternalizeGlobals.h
  * @brief Pass for internalizing external globals with nondeterministic
  * initialization
- * @author Migrated from Symbiotic
  */
 
 #pragma once

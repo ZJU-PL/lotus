@@ -1,8 +1,5 @@
 //===- SaberOptions.cpp -- Saber checker options -------------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-// Command-line option definitions.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/SaberOptions.h"

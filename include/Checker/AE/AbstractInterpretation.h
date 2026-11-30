@@ -2,7 +2,6 @@
  * bug detection via abstract interpretation. */
 //===- AbstractInterpretation.h -- Abstract Execution---------------//
 //
-// Migrated from SVF's AE engine to Lotus.
 //
 // This file defines the AbstractInterpretation class, which implements
 // sparse abstract execution for bug detection. The analysis performs

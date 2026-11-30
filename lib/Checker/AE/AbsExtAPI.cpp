@@ -1,6 +1,5 @@
 //===- AbsExtAPI.cpp -- Abstract Interpretation External API handler//
 //
-// Migrated from SVF's AE engine to Lotus.
 //
 //===----------------------------------------------------------------------===//
 
@@ -584,7 +583,6 @@ void AEExtAPI::initAnnotationMap() {
   addAnnotation("_itoa", {"ITOA"});
   addAnnotation("_itoa_s", {"ITOA"});
 
-  // Additional allocation functions from SVF's extapi.c
   addAnnotation("fopen", {"ALLOC"});
   addAnnotation("fopen64", {"ALLOC"});
   addAnnotation("fdopen", {"ALLOC"});
@@ -696,8 +694,7 @@ void AEExtAPI::initAnnotationMap() {
   addAnnotation("strtoul", {"STRTO"});
   addAnnotation("strtoull", {"STRTO"});
 
-  // Allocation/reallocation annotations mirrored from SVF's extapi.c. These
-  // override the coarser entries above and preserve each function's size
+  // These override the coarser entries above and preserve each function's size
   // operand, including UNKNOWN-size APIs that must use a conservative cap.
   addAnnotation("malloc", {"ALLOC", "ALLOC_SIZE:Arg0"});
   addAnnotation("HeapAlloc", {"ALLOC", "ALLOC_SIZE:Arg2"});
@@ -1300,7 +1297,6 @@ void AEExtAPI::initExtFunMap() {
   func_map["xfree"] = sse_free;
   func_map["safe_free"] = sse_free;
   func_map["safefree"] = sse_free;
-  // Add all free-related functions from SVF
   func_map["VOS_MemFree"] = sse_free;
   func_map["free_all_mem"] = sse_free;
   func_map["freeaddrinfo"] = sse_free;
@@ -1587,7 +1583,6 @@ void AEExtAPI::initExtFunMap() {
   };
   func_map["fread"] = sse_fread;
 
-  // Additional memory allocation functions from SVF
   auto sse_zmalloc = [this](const llvm::CallBase *callNode) {
     // zmalloc(size) - allocates and zeros memory
     // Just use malloc semantics for now

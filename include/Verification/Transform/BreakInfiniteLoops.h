@@ -1,7 +1,6 @@
 /**
  * @file BreakInfiniteLoops.h
  * @brief Pass for breaking infinite loops by adding exit edges
- * @author Migrated from Symbiotic
  */
 
 #pragma once

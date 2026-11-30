@@ -1,8 +1,5 @@
 //===- ProgSlice.cpp -- Program slicing based on SVF-----------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-// AllPathReachableSolve and path-condition logic aligned with SVF.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/ProgSlice.h"

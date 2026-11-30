@@ -46,7 +46,7 @@ inline bool &enableMemoryLeaksRef() {
 inline bool enableMemoryLeaks() { return enableMemoryLeaksRef(); }
 inline void setEnableMemoryLeaks(bool b) { enableMemoryLeaksRef() = b; }
 
-/** Tunable analysis budgets (aligned with Infer Pulse CLI options). */
+/** Tunable analysis budgets. */
 inline unsigned &maxDisjunctsRef() {
   static unsigned value = 10u;
   return value;

@@ -1,7 +1,6 @@
 /**
  * @file ReplaceLifetimeMarkers.h
  * @brief Pass for replacing lifetime markers with verifier scope calls
- * @author Migrated from Symbiotic
  */
 
 #pragma once

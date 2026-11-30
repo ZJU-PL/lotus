@@ -23,7 +23,6 @@ class AbstractValueFactory;
 
 /**
  * TaintOrigin: where the taint originated from
- * Aligned with Infer's TaintItem.origin
  */
 enum class TaintOrigin {
   Argument,          // From function argument
@@ -37,7 +36,6 @@ enum class TaintOrigin {
 
 /**
  * TaintValue: what is tainted
- * Aligned with Infer's TaintItem.value
  */
 struct TaintValue {
   enum class Type {
@@ -56,7 +54,6 @@ struct TaintValue {
 
 /**
  * TaintValueTuple: structured representation of what is tainted
- * Aligned with Infer's TaintItem.value_tuple
  */
 struct TaintValueTuple {
   enum class Type {

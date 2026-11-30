@@ -23,7 +23,7 @@
 // - Base graph infrastructure
 // - Edge invariants documentation
 //
-// Design principles aligned with SVF:
+// Design principles:
 // - Conservative memory modeling
 // - Support for both top-level and address-taken variables
 // - Memory SSA form for precise alias tracking
@@ -63,7 +63,7 @@ namespace analysis {
 class SVFGNode;
 class SVFGEdge;
 
-/// @brief Node kinds for SVFG (aligned with SVF's VFGNodeK)
+/// @brief Node kinds for SVFG
 enum class SVFGK : uint32_t {
   // Statement nodes (top-level pointers)
   Stmt = 0,
@@ -124,7 +124,7 @@ enum class SVFGK : uint32_t {
   Total
 };
 
-/// @brief Edge kinds for SVFG (aligned with SVF's VFGEdgeK)
+/// @brief Edge kinds for SVFG
 enum class SVFGEdgeK : uint32_t {
   // Intra-procedural edges
   IntraDirect = 0,

@@ -1,7 +1,6 @@
 /**
  * @file RemoveInfiniteLoops.h
  * @brief Pass for removing infinite loops (patterns like LABEL: goto LABEL)
- * @author Migrated from Symbiotic
  */
 
 #pragma once

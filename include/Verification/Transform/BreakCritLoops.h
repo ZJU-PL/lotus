@@ -1,7 +1,6 @@
 /**
  * @file BreakCritLoops.h
  * @brief Pass for breaking critical loops for better slicing
- * @author Migrated from Symbiotic
  */
 
 #pragma once

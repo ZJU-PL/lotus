@@ -2,7 +2,6 @@
  * @file DeleteUndefined.h
  * @brief Pass for deleting calls to undefined functions and replacing with
  * nondet
- * @author Migrated from Symbiotic
  */
 
 #pragma once

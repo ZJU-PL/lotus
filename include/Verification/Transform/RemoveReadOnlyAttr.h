@@ -1,7 +1,6 @@
 /**
  * @file RemoveReadOnlyAttr.h
  * @brief Pass for removing readonly attributes from instrumented functions
- * @author Migrated from Symbiotic
  */
 
 #pragma once

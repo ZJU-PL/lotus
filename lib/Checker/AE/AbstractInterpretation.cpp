@@ -1,7 +1,5 @@
 //===- AbstractInterpretation.cpp -- Abstract Execution-------------//
 //
-// Migrated from SVF's AE engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/AE/AbstractInterpretation.h"

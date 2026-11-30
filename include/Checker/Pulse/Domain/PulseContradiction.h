@@ -218,7 +218,6 @@ std::optional<Contradiction> checkCapturedFormalActualLength(
 /**
  * Merge contradictions: when applying a summary with multiple disjuncts,
  * merge all possible contradictions into a single one.
- * Aligned with Infer's merge_contradictions.
  */
 std::optional<Contradiction>
 mergeContradictions(const std::optional<Contradiction> &c1,

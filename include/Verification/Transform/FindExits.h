@@ -1,7 +1,6 @@
 /**
  * @file FindExits.h
  * @brief Pass for finding exit blocks and adding exit calls
- * @author Migrated from Symbiotic
  */
 
 #pragma once

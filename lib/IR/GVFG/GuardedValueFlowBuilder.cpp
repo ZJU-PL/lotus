@@ -757,9 +757,6 @@ modelGEPOperator(GEPValueT *GEP, BasicBlock *block,
 
     auto *non_const_index =
         getOrCreateOperandRepresentation(graph, index_value, F, failed);
-    // Keep the GEP site aligned with the original IR operands. The lowering
-    // below may introduce cast/add temporaries, but those should not appear as
-    // structural site offsets.
 
     Type *base_ptr_ty = GEP->getPointerOperandType();
     if (base_ptr_ty->isPointerTy() && index_value->getType()->isSized() &&

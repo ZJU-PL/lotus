@@ -15,7 +15,7 @@ independent of :doc:`shadowmemssa`, which queries Sea-DSA ``shadow.mem.*``
 instrumentation for interprocedural optimizations.
 
 * **Location**: ``lib/IR/SVFG/``, ``include/IR/SVFG/``
-* **Migrated from**: SVF (SVF-master, https://github.com/SVF-tools/SVF)
+* **Migrated from**: SVF (https://github.com/SVF-tools/SVF)
 
 The SVFG provides a unified graph structure where:
 

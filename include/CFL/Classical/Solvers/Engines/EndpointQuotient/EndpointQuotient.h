@@ -68,8 +68,6 @@ struct SymbolStatistics {
 };
 
 /// Work attributed to one entry in Problem::rules.  The vector in Statistics
-/// is index-aligned with Problem::rules so adapters can attach grammar symbol
-/// names without making the core solver depend on Grammar.
 struct RuleStatistics {
   Count delta_rows = 0;
   Count delta_cells = 0;

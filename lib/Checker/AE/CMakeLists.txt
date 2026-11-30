@@ -1,5 +1,4 @@
 # AE (Abstract Execution) Checker Library
-# Migrated from SVF's AE engine to Lotus.
 
 set(AE_SOURCES
   AbstractState.cpp

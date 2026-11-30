@@ -1,7 +1,6 @@
 /**
  * @file MakeNondet.h
  * @brief Pass for replacing input functions with nondeterministic values
- * @author Migrated from Symbiotic
  */
 
 #pragma once

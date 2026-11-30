@@ -23,7 +23,6 @@ namespace pulse {
 
 /**
  * CallState: state tracked during interprocedural summary application.
- * Aligned with Infer's call_state structure in PulseInterproc.ml.
  */
 class CallState {
 public:

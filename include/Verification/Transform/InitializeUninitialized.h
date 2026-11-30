@@ -1,7 +1,6 @@
 /**
  * @file InitializeUninitialized.h
  * @brief Pass for initializing stack allocas with nondeterministic values
- * @author Migrated from Symbiotic
  */
 
 #pragma once

@@ -2,8 +2,6 @@
  * execution bug detection. */
 //===- AbstractState.h ----Abstract State--------------------------//
 //
-// Migrated from SVF's AE engine to Lotus.
-//
 // This file defines the AbstractState class, which represents the abstract
 // execution state during program analysis. The state maps program variables
 // and memory locations to abstract values (intervals or addresses).

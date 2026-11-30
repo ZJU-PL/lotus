@@ -1,7 +1,6 @@
 /**
  * @file RemoveErrorCalls.h
  * @brief Pass for replacing error calls with assumptions/exits
- * @author Migrated from Symbiotic
  */
 
 #pragma once

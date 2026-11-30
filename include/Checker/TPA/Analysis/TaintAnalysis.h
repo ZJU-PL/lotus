@@ -20,7 +20,7 @@ class SemiSparsePointerAnalysis;
 namespace tpa::taint {
 class DefUseModule;
 
-/// TPA-native explicit-flow sparse taint baseline, ported from Jia Chen's TPA.
+/// TPA-native explicit-flow sparse taint baseline
 /// The pointer analysis, its program, module and context policy must remain
 /// alive and unchanged while this analysis and its results are used.
 class TaintAnalysis {

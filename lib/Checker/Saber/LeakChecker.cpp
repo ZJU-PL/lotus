@@ -1,7 +1,5 @@
 //===- LeakChecker.cpp -- Memory leak detector ------------------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/LeakChecker.h"

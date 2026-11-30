@@ -1,7 +1,6 @@
 /**
  * @file CountInstr.h
  * @brief Analysis pass for counting module statistics
- * @author Migrated from Symbiotic
  */
 
 #pragma once

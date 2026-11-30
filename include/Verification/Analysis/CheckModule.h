@@ -1,7 +1,6 @@
 /**
  * @file CheckModule.h
  * @brief Analysis pass for checking module features
- * @author Migrated from Symbiotic
  */
 
 #pragma once

@@ -1,8 +1,6 @@
 //===- DoubleFreeChecker.cpp -- Double free detector
 //--------------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/DoubleFreeChecker.h"

@@ -1,8 +1,6 @@
 //===- FileChecker.cpp -- File operation checker
 //------------------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/FileChecker.h"

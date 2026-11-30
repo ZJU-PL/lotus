@@ -1,8 +1,7 @@
 /*
  * IFDS/IDE Solver Configuration
  *
- * Configuration options for the IFDS/IDE solving process (aligned with Phasar's
- * IFDSIDESolverConfig where applicable).
+ * Configuration options for the IFDS/IDE solving process
  */
 
 #pragma once

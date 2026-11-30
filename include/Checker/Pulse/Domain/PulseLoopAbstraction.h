@@ -21,8 +21,7 @@ namespace pulse {
 /**
  * LoopAbstraction: handles loop abstraction for Pulse analysis
  * Tracks loop headers, implements widening at loop headers, and infers
- * invariants Production-ready implementation aligned with Infer's
- * PulseLoopHeaderInfo
+ * invariants
  */
 class LoopAbstraction {
 private:

@@ -1,7 +1,6 @@
 /**
  * @file InstrumentAlloc.h
  * @brief Pass for instrumenting malloc/calloc calls with verifier functions
- * @author Migrated from Symbiotic
  */
 
 #pragma once

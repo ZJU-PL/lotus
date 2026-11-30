@@ -1,8 +1,5 @@
 //===- SaberCheckerAPI.cpp -- API for checkers in Saber--------------------//
 //
-// Migrated from SVF's SABER engine to Lotus.
-// API list kept faithful to SVF's ei_pairs for alloc/free/fopen/fclose.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/Saber/SaberCheckerAPI.h"

@@ -1,7 +1,6 @@
 /**
  * @file ClassifyInstructions.h
  * @brief Analysis pass for classifying instruction types
- * @author Migrated from Symbiotic
  */
 
 #pragma once

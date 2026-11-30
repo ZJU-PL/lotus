@@ -95,7 +95,7 @@ game state, the body that is finally installed must pass the difftest
 battery, and a round-0 body that already fails is handed straight to the
 standard repair loop.
 
-Terminology (kept aligned with the paper): inconsistency signal, interval
+Terminology: inconsistency signal, interval
 discrepancy, potential, strategy update, equilibrium.
 """
 import json

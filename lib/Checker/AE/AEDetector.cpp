@@ -1,7 +1,5 @@
 //===- AEDetector.cpp -- Vulnerability Detectors--------------------//
 //
-// Migrated from SVF's AE engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/AE/AEDetector.h"

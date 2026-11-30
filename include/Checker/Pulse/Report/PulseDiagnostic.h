@@ -12,7 +12,7 @@
 
 namespace pulse {
 
-// Issue Type Constants (Aligned with Infer)
+// Issue Type Constants
 namespace IssueType {
 constexpr const char *MemoryLeak = "Memory Leak";
 constexpr const char *ResourceLeak = "Resource Leak";

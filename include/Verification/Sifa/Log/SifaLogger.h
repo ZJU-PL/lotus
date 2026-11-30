@@ -19,7 +19,7 @@ namespace sifa {
 
 class SifaStats;
 
-/// Log levels for Sifa (aligned with Pulse-style verbosity).
+/// Log levels for Sifa.
 enum class SifaLogLevel {
   None = 0,
   Error = 1,

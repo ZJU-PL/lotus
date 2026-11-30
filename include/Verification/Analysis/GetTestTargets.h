@@ -1,7 +1,6 @@
 /**
  * @file GetTestTargets.h
  * @brief Pass for finding test targets for test generation
- * @author Migrated from Symbiotic
  */
 
 #pragma once

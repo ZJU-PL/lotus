@@ -1,7 +1,6 @@
 /**
  * @file ReplaceVerifierAtomic.h
  * @brief Pass for replacing verifier atomic function names
- * @author Migrated from Symbiotic
  */
 
 #pragma once

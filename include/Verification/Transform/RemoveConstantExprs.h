@@ -1,7 +1,6 @@
 /**
  * @file RemoveConstantExprs.h
  * @brief Pass for converting constant expressions to instructions
- * @author Migrated from Symbiotic
  */
 
 #pragma once

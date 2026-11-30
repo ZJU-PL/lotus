@@ -1,7 +1,6 @@
 /**
  * @file DummyMarker.h
  * @brief Pass for marking allocations to prevent optimization
- * @author Migrated from Symbiotic
  */
 
 #pragma once

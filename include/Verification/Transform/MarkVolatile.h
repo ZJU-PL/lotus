@@ -1,7 +1,6 @@
 /**
  * @file MarkVolatile.h
  * @brief Pass for marking instructions as volatile based on markers
- * @author Migrated from Symbiotic
  */
 
 #pragma once

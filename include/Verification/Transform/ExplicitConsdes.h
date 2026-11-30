@@ -1,7 +1,6 @@
 /**
  * @file ExplicitConsdes.h
  * @brief Pass for inserting explicit constructor/destructor calls
- * @author Migrated from Symbiotic
  */
 
 #pragma once

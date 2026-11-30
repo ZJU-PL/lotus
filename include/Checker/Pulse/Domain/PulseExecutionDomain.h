@@ -50,7 +50,6 @@ enum class StoppedExecutionKind {
 
 /**
  * ExecutionDomain: execution states with proper variants
- * Aligned with Infer's ExecutionDomain structure
  */
 class ExecutionDomain {
 public:

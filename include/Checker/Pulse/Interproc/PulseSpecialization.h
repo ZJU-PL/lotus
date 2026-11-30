@@ -20,7 +20,6 @@ class AbstractValueFactory;
 /**
  * HeapPath: represents a path through the heap starting from a formal
  * parameter or global variable (e.g., arg0->field1->* ).
- * Aligned with Infer's Specialization.HeapPath.
  */
 class HeapPath {
 public:
@@ -167,8 +166,6 @@ public:
 
 /**
  * SpecializationKey: defines how a summary should be specialized.
- * Aligned with Infer's Specialization.Pulse.t (aliases + dynamic_types keyed
- * by callee HeapPaths).
  */
 struct SpecializationKey {
   // Canonicalized alias equivalence classes over callee HeapPaths.

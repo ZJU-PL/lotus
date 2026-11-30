@@ -36,7 +36,6 @@ public:
     RECV,
     ITOA,
     SNPRINTF,
-    // Additional types from SVF
     ALLOC_ARG0, // Allocates and stores result in argument 0
     STRTOK,     // String tokenization
     STRCHR,     // String character search

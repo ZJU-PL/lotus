@@ -1,7 +1,5 @@
 //===- RelationSolver.cpp ----Relation Solver for Interval Domains-----------//
 //
-// Migrated from SVF's AE engine to Lotus.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Checker/AE/RelationSolver.h"
