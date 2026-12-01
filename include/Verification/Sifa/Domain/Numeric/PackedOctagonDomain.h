@@ -1,0 +1,385 @@
+//===-- Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h ------------===//
+//
+// Copy-on-Write Variable-Packed Octagon Domain.
+//
+// Decomposes relational octagonal constraints into independent connected
+// equivalence classes ("packs") managed by VarPackMap<const llvm::Value *,
+// OctagonPack, Interval>. Isolated unary variables live in a persistent AVL
+// interval map with zero matrix overhead.
+//
+// Key properties:
+//   - No monolithic 128/256-variable relational cliff: hundreds of unrelated
+//     variables in small packs remain fully relational within each pack.
+//   - O(1) copy of untouched packs across CFG edges (shared_ptr refcount).
+//   - O(1) pointer-equality short-circuiting on operator==, leq, join, widen,
+//     meet, narrow, and narrowDescending whenever packs share identity.
+//   - Full LLVM IR transfer parity with OctagonDomain.
+//
+//===----------------------------------------------------------------------===//
+
+#pragma once
+
+#include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/Value.h"
+
+#include "Verification/Sifa/BlockTransferPolicy.h"
+#include "Verification/Sifa/Cfg/Transition.h"
+#include "Verification/Sifa/Domain/Core/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/VarPackingDomain.h"
+#include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
+#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
+#include "Verification/Sifa/Domain/Primitives/OctagonMatrix.h"
+#include "Verification/Sifa/Domain/Primitives/PersistentMap.h"
+#include "Verification/Sifa/Domain/Primitives/PointerAbstractValue.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
+#include "Verification/Sifa/RegionMemoryMap.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <optional>
+#include <set>
+#include <unordered_map>
+#include <vector>
+
+namespace llvm {
+class Module;
+class raw_ostream;
+} // namespace llvm
+
+namespace lotus {
+class AliasAnalysisWrapper;
+namespace sifa {
+
+/// Self-contained relational octagon over a small connected subset of
+/// variables. Stored behind std::shared_ptr<const OctagonPack> inside
+/// VarPackMap for O(1) sharing and pointer-equality short-circuiting.
+struct OctagonPack {
+  std::unordered_map<const llvm::Value *, std::size_t> varToIndex;
+  std::vector<const llvm::Value *> indexToVar;
+  OctagonMatrix matrix;
+  bool isClosed = false;
+  mutable std::optional<OctagonMatrix> closureCache;
+
+  OctagonPack() = default;
+  explicit OctagonPack(std::size_t nVars)
+      : indexToVar(nVars, nullptr), matrix(nVars) {}
+
+  std::size_t numVars() const { return varToIndex.size(); }
+  bool empty() const { return varToIndex.empty(); }
+
+  std::optional<std::size_t> findIndex(const llvm::Value *v) const {
+    auto it = varToIndex.find(v);
+    if (it == varToIndex.end())
+      return std::nullopt;
+    return it->second;
+  }
+
+  void invalidateClosureCache() {
+    isClosed = false;
+    closureCache = std::nullopt;
+  }
+
+  const OctagonMatrix &closedMatrix() const;
+  bool hasNegativeSelfLoop() const;
+  bool isTop() const;
+
+  Interval queryInterval(const llvm::Value *v) const;
+  /// Tightest upper bound `c` for `v1 - v2 <= c` within this pack.
+  std::optional<int64_t> queryDiffBound(const llvm::Value *v1,
+                                        const llvm::Value *v2) const;
+
+  /// Combine two variable-disjoint packs into a single block-diagonal pack
+  /// without forcing closure (preserves unclosed LHS for widening termination).
+  static OctagonPack mergeDisjoint(const OctagonPack &a, const OctagonPack &b);
+  static OctagonPack join(const OctagonPack &a, const OctagonPack &b);
+  static OctagonPack widen(const OctagonPack &prev, const OctagonPack &next);
+  static OctagonPack
+  widenWithThresholds(const OctagonPack &prev, const OctagonPack &next,
+                      const std::vector<int64_t> &thresholds);
+  static OctagonPack meet(const OctagonPack &a, const OctagonPack &b);
+  static OctagonPack narrow(const OctagonPack &a, const OctagonPack &b);
+  static OctagonPack
+  narrowWithThresholds(const OctagonPack &a, const OctagonPack &b,
+                       const std::vector<int64_t> &thresholds);
+  static OctagonPack narrowDescending(const OctagonPack &a,
+                                      const OctagonPack &b);
+
+  bool isContainedIn(const OctagonPack &other) const;
+  bool operator==(const OctagonPack &other) const;
+  bool operator!=(const OctagonPack &other) const { return !(*this == other); }
+};
+
+/// State of the Copy-on-Write Variable-Packed Octagon domain.
+class PackedOctagonState {
+public:
+  using PackMap = VarPackMap<const llvm::Value *, OctagonPack, Interval>;
+  using PackId = PackMap::PackId;
+  using PackPtr = PackMap::PackPtr;
+  using UnaryMap = PackMap::UnaryMap;
+  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
+  using PointerRegionMap =
+      RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
+  using PointerMap = PersistentMap<const llvm::Value *, PointerAbstractValue>;
+
+  PackedOctagonState() = default;
+  explicit PackedOctagonState(bool isBottom) : isBottom_(isBottom) {
+    if (isBottom_)
+      canonicalizeBottom();
+  }
+
+  bool isBottom() const { return isBottom_; }
+  void setBottom(bool b) {
+    if (b)
+      canonicalizeBottom();
+    else
+      isBottom_ = false;
+  }
+
+  const PackMap &packs() const { return packs_; }
+  PackMap &packs() { return packs_; }
+
+  const UnaryMap &unaryIntervals() const { return packs_.unaryMap(); }
+  UnaryMap &unaryIntervals() { return packs_.unaryMap(); }
+
+  std::size_t packCount() const { return isBottom_ ? 0 : packs_.packCount(); }
+  std::vector<std::vector<const llvm::Value *>> connectedVariablePacks() const;
+
+  RegionMap &regionMemory() { return regionMemory_; }
+  const RegionMap &regionMemory() const { return regionMemory_; }
+  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  const PointerRegionMap &pointerRegionMemory() const {
+    return pointerRegionMemory_;
+  }
+
+  std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
+    if (const auto *p = pointers_.find(v))
+      return *p;
+    return std::nullopt;
+  }
+  void setPointer(const llvm::Value *v, PointerAbstractValue p) {
+    if (p.isBottom()) {
+      canonicalizeBottom();
+      return;
+    }
+    if (p.isTop())
+      pointers_ = pointers_.erase(v);
+    else
+      pointers_ = pointers_.set(v, std::move(p));
+  }
+  const PointerMap &pointers() const { return pointers_; }
+  PointerMap &pointers() { return pointers_; }
+
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
+  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
+  void clearRegionMemory() {
+    regionMemory_.clear();
+    pointerRegionMemory_.clear();
+    zeroInitRegions_.clear();
+  }
+
+  bool hasAnyNegativeSelfLoop() const;
+
+  PackedOctagonState join(const PackedOctagonState &other) const;
+  PackedOctagonState widen(const PackedOctagonState &other) const;
+  PackedOctagonState
+  widenWithThresholds(const PackedOctagonState &other,
+                      const std::vector<int64_t> &thresholds) const;
+  PackedOctagonState meet(const PackedOctagonState &other) const;
+  PackedOctagonState narrow(const PackedOctagonState &other) const;
+  PackedOctagonState
+  narrowWithThresholds(const PackedOctagonState &other,
+                       const std::vector<int64_t> &thresholds) const;
+  PackedOctagonState narrowDescending(const PackedOctagonState &other) const;
+
+  bool isContainedIn(const PackedOctagonState &b) const;
+  bool operator==(const PackedOctagonState &o) const;
+  bool operator!=(const PackedOctagonState &o) const { return !(*this == o); }
+
+  void print(llvm::raw_ostream &out) const;
+
+private:
+  void canonicalizeBottom();
+
+  bool isBottom_ = false;
+  PackMap packs_;
+  RegionMap regionMemory_;
+  PointerMap pointers_;
+  PointerRegionMap pointerRegionMemory_;
+  std::set<uint32_t> zeroInitRegions_;
+};
+
+/// Variable-packed Octagon abstract domain implementing
+/// AbstractDomain<Transition, PackedOctagonState>.
+class PackedOctagonDomain final
+    : public AbstractDomain<Transition, PackedOctagonState> {
+public:
+  /// Maximum size of a single connected relational pack. Independent packs
+  /// are unbounded in count (no global 128/256-variable cliff).
+  static constexpr std::size_t kDefaultMaxPackSize = 64;
+
+  PackedOctagonDomain() = default;
+  explicit PackedOctagonDomain(const BlockTransferPolicy *policy)
+      : blockTransferPolicy_(policy) {}
+  PackedOctagonDomain(const BlockTransferPolicy *policy,
+                      lotus::AliasAnalysisWrapper *aliasAnalysis)
+      : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis) {}
+  PackedOctagonDomain(const BlockTransferPolicy *policy,
+                      lotus::AliasAnalysisWrapper *aliasAnalysis,
+                      const HeapRegionOracle *oracle)
+      : blockTransferPolicy_(policy), aliasAnalysis_(aliasAnalysis),
+        oracle_(oracle) {}
+
+  void setBlockTransferPolicy(const BlockTransferPolicy *policy) {
+    blockTransferPolicy_ = policy;
+  }
+  const BlockTransferPolicy *getBlockTransferPolicy() const {
+    return blockTransferPolicy_;
+  }
+  void setAliasAnalysis(lotus::AliasAnalysisWrapper *aa) {
+    aliasAnalysis_ = aa;
+    ownedOracle_.reset();
+    ownedOracleModule_ = nullptr;
+  }
+  lotus::AliasAnalysisWrapper *getAliasAnalysis() const {
+    return aliasAnalysis_;
+  }
+  void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
+  const HeapRegionOracle *getRegionOracle() const { return oracle_; }
+  const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
+
+  void setMaxPackSize(std::size_t maxPackSize) { maxPackSize_ = maxPackSize; }
+  std::size_t getMaxPackSize() const { return maxPackSize_; }
+
+  //===--------------------------------------------------------------------===//
+  // AbstractDomain interface
+  //===--------------------------------------------------------------------===//
+
+  PackedOctagonState top() const override { return PackedOctagonState(false); }
+  PackedOctagonState bottom() const override {
+    return PackedOctagonState(true);
+  }
+  bool isBottom(const PackedOctagonState &s) const override {
+    return s.isBottom() || s.hasAnyNegativeSelfLoop();
+  }
+  bool leq(const PackedOctagonState &a,
+           const PackedOctagonState &b) const override {
+    return a.isContainedIn(b);
+  }
+  bool equal(const PackedOctagonState &a,
+             const PackedOctagonState &b) const override {
+    return a == b;
+  }
+  PackedOctagonState join(const PackedOctagonState &a,
+                          const PackedOctagonState &b) const override {
+    return a.join(b);
+  }
+  PackedOctagonState widen(const PackedOctagonState &prev,
+                           const PackedOctagonState &next) const override {
+    return prev.widen(next);
+  }
+  PackedOctagonState
+  widenWithThresholds(const PackedOctagonState &prev,
+                      const PackedOctagonState &next,
+                      const std::vector<int64_t> &thresholds) const override {
+    return prev.widenWithThresholds(next, thresholds);
+  }
+  PackedOctagonState narrow(const PackedOctagonState &prev,
+                            const PackedOctagonState &next) const override {
+    return prev.narrow(next);
+  }
+  PackedOctagonState
+  narrowWithThresholds(const PackedOctagonState &prev,
+                       const PackedOctagonState &next,
+                       const std::vector<int64_t> &thresholds) const override {
+    return prev.narrowWithThresholds(next, thresholds);
+  }
+  PackedOctagonState narrowDescending(const State &prev,
+                                      const State &next) const {
+    return prev.narrowDescending(next);
+  }
+  bool supportsNarrowing() const override { return true; }
+  PackedOctagonState meet(const PackedOctagonState &a,
+                          const PackedOctagonState &b) const override {
+    return a.meet(b);
+  }
+  bool supportsMeet() const override { return true; }
+
+  PackedOctagonState post(const Transition &t,
+                          const PackedOctagonState &in) const override;
+  PackedOctagonState
+  postCall(const Transition &t,
+           const PackedOctagonState &callerState) const override;
+  PackedOctagonState
+  postReturn(const Transition &t, const PackedOctagonState &callerState,
+             const PackedOctagonState &calleeSummary) const override;
+
+  //===--------------------------------------------------------------------===//
+  // Block transfer & assumption helpers
+  //===--------------------------------------------------------------------===//
+
+  PackedOctagonState applyBlockTransfer(llvm::BasicBlock *bb,
+                                        const PackedOctagonState &in) const;
+  PackedOctagonState
+  applyBlockTransfer(llvm::BasicBlock *bb, const PackedOctagonState &in,
+                     const llvm::Instruction *segmentStart,
+                     const llvm::Instruction *stopBefore) const;
+  PackedOctagonState applyBlockWiseHavoc(llvm::BasicBlock *bb,
+                                         const PackedOctagonState &in) const;
+  PackedOctagonState
+  applyBlockWiseHavoc(llvm::BasicBlock *bb, const PackedOctagonState &in,
+                      const llvm::Instruction *segmentStart,
+                      const llvm::Instruction *stopBefore) const;
+
+  PackedOctagonState assumeCondition(const PackedOctagonState &in,
+                                     const llvm::Value *condition,
+                                     bool truthy = true) const;
+
+  //===--------------------------------------------------------------------===//
+  // Static Query & Refinement Interface (OctagonDomain-compatible)
+  //===--------------------------------------------------------------------===//
+
+  static Interval queryInterval(const PackedOctagonState &state,
+                                const llvm::Value *v);
+  static PointerAbstractValue
+  queryPointer(const PackedOctagonState &state, const llvm::Value *v,
+               const HeapRegionOracle *oracle = nullptr);
+  /// Query the tightest known upper bound `c` for `v1 - v2 <= c`.
+  static std::optional<int64_t>
+  queryDiffBound(const PackedOctagonState &state, const llvm::Value *v1,
+                 const llvm::Value *v2);
+  static std::size_t packCount(const PackedOctagonState &state) {
+    return state.packCount();
+  }
+  static std::vector<const llvm::Value *>
+  trackedVariables(const PackedOctagonState &state) {
+    return state.isBottom() ? std::vector<const llvm::Value *>{}
+                            : state.packs().trackedVariables();
+  }
+  static void refineInterval(PackedOctagonState &state, const llvm::Value *v,
+                             const Interval &iv);
+  static void addConstraints(PackedOctagonState &state,
+                             const std::vector<LinearConstraint> &constraints);
+  static void assignLinear(PackedOctagonState &state,
+                           const llvm::Value *destination,
+                           const LinearExpression &expression);
+
+  static std::vector<RegionKey>
+  trackedRegionMemory(const PackedOctagonState &state);
+  static Interval queryRegionMemory(const PackedOctagonState &state,
+                                    const RegionKey &key);
+  static void refineRegionMemory(PackedOctagonState &state,
+                                 const RegionKey &key,
+                                 const Interval &interval);
+
+private:
+  const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
+  lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
+  const HeapRegionOracle *oracle_ = nullptr;
+  std::size_t maxPackSize_ = kDefaultMaxPackSize;
+  mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
+  mutable const llvm::Module *ownedOracleModule_ = nullptr;
+};
+
+} // namespace sifa
+} // namespace lotus

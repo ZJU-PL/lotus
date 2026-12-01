@@ -20,6 +20,8 @@
 #include "Verification/Sifa/RegionMemory.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
 
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <memory>
 #include <optional>
@@ -38,8 +40,50 @@ namespace lotus {
 class AliasAnalysisWrapper;
 namespace sifa {
 
+/// Pure or memory-versioned Herbrand term for congruence closure in EqState.
+struct HerbrandTerm {
+  static constexpr unsigned kArraySelectKind = 0xFFFF0001u;
+
+  unsigned kind = 0;       // LLVM opcode or kArraySelectKind
+  unsigned bitWidth = 0;   // Integer result bit width (0 for pointers)
+  uint64_t memVersion = 0; // Memory version for kArraySelectKind (0 for pure)
+  uint64_t extraTag = 0;   // Disambiguating type/element tag
+  std::vector<const llvm::Value *> args; // Canonicalized operand roots
+
+  bool isArraySelect() const { return kind == kArraySelectKind; }
+
+  bool operator<(const HerbrandTerm &o) const {
+    if (kind != o.kind)
+      return kind < o.kind;
+    if (bitWidth != o.bitWidth)
+      return bitWidth < o.bitWidth;
+    if (memVersion != o.memVersion)
+      return memVersion < o.memVersion;
+    if (extraTag != o.extraTag)
+      return extraTag < o.extraTag;
+    if (args.size() != o.args.size())
+      return args.size() < o.args.size();
+    std::less<const llvm::Value *> ptrLess;
+    for (std::size_t i = 0; i < args.size(); ++i) {
+      if (args[i] != o.args[i])
+        return ptrLess(args[i], o.args[i]);
+    }
+    return false;
+  }
+
+  bool operator==(const HerbrandTerm &o) const {
+    return kind == o.kind && bitWidth == o.bitWidth &&
+           memVersion == o.memVersion && extraTag == o.extraTag &&
+           args == o.args;
+  }
+  bool operator!=(const HerbrandTerm &o) const { return !(*this == o); }
+};
+
 class EqState {
 public:
+  static constexpr std::size_t kMaxHerbrandTerms = 256;
+  using DisequalityPair = std::pair<const llvm::Value *, const llvm::Value *>;
+
   EqState() = default;
   explicit EqState(bool isBottom) : isBottom_(isBottom) {}
 
@@ -49,11 +93,39 @@ public:
   /// Representative of \p v (path compression). If \p v not seen, returns v.
   const llvm::Value *find(const llvm::Value *v) const;
 
-  /// Union-find link: make \p a and \p b equivalent.
+  /// Union-find link: make \p a and \p b equivalent (with congruence closure and
+  /// disequality contradiction checks).
   void unite(const llvm::Value *a, const llvm::Value *b);
 
   /// Ensure \p v is in the map (self-loop).
   void ensure(const llvm::Value *v);
+
+  /// Record disequality find(a) != find(b); sets Bottom on contradiction.
+  void addDisequality(const llvm::Value *a, const llvm::Value *b);
+
+  /// True iff \p a and \p b are provably distinct (stored disequality or
+  /// distinct same-width known integer constants).
+  bool areDefinitelyNotEqual(const llvm::Value *a, const llvm::Value *b) const;
+
+  /// Stored canonicalized disequality pairs (r1 < r2).
+  const std::set<DisequalityPair> &disequalities() const {
+    return disequalities_;
+  }
+
+  /// Register a Herbrand term for \p v; if an equivalent term already exists,
+  /// unites \p v with its representative and runs congruence closure.
+  void registerTerm(HerbrandTerm term, const llvm::Value *v);
+
+  /// Stored canonicalized Herbrand terms.
+  const std::map<HerbrandTerm, const llvm::Value *> &terms() const {
+    return terms_;
+  }
+
+  /// Current memory version tag for array-select Herbrand terms.
+  uint64_t memVersion() const { return memVersion_; }
+  void bumpMemVersion() { ++memVersion_; }
+  void clearArrayTerms();
+  void clearTerms() { terms_.clear(); }
 
   /// Integer value of a class, independent of union-find representative choice.
   /// Only constants of the queried width are used; pointer constants are never
@@ -133,6 +205,19 @@ private:
       throw std::invalid_argument("Expected an integer or pointer variable");
   }
 
+  static DisequalityPair makeCanonicalPair(const llvm::Value *a,
+                                           const llvm::Value *b) {
+    if (std::less<const llvm::Value *>()(a, b))
+      return {a, b};
+    return {b, a};
+  }
+
+  static bool isCommutativeOpcode(unsigned kind);
+  HerbrandTerm canonicalizeTerm(HerbrandTerm term) const;
+  bool hasDistinctKnownConstants(const llvm::Value *ra,
+                                 const llvm::Value *rb) const;
+  bool impliesTerm(const HerbrandTerm &term, const llvm::Value *rep) const;
+
   void rebuildIntegerConstants();
 
   template <typename Transform> EqState transformNames(Transform transform) const {
@@ -160,6 +245,44 @@ private:
       if (it != surviving.end())
         out.regionMemory_[entry.first] = out.find(it->second);
     }
+    auto mapValue = [&](const llvm::Value *v) -> const llvm::Value * {
+      if (!v)
+        return nullptr;
+      auto it = surviving.find(find(v));
+      if (it != surviving.end())
+        return it->second;
+      return transform(v);
+    };
+    for (const auto &dq : disequalities_) {
+      const llvm::Value *r1 = mapValue(dq.first);
+      const llvm::Value *r2 = mapValue(dq.second);
+      if (r1 && r2) {
+        out.addDisequality(r1, r2);
+        if (out.isBottom_)
+          return out;
+      }
+    }
+    out.memVersion_ = memVersion_;
+    for (const auto &entry : terms_) {
+      const llvm::Value *rep = mapValue(entry.second);
+      if (!rep)
+        continue;
+      HerbrandTerm mapped = entry.first;
+      bool ok = true;
+      for (const llvm::Value *&arg : mapped.args) {
+        const llvm::Value *mArg = mapValue(arg);
+        if (!mArg) {
+          ok = false;
+          break;
+        }
+        arg = mArg;
+      }
+      if (ok) {
+        out.registerTerm(std::move(mapped), rep);
+        if (out.isBottom_)
+          return out;
+      }
+    }
     return out;
   }
 
@@ -172,6 +295,9 @@ private:
   std::unordered_map<const llvm::Value *, const llvm::Value *>
       memory_; // region -> representative
   std::map<RegionKey, const llvm::Value *> regionMemory_;
+  std::set<DisequalityPair> disequalities_; // canonical pairs r1 < r2
+  std::map<HerbrandTerm, const llvm::Value *> terms_;
+  uint64_t memVersion_ = 0;
 };
 
 /// Equality domain implementing AbstractDomain<Transition, EqState>.

@@ -145,6 +145,8 @@ public:
   }
   void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
   const HeapRegionOracle *getRegionOracle() const { return oracle_; }
+  void setRefineOnDereference(bool enable) { refineOnDereference_ = enable; }
+  bool getRefineOnDereference() const { return refineOnDereference_; }
 
   State top() const override { return State(false); }
   State bottom() const override { return State(true); }
@@ -218,6 +220,9 @@ private:
 
   static State refineFact(State out, const llvm::Value *v, NonZeroFact req);
 
+  static void refineDereferencedPointer(State &out, const llvm::Value *ptr,
+                                        const llvm::Function &F);
+
   static State refineForPredicate(State out, const llvm::ICmpInst &cmp,
                                   bool truthy);
 
@@ -236,6 +241,7 @@ private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
   const HeapRegionOracle *oracle_ = nullptr;
+  bool refineOnDereference_ = true;
   mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
   mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };

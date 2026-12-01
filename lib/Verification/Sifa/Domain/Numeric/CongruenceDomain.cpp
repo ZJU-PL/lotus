@@ -15,6 +15,7 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Verification/Sifa/Domain/Core/BackwardTransfer.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
 #include "Verification/Sifa/Domain/Primitives/MemoryEffects.h"
@@ -1727,6 +1728,13 @@ CongruenceState CongruenceDomain::post(const Transition &t,
   return out;
 }
 
+CongruenceState CongruenceDomain::backwardPost(const Transition &t,
+                                               const State &preInvariant,
+                                               const State &postState) const {
+  return BackwardTransfer<CongruenceDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
 CongruenceState CongruenceDomain::postCall(const Transition &t,
                                            const State &callerState) const {
   if (callerState.isBottom() || !t.call || !t.callee)
@@ -1889,11 +1897,345 @@ void CongruenceState::print(llvm::raw_ostream &out) const {
   }
 }
 
+namespace {
+
+struct ExtendedGcdResult {
+  Integer g;
+  Integer p;
+  Integer q;
+};
+
+// Exact arbitrary-precision Extended Euclid: returns (g, p, q) with
+// g = gcd(|a|, |b|) > 0 and p * a + q * b == g.
+ExtendedGcdResult extendedGcd(const Integer &a, const Integer &b) {
+  Integer oldR = abs(a), r = abs(b);
+  Integer oldS = (a < 0) ? Integer(-1) : Integer(1), s = 0;
+  Integer oldT = 0, t = (b < 0) ? Integer(-1) : Integer(1);
+  while (r != 0) {
+    Integer q = oldR / r;
+    Integer nextR = oldR - q * r;
+    oldR = std::move(r);
+    r = std::move(nextR);
+    Integer nextS = oldS - q * s;
+    oldS = std::move(s);
+    s = std::move(nextS);
+    Integer nextT = oldT - q * t;
+    oldT = std::move(t);
+    t = std::move(nextT);
+  }
+  return {std::move(oldR), std::move(oldS), std::move(oldT)};
+}
+
+} // namespace
+
+void CongruenceDomain::solveCoupledLinearCongruences(
+    State &state, const std::vector<LinearConstraint> &constraints) {
+  if (state.isBottom() || constraints.empty())
+    return;
+
+  constexpr std::size_t kMaxCoupledVars = 64;
+  constexpr std::size_t kMaxCoupledRows = 64;
+
+  struct RawEq {
+    std::vector<std::pair<std::size_t, Integer>> terms;
+    Integer rhs = 0; // sum_k coeff_k * x_k == rhs
+  };
+  std::vector<const llvm::Value *> realVars;
+  std::unordered_map<const llvm::Value *, std::size_t> varToCol;
+  std::vector<RawEq> rawEqs;
+
+  // 1. Collect Equal constraints and substitute exact constants (mod == 0).
+  for (const auto &constraint : constraints) {
+    if (constraint.relation != LinearRelation::Equal)
+      continue;
+    RawEq eq;
+    eq.rhs = -constraint.expression.constant;
+    for (const auto &term : constraint.expression.terms) {
+      if (term.second == 0)
+        continue;
+      const Congruence cur = queryScalar(state, term.first);
+      if (cur.isBottom()) {
+        state.setBottom(true);
+        return;
+      }
+      if (cur.isExactConstant()) {
+        eq.rhs = eq.rhs - term.second * cur.rem();
+        continue;
+      }
+      auto [it, inserted] = varToCol.emplace(term.first, realVars.size());
+      if (inserted) {
+        if (realVars.size() >= kMaxCoupledVars)
+          return; // Exceeds coupled solver budget; caller falls back cleanly.
+        realVars.push_back(term.first);
+      }
+      eq.terms.emplace_back(it->second, term.second);
+    }
+    if (eq.terms.empty()) {
+      if (eq.rhs != 0) {
+        state.setBottom(true);
+        return;
+      }
+      continue;
+    }
+    if (rawEqs.size() >= kMaxCoupledRows)
+      return;
+    rawEqs.push_back(std::move(eq));
+  }
+
+  if (rawEqs.empty() || realVars.empty())
+    return;
+
+  const std::size_t numRealVars = realVars.size();
+  std::size_t totalCols = numRealVars;
+
+  // 2. Augment with slack equations x_j - m_j * k_j == r_j for non-trivial
+  //    unary congruences m_j > 1 when within the column/row budget.
+  struct SlackEq {
+    std::size_t varCol;
+    std::size_t slackCol;
+    Integer mod;
+    Integer rem;
+  };
+  std::vector<SlackEq> slackEqs;
+  for (std::size_t c = 0; c < numRealVars; ++c) {
+    const Congruence cur = queryScalar(state, realVars[c]);
+    if (cur.mod() > 1 && totalCols < kMaxCoupledVars &&
+        rawEqs.size() + slackEqs.size() < kMaxCoupledRows) {
+      slackEqs.push_back({c, totalCols++, cur.mod(), cur.rem()});
+    }
+  }
+
+  const std::size_t numRows = rawEqs.size() + slackEqs.size();
+  std::vector<std::vector<Integer>> mat(numRows,
+                                        std::vector<Integer>(totalCols, 0));
+  std::vector<Integer> rhs(numRows, 0);
+
+  for (std::size_t r = 0; r < rawEqs.size(); ++r) {
+    rhs[r] = rawEqs[r].rhs;
+    for (const auto &entry : rawEqs[r].terms)
+      mat[r][entry.first] = mat[r][entry.first] + entry.second;
+  }
+  for (std::size_t i = 0; i < slackEqs.size(); ++i) {
+    const std::size_t r = rawEqs.size() + i;
+    mat[r][slackEqs[i].varCol] = 1;
+    mat[r][slackEqs[i].slackCol] = -slackEqs[i].mod;
+    rhs[r] = slackEqs[i].rem;
+  }
+
+  // Divide a row by the GCD of its variable coefficients; returns false iff
+  // the row proves an integer contradiction (0 == c != 0 or gcd ∤ rhs).
+  auto normalizeRow = [&](std::size_t r) -> bool {
+    Integer g = 0;
+    for (std::size_t c = 0; c < totalCols; ++c) {
+      if (mat[r][c] != 0) {
+        g = (g == 0) ? abs(mat[r][c]) : gcd(g, mat[r][c]);
+        if (g == 1)
+          break;
+      }
+    }
+    if (g == 0)
+      return rhs[r] == 0;
+    if (g > 1) {
+      if (rhs[r] % g != 0)
+        return false;
+      for (std::size_t c = 0; c < totalCols; ++c)
+        if (mat[r][c] != 0)
+          mat[r][c] = mat[r][c] / g;
+      rhs[r] = rhs[r] / g;
+    }
+    return true;
+  };
+
+  for (std::size_t r = 0; r < numRows; ++r) {
+    if (!normalizeRow(r)) {
+      state.setBottom(true);
+      return;
+    }
+  }
+
+  // 3. Exact integer Gaussian elimination using unimodular 2x2 Extended-Euclid
+  //    row operations (det = +1, zero rational rounding, arbitrary precision).
+  std::size_t pivotRow = 0;
+  std::vector<std::size_t> pivotCols;
+  pivotCols.reserve(numRows);
+
+  for (std::size_t col = 0; col < totalCols && pivotRow < numRows; ++col) {
+    std::size_t bestRow = numRows;
+    for (std::size_t r = pivotRow; r < numRows; ++r) {
+      if (mat[r][col] == 0)
+        continue;
+      if (bestRow == numRows || abs(mat[r][col]) < abs(mat[bestRow][col]))
+        bestRow = r;
+    }
+    if (bestRow == numRows)
+      continue;
+
+    if (bestRow != pivotRow) {
+      std::swap(mat[pivotRow], mat[bestRow]);
+      std::swap(rhs[pivotRow], rhs[bestRow]);
+    }
+    if (mat[pivotRow][col] < 0) {
+      for (std::size_t c = col; c < totalCols; ++c)
+        mat[pivotRow][c] = -mat[pivotRow][c];
+      rhs[pivotRow] = -rhs[pivotRow];
+    }
+
+    for (std::size_t r = pivotRow + 1; r < numRows; ++r) {
+      if (mat[r][col] == 0)
+        continue;
+      const Integer a = mat[pivotRow][col];
+      const Integer b = mat[r][col];
+      if (b % a == 0) {
+        const Integer q = b / a;
+        for (std::size_t c = col; c < totalCols; ++c)
+          mat[r][c] = mat[r][c] - q * mat[pivotRow][c];
+        rhs[r] = rhs[r] - q * rhs[pivotRow];
+      } else {
+        const ExtendedGcdResult eg = extendedGcd(a, b);
+        const Integer aDiv = a / eg.g;
+        const Integer bDiv = b / eg.g;
+        for (std::size_t c = col; c < totalCols; ++c) {
+          const Integer pivVal = mat[pivotRow][c];
+          const Integer rowVal = mat[r][c];
+          mat[pivotRow][c] = eg.p * pivVal + eg.q * rowVal;
+          mat[r][c] = -bDiv * pivVal + aDiv * rowVal;
+        }
+        const Integer pivRhs = rhs[pivotRow];
+        const Integer rowRhs = rhs[r];
+        rhs[pivotRow] = eg.p * pivRhs + eg.q * rowRhs;
+        rhs[r] = -bDiv * pivRhs + aDiv * rowRhs;
+      }
+      if (!normalizeRow(pivotRow) || !normalizeRow(r)) {
+        state.setBottom(true);
+        return;
+      }
+      if (mat[pivotRow][col] < 0) {
+        for (std::size_t c = col; c < totalCols; ++c)
+          mat[pivotRow][c] = -mat[pivotRow][c];
+        rhs[pivotRow] = -rhs[pivotRow];
+      }
+    }
+
+    pivotCols.push_back(col);
+    ++pivotRow;
+  }
+
+  for (std::size_t r = pivotRow; r < numRows; ++r) {
+    if (rhs[r] != 0) {
+      state.setBottom(true);
+      return;
+    }
+  }
+
+  const std::size_t rank = pivotRow;
+
+  // 4. Upward exact elimination (back-elimination when pivot divides an entry
+  //    above) so unit/exact-multiple pivots simplify all upper rows cleanly.
+  for (std::size_t ri = rank; ri > 0; --ri) {
+    const std::size_t r = ri - 1;
+    const std::size_t pCol = pivotCols[r];
+    const Integer piv = mat[r][pCol];
+    if (piv == 0)
+      continue;
+    for (std::size_t u = 0; u < r; ++u) {
+      if (mat[u][pCol] != 0 && mat[u][pCol] % piv == 0) {
+        const Integer q = mat[u][pCol] / piv;
+        for (std::size_t c = pCol; c < totalCols; ++c)
+          mat[u][c] = mat[u][c] - q * mat[r][c];
+        rhs[u] = rhs[u] - q * rhs[r];
+        if (!normalizeRow(u)) {
+          state.setBottom(true);
+          return;
+        }
+      }
+    }
+  }
+
+  // 5. Bottom-up back-substitution and modular congruence extraction across
+  //    both real and slack variables.
+  std::vector<Congruence> colCong(totalCols, Congruence::top());
+  for (std::size_t c = 0; c < numRealVars; ++c)
+    colCong[c] = queryScalar(state, realVars[c]);
+
+  for (unsigned pass = 0; pass < 4; ++pass) {
+    bool changed = false;
+    for (std::size_t ri = rank; ri > 0; --ri) {
+      const std::size_t r = ri - 1;
+      std::vector<std::size_t> nzCols;
+      for (std::size_t c = 0; c < totalCols; ++c)
+        if (mat[r][c] != 0)
+          nzCols.push_back(c);
+
+      if (nzCols.empty()) {
+        if (rhs[r] != 0) {
+          state.setBottom(true);
+          return;
+        }
+        continue;
+      }
+
+      if (nzCols.size() == 1) {
+        const std::size_t c = nzCols[0];
+        const Integer a = mat[r][c];
+        if (rhs[r] % a != 0) {
+          state.setBottom(true);
+          return;
+        }
+        const Congruence met = colCong[c].meet(Congruence::constant(rhs[r] / a));
+        if (met.isBottom()) {
+          state.setBottom(true);
+          return;
+        }
+        if (met != colCong[c]) {
+          colCong[c] = met;
+          changed = true;
+        }
+        continue;
+      }
+
+      for (const std::size_t p : nzCols) {
+        Congruence target = Congruence::constant(rhs[r]);
+        for (const std::size_t k : nzCols) {
+          if (k == p)
+            continue;
+          target = target.sub(colCong[k].scale(mat[r][k]));
+        }
+        const Congruence met =
+            colCong[p].meet(target.preimageMultiply(mat[r][p]));
+        if (met.isBottom()) {
+          state.setBottom(true);
+          return;
+        }
+        if (met != colCong[p]) {
+          colCong[p] = met;
+          changed = true;
+        }
+      }
+    }
+    if (!changed)
+      break;
+  }
+
+  // 6. Write refined congruences back to state for all real variables.
+  for (std::size_t c = 0; c < numRealVars; ++c) {
+    const llvm::Value *v = realVars[c];
+    if (colCong[c].isBottom()) {
+      state.setBottom(true);
+      return;
+    }
+    if (!llvm::isa<llvm::Constant>(v) && colCong[c] != queryScalar(state, v))
+      state.set(v, colCong[c]);
+  }
+}
+
 void CongruenceDomain::addConstraints(
     State &state, const std::vector<LinearConstraint> &constraints) {
   if (state.isBottom() || constraints.empty())
     return;
   for (unsigned outer = 0; outer < 4; ++outer) {
+    solveCoupledLinearCongruences(state, constraints);
+    if (state.isBottom())
+      return;
     for (unsigned cycle = 0; cycle < 8; ++cycle) {
       bool changed = false;
       for (const auto &constraint : constraints) {

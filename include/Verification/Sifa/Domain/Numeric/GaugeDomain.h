@@ -47,6 +47,11 @@ struct GaugeCounterMapEntry {
 };
 using GaugeCounterMap = std::map<uintptr_t, GaugeCounterMapEntry>;
 
+/// Section domain state (IKOS ConstantDomain `_sections`): maps each active
+/// counter ID to its known constant section value `k = c` (`c >= 0`), or
+/// absent/`std::nullopt` for Top.
+using GaugeSectionState = std::map<uintptr_t, std::optional<int64_t>>;
+
 /// Linear expression over non-negative counters: constant + sum(c_k *
 /// lambda_k). An absent `isFinite` denotes -infinity (for lower) or +infinity
 /// (for upper).
@@ -151,6 +156,12 @@ struct GaugeValue {
   GaugeValue remapCounters(const GaugeCounterMap &mapping) const;
   GaugeValue widen(const GaugeValue &next,
                    const std::vector<int64_t> &thresholds = {}) const;
+  /// IKOS-style linear interpolation widening over counter \p k moving from
+  /// constant section \p u to section \p v (constant or Top when nullopt).
+  GaugeValue widenInterpol(const GaugeValue &other, uintptr_t k, int64_t u,
+                           std::optional<int64_t> v) const;
+  /// Classical terminating descending narrowing: tightens only infinite bounds.
+  GaugeValue narrowDescending(const GaugeValue &next) const;
   GaugeValue
   narrowWithThresholds(const GaugeValue &next,
                        const std::vector<int64_t> &thresholds) const;
@@ -214,8 +225,10 @@ public:
     if (b) {
       values_.clear();
       counterBounds_.clear();
+      sections_.clear();
       regionMemory_.clear();
       pointers_.clear();
+      pointerGaugeOffsets_.clear();
       pointerRegionMemory_.clear();
       zeroInitRegions_.clear();
     }
@@ -266,7 +279,45 @@ public:
     if (!iv.lo || *iv.lo < 0)
       iv.lo = 0;
     counterBounds_[cid] = iv;
+    auto secIt = sections_.find(cid);
+    if (secIt != sections_.end()) {
+      if (!secIt->second.has_value() ||
+          iv.intersect(Interval::point(*secIt->second)).isBottom())
+        sections_.erase(secIt);
+    }
   }
+
+  GaugeSectionState &sections() { return sections_; }
+  const GaugeSectionState &sections() const { return sections_; }
+  std::optional<int64_t> getSection(uintptr_t cid) const {
+    if (isBottom_)
+      return std::nullopt;
+    auto it = sections_.find(cid);
+    if (it == sections_.end())
+      return std::nullopt;
+    return it->second;
+  }
+  void setSection(uintptr_t cid, std::optional<int64_t> val) {
+    if (isBottom_)
+      return;
+    if (!val) {
+      sections_.erase(cid);
+      return;
+    }
+    if (*val < 0) {
+      setBottom(true);
+      return;
+    }
+    sections_[cid] = *val;
+  }
+  void clearSection(uintptr_t cid) { sections_.erase(cid); }
+
+  /// Explicit counter lifecycle methods (IKOS SectionDomain + GaugeDomain).
+  void counterInit(uintptr_t cid, int64_t initVal = 0);
+  void counterMark(uintptr_t cid);
+  void counterIncrement(uintptr_t cid, int64_t delta);
+  void counterUnmark(uintptr_t cid);
+  void counterForget(uintptr_t cid);
 
   RegionMap &regionMemory() { return regionMemory_; }
   const RegionMap &regionMemory() const { return regionMemory_; }
@@ -287,10 +338,23 @@ public:
       setBottom(true);
       return;
     }
-    if (p.isTop())
+    if (p.isTop()) {
       pointers_.erase(v);
-    else
-      pointers_[v] = std::move(p);
+      pointerGaugeOffsets_.erase(v);
+      return;
+    }
+    if (p.isDefinitelyNull()) {
+      pointerGaugeOffsets_.erase(v);
+    } else {
+      auto offIt = pointerGaugeOffsets_.find(v);
+      if (offIt != pointerGaugeOffsets_.end() &&
+          offIt->second.toInterval(counterBounds_)
+              .intersect(p.offset)
+              .isBottom()) {
+        pointerGaugeOffsets_.erase(offIt);
+      }
+    }
+    pointers_[v] = std::move(p);
   }
   std::unordered_map<const llvm::Value *, PointerAbstractValue> &pointers() {
     return pointers_;
@@ -298,6 +362,33 @@ public:
   const std::unordered_map<const llvm::Value *, PointerAbstractValue> &
   pointers() const {
     return pointers_;
+  }
+  std::optional<GaugeValue> getPointerGaugeOffset(const llvm::Value *v) const {
+    if (isBottom_ || !v)
+      return std::nullopt;
+    auto it = pointerGaugeOffsets_.find(v);
+    if (it == pointerGaugeOffsets_.end())
+      return std::nullopt;
+    return it->second;
+  }
+  void setPointerGaugeOffset(const llvm::Value *v, GaugeValue gv) {
+    if (!v || isBottom_)
+      return;
+    if (gv.isBottom()) {
+      setBottom(true);
+      return;
+    }
+    if (gv.isTop())
+      pointerGaugeOffsets_.erase(v);
+    else
+      pointerGaugeOffsets_[v] = std::move(gv);
+  }
+  std::unordered_map<const llvm::Value *, GaugeValue> &pointerGaugeOffsets() {
+    return pointerGaugeOffsets_;
+  }
+  const std::unordered_map<const llvm::Value *, GaugeValue> &
+  pointerGaugeOffsets() const {
+    return pointerGaugeOffsets_;
   }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
   const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
@@ -313,7 +404,9 @@ public:
     if (isBottom_)
       return true;
     return values_ == o.values_ && counterBounds_ == o.counterBounds_ &&
-           regionMemory_ == o.regionMemory_ && pointers_ == o.pointers_ &&
+           sections_ == o.sections_ && regionMemory_ == o.regionMemory_ &&
+           pointers_ == o.pointers_ &&
+           pointerGaugeOffsets_ == o.pointerGaugeOffsets_ &&
            pointerRegionMemory_ == o.pointerRegionMemory_ &&
            zeroInitRegions_ == o.zeroInitRegions_;
   }
@@ -324,8 +417,10 @@ private:
   bool isBottom_ = false;
   std::unordered_map<const llvm::Value *, GaugeValue> values_;
   std::map<uintptr_t, Interval> counterBounds_;
+  GaugeSectionState sections_;
   RegionMap regionMemory_;
   std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
+  std::unordered_map<const llvm::Value *, GaugeValue> pointerGaugeOffsets_;
   PointerRegionMap pointerRegionMemory_;
   std::set<uint32_t> zeroInitRegions_;
 };
@@ -378,6 +473,9 @@ public:
   }
   bool supportsMeet() const override { return true; }
   State narrow(const State &previous, const State &next) const override;
+  /// Classical terminating descending narrowing: only tightens infinite
+  /// lower/upper gauge bounds and infinite counter bounds.
+  State narrowDescending(const State &prev, const State &next) const;
   State narrowWithThresholds(
       const State &previous, const State &next,
       const std::vector<int64_t> &thresholds) const override;
@@ -406,7 +504,9 @@ public:
                                   const GaugeCounterMap &mapping);
 
   static void counterInit(State &state, uintptr_t counter, int64_t value = 0);
+  static void counterMark(State &state, uintptr_t counter);
   static void counterIncrement(State &state, uintptr_t counter, int64_t delta);
+  static void counterUnmark(State &state, uintptr_t counter);
   static void counterForget(State &state, uintptr_t counter);
   /// Refine a scalar or memory gauge and its counters by an interval constraint.
   /// Affine bounds remain symbolic when the conjunction is not representable
@@ -420,6 +520,8 @@ public:
   static void addConstraints(State &state,
                              const std::vector<LinearConstraint> &constraints);
   static Interval queryInterval(const State &state, const llvm::Value *v);
+  static GaugeValue queryPointerGaugeOffset(const State &state,
+                                            const llvm::Value *v);
   static PointerAbstractValue
   queryPointer(const State &state, const llvm::Value *v,
                const HeapRegionOracle *oracle = nullptr);

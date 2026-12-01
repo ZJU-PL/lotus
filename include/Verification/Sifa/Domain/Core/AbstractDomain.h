@@ -122,6 +122,18 @@ public:
   /// Transfer function for a literal transition label.
   virtual State post(const Label &t, const State &in) const = 0;
 
+  /// Whether backwardPost() implements non-trivial backward refinement.
+  virtual bool supportsBackwardPost() const { return false; }
+
+  /// Sound backward transfer (pre-image refinement): refines \p preInvariant
+  /// using target \p postState after transition \p t. Default: identity.
+  virtual State backwardPost(const Label &t, const State &preInvariant,
+                             const State &postState) const {
+    (void)t;
+    (void)postState;
+    return preInvariant;
+  }
+
   /// State after entering a call (caller state projected to callee context).
   /// Used for interprocedural interpretation at ReturnSummary edges.
   virtual State postCall(const Label &t, const State &callerState) const {

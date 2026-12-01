@@ -256,6 +256,11 @@ public:
   }
   static void addConstraints(State &state,
                              const std::vector<LinearConstraint> &constraints);
+  /// Granger's Theorem 4.4 coupled linear congruence system solver using exact
+  /// arbitrary-precision unimodular Extended-Euclid / Hermite row reduction.
+  static void
+  solveCoupledLinearCongruences(State &state,
+                                const std::vector<LinearConstraint> &constraints);
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv) {
     if (state.isBottom())
@@ -307,6 +312,9 @@ public:
   bool supportsNarrowing() const override { return true; }
 
   State post(const Transition &t, const State &in) const override;
+  bool supportsBackwardPost() const override { return true; }
+  State backwardPost(const Transition &t, const State &preInvariant,
+                     const State &postState) const override;
   State postCall(const Transition &t, const State &callerState) const override;
   State postReturn(const Transition &t, const State &callerState,
                    const State &calleeSummary) const override;

@@ -33,16 +33,26 @@ public:
   };
 
   explicit OctagonMatrix(std::size_t nVars = 0)
-      : n_(nVars), dim_(2 * nVars), stride_(2 * nVars), rows_(2 * nVars),
-        unaryVal_(2 * nVars, 0), unaryFinite_(2 * nVars, 0) {}
+      : n_(nVars), dim_(2 * nVars), stride_(2 * nVars),
+        sparseClosed_(nVars == 0), potentialsValid_(nVars == 0),
+        rows_(2 * nVars), preds_(2 * nVars), unaryVal_(2 * nVars, 0),
+        unaryFinite_(2 * nVars, 0) {}
 
   std::size_t numVars() const { return n_; }
   std::size_t dim() const { return dim_; }
   std::size_t stride() const { return stride_; }
   bool isImplicitUnaryStrengthened() const { return implicitUnaryStrengthened_; }
+  bool isSparseClosed() const { return sparseClosed_; }
+  bool hasValidPotentials() const {
+    return potentialsValid_ && potentials_.size() == dim_;
+  }
+  const std::vector<int64_t> &potentials() const { return potentials_; }
 
   std::size_t explicitEntryCount() const;
   std::size_t estimatedMemoryBytes() const;
+
+  void clear();
+  void resize(std::size_t nVars);
 
   /// Visit all explicitly stored finite entries as fn(row, col, val).
   template <typename Fn> void forEachExplicitEntry(Fn &&fn) const {
@@ -61,12 +71,35 @@ public:
       fn(e.col, e.val);
   }
 
+  /// Reverse adjacency: rows `i` that have an explicit finite entry `(i, col)`.
+  const std::vector<std::size_t> &preds(std::size_t col) const {
+    static const std::vector<std::size_t> kEmpty;
+    return col < dim_ ? preds_[col] : kEmpty;
+  }
+
+  /// Visit all predecessor rows `row` that have an explicit entry `(row, col)`.
+  template <typename Fn>
+  void forEachPred(std::size_t col, Fn &&fn) const {
+    if (col >= dim_)
+      return;
+    for (std::size_t row : preds_[col])
+      fn(row);
+  }
+
   std::optional<int64_t> getExplicit(std::size_t i, std::size_t j) const;
   std::optional<int64_t> get(std::size_t i, std::size_t j) const;
   void set(std::size_t i, std::size_t j, int64_t c);
   void setMin(std::size_t i, std::size_t j, int64_t c);
 
   enum class ClosureUpdate { Unchanged, Incremental, FullClosure, Bottom };
+
+  /// Compute Johnson-style feasible potentials `potentials_` satisfying
+  /// `potentials_[i] + w(i, j) - potentials_[j] >= 0` for every explicit edge.
+  /// Returns false iff a negative cycle (infeasibility) is detected.
+  bool computeFeasiblePotentials();
+
+  /// Incrementally close after edge `(u, v)` was added/tightened in `rows_`.
+  ClosureUpdate closeAfterEdge(std::size_t u, std::size_t v);
 
   ClosureUpdate tightenAndClose(std::size_t i, std::size_t j, int64_t c);
   OctagonMatrix max(const OctagonMatrix &other) const;
@@ -110,6 +143,14 @@ public:
       const std::vector<std::pair<std::size_t, std::size_t>> &unionPairs,
       std::vector<std::size_t> &keptPositions,
       const std::vector<int64_t> &thresholds);
+  /// Classical terminating narrowing: only tightens +inf entries in `a` to
+  /// finite entries in `b`.
+  static OctagonMatrix fusedNarrowDescending(const OctagonMatrix &a,
+                                             const OctagonMatrix &b);
+  static OctagonMatrix fusedNarrowDescending(
+      const OctagonMatrix &aClosed, const OctagonMatrix &bClosed,
+      const std::vector<std::pair<std::size_t, std::size_t>> &unionPairs,
+      std::vector<std::size_t> &keptPositions);
 
 private:
   static int64_t floorHalf64(int64_t x) {
@@ -119,6 +160,8 @@ private:
     return x / 2 - ((x < 0 && x % 2 != 0) ? 1 : 0);
   }
 
+  void addPred(std::size_t col, std::size_t row);
+  void removePred(std::size_t col, std::size_t row);
   void setExplicit(std::size_t i, std::size_t j, int64_t c);
   void setMinExplicit(std::size_t i, std::size_t j, int64_t c);
   void eraseExplicit(std::size_t i, std::size_t j);
@@ -129,14 +172,20 @@ private:
   bool closeComponentWide128(const std::vector<std::size_t> &nodes,
                              const std::vector<std::size_t> &nodeToLocal);
   bool tightenUnaryAndLocalStrengthen(std::size_t edgeI, std::size_t edgeJ);
+  bool repairPotentialsForEdge(std::size_t u, std::size_t v, int64_t w);
+  bool relaxDirectedEdgeSparse(std::size_t from, std::size_t to, int64_t c);
 
   std::size_t n_ = 0;
   std::size_t dim_ = 0;
   std::size_t stride_ = 0;
   bool implicitUnaryStrengthened_ = false;
+  bool sparseClosed_ = true;
+  bool potentialsValid_ = true;
   std::vector<std::vector<Entry>> rows_;
+  std::vector<std::vector<std::size_t>> preds_;
   std::vector<int64_t> unaryVal_;
   std::vector<std::uint8_t> unaryFinite_;
+  std::vector<int64_t> potentials_;
 };
 
 } // namespace sifa

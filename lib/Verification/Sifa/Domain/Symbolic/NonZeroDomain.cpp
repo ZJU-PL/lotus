@@ -408,33 +408,36 @@ NonZeroDomain::State NonZeroDomain::post(const Transition &t, const State &in) c
       out.zeroInitRegions().clear();
     }
     if (I.getType()->isVoidTy()) {
-      if (O && llvm::isa<llvm::StoreInst>(&I)) {
-        const auto *SI = llvm::cast<llvm::StoreInst>(&I);
-        llvm::Type *valTy = SI->getValueOperand()->getType();
-        const auto ts = dl.getTypeStoreSize(valTy);
-        if (!ts.isScalable()) {
-          const NonZeroFact vf = SI->isVolatile()
-                                     ? NonZeroFact::Top
-                                     : queryFact(out, SI->getValueOperand());
-          ResolvedAccess ra = O->resolveAccess(
-              F, &I, SI->getPointerOperand(), ts.getFixedSize(), valTy);
-          if (ra.kind == AccessResolutionKind::ExactTargets) {
-            for (const RegionKey &rk : ra.targets)
-              out.zeroInitRegions().erase(rk.regionId);
-            out.regionMemory().store(ra.targets, vf);
-          } else if (ra.kind == AccessResolutionKind::Unknown) {
-            out.regionMemory().eraseIf([&](const RegionKey &k) {
-              return !O->isStrictlyLocalTo(k.regionId, F);
-            });
-            for (auto zit = out.zeroInitRegions().begin();
-                 zit != out.zeroInitRegions().end();) {
-              if (!O->isStrictlyLocalTo(*zit, F))
-                zit = out.zeroInitRegions().erase(zit);
-              else
-                ++zit;
+      if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        if (O) {
+          llvm::Type *valTy = SI->getValueOperand()->getType();
+          const auto ts = dl.getTypeStoreSize(valTy);
+          if (!ts.isScalable()) {
+            const NonZeroFact vf = SI->isVolatile()
+                                       ? NonZeroFact::Top
+                                       : queryFact(out, SI->getValueOperand());
+            ResolvedAccess ra = O->resolveAccess(
+                F, &I, SI->getPointerOperand(), ts.getFixedSize(), valTy);
+            if (ra.kind == AccessResolutionKind::ExactTargets) {
+              for (const RegionKey &rk : ra.targets)
+                out.zeroInitRegions().erase(rk.regionId);
+              out.regionMemory().store(ra.targets, vf);
+            } else if (ra.kind == AccessResolutionKind::Unknown) {
+              out.regionMemory().eraseIf([&](const RegionKey &k) {
+                return !O->isStrictlyLocalTo(k.regionId, F);
+              });
+              for (auto zit = out.zeroInitRegions().begin();
+                   zit != out.zeroInitRegions().end();) {
+                if (!O->isStrictlyLocalTo(*zit, F))
+                  zit = out.zeroInitRegions().erase(zit);
+                else
+                  ++zit;
+              }
             }
           }
         }
+        if (refineOnDereference_)
+          refineDereferencedPointer(out, SI->getPointerOperand(), F);
       } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
         bool isAssume = false;
         const llvm::Value *calleeOp =
@@ -520,6 +523,10 @@ NonZeroDomain::State NonZeroDomain::post(const Transition &t, const State &in) c
       } else {
         out.set(&I, transferInstruction(I, out));
       }
+    }
+    if (refineOnDereference_) {
+      if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I))
+        refineDereferencedPointer(out, LI->getPointerOperand(), F);
     }
   }
 
@@ -949,6 +956,35 @@ NonZeroDomain::State NonZeroDomain::refineFact(State out, const llvm::Value *v, 
   if (!llvm::isa<llvm::Constant>(v))
     out.set(v, req);
   return out;
+}
+
+void NonZeroDomain::refineDereferencedPointer(State &out,
+                                              const llvm::Value *ptr,
+                                              const llvm::Function &F) {
+  if (out.isBottom() || !ptr || F.nullPointerIsDefined())
+    return;
+  const llvm::Value *cur = ptr;
+  for (unsigned depth = 0; depth < 8 && cur; ++depth) {
+    if (!cur->getType()->isPointerTy() ||
+        cur->getType()->getPointerAddressSpace() != 0)
+      break;
+    if (!llvm::isa<llvm::Constant>(cur) &&
+        queryFact(out, cur) == NonZeroFact::Top) {
+      out.set(cur, NonZeroFact::NonZero);
+    }
+    if (const auto *BC = llvm::dyn_cast<llvm::BitCastInst>(cur)) {
+      if (BC->getSrcTy()->isPointerTy()) {
+        cur = BC->getOperand(0);
+        continue;
+      }
+    } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(cur)) {
+      if (GEP->hasAllZeroIndices()) {
+        cur = GEP->getPointerOperand();
+        continue;
+      }
+    }
+    break;
+  }
 }
 
 NonZeroDomain::State NonZeroDomain::refineForPredicate(State out, const llvm::ICmpInst &cmp,

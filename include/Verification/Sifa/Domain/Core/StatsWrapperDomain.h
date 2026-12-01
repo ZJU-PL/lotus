@@ -118,6 +118,13 @@ public:
   State post(const Label &t, const State &in) const override {
     return inner_.post(t, in);
   }
+  bool supportsBackwardPost() const override {
+    return inner_.supportsBackwardPost();
+  }
+  State backwardPost(const Label &t, const State &preInvariant,
+                     const State &postState) const override {
+    return inner_.backwardPost(t, preInvariant, postState);
+  }
   State postCall(const Label &t, const State &callerState) const override {
     return inner_.postCall(t, callerState);
   }

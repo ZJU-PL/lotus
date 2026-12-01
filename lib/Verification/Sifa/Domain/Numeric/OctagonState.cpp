@@ -59,6 +59,20 @@ narrowPointerWithThresholds(const PointerAbstractValue &a,
   return res;
 }
 
+PointerAbstractValue narrowDescendingPointer(const PointerAbstractValue &a,
+                                             const PointerAbstractValue &b) {
+  if (a.isBottom() || b.isBottom())
+    return PointerAbstractValue::bottom();
+  PointerAbstractValue res = a.narrow(b);
+  if (res.isBottom())
+    return res;
+  res.offset = a.offset.narrowDescending(b.offset);
+  res.allocBytes = a.allocBytes.narrowDescending(b.allocBytes);
+  if (res.offset.isBottom() || res.allocBytes.isBottom())
+    return PointerAbstractValue::bottom();
+  return res;
+}
+
 } // namespace
 
 void OctagonState::canonicalizeBottom() {
@@ -762,6 +776,167 @@ OctagonState OctagonState::narrowWithThresholds(
     PointerAbstractValue pv =
         (oit != other.pointers_.end())
             ? narrowPointerWithThresholds(kv.second, oit->second, thresholds)
+            : kv.second;
+    if (pv.isBottom())
+      return OctagonState(true);
+    out.setPointer(kv.first, pv);
+  }
+  for (const auto &kv : other.pointers_) {
+    if (pointers_.count(kv.first) == 0)
+      out.setPointer(kv.first, kv.second);
+  }
+  out.zeroInitRegions_ = zeroInitRegions_;
+  out.zeroInitRegions_.insert(other.zeroInitRegions_.begin(),
+                              other.zeroInitRegions_.end());
+  return out;
+}
+
+OctagonState OctagonState::narrowDescending(const OctagonState &other) const {
+  if (isBottom_ || hasNegativeSelfLoop() || other.isBottom_ ||
+      other.hasNegativeSelfLoop())
+    return OctagonState(true);
+
+  constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+  std::vector<const llvm::Value *> unionVars;
+  std::vector<RegionKey> unionRegs;
+  std::vector<const llvm::Value *> unionPtrOffs;
+  std::vector<const llvm::Value *> unionAllocSizes;
+  std::vector<std::pair<std::size_t, std::size_t>> unionPairs;
+
+  auto collectUnion = [&](const auto &m1, const auto &m2, auto &keys) {
+    for (const auto &kv : m1) {
+      auto it2 = m2.find(kv.first);
+      keys.push_back(kv.first);
+      unionPairs.emplace_back(kv.second,
+                              (it2 != m2.end()) ? it2->second : kNone);
+    }
+    for (const auto &kv : m2) {
+      if (m1.count(kv.first) == 0) {
+        keys.push_back(kv.first);
+        unionPairs.emplace_back(kNone, kv.second);
+      }
+    }
+  };
+  collectUnion(varToIndex_, other.varToIndex_, unionVars);
+  collectUnion(regionToIndex_, other.regionToIndex_, unionRegs);
+  collectUnion(ptrOffsetToIndex_, other.ptrOffsetToIndex_, unionPtrOffs);
+  collectUnion(allocSizeToIndex_, other.allocSizeToIndex_, unionAllocSizes);
+
+  const OctagonMatrix &c1 = closedMatrix();
+  const OctagonMatrix &c2 = other.closedMatrix();
+  std::vector<std::size_t> keptPositions;
+  OctagonMatrix narrowedMat =
+      OctagonMatrix::fusedNarrowDescending(c1, c2, unionPairs, keptPositions);
+
+  OctagonState out;
+  out.varToIndex_.reserve(keptPositions.size());
+  const std::size_t bReg = unionVars.size();
+  const std::size_t bPtrOff = bReg + unionRegs.size();
+  const std::size_t bAlloc = bPtrOff + unionPtrOffs.size();
+  for (std::size_t a = 0; a < keptPositions.size(); ++a) {
+    const std::size_t pos = keptPositions[a];
+    if (pos < bReg)
+      out.varToIndex_[unionVars[pos]] = a;
+    else if (pos < bPtrOff)
+      out.regionToIndex_[unionRegs[pos - bReg]] = a;
+    else if (pos < bAlloc)
+      out.ptrOffsetToIndex_[unionPtrOffs[pos - bPtrOff]] = a;
+    else
+      out.allocSizeToIndex_[unionAllocSizes[pos - bAlloc]] = a;
+  }
+  out.matrix_ = std::move(narrowedMat);
+
+  auto mergeOverflowVar = [&](const llvm::Value *v) -> bool {
+    auto itA = overflowIntervals_.find(v);
+    Interval ivA =
+        (itA != overflowIntervals_.end()) ? itA->second : Interval::top();
+    if (itA == overflowIntervals_.end()) {
+      auto vit = varToIndex_.find(v);
+      if (vit != varToIndex_.end())
+        ivA = intervalFromMatrixVar(c1, vit->second);
+    }
+    auto itB = other.overflowIntervals_.find(v);
+    Interval ivB =
+        (itB != other.overflowIntervals_.end()) ? itB->second : Interval::top();
+    if (itB == other.overflowIntervals_.end()) {
+      auto vit = other.varToIndex_.find(v);
+      if (vit != other.varToIndex_.end())
+        ivB = intervalFromMatrixVar(c2, vit->second);
+    }
+    Interval n = ivA.narrowDescending(ivB);
+    if (n.isBottom())
+      return false;
+    auto outIt = out.varToIndex_.find(v);
+    if (outIt != out.varToIndex_.end()) {
+      const std::size_t r = outIt->second;
+      if (n.hi && !out.matrix_.get(2 * r + 1, 2 * r).has_value()) {
+        if (auto upper = outwardBoundState(2 * static_cast<__int128>(*n.hi)))
+          out.matrix_.setMin(2 * r + 1, 2 * r, *upper);
+      }
+      if (n.lo && !out.matrix_.get(2 * r, 2 * r + 1).has_value()) {
+        if (auto lower = outwardBoundState(-2 * static_cast<__int128>(*n.lo)))
+          out.matrix_.setMin(2 * r, 2 * r + 1, *lower);
+      }
+      out.invalidateClosureCache();
+    } else if (!n.isTop()) {
+      out.overflowIntervals_[v] = n;
+    }
+    return true;
+  };
+  for (const auto &kv : overflowIntervals_) {
+    if (!mergeOverflowVar(kv.first))
+      return OctagonState(true);
+  }
+  for (const auto &kv : other.overflowIntervals_) {
+    if (overflowIntervals_.count(kv.first) == 0) {
+      if (!mergeOverflowVar(kv.first))
+        return OctagonState(true);
+    }
+  }
+
+  if (out.hasNegativeSelfLoop())
+    return OctagonState(true);
+
+  for (const auto &kv : memory_) {
+    auto oit = other.memory_.find(kv.first);
+    Interval iv = (oit != other.memory_.end())
+                      ? kv.second.narrowDescending(oit->second)
+                      : kv.second;
+    if (iv.isBottom())
+      return OctagonState(true);
+    out.setMemory(kv.first, iv);
+  }
+  for (const auto &kv : other.memory_) {
+    if (memory_.count(kv.first) == 0)
+      out.setMemory(kv.first, kv.second);
+  }
+  bool hitBottom = false;
+  out.regionMemory_ = regionMemory_;
+  out.regionMemory_.narrowWithFn(
+      other.regionMemory_, [&](const Interval &a, const Interval &b) {
+        Interval n = a.narrowDescending(b);
+        if (n.isBottom())
+          hitBottom = true;
+        return n;
+      });
+  if (hitBottom)
+    return OctagonState(true);
+  out.pointerRegionMemory_ = pointerRegionMemory_;
+  out.pointerRegionMemory_.narrowWithFn(
+      other.pointerRegionMemory_,
+      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+        PointerAbstractValue n = narrowDescendingPointer(a, b);
+        if (n.isBottom())
+          hitBottom = true;
+        return n;
+      });
+  if (hitBottom)
+    return OctagonState(true);
+  for (const auto &kv : pointers_) {
+    auto oit = other.pointers_.find(kv.first);
+    PointerAbstractValue pv =
+        (oit != other.pointers_.end())
+            ? narrowDescendingPointer(kv.second, oit->second)
             : kv.second;
     if (pv.isBottom())
       return OctagonState(true);

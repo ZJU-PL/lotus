@@ -1,5 +1,6 @@
 #pragma once
 
+#include "Verification/Sifa/Domain/Core/BackwardTransfer.h"
 #include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
@@ -327,6 +328,78 @@ public:
                              const std::vector<int64_t> &thresholds) const {
     return domain_.narrowWithThresholds(lhs, rhs, thresholds);
   }
+  /// Classical terminating descending narrowing (tightens only unbounded/top
+  /// endpoints on IntervalDomain; delegates to domain_.narrow() on domains
+  /// whose narrow() is already terminating such as CongruenceDomain,
+  /// SplitWrappedIntervalDomain, KnownBitsDomain, WrappedIntervalDomain).
+  State narrowDescending(const State &lhs, const State &rhs) const {
+    if constexpr (std::is_same<Domain, IntervalDomain>::value) {
+      if (lhs.isBottom() || rhs.isBottom())
+        return domain_.bottom();
+      State r(false);
+      for (const auto &kv : lhs.intervals()) {
+        auto on = rhs.get(kv.first);
+        Interval iv = on ? kv.second.narrowDescending(*on) : kv.second;
+        if (iv.isBottom())
+          return domain_.bottom();
+        r.set(kv.first, iv);
+      }
+      for (const auto &kv : rhs.intervals()) {
+        if (!lhs.get(kv.first).has_value())
+          r.set(kv.first, kv.second);
+      }
+      for (const auto &kv : lhs.memory()) {
+        auto on = rhs.getMemory(kv.first);
+        Interval iv = on ? kv.second.narrowDescending(*on) : kv.second;
+        if (iv.isBottom())
+          return domain_.bottom();
+        r.setMemory(kv.first, iv);
+      }
+      for (const auto &kv : rhs.memory()) {
+        if (!lhs.getMemory(kv.first).has_value())
+          r.setMemory(kv.first, kv.second);
+      }
+      bool hitBottom = false;
+      r.regionMemory() = lhs.regionMemory();
+      r.regionMemory().narrowWithFn(
+          rhs.regionMemory(), [&](const Interval &a, const Interval &b) {
+            Interval n = a.narrowDescending(b);
+            if (n.isBottom())
+              hitBottom = true;
+            return n;
+          });
+      if (hitBottom)
+        return domain_.bottom();
+      r.pointerRegionMemory() = lhs.pointerRegionMemory();
+      r.pointerRegionMemory().narrowWithFn(
+          rhs.pointerRegionMemory(),
+          [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+            PointerAbstractValue n = a.narrow(b);
+            if (n.isBottom())
+              hitBottom = true;
+            return n;
+          });
+      if (hitBottom)
+        return domain_.bottom();
+      for (const auto &kv : lhs.pointers()) {
+        auto on = rhs.getPointer(kv.first);
+        PointerAbstractValue pv = on ? kv.second.narrow(*on) : kv.second;
+        if (pv.isBottom())
+          return domain_.bottom();
+        r.setPointer(kv.first, pv);
+      }
+      for (const auto &kv : rhs.pointers()) {
+        if (!lhs.getPointer(kv.first).has_value())
+          r.setPointer(kv.first, kv.second);
+      }
+      r.zeroInitRegions() = lhs.zeroInitRegions();
+      r.zeroInitRegions().insert(rhs.zeroInitRegions().begin(),
+                                 rhs.zeroInitRegions().end());
+      return r;
+    } else {
+      return domain_.narrow(lhs, rhs);
+    }
+  }
   State meet(const State &lhs, const State &rhs) const {
     return domain_.meet(lhs, rhs);
   }
@@ -338,6 +411,31 @@ public:
   }
   State post(const Transition &transition, const State &state) const {
     return domain_.post(transition, state);
+  }
+  State backwardApply(const llvm::BinaryOperator &bo, State pre,
+                      const State &post) const {
+    return BackwardTransfer<Domain>(domain_).backwardApply(bo, std::move(pre),
+                                                           post);
+  }
+  State backwardCast(const llvm::CastInst &ci, State pre,
+                     const State &post) const {
+    return BackwardTransfer<Domain>(domain_).backwardCast(ci, std::move(pre),
+                                                          post);
+  }
+  State backwardSelect(const llvm::SelectInst &si, State pre,
+                       const State &post) const {
+    return BackwardTransfer<Domain>(domain_).backwardSelect(si, std::move(pre),
+                                                            post);
+  }
+  State backwardAssume(const llvm::Value *cond, bool truthy, State pre,
+                       const State &post) const {
+    return BackwardTransfer<Domain>(domain_).backwardAssume(
+        cond, truthy, std::move(pre), post);
+  }
+  State backwardPost(const Transition &t, State preInvariant,
+                     const State &postState) const {
+    return BackwardTransfer<Domain>(domain_).backwardPost(
+        t, std::move(preInvariant), postState);
   }
   State refine(State state, const llvm::Value *v, const Interval &value) const {
     requireInteger(v);

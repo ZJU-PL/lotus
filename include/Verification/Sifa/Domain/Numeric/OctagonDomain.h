@@ -194,6 +194,10 @@ public:
   narrowWithThresholds(const OctagonState &other,
                        const std::vector<int64_t> &thresholds) const;
 
+  /// Classical terminating descending narrowing: only tightens +inf bounds in
+  /// `*this` to finite bounds in `other`.
+  OctagonState narrowDescending(const OctagonState &other) const;
+
   bool isContainedIn(const OctagonState &b) const;
 
   bool operator==(const OctagonState &o) const;
@@ -342,6 +346,9 @@ public:
   narrowWithThresholds(const OctagonState &prev, const OctagonState &next,
                        const std::vector<int64_t> &thresholds) const override {
     return prev.narrowWithThresholds(next, thresholds);
+  }
+  OctagonState narrowDescending(const State &prev, const State &next) const {
+    return prev.narrowDescending(next);
   }
   bool supportsNarrowing() const override { return true; }
   State meet(const State &a, const State &b) const override {

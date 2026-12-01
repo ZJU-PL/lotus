@@ -705,6 +705,185 @@ GaugeValue GaugeValue::widen(const GaugeValue &next,
   return out;
 }
 
+GaugeValue GaugeValue::widenInterpol(const GaugeValue &other, uintptr_t k,
+                                     int64_t u,
+                                     std::optional<int64_t> v) const {
+  if (isBottom_)
+    return other;
+  if (other.isBottom_)
+    return *this;
+
+  auto divFloor = [](__int128 num, __int128 den) -> __int128 {
+    if (den < 0) {
+      num = -num;
+      den = -den;
+    }
+    __int128 q = num / den;
+    __int128 r = num % den;
+    if (r != 0 && num < 0)
+      q -= 1;
+    return q;
+  };
+  auto divCeil = [](__int128 num, __int128 den) -> __int128 {
+    if (den < 0) {
+      num = -num;
+      den = -den;
+    }
+    __int128 q = num / den;
+    __int128 r = num % den;
+    if (r != 0 && num > 0)
+      q += 1;
+    return q;
+  };
+  auto coeffOf = [](const GaugeBound &b, uintptr_t cid) -> __int128 {
+    auto it = b.coeffs.find(cid);
+    return it == b.coeffs.end() ? __int128{0} : static_cast<__int128>(it->second);
+  };
+  auto fitsI64 = [](__int128 x) -> bool {
+    return x >= std::numeric_limits<int64_t>::min() &&
+           x <= std::numeric_limits<int64_t>::max();
+  };
+
+  bool lbFinite = lb.finite && other.lb.finite;
+  bool ubFinite = ub.finite && other.ub.finite;
+
+  __int128 lbSlope = 0;
+  __int128 ubSlope = 0;
+  if (v.has_value()) {
+    const __int128 vNum = static_cast<__int128>(*v);
+    const __int128 uNum = static_cast<__int128>(u);
+    const __int128 den = vNum - uNum;
+    if (den == 0)
+      return join(other, {}, {});
+    if (lbFinite) {
+      const __int128 num =
+          (static_cast<__int128>(other.lb.constant) + coeffOf(other.lb, k) * vNum) -
+          (static_cast<__int128>(lb.constant) + coeffOf(lb, k) * uNum);
+      lbSlope = divFloor(num, den);
+    }
+    if (ubFinite) {
+      const __int128 num =
+          (static_cast<__int128>(other.ub.constant) + coeffOf(other.ub, k) * vNum) -
+          (static_cast<__int128>(ub.constant) + coeffOf(ub, k) * uNum);
+      ubSlope = divCeil(num, den);
+    }
+  } else {
+    if (lbFinite)
+      lbSlope = coeffOf(other.lb, k);
+    if (ubFinite)
+      ubSlope = coeffOf(other.ub, k);
+  }
+
+  __int128 lbNewCst = 0;
+  __int128 ubNewCst = 0;
+  const __int128 uNum = static_cast<__int128>(u);
+  if (lbFinite) {
+    lbNewCst = static_cast<__int128>(lb.constant) + coeffOf(lb, k) * uNum -
+               lbSlope * uNum;
+    if (!v.has_value())
+      lbNewCst = std::min(lbNewCst, static_cast<__int128>(other.lb.constant));
+    if (!fitsI64(lbSlope) || !fitsI64(lbNewCst))
+      lbFinite = false;
+  }
+  if (ubFinite) {
+    ubNewCst = static_cast<__int128>(ub.constant) + coeffOf(ub, k) * uNum -
+               ubSlope * uNum;
+    if (!v.has_value())
+      ubNewCst = std::max(ubNewCst, static_cast<__int128>(other.ub.constant));
+    if (!fitsI64(ubSlope) || !fitsI64(ubNewCst))
+      ubFinite = false;
+  }
+
+  GaugeBound outLb =
+      lbFinite ? SignedGaugeBound::minBound(SignedGaugeBound::fromGaugeBound(lb),
+                                            SignedGaugeBound::fromGaugeBound(other.lb))
+                     .toGaugeBound(true)
+               : GaugeBound::negInf();
+  GaugeBound outUb =
+      ubFinite ? SignedGaugeBound::maxBound(SignedGaugeBound::fromGaugeBound(ub),
+                                            SignedGaugeBound::fromGaugeBound(other.ub))
+                     .toGaugeBound(false)
+               : GaugeBound::posInf();
+
+  if (lbFinite && ubFinite) {
+    const int64_t finalLbCst = static_cast<int64_t>(std::min(lbNewCst, ubNewCst));
+    const int64_t finalUbCst = static_cast<int64_t>(std::max(lbNewCst, ubNewCst));
+    const int64_t finalLbSlope = static_cast<int64_t>(std::min(lbSlope, ubSlope));
+    const int64_t finalUbSlope = static_cast<int64_t>(std::max(lbSlope, ubSlope));
+    outLb.constant = finalLbCst;
+    outUb.constant = finalUbCst;
+    if (finalLbSlope == 0)
+      outLb.coeffs.erase(k);
+    else
+      outLb.coeffs[k] = finalLbSlope;
+    if (finalUbSlope == 0)
+      outUb.coeffs.erase(k);
+    else
+      outUb.coeffs[k] = finalUbSlope;
+    // Guarantee non-inversion across all other outer counters as well.
+    std::set<uintptr_t> otherCids;
+    for (const auto &kv : outLb.coeffs)
+      if (kv.first != k)
+        otherCids.insert(kv.first);
+    for (const auto &kv : outUb.coeffs)
+      if (kv.first != k)
+        otherCids.insert(kv.first);
+    for (uintptr_t cid : otherCids) {
+      int64_t loC = outLb.coeffs.count(cid) ? outLb.coeffs.at(cid) : 0;
+      int64_t hiC = outUb.coeffs.count(cid) ? outUb.coeffs.at(cid) : 0;
+      if (loC > hiC) {
+        std::swap(loC, hiC);
+        if (loC == 0)
+          outLb.coeffs.erase(cid);
+        else
+          outLb.coeffs[cid] = loC;
+        if (hiC == 0)
+          outUb.coeffs.erase(cid);
+        else
+          outUb.coeffs[cid] = hiC;
+      }
+    }
+  } else if (lbFinite) {
+    outLb.constant = static_cast<int64_t>(lbNewCst);
+    const int64_t s = static_cast<int64_t>(lbSlope);
+    if (s == 0)
+      outLb.coeffs.erase(k);
+    else
+      outLb.coeffs[k] = s;
+  } else if (ubFinite) {
+    outUb.constant = static_cast<int64_t>(ubNewCst);
+    const int64_t s = static_cast<int64_t>(ubSlope);
+    if (s == 0)
+      outUb.coeffs.erase(k);
+    else
+      outUb.coeffs[k] = s;
+  }
+
+  GaugeValue out;
+  out.lb = std::move(outLb);
+  out.ub = std::move(outUb);
+  return out;
+}
+
+GaugeValue GaugeValue::narrowDescending(const GaugeValue &next) const {
+  if (isBottom_ || next.isBottom_)
+    return bottom();
+  GaugeValue out;
+  out.lb = lb.finite ? lb : next.lb;
+  out.ub = ub.finite ? ub : next.ub;
+  if (!out.lb.finite || !out.ub.finite)
+    return out;
+  if (out.lb.isConstant() && out.ub.isConstant()) {
+    if (out.lb.constant > out.ub.constant)
+      return bottom();
+    return out;
+  }
+  out.ub = SignedGaugeBound::maxBound(SignedGaugeBound::fromGaugeBound(out.lb),
+                                      SignedGaugeBound::fromGaugeBound(out.ub))
+               .toGaugeBound(false);
+  return out;
+}
+
 GaugeValue GaugeValue::narrowWithThresholds(
     const GaugeValue &next, const std::vector<int64_t> &thresholds) const {
   if (isBottom_ || next.isBottom_)
@@ -803,6 +982,194 @@ Interval queryGaugeInterval(const GaugeState &state, const llvm::Value *V) {
   return queryGauge(state, V).toInterval(state.counterBounds());
 }
 
+void tightenPointerOffsetsFromGauges(GaugeState &state) {
+  if (state.isBottom() || state.pointerGaugeOffsets().empty())
+    return;
+  std::vector<std::pair<const llvm::Value *, PointerAbstractValue>> updates;
+  for (const auto &kv : state.pointerGaugeOffsets()) {
+    const Interval symIv = kv.second.toInterval(state.counterBounds());
+    if (symIv.isBottom()) {
+      state.setBottom(true);
+      return;
+    }
+    auto ptrOpt = state.getPointer(kv.first);
+    if (!ptrOpt || ptrOpt->isDefinitelyNull())
+      continue;
+    PointerAbstractValue ptr = *ptrOpt;
+    const Interval tightened = ptr.offset.intersect(symIv);
+    if (tightened.isBottom()) {
+      state.setBottom(true);
+      return;
+    }
+    if (!(tightened == ptr.offset)) {
+      ptr.offset = tightened;
+      updates.emplace_back(kv.first, std::move(ptr));
+    }
+  }
+  for (auto &u : updates)
+    state.setPointer(u.first, std::move(u.second));
+}
+
+GaugeValue computeGepGaugeDelta(const llvm::GEPOperator &GEP,
+                                const llvm::DataLayout &DL,
+                                const GaugeState &state) {
+  GaugeValue total = GaugeValue::point(0);
+  llvm::Type *curTy = GEP.getSourceElementType();
+  const unsigned indexWidth =
+      DL.getIndexSizeInBits(GEP.getPointerAddressSpace());
+  if (!indexWidth || indexWidth > 64)
+    return GaugeValue::top();
+  const int64_t idxMin =
+      llvm::APInt::getSignedMinValue(indexWidth).getSExtValue();
+  const int64_t idxMax =
+      llvm::APInt::getSignedMaxValue(indexWidth).getSExtValue();
+
+  // Track whether every step is guaranteed not to wrap indexWidth-bit signed
+  // arithmetic even without `inbounds`.
+  bool provablyNoWrap = GEP.isInBounds();
+  __int128 worstAbsSum = 0;
+  bool worstAbsKnown = true;
+
+  auto signedIndexGauge = [&](const llvm::Value *idxVal,
+                              uint64_t elemSize) -> GaugeValue {
+    if (!idxVal || !idxVal->getType()->isIntegerTy()) {
+      worstAbsKnown = false;
+      return GaugeValue::top();
+    }
+    if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(idxVal)) {
+      const int64_t v = C->getValue().sextOrTrunc(indexWidth).getSExtValue();
+      const __int128 prod =
+          static_cast<__int128>(v) * static_cast<__int128>(elemSize);
+      if (prod < idxMin || prod > idxMax) {
+        worstAbsKnown = false;
+        return GaugeValue::top();
+      }
+      if (worstAbsKnown)
+        worstAbsSum += (prod < 0 ? -prod : prod);
+      return GaugeValue::point(static_cast<int64_t>(prod));
+    }
+    const unsigned width = idxVal->getType()->getIntegerBitWidth();
+    if (width > 64) {
+      worstAbsKnown = false;
+      return GaugeValue::top();
+    }
+    const GaugeValue gv = queryGauge(state, idxVal);
+    if (gv.isBottom())
+      return GaugeValue::bottom();
+    const Interval iv = gv.toInterval(state.counterBounds());
+    if (iv.isBottom())
+      return GaugeValue::bottom();
+    // For i1, scalar values are 0/1 while GEP indices are signed (0/-1).
+    if (width == 1) {
+      worstAbsKnown = false;
+      auto bits = machine_integer::toRange(iv, 1).sextOrTrunc(indexWidth);
+      if (bits.isEmptySet())
+        return GaugeValue::bottom();
+      const Interval sIv{bits.getSignedMin().getSExtValue(),
+                         bits.getSignedMax().getSExtValue(), false};
+      return GaugeValue::fromInterval(
+          sIv.multiply(Interval::point(static_cast<int64_t>(elemSize))));
+    }
+    // Guard against truncation when width > indexWidth.
+    if (width > indexWidth) {
+      if (!iv.lo || !iv.hi || *iv.lo < idxMin || *iv.hi > idxMax) {
+        worstAbsKnown = false;
+        auto bits = machine_integer::toRange(iv, width).sextOrTrunc(indexWidth);
+        if (bits.isEmptySet())
+          return GaugeValue::bottom();
+        const Interval sIv{bits.getSignedMin().getSExtValue(),
+                           bits.getSignedMax().getSExtValue(), false};
+        return GaugeValue::fromInterval(
+            sIv.multiply(Interval::point(static_cast<int64_t>(elemSize))));
+      }
+    }
+    // Check if src bitwidth < indexWidth guarantees non-wrapping scaling.
+    if (width < indexWidth && worstAbsKnown) {
+      const __int128 maxAbsIdx = static_cast<__int128>(uint64_t{1} << (width - 1));
+      const __int128 maxProd = maxAbsIdx * static_cast<__int128>(elemSize);
+      if (maxProd <= idxMax)
+        worstAbsSum += maxProd;
+      else
+        worstAbsKnown = false;
+    } else {
+      worstAbsKnown = false;
+    }
+    return gv.scale(static_cast<int64_t>(elemSize));
+  };
+
+  for (unsigned idxPos = 0, idxEnd = GEP.getNumIndices(); idxPos < idxEnd;
+       ++idxPos) {
+    const llvm::Value *idxVal = GEP.getOperand(1 + idxPos);
+    if (idxPos == 0) {
+      if (!curTy || !curTy->isSized())
+        return GaugeValue::top();
+      const llvm::TypeSize ts = DL.getTypeAllocSize(curTy);
+      if (ts.isScalable() ||
+          ts.getFixedSize() >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return GaugeValue::top();
+      total = total.add(signedIndexGauge(idxVal, ts.getFixedSize()));
+      if (total.isBottom())
+        return GaugeValue::bottom();
+      continue;
+    }
+    if (auto *ST = llvm::dyn_cast<llvm::StructType>(curTy)) {
+      auto *CI = llvm::dyn_cast<llvm::ConstantInt>(idxVal);
+      if (!CI || !ST->isSized())
+        return GaugeValue::top();
+      const unsigned fieldIdx = static_cast<unsigned>(CI->getZExtValue());
+      if (fieldIdx >= ST->getNumElements())
+        return GaugeValue::top();
+      const uint64_t fOff = DL.getStructLayout(ST)->getElementOffset(fieldIdx);
+      if (fOff > static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return GaugeValue::top();
+      if (worstAbsKnown)
+        worstAbsSum += static_cast<__int128>(fOff);
+      total = total.add(GaugeValue::point(static_cast<int64_t>(fOff)));
+      curTy = ST->getElementType(fieldIdx);
+    } else if (auto *AT = llvm::dyn_cast<llvm::ArrayType>(curTy)) {
+      curTy = AT->getElementType();
+      if (!curTy || !curTy->isSized())
+        return GaugeValue::top();
+      const llvm::TypeSize ts = DL.getTypeAllocSize(curTy);
+      if (ts.isScalable() ||
+          ts.getFixedSize() >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return GaugeValue::top();
+      total = total.add(signedIndexGauge(idxVal, ts.getFixedSize()));
+      if (total.isBottom())
+        return GaugeValue::bottom();
+    } else if (auto *VT = llvm::dyn_cast<llvm::VectorType>(curTy)) {
+      curTy = VT->getElementType();
+      if (!curTy || !curTy->isSized())
+        return GaugeValue::top();
+      const llvm::TypeSize ts = DL.getTypeAllocSize(curTy);
+      if (ts.isScalable() ||
+          ts.getFixedSize() >
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+        return GaugeValue::top();
+      total = total.add(signedIndexGauge(idxVal, ts.getFixedSize()));
+      if (total.isBottom())
+        return GaugeValue::bottom();
+    } else {
+      return GaugeValue::top();
+    }
+  }
+
+  if (total.isBottom())
+    return GaugeValue::bottom();
+  if (!provablyNoWrap) {
+    const Interval totalIv = total.toInterval(state.counterBounds());
+    const bool fitsNow =
+        !totalIv.isBottom() && totalIv.lo && totalIv.hi &&
+        *totalIv.lo >= idxMin && *totalIv.hi <= idxMax;
+    const bool fitsAlways = worstAbsKnown && worstAbsSum <= idxMax;
+    if (!fitsNow && !fitsAlways)
+      return GaugeValue::top();
+  }
+  return total;
+}
+
 PointerAbstractValue resolvePointerValue(const GaugeState &state,
                                          const llvm::Value *V,
                                          const HeapRegionOracle *oracle,
@@ -819,8 +1186,19 @@ PointerAbstractValue resolvePointerValue(const GaugeState &state,
       return PointerAbstractValue::nullPtr();
     return PointerAbstractValue::top();
   }
-  if (auto opt = state.getPointer(V))
-    return *opt;
+  if (auto opt = state.getPointer(V)) {
+    PointerAbstractValue ptr = *opt;
+    if (!ptr.isDefinitelyNull()) {
+      if (auto symOff = state.getPointerGaugeOffset(V)) {
+        const Interval symIv = symOff->toInterval(state.counterBounds());
+        const Interval tightened = ptr.offset.intersect(symIv);
+        if (tightened.isBottom())
+          return PointerAbstractValue::bottom();
+        ptr.offset = tightened;
+      }
+    }
+    return ptr;
+  }
   if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(V)) {
     const bool nullable = GV->hasExternalWeakLinkage();
     if (oracle && !GV->isDeclaration()) {
@@ -883,6 +1261,42 @@ PointerAbstractValue resolvePointerValue(const GaugeState &state,
   return PointerAbstractValue::top();
 }
 
+GaugeValue resolvePointerGaugeOffset(const GaugeState &state,
+                                     const llvm::Value *V,
+                                     const PointerAbstractValue &resolvedPtr,
+                                     const HeapRegionOracle *oracle,
+                                     const llvm::DataLayout *dl,
+                                     const llvm::Function *F) {
+  if (!dl && oracle)
+    dl = &oracle->getDataLayout();
+  if (state.isBottom() || resolvedPtr.isBottom())
+    return GaugeValue::bottom();
+  if (!V || !V->getType()->isPointerTy() || resolvedPtr.isDefinitelyNull())
+    return GaugeValue::top();
+  if (auto symOff = state.getPointerGaugeOffset(V))
+    return *symOff;
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    if (CE->getOpcode() == llvm::Instruction::BitCast) {
+      PointerAbstractValue innerPtr =
+          resolvePointerValue(state, CE->getOperand(0), oracle, dl, F);
+      return resolvePointerGaugeOffset(state, CE->getOperand(0), innerPtr,
+                                       oracle, dl, F);
+    }
+    if (CE->getOpcode() == llvm::Instruction::GetElementPtr && dl) {
+      const auto *GEP = llvm::cast<llvm::GEPOperator>(CE);
+      PointerAbstractValue basePtr =
+          resolvePointerValue(state, GEP->getPointerOperand(), oracle, dl, F);
+      GaugeValue baseOff = resolvePointerGaugeOffset(
+          state, GEP->getPointerOperand(), basePtr, oracle, dl, F);
+      GaugeValue delta = computeGepGaugeDelta(*GEP, *dl, state);
+      return baseOff.add(delta);
+    }
+  }
+  if (!resolvedPtr.offset.isTop())
+    return GaugeValue::fromInterval(resolvedPtr.offset);
+  return GaugeValue::top();
+}
+
 LinearExpressionT<uintptr_t> diffBoundExpr(const GaugeBound &a,
                                            const GaugeBound &b) {
   LinearExpressionT<uintptr_t> expr;
@@ -907,6 +1321,7 @@ void applyCounterExprLeqZero(GaugeState &state,
       state.setBottom(true);
     return;
   }
+  bool anyChanged = false;
   for (unsigned cycle = 0; cycle < 8 && !state.isBottom(); ++cycle) {
     bool changed = false;
     const bool feasible = solveLinearInequality(
@@ -920,9 +1335,12 @@ void applyCounterExprLeqZero(GaugeState &state,
         });
     if (!feasible)
       state.setBottom(true);
+    anyChanged |= changed;
     if (!changed)
       break;
   }
+  if (anyChanged && !state.isBottom())
+    tightenPointerOffsetsFromGauges(state);
 }
 
 void applyCounterExprNeqZero(GaugeState &state,
@@ -1261,6 +1679,8 @@ GaugeState refineForPredicate(GaugeState out, const llvm::ICmpInst &cmp,
       }
     }
   }
+  if (!out.isBottom())
+    tightenPointerOffsetsFromGauges(out);
   return out;
 }
 
@@ -1359,6 +1779,9 @@ GaugeDomain::inferCounterAlignment(const State &target, const State &source,
   auto collectCounters = [](const State &st, std::set<uintptr_t> &out) {
     for (const auto &c : st.counterBounds())
       out.insert(c.first);
+    for (const auto &s : st.sections())
+      if (s.second.has_value())
+        out.insert(s.first);
     auto scan = [&](const GaugeValue &gv) {
       for (const auto &t : gv.lb.coeffs)
         out.insert(t.first);
@@ -1366,6 +1789,8 @@ GaugeDomain::inferCounterAlignment(const State &target, const State &source,
         out.insert(t.first);
     };
     for (const auto &kv : st.values())
+      scan(kv.second);
+    for (const auto &kv : st.pointerGaugeOffsets())
       scan(kv.second);
     for (const auto &kv : st.regionMemory().entries())
       scan(kv.second);
@@ -1415,6 +1840,13 @@ GaugeDomain::inferCounterAlignment(const State &target, const State &source,
       auto gvT = target.get(kv.first);
       if (!gvT.isTop())
         considerPair(gvT, kv.second);
+      if (result.contradiction)
+        return result;
+    }
+    for (const auto &kv : source.pointerGaugeOffsets()) {
+      auto gvT = target.getPointerGaugeOffset(kv.first);
+      if (gvT && !gvT->isTop())
+        considerPair(*gvT, kv.second);
       if (result.contradiction)
         return result;
     }
@@ -1479,6 +1911,11 @@ GaugeDomain::inferCounterAlignment(const State &target, const State &source,
     auto gvT = target.get(kv.first);
     if (!gvT.isTop())
       scorePair(gvT, kv.second);
+  }
+  for (const auto &kv : source.pointerGaugeOffsets()) {
+    auto gvT = target.getPointerGaugeOffset(kv.first);
+    if (gvT && !gvT->isTop())
+      scorePair(*gvT, kv.second);
   }
   for (const auto &kv : source.regionMemory().entries()) {
     auto gvT = target.regionMemory().lookup(kv.first);
@@ -1558,6 +1995,9 @@ GaugeState GaugeDomain::remapStateCounters(const State &source,
   std::set<uintptr_t> activeSourceCounters;
   for (const auto &c : source.counterBounds())
     activeSourceCounters.insert(c.first);
+  for (const auto &s : source.sections())
+    if (s.second.has_value())
+      activeSourceCounters.insert(s.first);
   auto recordCounters = [&](const GaugeValue &gv) {
     for (const auto &t : gv.lb.coeffs)
       activeSourceCounters.insert(t.first);
@@ -1575,6 +2015,10 @@ GaugeState GaugeDomain::remapStateCounters(const State &source,
   });
   out.pointerRegionMemory() = source.pointerRegionMemory();
   out.pointers() = source.pointers();
+  for (const auto &kv : source.pointerGaugeOffsets()) {
+    recordCounters(kv.second);
+    out.setPointerGaugeOffset(kv.first, kv.second.remapCounters(mapping));
+  }
   out.zeroInitRegions() = source.zeroInitRegions();
 
   for (uintptr_t srcCid : activeSourceCounters) {
@@ -1606,6 +2050,13 @@ GaugeState GaugeDomain::remapStateCounters(const State &source,
     }
     if (source.counterBounds().count(srcCid) || shift != 0)
       out.setCounterBound(dstCid, cb);
+    if (auto sec = source.getSection(srcCid)) {
+      __int128 ns = static_cast<__int128>(*sec) - static_cast<__int128>(shift);
+      if (ns >= 0 && ns <= std::numeric_limits<int64_t>::max())
+        out.setSection(dstCid, static_cast<int64_t>(ns));
+      else if (ns < 0)
+        out.setBottom(true);
+    }
   }
   return out;
 }
@@ -1619,6 +2070,9 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
   auto collectStateCounters = [](const State &st, std::set<uintptr_t> &out) {
     for (const auto &c : st.counterBounds())
       out.insert(c.first);
+    for (const auto &s : st.sections())
+      if (s.second.has_value())
+        out.insert(s.first);
     auto scan = [&](const GaugeValue &gv) {
       for (const auto &t : gv.lb.coeffs)
         out.insert(t.first);
@@ -1626,6 +2080,8 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
         out.insert(t.first);
     };
     for (const auto &kv : st.values())
+      scan(kv.second);
+    for (const auto &kv : st.pointerGaugeOffsets())
       scan(kv.second);
     for (const auto &kv : st.regionMemory().entries())
       scan(kv.second);
@@ -1637,11 +2093,9 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
                          const std::set<uintptr_t> *shiftedCounters,
                          int64_t counterDelta) -> bool {
     std::set<uintptr_t> referencedCounters;
-    for (const auto &kv : b.values()) {
-      const GaugeValue va = candA.get(kv.first);
-      const GaugeValue &vb = kv.second;
+    auto checkGaugeLeq = [&](const GaugeValue &va, const GaugeValue &vb) -> bool {
       if (!vb.lb.finite && !vb.ub.finite)
-        continue;
+        return true;
       bool linearMatch = true;
       if (vb.lb.finite) {
         // Venet coefficient-wise order: since all counters are non-negative,
@@ -1676,8 +2130,42 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
             linearMatch = false;
         }
       }
-      if (!linearMatch)
+      return linearMatch;
+    };
+    for (const auto &kv : b.values()) {
+      if (!checkGaugeLeq(candA.get(kv.first), kv.second))
         return false;
+    }
+    for (const auto &kv : b.pointerGaugeOffsets()) {
+      GaugeValue va = candA.getPointerGaugeOffset(kv.first)
+                          .value_or(GaugeValue::top());
+      if (va.isTop()) {
+        if (auto pa = candA.getPointer(kv.first)) {
+          if (!pa->isDefinitelyNull() && !pa->offset.isTop())
+            va = GaugeValue::fromInterval(pa->offset);
+        }
+      }
+      if (!checkGaugeLeq(va, kv.second))
+        return false;
+    }
+    for (const auto &skv : b.sections()) {
+      if (!skv.second.has_value())
+        continue;
+      const uintptr_t cid = skv.first;
+      const int64_t secB = *skv.second;
+      const bool isShifted =
+          counterDelta != 0 &&
+          (!shiftedCounters || shiftedCounters->count(cid) != 0);
+      const int64_t effDelta = isShifted ? counterDelta : 0;
+      if (auto secA = origA.getSection(cid)) {
+        if (static_cast<__int128>(*secA) + effDelta != secB)
+          return false;
+      } else {
+        const Interval cbA = origA.getCounterBound(cid);
+        if (!cbA.isPoint() || !cbA.lo ||
+            static_cast<__int128>(*cbA.lo) + effDelta != secB)
+          return false;
+      }
     }
     for (const auto &entry : b.regionMemory().entries()) {
       for (const auto &term : entry.second.lb.coeffs)
@@ -1756,6 +2244,15 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
                       shifted.get(vkv.first).shiftCounter(ckv.first, -1));
         }
       }
+      for (const auto &pkv : a.pointerGaugeOffsets()) {
+        if (pkv.second.lb.coeffs.count(ckv.first) ||
+            pkv.second.ub.coeffs.count(ckv.first)) {
+          auto cur = shifted.getPointerGaugeOffset(pkv.first);
+          if (cur)
+            shifted.setPointerGaugeOffset(pkv.first,
+                                          cur->shiftCounter(ckv.first, -1));
+        }
+      }
     }
     valsOk = checkDirect(shifted, a, &allShifted, 1);
     // For nested loops, also test stepping a single inner counter by +1 while
@@ -1771,6 +2268,17 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
                 vkv.first,
                 singleShifted.get(vkv.first).shiftCounter(ckv.first, -1));
             touched = true;
+          }
+        }
+        for (const auto &pkv : a.pointerGaugeOffsets()) {
+          if (pkv.second.lb.coeffs.count(ckv.first) ||
+              pkv.second.ub.coeffs.count(ckv.first)) {
+            auto cur = singleShifted.getPointerGaugeOffset(pkv.first);
+            if (cur) {
+              singleShifted.setPointerGaugeOffset(
+                  pkv.first, cur->shiftCounter(ckv.first, -1));
+              touched = true;
+            }
           }
         }
         if (touched) {
@@ -1816,6 +2324,9 @@ GaugeState GaugeDomain::join(const State &a, const State &b) const {
   auto collectActiveCounters = [](const State &st, std::set<uintptr_t> &out) {
     for (const auto &c : st.counterBounds())
       out.insert(c.first);
+    for (const auto &s : st.sections())
+      if (s.second.has_value())
+        out.insert(s.first);
     auto scan = [&](const GaugeValue &gv) {
       for (const auto &t : gv.lb.coeffs)
         out.insert(t.first);
@@ -1823,6 +2334,8 @@ GaugeState GaugeDomain::join(const State &a, const State &b) const {
         out.insert(t.first);
     };
     for (const auto &kv : st.values())
+      scan(kv.second);
+    for (const auto &kv : st.pointerGaugeOffsets())
       scan(kv.second);
     for (const auto &kv : st.regionMemory().entries())
       scan(kv.second);
@@ -1884,6 +2397,52 @@ GaugeState GaugeDomain::join(const State &a, const State &b) const {
     collectMemoryCounters(entry.second);
   for (const auto &entry : memoryJoin.smashedEntries())
     collectMemoryCounters(entry.second.val);
+  for (const auto &kv : aUse->pointerGaugeOffsets()) {
+    auto ob = bUse->getPointerGaugeOffset(kv.first);
+    if (!ob) {
+      if (auto pb = bUse->getPointer(kv.first);
+          pb && !pb->isDefinitelyNull() && !pb->offset.isTop())
+        ob = GaugeValue::fromInterval(pb->offset);
+    }
+    if (!ob || ob->isTop())
+      continue;
+    GaugeValue j =
+        kv.second.join(*ob, aUse->counterBounds(), bUse->counterBounds());
+    if (!j.isTop()) {
+      for (const auto &c : j.lb.coeffs)
+        liveCounters.insert(c.first);
+      for (const auto &c : j.ub.coeffs)
+        liveCounters.insert(c.first);
+      r.setPointerGaugeOffset(kv.first, std::move(j));
+    }
+  }
+  for (const auto &kv : bUse->pointerGaugeOffsets()) {
+    if (aUse->pointerGaugeOffsets().count(kv.first))
+      continue;
+    auto pa = aUse->getPointer(kv.first);
+    if (!pa || pa->isDefinitelyNull() || pa->offset.isTop())
+      continue;
+    GaugeValue j = GaugeValue::fromInterval(pa->offset)
+                       .join(kv.second, aUse->counterBounds(),
+                             bUse->counterBounds());
+    if (!j.isTop()) {
+      for (const auto &c : j.lb.coeffs)
+        liveCounters.insert(c.first);
+      for (const auto &c : j.ub.coeffs)
+        liveCounters.insert(c.first);
+      r.setPointerGaugeOffset(kv.first, std::move(j));
+    }
+  }
+  // Section domain join: keep constant section k = c iff both branches agree.
+  for (const auto &skv : aUse->sections()) {
+    if (!skv.second.has_value())
+      continue;
+    if (auto secB = bUse->getSection(skv.first);
+        secB.has_value() && *secB == *skv.second) {
+      r.setSection(skv.first, *skv.second);
+      liveCounters.insert(skv.first);
+    }
+  }
   for (uintptr_t cid : liveCounters) {
     r.setCounterBound(
         cid, aUse->getCounterBound(cid).join(bUse->getCounterBound(cid)));
@@ -1897,6 +2456,7 @@ GaugeState GaugeDomain::join(const State &a, const State &b) const {
       continue;
     r.setPointer(kv.first, kv.second.join(*ob));
   }
+  tightenPointerOffsetsFromGauges(r);
   for (uint32_t z : a.zeroInitRegions()) {
     if (b.zeroInitRegions().count(z) != 0)
       r.zeroInitRegions().insert(z);
@@ -1924,6 +2484,135 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
 
   State r(false);
 
+  // IKOS SectionDomain interpolation widening: when `sections_` proves a
+  // counter `cid` equals a constant `u` in `previous` and `v != u` (either
+  // another constant or Top) in `nextAligned`, use exact `(u, v)` section
+  // linear interpolation immediately on the first widening step.
+  struct SectionStep {
+    uintptr_t cid;
+    int64_t u;
+    std::optional<int64_t> v;
+  };
+  std::vector<SectionStep> sectionSteps;
+  GaugeSectionState joinedSections;
+  for (const auto &skv : previous.sections()) {
+    if (!skv.second.has_value())
+      continue;
+    const uintptr_t cid = skv.first;
+    const int64_t u = *skv.second;
+    const std::optional<int64_t> v = nextAligned.getSection(cid);
+    if (v.has_value() && *v == u) {
+      joinedSections[cid] = u;
+    } else {
+      sectionSteps.push_back(SectionStep{cid, u, v});
+    }
+  }
+
+  auto widenPointerAndMeta = [&]() {
+    r.pointerRegionMemory() = previous.pointerRegionMemory();
+    r.pointerRegionMemory().widenWithFn(
+        next.pointerRegionMemory(),
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          return thresholds.empty() ? a.widen(b)
+                                    : a.widenWithThresholds(b, thresholds);
+        });
+    for (const auto &kv : next.pointers()) {
+      auto op = previous.getPointer(kv.first);
+      if (!op)
+        continue;
+      r.setPointer(kv.first, thresholds.empty() ? op->widen(kv.second)
+                                                : op->widenWithThresholds(
+                                                      kv.second, thresholds));
+    }
+    tightenPointerOffsetsFromGauges(r);
+    for (uint32_t z : previous.zeroInitRegions()) {
+      if (next.zeroInitRegions().count(z) != 0)
+        r.zeroInitRegions().insert(z);
+    }
+  };
+
+  if (!sectionSteps.empty()) {
+    std::set<uintptr_t> liveCounters;
+    auto collectLive = [&](const GaugeValue &gv) {
+      for (const auto &c : gv.lb.coeffs)
+        liveCounters.insert(c.first);
+      for (const auto &c : gv.ub.coeffs)
+        liveCounters.insert(c.first);
+    };
+    auto applySectionInterpol = [&](const GaugeValue &gp,
+                                    const GaugeValue &gn) -> GaugeValue {
+      GaugeValue acc = gp;
+      for (const auto &step : sectionSteps)
+        acc = acc.widenInterpol(gn, step.cid, step.u, step.v);
+      return acc;
+    };
+
+    for (const auto &kv : nextAligned.values()) {
+      const GaugeValue gp = previous.get(kv.first);
+      if (gp.isTop())
+        continue;
+      GaugeValue interp = applySectionInterpol(gp, kv.second);
+      if (!interp.isTop()) {
+        collectLive(interp);
+        r.set(kv.first, std::move(interp));
+      }
+    }
+
+    r.regionMemory() = previous.regionMemory();
+    r.regionMemory().widenWithFn(
+        nextAligned.regionMemory(),
+        [&](const GaugeValue &prevVal, const GaugeValue &nextVal) -> GaugeValue {
+          GaugeValue interp = applySectionInterpol(prevVal, nextVal);
+          if (!interp.isTop())
+            collectLive(interp);
+          return interp;
+        });
+
+    auto getPtrOffOrInterval = [](const State &st,
+                                  const llvm::Value *p) -> GaugeValue {
+      if (auto sym = st.getPointerGaugeOffset(p))
+        return *sym;
+      if (auto ptr = st.getPointer(p);
+          ptr && !ptr->isDefinitelyNull() && !ptr->offset.isTop())
+        return GaugeValue::fromInterval(ptr->offset);
+      return GaugeValue::top();
+    };
+    std::set<const llvm::Value *> ptrOffKeys;
+    for (const auto &kv : previous.pointerGaugeOffsets())
+      ptrOffKeys.insert(kv.first);
+    for (const auto &kv : nextAligned.pointerGaugeOffsets())
+      ptrOffKeys.insert(kv.first);
+    for (const llvm::Value *p : ptrOffKeys) {
+      const GaugeValue gp = getPtrOffOrInterval(previous, p);
+      const GaugeValue gn = getPtrOffOrInterval(nextAligned, p);
+      if (gp.isTop() || gn.isTop())
+        continue;
+      GaugeValue interp = applySectionInterpol(gp, gn);
+      if (!interp.isTop()) {
+        collectLive(interp);
+        r.setPointerGaugeOffset(p, std::move(interp));
+      }
+    }
+
+    for (const auto &step : sectionSteps)
+      liveCounters.insert(step.cid);
+    for (const auto &counter : previous.counterBounds())
+      liveCounters.insert(counter.first);
+    for (const auto &skv : joinedSections) {
+      if (skv.second.has_value()) {
+        r.setSection(skv.first, *skv.second);
+        liveCounters.insert(skv.first);
+      }
+    }
+    for (uintptr_t cid : liveCounters) {
+      r.setCounterBound(
+          cid, previous.getCounterBound(cid).widenWithThresholds(
+                   nextAligned.getCounterBound(cid), thresholds));
+    }
+    widenPointerAndMeta();
+    return r;
+  }
+
   // Assign one fresh shared counter ID for variables/memory whose constant
   // bounds stepped uniformly between `previous` and `next` (interpolation
   // widening), including inner loops preserving outer counter terms.
@@ -1942,6 +2631,24 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
         anchor = kv.first;
     }
   }
+  if (!anchor) {
+    for (const auto &kv : nextAligned.pointerGaugeOffsets()) {
+      auto before = previous.getPointerGaugeOffset(kv.first)
+                        .value_or(GaugeValue::top());
+      const auto &after = kv.second;
+      if (before.lb.finite && before.ub.finite && after.lb.finite &&
+          after.ub.finite &&
+          (before.lb.constant != after.lb.constant ||
+           before.ub.constant != after.ub.constant)) {
+        const bool phi = llvm::isa<llvm::PHINode>(kv.first);
+        const bool oldPhi = llvm::isa_and_nonnull<llvm::PHINode>(anchor);
+        if (!anchor || (phi && !oldPhi) ||
+            (phi == oldPhi &&
+             std::less<const llvm::Value *>{}(kv.first, anchor)))
+          anchor = kv.first;
+      }
+    }
+  }
   uintptr_t loopCid = stableCounterId(anchor);
   // Do not identify a new loop section with a still-live counter, including
   // implicit counters whose bounds are absent from counterBounds().
@@ -1955,7 +2662,12 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
   auto collectStateCounters = [&](const State &state) {
     for (const auto &counter : state.counterBounds())
       occupiedCounters.insert(counter.first);
+    for (const auto &sec : state.sections())
+      if (sec.second.has_value())
+        occupiedCounters.insert(sec.first);
     for (const auto &entry : state.values())
+      collectValueCounters(entry.second);
+    for (const auto &entry : state.pointerGaugeOffsets())
       collectValueCounters(entry.second);
     for (const auto &entry : state.regionMemory().entries())
       collectValueCounters(entry.second);
@@ -2114,6 +2826,55 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
         return GaugeValue::fromInterval(iw);
       });
 
+  // Symbolic pointer gauge offset widening: interpolate uniform pointer stride
+  // steps into the same loop counter, or preserve stable affine pointer forms.
+  {
+    auto getPtrOffOrInterval = [](const State &st,
+                                  const llvm::Value *p) -> GaugeValue {
+      if (auto sym = st.getPointerGaugeOffset(p))
+        return *sym;
+      if (auto ptr = st.getPointer(p);
+          ptr && !ptr->isDefinitelyNull() && !ptr->offset.isTop())
+        return GaugeValue::fromInterval(ptr->offset);
+      return GaugeValue::top();
+    };
+    std::set<const llvm::Value *> ptrOffKeys;
+    for (const auto &kv : previous.pointerGaugeOffsets())
+      ptrOffKeys.insert(kv.first);
+    for (const auto &kv : nextAligned.pointerGaugeOffsets())
+      ptrOffKeys.insert(kv.first);
+    for (const llvm::Value *p : ptrOffKeys) {
+      const GaugeValue gp = getPtrOffOrInterval(previous, p);
+      const GaugeValue gn = getPtrOffOrInterval(nextAligned, p);
+      if (gp.isTop() || gn.isTop())
+        continue;
+      if (auto interp = tryInterpolate(gp, gn)) {
+        widenCounterIfUsed(*interp);
+        r.setPointerGaugeOffset(p, *interp);
+        continue;
+      }
+      if (gp == gn) {
+        widenCounterIfUsed(gp);
+        r.setPointerGaugeOffset(p, gp);
+        continue;
+      }
+      if (!gp.lb.coeffs.empty() || !gp.ub.coeffs.empty()) {
+        GaugeValue symW = gp.widen(gn, thresholds);
+        if (!symW.isTop() &&
+            (!symW.lb.coeffs.empty() || !symW.ub.coeffs.empty())) {
+          widenCounterIfUsed(symW);
+          r.setPointerGaugeOffset(p, symW);
+          continue;
+        }
+      }
+      Interval ip = gp.toInterval(previous.counterBounds());
+      Interval in = gn.toInterval(nextAligned.counterBounds());
+      Interval iw = thresholds.empty() ? ip.widen(in)
+                                       : ip.widenWithThresholds(in, thresholds);
+      r.setPointerGaugeOffset(p, GaugeValue::fromInterval(iw));
+    }
+  }
+
   if (usedLoopCid) {
     r.setCounterBound(loopCid, Interval{int64_t{0}, std::nullopt, false});
   }
@@ -2130,25 +2891,11 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
           counter.first,
           counter.second.widenWithThresholds(
               nextAligned.getCounterBound(counter.first), thresholds));
-  r.pointerRegionMemory() = previous.pointerRegionMemory();
-  r.pointerRegionMemory().widenWithFn(
-      next.pointerRegionMemory(),
-      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
-        return thresholds.empty() ? a.widen(b)
-                                  : a.widenWithThresholds(b, thresholds);
-      });
-  for (const auto &kv : next.pointers()) {
-    auto op = previous.getPointer(kv.first);
-    if (!op)
-      continue;
-    r.setPointer(kv.first, thresholds.empty() ? op->widen(kv.second)
-                                              : op->widenWithThresholds(
-                                                    kv.second, thresholds));
+  for (const auto &skv : joinedSections) {
+    if (skv.second.has_value())
+      r.setSection(skv.first, *skv.second);
   }
-  for (uint32_t z : previous.zeroInitRegions()) {
-    if (next.zeroInitRegions().count(z) != 0)
-      r.zeroInitRegions().insert(z);
-  }
+  widenPointerAndMeta();
   return r;
 }
 
@@ -2193,6 +2940,21 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
       r.setCounterBound(dstCid, r.getCounterBound(dstCid).intersect(cbNext));
       if (r.isBottom())
         return bottom();
+      if (auto secNext = next.getSection(srcCid)) {
+        const __int128 alignedSec =
+            static_cast<__int128>(*secNext) - static_cast<__int128>(shift);
+        if (alignedSec < 0 ||
+            alignedSec > std::numeric_limits<int64_t>::max())
+          return bottom();
+        const int64_t secVal = static_cast<int64_t>(alignedSec);
+        if (auto secPrev = r.getSection(dstCid); secPrev && *secPrev != secVal)
+          return bottom();
+        r.setCounterBound(
+            dstCid, r.getCounterBound(dstCid).intersect(Interval::point(secVal)));
+        if (r.isBottom())
+          return bottom();
+        r.setSection(dstCid, secVal);
+      }
     }
     auto allCountersAligned = [&](const GaugeValue &gv) -> bool {
       for (const auto &t : gv.lb.coeffs)
@@ -2224,6 +2986,16 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
       if (r.isBottom())
         return bottom();
     }
+    for (const auto &entry : next.pointerGaugeOffsets()) {
+      if (!allCountersAligned(entry.second))
+        continue;
+      const GaugeValue aligned = entry.second.remapCounters(alignment.mapping);
+      const GaugeValue cur =
+          r.getPointerGaugeOffset(entry.first).value_or(GaugeValue::top());
+      r.setPointerGaugeOffset(entry.first, adoptAligned(cur, aligned));
+      if (r.isBottom())
+        return bottom();
+    }
     for (const auto &entry : next.regionMemory().entries()) {
       if (!entry.first.isSingletonScalar() || !allCountersAligned(entry.second))
         continue;
@@ -2238,10 +3010,32 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
             [](const GaugeValue &, const GaugeValue &v) { return v; });
       }
     }
+  } else if (previous.values().empty() && previous.regionMemory().empty() &&
+             previous.pointerGaugeOffsets().empty() && next.values().empty() &&
+             next.regionMemory().empty() &&
+             next.pointerGaugeOffsets().empty()) {
+    // Pure counter/section state narrowing without gauges to align.
+    for (const auto &skv : next.sections()) {
+      if (!skv.second.has_value())
+        continue;
+      const uintptr_t cid = skv.first;
+      const int64_t secVal = *skv.second;
+      if (auto secPrev = r.getSection(cid); secPrev && *secPrev != secVal)
+        return bottom();
+      r.setCounterBound(
+          cid, r.getCounterBound(cid).intersect(Interval::point(secVal)));
+      if (r.isBottom())
+        return bottom();
+      r.setSection(cid, secVal);
+    }
   }
   std::vector<std::pair<const llvm::Value *, Interval>> projectedValues;
   for (const auto &entry : next.values())
     projectedValues.emplace_back(
+        entry.first, entry.second.toInterval(next.counterBounds()));
+  std::vector<std::pair<const llvm::Value *, Interval>> projectedPtrOffsets;
+  for (const auto &entry : next.pointerGaugeOffsets())
+    projectedPtrOffsets.emplace_back(
         entry.first, entry.second.toInterval(next.counterBounds()));
   auto projectedMemory = next.regionMemory();
   projectedMemory.transformValues([&](GaugeValue &value) {
@@ -2279,6 +3073,14 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
       if (r.isBottom())
         return bottom();
     }
+    for (const auto &entry : projectedPtrOffsets) {
+      const GaugeValue cur =
+          r.getPointerGaugeOffset(entry.first).value_or(GaugeValue::top());
+      GaugeValue refined = refineValue(r, cur, entry.second);
+      if (r.isBottom())
+        return bottom();
+      r.setPointerGaugeOffset(entry.first, std::move(refined));
+    }
     r.regionMemory().meetWithFn(
         projectedMemory, [&](const GaugeValue &a, const GaugeValue &b) {
           auto interval = a.toInterval(r.counterBounds())
@@ -2294,7 +3096,212 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
     if (r == before)
       break;
   }
-  return r;
+  tightenPointerOffsetsFromGauges(r);
+  return r.isBottom() ? bottom() : r;
+}
+
+GaugeState GaugeDomain::narrowDescending(const State &prev,
+                                         const State &next) const {
+  if (prev.isBottom() || next.isBottom())
+    return bottom();
+  State r = prev;
+
+  auto alignment =
+      inferCounterAlignment(prev, next, /*requireFunctional=*/true);
+  if (alignment.contradiction)
+    return bottom();
+
+  if (!alignment.mapping.empty()) {
+    for (const auto &entry : alignment.mapping) {
+      const uintptr_t srcCid = entry.first;
+      const uintptr_t dstCid = entry.second.target;
+      const int64_t shift = entry.second.shift;
+      Interval cbNext = next.getCounterBound(srcCid);
+      if (shift != 0 && !cbNext.isBottom()) {
+        Interval shifted;
+        if (cbNext.lo) {
+          __int128 nl =
+              static_cast<__int128>(*cbNext.lo) - static_cast<__int128>(shift);
+          if (nl > std::numeric_limits<int64_t>::max())
+            return bottom();
+          shifted.lo = nl < 0 ? int64_t{0} : static_cast<int64_t>(nl);
+        }
+        if (cbNext.hi) {
+          __int128 nh =
+              static_cast<__int128>(*cbNext.hi) - static_cast<__int128>(shift);
+          if (nh < 0)
+            return bottom();
+          if (nh <= std::numeric_limits<int64_t>::max())
+            shifted.hi = static_cast<int64_t>(nh);
+        }
+        cbNext = shifted;
+      }
+      r.setCounterBound(dstCid,
+                        r.getCounterBound(dstCid).narrowDescending(cbNext));
+      if (r.isBottom())
+        return bottom();
+      // Only tighten Top section -> constant (terminates in <= 1 step).
+      if (!r.getSection(dstCid).has_value()) {
+        if (auto secNext = next.getSection(srcCid)) {
+          const __int128 alignedSec =
+              static_cast<__int128>(*secNext) - static_cast<__int128>(shift);
+          if (alignedSec >= 0 &&
+              alignedSec <= std::numeric_limits<int64_t>::max()) {
+            const int64_t secVal = static_cast<int64_t>(alignedSec);
+            if (!r.getCounterBound(dstCid)
+                     .intersect(Interval::point(secVal))
+                     .isBottom())
+              r.setSection(dstCid, secVal);
+          }
+        }
+      }
+    }
+    auto allCountersAligned = [&](const GaugeValue &gv) -> bool {
+      for (const auto &t : gv.lb.coeffs)
+        if (!alignment.mapping.count(t.first))
+          return false;
+      for (const auto &t : gv.ub.coeffs)
+        if (!alignment.mapping.count(t.first))
+          return false;
+      return !gv.lb.coeffs.empty() || !gv.ub.coeffs.empty();
+    };
+    for (const auto &entry : next.values()) {
+      if (!allCountersAligned(entry.second))
+        continue;
+      const GaugeValue aligned = entry.second.remapCounters(alignment.mapping);
+      const GaugeValue narrowed = r.get(entry.first).narrowDescending(aligned);
+      if (narrowed.isBottom())
+        return bottom();
+      r.set(entry.first, narrowed);
+    }
+    for (const auto &entry : next.pointerGaugeOffsets()) {
+      if (!allCountersAligned(entry.second))
+        continue;
+      const GaugeValue aligned = entry.second.remapCounters(alignment.mapping);
+      const GaugeValue cur =
+          r.getPointerGaugeOffset(entry.first).value_or(GaugeValue::top());
+      const GaugeValue narrowed = cur.narrowDescending(aligned);
+      if (narrowed.isBottom())
+        return bottom();
+      r.setPointerGaugeOffset(entry.first, narrowed);
+    }
+    for (const auto &entry : next.regionMemory().entries()) {
+      if (!entry.first.isSingletonScalar() || !allCountersAligned(entry.second))
+        continue;
+      const GaugeValue aligned = entry.second.remapCounters(alignment.mapping);
+      const GaugeValue cur = r.regionMemory().lookup(entry.first);
+      const GaugeValue narrowed = cur.narrowDescending(aligned);
+      if (narrowed.isBottom())
+        return bottom();
+      if (!(narrowed == cur)) {
+        r.regionMemory().refineCellWithFn(
+            entry.first, narrowed,
+            [](const GaugeValue &, const GaugeValue &v) { return v; });
+      }
+    }
+  } else if (prev.values().empty() && prev.regionMemory().empty() &&
+             prev.pointerGaugeOffsets().empty()) {
+    // Pure counter state: tighten infinite counter bounds and Top sections.
+    for (const auto &ckv : next.counterBounds()) {
+      r.setCounterBound(
+          ckv.first, r.getCounterBound(ckv.first).narrowDescending(ckv.second));
+      if (r.isBottom())
+        return bottom();
+    }
+    for (const auto &skv : next.sections()) {
+      if (!skv.second.has_value() || r.getSection(skv.first).has_value())
+        continue;
+      if (!r.getCounterBound(skv.first)
+               .intersect(Interval::point(*skv.second))
+               .isBottom())
+        r.setSection(skv.first, *skv.second);
+    }
+  }
+
+  // Classical terminating descending narrowing on scalars, pointer offsets,
+  // and region memory: replace only infinite lower/upper gauge bounds.
+  for (const auto &entry : next.values()) {
+    const GaugeValue cur = r.get(entry.first);
+    if (cur.lb.finite && cur.ub.finite)
+      continue;
+    const Interval nextIv = entry.second.toInterval(next.counterBounds());
+    const GaugeValue narrowed =
+        cur.narrowDescending(GaugeValue::fromInterval(nextIv));
+    if (narrowed.isBottom())
+      return bottom();
+    r.set(entry.first, narrowed);
+  }
+  for (const auto &entry : next.pointerGaugeOffsets()) {
+    const GaugeValue cur =
+        r.getPointerGaugeOffset(entry.first).value_or(GaugeValue::top());
+    if (cur.lb.finite && cur.ub.finite)
+      continue;
+    const Interval nextIv = entry.second.toInterval(next.counterBounds());
+    const GaugeValue narrowed =
+        cur.narrowDescending(GaugeValue::fromInterval(nextIv));
+    if (narrowed.isBottom())
+      return bottom();
+    r.setPointerGaugeOffset(entry.first, narrowed);
+  }
+  auto projectedMemory = next.regionMemory();
+  projectedMemory.transformValues([&](GaugeValue &value) {
+    value = GaugeValue::fromInterval(value.toInterval(next.counterBounds()));
+  });
+  r.regionMemory().meetWithFn(
+      projectedMemory, [&](const GaugeValue &a, const GaugeValue &b) {
+        if (a.lb.finite && a.ub.finite)
+          return a;
+        GaugeValue narrowed = a.narrowDescending(b);
+        if (narrowed.isBottom())
+          r.setBottom(true);
+        return narrowed;
+      });
+  if (r.isBottom())
+    return bottom();
+
+  auto narrowPtrDescending = [](const PointerAbstractValue &a,
+                                const PointerAbstractValue &b)
+      -> PointerAbstractValue {
+    if (a.isBottom() || b.isBottom())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue out = a;
+    if (out.kind == PointerAbstractValue::BaseKind::Unknown &&
+        b.kind == PointerAbstractValue::BaseKind::KnownSet) {
+      out.kind = PointerAbstractValue::BaseKind::KnownSet;
+      out.regionIds = b.regionIds;
+    }
+    out.mayBeNull = out.mayBeNull && b.mayBeNull;
+    if (out.kind == PointerAbstractValue::BaseKind::KnownSet &&
+        out.regionIds.empty() && !out.mayBeNull)
+      return PointerAbstractValue::bottom();
+    out.offset = out.offset.narrowDescending(b.offset);
+    out.allocBytes = out.allocBytes.narrowDescending(b.allocBytes);
+    if (out.offset.isBottom() || out.allocBytes.isBottom())
+      return PointerAbstractValue::bottom();
+    return out;
+  };
+  for (const auto &entry : next.pointers()) {
+    auto pointer = narrowPtrDescending(
+        r.getPointer(entry.first).value_or(PointerAbstractValue::top()),
+        entry.second);
+    if (pointer.isBottom())
+      return bottom();
+    r.setPointer(entry.first, pointer);
+  }
+  r.pointerRegionMemory().meetWithFn(
+      next.pointerRegionMemory(),
+      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+        auto pointer = narrowPtrDescending(a, b);
+        if (pointer.isBottom())
+          r.setBottom(true);
+        return pointer;
+      });
+  r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
+                             next.zeroInitRegions().end());
+  if (r.isBottom())
+    return bottom();
+  tightenPointerOffsetsFromGauges(r);
+  return r.isBottom() ? bottom() : r;
 }
 
 GaugeState GaugeDomain::narrowWithThresholds(
@@ -2338,6 +3345,20 @@ GaugeState GaugeDomain::narrowWithThresholds(
           r.getCounterBound(dstCid).narrowWithThresholds(cbNext, thresholds));
       if (r.isBottom())
         return bottom();
+      if (!r.getSection(dstCid).has_value()) {
+        if (auto secNext = next.getSection(srcCid)) {
+          const __int128 alignedSec =
+              static_cast<__int128>(*secNext) - static_cast<__int128>(shift);
+          if (alignedSec >= 0 &&
+              alignedSec <= std::numeric_limits<int64_t>::max()) {
+            const int64_t secVal = static_cast<int64_t>(alignedSec);
+            if (!r.getCounterBound(dstCid)
+                     .intersect(Interval::point(secVal))
+                     .isBottom())
+              r.setSection(dstCid, secVal);
+          }
+        }
+      }
     }
     auto allCountersAligned = [&](const GaugeValue &gv) -> bool {
       for (const auto &t : gv.lb.coeffs)
@@ -2360,6 +3381,19 @@ GaugeState GaugeDomain::narrowWithThresholds(
       if (r.isBottom())
         return bottom();
     }
+    for (const auto &entry : next.pointerGaugeOffsets()) {
+      if (!allCountersAligned(entry.second))
+        continue;
+      const GaugeValue aligned = entry.second.remapCounters(alignment.mapping);
+      const GaugeValue cur =
+          r.getPointerGaugeOffset(entry.first).value_or(GaugeValue::top());
+      const GaugeValue narrowed = cur.narrowWithThresholds(aligned, thresholds);
+      if (narrowed.isBottom())
+        return bottom();
+      r.setPointerGaugeOffset(entry.first, narrowed);
+      if (r.isBottom())
+        return bottom();
+    }
     for (const auto &entry : next.regionMemory().entries()) {
       if (!entry.first.isSingletonScalar() || !allCountersAligned(entry.second))
         continue;
@@ -2373,6 +3407,16 @@ GaugeState GaugeDomain::narrowWithThresholds(
             entry.first, narrowed,
             [](const GaugeValue &, const GaugeValue &v) { return v; });
       }
+    }
+  } else if (previous.values().empty() && previous.regionMemory().empty() &&
+             previous.pointerGaugeOffsets().empty()) {
+    for (const auto &skv : next.sections()) {
+      if (!skv.second.has_value() || r.getSection(skv.first).has_value())
+        continue;
+      if (!r.getCounterBound(skv.first)
+               .intersect(Interval::point(*skv.second))
+               .isBottom())
+        r.setSection(skv.first, *skv.second);
     }
   }
 
@@ -2411,6 +3455,21 @@ GaugeState GaugeDomain::narrowWithThresholds(
         return bottom();
     }
   }
+  for (const auto &entry : next.pointerGaugeOffsets()) {
+    const Interval nextIv = entry.second.toInterval(next.counterBounds());
+    const GaugeValue cur =
+        r.getPointerGaugeOffset(entry.first).value_or(GaugeValue::top());
+    const Interval curIv = cur.toInterval(r.counterBounds());
+    const Interval targetIv = curIv.narrowWithThresholds(nextIv, thresholds);
+    if (targetIv.isBottom())
+      return bottom();
+    if (!(targetIv == curIv)) {
+      GaugeValue refined = refineValue(r, cur, targetIv);
+      if (r.isBottom())
+        return bottom();
+      r.setPointerGaugeOffset(entry.first, std::move(refined));
+    }
+  }
   auto projectedMemory = next.regionMemory();
   projectedMemory.transformValues([&](GaugeValue &value) {
     value = GaugeValue::fromInterval(value.toInterval(next.counterBounds()));
@@ -2428,6 +3487,7 @@ GaugeState GaugeDomain::narrowWithThresholds(
           return a;
         return refineValue(r, a.isTop() ? b : a, targetIv);
       });
+  tightenPointerOffsetsFromGauges(r);
   return r.isBottom() ? bottom() : r;
 }
 
@@ -2527,6 +3587,7 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         continue;
       if (I.getType()->isPointerTy()) {
         out.setPointer(&I, PointerAbstractValue::top());
+        out.setPointerGaugeOffset(&I, GaugeValue::top());
         out.set(&I, GaugeValue::top());
       } else if (I.getType()->isIntegerTy() &&
                  I.getType()->getIntegerBitWidth() <= 64) {
@@ -2717,16 +3778,22 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
           out.setPointer(
               CB, PointerAbstractValue::singleton(effId, Interval::point(0),
                                                   allocIv, pof.mayBeNull));
+          out.setPointerGaugeOffset(CB, GaugeValue::point(0));
           continue;
         }
         if (CB->getType()->isPointerTy()) {
           if (eff.returnsAliasToArg0 && CB->arg_size() >= 1) {
             PointerAbstractValue pv =
                 resolvePointerValue(out, CB->getArgOperand(0), O, dl, &F);
+            GaugeValue symOff = resolvePointerGaugeOffset(
+                out, CB->getArgOperand(0), pv, O, dl, &F);
             const PointerObjectFacts pof = O->getPointerObjectFacts(F, CB);
             if (!pv.isBottom()) {
-              if (eff.returnsAliasSubpointer && !pv.isDefinitelyNull())
+              if (eff.returnsAliasSubpointer && !pv.isDefinitelyNull()) {
                 pv.offset = pv.offset.add(Interval{0, std::nullopt, false});
+                symOff = symOff.add(
+                    GaugeValue::fromInterval(Interval{0, std::nullopt, false}));
+              }
               if (eff.returnsArg0OrNull) {
                 if (!pv.isDefinitelyNull())
                   pv.mayBeNull = pof.mayBeNull;
@@ -2735,10 +3802,13 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
               }
             }
             out.setPointer(CB, pv);
+            out.setPointerGaugeOffset(
+                CB, pv.isDefinitelyNull() ? GaugeValue::top() : symOff);
           } else {
             PointerAbstractValue pv = PointerAbstractValue::top();
             pv.mayBeNull = O->getPointerObjectFacts(F, CB).mayBeNull;
             out.setPointer(CB, pv);
+            out.setPointerGaugeOffset(CB, GaugeValue::top());
           }
           continue;
         }
@@ -2795,11 +3865,13 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
       }
       out.setPointer(&I, PointerAbstractValue::singleton(
                              rid, Interval::point(0), allocIv, false));
+      out.setPointerGaugeOffset(&I, GaugeValue::point(0));
     } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
       PointerAbstractValue bp =
           resolvePointerValue(out, GEP->getPointerOperand(), O, dl, &F);
       if (bp.isBottom())
         return bottom();
+      GaugeValue symOffset = GaugeValue::top();
       if (dl) {
         Interval delta =
             computeGepByteDelta(*llvm::cast<llvm::GEPOperator>(GEP), *dl,
@@ -2808,19 +3880,49 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
                                 });
         if (delta.isBottom())
           return bottom();
+        const bool trackSym = !bp.mayBeNull || GEP->isInBounds();
+        if (trackSym) {
+          GaugeValue baseSymOff = resolvePointerGaugeOffset(
+              out, GEP->getPointerOperand(), bp, O, dl, &F);
+          GaugeValue symDelta = computeGepGaugeDelta(
+              *llvm::cast<llvm::GEPOperator>(GEP), *dl, out);
+          if (symDelta.isBottom())
+            return bottom();
+          symOffset = baseSymOff.add(symDelta);
+          if (symOffset.isBottom())
+            return bottom();
+        }
         bp = addPointerOffset(bp, delta, GEP->isInBounds());
+        if (bp.isBottom())
+          return bottom();
+        if (!bp.isDefinitelyNull() && !symOffset.isTop()) {
+          const Interval symIv = symOffset.toInterval(out.counterBounds());
+          if (symIv.isBottom())
+            return bottom();
+          const Interval tightened = bp.offset.intersect(symIv);
+          if (tightened.isBottom())
+            return bottom();
+          bp.offset = tightened;
+        }
       }
       out.setPointer(&I, bp);
+      out.setPointerGaugeOffset(
+          &I, bp.isDefinitelyNull() ? GaugeValue::top() : symOffset);
       out.set(&I, bp.isDefinitelyNull() ? GaugeValue::point(0)
                                         : GaugeValue::top());
     } else if (I.getType()->isPointerTy()) {
       PointerAbstractValue pv = PointerAbstractValue::top();
+      GaugeValue symOff = GaugeValue::top();
       if (llvm::isa<llvm::BitCastInst>(&I)) {
         pv = resolvePointerValue(out, I.getOperand(0), O, dl, &F);
+        symOff = resolvePointerGaugeOffset(out, I.getOperand(0), pv, O, dl, &F);
       } else if (const auto *ASC =
                      llvm::dyn_cast<llvm::AddrSpaceCastInst>(&I)) {
-        if (ASC->getSrcAddressSpace() == 0 && ASC->getDestAddressSpace() == 0)
+        if (ASC->getSrcAddressSpace() == 0 && ASC->getDestAddressSpace() == 0) {
           pv = resolvePointerValue(out, I.getOperand(0), O, dl, &F);
+          symOff =
+              resolvePointerGaugeOffset(out, I.getOperand(0), pv, O, dl, &F);
+        }
       } else if (llvm::isa<llvm::IntToPtrInst>(&I)) {
         const Interval iv = queryGaugeInterval(out, I.getOperand(0));
         if (iv.isPoint() && iv.lo && *iv.lo == 0) {
@@ -2847,14 +3949,24 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
             resolvePointerValue(out, SI->getTrueValue(), O, dl, &F);
         PointerAbstractValue fp =
             resolvePointerValue(out, SI->getFalseValue(), O, dl, &F);
-        if (!cond.isBottom() && !cond.containsZero())
+        GaugeValue tOff =
+            resolvePointerGaugeOffset(out, SI->getTrueValue(), tp, O, dl, &F);
+        GaugeValue fOff =
+            resolvePointerGaugeOffset(out, SI->getFalseValue(), fp, O, dl, &F);
+        if (!cond.isBottom() && !cond.containsZero()) {
           pv = tp;
-        else if (cond.isPoint() && cond.lo && *cond.lo == 0)
+          symOff = tOff;
+        } else if (cond.isPoint() && cond.lo && *cond.lo == 0) {
           pv = fp;
-        else
+          symOff = fOff;
+        } else {
           pv = tp.join(fp);
+          symOff = tOff.join(fOff, out.counterBounds(), out.counterBounds());
+        }
       }
       out.setPointer(&I, pv);
+      out.setPointerGaugeOffset(
+          &I, pv.isDefinitelyNull() ? GaugeValue::top() : symOff);
     } else if (I.getType()->isIntegerTy() &&
                I.getType()->getIntegerBitWidth() <= 64) {
       GaugeValue gv = GaugeValue::top();
@@ -3142,9 +4254,18 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
       if (const llvm::Value *value = ret->getReturnValue()) {
         const auto *slot = &F.getEntryBlock();
         out.set(slot, queryGauge(out, value));
-        out.setPointer(slot, value->getType()->isPointerTy()
-                                 ? resolvePointerValue(out, value, O, dl, &F)
-                                 : PointerAbstractValue::top());
+        if (value->getType()->isPointerTy()) {
+          PointerAbstractValue retPtr =
+              resolvePointerValue(out, value, O, dl, &F);
+          GaugeValue retSymOff =
+              resolvePointerGaugeOffset(out, value, retPtr, O, dl, &F);
+          out.setPointer(slot, retPtr);
+          out.setPointerGaugeOffset(
+              slot, retPtr.isDefinitelyNull() ? GaugeValue::top() : retSymOff);
+        } else {
+          out.setPointer(slot, PointerAbstractValue::top());
+          out.setPointerGaugeOffset(slot, GaugeValue::top());
+        }
       }
     }
   }
@@ -3232,6 +4353,7 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
       std::vector<std::pair<const llvm::PHINode *, GaugeValue>> updates;
       std::vector<std::pair<const llvm::PHINode *, PointerAbstractValue>>
           ptrUpdates;
+      std::vector<std::pair<const llvm::PHINode *, GaugeValue>> ptrOffUpdates;
       for (const llvm::Instruction &I : *t.target) {
         const auto *phi = llvm::dyn_cast<llvm::PHINode>(&I);
         if (!phi)
@@ -3242,8 +4364,13 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
             idx >= 0 ? phi->getIncomingValue(static_cast<unsigned>(idx))
                      : nullptr;
         if (phi->getType()->isPointerTy()) {
-          ptrUpdates.emplace_back(
-              phi, resolvePointerValue(out, inc, O, dl, t.target->getParent()));
+          PointerAbstractValue pv =
+              resolvePointerValue(out, inc, O, dl, t.target->getParent());
+          GaugeValue symOff = resolvePointerGaugeOffset(
+              out, inc, pv, O, dl, t.target->getParent());
+          ptrUpdates.emplace_back(phi, pv);
+          ptrOffUpdates.emplace_back(
+              phi, pv.isDefinitelyNull() ? GaugeValue::top() : symOff);
         } else if (phi->getType()->isIntegerTy() &&
                    phi->getType()->getIntegerBitWidth() <= 64) {
           updates.emplace_back(phi, queryGauge(out, inc));
@@ -3253,6 +4380,8 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
         out.set(u.first, u.second);
       for (const auto &u : ptrUpdates)
         out.setPointer(u.first, u.second);
+      for (const auto &u : ptrOffUpdates)
+        out.setPointerGaugeOffset(u.first, u.second);
     }
   }
   return out;
@@ -3278,7 +4407,13 @@ GaugeState GaugeDomain::postCall(const Transition &t,
         !isFunctionLocalValue(t.callee, kv.first))
       projected.setPointer(kv.first, kv.second);
   }
+  for (const auto &kv : callerState.pointerGaugeOffsets()) {
+    if (!isFunctionLocalValue(caller, kv.first) &&
+        !isFunctionLocalValue(t.callee, kv.first))
+      projected.setPointerGaugeOffset(kv.first, kv.second);
+  }
   projected.counterBounds() = callerState.counterBounds();
+  projected.sections() = callerState.sections();
   projected.regionMemory() = callerState.regionMemory();
   projected.pointerRegionMemory() = callerState.pointerRegionMemory();
   projected.zeroInitRegions() = callerState.zeroInitRegions();
@@ -3305,7 +4440,11 @@ GaugeState GaugeDomain::postCall(const Transition &t,
     const llvm::Value *actual = t.call->getArgOperand(ai);
     if (formal.getType()->isPointerTy()) {
       const auto pointer = resolvePointerValue(callerState, actual, O, dl, caller);
+      const auto symOff =
+          resolvePointerGaugeOffset(callerState, actual, pointer, O, dl, caller);
       projected.setPointer(&formal, pointer);
+      projected.setPointerGaugeOffset(
+          &formal, pointer.isDefinitelyNull() ? GaugeValue::top() : symOff);
       if (pointer.isDefinitelyNull())
         projected.set(&formal, GaugeValue::point(0));
     } else if (formal.getType()->isIntegerTy() &&
@@ -3337,6 +4476,9 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
   std::set<uintptr_t> importedCounters;
   for (const auto &counter : calleeSummary.counterBounds())
     importedCounters.insert(counter.first);
+  for (const auto &sec : calleeSummary.sections())
+    if (sec.second.has_value())
+      importedCounters.insert(sec.first);
   auto collectCounters = [&](const GaugeValue &value) {
     for (const auto &term : value.lb.coeffs)
       importedCounters.insert(term.first);
@@ -3344,6 +4486,8 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
       importedCounters.insert(term.first);
   };
   for (const auto &entry : calleeSummary.values())
+    collectCounters(entry.second);
+  for (const auto &entry : calleeSummary.pointerGaugeOffsets())
     collectCounters(entry.second);
   for (const auto &entry : calleeSummary.regionMemory().entries())
     collectCounters(entry.second);
@@ -3353,6 +4497,8 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
   for (uintptr_t counter : importedCounters) {
     counterForget(out, counter);
     out.setCounterBound(counter, calleeSummary.getCounterBound(counter));
+    if (auto sec = calleeSummary.getSection(counter))
+      out.setSection(counter, *sec);
   }
   // Save caller-private gauges after eliminating colliding counters. Copying
   // their original expressions would reinterpret them as callee counters.
@@ -3365,6 +4511,10 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
   for (const auto &entry : calleeSummary.pointers()) {
     if (!isFunctionLocalValue(callee, entry.first))
       out.setPointer(entry.first, entry.second);
+  }
+  for (const auto &entry : calleeSummary.pointerGaugeOffsets()) {
+    if (!isFunctionLocalValue(callee, entry.first))
+      out.setPointerGaugeOffset(entry.first, entry.second);
   }
   out.regionMemory() = calleeSummary.regionMemory();
   out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
@@ -3412,6 +4562,7 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
     // result, even when the new summary has no supported return fact.
     out.set(t.call, GaugeValue::top());
     out.setPointer(t.call, PointerAbstractValue::top());
+    out.setPointerGaugeOffset(t.call, GaugeValue::top());
   }
   if (t.call && callee && !t.call->getType()->isVoidTy()) {
     const auto *slot = callee->empty() ? nullptr : &callee->getEntryBlock();
@@ -3429,8 +4580,33 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
         result = acc.isBottom() ? PointerAbstractValue::top() : acc;
       }
       out.setPointer(t.call, *result);
-      if (result->isDefinitelyNull())
+      if (result->isDefinitelyNull()) {
         out.set(t.call, GaugeValue::point(0));
+        out.setPointerGaugeOffset(t.call, GaugeValue::top());
+      } else {
+        auto symOff =
+            slot ? calleeSummary.getPointerGaugeOffset(slot) : std::nullopt;
+        if (!symOff) {
+          GaugeValue acc = GaugeValue::bottom();
+          for (const llvm::BasicBlock &bb : *callee) {
+            const auto *ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(
+                bb.getTerminator());
+            if (ret && ret->getReturnValue()) {
+              PointerAbstractValue rp = resolvePointerValue(
+                  calleeSummary, ret->getReturnValue(), O, dl, callee);
+              acc = acc.join(resolvePointerGaugeOffset(
+                                 calleeSummary, ret->getReturnValue(), rp, O,
+                                 dl, callee),
+                             calleeSummary.counterBounds(),
+                             calleeSummary.counterBounds());
+            }
+          }
+          if (!acc.isBottom() && !acc.isTop())
+            symOff = acc;
+        }
+        if (symOff)
+          out.setPointerGaugeOffset(t.call, *symOff);
+      }
     } else if (t.call->getType()->isIntegerTy() &&
                t.call->getType()->getIntegerBitWidth() <= 64) {
       GaugeValue result = slot ? calleeSummary.get(slot) : GaugeValue::top();
@@ -3453,6 +4629,25 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
 
 Interval GaugeDomain::queryInterval(const State &state, const llvm::Value *v) {
   return queryGaugeInterval(state, v);
+}
+
+GaugeValue GaugeDomain::queryPointerGaugeOffset(const State &state,
+                                                const llvm::Value *v) {
+  if (state.isBottom())
+    return GaugeValue::bottom();
+  if (!v || !v->getType()->isPointerTy())
+    return GaugeValue::top();
+  const llvm::Module *M = nullptr;
+  const llvm::Function *F = nullptr;
+  if (const auto *I = llvm::dyn_cast<llvm::Instruction>(v)) {
+    F = I->getFunction();
+    M = F ? F->getParent() : nullptr;
+  } else if (const auto *GV = llvm::dyn_cast<llvm::GlobalValue>(v)) {
+    M = GV->getParent();
+  }
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
+  PointerAbstractValue ptr = resolvePointerValue(state, v, nullptr, dl, F);
+  return resolvePointerGaugeOffset(state, v, ptr, nullptr, dl, F);
 }
 
 PointerAbstractValue GaugeDomain::queryPointer(const State &state,
@@ -3655,38 +4850,101 @@ void GaugeDomain::addConstraints(
     if (state == before)
       break;
   }
+  if (!state.isBottom())
+    tightenPointerOffsetsFromGauges(state);
+}
+
+void GaugeState::counterForget(uintptr_t counter) {
+  if (isBottom_)
+    return;
+  Interval bounds = getCounterBound(counter);
+  if (auto sec = getSection(counter))
+    bounds = bounds.intersect(Interval::point(*sec));
+  if (bounds.isBottom()) {
+    setBottom(true);
+    return;
+  }
+  auto vals = values_;
+  for (const auto &entry : vals)
+    set(entry.first, entry.second.coalesceCounter(counter, bounds));
+  regionMemory_.transformValues([&](GaugeValue &value) {
+    value = value.coalesceCounter(counter, bounds);
+  });
+  auto ptrOffs = pointerGaugeOffsets_;
+  for (const auto &entry : ptrOffs)
+    setPointerGaugeOffset(entry.first,
+                          entry.second.coalesceCounter(counter, bounds));
+  sections_.erase(counter);
+  counterBounds_.erase(counter);
+  tightenPointerOffsetsFromGauges(*this);
+}
+
+void GaugeState::counterUnmark(uintptr_t counter) { counterForget(counter); }
+
+void GaugeState::counterInit(uintptr_t counter, int64_t initVal) {
+  if (initVal < 0)
+    throw std::invalid_argument("Gauge counters must be nonnegative");
+  if (isBottom_)
+    return;
+  counterForget(counter);
+  if (isBottom_)
+    return;
+  sections_[counter] = initVal;
+  setCounterBound(counter, Interval::point(initVal));
+}
+
+void GaugeState::counterMark(uintptr_t counter) {
+  if (isBottom_)
+    return;
+  int64_t lo = 0;
+  if (auto it = counterBounds_.find(counter);
+      it != counterBounds_.end() && it->second.lo && *it->second.lo > 0) {
+    lo = *it->second.lo;
+  }
+  sections_.erase(counter);
+  setCounterBound(counter, Interval{lo, std::nullopt, false});
+}
+
+void GaugeState::counterIncrement(uintptr_t counter, int64_t delta) {
+  if (delta < 0)
+    throw std::invalid_argument("Gauge counter increments must be nonnegative");
+  if (isBottom_)
+    return;
+  if (auto secIt = sections_.find(counter);
+      secIt != sections_.end() && secIt->second.has_value()) {
+    bool ok = true;
+    int64_t nextSec = satAdd64(*secIt->second, delta, ok);
+    if (ok && nextSec >= 0)
+      secIt->second = nextSec;
+    else
+      sections_.erase(secIt);
+  }
+  const Interval bounds = getCounterBound(counter).add(Interval::point(delta));
+  auto vals = values_;
+  for (const auto &entry : vals)
+    set(entry.first, entry.second.shiftCounter(counter, -delta));
+  regionMemory_.transformValues(
+      [&](GaugeValue &value) { value = value.shiftCounter(counter, -delta); });
+  auto ptrOffs = pointerGaugeOffsets_;
+  for (const auto &entry : ptrOffs)
+    setPointerGaugeOffset(entry.first,
+                          entry.second.shiftCounter(counter, -delta));
+  setCounterBound(counter, bounds);
 }
 
 void GaugeDomain::counterForget(State &state, uintptr_t counter) {
-  if (state.isBottom())
-    return;
-  const Interval bounds = state.getCounterBound(counter);
-  auto values = state.values();
-  for (const auto &entry : values)
-    state.set(entry.first, entry.second.coalesceCounter(counter, bounds));
-  state.regionMemory().transformValues([&](GaugeValue &value) {
-    value = value.coalesceCounter(counter, bounds);
-  });
-  state.counterBounds().erase(counter);
+  state.counterForget(counter);
+}
+void GaugeDomain::counterUnmark(State &state, uintptr_t counter) {
+  state.counterUnmark(counter);
 }
 void GaugeDomain::counterInit(State &state, uintptr_t counter, int64_t value) {
-  if (value < 0)
-    throw std::invalid_argument("Gauge counters must be nonnegative");
-  counterForget(state, counter);
-  state.setCounterBound(counter, Interval::point(value));
+  state.counterInit(counter, value);
+}
+void GaugeDomain::counterMark(State &state, uintptr_t counter) {
+  state.counterMark(counter);
 }
 void GaugeDomain::counterIncrement(State &state, uintptr_t counter,
                                    int64_t delta) {
-  if (delta < 0)
-    throw std::invalid_argument("Gauge counter increments must be nonnegative");
-  if (state.isBottom())
-    return;
-  const Interval bounds =
-      state.getCounterBound(counter).add(Interval::point(delta));
-  auto values = state.values();
-  for (const auto &entry : values)
-    state.set(entry.first, entry.second.shiftCounter(counter, -delta));
-  state.regionMemory().transformValues(
-      [&](GaugeValue &value) { value = value.shiftCounter(counter, -delta); });
-  state.setCounterBound(counter, bounds);
+  state.counterIncrement(counter, delta);
 }

@@ -134,6 +134,30 @@ public:
     (void)var;
     return std::nullopt;
   }
+
+  /// Optional backward transfer hook for a fixed-width binary operation
+  /// `dst = lhs op rhs`: refines \p pre given target \p post. Default: no-op.
+  virtual void backwardApply(MachineIntBinaryOp op, Variable dst, Variable lhs,
+                             Variable rhs, State &pre,
+                             const State &post) const {
+    (void)op;
+    (void)dst;
+    (void)lhs;
+    (void)rhs;
+    (void)pre;
+    (void)post;
+  }
+
+  /// Optional backward transfer hook for a fixed-width integer cast
+  /// `dst = op(src)`: refines \p pre given target \p post. Default: no-op.
+  virtual void backwardCast(MachineIntCastOp op, Variable dst, Variable src,
+                            State &pre, const State &post) const {
+    (void)op;
+    (void)dst;
+    (void)src;
+    (void)pre;
+    (void)post;
+  }
 };
 
 namespace machine_int_transfer {
