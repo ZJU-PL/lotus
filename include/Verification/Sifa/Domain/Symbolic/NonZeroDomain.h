@@ -190,6 +190,11 @@ public:
     return refineForCondition(in, condition, truthy);
   }
 
+  State applyBlockWiseHavoc(llvm::BasicBlock *bb, const State &in) const;
+  State applyBlockWiseHavoc(llvm::BasicBlock *bb, const State &in,
+                            const llvm::Instruction *segmentStart,
+                            const llvm::Instruction *stopBefore) const;
+
   State post(const Transition &t, const State &in) const override;
 
   State postCall(const Transition &t,

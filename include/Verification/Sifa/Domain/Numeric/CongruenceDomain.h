@@ -19,6 +19,7 @@
 #include "Verification/Sifa/Domain/Primitives/Integer.h"
 #include "Verification/Sifa/Domain/Primitives/IntervalValue.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
+#include "Verification/Sifa/Domain/Primitives/MachineInt.h"
 #include "Verification/Sifa/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
@@ -58,10 +59,22 @@ public:
     c.rem_ = Integer(val);
     return c;
   }
+  static Congruence constant(const Integer &val) {
+    Congruence c;
+    c.mod_ = 0;
+    c.rem_ = val;
+    return c;
+  }
+  static Congruence constant(const MachineInt &val);
+  static Congruence constant(const llvm::APInt &val, bool isSigned = true);
+  static Congruence fromModRem(const Integer &mod, const Integer &rem) {
+    return fromIntegers(mod, rem);
+  }
   static Congruence create(uint64_t mod, int64_t rem);
 
   bool isBottom() const { return isBottom_; }
   bool isTop() const { return !isBottom_ && mod_ == 1; }
+  bool isExactConstant() const { return !isBottom_ && mod_ == 0; }
   bool isConstant() const {
     return !isBottom_ && mod_ == 0 && rem_.fitsInt64();
   }
@@ -70,10 +83,18 @@ public:
   const Integer &rem() const { return rem_; }
 
   bool contains(int64_t v) const;
+  bool contains(const Integer &v) const;
   bool leq(const Congruence &other) const;
   Congruence join(const Congruence &other) const;
   Congruence meet(const Congruence &other) const;
   Congruence widen(const Congruence &other) const { return join(other); }
+  /// Terminating descending narrowing (Crab-style): refines only from Top so
+  /// infinite descending chains (2^k Z) always stabilize in finite steps.
+  Congruence narrowDescending(const Congruence &other) const {
+    if (isBottom_ || other.isBottom_)
+      return bottom();
+    return isTop() ? other : *this;
+  }
 
   Congruence add(const Congruence &other) const;
   Congruence sub(const Congruence &other) const;
@@ -91,7 +112,9 @@ public:
   Congruence remainder(const Congruence &other) const;
   Congruence bitwise(unsigned opcode, const Congruence &other,
                      unsigned width) const;
-  Congruence wrapToBitWidth(unsigned w, bool noSignedWrap = false) const;
+  Congruence toUnsigned(unsigned width) const;
+  Congruence wrapToBitWidth(unsigned w, bool noSignedWrap = false,
+                            bool noUnsignedWrap = false) const;
 
   Interval toInterval() const {
     if (isBottom_)
@@ -145,7 +168,18 @@ public:
   explicit CongruenceState(bool isBot) : isBottom_(isBot) {}
 
   bool isBottom() const { return isBottom_; }
-  void setBottom(bool b) { isBottom_ = b; }
+  bool isTop() const {
+    return !isBottom_ && values_.empty() && ptrAligns_.empty() &&
+           regionMemory_.empty();
+  }
+  void setBottom(bool b) {
+    isBottom_ = b;
+    if (b) {
+      values_.clear();
+      ptrAligns_.clear();
+      regionMemory_.clear();
+    }
+  }
 
   Congruence get(const llvm::Value *v) const {
     if (isBottom_)
@@ -157,8 +191,7 @@ public:
     if (!v || isBottom_)
       return;
     if (c.isBottom()) {
-      isBottom_ = true;
-      values_.clear();
+      setBottom(true);
       return;
     }
     if (c.isTop())
@@ -180,7 +213,7 @@ public:
     if (!v || isBottom_)
       return;
     if (c.isBottom()) {
-      isBottom_ = true;
+      setBottom(true);
       return;
     }
     if (c.isTop())
@@ -196,8 +229,10 @@ public:
   const RegionMap &regionMemory() const { return regionMemory_; }
 
   bool operator==(const CongruenceState &o) const {
-    return isBottom_ == o.isBottom_ && values_ == o.values_ &&
-           ptrAligns_ == o.ptrAligns_ && regionMemory_ == o.regionMemory_;
+    if (isBottom_ || o.isBottom_)
+      return isBottom_ == o.isBottom_;
+    return values_ == o.values_ && ptrAligns_ == o.ptrAligns_ &&
+           regionMemory_ == o.regionMemory_;
   }
 
   void print(llvm::raw_ostream &out) const;
@@ -223,6 +258,8 @@ public:
                              const std::vector<LinearConstraint> &constraints);
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv) {
+    if (state.isBottom())
+      return;
     auto value = queryCongruence(state, v).refineInterval(iv);
     if (value.isBottom())
       state.setBottom(true);
@@ -245,10 +282,13 @@ public:
   }
   void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
   const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
+  void setWrapPolicy(WrapPolicy policy) { wrapPolicy_ = policy; }
+  WrapPolicy getWrapPolicy() const { return wrapPolicy_; }
 
   State top() const override { return State(false); }
   State bottom() const override { return State(true); }
   bool isBottom(const State &s) const override { return s.isBottom(); }
+  bool isTop(const State &s) const override { return s.isTop(); }
 
   bool leq(const State &a, const State &b) const override;
   State join(const State &a, const State &b) const override;
@@ -257,8 +297,12 @@ public:
   }
   State meet(const State &a, const State &b) const override;
   bool supportsMeet() const override { return true; }
-  State narrow(const State &a, const State &b) const override {
-    return meet(a, b);
+  State narrow(const State &prev, const State &next) const override;
+  State
+  narrowWithThresholds(const State &prev, const State &next,
+                       const std::vector<int64_t> &thresholds) const override {
+    (void)thresholds;
+    return narrow(prev, next);
   }
   bool supportsNarrowing() const override { return true; }
 
@@ -297,6 +341,7 @@ private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
   const HeapRegionOracle *oracle_ = nullptr;
+  WrapPolicy wrapPolicy_ = WrapPolicy::AssumeNoUB;
   mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
   mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };

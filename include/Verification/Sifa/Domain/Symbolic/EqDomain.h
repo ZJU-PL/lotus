@@ -282,7 +282,7 @@ private:
                                     bool truthy);
 
   static EqState refineForCondition(EqState out, const llvm::Value *condition,
-                                    bool truthy);
+                                    bool truthy, unsigned depth = 0);
 
   static EqState refineForSwitch(const Transition &t, EqState out,
                                  const llvm::SwitchInst &switchInst);

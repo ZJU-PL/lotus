@@ -18,6 +18,8 @@ public:
   using Label = LabelT;
   using State = StateT;
   using Domain = AbstractDomain<Label, State>;
+  using SubsetEqResult = typename Domain::SubsetEqResult;
+  using EqBottomResult = typename Domain::EqBottomResult;
 
   StatsWrapperDomain(SifaStats &stats, const Domain &inner)
       : stats_(stats), inner_(inner) {}
@@ -25,11 +27,26 @@ public:
   State top() const override { return inner_.top(); }
   State bottom() const override { return inner_.bottom(); }
   bool isBottom(const State &s) const override { return inner_.isBottom(s); }
+  bool isTop(const State &s) const override { return inner_.isTop(s); }
+  bool isBottomLiteral(const State &s) const override {
+    return inner_.isBottomLiteral(s);
+  }
 
   bool leq(const State &a, const State &b) const override {
     stats_.start(SifaStats::Key::DOMAIN_ISSUBSETEQ_TIME);
     stats_.increment(SifaStats::Key::DOMAIN_ISSUBSETEQ_APPLICATIONS);
     bool r = inner_.leq(a, b);
+    stats_.stop(SifaStats::Key::DOMAIN_ISSUBSETEQ_TIME);
+    return r;
+  }
+  bool equal(const State &a, const State &b) const override {
+    return inner_.equal(a, b);
+  }
+  SubsetEqResult subsetEq(const State &subset,
+                          const State &superset) const override {
+    stats_.start(SifaStats::Key::DOMAIN_ISSUBSETEQ_TIME);
+    stats_.increment(SifaStats::Key::DOMAIN_ISSUBSETEQ_APPLICATIONS);
+    SubsetEqResult r = inner_.subsetEq(subset, superset);
     stats_.stop(SifaStats::Key::DOMAIN_ISSUBSETEQ_TIME);
     return r;
   }
@@ -47,6 +64,30 @@ public:
     stats_.stop(SifaStats::Key::DOMAIN_WIDEN_TIME);
     return r;
   }
+  State widenWithThresholds(
+      const State &prev, const State &next,
+      const std::vector<int64_t> &thresholds) const override {
+    stats_.start(SifaStats::Key::DOMAIN_WIDEN_TIME);
+    stats_.increment(SifaStats::Key::DOMAIN_WIDEN_APPLICATIONS);
+    State r = inner_.widenWithThresholds(prev, next, thresholds);
+    stats_.stop(SifaStats::Key::DOMAIN_WIDEN_TIME);
+    return r;
+  }
+  State narrow(const State &prev, const State &next) const override {
+    return inner_.narrow(prev, next);
+  }
+  State narrowWithThresholds(
+      const State &prev, const State &next,
+      const std::vector<int64_t> &thresholds) const override {
+    return inner_.narrowWithThresholds(prev, next, thresholds);
+  }
+  bool supportsNarrowing() const override { return inner_.supportsNarrowing(); }
+  bool prefersImmediateInterpolationWidening() const override {
+    return inner_.prefersImmediateInterpolationWidening();
+  }
+  bool supportsSplitBlockTransfer() const override {
+    return inner_.supportsSplitBlockTransfer();
+  }
   State meet(const State &a, const State &b) const override {
     return inner_.meet(a, b);
   }
@@ -63,6 +104,13 @@ public:
     stats_.start(SifaStats::Key::DOMAIN_ISBOTTOM_TIME);
     stats_.increment(SifaStats::Key::DOMAIN_ISBOTTOM_APPLICATIONS);
     bool r = inner_.isEqBottom(s);
+    stats_.stop(SifaStats::Key::DOMAIN_ISBOTTOM_TIME);
+    return r;
+  }
+  EqBottomResult isEqBottomResult(const State &s) const override {
+    stats_.start(SifaStats::Key::DOMAIN_ISBOTTOM_TIME);
+    stats_.increment(SifaStats::Key::DOMAIN_ISBOTTOM_APPLICATIONS);
+    EqBottomResult r = inner_.isEqBottomResult(s);
     stats_.stop(SifaStats::Key::DOMAIN_ISBOTTOM_TIME);
     return r;
   }

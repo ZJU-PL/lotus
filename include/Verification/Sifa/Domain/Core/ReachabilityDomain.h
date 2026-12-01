@@ -26,13 +26,13 @@ public:
   State top() const override { return true; }
   State bottom() const override { return false; }
   bool isBottom(const State &s) const override { return !s; }
+  bool isTop(const State &s) const override { return s; }
 
   bool leq(const State &a, const State &b) const override { return (!a) || b; }
 
   State join(const State &a, const State &b) const override { return a || b; }
 
   State widen(const State &previous, const State &next) const override {
-    (void)previous;
     return join(previous, next);
   }
 

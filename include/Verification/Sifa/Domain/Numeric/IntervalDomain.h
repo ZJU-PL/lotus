@@ -48,7 +48,17 @@ public:
   explicit IntervalState(bool isBot) : isBottom_(isBot) {}
 
   bool isBottom() const { return isBottom_; }
-  void setBottom(bool b) { isBottom_ = b; }
+  void setBottom(bool b) {
+    isBottom_ = b;
+    if (isBottom_) {
+      intervals_.clear();
+      memory_.clear();
+      regionMemory_.clear();
+      pointers_.clear();
+      pointerRegionMemory_.clear();
+      zeroInitRegions_.clear();
+    }
+  }
 
   std::optional<Interval> get(const llvm::Value *v) const {
     auto it = intervals_.find(v);
@@ -60,8 +70,7 @@ public:
     if (!v || isBottom_)
       return;
     if (i.isBottom()) {
-      isBottom_ = true;
-      intervals_.clear();
+      setBottom(true);
       return;
     }
     if (i.isTop())
@@ -84,8 +93,7 @@ public:
     if (!region || isBottom_)
       return;
     if (i.isBottom()) {
-      isBottom_ = true;
-      memory_.clear();
+      setBottom(true);
       return;
     }
     if (i.isTop())
@@ -114,6 +122,12 @@ public:
     return it->second;
   }
   void setPointer(const llvm::Value *v, PointerAbstractValue p) {
+    if (!v || isBottom_)
+      return;
+    if (p.isBottom()) {
+      setBottom(true);
+      return;
+    }
     if (p.isTop())
       pointers_.erase(v);
     else
@@ -135,9 +149,12 @@ public:
   }
 
   bool operator==(const IntervalState &o) const {
-    return isBottom_ == o.isBottom_ && intervals_ == o.intervals_ &&
-           memory_ == o.memory_ && regionMemory_ == o.regionMemory_ &&
-           pointers_ == o.pointers_ &&
+    if (isBottom_ != o.isBottom_)
+      return false;
+    if (isBottom_)
+      return true;
+    return intervals_ == o.intervals_ && memory_ == o.memory_ &&
+           regionMemory_ == o.regionMemory_ && pointers_ == o.pointers_ &&
            pointerRegionMemory_ == o.pointerRegionMemory_ &&
            zeroInitRegions_ == o.zeroInitRegions_;
   }

@@ -1,6 +1,6 @@
 //===-- Verification/Sifa/Domain/Core/StateBasedDomain.h ------------------===//
 //
-// IAbstractState concept and base for domains that use IAbstractState.
+// C++17 trait for abstract states and base for domains that use state methods.
 //
 //===----------------------------------------------------------------------===//
 
@@ -8,21 +8,38 @@
 
 #include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 
-#include <concepts>
+#include <type_traits>
 
 namespace lotus {
 namespace sifa {
 
+template <typename State, typename = void>
+struct IsAbstractState : std::false_type {};
+
 template <typename State>
-concept IAbstractState = requires(const State &a, const State &b) {
-  { a.join(b) } -> std::same_as<State>;
-  { a.widen(b) } -> std::same_as<State>;
-  { a.isBottom() } -> std::same_as<bool>;
-};
+struct IsAbstractState<
+    State, std::void_t<decltype(std::declval<const State &>().join(
+                           std::declval<const State &>())),
+                       decltype(std::declval<const State &>().widen(
+                           std::declval<const State &>())),
+                       decltype(std::declval<const State &>().isBottom())>>
+    : std::integral_constant<
+          bool,
+          std::is_same<decltype(std::declval<const State &>().join(
+                           std::declval<const State &>())),
+                       State>::value &&
+              std::is_same<decltype(std::declval<const State &>().widen(
+                               std::declval<const State &>())),
+                           State>::value &&
+              std::is_same<decltype(std::declval<const State &>().isBottom()),
+                           bool>::value> {};
 
 template <typename LabelT, typename StateT>
-  requires IAbstractState<StateT>
 class StateBasedDomain : public AbstractDomain<LabelT, StateT> {
+  static_assert(IsAbstractState<StateT>::value,
+                "StateBasedDomain requires StateT to provide join, widen, and "
+                "isBottom");
+
 public:
   using AbstractDomain<LabelT, StateT>::AbstractDomain;
 };

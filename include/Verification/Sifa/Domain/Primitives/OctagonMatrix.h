@@ -105,6 +105,11 @@ public:
       const OctagonMatrix &aClosed, const OctagonMatrix &bClosed,
       const std::vector<std::pair<std::size_t, std::size_t>> &unionPairs,
       std::vector<std::size_t> &keptPositions);
+  static OctagonMatrix fusedNarrowWithThresholds(
+      const OctagonMatrix &aClosed, const OctagonMatrix &bClosed,
+      const std::vector<std::pair<std::size_t, std::size_t>> &unionPairs,
+      std::vector<std::size_t> &keptPositions,
+      const std::vector<int64_t> &thresholds);
 
 private:
   static int64_t floorHalf64(int64_t x) {

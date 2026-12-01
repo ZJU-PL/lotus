@@ -49,6 +49,12 @@ public:
   bool isBottom(const State &s) const override {
     return isBottomImpl(s, std::index_sequence_for<DomainTs...>{});
   }
+  bool isTop(const State &s) const override {
+    return isTopImpl(s, std::index_sequence_for<DomainTs...>{});
+  }
+  bool isEqBottom(const State &s) const override {
+    return isEqBottomImpl(s, std::index_sequence_for<DomainTs...>{});
+  }
   bool leq(const State &a, const State &b) const override {
     if (isBottom(a))
       return true;
@@ -73,19 +79,39 @@ public:
         [](const auto &...d) { return (d.supportsMeet() && ...); }, domains_);
   }
   State alpha(const State &s) const override {
+    if (isBottom(s))
+      return bottom();
     return alphaImpl(s, std::index_sequence_for<DomainTs...>{});
   }
   State widen(const State &prev, const State &next) const override {
+    if (isBottom(prev))
+      return next;
+    if (isBottom(next))
+      return prev;
     return widenImpl(prev, next, std::index_sequence_for<DomainTs...>{});
   }
   State
   widenWithThresholds(const State &prev, const State &next,
                       const std::vector<int64_t> &thresholds) const override {
+    if (isBottom(prev))
+      return next;
+    if (isBottom(next))
+      return prev;
     return widenThresholdsImpl(prev, next, thresholds,
                                std::index_sequence_for<DomainTs...>{});
   }
   State narrow(const State &prev, const State &next) const override {
+    if (isBottom(prev) || isBottom(next))
+      return bottom();
     return narrowImpl(prev, next, std::index_sequence_for<DomainTs...>{});
+  }
+  State
+  narrowWithThresholds(const State &prev, const State &next,
+                       const std::vector<int64_t> &thresholds) const override {
+    if (isBottom(prev) || isBottom(next))
+      return bottom();
+    return narrowThresholdsImpl(prev, next, thresholds,
+                                std::index_sequence_for<DomainTs...>{});
   }
   bool supportsNarrowing() const override {
     return supportsNarrowingImpl(std::index_sequence_for<DomainTs...>{});
@@ -97,15 +123,34 @@ public:
     return supportsSplitImpl(std::index_sequence_for<DomainTs...>{});
   }
   State post(const Label &t, const State &in) const override {
+    if (isBottom(in))
+      return bottom();
     return postImpl(t, in, std::index_sequence_for<DomainTs...>{});
   }
   State postCall(const Label &t, const State &callerState) const override {
+    if (isBottom(callerState))
+      return bottom();
     return postCallImpl(t, callerState, std::index_sequence_for<DomainTs...>{});
+  }
+  State postCall(const State &callerState) const override {
+    if (isBottom(callerState))
+      return bottom();
+    return postCallNoLabelImpl(callerState,
+                               std::index_sequence_for<DomainTs...>{});
   }
   State postReturn(const Label &t, const State &callerState,
                    const State &calleeSummary) const override {
+    if (isBottom(callerState) || isBottom(calleeSummary))
+      return bottom();
     return postReturnImpl(t, callerState, calleeSummary,
                           std::index_sequence_for<DomainTs...>{});
+  }
+  State postReturn(const State &callerState,
+                   const State &calleeSummary) const override {
+    if (isBottom(callerState) || isBottom(calleeSummary))
+      return bottom();
+    return postReturnNoLabelImpl(callerState, calleeSummary,
+                                 std::index_sequence_for<DomainTs...>{});
   }
 
 private:
@@ -130,6 +175,18 @@ private:
   bool isBottomImpl(const State &s, std::index_sequence<Is...>) const {
     bool res = false;
     ((res = res || std::get<Is>(domains_).isBottom(std::get<Is>(s))), ...);
+    return res;
+  }
+  template <std::size_t... Is>
+  bool isTopImpl(const State &s, std::index_sequence<Is...>) const {
+    bool res = true;
+    ((res = res && std::get<Is>(domains_).isTop(std::get<Is>(s))), ...);
+    return res;
+  }
+  template <std::size_t... Is>
+  bool isEqBottomImpl(const State &s, std::index_sequence<Is...>) const {
+    bool res = false;
+    ((res = res || std::get<Is>(domains_).isEqBottom(std::get<Is>(s))), ...);
     return res;
   }
   template <std::size_t... Is>
@@ -167,6 +224,13 @@ private:
         std::get<Is>(domains_).narrow(std::get<Is>(a), std::get<Is>(b))...);
   }
   template <std::size_t... Is>
+  State narrowThresholdsImpl(const State &a, const State &b,
+                             const std::vector<int64_t> &thresholds,
+                             std::index_sequence<Is...>) const {
+    return std::make_tuple(std::get<Is>(domains_).narrowWithThresholds(
+        std::get<Is>(a), std::get<Is>(b), thresholds)...);
+  }
+  template <std::size_t... Is>
   bool supportsNarrowingImpl(std::index_sequence<Is...>) const {
     bool res = false;
     ((res = res || std::get<Is>(domains_).supportsNarrowing()), ...);
@@ -198,11 +262,31 @@ private:
         std::get<Is>(domains_).postCall(t, std::get<Is>(callerState))...);
   }
   template <std::size_t... Is>
+  State postCallNoLabelImpl(const State &callerState,
+                            std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        static_cast<const AbstractDomain<
+            Label, typename std::tuple_element_t<Is, std::tuple<DomainTs...>>::State> &>(
+            std::get<Is>(domains_))
+            .postCall(std::get<Is>(callerState))...);
+  }
+  template <std::size_t... Is>
   State postReturnImpl(const Label &t, const State &callerState,
                        const State &calleeSummary,
                        std::index_sequence<Is...>) const {
     return std::make_tuple(std::get<Is>(domains_).postReturn(
         t, std::get<Is>(callerState), std::get<Is>(calleeSummary))...);
+  }
+  template <std::size_t... Is>
+  State postReturnNoLabelImpl(const State &callerState,
+                              const State &calleeSummary,
+                              std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        static_cast<const AbstractDomain<
+            Label, typename std::tuple_element_t<Is, std::tuple<DomainTs...>>::State> &>(
+            std::get<Is>(domains_))
+            .postReturn(std::get<Is>(callerState),
+                        std::get<Is>(calleeSummary))...);
   }
 
   std::tuple<const DomainTs &...> domains_;
@@ -230,6 +314,17 @@ public:
   bool isBottom(const State &s) const override {
     return numDom_.isBottom(s.first) || congDom_.isBottom(s.second);
   }
+  bool isTop(const State &s) const override {
+    return numDom_.isTop(s.first) && congDom_.isTop(s.second);
+  }
+  bool isEqBottom(const State &s) const override {
+    return numDom_.isEqBottom(s.first) || congDom_.isEqBottom(s.second);
+  }
+  State alpha(const State &s) const override {
+    if (isBottom(s))
+      return bottom();
+    return {numDom_.alpha(s.first), congDom_.alpha(s.second)};
+  }
 
   bool leq(const State &a, const State &b) const override {
     if (isBottom(a))
@@ -249,6 +344,8 @@ public:
   }
 
   State meet(const State &a, const State &b) const override {
+    if (isBottom(a) || isBottom(b))
+      return bottom();
     return reduce(
         {numDom_.meet(a.first, b.first), congDom_.meet(a.second, b.second)});
   }
@@ -256,6 +353,10 @@ public:
     return numDom_.supportsMeet() && congDom_.supportsMeet();
   }
   State widen(const State &prev, const State &next) const override {
+    if (isBottom(prev))
+      return next;
+    if (isBottom(next))
+      return prev;
     // Reduction is delayed until transfer so component widening terminates.
     return {numDom_.widen(prev.first, next.first),
             congDom_.widen(prev.second, next.second)};
@@ -264,17 +365,33 @@ public:
   State
   widenWithThresholds(const State &prev, const State &next,
                       const std::vector<int64_t> &thresholds) const override {
+    if (isBottom(prev))
+      return next;
+    if (isBottom(next))
+      return prev;
     return {numDom_.widenWithThresholds(prev.first, next.first, thresholds),
             congDom_.widenWithThresholds(prev.second, next.second, thresholds)};
   }
 
   State narrow(const State &prev, const State &next) const override {
+    if (isBottom(prev) || isBottom(next))
+      return bottom();
     return reduce({numDom_.narrow(prev.first, next.first),
                    congDom_.narrow(prev.second, next.second)});
   }
 
+  State
+  narrowWithThresholds(const State &prev, const State &next,
+                       const std::vector<int64_t> &thresholds) const override {
+    if (isBottom(prev) || isBottom(next))
+      return bottom();
+    return reduce(
+        {numDom_.narrowWithThresholds(prev.first, next.first, thresholds),
+         congDom_.narrowWithThresholds(prev.second, next.second, thresholds)});
+  }
+
   bool supportsNarrowing() const override {
-    return numDom_.supportsNarrowing();
+    return numDom_.supportsNarrowing() || congDom_.supportsNarrowing();
   }
   bool prefersImmediateInterpolationWidening() const override {
     return numDom_.prefersImmediateInterpolationWidening();
@@ -325,6 +442,20 @@ public:
     Congruence c = CongruenceDomain::queryCongruence(state.second, v);
     if constexpr (std::is_same<NumState, GaugeState>::value)
       c = c.meet(gaugeCongruence(state.first, state.first.get(v)));
+    if constexpr (std::is_same<NumState, WrappedIntervalState>::value) {
+      const WrappedInterval wi =
+          WrappedIntervalDomain::queryWrapped(state.first, v);
+      if (wi.isBottom())
+        return Congruence::bottom();
+      if (wi.isPoint() && v && v->getType()->isIntegerTy() &&
+          v->getType()->getIntegerBitWidth() <= 64) {
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const int64_t val =
+            (w == 1) ? static_cast<int64_t>(wi.lo() & 1)
+                     : WrappedInterval::signExtend(wi.lo(), w);
+        return c.meet(Congruence::constant(val));
+      }
+    }
     Interval nIv = NumDomainT::queryInterval(state.first, v);
     if (nIv.isBottom())
       return Congruence::bottom();
@@ -339,24 +470,6 @@ public:
     return CongruenceDomain::queryPointerAlignment(state.second, v, oracle);
   }
 
-  enum class ReductionStatus { FixedPoint, Bottom, BudgetExhausted };
-  struct ReductionResult {
-    State state;
-    ReductionStatus status;
-    std::size_t steps;
-  };
-  static constexpr std::size_t kDefaultReductionBudget = 4096;
-
-  /// A work item exchanges one scalar, exact cell, or access-width summary,
-  /// plus inter-variable equality/difference/sum and counter-congruence
-  /// propagation scheduled along domain-specific dependency graphs.
-  /// FixedPoint means that every supported exchange has stabilized, including
-  /// newly discovered variables and indirect numerical-domain changes. A
-  /// budget-limited result remains sound, but need not be fully reduced.
-  ReductionResult reduceWithStatus(
-      State s, std::size_t maxSteps = kDefaultReductionBudget) const;
-
-private:
   struct ReductionItem {
     enum Kind { Scalar, Cell, Summary } kind = Scalar;
     const llvm::Value *variable = nullptr;
@@ -378,6 +491,29 @@ private:
       return key < other.key;
     }
   };
+
+  enum class ReductionStatus { FixedPoint, Bottom, BudgetExhausted };
+  struct ReductionResult {
+    State state;
+    ReductionStatus status;
+    std::size_t steps;
+  };
+  static constexpr std::size_t kDefaultReductionBudget = 4096;
+
+  /// A work item exchanges one scalar, exact cell, or access-width summary,
+  /// plus inter-variable equality/difference/sum and counter-congruence
+  /// propagation scheduled along domain-specific dependency graphs.
+  /// FixedPoint means that every supported exchange has stabilized, including
+  /// newly discovered variables and indirect numerical-domain changes. A
+  /// budget-limited result remains sound, but need not be fully reduced.
+  /// When \p seeds is non-null, only the seeded items and their transitive
+  /// dependency closure are processed (used for incremental per-instruction
+  /// transfers).
+  ReductionResult reduceWithStatus(
+      State s, std::size_t maxSteps = kDefaultReductionBudget,
+      const std::vector<ReductionItem> *seeds = nullptr) const;
+
+private:
 
   static Congruence gaugeCongruence(
       const GaugeState &state, const GaugeValue &value,

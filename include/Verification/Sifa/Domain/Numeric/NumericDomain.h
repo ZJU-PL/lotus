@@ -2,7 +2,9 @@
 
 #include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
+#include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 
@@ -27,14 +29,27 @@ inline void forgetScalar(WrappedIntervalState &s, const llvm::Value *v) {
   s.set(v, WrappedInterval::top());
   s.forgetOriginRelations(v);
 }
+inline void forgetScalar(SplitWrappedIntervalState &s, const llvm::Value *v) {
+  s.set(v, SplitWrappedInterval::top());
+}
+inline void forgetScalar(KnownBitsState &s, const llvm::Value *v) {
+  s.set(v, KnownBitsValue::top());
+}
 inline OctagonState copyOctagonMetadata(OctagonState result,
-                                        const OctagonState &source) {
+                                        const OctagonState &source,
+                                        bool copyOverflow = true) {
   for (const auto &entry : source.memory())
     result.setMemory(entry.first, entry.second);
   result.regionMemory() = source.regionMemory();
   result.pointerRegionMemory() = source.pointerRegionMemory();
   result.pointers() = source.pointers();
   result.zeroInitRegions() = source.zeroInitRegions();
+  if (copyOverflow) {
+    for (const auto &entry : source.overflowIntervals()) {
+      if (!result.varToIndex().count(entry.first))
+        result.setOverflowInterval(entry.first, entry.second);
+    }
+  }
   return result;
 }
 inline void renameScalars(OctagonState &state,
@@ -43,6 +58,7 @@ inline void renameScalars(OctagonState &state,
     return;
   auto variables = state.varToIndex();
   auto matrix = state.closedMatrix();
+  auto overflow = state.overflowIntervals();
   for (const auto &entry : renaming) {
     if (!renaming.count(entry.second)) {
       auto target = variables.find(entry.second);
@@ -50,23 +66,36 @@ inline void renameScalars(OctagonState &state,
         matrix.relaxVarInPlace(target->second);
         variables.erase(target);
       }
+      overflow.erase(entry.second);
     }
     variables.erase(entry.first);
+    overflow.erase(entry.first);
   }
   for (const auto &entry : renaming) {
     auto source = state.varToIndex().find(entry.first);
-    if (source != state.varToIndex().end())
+    if (source != state.varToIndex().end()) {
       variables[entry.second] = source->second;
+      overflow.erase(entry.second);
+    } else if (auto ov = state.getOverflowInterval(entry.first)) {
+      overflow[entry.second] = *ov;
+    }
   }
   auto result = OctagonState(std::move(variables), state.regionToIndex(),
                              state.ptrOffsetToIndex(), state.allocSizeToIndex(),
                              std::move(matrix));
   result.compactUnconstrainedVars();
-  state = copyOctagonMetadata(std::move(result), state);
+  result = copyOctagonMetadata(std::move(result), state, false);
+  for (const auto &entry : overflow) {
+    if (!result.varToIndex().count(entry.first))
+      result.setOverflowInterval(entry.first, entry.second);
+  }
+  state = std::move(result);
 }
 inline void forgetScalar(OctagonState &state, const llvm::Value *v) {
   if (state.isBottom())
     return;
+  if (state.getOverflowInterval(v).has_value())
+    state.setOverflowInterval(v, Interval::top());
   auto variables = state.varToIndex();
   auto found = variables.find(v);
   if (found == variables.end())
@@ -92,6 +121,14 @@ inline GaugeValue scalarValue(const GaugeState &s, const llvm::Value *v) {
 inline WrappedInterval scalarValue(const WrappedIntervalState &s,
                                    const llvm::Value *v) {
   return WrappedIntervalDomain::queryWrapped(s, v);
+}
+inline SplitWrappedInterval scalarValue(const SplitWrappedIntervalState &s,
+                                        const llvm::Value *v) {
+  return SplitWrappedIntervalDomain::querySplitWrapped(s, v);
+}
+inline KnownBitsValue scalarValue(const KnownBitsState &s,
+                                  const llvm::Value *v) {
+  return KnownBitsDomain::queryKnownBits(s, v);
 }
 template <typename State>
 void renameScalars(State &state, const VariableRenaming &renaming) {
@@ -185,8 +222,11 @@ public:
   }
   /// Project an affine expression through the domain's interval view.
   /// Machine-width wrapping is handled by the same evaluator used by
-  /// assignment and backward assignment.
+  /// assignment and backward assignment; relational cancellation is preserved
+  /// for OctagonDomain and GaugeDomain when representable.
   Interval query(const State &state, const LinearExpression &expression) const {
+    if (domain_.isBottom(state))
+      return Interval::bottom();
     const auto bounds = evaluateLinearBounds(
         expression,
         [&](const llvm::Value *v) { return query(state, v); }, true);
@@ -195,7 +235,73 @@ public:
       if (term.first && term.first->getType()->isIntegerTy())
         width = std::max(width,
                          term.first->getType()->getIntegerBitWidth());
-    return bounds.wrapped(width);
+    Interval result = bounds.wrapped(width);
+    if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+      std::vector<std::pair<const llvm::Value *, int>> unitTerms;
+      bool allUnit = true;
+      for (const auto &term : expression.terms) {
+        if (term.second == 0)
+          continue;
+        if (term.second == 1)
+          unitTerms.emplace_back(term.first, 1);
+        else if (term.second == -1)
+          unitTerms.emplace_back(term.first, -1);
+        else {
+          allUnit = false;
+          break;
+        }
+      }
+      if (allUnit && unitTerms.size() == 2 && expression.constant.fitsInt64()) {
+        auto it0 = state.varToIndex().find(unitTerms[0].first);
+        auto it1 = state.varToIndex().find(unitTerms[1].first);
+        if (it0 != state.varToIndex().end() && it1 != state.varToIndex().end() &&
+            it0->second != it1->second) {
+          const auto &m = state.closedMatrix();
+          const std::size_t idx0 = it0->second;
+          const std::size_t idx1 = it1->second;
+          const int s0 = unitTerms[0].second;
+          const int s1 = unitTerms[1].second;
+          // Matrix entry get(src, dst) stores: sign(dst)*v_dst - sign(src)*v_src <= c
+          // where sign(2*k)=+1, sign(2*k+1)=-1.
+          // So s0*v0 + s1*v1 <= c corresponds to dst=(v0, s0), src=(v1, -s1).
+          const std::size_t dstPos = 2 * idx0 + (s0 > 0 ? 0 : 1);
+          const std::size_t srcPos = 2 * idx1 + (s1 > 0 ? 1 : 0);
+          const std::size_t dstNeg = 2 * idx0 + (s0 > 0 ? 1 : 0);
+          const std::size_t srcNeg = 2 * idx1 + (s1 > 0 ? 0 : 1);
+          LinearExpressionBounds octBounds;
+          if (auto hiEdge = m.get(srcPos, dstPos))
+            octBounds.upper = Integer(*hiEdge) + expression.constant;
+          if (auto loEdge = m.get(srcNeg, dstNeg))
+            octBounds.lower = -Integer(*loEdge) + expression.constant;
+          result = result.intersect(octBounds.wrapped(width));
+        }
+      }
+    } else if constexpr (std::is_same<Domain, GaugeDomain>::value) {
+      if (expression.constant.fitsInt64()) {
+        bool ok = true;
+        GaugeValue acc = GaugeValue::point(expression.constant.int64());
+        for (const auto &term : expression.terms) {
+          if (term.second == 0)
+            continue;
+          if (!term.second.fitsInt64()) {
+            ok = false;
+            break;
+          }
+          GaugeValue operand = llvm::isa<llvm::Constant>(term.first)
+                                   ? GaugeValue::fromInterval(query(state, term.first))
+                                   : state.get(term.first);
+          acc = acc.add(operand.scale(term.second.int64()));
+        }
+        if (ok) {
+          Interval gIv = acc.toInterval(state.counterBounds());
+          if (!gIv.isBottom() && gIv.lo && gIv.hi &&
+              IntervalDomain::intervalLeq(gIv, machine_integer::range(width))) {
+            result = result.intersect(gIv);
+          }
+        }
+      }
+    }
+    return result;
   }
   bool isBottom(const State &state) const { return domain_.isBottom(state); }
   bool leq(const State &lhs, const State &rhs) const {
@@ -216,6 +322,10 @@ public:
   }
   State narrow(const State &lhs, const State &rhs) const {
     return domain_.narrow(lhs, rhs);
+  }
+  State narrowWithThresholds(const State &lhs, const State &rhs,
+                             const std::vector<int64_t> &thresholds) const {
+    return domain_.narrowWithThresholds(lhs, rhs, thresholds);
   }
   State meet(const State &lhs, const State &rhs) const {
     return domain_.meet(lhs, rhs);
@@ -263,7 +373,8 @@ public:
     for (const auto &constraint : constraints)
       validateExpression(constraint.expression);
     if constexpr (std::is_same<Domain, OctagonDomain>::value ||
-                  std::is_same<Domain, CongruenceDomain>::value) {
+                  std::is_same<Domain, CongruenceDomain>::value ||
+                  std::is_same<Domain, GaugeDomain>::value) {
       Domain::addConstraints(state, constraints);
       return state;
     }

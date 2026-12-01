@@ -79,6 +79,13 @@ struct Interval {
                                const std::vector<int64_t> &thresholds) const;
   /// Descending narrowing: replaces unbounded/looser bounds with rhs bounds.
   Interval narrow(const Interval &rhs) const;
+  /// Classical terminating narrowing: only tightens infinite endpoints.
+  Interval narrowDescending(const Interval &rhs) const;
+  /// IKOS-style threshold narrowing against a sorted ascending vector of
+  /// integer thresholds: tightens infinite endpoints or endpoints matching a
+  /// threshold.
+  Interval narrowWithThresholds(const Interval &rhs,
+                                const std::vector<int64_t> &thresholds) const;
   Interval negate() const;
   Interval add(const Interval &rhs) const;
   Interval subtract(const Interval &rhs) const;

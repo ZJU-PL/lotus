@@ -123,6 +123,42 @@ Interval Interval::narrow(const Interval &rhs) const {
   return {nl, nh, false};
 }
 
+Interval Interval::narrowDescending(const Interval &rhs) const {
+  if (isBottom() || rhs.isBottom())
+    return bottom();
+  std::optional<int64_t> nl = lo ? lo : rhs.lo;
+  std::optional<int64_t> nh = hi ? hi : rhs.hi;
+  if (nl && nh && *nl > *nh)
+    return bottom();
+  return {nl, nh, false};
+}
+
+Interval Interval::narrowWithThresholds(
+    const Interval &rhs, const std::vector<int64_t> &thresholds) const {
+  if (isBottom() || rhs.isBottom())
+    return bottom();
+  if (thresholds.empty())
+    return narrowDescending(rhs);
+  auto hasThreshold = [&](int64_t v) {
+    return std::binary_search(thresholds.begin(), thresholds.end(), v);
+  };
+  std::optional<int64_t> nl = lo;
+  if (!lo) {
+    nl = rhs.lo;
+  } else if (rhs.lo && *rhs.lo > *lo && hasThreshold(*lo)) {
+    nl = rhs.lo;
+  }
+  std::optional<int64_t> nh = hi;
+  if (!hi) {
+    nh = rhs.hi;
+  } else if (rhs.hi && *rhs.hi < *hi && hasThreshold(*hi)) {
+    nh = rhs.hi;
+  }
+  if (nl && nh && *nl > *nh)
+    return bottom();
+  return {nl, nh, false};
+}
+
 Interval Interval::negate() const {
   if (isBottom())
     return bottom();
@@ -246,9 +282,18 @@ SatisfyingInputs Interval::satisfyDistinct(const Interval &rhs) const {
 }
 
 SatisfyingInputs Interval::satisfyLessOrEqual(const Interval &rhs) const {
-  return SatisfyingInputs(
-      {lo, hi && rhs.hi ? std::min(*hi, *rhs.hi) : hi},
-      {rhs.lo && lo ? std::max(*rhs.lo, *lo) : rhs.lo, rhs.hi});
+  if (isBottom() || rhs.isBottom())
+    return SatisfyingInputs(bottom(), bottom());
+  std::optional<int64_t> newLhsHi =
+      rhs.hi ? (hi ? std::optional<int64_t>(std::min(*hi, *rhs.hi)) : rhs.hi)
+             : hi;
+  std::optional<int64_t> newRhsLo =
+      lo ? (rhs.lo ? std::optional<int64_t>(std::max(*lo, *rhs.lo)) : lo)
+         : rhs.lo;
+  if ((lo && newLhsHi && *lo > *newLhsHi) ||
+      (newRhsLo && rhs.hi && *newRhsLo > *rhs.hi))
+    return SatisfyingInputs(bottom(), bottom());
+  return SatisfyingInputs({lo, newLhsHi, false}, {newRhsLo, rhs.hi, false});
 }
 
 SatisfyingInputs Interval::satisfyGreaterOrEqual(const Interval &rhs) const {

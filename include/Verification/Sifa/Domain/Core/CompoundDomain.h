@@ -30,6 +30,9 @@ public:
   bool isBottom(const State &s) const override {
     return d1_.isBottom(s.first) || d2_.isBottom(s.second);
   }
+  bool isTop(const State &s) const override {
+    return d1_.isTop(s.first) && d2_.isTop(s.second);
+  }
 
   bool leq(const State &a, const State &b) const override {
     if (isBottom(a))
@@ -46,18 +49,36 @@ public:
     return {d1_.join(a.first, b.first), d2_.join(a.second, b.second)};
   }
   State widen(const State &prev, const State &next) const override {
+    if (isBottom(prev))
+      return next;
+    if (isBottom(next))
+      return prev;
     return {d1_.widen(prev.first, next.first),
             d2_.widen(prev.second, next.second)};
   }
   State
   widenWithThresholds(const State &prev, const State &next,
                       const std::vector<int64_t> &thresholds) const override {
+    if (isBottom(prev))
+      return next;
+    if (isBottom(next))
+      return prev;
     return {d1_.widenWithThresholds(prev.first, next.first, thresholds),
             d2_.widenWithThresholds(prev.second, next.second, thresholds)};
   }
   State narrow(const State &prev, const State &next) const override {
+    if (isBottom(prev) || isBottom(next))
+      return bottom();
     return {d1_.narrow(prev.first, next.first),
             d2_.narrow(prev.second, next.second)};
+  }
+  State
+  narrowWithThresholds(const State &prev, const State &next,
+                       const std::vector<int64_t> &thresholds) const override {
+    if (isBottom(prev) || isBottom(next))
+      return bottom();
+    return {d1_.narrowWithThresholds(prev.first, next.first, thresholds),
+            d2_.narrowWithThresholds(prev.second, next.second, thresholds)};
   }
   bool supportsNarrowing() const override {
     return d1_.supportsNarrowing() || d2_.supportsNarrowing();
@@ -79,6 +100,8 @@ public:
   }
 
   State alpha(const State &s) const override {
+    if (isBottom(s))
+      return bottom();
     return {d1_.alpha(s.first), d2_.alpha(s.second)};
   }
   bool isEqBottom(const State &s) const override {
@@ -86,22 +109,32 @@ public:
   }
 
   State post(const Label &t, const State &in) const override {
+    if (isBottom(in))
+      return bottom();
     return {d1_.post(t, in.first), d2_.post(t, in.second)};
   }
   State postCall(const Label &t, const State &callerState) const override {
+    if (isBottom(callerState))
+      return bottom();
     return {d1_.postCall(t, callerState.first),
             d2_.postCall(t, callerState.second)};
   }
   State postCall(const State &callerState) const override {
+    if (isBottom(callerState))
+      return bottom();
     return {d1_.postCall(callerState.first), d2_.postCall(callerState.second)};
   }
   State postReturn(const Label &t, const State &callerState,
                    const State &calleeSummary) const override {
+    if (isBottom(callerState) || isBottom(calleeSummary))
+      return bottom();
     return {d1_.postReturn(t, callerState.first, calleeSummary.first),
             d2_.postReturn(t, callerState.second, calleeSummary.second)};
   }
   State postReturn(const State &callerState,
                    const State &calleeSummary) const override {
+    if (isBottom(callerState) || isBottom(calleeSummary))
+      return bottom();
     return {d1_.postReturn(callerState.first, calleeSummary.first),
             d2_.postReturn(callerState.second, calleeSummary.second)};
   }

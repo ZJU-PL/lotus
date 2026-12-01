@@ -18,6 +18,7 @@
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 #include "Verification/Sifa/Domain/Primitives/IntervalValue.h"
+#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
@@ -90,6 +91,8 @@ struct GaugeBound {
   GaugeBound remapCounters(const GaugeCounterMap &mapping) const;
   GaugeBound widen(const GaugeBound &next,
                    const std::vector<int64_t> &thresholds = {}) const;
+  /// Coefficient-wise partial order over non-negative counters (Venet 2012).
+  bool leq(const GaugeBound &rhs) const;
 
   bool operator==(const GaugeBound &o) const {
     return finite == o.finite && isLower == o.isLower &&
@@ -135,14 +138,22 @@ struct GaugeValue {
                   const std::map<uintptr_t, Interval> &bBounds) const;
   GaugeValue add(const GaugeValue &rhs) const;
   GaugeValue sub(const GaugeValue &rhs) const;
+  GaugeValue negate() const { return scale(-1); }
   GaugeValue scale(int64_t k) const;
+  /// Multiplication by an interval (IKOS Gauge * Interval).
+  GaugeValue multiply(const Interval &iv) const;
   /// Exact affine division when every finite coefficient is divisible by k.
   /// Returns nullopt when truncation would destroy the gauge form.
   std::optional<GaugeValue> divideExact(int64_t k) const;
+  /// Coalesce (eliminate) counter \p cid using its interval bound \p bound.
+  GaugeValue coalesceCounter(uintptr_t cid, const Interval &bound) const;
   GaugeValue shiftCounter(uintptr_t cid, int64_t delta) const;
   GaugeValue remapCounters(const GaugeCounterMap &mapping) const;
   GaugeValue widen(const GaugeValue &next,
                    const std::vector<int64_t> &thresholds = {}) const;
+  GaugeValue
+  narrowWithThresholds(const GaugeValue &next,
+                       const std::vector<int64_t> &thresholds) const;
 
   bool operator==(const GaugeValue &o) const {
     if (isBottom_ || o.isBottom_)
@@ -198,7 +209,17 @@ public:
   explicit GaugeState(bool isBot) : isBottom_(isBot) {}
 
   bool isBottom() const { return isBottom_; }
-  void setBottom(bool b) { isBottom_ = b; }
+  void setBottom(bool b) {
+    isBottom_ = b;
+    if (b) {
+      values_.clear();
+      counterBounds_.clear();
+      regionMemory_.clear();
+      pointers_.clear();
+      pointerRegionMemory_.clear();
+      zeroInitRegions_.clear();
+    }
+  }
 
   GaugeValue get(const llvm::Value *v) const {
     if (isBottom_)
@@ -210,8 +231,7 @@ public:
     if (!v || isBottom_)
       return;
     if (gv.isBottom()) {
-      isBottom_ = true;
-      values_.clear();
+      setBottom(true);
       return;
     }
     if (gv.isTop())
@@ -228,15 +248,19 @@ public:
     return counterBounds_;
   }
   Interval getCounterBound(uintptr_t cid) const {
+    if (isBottom_)
+      return Interval::bottom();
     auto it = counterBounds_.find(cid);
     return (it == counterBounds_.end())
                ? Interval{int64_t{0}, std::nullopt, false}
                : it->second;
   }
   void setCounterBound(uintptr_t cid, Interval iv) {
+    if (isBottom_)
+      return;
     iv = iv.intersect(Interval{0, std::nullopt, false});
     if (iv.isBottom()) {
-      isBottom_ = true;
+      setBottom(true);
       return;
     }
     if (!iv.lo || *iv.lo < 0)
@@ -257,6 +281,12 @@ public:
     return it->second;
   }
   void setPointer(const llvm::Value *v, PointerAbstractValue p) {
+    if (!v || isBottom_)
+      return;
+    if (p.isBottom()) {
+      setBottom(true);
+      return;
+    }
     if (p.isTop())
       pointers_.erase(v);
     else
@@ -278,8 +308,11 @@ public:
   }
 
   bool operator==(const GaugeState &o) const {
-    return isBottom_ == o.isBottom_ && values_ == o.values_ &&
-           counterBounds_ == o.counterBounds_ &&
+    if (isBottom_ != o.isBottom_)
+      return false;
+    if (isBottom_)
+      return true;
+    return values_ == o.values_ && counterBounds_ == o.counterBounds_ &&
            regionMemory_ == o.regionMemory_ && pointers_ == o.pointers_ &&
            pointerRegionMemory_ == o.pointerRegionMemory_ &&
            zeroInitRegions_ == o.zeroInitRegions_;
@@ -315,6 +348,12 @@ public:
               const HeapRegionOracle *oracle = nullptr)
       : blockTransferPolicy_(policy), aliasAnalysis_(aa), oracle_(oracle) {}
 
+  void setBlockTransferPolicy(const BlockTransferPolicy *policy) {
+    blockTransferPolicy_ = policy;
+  }
+  const BlockTransferPolicy *getBlockTransferPolicy() const {
+    return blockTransferPolicy_;
+  }
   void setAliasAnalysis(lotus::AliasAnalysisWrapper *aa) {
     aliasAnalysis_ = aa;
     ownedOracle_.reset();
@@ -339,6 +378,9 @@ public:
   }
   bool supportsMeet() const override { return true; }
   State narrow(const State &previous, const State &next) const override;
+  State narrowWithThresholds(
+      const State &previous, const State &next,
+      const std::vector<int64_t> &thresholds) const override;
   bool supportsNarrowing() const override { return true; }
   bool prefersImmediateInterpolationWidening() const override { return true; }
 
@@ -373,6 +415,10 @@ public:
                                 const Interval &iv);
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
+  /// Evaluate each linear constraint symbolically through gauges to tighten
+  /// counter bounds and variable intervals.
+  static void addConstraints(State &state,
+                             const std::vector<LinearConstraint> &constraints);
   static Interval queryInterval(const State &state, const llvm::Value *v);
   static PointerAbstractValue
   queryPointer(const State &state, const llvm::Value *v,

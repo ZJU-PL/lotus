@@ -964,6 +964,20 @@ OctagonMatrix OctagonMatrix::fusedWiden(
   };
   std::vector<SurvivingEdge> surviving;
 
+  auto recordEdge = [&](std::size_t localI, std::size_t localJ, int64_t val) {
+    surviving.push_back({localI, localJ, val});
+    const std::size_t u = localI / 2;
+    const std::size_t v = localJ / 2;
+    if (localI == localJ) {
+      if (val < 0)
+        keep[u] = 1;
+    } else {
+      keep[u] = 1;
+      keep[v] = 1;
+    }
+  };
+
+  // Pass 1: Explicit edges in lhs.
   for (std::size_t u = 0; u < M; ++u) {
     const std::size_t i1 = sharedPairs[u].first;
     const std::size_t i2 = sharedPairs[u].second;
@@ -981,15 +995,115 @@ OctagonMatrix OctagonMatrix::fusedWiden(
         auto rVal = rhsClosed.get(r2, 2 * sharedPairs[v].second + sv);
         if (!rVal || *rVal > e.val)
           continue;
-        surviving.push_back({2 * u + su, localJ, e.val});
-        if (v == u && sv == su) {
-          if (e.val < 0)
-            keep[u] = 1;
-        } else {
-          keep[u] = 1;
-          keep[v] = 1;
+        recordEdge(2 * u + su, localJ, e.val);
+      }
+    }
+  }
+
+  // Pass 2 & 3: When lhs is closed with implicit cross-component unary
+  // strengthening (e.g. loop entry x = 0, y = 0), recover surviving implicit
+  // binary bounds against rhsClosed. Because the returned matrix always has
+  // implicitUnaryStrengthened_ == false, subsequent widening iterations only
+  // widen explicit edges and strictly drop any growing bound, guaranteeing
+  // termination.
+  if (lhs.implicitUnaryStrengthened_) {
+    std::vector<std::size_t> rhsNodeToLocal(rhsClosed.dim_, kNone);
+    for (std::size_t u = 0; u < M; ++u) {
+      const std::size_t i2 = sharedPairs[u].second;
+      if (2 * i2 + 1 < rhsClosed.dim_) {
+        rhsNodeToLocal[2 * i2] = 2 * u;
+        rhsNodeToLocal[2 * i2 + 1] = 2 * u + 1;
+      }
+    }
+    for (std::size_t u = 0; u < M; ++u) {
+      const std::size_t i1 = sharedPairs[u].first;
+      const std::size_t i2 = sharedPairs[u].second;
+      for (int su = 0; su < 2; ++su) {
+        const std::size_t r1 = 2 * i1 + su;
+        const std::size_t r2 = 2 * i2 + su;
+        if (r1 >= lhs.dim_ || r2 >= rhsClosed.dim_ || !lhs.unaryFinite_[r1])
+          continue;
+        for (const Entry &e : rhsClosed.rows_[r2]) {
+          const std::size_t localJ = rhsNodeToLocal[e.col];
+          if (localJ == kNone)
+            continue;
+          const std::size_t v = localJ / 2;
+          if (v == u)
+            continue;
+          const int sv = static_cast<int>(localJ & 1);
+          const std::size_t c1 = 2 * sharedPairs[v].first + sv;
+          if (c1 >= lhs.dim_ || !lhs.unaryFinite_[c1 ^ 1])
+            continue;
+          if (lhs.getExplicit(r1, c1).has_value())
+            continue;
+          auto implicitLhs = lhs.get(r1, c1);
+          if (!implicitLhs)
+            continue;
+          auto rVal = rhsClosed.get(r2, e.col);
+          if (!rVal || *rVal > *implicitLhs)
+            continue;
+          recordEdge(2 * u + su, localJ, *implicitLhs);
         }
       }
+    }
+
+    // Anti-correlated cross-component unary pairs when rhsClosed also uses
+    // implicit unary strengthening (e.g. x=0,y=0 widened against x=1,y=1).
+    if (rhsClosed.implicitUnaryStrengthened_) {
+      std::vector<std::size_t> incNodes, decNodes;
+      for (std::size_t u = 0; u < M; ++u) {
+        const std::size_t i1 = sharedPairs[u].first;
+        const std::size_t i2 = sharedPairs[u].second;
+        for (int su = 0; su < 2; ++su) {
+          const std::size_t n1 = 2 * i1 + su;
+          const std::size_t n2 = 2 * i2 + su;
+          if (n1 >= lhs.dim_ || n2 >= rhsClosed.dim_ || !lhs.unaryFinite_[n1] ||
+              !rhsClosed.unaryFinite_[n2])
+            continue;
+          const int64_t h1 = floorHalf64(lhs.unaryVal_[n1]);
+          const int64_t h2 = floorHalf64(rhsClosed.unaryVal_[n2]);
+          if (h1 < h2)
+            incNodes.push_back(2 * u + su);
+          else if (h1 > h2)
+            decNodes.push_back(2 * u + su);
+        }
+      }
+      auto addAntiCorrelated = [&](const std::vector<std::size_t> &left,
+                                   const std::vector<std::size_t> &right) {
+        for (std::size_t rowLocal : left) {
+          const std::size_t u = rowLocal / 2;
+          const int su = static_cast<int>(rowLocal & 1);
+          const std::size_t r1 = 2 * sharedPairs[u].first + su;
+          const std::size_t r2 = 2 * sharedPairs[u].second + su;
+          const int64_t h1i = floorHalf64(lhs.unaryVal_[r1]);
+          const int64_t h2i = floorHalf64(rhsClosed.unaryVal_[r2]);
+          for (std::size_t colDualLocal : right) {
+            const std::size_t colLocal = colDualLocal ^ 1;
+            const std::size_t v = colLocal / 2;
+            if (v == u)
+              continue;
+            const int sv = static_cast<int>(colLocal & 1);
+            const std::size_t c1 = 2 * sharedPairs[v].first + sv;
+            const std::size_t c2 = 2 * sharedPairs[v].second + sv;
+            if (lhs.getExplicit(r1, c1).has_value() ||
+                rhsClosed.getExplicit(r2, c2).has_value())
+              continue;
+            const int64_t h1j = floorHalf64(lhs.unaryVal_[c1 ^ 1]);
+            const int64_t h2j = floorHalf64(rhsClosed.unaryVal_[c2 ^ 1]);
+            const __int128 s1 = static_cast<__int128>(h1i) + h1j;
+            const __int128 s2 = static_cast<__int128>(h2i) + h2j;
+            if (s2 <= s1 && s1 <= std::numeric_limits<int64_t>::max()) {
+              const int64_t clamped =
+                  s1 < std::numeric_limits<int64_t>::min()
+                      ? std::numeric_limits<int64_t>::min()
+                      : static_cast<int64_t>(s1);
+              recordEdge(rowLocal, colLocal, clamped);
+            }
+          }
+        }
+      };
+      addAntiCorrelated(incNodes, decNodes);
+      addAntiCorrelated(decNodes, incNodes);
     }
   }
 
@@ -1010,8 +1124,8 @@ OctagonMatrix OctagonMatrix::fusedWiden(
     const std::size_t a = localToOut[edge.localI / 2];
     const std::size_t b = localToOut[edge.localJ / 2];
     if (a != kNone && b != kNone) {
-      out.setExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
-                      edge.val);
+      out.setMinExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
+                         edge.val);
     }
   }
   return out;
@@ -1037,6 +1151,58 @@ OctagonMatrix OctagonMatrix::fusedWidenWithThresholds(
     return q;
   };
 
+  auto widenBound = [&](std::size_t u, int su, std::size_t v, int sv,
+                        int64_t lVal, int64_t rVal, int64_t &outVal) -> bool {
+    if (rVal <= lVal) {
+      outVal = lVal;
+      return true;
+    }
+    if (u == v && su != sv) {
+      if (su == 1 && sv == 0) {
+        const int64_t needed =
+            (rVal >= 0) ? (rVal / 2 + rVal % 2) : (rVal / 2);
+        auto it =
+            std::lower_bound(thresholds.begin(), thresholds.end(), needed);
+        if (it != thresholds.end()) {
+          int64_t twoT;
+          if (!__builtin_mul_overflow(*it, int64_t{2}, &twoT) &&
+              twoT >= rVal) {
+            outVal = twoT;
+            return true;
+          }
+        }
+      } else {
+        int64_t negR;
+        if (!__builtin_sub_overflow(int64_t{0}, rVal, &negR)) {
+          const int64_t maxT = floorDiv2(negR);
+          auto it =
+              std::upper_bound(thresholds.begin(), thresholds.end(), maxT);
+          if (it != thresholds.begin()) {
+            const int64_t T = *std::prev(it);
+            int64_t twoT, negTwoT;
+            if (!__builtin_mul_overflow(T, int64_t{2}, &twoT) &&
+                !__builtin_sub_overflow(int64_t{0}, twoT, &negTwoT) &&
+                negTwoT >= rVal) {
+              outVal = negTwoT;
+              return true;
+            }
+          }
+        }
+      }
+      return false;
+    }
+    if (u != v) {
+      // Binary relational threshold snapping: snap ±v_u ± v_v <= rVal to the
+      // smallest threshold T >= rVal (strictly > lVal, finite chain).
+      auto it = std::lower_bound(thresholds.begin(), thresholds.end(), rVal);
+      if (it != thresholds.end()) {
+        outVal = *it;
+        return true;
+      }
+    }
+    return false;
+  };
+
   const std::size_t kNone = std::numeric_limits<std::size_t>::max();
   std::vector<std::size_t> lhsNodeToLocal(lhs.dim_, kNone);
   for (std::size_t u = 0; u < M; ++u) {
@@ -1055,6 +1221,20 @@ OctagonMatrix OctagonMatrix::fusedWidenWithThresholds(
   };
   std::vector<SurvivingEdge> surviving;
 
+  auto recordEdge = [&](std::size_t localI, std::size_t localJ, int64_t val) {
+    surviving.push_back({localI, localJ, val});
+    const std::size_t u = localI / 2;
+    const std::size_t v = localJ / 2;
+    if (localI == localJ) {
+      if (val < 0)
+        keep[u] = 1;
+    } else {
+      keep[u] = 1;
+      keep[v] = 1;
+    }
+  };
+
+  // Pass 1: Explicit edges in lhs.
   for (std::size_t u = 0; u < M; ++u) {
     const std::size_t i1 = sharedPairs[u].first;
     const std::size_t i2 = sharedPairs[u].second;
@@ -1072,57 +1252,114 @@ OctagonMatrix OctagonMatrix::fusedWidenWithThresholds(
         auto rValOpt = rhsClosed.get(r2, 2 * sharedPairs[v].second + sv);
         if (!rValOpt)
           continue;
-        const int64_t lVal = e.val;
-        const int64_t rVal = *rValOpt;
         int64_t outVal = 0;
-        bool ok = false;
-        if (rVal <= lVal) {
-          outVal = lVal;
-          ok = true;
-        } else if (u == v && su != sv) {
-          if (su == 1 && sv == 0) {
-            const int64_t needed =
-                (rVal >= 0) ? (rVal / 2 + rVal % 2) : (rVal / 2);
-            auto it =
-                std::lower_bound(thresholds.begin(), thresholds.end(), needed);
-            if (it != thresholds.end()) {
-              int64_t twoT;
-              if (!__builtin_mul_overflow(*it, int64_t{2}, &twoT) &&
-                  twoT >= rVal) {
-                outVal = twoT;
-                ok = true;
-              }
-            }
-          } else {
-            int64_t negR;
-            if (!__builtin_sub_overflow(int64_t{0}, rVal, &negR)) {
-              const int64_t maxT = floorDiv2(negR);
-              auto it = std::upper_bound(thresholds.begin(), thresholds.end(),
-                                         maxT);
-              if (it != thresholds.begin()) {
-                const int64_t T = *std::prev(it);
-                int64_t twoT, negTwoT;
-                if (!__builtin_mul_overflow(T, int64_t{2}, &twoT) &&
-                    !__builtin_sub_overflow(int64_t{0}, twoT, &negTwoT) &&
-                    negTwoT >= rVal) {
-                  outVal = negTwoT;
-                  ok = true;
-                }
-              }
+        if (!widenBound(u, su, v, sv, e.val, *rValOpt, outVal))
+          continue;
+        recordEdge(2 * u + su, localJ, outVal);
+      }
+    }
+  }
+
+  // Pass 2 & 3: Implicit cross-component unary bounds when lhs is closed.
+  if (lhs.implicitUnaryStrengthened_) {
+    std::vector<std::size_t> rhsNodeToLocal(rhsClosed.dim_, kNone);
+    for (std::size_t u = 0; u < M; ++u) {
+      const std::size_t i2 = sharedPairs[u].second;
+      if (2 * i2 + 1 < rhsClosed.dim_) {
+        rhsNodeToLocal[2 * i2] = 2 * u;
+        rhsNodeToLocal[2 * i2 + 1] = 2 * u + 1;
+      }
+    }
+    for (std::size_t u = 0; u < M; ++u) {
+      const std::size_t i1 = sharedPairs[u].first;
+      const std::size_t i2 = sharedPairs[u].second;
+      for (int su = 0; su < 2; ++su) {
+        const std::size_t r1 = 2 * i1 + su;
+        const std::size_t r2 = 2 * i2 + su;
+        if (r1 >= lhs.dim_ || r2 >= rhsClosed.dim_ || !lhs.unaryFinite_[r1])
+          continue;
+        for (const Entry &e : rhsClosed.rows_[r2]) {
+          const std::size_t localJ = rhsNodeToLocal[e.col];
+          if (localJ == kNone)
+            continue;
+          const std::size_t v = localJ / 2;
+          if (v == u)
+            continue;
+          const int sv = static_cast<int>(localJ & 1);
+          const std::size_t c1 = 2 * sharedPairs[v].first + sv;
+          if (c1 >= lhs.dim_ || !lhs.unaryFinite_[c1 ^ 1])
+            continue;
+          if (lhs.getExplicit(r1, c1).has_value())
+            continue;
+          auto implicitLhs = lhs.get(r1, c1);
+          if (!implicitLhs)
+            continue;
+          auto rValOpt = rhsClosed.get(r2, e.col);
+          if (!rValOpt)
+            continue;
+          int64_t outVal = 0;
+          if (!widenBound(u, su, v, sv, *implicitLhs, *rValOpt, outVal))
+            continue;
+          recordEdge(2 * u + su, localJ, outVal);
+        }
+      }
+    }
+
+    if (rhsClosed.implicitUnaryStrengthened_) {
+      std::vector<std::size_t> incNodes, decNodes;
+      for (std::size_t u = 0; u < M; ++u) {
+        const std::size_t i1 = sharedPairs[u].first;
+        const std::size_t i2 = sharedPairs[u].second;
+        for (int su = 0; su < 2; ++su) {
+          const std::size_t n1 = 2 * i1 + su;
+          const std::size_t n2 = 2 * i2 + su;
+          if (n1 >= lhs.dim_ || n2 >= rhsClosed.dim_ || !lhs.unaryFinite_[n1] ||
+              !rhsClosed.unaryFinite_[n2])
+            continue;
+          const int64_t h1 = floorHalf64(lhs.unaryVal_[n1]);
+          const int64_t h2 = floorHalf64(rhsClosed.unaryVal_[n2]);
+          if (h1 < h2)
+            incNodes.push_back(2 * u + su);
+          else if (h1 > h2)
+            decNodes.push_back(2 * u + su);
+        }
+      }
+      auto addAntiCorrelated = [&](const std::vector<std::size_t> &left,
+                                   const std::vector<std::size_t> &right) {
+        for (std::size_t rowLocal : left) {
+          const std::size_t u = rowLocal / 2;
+          const int su = static_cast<int>(rowLocal & 1);
+          const std::size_t r1 = 2 * sharedPairs[u].first + su;
+          const std::size_t r2 = 2 * sharedPairs[u].second + su;
+          const int64_t h1i = floorHalf64(lhs.unaryVal_[r1]);
+          const int64_t h2i = floorHalf64(rhsClosed.unaryVal_[r2]);
+          for (std::size_t colDualLocal : right) {
+            const std::size_t colLocal = colDualLocal ^ 1;
+            const std::size_t v = colLocal / 2;
+            if (v == u)
+              continue;
+            const int sv = static_cast<int>(colLocal & 1);
+            const std::size_t c1 = 2 * sharedPairs[v].first + sv;
+            const std::size_t c2 = 2 * sharedPairs[v].second + sv;
+            if (lhs.getExplicit(r1, c1).has_value() ||
+                rhsClosed.getExplicit(r2, c2).has_value())
+              continue;
+            const int64_t h1j = floorHalf64(lhs.unaryVal_[c1 ^ 1]);
+            const int64_t h2j = floorHalf64(rhsClosed.unaryVal_[c2 ^ 1]);
+            const __int128 s1 = static_cast<__int128>(h1i) + h1j;
+            const __int128 s2 = static_cast<__int128>(h2i) + h2j;
+            if (s2 <= s1 && s1 <= std::numeric_limits<int64_t>::max()) {
+              const int64_t clamped =
+                  s1 < std::numeric_limits<int64_t>::min()
+                      ? std::numeric_limits<int64_t>::min()
+                      : static_cast<int64_t>(s1);
+              recordEdge(rowLocal, colLocal, clamped);
             }
           }
         }
-        if (!ok)
-          continue;
-        surviving.push_back({2 * u + su, localJ, outVal});
-        if (v == u && sv == su) {
-          if (outVal < 0)
-            keep[u] = 1;
-        } else {
-          keep[u] = 1;
-          keep[v] = 1;
-        }
-      }
+      };
+      addAntiCorrelated(incNodes, decNodes);
+      addAntiCorrelated(decNodes, incNodes);
     }
   }
 
@@ -1143,8 +1380,8 @@ OctagonMatrix OctagonMatrix::fusedWidenWithThresholds(
     const std::size_t a = localToOut[edge.localI / 2];
     const std::size_t b = localToOut[edge.localJ / 2];
     if (a != kNone && b != kNone) {
-      out.setExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
-                      edge.val);
+      out.setMinExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
+                         edge.val);
     }
   }
   return out;
@@ -1233,6 +1470,157 @@ OctagonMatrix OctagonMatrix::fusedNarrow(
   };
   copyMinFrom(aClosed, aNodeToLocal);
   copyMinFrom(bClosed, bNodeToLocal);
+  return out;
+}
+
+OctagonMatrix OctagonMatrix::fusedNarrowWithThresholds(
+    const OctagonMatrix &aClosed, const OctagonMatrix &bClosed,
+    const std::vector<std::pair<std::size_t, std::size_t>> &unionPairs,
+    std::vector<std::size_t> &keptPositions,
+    const std::vector<int64_t> &thresholds) {
+  keptPositions.clear();
+  const std::size_t M = unionPairs.size();
+  if (M == 0)
+    return OctagonMatrix(0);
+  constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+
+  std::vector<std::size_t> aNodeToLocal(aClosed.dim_, kNone);
+  std::vector<std::size_t> bNodeToLocal(bClosed.dim_, kNone);
+  for (std::size_t u = 0; u < M; ++u) {
+    if (unionPairs[u].first != kNone &&
+        2 * unionPairs[u].first + 1 < aClosed.dim_) {
+      aNodeToLocal[2 * unionPairs[u].first] = 2 * u;
+      aNodeToLocal[2 * unionPairs[u].first + 1] = 2 * u + 1;
+    }
+    if (unionPairs[u].second != kNone &&
+        2 * unionPairs[u].second + 1 < bClosed.dim_) {
+      bNodeToLocal[2 * unionPairs[u].second] = 2 * u;
+      bNodeToLocal[2 * unionPairs[u].second + 1] = 2 * u + 1;
+    }
+  }
+
+  auto matchesThreshold = [&](std::size_t u, int su, std::size_t v, int sv,
+                              int64_t val) -> bool {
+    if (thresholds.empty())
+      return false;
+    if (u == v && su == sv)
+      return false;
+    if (u == v && su != sv) {
+      if ((val & 1) != 0)
+        return false;
+      if (su == 1 && sv == 0) {
+        return std::binary_search(thresholds.begin(), thresholds.end(),
+                                  val / 2);
+      }
+      int64_t half = val / 2;
+      int64_t t;
+      if (__builtin_sub_overflow(int64_t{0}, half, &t))
+        return false;
+      return std::binary_search(thresholds.begin(), thresholds.end(), t);
+    }
+    return std::binary_search(thresholds.begin(), thresholds.end(), val);
+  };
+
+  std::vector<std::uint8_t> keep(M, 0);
+  struct NarrowEdge {
+    std::size_t localI;
+    std::size_t localJ;
+    int64_t val;
+  };
+  std::vector<NarrowEdge> edges;
+
+  auto recordEdge = [&](std::size_t localI, std::size_t localJ, int64_t val) {
+    edges.push_back({localI, localJ, val});
+    const std::size_t u = localI / 2;
+    const std::size_t v = localJ / 2;
+    if (localI == localJ) {
+      if (val < 0)
+        keep[u] = 1;
+    } else {
+      keep[u] = 1;
+      keep[v] = 1;
+    }
+  };
+
+  // Pass 1: Explicit entries in aClosed; tighten if matching a threshold.
+  for (std::size_t i = 0; i < aClosed.dim_; ++i) {
+    const std::size_t li = aNodeToLocal[i];
+    if (li == kNone)
+      continue;
+    const std::size_t u = li / 2;
+    const int su = static_cast<int>(li & 1);
+    const std::size_t bIdxU = unionPairs[u].second;
+    for (const Entry &e : aClosed.rows_[i]) {
+      const std::size_t lj = aNodeToLocal[e.col];
+      if (lj == kNone)
+        continue;
+      const std::size_t v = lj / 2;
+      const int sv = static_cast<int>(lj & 1);
+      const std::size_t bIdxV = unionPairs[v].second;
+      int64_t outVal = e.val;
+      if (bIdxU != kNone && bIdxV != kNone) {
+        auto bVal = bClosed.get(2 * bIdxU + su, 2 * bIdxV + sv);
+        if (bVal && *bVal < e.val && matchesThreshold(u, su, v, sv, e.val))
+          outVal = *bVal;
+      }
+      recordEdge(li, lj, outVal);
+    }
+  }
+
+  // Pass 2: Explicit entries in bClosed where aClosed is +inf or matches a
+  // threshold via implicit unary strengthening.
+  for (std::size_t i = 0; i < bClosed.dim_; ++i) {
+    const std::size_t li = bNodeToLocal[i];
+    if (li == kNone)
+      continue;
+    const std::size_t u = li / 2;
+    const int su = static_cast<int>(li & 1);
+    const std::size_t aIdxU = unionPairs[u].first;
+    for (const Entry &e : bClosed.rows_[i]) {
+      const std::size_t lj = bNodeToLocal[e.col];
+      if (lj == kNone)
+        continue;
+      const std::size_t v = lj / 2;
+      const int sv = static_cast<int>(lj & 1);
+      const std::size_t aIdxV = unionPairs[v].first;
+      if (aIdxU != kNone && aIdxV != kNone) {
+        const std::size_t rA = 2 * aIdxU + su;
+        const std::size_t cA = 2 * aIdxV + sv;
+        if (aClosed.getExplicit(rA, cA).has_value())
+          continue;
+        auto aVal = aClosed.get(rA, cA);
+        if (!aVal) {
+          recordEdge(li, lj, e.val);
+        } else if (e.val < *aVal && matchesThreshold(u, su, v, sv, *aVal)) {
+          recordEdge(li, lj, e.val);
+        }
+      } else {
+        recordEdge(li, lj, e.val);
+      }
+    }
+  }
+
+  for (std::size_t u = 0; u < M; ++u) {
+    if (keep[u])
+      keptPositions.push_back(u);
+  }
+  const std::size_t K = keptPositions.size();
+  if (K == 0)
+    return OctagonMatrix(0);
+
+  std::vector<std::size_t> localToOut(M, kNone);
+  for (std::size_t a = 0; a < K; ++a)
+    localToOut[keptPositions[a]] = a;
+
+  OctagonMatrix out(K);
+  for (const auto &edge : edges) {
+    const std::size_t a = localToOut[edge.localI / 2];
+    const std::size_t b = localToOut[edge.localJ / 2];
+    if (a != kNone && b != kNone) {
+      out.setMinExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
+                         edge.val);
+    }
+  }
   return out;
 }
 

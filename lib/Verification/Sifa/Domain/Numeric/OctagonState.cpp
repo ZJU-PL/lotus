@@ -14,10 +14,78 @@
 namespace lotus {
 namespace sifa {
 
+namespace {
+
+int64_t floorHalf64State(int64_t x) {
+  return x / 2 - ((x < 0 && x % 2 != 0) ? 1 : 0);
+}
+
+__int128 floorHalf128State(__int128 x) {
+  return x / 2 - ((x < 0 && x % 2 != 0) ? 1 : 0);
+}
+
+std::optional<int64_t> outwardBoundState(__int128 bound) {
+  if (bound > std::numeric_limits<int64_t>::max())
+    return std::nullopt;
+  return bound < std::numeric_limits<int64_t>::min()
+             ? std::numeric_limits<int64_t>::min()
+             : static_cast<int64_t>(bound);
+}
+
+Interval intervalFromMatrixVar(const OctagonMatrix &m, std::size_t idx) {
+  std::optional<int64_t> lo, hi;
+  if (auto l = m.get(2 * idx, 2 * idx + 1))
+    lo = -floorHalf64State(*l);
+  if (auto h = m.get(2 * idx + 1, 2 * idx))
+    hi = floorHalf64State(*h);
+  if (lo && hi && *lo > *hi)
+    return Interval::bottom();
+  return Interval{lo, hi, false};
+}
+
+PointerAbstractValue
+narrowPointerWithThresholds(const PointerAbstractValue &a,
+                            const PointerAbstractValue &b,
+                            const std::vector<int64_t> &thresholds) {
+  if (a.isBottom() || b.isBottom())
+    return PointerAbstractValue::bottom();
+  PointerAbstractValue res = a.narrow(b);
+  if (res.isBottom())
+    return res;
+  res.offset = a.offset.narrowWithThresholds(b.offset, thresholds);
+  res.allocBytes = a.allocBytes.narrowWithThresholds(b.allocBytes, thresholds);
+  if (res.offset.isBottom() || res.allocBytes.isBottom())
+    return PointerAbstractValue::bottom();
+  return res;
+}
+
+} // namespace
+
+void OctagonState::canonicalizeBottom() {
+  isBottom_ = true;
+  isMatrixClosed_ = false;
+  varToIndex_.clear();
+  regionToIndex_.clear();
+  ptrOffsetToIndex_.clear();
+  allocSizeToIndex_.clear();
+  matrix_ = OctagonMatrix();
+  overflowIntervals_.clear();
+  memory_.clear();
+  regionMemory_.clear();
+  pointers_.clear();
+  pointerRegionMemory_.clear();
+  zeroInitRegions_.clear();
+  closureCache_ = std::nullopt;
+}
+
 OctagonState OctagonState::join(const OctagonState &other) const {
-  if (isBottom_ || hasNegativeSelfLoop())
+  const bool b1 = isBottom_ || hasNegativeSelfLoop();
+  const bool b2 = other.isBottom_ || other.hasNegativeSelfLoop();
+  if (b1 && b2)
+    return OctagonState(true);
+  if (b1)
     return other;
-  if (other.isBottom_ || other.hasNegativeSelfLoop())
+  if (b2)
     return *this;
 
   std::vector<const llvm::Value *> sharedVars;
@@ -82,6 +150,33 @@ OctagonState OctagonState::join(const OctagonState &other) const {
       out.allocSizeToIndex_[sharedAllocSizes[pos - bAlloc]] = a;
   }
   out.matrix_ = std::move(joinedMat);
+
+  // Join overflow intervals (including cross-boundary varToIndex <-> overflow).
+  for (const auto &kv : overflowIntervals_) {
+    if (out.varToIndex_.count(kv.first) != 0)
+      continue;
+    auto oit = other.overflowIntervals_.find(kv.first);
+    if (oit != other.overflowIntervals_.end()) {
+      out.setOverflowInterval(kv.first, kv.second.join(oit->second));
+    } else {
+      auto vit = other.varToIndex_.find(kv.first);
+      if (vit != other.varToIndex_.end()) {
+        out.setOverflowInterval(
+            kv.first, kv.second.join(intervalFromMatrixVar(c2, vit->second)));
+      }
+    }
+  }
+  for (const auto &kv : other.overflowIntervals_) {
+    if (out.varToIndex_.count(kv.first) != 0 ||
+        overflowIntervals_.count(kv.first) != 0)
+      continue;
+    auto vit = varToIndex_.find(kv.first);
+    if (vit != varToIndex_.end()) {
+      out.setOverflowInterval(
+          kv.first, intervalFromMatrixVar(c1, vit->second).join(kv.second));
+    }
+  }
+
   for (const auto &kv : memory_) {
     auto it = other.memory_.find(kv.first);
     if (it == other.memory_.end())
@@ -106,9 +201,13 @@ OctagonState OctagonState::join(const OctagonState &other) const {
 }
 
 OctagonState OctagonState::widen(const OctagonState &other) const {
-  if (isBottom_ || hasNegativeSelfLoop())
+  const bool b1 = isBottom_ || hasNegativeSelfLoop();
+  const bool b2 = other.isBottom_ || other.hasNegativeSelfLoop();
+  if (b1 && b2)
+    return OctagonState(true);
+  if (b1)
     return other;
-  if (other.isBottom_ || other.hasNegativeSelfLoop())
+  if (b2)
     return *this;
 
   const OctagonMatrix &otherClosed = other.closedMatrix();
@@ -171,6 +270,34 @@ OctagonState OctagonState::widen(const OctagonState &other) const {
       out.allocSizeToIndex_[sharedAllocSizes[pos - bAlloc]] = a;
   }
   out.matrix_ = std::move(widenedMat);
+
+  for (const auto &kv : overflowIntervals_) {
+    if (out.varToIndex_.count(kv.first) != 0)
+      continue;
+    auto oit = other.overflowIntervals_.find(kv.first);
+    if (oit != other.overflowIntervals_.end()) {
+      out.setOverflowInterval(kv.first, kv.second.widen(oit->second));
+    } else {
+      auto vit = other.varToIndex_.find(kv.first);
+      if (vit != other.varToIndex_.end()) {
+        out.setOverflowInterval(
+            kv.first,
+            kv.second.widen(intervalFromMatrixVar(otherClosed, vit->second)));
+      }
+    }
+  }
+  for (const auto &kv : other.overflowIntervals_) {
+    if (out.varToIndex_.count(kv.first) != 0 ||
+        overflowIntervals_.count(kv.first) != 0)
+      continue;
+    auto vit = varToIndex_.find(kv.first);
+    if (vit != varToIndex_.end()) {
+      // Query unclosed LHS unary entries to preserve widening termination.
+      out.setOverflowInterval(
+          kv.first, intervalFromMatrixVar(matrix_, vit->second).widen(kv.second));
+    }
+  }
+
   for (const auto &kv : memory_) {
     auto it = other.memory_.find(kv.first);
     if (it == other.memory_.end())
@@ -198,9 +325,13 @@ OctagonState OctagonState::widenWithThresholds(const OctagonState &other,
                     const std::vector<int64_t> &thresholds) const {
   if (thresholds.empty())
     return widen(other);
-  if (isBottom_ || hasNegativeSelfLoop())
+  const bool b1 = isBottom_ || hasNegativeSelfLoop();
+  const bool b2 = other.isBottom_ || other.hasNegativeSelfLoop();
+  if (b1 && b2)
+    return OctagonState(true);
+  if (b1)
     return other;
-  if (other.isBottom_ || other.hasNegativeSelfLoop())
+  if (b2)
     return *this;
 
   const OctagonMatrix &otherClosed = other.closedMatrix();
@@ -262,6 +393,37 @@ OctagonState OctagonState::widenWithThresholds(const OctagonState &other,
       out.allocSizeToIndex_[sharedAllocSizes[pos - bAlloc]] = a;
   }
   out.matrix_ = std::move(widenedMat);
+
+  for (const auto &kv : overflowIntervals_) {
+    if (out.varToIndex_.count(kv.first) != 0)
+      continue;
+    auto oit = other.overflowIntervals_.find(kv.first);
+    if (oit != other.overflowIntervals_.end()) {
+      out.setOverflowInterval(
+          kv.first, kv.second.widenWithThresholds(oit->second, thresholds));
+    } else {
+      auto vit = other.varToIndex_.find(kv.first);
+      if (vit != other.varToIndex_.end()) {
+        out.setOverflowInterval(
+            kv.first,
+            kv.second.widenWithThresholds(
+                intervalFromMatrixVar(otherClosed, vit->second), thresholds));
+      }
+    }
+  }
+  for (const auto &kv : other.overflowIntervals_) {
+    if (out.varToIndex_.count(kv.first) != 0 ||
+        overflowIntervals_.count(kv.first) != 0)
+      continue;
+    auto vit = varToIndex_.find(kv.first);
+    if (vit != varToIndex_.end()) {
+      out.setOverflowInterval(
+          kv.first,
+          intervalFromMatrixVar(matrix_, vit->second)
+              .widenWithThresholds(kv.second, thresholds));
+    }
+  }
+
   for (const auto &kv : memory_) {
     auto it = other.memory_.find(kv.first);
     if (it == other.memory_.end())
@@ -348,6 +510,55 @@ OctagonState OctagonState::narrow(const OctagonState &other) const {
       out.allocSizeToIndex_[unionAllocSizes[pos - bAlloc]] = a;
   }
   out.matrix_ = std::move(narrowedMat);
+
+  auto mergeOverflowVar = [&](const llvm::Value *v) -> bool {
+    auto itA = overflowIntervals_.find(v);
+    Interval ivA = (itA != overflowIntervals_.end()) ? itA->second
+                                                     : Interval::top();
+    if (itA == overflowIntervals_.end()) {
+      auto vit = varToIndex_.find(v);
+      if (vit != varToIndex_.end())
+        ivA = intervalFromMatrixVar(c1, vit->second);
+    }
+    auto itB = other.overflowIntervals_.find(v);
+    Interval ivB = (itB != other.overflowIntervals_.end()) ? itB->second
+                                                           : Interval::top();
+    if (itB == other.overflowIntervals_.end()) {
+      auto vit = other.varToIndex_.find(v);
+      if (vit != other.varToIndex_.end())
+        ivB = intervalFromMatrixVar(c2, vit->second);
+    }
+    Interval n = ivA.narrow(ivB);
+    if (n.isBottom())
+      return false;
+    auto outIt = out.varToIndex_.find(v);
+    if (outIt != out.varToIndex_.end()) {
+      const std::size_t r = outIt->second;
+      if (n.hi) {
+        if (auto upper = outwardBoundState(2 * static_cast<__int128>(*n.hi)))
+          out.matrix_.setMin(2 * r + 1, 2 * r, *upper);
+      }
+      if (n.lo) {
+        if (auto lower = outwardBoundState(-2 * static_cast<__int128>(*n.lo)))
+          out.matrix_.setMin(2 * r, 2 * r + 1, *lower);
+      }
+      out.invalidateClosureCache();
+    } else if (!n.isTop()) {
+      out.overflowIntervals_[v] = n;
+    }
+    return true;
+  };
+  for (const auto &kv : overflowIntervals_) {
+    if (!mergeOverflowVar(kv.first))
+      return OctagonState(true);
+  }
+  for (const auto &kv : other.overflowIntervals_) {
+    if (overflowIntervals_.count(kv.first) == 0) {
+      if (!mergeOverflowVar(kv.first))
+        return OctagonState(true);
+    }
+  }
+
   if (out.hasNegativeSelfLoop())
     return OctagonState(true);
 
@@ -404,6 +615,168 @@ OctagonState OctagonState::narrow(const OctagonState &other) const {
   return out;
 }
 
+OctagonState OctagonState::narrowWithThresholds(
+    const OctagonState &other, const std::vector<int64_t> &thresholds) const {
+  if (isBottom_ || hasNegativeSelfLoop() || other.isBottom_ ||
+      other.hasNegativeSelfLoop())
+    return OctagonState(true);
+
+  constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+  std::vector<const llvm::Value *> unionVars;
+  std::vector<RegionKey> unionRegs;
+  std::vector<const llvm::Value *> unionPtrOffs;
+  std::vector<const llvm::Value *> unionAllocSizes;
+  std::vector<std::pair<std::size_t, std::size_t>> unionPairs;
+
+  auto collectUnion = [&](const auto &m1, const auto &m2, auto &keys) {
+    for (const auto &kv : m1) {
+      auto it2 = m2.find(kv.first);
+      keys.push_back(kv.first);
+      unionPairs.emplace_back(kv.second,
+                              (it2 != m2.end()) ? it2->second : kNone);
+    }
+    for (const auto &kv : m2) {
+      if (m1.count(kv.first) == 0) {
+        keys.push_back(kv.first);
+        unionPairs.emplace_back(kNone, kv.second);
+      }
+    }
+  };
+  collectUnion(varToIndex_, other.varToIndex_, unionVars);
+  collectUnion(regionToIndex_, other.regionToIndex_, unionRegs);
+  collectUnion(ptrOffsetToIndex_, other.ptrOffsetToIndex_, unionPtrOffs);
+  collectUnion(allocSizeToIndex_, other.allocSizeToIndex_, unionAllocSizes);
+
+  const OctagonMatrix &c1 = closedMatrix();
+  const OctagonMatrix &c2 = other.closedMatrix();
+  std::vector<std::size_t> keptPositions;
+  OctagonMatrix narrowedMat = OctagonMatrix::fusedNarrowWithThresholds(
+      c1, c2, unionPairs, keptPositions, thresholds);
+
+  OctagonState out;
+  out.varToIndex_.reserve(keptPositions.size());
+  const std::size_t bReg = unionVars.size();
+  const std::size_t bPtrOff = bReg + unionRegs.size();
+  const std::size_t bAlloc = bPtrOff + unionPtrOffs.size();
+  for (std::size_t a = 0; a < keptPositions.size(); ++a) {
+    const std::size_t pos = keptPositions[a];
+    if (pos < bReg)
+      out.varToIndex_[unionVars[pos]] = a;
+    else if (pos < bPtrOff)
+      out.regionToIndex_[unionRegs[pos - bReg]] = a;
+    else if (pos < bAlloc)
+      out.ptrOffsetToIndex_[unionPtrOffs[pos - bPtrOff]] = a;
+    else
+      out.allocSizeToIndex_[unionAllocSizes[pos - bAlloc]] = a;
+  }
+  out.matrix_ = std::move(narrowedMat);
+
+  auto mergeOverflowVar = [&](const llvm::Value *v) -> bool {
+    auto itA = overflowIntervals_.find(v);
+    Interval ivA = (itA != overflowIntervals_.end()) ? itA->second
+                                                     : Interval::top();
+    if (itA == overflowIntervals_.end()) {
+      auto vit = varToIndex_.find(v);
+      if (vit != varToIndex_.end())
+        ivA = intervalFromMatrixVar(c1, vit->second);
+    }
+    auto itB = other.overflowIntervals_.find(v);
+    Interval ivB = (itB != other.overflowIntervals_.end()) ? itB->second
+                                                           : Interval::top();
+    if (itB == other.overflowIntervals_.end()) {
+      auto vit = other.varToIndex_.find(v);
+      if (vit != other.varToIndex_.end())
+        ivB = intervalFromMatrixVar(c2, vit->second);
+    }
+    Interval n = ivA.narrowWithThresholds(ivB, thresholds);
+    if (n.isBottom())
+      return false;
+    auto outIt = out.varToIndex_.find(v);
+    if (outIt != out.varToIndex_.end()) {
+      const std::size_t r = outIt->second;
+      if (n.hi) {
+        if (auto upper = outwardBoundState(2 * static_cast<__int128>(*n.hi)))
+          out.matrix_.setMin(2 * r + 1, 2 * r, *upper);
+      }
+      if (n.lo) {
+        if (auto lower = outwardBoundState(-2 * static_cast<__int128>(*n.lo)))
+          out.matrix_.setMin(2 * r, 2 * r + 1, *lower);
+      }
+      out.invalidateClosureCache();
+    } else if (!n.isTop()) {
+      out.overflowIntervals_[v] = n;
+    }
+    return true;
+  };
+  for (const auto &kv : overflowIntervals_) {
+    if (!mergeOverflowVar(kv.first))
+      return OctagonState(true);
+  }
+  for (const auto &kv : other.overflowIntervals_) {
+    if (overflowIntervals_.count(kv.first) == 0) {
+      if (!mergeOverflowVar(kv.first))
+        return OctagonState(true);
+    }
+  }
+
+  if (out.hasNegativeSelfLoop())
+    return OctagonState(true);
+
+  for (const auto &kv : memory_) {
+    auto oit = other.memory_.find(kv.first);
+    Interval iv = (oit != other.memory_.end())
+                      ? kv.second.narrowWithThresholds(oit->second, thresholds)
+                      : kv.second;
+    if (iv.isBottom())
+      return OctagonState(true);
+    out.setMemory(kv.first, iv);
+  }
+  for (const auto &kv : other.memory_) {
+    if (memory_.count(kv.first) == 0)
+      out.setMemory(kv.first, kv.second);
+  }
+  bool hitBottom = false;
+  out.regionMemory_ = regionMemory_;
+  out.regionMemory_.narrowWithFn(
+      other.regionMemory_, [&](const Interval &a, const Interval &b) {
+        Interval n = a.narrowWithThresholds(b, thresholds);
+        if (n.isBottom())
+          hitBottom = true;
+        return n;
+      });
+  if (hitBottom)
+    return OctagonState(true);
+  out.pointerRegionMemory_ = pointerRegionMemory_;
+  out.pointerRegionMemory_.narrowWithFn(
+      other.pointerRegionMemory_,
+      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+        PointerAbstractValue n = narrowPointerWithThresholds(a, b, thresholds);
+        if (n.isBottom())
+          hitBottom = true;
+        return n;
+      });
+  if (hitBottom)
+    return OctagonState(true);
+  for (const auto &kv : pointers_) {
+    auto oit = other.pointers_.find(kv.first);
+    PointerAbstractValue pv =
+        (oit != other.pointers_.end())
+            ? narrowPointerWithThresholds(kv.second, oit->second, thresholds)
+            : kv.second;
+    if (pv.isBottom())
+      return OctagonState(true);
+    out.setPointer(kv.first, pv);
+  }
+  for (const auto &kv : other.pointers_) {
+    if (pointers_.count(kv.first) == 0)
+      out.setPointer(kv.first, kv.second);
+  }
+  out.zeroInitRegions_ = zeroInitRegions_;
+  out.zeroInitRegions_.insert(other.zeroInitRegions_.begin(),
+                              other.zeroInitRegions_.end());
+  return out;
+}
+
 bool OctagonState::isContainedIn(const OctagonState &b) const {
   if (isBottom_ || hasNegativeSelfLoop())
     return true;
@@ -415,6 +788,7 @@ bool OctagonState::isContainedIn(const OctagonState &b) const {
   const std::size_t bNumVars = bClosed.numVars();
   std::vector<std::uint8_t> bPresent(bNumVars, 0);
   std::vector<std::optional<std::size_t>> bIdxToA(bNumVars, std::nullopt);
+  std::vector<const llvm::Value *> bVarForIdx(bNumVars, nullptr);
   auto mapTable = [&](const auto &mapB, const auto &mapA) {
     for (const auto &kv : mapB) {
       if (kv.second >= bNumVars)
@@ -426,9 +800,37 @@ bool OctagonState::isContainedIn(const OctagonState &b) const {
     }
   };
   mapTable(b.varToIndex_, varToIndex_);
+  for (const auto &kv : b.varToIndex_) {
+    if (kv.second < bNumVars)
+      bVarForIdx[kv.second] = kv.first;
+  }
   mapTable(b.regionToIndex_, regionToIndex_);
   mapTable(b.ptrOffsetToIndex_, ptrOffsetToIndex_);
   mapTable(b.allocSizeToIndex_, allocSizeToIndex_);
+
+  auto aUnaryBound = [&](std::size_t bVar,
+                         int sign) -> std::optional<__int128> {
+    if (bIdxToA[bVar]) {
+      auto u = aClosed.get(2 * (*bIdxToA[bVar]) + sign,
+                           2 * (*bIdxToA[bVar]) + (sign ^ 1));
+      if (!u)
+        return std::nullopt;
+      return static_cast<__int128>(*u);
+    }
+    if (bVarForIdx[bVar] != nullptr) {
+      auto it = overflowIntervals_.find(bVarForIdx[bVar]);
+      if (it == overflowIntervals_.end())
+        return std::nullopt;
+      if (sign == 1) {
+        if (it->second.hi)
+          return static_cast<__int128>(2) * (*it->second.hi);
+      } else {
+        if (it->second.lo)
+          return static_cast<__int128>(-2) * (*it->second.lo);
+      }
+    }
+    return std::nullopt;
+  };
 
   bool contained = true;
   bClosed.forEachExplicitEntry(
@@ -441,17 +843,46 @@ bool OctagonState::isContainedIn(const OctagonState &b) const {
         const std::size_t v2 = colB / 2;
         if (!bPresent[v1] || !bPresent[v2])
           return;
-        if (!bIdxToA[v1] || !bIdxToA[v2]) {
-          contained = false;
+        if (bIdxToA[v1] && bIdxToA[v2]) {
+          auto ca = aClosed.get(2 * (*bIdxToA[v1]) + (rowB & 1),
+                                2 * (*bIdxToA[v2]) + (colB & 1));
+          if (!ca || *ca > cb)
+            contained = false;
           return;
         }
-        auto ca = aClosed.get(2 * (*bIdxToA[v1]) + (rowB & 1),
-                              2 * (*bIdxToA[v2]) + (colB & 1));
-        if (!ca || *ca > cb)
-          contained = false;
+        // Cross-boundary check against overflowIntervals_.
+        if (v1 == v2 && rowB != colB) {
+          auto ua = aUnaryBound(v1, static_cast<int>(rowB & 1));
+          if (!ua || *ua > static_cast<__int128>(cb))
+            contained = false;
+          return;
+        }
+        if (v1 != v2) {
+          auto u1 = aUnaryBound(v1, static_cast<int>(rowB & 1));
+          auto u2 = aUnaryBound(v2, static_cast<int>((colB ^ 1) & 1));
+          if (!u1 || !u2 ||
+              floorHalf128State(*u1) + floorHalf128State(*u2) >
+                  static_cast<__int128>(cb))
+            contained = false;
+          return;
+        }
+        contained = false;
       });
   if (!contained)
     return false;
+  for (const auto &kv : b.overflowIntervals_) {
+    Interval ia = Interval::top();
+    auto oit = overflowIntervals_.find(kv.first);
+    if (oit != overflowIntervals_.end()) {
+      ia = oit->second;
+    } else {
+      auto vit = varToIndex_.find(kv.first);
+      if (vit != varToIndex_.end())
+        ia = intervalFromMatrixVar(aClosed, vit->second);
+    }
+    if (!IntervalDomain::intervalLeq(ia, kv.second))
+      return false;
+  }
   for (const auto &kv : b.memory_) {
     auto itA = memory_.find(kv.first);
     const Interval ia =
@@ -485,6 +916,29 @@ bool OctagonState::operator==(const OctagonState &o) const {
   return isContainedIn(o) && o.isContainedIn(*this);
 }
 
+std::vector<std::vector<const llvm::Value *>>
+OctagonState::connectedVariablePacks() const {
+  std::vector<std::vector<const llvm::Value *>> packs;
+  if (isBottom_ || hasNegativeSelfLoop())
+    return packs;
+  const std::size_t totalVars = matrix_.numVars();
+  std::vector<const llvm::Value *> idxToVar(totalVars, nullptr);
+  for (const auto &kv : varToIndex_) {
+    if (kv.second < totalVars)
+      idxToVar[kv.second] = kv.first;
+  }
+  for (const auto &comp : matrix_.connectedComponents()) {
+    std::vector<const llvm::Value *> pack;
+    for (std::size_t idx : comp) {
+      if (idx < totalVars && idxToVar[idx])
+        pack.push_back(idxToVar[idx]);
+    }
+    if (!pack.empty())
+      packs.push_back(std::move(pack));
+  }
+  return packs;
+}
+
 const OctagonMatrix &OctagonState::closedMatrix() const {
   if (isMatrixClosed_) {
     return matrix_;
@@ -506,8 +960,10 @@ bool OctagonState::hasNegativeSelfLoop() const {
 }
 
 void OctagonState::compactUnconstrainedVars() {
-  if (isBottom_)
+  if (isBottom_ || hasNegativeSelfLoop()) {
+    canonicalizeBottom();
     return;
+  }
   // Projection and parallel renaming can leave holes in the index maps.
   const std::size_t totalVars = matrix_.numVars();
   std::vector<const llvm::Value *> idxToVar(totalVars, nullptr);
@@ -585,7 +1041,7 @@ bool OctagonState::tightenEdge(std::size_t row, std::size_t col, int64_t bound) 
   }
   const auto update = matrix_.tightenAndClose(row, col, bound);
   if (matrix_.hasNegativeSelfLoop()) {
-    isBottom_ = true;
+    canonicalizeBottom();
     return true;
   }
   return update != OctagonMatrix::ClosureUpdate::Unchanged;
@@ -609,11 +1065,13 @@ OctagonMatrix OctagonState::expandAndRearrange(const OctagonMatrix &m,
 }
 
 void OctagonState::print(llvm::raw_ostream &out) const {
-  if (isBottom_) {
+  if (isBottom_ || hasNegativeSelfLoop()) {
     out << "  (bottom)\n";
     return;
   }
   out << "  variables: " << varToIndex_.size();
+  if (!overflowIntervals_.empty())
+    out << ", overflow intervals: " << overflowIntervals_.size();
   if (!regionToIndex_.empty())
     out << ", promoted regions: " << regionToIndex_.size();
   if (!pointers_.empty() || !ptrOffsetToIndex_.empty())

@@ -19,17 +19,20 @@ namespace sifa {
 template <typename StateT> struct ResultForAlteredInputs {
   StateT lhs;
   StateT rhs;
-  bool result;
-  bool wasAbstracted;
+  bool result = false;
+  bool abstracted = false;
 
-  ResultForAlteredInputs(StateT l, StateT r, bool res, bool abstracted = false)
+  ResultForAlteredInputs() = default;
+  ResultForAlteredInputs(StateT l, StateT r, bool res = false,
+                         bool abstracted = false)
       : lhs(std::move(l)), rhs(std::move(r)), result(res),
-        wasAbstracted(abstracted) {}
+        abstracted(abstracted) {}
 
   const StateT &getLhs() const { return lhs; }
   const StateT &getRhs() const { return rhs; }
   bool isTrueForAbstraction() const { return result; }
-  bool wasAbstractedInputs() const { return wasAbstracted; }
+  bool wasAbstracted() const { return abstracted; }
+  bool wasAbstractedInputs() const { return abstracted; }
 };
 
 template <typename LabelT, typename StateT> class AbstractDomain {
@@ -45,6 +48,7 @@ public:
   virtual State top() const = 0;
   virtual State bottom() const = 0;
   virtual bool isBottom(const State &s) const = 0;
+  virtual bool isTop(const State &s) const { return leq(top(), s); }
 
   virtual bool isBottomLiteral(const State &s) const { return isBottom(s); }
 
@@ -87,6 +91,13 @@ public:
   virtual State narrow(const State &previous, const State &next) const {
     (void)next;
     return previous;
+  }
+  /// Narrowing with static sorted thresholds (defaults to standard narrow).
+  virtual State
+  narrowWithThresholds(const State &previous, const State &next,
+                       const std::vector<int64_t> &thresholds) const {
+    (void)thresholds;
+    return narrow(previous, next);
   }
   virtual bool supportsNarrowing() const { return false; }
 

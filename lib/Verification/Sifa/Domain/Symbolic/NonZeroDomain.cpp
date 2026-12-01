@@ -9,6 +9,54 @@
 namespace lotus {
 namespace sifa {
 
+namespace {
+
+bool isUndefOrPoison(const llvm::Value *v) {
+  return !v || llvm::isa<llvm::UndefValue>(v) ||
+         llvm::isa<llvm::PoisonValue>(v);
+}
+
+bool isAllOnesConstant(const llvm::Value *v) {
+  if (const auto *C = llvm::dyn_cast_or_null<llvm::ConstantInt>(v))
+    return C->getValue().isAllOnes();
+  return false;
+}
+
+bool isOneConstant(const llvm::Value *v) {
+  if (const auto *C = llvm::dyn_cast_or_null<llvm::ConstantInt>(v))
+    return C->isOne();
+  return false;
+}
+
+const llvm::Module *moduleForInstruction(const llvm::Instruction &I) {
+  if (const auto *BB = I.getParent())
+    if (const auto *F = BB->getParent())
+      return F->getParent();
+  return nullptr;
+}
+
+bool factsEqualIgnoringTop(
+    const std::unordered_map<const llvm::Value *, NonZeroFact> &a,
+    const std::unordered_map<const llvm::Value *, NonZeroFact> &b) {
+  for (const auto &kv : a) {
+    if (kv.second == NonZeroFact::Top)
+      continue;
+    auto it = b.find(kv.first);
+    if (it == b.end() || it->second != kv.second)
+      return false;
+  }
+  for (const auto &kv : b) {
+    if (kv.second == NonZeroFact::Top)
+      continue;
+    auto it = a.find(kv.first);
+    if (it == a.end() || it->second != kv.second)
+      return false;
+  }
+  return true;
+}
+
+} // namespace
+
 void NonZeroState::setBottom(bool b) {
   isBottom_ = b;
   if (b) {
@@ -48,7 +96,7 @@ void NonZeroState::set(const llvm::Value *v, NonZeroFact f) {
 bool NonZeroState::operator==(const NonZeroState &rhs) const {
   if (isBottom_ || rhs.isBottom_)
     return isBottom_ == rhs.isBottom_;
-  return isBottom_ == rhs.isBottom_ && facts_ == rhs.facts_ &&
+  return factsEqualIgnoringTop(facts_, rhs.facts_) &&
          regionMemory_ == rhs.regionMemory_ &&
          zeroInitRegions_ == rhs.zeroInitRegions_;
 }
@@ -195,11 +243,98 @@ NonZeroFact NonZeroDomain::queryFact(const State &state, const llvm::Value *v) {
   return stored == NonZeroFact::Top ? intrinsicFact(v) : stored;
 }
 
+NonZeroDomain::State NonZeroDomain::applyBlockWiseHavoc(llvm::BasicBlock *bb,
+                                                        const State &in) const {
+  return applyBlockWiseHavoc(bb, in, nullptr, nullptr);
+}
+
+NonZeroDomain::State NonZeroDomain::applyBlockWiseHavoc(
+    llvm::BasicBlock *bb, const State &in,
+    const llvm::Instruction *segmentStart,
+    const llvm::Instruction *stopBefore) const {
+  if (in.isBottom() || !bb)
+    return in;
+  State out = in;
+  const llvm::Function &F = *bb->getParent();
+  const HeapRegionOracle *O = resolveOracle(F.getParent());
+  const llvm::DataLayout &dl = F.getParent()->getDataLayout();
+  auto havocNonConfined = [&]() {
+    out.regionMemory().eraseIf([&](const RegionKey &k) {
+      return !O->isStrictlyLocalTo(k.regionId, F);
+    });
+    for (auto zit = out.zeroInitRegions().begin();
+         zit != out.zeroInitRegions().end();) {
+      if (!O->isStrictlyLocalTo(*zit, F))
+        zit = out.zeroInitRegions().erase(zit);
+      else
+        ++zit;
+    }
+  };
+  auto it = segmentStart ? segmentStart->getIterator() : bb->begin();
+  while (it != bb->end() && llvm::isa<llvm::PHINode>(&*it))
+    ++it;
+  for (; it != bb->end(); ++it) {
+    const llvm::Instruction &I = *it;
+    if (&I == stopBefore || I.isTerminator())
+      break;
+    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+      out.regionMemory().clear();
+      out.zeroInitRegions().clear();
+    }
+    if (O) {
+      if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+        const auto ts = dl.getTypeStoreSize(SI->getValueOperand()->getType());
+        if (ts.isScalable()) {
+          havocNonConfined();
+        } else {
+          ResolvedAccess ra = O->resolveAccess(
+              F, &I, SI->getPointerOperand(), ts.getFixedSize(),
+              SI->getValueOperand()->getType());
+          if (ra.kind == AccessResolutionKind::ExactTargets) {
+            for (const RegionKey &rk : ra.targets)
+              out.zeroInitRegions().erase(rk.regionId);
+            out.regionMemory().havocRegions(ra.targets);
+          } else if (ra.kind == AccessResolutionKind::Unknown) {
+            havocNonConfined();
+          }
+        }
+      } else if (llvm::isa<llvm::AllocaInst>(&I)) {
+        ResolvedAccess ra = O->resolveAccess(F, &I, &I, 0, nullptr);
+        if (ra.kind == AccessResolutionKind::ExactTargets &&
+            !ra.targets.empty()) {
+          out.regionMemory().havocRegionId(ra.targets.front().regionId);
+          out.zeroInitRegions().erase(ra.targets.front().regionId);
+        }
+      } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        const CallModRefEffect eff = O->resolveModRef(*CB);
+        if (eff.modifiesUnknownMemory) {
+          havocNonConfined();
+        } else if (!eff.modifiedRegions.empty()) {
+          out.regionMemory().havocRegions(eff.modifiedRegions);
+          for (const RegionKey &mk : eff.modifiedRegions)
+            out.zeroInitRegions().erase(mk.regionId);
+        }
+      }
+    }
+    if (I.getType()->isVoidTy())
+      continue;
+    if (I.getType()->isIntegerTy() || I.getType()->isPointerTy())
+      out.set(&I, NonZeroFact::Top);
+  }
+  return out;
+}
+
 NonZeroDomain::State NonZeroDomain::post(const Transition &t, const State &in) const {
   if (in.isBottom())
     return in;
   if (t.kind != TransitionKind::Edge || !t.source)
     return in;
+
+  if (blockTransferPolicy_ && blockTransferPolicy_->useBlockWise(t.source)) {
+    State out = applyBlockWiseHavoc(t.source, in, t.segmentStart, t.stopBefore);
+    out = refineForTakenEdge(t, std::move(out));
+    return applyIncomingPhis(t, std::move(out));
+  }
 
   State out = in;
   const llvm::Function &F = *t.source->getParent();
@@ -547,6 +682,147 @@ NonZeroFact NonZeroDomain::transferInstruction(const llvm::Instruction &I,
   if (const auto *SE = llvm::dyn_cast<llvm::SExtInst>(&I))
     return queryFact(state, SE->getOperand(0));
 
+  if (const auto *TR = llvm::dyn_cast<llvm::TruncInst>(&I)) {
+    return queryFact(state, TR->getOperand(0)) == NonZeroFact::Zero
+               ? NonZeroFact::Zero
+               : NonZeroFact::Top;
+  }
+
+  if (const auto *FI = llvm::dyn_cast<llvm::FreezeInst>(&I))
+    return queryFact(state, FI->getOperand(0));
+
+  if (const auto *P2I = llvm::dyn_cast<llvm::PtrToIntInst>(&I)) {
+    const llvm::Value *src = P2I->getOperand(0);
+    const NonZeroFact srcFact = queryFact(state, src);
+    if (srcFact == NonZeroFact::Zero)
+      return NonZeroFact::Zero;
+    if (srcFact == NonZeroFact::NonZero &&
+        src->getType()->isPointerTy() &&
+        src->getType()->getPointerAddressSpace() == 0 &&
+        P2I->getType()->isIntegerTy()) {
+      if (const llvm::Module *M = moduleForInstruction(I)) {
+        const unsigned ptrW = M->getDataLayout().getPointerTypeSizeInBits(
+            src->getType());
+        if (P2I->getType()->getIntegerBitWidth() >= ptrW)
+          return NonZeroFact::NonZero;
+      }
+    }
+    return NonZeroFact::Top;
+  }
+
+  if (const auto *I2P = llvm::dyn_cast<llvm::IntToPtrInst>(&I)) {
+    const llvm::Value *src = I2P->getOperand(0);
+    const NonZeroFact srcFact = queryFact(state, src);
+    if (I2P->getType()->isPointerTy() &&
+        I2P->getType()->getPointerAddressSpace() == 0) {
+      if (srcFact == NonZeroFact::Zero)
+        return NonZeroFact::Zero;
+      if (srcFact == NonZeroFact::NonZero && src->getType()->isIntegerTy()) {
+        if (const llvm::Module *M = moduleForInstruction(I)) {
+          const unsigned ptrW = M->getDataLayout().getPointerTypeSizeInBits(
+              I2P->getType());
+          if (src->getType()->getIntegerBitWidth() <= ptrW)
+            return NonZeroFact::NonZero;
+        }
+      }
+    }
+    return NonZeroFact::Top;
+  }
+
+  if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+    if (!BO->getType()->isIntegerTy())
+      return NonZeroFact::Top;
+    const unsigned bw = BO->getType()->getIntegerBitWidth();
+    const llvm::Value *op0 = BO->getOperand(0);
+    const llvm::Value *op1 = BO->getOperand(1);
+    const NonZeroFact f0 = queryFact(state, op0);
+    const NonZeroFact f1 = queryFact(state, op1);
+    const bool sameOp = op0 == op1 && !isUndefOrPoison(op0);
+    switch (BO->getOpcode()) {
+    case llvm::Instruction::Add:
+      if (f0 == NonZeroFact::Zero)
+        return f1;
+      if (f1 == NonZeroFact::Zero)
+        return f0;
+      return NonZeroFact::Top;
+    case llvm::Instruction::Sub:
+      if (sameOp)
+        return NonZeroFact::Zero;
+      if (f1 == NonZeroFact::Zero)
+        return f0;
+      if (f0 == NonZeroFact::Zero && f1 == NonZeroFact::NonZero)
+        return NonZeroFact::NonZero;
+      return NonZeroFact::Top;
+    case llvm::Instruction::Mul:
+      if (f0 == NonZeroFact::Zero || f1 == NonZeroFact::Zero)
+        return NonZeroFact::Zero;
+      if (f0 == NonZeroFact::NonZero && f1 == NonZeroFact::NonZero) {
+        const auto *OBO = llvm::dyn_cast<llvm::OverflowingBinaryOperator>(BO);
+        if (OBO && (OBO->hasNoSignedWrap() || OBO->hasNoUnsignedWrap()))
+          return NonZeroFact::NonZero;
+      }
+      return NonZeroFact::Top;
+    case llvm::Instruction::SDiv:
+    case llvm::Instruction::UDiv:
+      if (f0 == NonZeroFact::Zero && f1 == NonZeroFact::NonZero)
+        return NonZeroFact::Zero;
+      if (sameOp && f0 == NonZeroFact::NonZero)
+        return NonZeroFact::NonZero;
+      if (isOneConstant(op1) &&
+          (BO->getOpcode() == llvm::Instruction::UDiv || bw > 1))
+        return f0;
+      return NonZeroFact::Top;
+    case llvm::Instruction::SRem:
+    case llvm::Instruction::URem:
+      if (f0 == NonZeroFact::Zero && f1 == NonZeroFact::NonZero)
+        return NonZeroFact::Zero;
+      if (isOneConstant(op1) &&
+          (BO->getOpcode() == llvm::Instruction::URem || bw > 1))
+        return NonZeroFact::Zero;
+      if (sameOp)
+        return NonZeroFact::Zero;
+      return NonZeroFact::Top;
+    case llvm::Instruction::And:
+      if (f0 == NonZeroFact::Zero || f1 == NonZeroFact::Zero)
+        return NonZeroFact::Zero;
+      if (isAllOnesConstant(op0))
+        return f1;
+      if (isAllOnesConstant(op1))
+        return f0;
+      if (sameOp)
+        return f0;
+      return NonZeroFact::Top;
+    case llvm::Instruction::Or:
+      if (f0 == NonZeroFact::Zero)
+        return f1;
+      if (f1 == NonZeroFact::Zero)
+        return f0;
+      if (f0 == NonZeroFact::NonZero || f1 == NonZeroFact::NonZero)
+        return NonZeroFact::NonZero;
+      if (sameOp)
+        return f0;
+      return NonZeroFact::Top;
+    case llvm::Instruction::Xor:
+      if (sameOp)
+        return NonZeroFact::Zero;
+      if (f0 == NonZeroFact::Zero)
+        return f1;
+      if (f1 == NonZeroFact::Zero)
+        return f0;
+      return NonZeroFact::Top;
+    case llvm::Instruction::Shl:
+    case llvm::Instruction::LShr:
+    case llvm::Instruction::AShr:
+      if (f0 == NonZeroFact::Zero)
+        return NonZeroFact::Zero;
+      if (f1 == NonZeroFact::Zero)
+        return f0;
+      return NonZeroFact::Top;
+    default:
+      return NonZeroFact::Top;
+    }
+  }
+
   if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
     const NonZeroFact baseFact = queryFact(state, GEP->getPointerOperand());
     if (GEP->isInBounds() && baseFact == NonZeroFact::NonZero &&
@@ -582,9 +858,32 @@ NonZeroFact NonZeroDomain::transferInstruction(const llvm::Instruction &I,
   }
 
   if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
-    const NonZeroFact lf = queryFact(state, Cmp->getOperand(0));
-    const NonZeroFact rf = queryFact(state, Cmp->getOperand(1));
-    switch (Cmp->getPredicate()) {
+    if (!Cmp->getType()->isIntegerTy(1))
+      return NonZeroFact::Top;
+    const llvm::Value *lhs = Cmp->getOperand(0);
+    const llvm::Value *rhs = Cmp->getOperand(1);
+    const llvm::CmpInst::Predicate pred = Cmp->getPredicate();
+    if (lhs == rhs && !isUndefOrPoison(lhs)) {
+      switch (pred) {
+      case llvm::CmpInst::ICMP_EQ:
+      case llvm::CmpInst::ICMP_SLE:
+      case llvm::CmpInst::ICMP_SGE:
+      case llvm::CmpInst::ICMP_ULE:
+      case llvm::CmpInst::ICMP_UGE:
+        return NonZeroFact::NonZero;
+      case llvm::CmpInst::ICMP_NE:
+      case llvm::CmpInst::ICMP_SLT:
+      case llvm::CmpInst::ICMP_SGT:
+      case llvm::CmpInst::ICMP_ULT:
+      case llvm::CmpInst::ICMP_UGT:
+        return NonZeroFact::Zero;
+      default:
+        return NonZeroFact::Top;
+      }
+    }
+    const NonZeroFact lf = queryFact(state, lhs);
+    const NonZeroFact rf = queryFact(state, rhs);
+    switch (pred) {
     case llvm::CmpInst::ICMP_EQ:
       if (lf == NonZeroFact::Zero && rf == NonZeroFact::Zero)
         return NonZeroFact::NonZero;
@@ -610,6 +909,28 @@ NonZeroFact NonZeroDomain::transferInstruction(const llvm::Instruction &I,
         return NonZeroFact::Zero;
       if (lf == NonZeroFact::Zero && rf == NonZeroFact::NonZero)
         return NonZeroFact::NonZero;
+      return NonZeroFact::Top;
+    case llvm::CmpInst::ICMP_UGE:
+      if (rf == NonZeroFact::Zero)
+        return NonZeroFact::NonZero;
+      if (lf == NonZeroFact::Zero && rf == NonZeroFact::NonZero)
+        return NonZeroFact::Zero;
+      return NonZeroFact::Top;
+    case llvm::CmpInst::ICMP_ULE:
+      if (lf == NonZeroFact::Zero)
+        return NonZeroFact::NonZero;
+      if (lf == NonZeroFact::NonZero && rf == NonZeroFact::Zero)
+        return NonZeroFact::Zero;
+      return NonZeroFact::Top;
+    case llvm::CmpInst::ICMP_SLE:
+    case llvm::CmpInst::ICMP_SGE:
+      if (lf == NonZeroFact::Zero && rf == NonZeroFact::Zero)
+        return NonZeroFact::NonZero;
+      return NonZeroFact::Top;
+    case llvm::CmpInst::ICMP_SLT:
+    case llvm::CmpInst::ICMP_SGT:
+      if (lf == NonZeroFact::Zero && rf == NonZeroFact::Zero)
+        return NonZeroFact::Zero;
       return NonZeroFact::Top;
     default:
       return NonZeroFact::Top;
@@ -641,6 +962,25 @@ NonZeroDomain::State NonZeroDomain::refineForPredicate(State out, const llvm::IC
 
   const llvm::CmpInst::Predicate pred =
       truthy ? cmp.getPredicate() : cmp.getInversePredicate();
+
+  if (lhs == rhs && !isUndefOrPoison(lhs)) {
+    switch (pred) {
+    case llvm::CmpInst::ICMP_EQ:
+    case llvm::CmpInst::ICMP_SLE:
+    case llvm::CmpInst::ICMP_SGE:
+    case llvm::CmpInst::ICMP_ULE:
+    case llvm::CmpInst::ICMP_UGE:
+      return out;
+    case llvm::CmpInst::ICMP_NE:
+    case llvm::CmpInst::ICMP_SLT:
+    case llvm::CmpInst::ICMP_SGT:
+    case llvm::CmpInst::ICMP_ULT:
+    case llvm::CmpInst::ICMP_UGT:
+      return State(true);
+    default:
+      break;
+    }
+  }
 
   switch (pred) {
   case llvm::CmpInst::ICMP_EQ:
@@ -685,6 +1025,14 @@ NonZeroDomain::State NonZeroDomain::refineForPredicate(State out, const llvm::IC
       return State(true); // x <u 0 impossible
     if (lf == NonZeroFact::Zero)
       return refineFact(std::move(out), rhs, NonZeroFact::NonZero);
+    return out;
+  case llvm::CmpInst::ICMP_ULE:
+    if (rf == NonZeroFact::Zero)
+      return refineFact(std::move(out), lhs, NonZeroFact::Zero);
+    return out;
+  case llvm::CmpInst::ICMP_UGE:
+    if (lf == NonZeroFact::Zero)
+      return refineFact(std::move(out), rhs, NonZeroFact::Zero);
     return out;
   default:
     return out;

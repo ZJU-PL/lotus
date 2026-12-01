@@ -49,7 +49,10 @@ public:
                OctagonMatrix matrix, bool isBottom = false,
                bool isClosed = false)
       : isBottom_(isBottom), isMatrixClosed_(isClosed),
-        varToIndex_(std::move(varToIndex)), matrix_(std::move(matrix)) {}
+        varToIndex_(std::move(varToIndex)), matrix_(std::move(matrix)) {
+    if (isBottom_)
+      canonicalizeBottom();
+  }
 
   OctagonState(std::unordered_map<const llvm::Value *, std::size_t> varToIndex,
                std::map<RegionKey, std::size_t> regionToIndex,
@@ -57,7 +60,10 @@ public:
                bool isClosed = false)
       : isBottom_(isBottom), isMatrixClosed_(isClosed),
         varToIndex_(std::move(varToIndex)),
-        regionToIndex_(std::move(regionToIndex)), matrix_(std::move(matrix)) {}
+        regionToIndex_(std::move(regionToIndex)), matrix_(std::move(matrix)) {
+    if (isBottom_)
+      canonicalizeBottom();
+  }
 
   OctagonState(
       std::unordered_map<const llvm::Value *, std::size_t> varToIndex,
@@ -70,14 +76,44 @@ public:
         regionToIndex_(std::move(regionToIndex)),
         ptrOffsetToIndex_(std::move(ptrOffsetToIndex)),
         allocSizeToIndex_(std::move(allocSizeToIndex)),
-        matrix_(std::move(matrix)) {}
+        matrix_(std::move(matrix)) {
+    if (isBottom_)
+      canonicalizeBottom();
+  }
 
   bool isBottom() const { return isBottom_; }
-  void setBottom(bool b) { isBottom_ = b; }
+  void setBottom(bool b) {
+    if (b)
+      canonicalizeBottom();
+    else
+      isBottom_ = false;
+  }
 
   const std::unordered_map<const llvm::Value *, std::size_t> &
   varToIndex() const {
     return varToIndex_;
+  }
+  const std::unordered_map<const llvm::Value *, Interval> &
+  overflowIntervals() const {
+    return overflowIntervals_;
+  }
+  std::optional<Interval> getOverflowInterval(const llvm::Value *v) const {
+    auto it = overflowIntervals_.find(v);
+    if (it == overflowIntervals_.end())
+      return std::nullopt;
+    return it->second;
+  }
+  void setOverflowInterval(const llvm::Value *v, Interval iv) {
+    if (!v)
+      return;
+    if (iv.isBottom()) {
+      canonicalizeBottom();
+      return;
+    }
+    if (iv.isTop())
+      overflowIntervals_.erase(v);
+    else
+      overflowIntervals_[v] = std::move(iv);
   }
   const std::map<RegionKey, std::size_t> &regionToIndex() const {
     return regionToIndex_;
@@ -154,9 +190,18 @@ public:
 
   OctagonState narrow(const OctagonState &other) const;
 
+  OctagonState
+  narrowWithThresholds(const OctagonState &other,
+                       const std::vector<int64_t> &thresholds) const;
+
   bool isContainedIn(const OctagonState &b) const;
 
   bool operator==(const OctagonState &o) const;
+  bool operator!=(const OctagonState &o) const { return !(*this == o); }
+
+  /// Connected relational variable packs (connected components of matrix_).
+  std::vector<std::vector<const llvm::Value *>> connectedVariablePacks() const;
+  std::size_t packCount() const { return matrix_.connectedComponents().size(); }
 
   /// Print the state summary to an output stream.
   void print(llvm::raw_ostream &out) const;
@@ -184,6 +229,7 @@ public:
   }
 
 private:
+  void canonicalizeBottom();
   static OctagonMatrix expandAndRearrange(const OctagonMatrix &m,
                                           const std::vector<std::size_t> &copy,
                                           std::size_t n);
@@ -195,6 +241,9 @@ private:
   std::unordered_map<const llvm::Value *, std::size_t> ptrOffsetToIndex_;
   std::unordered_map<const llvm::Value *, std::size_t> allocSizeToIndex_;
   OctagonMatrix matrix_;
+  /// Unary interval fallback for scalar variables beyond the relational budget.
+  /// Disjoint from varToIndex_; never loses unary precision on large functions.
+  std::unordered_map<const llvm::Value *, Interval> overflowIntervals_;
   std::unordered_map<const llvm::Value *, Interval> memory_;
   RegionMap regionMemory_;
   std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
@@ -210,9 +259,14 @@ private:
 /// applyBlockWiseHavoc (add all defined values as unconstrained).
 class OctagonDomain final : public AbstractDomain<Transition, OctagonState> {
 public:
+  static constexpr std::size_t kDefaultMaxRelationalVars = 256;
+
   static std::vector<const llvm::Value *> trackedVariables(const State &state) {
     std::vector<const llvm::Value *> result;
+    result.reserve(state.varToIndex().size() + state.overflowIntervals().size());
     for (const auto &entry : state.varToIndex())
+      result.push_back(entry.first);
+    for (const auto &entry : state.overflowIntervals())
       result.push_back(entry.first);
     return result;
   }
@@ -254,6 +308,10 @@ public:
   void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
   const HeapRegionOracle *getRegionOracle() const { return oracle_; }
   const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
+  void setMaxRelationalVars(std::size_t maxVars) {
+    maxRelationalVars_ = maxVars;
+  }
+  std::size_t getMaxRelationalVars() const { return maxRelationalVars_; }
 
   OctagonState top() const override { return OctagonState(false); }
   OctagonState bottom() const override { return OctagonState(true); }
@@ -279,6 +337,11 @@ public:
   OctagonState narrow(const OctagonState &prev,
                       const OctagonState &next) const override {
     return prev.narrow(next);
+  }
+  OctagonState
+  narrowWithThresholds(const OctagonState &prev, const OctagonState &next,
+                       const std::vector<int64_t> &thresholds) const override {
+    return prev.narrowWithThresholds(next, thresholds);
   }
   bool supportsNarrowing() const override { return true; }
   State meet(const State &a, const State &b) const override {
@@ -340,6 +403,7 @@ private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
   const HeapRegionOracle *oracle_ = nullptr;
+  std::size_t maxRelationalVars_ = kDefaultMaxRelationalVars;
   mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
   mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };

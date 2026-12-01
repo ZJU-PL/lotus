@@ -11,6 +11,53 @@
 namespace lotus {
 namespace sifa {
 
+namespace {
+
+bool mapsEqualIgnoringTop(
+    const std::unordered_map<const llvm::Value *, ExplicitValue> &a,
+    const std::unordered_map<const llvm::Value *, ExplicitValue> &b) {
+  for (const auto &kv : a) {
+    if (kv.second.isTop())
+      continue;
+    auto it = b.find(kv.first);
+    if (it == b.end() || it->second != kv.second)
+      return false;
+  }
+  for (const auto &kv : b) {
+    if (kv.second.isTop())
+      continue;
+    auto it = a.find(kv.first);
+    if (it == a.end() || it->second != kv.second)
+      return false;
+  }
+  return true;
+}
+
+unsigned pointerBitWidth(const llvm::Type *ptrTy, const llvm::Module *M) {
+  if (ptrTy && ptrTy->isPointerTy() && M)
+    return M->getDataLayout().getPointerTypeSizeInBits(
+        const_cast<llvm::Type *>(ptrTy));
+  return 64;
+}
+
+const llvm::Module *moduleForInstruction(const llvm::Instruction &I) {
+  if (const auto *BB = I.getParent())
+    if (const auto *F = BB->getParent())
+      return F->getParent();
+  return nullptr;
+}
+
+bool isUndefOrPoison(const llvm::Value *v) {
+  return !v || llvm::isa<llvm::UndefValue>(v) ||
+         llvm::isa<llvm::PoisonValue>(v);
+}
+
+ExplicitValue ubOrTop(bool pruneOnUB) {
+  return pruneOnUB ? ExplicitValue::bottom() : ExplicitValue::top();
+}
+
+} // namespace
+
 void ExplicitValueState::setBottom(bool b) {
   isBottom_ = b;
   if (b) {
@@ -22,12 +69,8 @@ void ExplicitValueState::setBottom(bool b) {
 }
 
 ExplicitValue ExplicitValueState::literalValue(const llvm::Value *v) {
-  if (const auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(v)) {
-    if (constant->getBitWidth() <= 64)
-      return ExplicitValue::constant(constant->getBitWidth() == 1
-                                         ? !constant->isZero()
-                                         : constant->getSExtValue());
-  }
+  if (const auto *constant = llvm::dyn_cast_or_null<llvm::ConstantInt>(v))
+    return ExplicitValue::constant(constant->getValue());
   if (const auto *null = llvm::dyn_cast_or_null<llvm::ConstantPointerNull>(v))
     if (null->getType()->getPointerAddressSpace() == 0)
       return ExplicitValue::constant(0);
@@ -46,6 +89,10 @@ std::optional<ExplicitValue> ExplicitValueState::get(const llvm::Value *v) const
 void ExplicitValueState::set(const llvm::Value *v, ExplicitValue val) {
   if (!v || isBottom_)
     return;
+  if (val.isBottom()) {
+    setBottom(true);
+    return;
+  }
   if (val.isTop())
     map_.erase(v);
   else
@@ -53,6 +100,8 @@ void ExplicitValueState::set(const llvm::Value *v, ExplicitValue val) {
 }
 
 std::optional<ExplicitValue> ExplicitValueState::getMemory(const llvm::Value *region) const {
+  if (isBottom_)
+    return ExplicitValue::top();
   auto it = memory_.find(region);
   if (it == memory_.end())
     return ExplicitValue::top();
@@ -62,6 +111,10 @@ std::optional<ExplicitValue> ExplicitValueState::getMemory(const llvm::Value *re
 void ExplicitValueState::setMemory(const llvm::Value *region, ExplicitValue val) {
   if (isBottom_)
     return;
+  if (val.isBottom()) {
+    setBottom(true);
+    return;
+  }
   if (val.isTop())
     memory_.erase(region);
   else
@@ -71,8 +124,9 @@ void ExplicitValueState::setMemory(const llvm::Value *region, ExplicitValue val)
 bool ExplicitValueState::operator==(const ExplicitValueState &rhs) const {
   if (isBottom_ || rhs.isBottom_)
     return isBottom_ == rhs.isBottom_;
-  return isBottom_ == rhs.isBottom_ && map_ == rhs.map_ &&
-         memory_ == rhs.memory_ && regionMemory_ == rhs.regionMemory_ &&
+  return mapsEqualIgnoringTop(map_, rhs.map_) &&
+         mapsEqualIgnoringTop(memory_, rhs.memory_) &&
+         regionMemory_ == rhs.regionMemory_ &&
          zeroInitRegions_ == rhs.zeroInitRegions_;
 }
 
@@ -81,12 +135,12 @@ ExplicitValueState ExplicitValueState::meet(const ExplicitValueState &other) con
     return ExplicitValueState(true);
   bool conflict = false;
   auto intersect = [&](const ExplicitValue &a, const ExplicitValue &b) {
-    if (a.isTop())
-      return b;
-    if (b.isTop() || a == b)
-      return a;
-    conflict = true;
-    return ExplicitValue::top();
+    ExplicitValue m = a.meet(b);
+    if (m.isBottom()) {
+      conflict = true;
+      return ExplicitValue::top();
+    }
+    return m;
   };
   ExplicitValueState out;
   for (const auto *state : {this, &other}) {
@@ -310,30 +364,41 @@ ExplicitValueDomain::State ExplicitValueDomain::post(const Transition &t, const 
   const HeapRegionOracle *O = resolveOracle(F.getParent());
   const llvm::DataLayout &dl = F.getParent()->getDataLayout();
   auto applyCallEffect = [&](const llvm::CallBase &CB) {
-    if (!O)
-      return;
-    const CallModRefEffect eff = O->resolveModRef(CB);
-    if (eff.modifiesUnknownMemory) {
-      out.regionMemory().eraseIf(
-          [&](const RegionKey &k) { return !O->isStrictlyLocalTo(k.regionId, F); });
-      for (auto zit = out.zeroInitRegions().begin();
-           zit != out.zeroInitRegions().end();) {
-        if (!O->isStrictlyLocalTo(*zit, F))
-          zit = out.zeroInitRegions().erase(zit);
-        else
-          ++zit;
+    ExplicitValue callRes = ExplicitValue::top();
+    if (O) {
+      const CallModRefEffect eff = O->resolveModRef(CB);
+      if (eff.modifiesUnknownMemory) {
+        out.regionMemory().eraseIf(
+            [&](const RegionKey &k) { return !O->isStrictlyLocalTo(k.regionId, F); });
+        for (auto zit = out.zeroInitRegions().begin();
+             zit != out.zeroInitRegions().end();) {
+          if (!O->isStrictlyLocalTo(*zit, F))
+            zit = out.zeroInitRegions().erase(zit);
+          else
+            ++zit;
+        }
+      } else if (!eff.modifiedRegions.empty()) {
+        out.regionMemory().havocRegions(eff.modifiedRegions);
+        for (const RegionKey &mk : eff.modifiedRegions)
+          out.zeroInitRegions().erase(mk.regionId);
       }
-    } else if (!eff.modifiedRegions.empty()) {
-      out.regionMemory().havocRegions(eff.modifiedRegions);
-      for (const RegionKey &mk : eff.modifiedRegions)
-        out.zeroInitRegions().erase(mk.regionId);
+      if (eff.returnsZeroInitialized && CB.getType()->isPointerTy()) {
+        ResolvedAccess ra = O->resolveAccess(F, &CB, &CB, 0, nullptr);
+        if (ra.kind == AccessResolutionKind::ExactTargets &&
+            ra.targets.size() == 1 && !ra.targets.front().isSummary)
+          out.zeroInitRegions().insert(ra.targets.front().regionId);
+      }
+      if (CB.getType()->isIntegerTy() &&
+          CB.getType()->getIntegerBitWidth() <= 64 && eff.returnIntMin &&
+          eff.returnIntMax && *eff.returnIntMin == *eff.returnIntMax) {
+        const unsigned bw = CB.getType()->getIntegerBitWidth();
+        callRes = ExplicitValue::constant(
+            llvm::APInt(bw, static_cast<uint64_t>(*eff.returnIntMin),
+                        /*isSigned=*/true));
+      }
     }
-    if (eff.returnsZeroInitialized && CB.getType()->isPointerTy()) {
-      ResolvedAccess ra = O->resolveAccess(F, &CB, &CB, 0, nullptr);
-      if (ra.kind == AccessResolutionKind::ExactTargets &&
-          ra.targets.size() == 1 && !ra.targets.front().isSummary)
-        out.zeroInitRegions().insert(ra.targets.front().regionId);
-    }
+    if (CB.getType()->isIntegerTy() || CB.getType()->isPointerTy())
+      out.set(&CB, callRes);
   };
   for (auto it = begin; it != t.source->end(); ++it) {
     const llvm::Instruction &I = *it;
@@ -399,6 +464,7 @@ ExplicitValueDomain::State ExplicitValueDomain::post(const Transition &t, const 
     }
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
       applyCallEffect(*CB);
+      continue;
     }
     if (I.getType()->isIntegerTy() || I.getType()->isPointerTy()) {
       ExplicitValue res;
@@ -435,13 +501,8 @@ ExplicitValueDomain::State ExplicitValueDomain::post(const Transition &t, const 
                   if (init->kind == ConstantScalarInit::Kind::NullPointer) {
                     v = ExplicitValue::constant(0);
                   } else if (init->kind ==
-                                 ConstantScalarInit::Kind::Integer &&
-                             init->intVal.getBitWidth() <= 64) {
-                    v = ExplicitValue::constant(
-                        init->intVal.getBitWidth() == 1
-                            ? (init->intVal.isZero() ? int64_t{0}
-                                                     : int64_t{1})
-                            : init->intVal.getSExtValue());
+                             ConstantScalarInit::Kind::Integer) {
+                    v = ExplicitValue::constant(init->intVal);
                   }
                 }
               }
@@ -455,7 +516,9 @@ ExplicitValueDomain::State ExplicitValueDomain::post(const Transition &t, const 
       } else if (O && llvm::isa<llvm::GetElementPtrInst>(&I)) {
         res = ExplicitValue::top();
       } else {
-        res = transferInstruction(I, out);
+        res = transferInstruction(I, out, pruneOnUB_);
+        if (res.isBottom())
+          return bottom();
       }
       out.set(&I, res);
     }
@@ -574,6 +637,19 @@ std::optional<int64_t> ExplicitValueDomain::queryConstant(const State &state,
   return ev.value;
 }
 
+std::optional<llvm::APInt>
+ExplicitValueDomain::queryAPIntConstant(const State &state,
+                                        const llvm::Value *v) {
+  if (state.isBottom() || !v)
+    return std::nullopt;
+  const ExplicitValue ev = getConst(state, v);
+  if (ev.isTop() || ev.isBottom())
+    return std::nullopt;
+  if (v->getType()->isIntegerTy())
+    return ev.toAPInt(v->getType()->getIntegerBitWidth());
+  return ev.apValue();
+}
+
 std::optional<uint64_t>
 ExplicitValueDomain::queryUnsignedConstant(const State &state,
                                            const llvm::Value *v) {
@@ -654,11 +730,8 @@ ExplicitValue ExplicitValueDomain::getConst(const State &s, const llvm::Value *V
     return ExplicitValue::top();
   if (!V)
     return ExplicitValue::top();
-  if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V)) {
-    if (const auto val = constantIntValue(C))
-      return ExplicitValue::constant(*val);
-    return ExplicitValue::top();
-  }
+  if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V))
+    return ExplicitValue::constant(C->getValue());
   if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(V)) {
     if (CPN->getType()->getPointerAddressSpace() == 0)
       return ExplicitValue::constant(0);
@@ -698,6 +771,35 @@ bool ExplicitValueDomain::evaluatePredicate(llvm::CmpInst::Predicate predicate, 
   }
 }
 
+bool ExplicitValueDomain::evaluateAPIntPredicate(
+    llvm::CmpInst::Predicate predicate, const llvm::APInt &lhs,
+    const llvm::APInt &rhs) {
+  switch (predicate) {
+  case llvm::CmpInst::ICMP_EQ:
+    return lhs.eq(rhs);
+  case llvm::CmpInst::ICMP_NE:
+    return lhs.ne(rhs);
+  case llvm::CmpInst::ICMP_SLT:
+    return lhs.slt(rhs);
+  case llvm::CmpInst::ICMP_SLE:
+    return lhs.sle(rhs);
+  case llvm::CmpInst::ICMP_SGT:
+    return lhs.sgt(rhs);
+  case llvm::CmpInst::ICMP_SGE:
+    return lhs.sge(rhs);
+  case llvm::CmpInst::ICMP_ULT:
+    return lhs.ult(rhs);
+  case llvm::CmpInst::ICMP_ULE:
+    return lhs.ule(rhs);
+  case llvm::CmpInst::ICMP_UGT:
+    return lhs.ugt(rhs);
+  case llvm::CmpInst::ICMP_UGE:
+    return lhs.uge(rhs);
+  default:
+    return false;
+  }
+}
+
 ExplicitValueDomain::State ExplicitValueDomain::setValue(State out, const llvm::Value *value,
                         ExplicitValue explicitValue) {
   if (!value || llvm::isa<llvm::Constant>(value))
@@ -705,6 +807,57 @@ ExplicitValueDomain::State ExplicitValueDomain::setValue(State out, const llvm::
   if (out.isBottom())
     return out;
   out.set(value, explicitValue);
+  return out;
+}
+
+ExplicitValueDomain::State ExplicitValueDomain::refineLinearEquality(
+    State out, const llvm::Value *expr, const llvm::APInt &targetVal) {
+  if (out.isBottom() || !expr)
+    return out;
+  const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(expr);
+  if (!bo || !bo->getType()->isIntegerTy() ||
+      bo->getType()->getIntegerBitWidth() != targetVal.getBitWidth())
+    return out;
+  const unsigned w = targetVal.getBitWidth();
+  const llvm::Value *op0 = bo->getOperand(0);
+  const llvm::Value *op1 = bo->getOperand(1);
+  const auto c0 = getConst(out, op0).toAPInt(w);
+  const auto c1 = getConst(out, op1).toAPInt(w);
+  auto assignOrCheck = [&](const llvm::Value *var, const llvm::APInt &val) -> State {
+    const ExplicitValue inferred = ExplicitValue::constant(val);
+    const ExplicitValue cur = getConst(out, var);
+    if (!cur.isTop())
+      return (cur == inferred) ? out : bottomState();
+    return setValue(std::move(out), var, inferred);
+  };
+  switch (bo->getOpcode()) {
+  case llvm::Instruction::Add:
+    if (c1 && !c0)
+      return assignOrCheck(op0, targetVal - *c1);
+    if (c0 && !c1)
+      return assignOrCheck(op1, targetVal - *c0);
+    if (c0 && c1)
+      return (*c0 + *c1).eq(targetVal) ? out : bottomState();
+    break;
+  case llvm::Instruction::Sub:
+    if (c1 && !c0)
+      return assignOrCheck(op0, targetVal + *c1);
+    if (c0 && !c1)
+      return assignOrCheck(op1, *c0 - targetVal);
+    if (c0 && c1)
+      return (*c0 - *c1).eq(targetVal) ? out : bottomState();
+    break;
+  case llvm::Instruction::Xor:
+    if (c1 && !c0)
+      return assignOrCheck(op0, targetVal ^ *c1);
+    if (c0 && !c1)
+      return assignOrCheck(op1, targetVal ^ *c0);
+    if (c0 && c1)
+      return (*c0 ^ *c1).eq(targetVal) ? out : bottomState();
+    break;
+  default:
+    break;
+  }
   return out;
 }
 
@@ -716,28 +869,84 @@ ExplicitValueDomain::State ExplicitValueDomain::refineForPredicate(State out, co
 
   const llvm::Value *lhsValue = cmp.getOperand(0);
   const llvm::Value *rhsValue = cmp.getOperand(1);
+  if (lhsValue == rhsValue && !isUndefOrPoison(lhsValue)) {
+    switch (predicate) {
+    case llvm::CmpInst::ICMP_EQ:
+    case llvm::CmpInst::ICMP_SLE:
+    case llvm::CmpInst::ICMP_SGE:
+    case llvm::CmpInst::ICMP_ULE:
+    case llvm::CmpInst::ICMP_UGE:
+      return out;
+    case llvm::CmpInst::ICMP_NE:
+    case llvm::CmpInst::ICMP_SLT:
+    case llvm::CmpInst::ICMP_SGT:
+    case llvm::CmpInst::ICMP_ULT:
+    case llvm::CmpInst::ICMP_UGT:
+      return bottomState();
+    default:
+      break;
+    }
+  }
+
   const ExplicitValue lhs = getConst(out, lhsValue);
   const ExplicitValue rhs = getConst(out, rhsValue);
   if (!lhs.isTop() && !rhs.isTop()) {
-    int64_t lVal = *lhs.value;
-    int64_t rVal = *rhs.value;
-    if (lhsValue->getType()->isIntegerTy(1) &&
-        llvm::CmpInst::isSigned(predicate)) {
-      lVal = (lVal & 1) ? int64_t{-1} : int64_t{0};
-      rVal = (rVal & 1) ? int64_t{-1} : int64_t{0};
+    unsigned bw = 0;
+    if (lhsValue->getType()->isIntegerTy())
+      bw = lhsValue->getType()->getIntegerBitWidth();
+    else if (lhsValue->getType()->isPointerTy())
+      bw = pointerBitWidth(lhsValue->getType(), moduleForInstruction(cmp));
+    if (bw > 0) {
+      const auto la = lhs.toAPInt(bw);
+      const auto ra = rhs.toAPInt(bw);
+      if (la && ra)
+        return evaluateAPIntPredicate(predicate, *la, *ra) ? out
+                                                           : bottomState();
     }
-    return evaluatePredicate(predicate, lVal, rVal) ? out : bottomState();
   }
 
   switch (predicate) {
   case llvm::CmpInst::ICMP_EQ:
-    if (!lhs.isTop())
+    if (!lhs.isTop()) {
       out = setValue(std::move(out), rhsValue, lhs);
-    else if (!rhs.isTop())
+      if (rhsValue->getType()->isIntegerTy()) {
+        if (auto ap = lhs.toAPInt(rhsValue->getType()->getIntegerBitWidth()))
+          out = refineLinearEquality(std::move(out), rhsValue, *ap);
+      }
+    } else if (!rhs.isTop()) {
       out = setValue(std::move(out), lhsValue, rhs);
+      if (lhsValue->getType()->isIntegerTy()) {
+        if (auto ap = rhs.toAPInt(lhsValue->getType()->getIntegerBitWidth()))
+          out = refineLinearEquality(std::move(out), lhsValue, *ap);
+      }
+    }
     break;
   case llvm::CmpInst::ICMP_NE:
-    if (!lhs.isTop() && !rhs.isTop() && lhs.value == rhs.value)
+    if (!lhs.isTop() && !rhs.isTop() && lhs == rhs)
+      return bottomState();
+    break;
+  case llvm::CmpInst::ICMP_ULE:
+    if (lhsValue->getType()->isIntegerTy() && !rhs.isTop() && rhs.isZero()) {
+      const unsigned bw = lhsValue->getType()->getIntegerBitWidth();
+      const llvm::APInt zero(bw, 0);
+      out = setValue(std::move(out), lhsValue, ExplicitValue::constant(zero));
+      out = refineLinearEquality(std::move(out), lhsValue, zero);
+    }
+    break;
+  case llvm::CmpInst::ICMP_UGE:
+    if (rhsValue->getType()->isIntegerTy() && !lhs.isTop() && lhs.isZero()) {
+      const unsigned bw = rhsValue->getType()->getIntegerBitWidth();
+      const llvm::APInt zero(bw, 0);
+      out = setValue(std::move(out), rhsValue, ExplicitValue::constant(zero));
+      out = refineLinearEquality(std::move(out), rhsValue, zero);
+    }
+    break;
+  case llvm::CmpInst::ICMP_ULT:
+    if (lhsValue->getType()->isIntegerTy() && !rhs.isTop() && rhs.isZero())
+      return bottomState();
+    break;
+  case llvm::CmpInst::ICMP_UGT:
+    if (rhsValue->getType()->isIntegerTy() && !lhs.isTop() && lhs.isZero())
       return bottomState();
     break;
   default:
@@ -747,7 +956,7 @@ ExplicitValueDomain::State ExplicitValueDomain::refineForPredicate(State out, co
 }
 
 ExplicitValueDomain::State ExplicitValueDomain::refineForCondition(State out, const llvm::Value *condition,
-                                  bool truthy) {
+                                  bool truthy, unsigned depth) {
   if (out.isBottom() || !condition)
     return out;
   if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
@@ -757,76 +966,150 @@ ExplicitValueDomain::State ExplicitValueDomain::refineForCondition(State out, co
     out = refineForPredicate(std::move(out), *cmp, truthy);
     if (out.isBottom())
       return out;
+  } else if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(condition)) {
+    if (bo->getType()->isIntegerTy(1) && depth < 8) {
+      const llvm::Value *op0 = bo->getOperand(0);
+      const llvm::Value *op1 = bo->getOperand(1);
+      if (bo->getOpcode() == llvm::Instruction::And) {
+        if (truthy) {
+          out = refineForCondition(std::move(out), op0, true, depth + 1);
+          out = refineForCondition(std::move(out), op1, true, depth + 1);
+          if (out.isBottom())
+            return out;
+        } else {
+          const ExplicitValue c0 = getConst(out, op0);
+          const ExplicitValue c1 = getConst(out, op1);
+          if (!c0.isTop() && !c0.isZero()) {
+            out = refineForCondition(std::move(out), op1, false, depth + 1);
+            if (out.isBottom())
+              return out;
+          } else if (!c1.isTop() && !c1.isZero()) {
+            out = refineForCondition(std::move(out), op0, false, depth + 1);
+            if (out.isBottom())
+              return out;
+          }
+        }
+      } else if (bo->getOpcode() == llvm::Instruction::Or) {
+        if (!truthy) {
+          out = refineForCondition(std::move(out), op0, false, depth + 1);
+          out = refineForCondition(std::move(out), op1, false, depth + 1);
+          if (out.isBottom())
+            return out;
+        } else {
+          const ExplicitValue c0 = getConst(out, op0);
+          const ExplicitValue c1 = getConst(out, op1);
+          if (!c0.isTop() && c0.isZero()) {
+            out = refineForCondition(std::move(out), op1, true, depth + 1);
+            if (out.isBottom())
+              return out;
+          } else if (!c1.isTop() && c1.isZero()) {
+            out = refineForCondition(std::move(out), op0, true, depth + 1);
+            if (out.isBottom())
+              return out;
+          }
+        }
+      } else if (bo->getOpcode() == llvm::Instruction::Xor) {
+        const ExplicitValue c0 = getConst(out, op0);
+        const ExplicitValue c1 = getConst(out, op1);
+        if (!c0.isTop()) {
+          out = refineForCondition(std::move(out), op1,
+                                   !c0.isZero() ? !truthy : truthy, depth + 1);
+          if (out.isBottom())
+            return out;
+        } else if (!c1.isTop()) {
+          out = refineForCondition(std::move(out), op0,
+                                   !c1.isZero() ? !truthy : truthy, depth + 1);
+          if (out.isBottom())
+            return out;
+        }
+      }
+    }
   } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
-    if (zext->getSrcTy()->isIntegerTy(1)) {
-      out = refineForCondition(std::move(out), zext->getOperand(0), truthy);
+    if (zext->getSrcTy()->isIntegerTy(1) && depth < 8) {
+      out = refineForCondition(std::move(out), zext->getOperand(0), truthy,
+                               depth + 1);
       if (out.isBottom())
         return out;
+      const unsigned dstBw = condition->getType()->getIntegerBitWidth();
       return setValue(std::move(out), condition,
-                      ExplicitValue::constant(truthy ? 1 : 0));
+                      ExplicitValue::constant(llvm::APInt(dstBw, truthy ? 1 : 0)));
     }
   } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
-    if (sext->getSrcTy()->isIntegerTy(1)) {
-      out = refineForCondition(std::move(out), sext->getOperand(0), truthy);
+    if (sext->getSrcTy()->isIntegerTy(1) && depth < 8) {
+      out = refineForCondition(std::move(out), sext->getOperand(0), truthy,
+                               depth + 1);
       if (out.isBottom())
         return out;
+      const unsigned dstBw = condition->getType()->getIntegerBitWidth();
       return setValue(std::move(out), condition,
-                      ExplicitValue::constant(truthy ? -1 : 0));
+                      ExplicitValue::constant(truthy ? llvm::APInt::getAllOnes(dstBw)
+                                                     : llvm::APInt(dstBw, 0)));
     }
   }
 
   const ExplicitValue current = getConst(out, condition);
   if (!current.isTop())
-    return (*current.value != 0) == truthy ? out : bottomState();
-  if (!truthy || condition->getType()->isIntegerTy(1)) {
+    return (!current.isZero() == truthy) ? out : bottomState();
+  if (!truthy) {
+    if (condition->getType()->isIntegerTy()) {
+      return setValue(std::move(out), condition,
+                      ExplicitValue::constant(llvm::APInt(
+                          condition->getType()->getIntegerBitWidth(), 0)));
+    }
+    if (condition->getType()->isPointerTy() &&
+        condition->getType()->getPointerAddressSpace() == 0) {
+      return setValue(std::move(out), condition, ExplicitValue::constant(0));
+    }
+  } else if (condition->getType()->isIntegerTy(1)) {
     return setValue(std::move(out), condition,
-                    ExplicitValue::constant(truthy ? 1 : 0));
+                    ExplicitValue::constant(llvm::APInt(1, 1)));
   }
   return out;
 }
 
 ExplicitValueDomain::State ExplicitValueDomain::refineForSwitch(const Transition &t, State out,
                                const llvm::SwitchInst &switchInst) {
-  const ExplicitValue current = getConst(out, switchInst.getCondition());
+  const llvm::Value *cond = switchInst.getCondition();
+  const ExplicitValue current = getConst(out, cond);
   const llvm::BasicBlock *target = t.target;
-  if (!target)
+  if (!target || !cond->getType()->isIntegerTy())
     return out;
+  const unsigned condBw = cond->getType()->getIntegerBitWidth();
+  const auto curAP = current.toAPInt(condBw);
 
   if (switchInst.getDefaultDest() == target) {
-    if (!current.isTop()) {
+    if (curAP) {
       for (const auto &caseHandle : switchInst.cases()) {
         if (caseHandle.getCaseSuccessor() == target)
           continue;
-        const auto val = constantIntValue(caseHandle.getCaseValue());
-        if (!val.has_value())
-          continue;
-        if (*current.value == *val)
+        if (caseHandle.getCaseValue()->getValue().eq(*curAP))
           return bottomState();
       }
     }
     return out;
   }
 
-  std::vector<int64_t> matchedCases;
+  std::vector<llvm::APInt> matchedCases;
   for (const auto &caseHandle : switchInst.cases()) {
     if (caseHandle.getCaseSuccessor() != target)
       continue;
-    const auto val = constantIntValue(caseHandle.getCaseValue());
-    if (!val.has_value())
-      return out;
-    matchedCases.push_back(*val);
+    matchedCases.push_back(caseHandle.getCaseValue()->getValue());
   }
 
   if (matchedCases.empty())
     return out;
-  if (!current.isTop()) {
-    if (std::find(matchedCases.begin(), matchedCases.end(), *current.value) ==
-        matchedCases.end())
-      return bottomState();
-    return out;
+  if (curAP) {
+    bool found = false;
+    for (const llvm::APInt &val : matchedCases) {
+      if (val.eq(*curAP)) {
+        found = true;
+        break;
+      }
+    }
+    return found ? out : bottomState();
   }
   if (matchedCases.size() == 1) {
-    return setValue(std::move(out), switchInst.getCondition(),
+    return setValue(std::move(out), cond,
                     ExplicitValue::constant(matchedCases.front()));
   }
   return out;
@@ -871,205 +1154,240 @@ ExplicitValue ExplicitValueDomain::returnedValue(const llvm::Function &callee,
 }
 
 ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &I,
-                                           const State &state) {
-  if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(&I)) {
-    if (const auto val = constantIntValue(C))
-      return ExplicitValue::constant(*val);
-    return ExplicitValue::top();
-  }
-  const unsigned bw = I.getType()->isIntegerTy()
-                          ? I.getType()->getIntegerBitWidth()
-                          : 64;
-  if (bw == 0 || bw > 64)
-    return ExplicitValue::top();
+                                           const State &state,
+                                           bool pruneOnUB) {
+  if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(&I))
+    return ExplicitValue::constant(C->getValue());
 
-  // Use LLVM's ConstantRange arithmetic for exact constants.  This preserves
-  // machine-width wrapping and the signed/unsigned distinction, including
-  // shifts, instead of relying on host int64_t overflow behavior.
-  if (auto scalar = machine_integer::transfer(
-          I, [&](const llvm::Value *v) {
-            const ExplicitValue value = getConst(state, v);
-            return value.isTop() ? Interval::top()
-                                 : Interval::point(*value.value);
-          })) {
-    if (scalar->isPoint())
-      return ExplicitValue::constant(*scalar->lo);
-  }
+  const bool isInt = I.getType()->isIntegerTy();
+  const unsigned bw = isInt ? I.getType()->getIntegerBitWidth() : 0;
+  if (isInt && bw == 0)
+    return ExplicitValue::top();
 
   switch (I.getOpcode()) {
   case llvm::Instruction::Add: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    int64_t sum;
-    if (!L.isTop() && !R.isTop() &&
-        !__builtin_add_overflow(*L.value, *R.value, &sum))
-      return ExplicitValue::constant(normalizeForBitWidth(sum, bw));
+    if (!isInt)
+      return ExplicitValue::top();
+    const auto la = getConst(state, I.getOperand(0)).toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if (la && ra)
+      return ExplicitValue::constant(*la + *ra);
     return ExplicitValue::top();
   }
   case llvm::Instruction::Sub: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    int64_t diff;
-    if (!L.isTop() && !R.isTop() &&
-        !__builtin_sub_overflow(*L.value, *R.value, &diff))
-      return ExplicitValue::constant(normalizeForBitWidth(diff, bw));
+    if (!isInt)
+      return ExplicitValue::top();
+    if (I.getOperand(0) == I.getOperand(1) &&
+        !isUndefOrPoison(I.getOperand(0)))
+      return ExplicitValue::constant(llvm::APInt(bw, 0));
+    const auto la = getConst(state, I.getOperand(0)).toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if (la && ra)
+      return ExplicitValue::constant(*la - *ra);
     return ExplicitValue::top();
   }
   case llvm::Instruction::Mul: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    int64_t prod;
-    if (!L.isTop() && !R.isTop() &&
-        !__builtin_mul_overflow(*L.value, *R.value, &prod))
-      return ExplicitValue::constant(normalizeForBitWidth(prod, bw));
+    if (!isInt)
+      return ExplicitValue::top();
+    const auto la = getConst(state, I.getOperand(0)).toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if ((la && la->isZero()) || (ra && ra->isZero()))
+      return ExplicitValue::constant(llvm::APInt(bw, 0));
+    if (la && ra)
+      return ExplicitValue::constant(*la * *ra);
     return ExplicitValue::top();
   }
   case llvm::Instruction::SDiv: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    if (!L.isTop() && !R.isTop() && *R.value != 0 &&
-        !(*L.value == std::numeric_limits<int64_t>::min() && *R.value == -1))
-      return ExplicitValue::constant(
-          normalizeForBitWidth(*L.value / *R.value, bw));
+    if (!isInt)
+      return ExplicitValue::top();
+    const auto la = getConst(state, I.getOperand(0)).toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if (ra && ra->isZero())
+      return ubOrTop(pruneOnUB);
+    if (la && ra) {
+      if (la->isMinSignedValue() && ra->isAllOnes())
+        return ubOrTop(pruneOnUB);
+      return ExplicitValue::constant(la->sdiv(*ra));
+    }
     return ExplicitValue::top();
   }
   case llvm::Instruction::UDiv: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    if (!L.isTop() && !R.isTop()) {
-      uint64_t mask = (bw == 64) ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1);
-      uint64_t ul = static_cast<uint64_t>(*L.value) & mask;
-      uint64_t ur = static_cast<uint64_t>(*R.value) & mask;
-      if (ur != 0)
-        return ExplicitValue::constant(
-            normalizeForBitWidth(static_cast<int64_t>(ul / ur), bw));
-    }
+    if (!isInt)
+      return ExplicitValue::top();
+    const auto la = getConst(state, I.getOperand(0)).toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if (ra && ra->isZero())
+      return ubOrTop(pruneOnUB);
+    if (la && ra)
+      return ExplicitValue::constant(la->udiv(*ra));
     return ExplicitValue::top();
   }
   case llvm::Instruction::SRem: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    if (!L.isTop() && !R.isTop() && *R.value != 0 &&
-        !(*L.value == std::numeric_limits<int64_t>::min() && *R.value == -1))
-      return ExplicitValue::constant(
-          normalizeForBitWidth(*L.value % *R.value, bw));
+    if (!isInt)
+      return ExplicitValue::top();
+    const auto la = getConst(state, I.getOperand(0)).toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if (ra && ra->isZero())
+      return ubOrTop(pruneOnUB);
+    if (la && ra) {
+      if (la->isMinSignedValue() && ra->isAllOnes())
+        return ubOrTop(pruneOnUB);
+      return ExplicitValue::constant(la->srem(*ra));
+    }
     return ExplicitValue::top();
   }
   case llvm::Instruction::URem: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    if (!L.isTop() && !R.isTop()) {
-      uint64_t mask = (bw == 64) ? ~uint64_t{0} : ((uint64_t{1} << bw) - 1);
-      uint64_t ul = static_cast<uint64_t>(*L.value) & mask;
-      uint64_t ur = static_cast<uint64_t>(*R.value) & mask;
-      if (ur != 0)
-        return ExplicitValue::constant(
-            normalizeForBitWidth(static_cast<int64_t>(ul % ur), bw));
-    }
+    if (!isInt)
+      return ExplicitValue::top();
+    const auto la = getConst(state, I.getOperand(0)).toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if (ra && ra->isZero())
+      return ubOrTop(pruneOnUB);
+    if (la && ra)
+      return ExplicitValue::constant(la->urem(*ra));
     return ExplicitValue::top();
   }
   case llvm::Instruction::Trunc: {
-    auto V = getConst(state, I.getOperand(0));
-    if (V.isTop() || !I.getType()->isIntegerTy())
+    const llvm::Value *op0 = I.getOperand(0);
+    if (!isInt || !op0->getType()->isIntegerTy())
       return ExplicitValue::top();
-    return ExplicitValue::constant(normalizeForBitWidth(*V.value, bw));
+    const unsigned srcBw = op0->getType()->getIntegerBitWidth();
+    if (srcBw == 0 || bw >= srcBw)
+      return ExplicitValue::top();
+    if (const auto sa = getConst(state, op0).toAPInt(srcBw))
+      return ExplicitValue::constant(sa->trunc(bw));
+    return ExplicitValue::top();
   }
   case llvm::Instruction::ZExt: {
     const llvm::Value *op0 = I.getOperand(0);
-    auto V = getConst(state, op0);
-    if (V.isTop() || !op0->getType()->isIntegerTy())
+    if (!isInt || !op0->getType()->isIntegerTy())
       return ExplicitValue::top();
-    unsigned wIn = op0->getType()->getIntegerBitWidth();
-    if (wIn == 0 || wIn > 64)
+    const unsigned srcBw = op0->getType()->getIntegerBitWidth();
+    if (srcBw == 0 || bw <= srcBw)
       return ExplicitValue::top();
-    if (wIn < 64) {
-      uint64_t mask = (uint64_t{1} << wIn) - 1;
-      return ExplicitValue::constant(
-          static_cast<int64_t>(static_cast<uint64_t>(*V.value) & mask));
-    }
-    return *V.value >= 0 ? V : ExplicitValue::top();
+    if (const auto sa = getConst(state, op0).toAPInt(srcBw))
+      return ExplicitValue::constant(sa->zext(bw));
+    return ExplicitValue::top();
   }
   case llvm::Instruction::SExt: {
     const llvm::Value *op0 = I.getOperand(0);
-    auto V = getConst(state, op0);
-    if (V.isTop() || !op0->getType()->isIntegerTy())
+    if (!isInt || !op0->getType()->isIntegerTy())
       return ExplicitValue::top();
-    unsigned wIn = op0->getType()->getIntegerBitWidth();
-    if (wIn == 0 || wIn > 64)
+    const unsigned srcBw = op0->getType()->getIntegerBitWidth();
+    if (srcBw == 0 || bw <= srcBw)
       return ExplicitValue::top();
-    if (wIn == 64)
-      return V;
-    uint64_t mask = (uint64_t{1} << wIn) - 1;
-    uint64_t u = static_cast<uint64_t>(*V.value) & mask;
-    if (u & (uint64_t{1} << (wIn - 1)))
-      u |= ~mask;
-    return ExplicitValue::constant(static_cast<int64_t>(u));
+    if (const auto sa = getConst(state, op0).toAPInt(srcBw))
+      return ExplicitValue::constant(sa->sext(bw));
+    return ExplicitValue::top();
   }
   case llvm::Instruction::BitCast: {
     const llvm::Value *op0 = I.getOperand(0);
-    if ((op0->getType()->isIntegerTy() && I.getType()->isIntegerTy() &&
+    if ((op0->getType()->isIntegerTy() && isInt &&
          op0->getType()->getIntegerBitWidth() == bw) ||
         (op0->getType()->isPointerTy() && I.getType()->isPointerTy()))
       return getConst(state, op0);
     return ExplicitValue::top();
   }
-  case llvm::Instruction::PtrToInt:
-  case llvm::Instruction::IntToPtr:
-    return getConst(state, I.getOperand(0));
+  case llvm::Instruction::PtrToInt: {
+    const llvm::Value *op0 = I.getOperand(0);
+    if (!isInt || !op0->getType()->isPointerTy())
+      return ExplicitValue::top();
+    const ExplicitValue src = getConst(state, op0);
+    if (src.isTop() || src.isBottom())
+      return src;
+    const unsigned ptrBw =
+        pointerBitWidth(op0->getType(), moduleForInstruction(I));
+    if (const auto ptrAP = src.toAPInt(ptrBw))
+      return ExplicitValue::constant(ptrAP->zextOrTrunc(bw));
+    return ExplicitValue::top();
+  }
+  case llvm::Instruction::IntToPtr: {
+    const llvm::Value *op0 = I.getOperand(0);
+    if (!I.getType()->isPointerTy() || !op0->getType()->isIntegerTy())
+      return ExplicitValue::top();
+    const ExplicitValue src = getConst(state, op0);
+    if (src.isTop() || src.isBottom())
+      return src;
+    const unsigned srcBw = op0->getType()->getIntegerBitWidth();
+    const unsigned ptrBw =
+        pointerBitWidth(I.getType(), moduleForInstruction(I));
+    if (const auto intAP = src.toAPInt(srcBw))
+      return ExplicitValue::constant(intAP->zextOrTrunc(ptrBw));
+    return ExplicitValue::top();
+  }
   case llvm::Instruction::And: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    const int64_t allOnes = bw == 1 ? 1 : -1;
-    if ((!L.isTop() && *L.value == 0) || (!R.isTop() && *R.value == 0))
-      return ExplicitValue::constant(0);
-    if (!L.isTop() && *L.value == allOnes)
+    if (!isInt)
+      return ExplicitValue::top();
+    const ExplicitValue L = getConst(state, I.getOperand(0));
+    const ExplicitValue R = getConst(state, I.getOperand(1));
+    const auto la = L.toAPInt(bw);
+    const auto ra = R.toAPInt(bw);
+    if ((la && la->isZero()) || (ra && ra->isZero()))
+      return ExplicitValue::constant(llvm::APInt(bw, 0));
+    if (la && la->isAllOnes())
       return R;
-    if (!R.isTop() && *R.value == allOnes)
+    if (ra && ra->isAllOnes())
       return L;
-    if (!L.isTop() && !R.isTop())
-      return ExplicitValue::constant(
-          normalizeForBitWidth(*L.value & *R.value, bw));
+    if (la && ra)
+      return ExplicitValue::constant(*la & *ra);
     return ExplicitValue::top();
   }
   case llvm::Instruction::Or: {
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    const int64_t allOnes = bw == 1 ? 1 : -1;
-    if (!L.isTop() && *L.value == allOnes)
-      return ExplicitValue::constant(allOnes);
-    if (!R.isTop() && *R.value == allOnes)
-      return ExplicitValue::constant(allOnes);
-    if (!L.isTop() && *L.value == 0)
+    if (!isInt)
+      return ExplicitValue::top();
+    const ExplicitValue L = getConst(state, I.getOperand(0));
+    const ExplicitValue R = getConst(state, I.getOperand(1));
+    const auto la = L.toAPInt(bw);
+    const auto ra = R.toAPInt(bw);
+    if ((la && la->isAllOnes()) || (ra && ra->isAllOnes()))
+      return ExplicitValue::constant(llvm::APInt::getAllOnes(bw));
+    if (la && la->isZero())
       return R;
-    if (!R.isTop() && *R.value == 0)
+    if (ra && ra->isZero())
       return L;
-    if (!L.isTop() && !R.isTop())
-      return ExplicitValue::constant(
-          normalizeForBitWidth(*L.value | *R.value, bw));
+    if (la && ra)
+      return ExplicitValue::constant(*la | *ra);
     return ExplicitValue::top();
   }
   case llvm::Instruction::Xor: {
-    if (I.getOperand(0) == I.getOperand(1))
-      return ExplicitValue::constant(0);
-    auto L = getConst(state, I.getOperand(0));
-    auto R = getConst(state, I.getOperand(1));
-    if (!L.isTop() && *L.value == 0)
+    if (!isInt)
+      return ExplicitValue::top();
+    if (I.getOperand(0) == I.getOperand(1) &&
+        !isUndefOrPoison(I.getOperand(0)))
+      return ExplicitValue::constant(llvm::APInt(bw, 0));
+    const ExplicitValue L = getConst(state, I.getOperand(0));
+    const ExplicitValue R = getConst(state, I.getOperand(1));
+    const auto la = L.toAPInt(bw);
+    const auto ra = R.toAPInt(bw);
+    if (la && la->isZero())
       return R;
-    if (!R.isTop() && *R.value == 0)
+    if (ra && ra->isZero())
       return L;
-    if (!L.isTop() && !R.isTop())
-      return ExplicitValue::constant(
-          normalizeForBitWidth(*L.value ^ *R.value, bw));
+    if (la && ra)
+      return ExplicitValue::constant(*la ^ *ra);
     return ExplicitValue::top();
   }
   case llvm::Instruction::Shl:
   case llvm::Instruction::LShr:
   case llvm::Instruction::AShr: {
-    // The exact-constant path above handles constant operands. Preserve the
-    // common zero-shift identity when only the shift amount is known.
-    const ExplicitValue amount = getConst(state, I.getOperand(1));
-    if (!amount.isTop() && *amount.value == 0)
-      return getConst(state, I.getOperand(0));
+    if (!isInt)
+      return ExplicitValue::top();
+    const ExplicitValue L = getConst(state, I.getOperand(0));
+    const auto la = L.toAPInt(bw);
+    const auto ra = getConst(state, I.getOperand(1)).toAPInt(bw);
+    if (ra) {
+      if (ra->uge(bw))
+        return ubOrTop(pruneOnUB);
+      if (ra->isZero())
+        return L;
+      if (la) {
+        if (I.getOpcode() == llvm::Instruction::Shl)
+          return ExplicitValue::constant(la->shl(*ra));
+        if (I.getOpcode() == llvm::Instruction::LShr)
+          return ExplicitValue::constant(la->lshr(*ra));
+        return ExplicitValue::constant(la->ashr(*ra));
+      }
+    }
     return ExplicitValue::top();
   }
   case llvm::Instruction::Freeze:
@@ -1077,50 +1395,42 @@ ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &
     return getConst(state, I.getOperand(0));
   case llvm::Instruction::ICmp: {
     const auto *Cmp = llvm::cast<llvm::ICmpInst>(&I);
-    if (bw != 1)
+    if (!isInt || bw != 1)
       return ExplicitValue::top();
     const llvm::Value *op0 = Cmp->getOperand(0);
     const llvm::Value *op1 = Cmp->getOperand(1);
     const llvm::CmpInst::Predicate pred = Cmp->getPredicate();
-    if (op0 == op1 && (op0->getType()->isIntegerTy() ||
-                       op0->getType()->isPointerTy())) {
+    if (op0 == op1 && !isUndefOrPoison(op0) &&
+        (op0->getType()->isIntegerTy() || op0->getType()->isPointerTy())) {
       switch (pred) {
       case llvm::CmpInst::ICMP_EQ:
       case llvm::CmpInst::ICMP_SLE:
       case llvm::CmpInst::ICMP_SGE:
       case llvm::CmpInst::ICMP_ULE:
       case llvm::CmpInst::ICMP_UGE:
-        return ExplicitValue::constant(1);
+        return ExplicitValue::constant(llvm::APInt(1, 1));
       case llvm::CmpInst::ICMP_NE:
       case llvm::CmpInst::ICMP_SLT:
       case llvm::CmpInst::ICMP_SGT:
       case llvm::CmpInst::ICMP_ULT:
       case llvm::CmpInst::ICMP_UGT:
-        return ExplicitValue::constant(0);
+        return ExplicitValue::constant(llvm::APInt(1, 0));
       default:
         return ExplicitValue::top();
       }
     }
-    if (!op0->getType()->isIntegerTy() ||
-        op0->getType()->getIntegerBitWidth() > 64) {
+    unsigned opBw = 0;
+    if (op0->getType()->isIntegerTy())
+      opBw = op0->getType()->getIntegerBitWidth();
+    else if (op0->getType()->isPointerTy())
+      opBw = pointerBitWidth(op0->getType(), moduleForInstruction(I));
+    if (opBw == 0)
       return ExplicitValue::top();
-    }
-    auto L = getConst(state, op0);
-    auto R = getConst(state, op1);
-    if (!L.isTop() && !R.isTop()) {
-      const unsigned opBw = op0->getType()->getIntegerBitWidth();
-      int64_t lVal = *L.value;
-      int64_t rVal = *R.value;
-      if (opBw == 1 && llvm::CmpInst::isSigned(pred)) {
-        lVal = (lVal & 1) ? int64_t{-1} : int64_t{0};
-        rVal = (rVal & 1) ? int64_t{-1} : int64_t{0};
-      } else if (llvm::CmpInst::isUnsigned(pred) && opBw < 64) {
-        uint64_t mask = (uint64_t{1} << opBw) - 1;
-        lVal = static_cast<int64_t>(static_cast<uint64_t>(lVal) & mask);
-        rVal = static_cast<int64_t>(static_cast<uint64_t>(rVal) & mask);
-      }
+    const auto la = getConst(state, op0).toAPInt(opBw);
+    const auto ra = getConst(state, op1).toAPInt(opBw);
+    if (la && ra) {
       return ExplicitValue::constant(
-          evaluatePredicate(pred, lVal, rVal) ? 1 : 0);
+          llvm::APInt(1, evaluateAPIntPredicate(pred, *la, *ra) ? 1u : 0u));
     }
     return ExplicitValue::top();
   }
@@ -1137,8 +1447,8 @@ ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &
     auto C = getConst(state, I.getOperand(0));
     auto T = getConst(state, I.getOperand(1));
     auto F = getConst(state, I.getOperand(2));
-    if (!C.isTop())
-      return (*C.value != 0) ? T : F;
+    if (!C.isTop() && !C.isBottom())
+      return !C.isZero() ? T : F;
     return T.join(F);
   }
   default:

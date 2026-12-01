@@ -36,8 +36,10 @@ set(SIFA_SOURCES
   Domain/Numeric/CongruenceDomain.cpp
   Domain/Numeric/GaugeDomain.cpp
   Domain/Numeric/IntervalDomain.cpp
+  Domain/Numeric/KnownBitsDomain.cpp
   Domain/Numeric/OctagonDomain.cpp
   Domain/Numeric/OctagonState.cpp
+  Domain/Numeric/SplitWrappedIntervalDomain.cpp
   Domain/Numeric/WrappedIntervalDomain.cpp
   Domain/Symbolic/EqDomain.cpp
   Domain/Symbolic/ExplicitValueDomain.cpp

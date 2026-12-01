@@ -339,7 +339,11 @@ Interval intersectWithLower(const Interval &input,
 }
 
 bool isDefinitelyNonNegative(const Interval &interval) {
-  return interval.lo.has_value() && *interval.lo >= 0;
+  return !interval.isBottom() && interval.lo.has_value() && *interval.lo >= 0;
+}
+
+bool isDefinitelyNegative(const Interval &interval) {
+  return !interval.isBottom() && interval.hi.has_value() && *interval.hi < 0;
 }
 
 bool evaluateUnsignedPredicate(llvm::CmpInst::Predicate predicate, uint64_t lhs,
@@ -534,8 +538,11 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
   if (lhs.isBottom() || rhs.isBottom())
     return bottomState();
 
-  if (lhsValue->getType()->isIntegerTy(1) &&
-      llvm::CmpInst::isSigned(predicate)) {
+  const unsigned opBw = lhsValue->getType()->isIntegerTy()
+                            ? lhsValue->getType()->getIntegerBitWidth()
+                            : 0;
+
+  if (opBw == 1 && llvm::CmpInst::isSigned(predicate)) {
     if (lhs.isPoint() && rhs.isPoint()) {
       const int64_t lSigned = (*lhs.lo & 1) ? int64_t{-1} : int64_t{0};
       const int64_t rSigned = (*rhs.lo & 1) ? int64_t{-1} : int64_t{0};
@@ -547,6 +554,100 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
   }
 
   if (llvm::CmpInst::isUnsigned(predicate)) {
+    if (opBw >= 1 && opBw <= 64) {
+      if (lhs.isPoint() && rhs.isPoint()) {
+        const uint64_t mask =
+            opBw == 64 ? ~uint64_t{0} : ((uint64_t{1} << opBw) - 1);
+        const uint64_t uL = static_cast<uint64_t>(*lhs.lo) & mask;
+        const uint64_t uR = static_cast<uint64_t>(*rhs.lo) & mask;
+        return evaluateUnsignedPredicate(predicate, uL, uR) ? out
+                                                            : bottomState();
+      }
+
+      const bool swapped = (predicate == llvm::CmpInst::ICMP_UGT ||
+                            predicate == llvm::CmpInst::ICMP_UGE);
+      const bool strict = (predicate == llvm::CmpInst::ICMP_ULT ||
+                           predicate == llvm::CmpInst::ICMP_UGT);
+      const Interval &a = swapped ? rhs : lhs;
+      const Interval &b = swapped ? lhs : rhs;
+
+      const Interval aPos = opBw == 1 ? a.intersect(Interval{0, 1, false})
+                                      : intersectWithLower(a, int64_t{0});
+      const Interval aNeg =
+          opBw == 1 ? Interval::bottom() : intersectWithUpper(a, int64_t{-1});
+      const Interval bPos = opBw == 1 ? b.intersect(Interval{0, 1, false})
+                                      : intersectWithLower(b, int64_t{0});
+      const Interval bNeg =
+          opBw == 1 ? Interval::bottom() : intersectWithUpper(b, int64_t{-1});
+
+      auto refineSignedPair =
+          [](const Interval &x, const Interval &y,
+             bool isStrict) -> std::pair<Interval, Interval> {
+        if (x.isBottom() || y.isBottom())
+          return {Interval::bottom(), Interval::bottom()};
+        if (!isStrict) {
+          Interval rX = intersectWithUpper(x, y.hi);
+          Interval rY = intersectWithLower(y, x.lo);
+          if (rX.isBottom() || rY.isBottom())
+            return {Interval::bottom(), Interval::bottom()};
+          return {rX, rY};
+        }
+        bool xOverflow = false;
+        bool yOverflow = false;
+        const auto upper = decrementBound(y.hi, yOverflow);
+        const auto lower = incrementBound(x.lo, xOverflow);
+        if (xOverflow || yOverflow)
+          return {Interval::bottom(), Interval::bottom()};
+        Interval rX = intersectWithUpper(x, upper);
+        Interval rY = intersectWithLower(y, lower);
+        if (rX.isBottom() || rY.isBottom())
+          return {Interval::bottom(), Interval::bottom()};
+        return {rX, rY};
+      };
+
+      Interval outA = Interval::bottom();
+      Interval outB = Interval::bottom();
+      auto accumulate = [&](const Interval &rA, const Interval &rB) {
+        if (rA.isBottom() || rB.isBottom())
+          return;
+        outA = outA.join(rA);
+        outB = outB.join(rB);
+      };
+
+      // Partition signed values into non-negative and strictly-negative pieces.
+      // Unsigned ordering coincides with signed ordering within each piece,
+      // every non-negative value is strictly <u every strictly-negative value,
+      // and no strictly-negative value is <=u any non-negative value.
+      if (!aPos.isBottom() && !bPos.isBottom()) {
+        auto [rA, rB] = refineSignedPair(aPos, bPos, strict);
+        accumulate(rA, rB);
+      }
+      if (!aNeg.isBottom() && !bNeg.isBottom()) {
+        auto [rA, rB] = refineSignedPair(aNeg, bNeg, strict);
+        accumulate(rA, rB);
+      }
+      if (!aPos.isBottom() && !bNeg.isBottom()) {
+        accumulate(aPos, bNeg);
+      }
+
+      if (outA.isBottom() || outB.isBottom())
+        return bottomState();
+
+      if (opBw == 1) {
+        if (a.isTop() && outA == Interval{0, 1, false})
+          outA = Interval::top();
+        if (b.isTop() && outB == Interval{0, 1, false})
+          outB = Interval::top();
+      }
+
+      const Interval &refinedL = swapped ? outB : outA;
+      const Interval &refinedR = swapped ? outA : outB;
+      out = setOperandInterval(std::move(out), lhsValue, refinedL);
+      if (out.isBottom())
+        return out;
+      return setOperandInterval(std::move(out), rhsValue, refinedR);
+    }
+
     if (!isDefinitelyNonNegative(lhs) || !isDefinitelyNonNegative(rhs))
       return out;
     switch (predicate) {
@@ -568,18 +669,13 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
   }
 
   if (lhs.isPoint() && rhs.isPoint()) {
-    bool ok = false;
-    if (llvm::CmpInst::isUnsigned(predicate)) {
-      ok = evaluateUnsignedPredicate(predicate, static_cast<uint64_t>(*lhs.lo),
-                                     static_cast<uint64_t>(*rhs.lo));
-    } else {
-      ok = evaluateSignedPredicate(predicate, *lhs.lo, *rhs.lo);
-    }
-    return ok ? out : bottomState();
+    return evaluateSignedPredicate(predicate, *lhs.lo, *rhs.lo) ? out
+                                                                : bottomState();
   }
 
   Interval refinedL = lhs;
   Interval refinedR = rhs;
+  const bool fitsSigned64 = (opBw >= 1 && opBw <= 64);
 
   switch (predicate) {
   case llvm::CmpInst::ICMP_EQ: {
@@ -599,7 +695,9 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
     bool rhsOverflow = false;
     const auto upper = decrementBound(rhs.hi, rhsOverflow);
     const auto lower = incrementBound(lhs.lo, lhsOverflow);
-    if (rhsOverflow || lhsOverflow)
+    if (rhsOverflow && (fitsSigned64 || lhs.lo.has_value()))
+      return bottomState();
+    if (lhsOverflow && (fitsSigned64 || rhs.hi.has_value()))
       return bottomState();
     refinedL = intersectWithUpper(lhs, upper);
     refinedR = intersectWithLower(rhs, lower);
@@ -614,7 +712,9 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
     bool rhsOverflow = false;
     const auto lower = incrementBound(rhs.lo, lhsOverflow);
     const auto upper = decrementBound(lhs.hi, rhsOverflow);
-    if (lhsOverflow || rhsOverflow)
+    if (lhsOverflow && (fitsSigned64 || lhs.hi.has_value()))
+      return bottomState();
+    if (rhsOverflow && (fitsSigned64 || rhs.lo.has_value()))
       return bottomState();
     refinedL = intersectWithLower(lhs, lower);
     refinedR = intersectWithUpper(rhs, upper);
@@ -637,6 +737,100 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
   return out;
 }
 
+struct ConjunctComparison {
+  const llvm::ICmpInst *cmp = nullptr;
+  bool truthy = true;
+};
+
+void collectConditionConjuncts(
+    const llvm::Value *condition, bool truthy, unsigned depth,
+    std::vector<ConjunctComparison> &comparisons,
+    std::vector<std::pair<const llvm::Value *, int64_t>> &valueBounds,
+    std::vector<const llvm::Value *> &nonZeroValues, bool &contradiction) {
+  if (!condition || contradiction)
+    return;
+  if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
+    const bool isTrue = !constant->isZero();
+    if (isTrue != truthy)
+      contradiction = true;
+    return;
+  }
+  if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
+    comparisons.push_back({cmp, truthy});
+    valueBounds.emplace_back(cmp, truthy ? int64_t{1} : int64_t{0});
+    return;
+  }
+  if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(condition)) {
+    if (bo->getType()->isIntegerTy(1) && depth < 8) {
+      if (bo->getOpcode() == llvm::Instruction::And && truthy) {
+        valueBounds.emplace_back(bo, int64_t{1});
+        collectConditionConjuncts(bo->getOperand(0), true, depth + 1,
+                                  comparisons, valueBounds, nonZeroValues,
+                                  contradiction);
+        collectConditionConjuncts(bo->getOperand(1), true, depth + 1,
+                                  comparisons, valueBounds, nonZeroValues,
+                                  contradiction);
+        return;
+      }
+      if (bo->getOpcode() == llvm::Instruction::Or && !truthy) {
+        valueBounds.emplace_back(bo, int64_t{0});
+        collectConditionConjuncts(bo->getOperand(0), false, depth + 1,
+                                  comparisons, valueBounds, nonZeroValues,
+                                  contradiction);
+        collectConditionConjuncts(bo->getOperand(1), false, depth + 1,
+                                  comparisons, valueBounds, nonZeroValues,
+                                  contradiction);
+        return;
+      }
+      if (bo->getOpcode() == llvm::Instruction::Xor) {
+        if (const auto *c0 =
+                llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
+          if (c0->getBitWidth() == 1) {
+            valueBounds.emplace_back(bo, truthy ? int64_t{1} : int64_t{0});
+            collectConditionConjuncts(bo->getOperand(1),
+                                      c0->isOne() ? !truthy : truthy, depth + 1,
+                                      comparisons, valueBounds, nonZeroValues,
+                                      contradiction);
+            return;
+          }
+        } else if (const auto *c1 =
+                       llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
+          if (c1->getBitWidth() == 1) {
+            valueBounds.emplace_back(bo, truthy ? int64_t{1} : int64_t{0});
+            collectConditionConjuncts(bo->getOperand(0),
+                                      c1->isOne() ? !truthy : truthy, depth + 1,
+                                      comparisons, valueBounds, nonZeroValues,
+                                      contradiction);
+            return;
+          }
+        }
+      }
+    }
+  } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
+    if (zext->getSrcTy()->isIntegerTy(1) && depth < 8) {
+      valueBounds.emplace_back(zext, truthy ? int64_t{1} : int64_t{0});
+      collectConditionConjuncts(zext->getOperand(0), truthy, depth + 1,
+                                comparisons, valueBounds, nonZeroValues,
+                                contradiction);
+      return;
+    }
+  } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
+    if (sext->getSrcTy()->isIntegerTy(1) && depth < 8) {
+      valueBounds.emplace_back(sext, truthy ? int64_t{-1} : int64_t{0});
+      collectConditionConjuncts(sext->getOperand(0), truthy, depth + 1,
+                                comparisons, valueBounds, nonZeroValues,
+                                contradiction);
+      return;
+    }
+  }
+
+  if (!truthy || condition->getType()->isIntegerTy(1)) {
+    valueBounds.emplace_back(condition, truthy ? int64_t{1} : int64_t{0});
+  } else {
+    nonZeroValues.push_back(condition);
+  }
+}
+
 IntervalState refineForCondition(IntervalState out,
                                  const llvm::Value *condition, bool truthy,
                                  const HeapRegionOracle *oracle = nullptr,
@@ -644,92 +838,97 @@ IntervalState refineForCondition(IntervalState out,
                                  unsigned depth = 0) {
   if (out.isBottom() || !condition)
     return out;
-  if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(condition)) {
-    const bool isTrue = !constant->isZero();
-    return isTrue == truthy ? out : bottomState();
-  }
-  if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(condition)) {
-    out = refineForPredicate(std::move(out), *cmp, truthy, oracle, dl);
-    if (!out.isBottom() &&
-        !propagateComparison(
-            *cmp, truthy,
-            [&](const llvm::Value *v) { return getInterval(out, v); },
-            [&](const llvm::Value *v, const Interval &iv) {
-              IntervalDomain::refineInterval(out, v, iv);
-              return !out.isBottom();
-            }))
-      return IntervalState(true);
-    if (out.isBottom())
-      return out;
-  } else if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(condition)) {
-    if (bo->getType()->isIntegerTy(1) && depth < 8) {
-      if (bo->getOpcode() == llvm::Instruction::And && truthy) {
-        out = refineForCondition(std::move(out), bo->getOperand(0), true,
-                                 oracle, dl, depth + 1);
-        out = refineForCondition(std::move(out), bo->getOperand(1), true,
-                                 oracle, dl, depth + 1);
-        if (out.isBottom())
-          return out;
-      } else if (bo->getOpcode() == llvm::Instruction::Or && !truthy) {
-        out = refineForCondition(std::move(out), bo->getOperand(0), false,
-                                 oracle, dl, depth + 1);
-        out = refineForCondition(std::move(out), bo->getOperand(1), false,
-                                 oracle, dl, depth + 1);
-        if (out.isBottom())
-          return out;
-      } else if (bo->getOpcode() == llvm::Instruction::Xor) {
-        if (const auto *c0 =
-                llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0))) {
-          if (c0->getBitWidth() == 1) {
-            out = refineForCondition(std::move(out), bo->getOperand(1),
-                                     c0->isOne() ? !truthy : truthy, oracle, dl,
-                                     depth + 1);
-            if (out.isBottom())
-              return out;
-          }
-        } else if (const auto *c1 =
-                       llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1))) {
-          if (c1->getBitWidth() == 1) {
-            out = refineForCondition(std::move(out), bo->getOperand(0),
-                                     c1->isOne() ? !truthy : truthy, oracle, dl,
-                                     depth + 1);
-            if (out.isBottom())
-              return out;
-          }
-        }
-      }
-    }
-  } else if (const auto *zext = llvm::dyn_cast<llvm::ZExtInst>(condition)) {
-    if (zext->getSrcTy()->isIntegerTy(1) && depth < 8) {
-      out = refineForCondition(std::move(out), zext->getOperand(0), truthy,
-                               oracle, dl, depth + 1);
-      if (out.isBottom())
-        return out;
-      return setOperandInterval(std::move(out), condition,
-                                Interval::point(truthy ? 1 : 0));
-    }
-  } else if (const auto *sext = llvm::dyn_cast<llvm::SExtInst>(condition)) {
-    if (sext->getSrcTy()->isIntegerTy(1) && depth < 8) {
-      out = refineForCondition(std::move(out), sext->getOperand(0), truthy,
-                               oracle, dl, depth + 1);
-      if (out.isBottom())
-        return out;
-      return setOperandInterval(std::move(out), condition,
-                                Interval::point(truthy ? -1 : 0));
-    }
-  }
 
-  if (!truthy || condition->getType()->isIntegerTy(1)) {
+  std::vector<ConjunctComparison> comparisons;
+  std::vector<std::pair<const llvm::Value *, int64_t>> valueBounds;
+  std::vector<const llvm::Value *> nonZeroValues;
+  bool contradiction = false;
+  collectConditionConjuncts(condition, truthy, depth, comparisons, valueBounds,
+                            nonZeroValues, contradiction);
+  if (contradiction)
+    return bottomState();
+
+  for (const auto &vb : valueBounds) {
     const Interval refined =
-        getInterval(out, condition).intersect(Interval::point(truthy ? 1 : 0));
+        getInterval(out, vb.first).intersect(Interval::point(vb.second));
     if (refined.isBottom())
       return bottomState();
-    return setOperandInterval(std::move(out), condition, refined);
+    out = setOperandInterval(std::move(out), vb.first, refined);
+    if (out.isBottom())
+      return out;
   }
 
-  const Interval cur = getInterval(out, condition);
-  if (cur.isPoint() && cur.lo && *cur.lo == 0)
-    return bottomState();
+  for (const llvm::Value *nz : nonZeroValues) {
+    const Interval cur = getInterval(out, nz);
+    if (cur.isPoint() && cur.lo && *cur.lo == 0)
+      return bottomState();
+  }
+
+  if (!comparisons.empty()) {
+    constexpr unsigned kMaxFixpointIters = 4;
+    for (unsigned iter = 0; iter < kMaxFixpointIters; ++iter) {
+      bool predChanged = false;
+      for (const auto &entry : comparisons) {
+        const llvm::Value *lhsVal = entry.cmp->getOperand(0);
+        const llvm::Value *rhsVal = entry.cmp->getOperand(1);
+        const bool isPtr = lhsVal->getType()->isPointerTy() &&
+                           rhsVal->getType()->isPointerTy();
+        const Interval prevL = getInterval(out, lhsVal);
+        const Interval prevR = getInterval(out, rhsVal);
+        std::optional<PointerAbstractValue> prevPtrL;
+        std::optional<PointerAbstractValue> prevPtrR;
+        if (isPtr) {
+          prevPtrL = out.getPointer(lhsVal);
+          prevPtrR = out.getPointer(rhsVal);
+        }
+        out = refineForPredicate(std::move(out), *entry.cmp, entry.truthy,
+                                 oracle, dl);
+        if (out.isBottom())
+          return out;
+        if (!(prevL == getInterval(out, lhsVal)) ||
+            !(prevR == getInterval(out, rhsVal))) {
+          predChanged = true;
+        } else if (isPtr && (prevPtrL != out.getPointer(lhsVal) ||
+                             prevPtrR != out.getPointer(rhsVal))) {
+          predChanged = true;
+        }
+      }
+
+      std::vector<LinearConstraint> constraints;
+      constraints.reserve(comparisons.size());
+      auto query = [&](const llvm::Value *v) { return getInterval(out, v); };
+      for (const auto &entry : comparisons) {
+        if (auto c = comparisonConstraint(*entry.cmp, entry.truthy, query))
+          constraints.push_back(std::move(*c));
+      }
+
+      bool solverChanged = false;
+      if (!constraints.empty()) {
+        if (!solveLinearConstraints(
+                constraints, query,
+                [&](const llvm::Value *v, const Interval &iv) {
+                  const Interval prev = getInterval(out, v);
+                  IntervalDomain::refineInterval(out, v, iv);
+                  if (out.isBottom())
+                    return false;
+                  if (!(prev == getInterval(out, v)))
+                    solverChanged = true;
+                  return true;
+                },
+                /*cycles=*/8, /*localRefinement=*/true)) {
+          return bottomState();
+        }
+        if (out.isBottom())
+          return out;
+      }
+
+      if (!predChanged && !solverChanged)
+        break;
+      if (comparisons.size() == 1 && !solverChanged)
+        break;
+    }
+  }
+
   return out;
 }
 
@@ -1179,8 +1378,74 @@ Interval transferInstruction(const llvm::Instruction &I,
     case llvm::CmpInst::ICMP_ULE:
     case llvm::CmpInst::ICMP_UGT:
     case llvm::CmpInst::ICMP_UGE: {
-      if (L.lo && *L.lo >= 0 && R.lo && *R.lo >= 0) {
-        const auto pred = Cmp->getPredicate();
+      const auto pred = Cmp->getPredicate();
+      const bool lNonNeg = isDefinitelyNonNegative(L);
+      const bool rNonNeg = isDefinitelyNonNegative(R);
+      const bool lNeg = isDefinitelyNegative(L);
+      const bool rNeg = isDefinitelyNegative(R);
+
+      if (opBw >= 1 && opBw <= 64) {
+        if (L.isPoint() && R.isPoint()) {
+          const uint64_t mask =
+              opBw == 64 ? ~uint64_t{0} : ((uint64_t{1} << opBw) - 1);
+          const uint64_t uL = static_cast<uint64_t>(*L.lo) & mask;
+          const uint64_t uR = static_cast<uint64_t>(*R.lo) & mask;
+          return Interval::point(evaluateUnsignedPredicate(pred, uL, uR) ? 1
+                                                                         : 0);
+        }
+        if (opBw >= 2) {
+          if (lNonNeg && rNeg) {
+            const bool res = (pred == llvm::CmpInst::ICMP_ULT ||
+                              pred == llvm::CmpInst::ICMP_ULE);
+            return Interval::point(res ? 1 : 0);
+          }
+          if (lNeg && rNonNeg) {
+            const bool res = (pred == llvm::CmpInst::ICMP_UGT ||
+                              pred == llvm::CmpInst::ICMP_UGE);
+            return Interval::point(res ? 1 : 0);
+          }
+        }
+        if (R.isPoint() && *R.lo == 0) {
+          if (pred == llvm::CmpInst::ICMP_ULT)
+            return Interval::point(0);
+          if (pred == llvm::CmpInst::ICMP_UGE)
+            return Interval::point(1);
+          if (!L.containsZero()) {
+            if (pred == llvm::CmpInst::ICMP_UGT)
+              return Interval::point(1);
+            if (pred == llvm::CmpInst::ICMP_ULE)
+              return Interval::point(0);
+          }
+        }
+        if (L.isPoint() && *L.lo == 0) {
+          if (pred == llvm::CmpInst::ICMP_UGT)
+            return Interval::point(0);
+          if (pred == llvm::CmpInst::ICMP_ULE)
+            return Interval::point(1);
+          if (!R.containsZero()) {
+            if (pred == llvm::CmpInst::ICMP_ULT)
+              return Interval::point(1);
+            if (pred == llvm::CmpInst::ICMP_UGE)
+              return Interval::point(0);
+          }
+        }
+        if (opBw >= 2 && R.isPoint() && *R.lo == -1) {
+          if (pred == llvm::CmpInst::ICMP_UGT)
+            return Interval::point(0);
+          if (pred == llvm::CmpInst::ICMP_ULE)
+            return Interval::point(1);
+        }
+        if (opBw >= 2 && L.isPoint() && *L.lo == -1) {
+          if (pred == llvm::CmpInst::ICMP_ULT)
+            return Interval::point(0);
+          if (pred == llvm::CmpInst::ICMP_UGE)
+            return Interval::point(1);
+        }
+      }
+
+      const bool sameSign =
+          (lNonNeg && rNonNeg) || (opBw >= 2 && opBw <= 64 && lNeg && rNeg);
+      if (sameSign) {
         if (L.hi && R.lo) {
           if (pred == llvm::CmpInst::ICMP_ULT && *L.hi < *R.lo)
             return Interval::point(1);
@@ -1267,15 +1532,7 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
                                    const llvm::Instruction *stopBefore) const {
   if (in.isBottom())
     return in;
-  IntervalState out(false);
-  for (const auto &kv : in.intervals())
-    out.set(kv.first, kv.second);
-  for (const auto &kv : in.memory())
-    out.setMemory(kv.first, kv.second);
-  out.regionMemory() = in.regionMemory();
-  out.pointers() = in.pointers();
-  out.pointerRegionMemory() = in.pointerRegionMemory();
-  out.zeroInitRegions() = in.zeroInitRegions();
+  IntervalState out = in;
 
   const llvm::Function &F = *bb->getParent();
   const HeapRegionOracle *O = resolveOracle(F.getParent());
@@ -1896,15 +2153,7 @@ IntervalDomain::applyBlockWiseHavoc(llvm::BasicBlock *bb,
                                     const llvm::Instruction *stopBefore) const {
   if (in.isBottom())
     return in;
-  IntervalState out(false);
-  for (const auto &kv : in.intervals())
-    out.set(kv.first, kv.second);
-  for (const auto &kv : in.memory())
-    out.setMemory(kv.first, kv.second);
-  out.regionMemory() = in.regionMemory();
-  out.pointers() = in.pointers();
-  out.pointerRegionMemory() = in.pointerRegionMemory();
-  out.zeroInitRegions() = in.zeroInitRegions();
+  IntervalState out = in;
   const llvm::Function &F = *bb->getParent();
   const HeapRegionOracle *O = resolveOracle(F.getParent());
   const llvm::DataLayout &dl = F.getParent()->getDataLayout();

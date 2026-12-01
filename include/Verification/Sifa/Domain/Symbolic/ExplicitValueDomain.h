@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "llvm/ADT/APInt.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
@@ -42,24 +43,140 @@ namespace sifa {
 
 struct ExplicitValue {
   std::optional<int64_t> value;
+  std::optional<llvm::APInt> apValue_;
+  bool isBottom_ = false;
 
-  static ExplicitValue top() { return {std::nullopt}; }
-  static ExplicitValue constant(int64_t c) { return {c}; }
-  bool isTop() const { return !value.has_value(); }
-  bool isBottom() const {
-    return false;
-  } // no explicit bottom in constant domain
+  static ExplicitValue top() { return ExplicitValue{}; }
+  static ExplicitValue bottom() {
+    ExplicitValue v;
+    v.isBottom_ = true;
+    return v;
+  }
+  static ExplicitValue constant(int64_t c) {
+    ExplicitValue v;
+    v.value = c;
+    return v;
+  }
+  static ExplicitValue constant(const llvm::APInt &ap) {
+    ExplicitValue v;
+    v.apValue_ = ap;
+    if (ap.getBitWidth() == 1)
+      v.value = ap.isZero() ? int64_t{0} : int64_t{1};
+    else if (ap.getSignificantBits() <= 64)
+      v.value = ap.getSExtValue();
+    return v;
+  }
+
+  bool isTop() const {
+    return !isBottom_ && !value.has_value() && !apValue_.has_value();
+  }
+  bool isBottom() const { return isBottom_; }
+  bool isConstant() const {
+    return !isBottom_ && (value.has_value() || apValue_.has_value());
+  }
+
+  std::optional<llvm::APInt> apValue() const {
+    if (isBottom_)
+      return std::nullopt;
+    if (apValue_.has_value())
+      return apValue_;
+    if (value.has_value())
+      return llvm::APInt(64, static_cast<uint64_t>(*value), /*isSigned=*/true);
+    return std::nullopt;
+  }
+
+  unsigned bitWidth() const {
+    if (isBottom_)
+      return 0;
+    if (apValue_.has_value())
+      return apValue_->getBitWidth();
+    if (value.has_value())
+      return 64;
+    return 0;
+  }
+
+  std::optional<llvm::APInt> toAPInt(unsigned targetWidth) const {
+    if (isBottom_ || isTop() || targetWidth == 0)
+      return std::nullopt;
+    if (apValue_.has_value()) {
+      const unsigned w = apValue_->getBitWidth();
+      if (w == targetWidth)
+        return *apValue_;
+      if (w > targetWidth)
+        return apValue_->trunc(targetWidth);
+      if (w == 1)
+        return apValue_->zext(targetWidth);
+      return apValue_->sext(targetWidth);
+    }
+    if (value.has_value()) {
+      if (targetWidth == 1)
+        return llvm::APInt(1, (*value != 0) ? 1u : 0u);
+      if (targetWidth <= 64)
+        return llvm::APInt(targetWidth, static_cast<uint64_t>(*value),
+                           /*isSigned=*/true);
+      return llvm::APInt(64, static_cast<uint64_t>(*value), /*isSigned=*/true)
+          .sext(targetWidth);
+    }
+    return std::nullopt;
+  }
+
+  bool isZero() const {
+    if (isBottom_ || isTop())
+      return false;
+    if (value.has_value())
+      return *value == 0;
+    return apValue_.has_value() && apValue_->isZero();
+  }
 
   ExplicitValue join(const ExplicitValue &rhs) const {
+    if (isBottom_)
+      return rhs;
+    if (rhs.isBottom_)
+      return *this;
     if (isTop() || rhs.isTop())
       return top();
-    if (*value == *rhs.value)
-      return *this;
+    if (*this == rhs)
+      return apValue_.has_value() ? *this : rhs;
     return top();
   }
   ExplicitValue widen(const ExplicitValue &rhs) const { return join(rhs); }
+  ExplicitValue meet(const ExplicitValue &rhs) const {
+    if (isBottom_ || rhs.isBottom_)
+      return bottom();
+    if (isTop())
+      return rhs;
+    if (rhs.isTop())
+      return *this;
+    if (*this == rhs)
+      return apValue_.has_value() ? *this : rhs;
+    return bottom();
+  }
 
-  bool operator==(const ExplicitValue &rhs) const { return value == rhs.value; }
+  bool operator==(const ExplicitValue &rhs) const {
+    if (isBottom_ || rhs.isBottom_)
+      return isBottom_ == rhs.isBottom_;
+    if (isTop() || rhs.isTop())
+      return isTop() == rhs.isTop();
+    if (value.has_value() && rhs.value.has_value())
+      return *value == *rhs.value;
+    if (value.has_value() != rhs.value.has_value())
+      return false;
+    const llvm::APInt &a = *apValue_;
+    const llvm::APInt &b = *rhs.apValue_;
+    if (a.getBitWidth() == b.getBitWidth())
+      return a.eq(b);
+    const unsigned w = std::max(a.getBitWidth(), b.getBitWidth());
+    const llvm::APInt ea =
+        a.getBitWidth() == w
+            ? a
+            : (a.getBitWidth() == 1 ? a.zext(w) : a.sext(w));
+    const llvm::APInt eb =
+        b.getBitWidth() == w
+            ? b
+            : (b.getBitWidth() == 1 ? b.zext(w) : b.sext(w));
+    return ea.eq(eb);
+  }
+  bool operator!=(const ExplicitValue &rhs) const { return !(*this == rhs); }
 };
 
 struct ExplicitRegionOps {
@@ -72,9 +189,11 @@ struct ExplicitRegionOps {
     return a.widen(b);
   }
   static bool leq(const ExplicitValue &a, const ExplicitValue &b) {
-    if (b.isTop())
+    if (a.isBottom() || b.isTop())
       return true;
-    return !a.isTop() && *a.value == *b.value;
+    if (b.isBottom())
+      return false;
+    return !a.isTop() && a == b;
   }
   static bool equals(const ExplicitValue &a, const ExplicitValue &b) {
     return a == b;
@@ -169,6 +288,8 @@ public:
   }
   void setRegionOracle(const HeapRegionOracle *oracle) { oracle_ = oracle; }
   const HeapRegionOracle *getRegionOracle() const { return oracle_; }
+  void setPruneOnUB(bool prune) { pruneOnUB_ = prune; }
+  bool getPruneOnUB() const { return pruneOnUB_; }
 
   State top() const override { return State(false); }
   State bottom() const override { return State(true); }
@@ -225,6 +346,9 @@ public:
   /// Query the known constant value for \p v in \p state if available.
   static std::optional<int64_t> queryConstant(const State &state,
                                               const llvm::Value *v);
+  /// Query the known arbitrary-width constant value for \p v in \p state.
+  static std::optional<llvm::APInt> queryAPIntConstant(const State &state,
+                                                       const llvm::Value *v);
   /// Return a known constant interpreted as an unsigned bit-pattern.
   static std::optional<uint64_t>
   queryUnsignedConstant(const State &state, const llvm::Value *v);
@@ -254,15 +378,21 @@ private:
 
   static bool evaluatePredicate(llvm::CmpInst::Predicate predicate, int64_t lhs,
                                 int64_t rhs);
+  static bool evaluateAPIntPredicate(llvm::CmpInst::Predicate predicate,
+                                     const llvm::APInt &lhs,
+                                     const llvm::APInt &rhs);
 
   static State setValue(State out, const llvm::Value *value,
                         ExplicitValue explicitValue);
+
+  static State refineLinearEquality(State out, const llvm::Value *expr,
+                                    const llvm::APInt &targetVal);
 
   static State refineForPredicate(State out, const llvm::ICmpInst &cmp,
                                   bool truthy);
 
   static State refineForCondition(State out, const llvm::Value *condition,
-                                  bool truthy);
+                                  bool truthy, unsigned depth = 0);
 
   static State refineForSwitch(const Transition &t, State out,
                                const llvm::SwitchInst &switchInst);
@@ -273,7 +403,8 @@ private:
                                      const State &calleeSummary);
 
   static ExplicitValue transferInstruction(const llvm::Instruction &I,
-                                           const State &state);
+                                           const State &state,
+                                           bool pruneOnUB = false);
 
 private:
   const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
@@ -281,6 +412,7 @@ private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
   const HeapRegionOracle *oracle_ = nullptr;
+  bool pruneOnUB_ = false;
   mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
   mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };

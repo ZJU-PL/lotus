@@ -16,6 +16,7 @@
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 #include "Verification/Sifa/Domain/Primitives/IntervalValue.h"
+#include "Verification/Sifa/Domain/Primitives/MachineInt.h"
 #include "Verification/Sifa/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
@@ -23,6 +24,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -168,10 +170,21 @@ public:
   WrappedInterval join(const WrappedInterval &other) const;
   WrappedInterval meet(const WrappedInterval &other) const;
   WrappedInterval widen(const WrappedInterval &next) const;
+  WrappedInterval widen(const WrappedInterval &next,
+                        unsigned growthFactor) const;
+  WrappedInterval widenFast(const WrappedInterval &next) const {
+    return widen(next, 8);
+  }
   WrappedInterval
   widenWithThresholds(const WrappedInterval &next,
                       const std::vector<int64_t> &thresholds) const;
+  WrappedInterval
+  widenWithMachineThresholds(const WrappedInterval &next,
+                             const std::vector<MachineInt> &thresholds) const;
   WrappedInterval narrow(const WrappedInterval &next) const;
+  WrappedInterval
+  narrowWithThresholds(const WrappedInterval &next,
+                       const std::vector<int64_t> &thresholds) const;
 
   llvm::ConstantRange toConstantRange() const;
 
@@ -280,6 +293,7 @@ public:
   };
 
   using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
+  using WrappedRegionMap = std::map<RegionKey, WrappedInterval>;
   using PointerRegionMap =
       RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
 
@@ -287,7 +301,19 @@ public:
   explicit WrappedIntervalState(bool isBot) : isBottom_(isBot) {}
 
   bool isBottom() const { return isBottom_; }
-  void setBottom(bool b) { isBottom_ = b; }
+  void setBottom(bool b) {
+    isBottom_ = b;
+    if (isBottom_) {
+      values_.clear();
+      origins_.clear();
+      originUsers_.clear();
+      regionMemory_.clear();
+      wrappedRegionMemory_.clear();
+      pointerRegionMemory_.clear();
+      pointers_.clear();
+      zeroInitRegions_.clear();
+    }
+  }
 
   std::optional<WrappedInterval> get(const llvm::Value *v) const {
     auto it = values_.find(v);
@@ -296,11 +322,10 @@ public:
     return it->second;
   }
   void set(const llvm::Value *v, WrappedInterval wv) {
-    if (!v)
+    if (!v || isBottom_)
       return;
     if (wv.isBottom()) {
-      isBottom_ = true;
-      values_.clear();
+      setBottom(true);
       return;
     }
     if (wv.isTop())
@@ -320,6 +345,8 @@ public:
     return it->second;
   }
   void setOrigin(const llvm::Value *v, AffineOrigin origin) {
+    if (isBottom_)
+      return;
     clearOrigin(v);
     if (!v || !origin.base || origin.base == v ||
         llvm::isa<llvm::Constant>(origin.base) ||
@@ -373,6 +400,10 @@ public:
 
   RegionMap &regionMemory() { return regionMemory_; }
   const RegionMap &regionMemory() const { return regionMemory_; }
+  WrappedRegionMap &wrappedRegionMemory() { return wrappedRegionMemory_; }
+  const WrappedRegionMap &wrappedRegionMemory() const {
+    return wrappedRegionMemory_;
+  }
   PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
   const PointerRegionMap &pointerRegionMemory() const {
     return pointerRegionMemory_;
@@ -384,6 +415,12 @@ public:
     return it->second;
   }
   void setPointer(const llvm::Value *v, PointerAbstractValue p) {
+    if (!v || isBottom_)
+      return;
+    if (p.isBottom()) {
+      setBottom(true);
+      return;
+    }
     if (p.isTop())
       pointers_.erase(v);
     else
@@ -400,13 +437,19 @@ public:
   const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
   void clearRegionMemory() {
     regionMemory_.clear();
+    wrappedRegionMemory_.clear();
     pointerRegionMemory_.clear();
     zeroInitRegions_.clear();
   }
 
   bool operator==(const WrappedIntervalState &o) const {
-    return isBottom_ == o.isBottom_ && values_ == o.values_ &&
-           origins_ == o.origins_ && regionMemory_ == o.regionMemory_ &&
+    if (isBottom_ != o.isBottom_)
+      return false;
+    if (isBottom_)
+      return true;
+    return values_ == o.values_ && origins_ == o.origins_ &&
+           regionMemory_ == o.regionMemory_ &&
+           wrappedRegionMemory_ == o.wrappedRegionMemory_ &&
            pointers_ == o.pointers_ &&
            pointerRegionMemory_ == o.pointerRegionMemory_ &&
            zeroInitRegions_ == o.zeroInitRegions_;
@@ -422,6 +465,7 @@ private:
                      std::unordered_set<const llvm::Value *>>
       originUsers_;
   RegionMap regionMemory_;
+  WrappedRegionMap wrappedRegionMemory_;
   std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
   PointerRegionMap pointerRegionMemory_;
   std::set<uint32_t> zeroInitRegions_;
@@ -449,6 +493,15 @@ public:
   void setBlockTransferPolicy(const BlockTransferPolicy *policy) {
     blockTransferPolicy_ = policy;
   }
+  const BlockTransferPolicy *getBlockTransferPolicy() const {
+    return blockTransferPolicy_;
+  }
+  void setWrapPolicy(WrapPolicy policy) { wrapPolicy_ = policy; }
+  WrapPolicy getWrapPolicy() const { return wrapPolicy_; }
+  void setWideningGrowthFactor(unsigned factor) {
+    wideningGrowthFactor_ = std::max(2u, factor);
+  }
+  unsigned getWideningGrowthFactor() const { return wideningGrowthFactor_; }
   void setAliasAnalysis(lotus::AliasAnalysisWrapper *aa) {
     aliasAnalysis_ = aa;
     ownedOracle_.reset();
@@ -471,7 +524,13 @@ public:
   State
   widenWithThresholds(const State &previous, const State &next,
                       const std::vector<int64_t> &thresholds) const override;
+  State widenWithMachineThresholds(
+      const State &previous, const State &next,
+      const std::vector<MachineInt> &thresholds) const;
   State narrow(const State &previous, const State &next) const override;
+  State
+  narrowWithThresholds(const State &previous, const State &next,
+                       const std::vector<int64_t> &thresholds) const override;
   bool supportsNarrowing() const override { return true; }
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
@@ -494,6 +553,8 @@ private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
   const HeapRegionOracle *oracle_ = nullptr;
+  WrapPolicy wrapPolicy_ = WrapPolicy::AssumeNoUB;
+  unsigned wideningGrowthFactor_ = 2;
   mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
   mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };

@@ -252,43 +252,26 @@ bool solveLinearConstraints(const std::vector<LinearConstraint> &constraints,
       return true;
     };
     if (constraint.relation == LinearRelation::NotEqual) {
-      Integer residual = constraint.expression.constant;
-      const llvm::Value *unknown = nullptr;
-      Integer coefficient = 0;
-      bool multipleUnknown = false;
-      for (const auto &term : constraint.expression.terms) {
-        if (term.second == 0)
-          continue;
-        const Interval value = query(term.first);
-        if (value.isBottom())
+      const LinearExpressionBounds bounds =
+          evaluateLinearBounds(constraint.expression, query);
+      if (bounds.bottom)
+        return false;
+      if (bounds.lower && bounds.upper && *bounds.lower == 0 &&
+          *bounds.upper == 0)
+        return false;
+      if (bounds.upper && *bounds.upper == 0) {
+        // e <= 0 and e != 0  ==>  e <= -1  (e + 1 <= 0)
+        LinearExpression lowered = constraint.expression;
+        lowered.constant = lowered.constant + 1;
+        if (!solveLinearInequality(lowered, query, update))
           return false;
-        if (value.isPoint())
-          residual = residual + term.second * Integer(*value.lo);
-        else if (!unknown) {
-          unknown = term.first;
-          coefficient = term.second;
-        } else {
-          multipleUnknown = true;
-          break;
-        }
-      }
-      if (!multipleUnknown) {
-        if (!unknown && residual == 0)
+      } else if (bounds.lower && *bounds.lower == 0) {
+        // e >= 0 and e != 0  ==>  e >= 1  (-e + 1 <= 0)
+        LinearExpression lowered;
+        lowered.add(constraint.expression, -1);
+        lowered.constant = lowered.constant + 1;
+        if (!solveLinearInequality(lowered, query, update))
           return false;
-        if (unknown && residual % coefficient == 0) {
-          const Integer excluded = -residual / coefficient;
-          if (excluded.fitsInt64()) {
-            const int64_t value = excluded.int64();
-            Interval bounds = query(unknown);
-            if (bounds.lo && *bounds.lo == value && value != INT64_MAX) {
-              if (!update(unknown, {value + 1, std::nullopt, false}))
-                return false;
-            } else if (bounds.hi && *bounds.hi == value && value != INT64_MIN) {
-              if (!update(unknown, {std::nullopt, value - 1, false}))
-                return false;
-            }
-          }
-        }
       }
     } else {
       if (!solveLinearInequality(constraint.expression, query, update))
@@ -363,7 +346,29 @@ LinearExpression extractLinearExpression(const llvm::Value *value, Query query,
   const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(value);
   if (!binary)
     return leaf();
+  const unsigned bw = value->getType()->getIntegerBitWidth();
   unsigned op = binary->getOpcode();
+  if (op == llvm::Instruction::Shl) {
+    auto a = query(binary->getOperand(0)), b = query(binary->getOperand(1));
+    if (a.isBottom() || !b.isPoint() || !b.lo || *b.lo < 0 ||
+        static_cast<uint64_t>(*b.lo) >= bw)
+      return leaf();
+    const unsigned shift = static_cast<unsigned>(*b.lo);
+    const Integer factor = Integer::powerOfTwo(shift);
+    const auto limits = machine_integer::range(bw);
+    bool noWrap = binary->hasNoSignedWrap();
+    if (!noWrap && a.lo && a.hi && limits.lo && limits.hi) {
+      const Integer loProd = Integer(*a.lo) * factor;
+      const Integer hiProd = Integer(*a.hi) * factor;
+      noWrap = loProd >= Integer(*limits.lo) && hiProd <= Integer(*limits.hi);
+    }
+    if (!noWrap)
+      return leaf();
+    result.add(extractLinearExpression(binary->getOperand(0), query, depth + 1,
+                                       allow),
+               factor);
+    return result;
+  }
   if (op != llvm::Instruction::Add && op != llvm::Instruction::Sub &&
       op != llvm::Instruction::Mul)
     return leaf();
@@ -371,7 +376,7 @@ LinearExpression extractLinearExpression(const llvm::Value *value, Query query,
   Interval mathematical = op == llvm::Instruction::Add   ? a.add(b)
                           : op == llvm::Instruction::Sub ? a.subtract(b)
                                                          : a.multiply(b);
-  auto limits = machine_integer::range(value->getType()->getIntegerBitWidth());
+  auto limits = machine_integer::range(bw);
   bool noWrap =
       binary->hasNoSignedWrap() ||
       (mathematical.lo && mathematical.hi && *mathematical.lo >= *limits.lo &&
@@ -413,7 +418,12 @@ std::optional<LinearConstraint> comparisonConstraint(const llvm::ICmpInst &cmp,
     return std::nullopt;
   if (llvm::CmpInst::isUnsigned(pred)) {
     auto ia = query(a), ib = query(b);
-    if (!ia.lo || !ib.lo || *ia.lo < 0 || *ib.lo < 0)
+    if (ia.isBottom() || ib.isBottom())
+      return std::nullopt;
+    const bool bothNonNeg = ia.lo && ib.lo && *ia.lo >= 0 && *ib.lo >= 0;
+    const bool bothNeg = !a->getType()->isIntegerTy(1) && ia.hi && ib.hi &&
+                         *ia.hi < 0 && *ib.hi < 0;
+    if (!bothNonNeg && !bothNeg)
       return std::nullopt;
   }
   LinearConstraint c;
