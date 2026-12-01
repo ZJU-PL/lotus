@@ -524,7 +524,11 @@ private:
         CycleSink narrowSink;
         runPass(pre, nextHeadAcc, narrowSink);
         StateT withEntry = domain_.join(headExt, nextHeadAcc);
-        StateT narrowed = domain_.narrow(pre, withEntry);
+        StateT narrowed =
+            !loopOptions_.thresholds.empty()
+                ? domain_.narrowWithThresholds(pre, withEntry,
+                                               loopOptions_.thresholds)
+                : domain_.narrow(pre, withEntry);
         if (domain_.equal(narrowed, pre)) {
           stabilizedSink = std::move(narrowSink);
           needFinalPassForNarrowed = false;

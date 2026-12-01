@@ -14,7 +14,7 @@
 #include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+// #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/Domain/Core/BackwardTransfer.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"

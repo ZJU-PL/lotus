@@ -425,7 +425,7 @@ public:
           const unsigned bw = v->getType()->getIntegerBitWidth();
           if (term_numeric_detail::fitsSignedWidth(*iv.lo, bw)) {
             const llvm::ConstantInt *ci = llvm::ConstantInt::get(
-                llvm::cast<llvm::IntegerType>(v->getType()),
+                v->getContext(),
                 llvm::APInt(bw, static_cast<uint64_t>(*iv.lo), bw > 1));
             if (eq.find(v) != eq.find(ci)) {
               eq.unite(v, ci);

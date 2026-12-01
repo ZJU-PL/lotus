@@ -1,6 +1,7 @@
 lotus_collect_test_sources(verification_tests
   SifaDomainTest.cpp
   SifaMachineIntDomainTest.cpp
+  SifaAdvancedDomainsTest.cpp
   SifaExistingDomainParityTest.cpp
   SifaEqDomainParityTest.cpp
   SifaFiniteDomainParityTest.cpp

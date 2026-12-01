@@ -180,7 +180,11 @@ private:
           bodyPost = domain_.alpha(bodyPost);
         }
         State withEntry = domain_.join(input, bodyPost);
-        State narrowed = domain_.narrow(pre, withEntry);
+        State narrowed =
+            !options_.thresholds.empty()
+                ? domain_.narrowWithThresholds(pre, withEntry,
+                                               options_.thresholds)
+                : domain_.narrow(pre, withEntry);
         if (domain_.equal(narrowed, pre)) {
           break;
         }

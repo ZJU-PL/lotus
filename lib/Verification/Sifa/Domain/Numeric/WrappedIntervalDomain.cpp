@@ -17,7 +17,6 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"

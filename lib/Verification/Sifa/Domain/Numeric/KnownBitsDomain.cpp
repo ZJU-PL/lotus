@@ -13,7 +13,7 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+// #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
 #include "Verification/Sifa/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Sifa/HeapRegionOracle.h"

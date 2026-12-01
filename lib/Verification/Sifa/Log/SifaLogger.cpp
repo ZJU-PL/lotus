@@ -1,7 +1,4 @@
 //===-- Verification/Sifa/Log/SifaLogger.cpp ------------------------------===//
-//
-// Implementation of SifaLogger.
-//
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Sifa/Log/SifaLogger.h"

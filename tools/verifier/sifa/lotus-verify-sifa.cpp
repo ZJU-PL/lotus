@@ -44,6 +44,7 @@
 #include <limits>
 #include <queue>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 #include <vector>
 
@@ -77,9 +78,15 @@ static cl::opt<std::string>
 
 static cl::opt<std::string>
     DomainOpt("abstract-domain",
-              cl::desc("Native: Interval, Octagon, Wrapped, Congruence, Gauge, GaugeCongruence, "
-                       "IntervalCongruence, WrappedCongruence, OctagonCongruence, "
-                       "Eq, ExplicitValue, both; or SymAbsAI domain(s) with --symabs"),
+              cl::desc("Native: Interval, Octagon, PackedOctagon, Wrapped, "
+                       "SplitWrapped, SplitWrappedInterval, KnownBits, TNum, "
+                       "SplitWrappedKnownBits, SplitWrappedCongruence, "
+                       "Congruence, Gauge, GaugeCongruence, GaugeSplitWrapped, "
+                       "IntervalCongruence, WrappedCongruence, "
+                       "OctagonCongruence, OctagonSplitWrapped, "
+                       "OctagonSplitWrappedKnownBits, Sign, SignExplicitValue, "
+                       "TermSplitWrapped, Eq, ExplicitValue, both; "
+                       "or SymAbsAI domain(s) with --symabs"),
               cl::value_desc("domain"), cl::init("Interval"));
 
 static cl::opt<bool> UseSymAbs("symabs",
@@ -382,7 +389,8 @@ static StateT analyzeToReturnGeneric(const llvm::Function &F,
   loopOpts.enableNarrowing = options.enableNarrowing;
   loopOpts.narrowingIterations = options.narrowingIterations;
   if (options.useLoopThresholds)
-    loopOpts.thresholds = collectLoopThresholds(F);
+    loopOpts.thresholds =
+        lotus::sifa::detail::collectSignedAndUnsignedThresholds(F);
   if (options.engine == SifaEngineKind::Wto) {
     WtoInterpreter<StateT> wto(stats, domain, fluid, std::move(loopOpts));
     return wto.interpretForReturn(F, initial);
@@ -532,13 +540,24 @@ int main(int argc, char **argv) {
     outs() << "Native Sifa domains:\n"
            << "  Interval\n"
            << "  Octagon\n"
+           << "  PackedOctagon\n"
            << "  Wrapped\n"
+           << "  SplitWrapped (alias: SplitWrappedInterval)\n"
+           << "  KnownBits (alias: TNum)\n"
+           << "  SplitWrappedKnownBits\n"
+           << "  SplitWrappedCongruence\n"
            << "  Congruence\n"
            << "  Gauge\n"
            << "  GaugeCongruence\n"
+           << "  GaugeSplitWrapped\n"
            << "  IntervalCongruence\n"
            << "  WrappedCongruence\n"
            << "  OctagonCongruence\n"
+           << "  OctagonSplitWrapped\n"
+           << "  OctagonSplitWrappedKnownBits\n"
+           << "  Sign\n"
+           << "  SignExplicitValue\n"
+           << "  TermSplitWrapped\n"
            << "  Eq\n"
            << "  ExplicitValue\n"
            << "  both (Interval + Octagon)\n\n"
@@ -753,20 +772,34 @@ int main(int argc, char **argv) {
         }
       } else {
         StringRef domSpec = StringRef(DomainOpt.getValue()).trim();
-        const bool okNative = domSpec.empty() ||
-                              domSpec.equals_insensitive("Interval") ||
-                              domSpec.equals_insensitive("Octagon") ||
-                              domSpec.equals_insensitive("Wrapped") ||
-                              domSpec.equals_insensitive("WrappedInterval") ||
-                              domSpec.equals_insensitive("Congruence") ||
-                              domSpec.equals_insensitive("Gauge") ||
-                              domSpec.equals_insensitive("GaugeCongruence") ||
-                              domSpec.equals_insensitive("IntervalCongruence") ||
-                              domSpec.equals_insensitive("WrappedCongruence") ||
-                              domSpec.equals_insensitive("OctagonCongruence") ||
-                              domSpec.equals_insensitive("Eq") ||
-                              domSpec.equals_insensitive("ExplicitValue") ||
-                              domSpec.equals_insensitive("both");
+        const bool okNative =
+            domSpec.empty() ||
+            domSpec.equals_insensitive("Interval") ||
+            domSpec.equals_insensitive("Octagon") ||
+            domSpec.equals_insensitive("PackedOctagon") ||
+            domSpec.equals_insensitive("Wrapped") ||
+            domSpec.equals_insensitive("WrappedInterval") ||
+            domSpec.equals_insensitive("SplitWrapped") ||
+            domSpec.equals_insensitive("SplitWrappedInterval") ||
+            domSpec.equals_insensitive("KnownBits") ||
+            domSpec.equals_insensitive("TNum") ||
+            domSpec.equals_insensitive("SplitWrappedKnownBits") ||
+            domSpec.equals_insensitive("SplitWrappedCongruence") ||
+            domSpec.equals_insensitive("Congruence") ||
+            domSpec.equals_insensitive("Gauge") ||
+            domSpec.equals_insensitive("GaugeCongruence") ||
+            domSpec.equals_insensitive("GaugeSplitWrapped") ||
+            domSpec.equals_insensitive("IntervalCongruence") ||
+            domSpec.equals_insensitive("WrappedCongruence") ||
+            domSpec.equals_insensitive("OctagonCongruence") ||
+            domSpec.equals_insensitive("OctagonSplitWrapped") ||
+            domSpec.equals_insensitive("OctagonSplitWrappedKnownBits") ||
+            domSpec.equals_insensitive("Sign") ||
+            domSpec.equals_insensitive("SignExplicitValue") ||
+            domSpec.equals_insensitive("TermSplitWrapped") ||
+            domSpec.equals_insensitive("Eq") ||
+            domSpec.equals_insensitive("ExplicitValue") ||
+            domSpec.equals_insensitive("both");
         if (!okNative) {
           errs() << "Error: unknown native abstract domain '"
                  << DomainOpt.getValue()
@@ -1104,16 +1137,35 @@ int main(int argc, char **argv) {
           (domSpec.empty() || domSpec.equals_insensitive("Interval"));
       const bool isOctagon =
           !isPureReachability && domSpec.equals_insensitive("Octagon");
+      const bool isPackedOctagon =
+          !isPureReachability && domSpec.equals_insensitive("PackedOctagon");
       const bool isWrapped =
           !isPureReachability &&
           (domSpec.equals_insensitive("Wrapped") ||
            domSpec.equals_insensitive("WrappedInterval"));
+      const bool isSplitWrapped =
+          !isPureReachability &&
+          (domSpec.equals_insensitive("SplitWrapped") ||
+           domSpec.equals_insensitive("SplitWrappedInterval"));
+      const bool isKnownBits =
+          !isPureReachability &&
+          (domSpec.equals_insensitive("KnownBits") ||
+           domSpec.equals_insensitive("TNum"));
+      const bool isSplitWrappedKB =
+          !isPureReachability &&
+          domSpec.equals_insensitive("SplitWrappedKnownBits");
+      const bool isSplitWrappedCong =
+          !isPureReachability &&
+          domSpec.equals_insensitive("SplitWrappedCongruence");
       const bool isCongruence =
           !isPureReachability && domSpec.equals_insensitive("Congruence");
       const bool isGauge =
           !isPureReachability && domSpec.equals_insensitive("Gauge");
       const bool isGaugeCong =
           !isPureReachability && domSpec.equals_insensitive("GaugeCongruence");
+      const bool isGaugeSW =
+          !isPureReachability &&
+          domSpec.equals_insensitive("GaugeSplitWrapped");
       const bool isIntervalCong =
           !isPureReachability &&
           domSpec.equals_insensitive("IntervalCongruence");
@@ -1123,15 +1175,33 @@ int main(int argc, char **argv) {
       const bool isOctagonCong =
           !isPureReachability &&
           domSpec.equals_insensitive("OctagonCongruence");
+      const bool isOctagonSW =
+          !isPureReachability &&
+          domSpec.equals_insensitive("OctagonSplitWrapped");
+      const bool isOctagonSWKB =
+          !isPureReachability &&
+          domSpec.equals_insensitive("OctagonSplitWrappedKnownBits");
+      const bool isSign =
+          !isPureReachability && domSpec.equals_insensitive("Sign");
+      const bool isSignExplicit =
+          !isPureReachability &&
+          domSpec.equals_insensitive("SignExplicitValue");
+      const bool isTermSW =
+          !isPureReachability &&
+          domSpec.equals_insensitive("TermSplitWrapped");
       const bool isEq = !isPureReachability && domSpec.equals_insensitive("Eq");
       const bool isExplicit =
           !isPureReachability && domSpec.equals_insensitive("ExplicitValue");
       const bool isBoth =
           !isPureReachability && domSpec.equals_insensitive("both");
 
-      if (!isPureReachability && !isInterval && !isOctagon && !isWrapped &&
-          !isCongruence && !isGauge && !isGaugeCong && !isIntervalCong && !isWrappedCong &&
-          !isOctagonCong && !isEq && !isExplicit && !isBoth) {
+      if (!isPureReachability && !isInterval && !isOctagon &&
+          !isPackedOctagon && !isWrapped && !isSplitWrapped && !isKnownBits &&
+          !isSplitWrappedKB && !isSplitWrappedCong && !isCongruence &&
+          !isGauge && !isGaugeCong && !isGaugeSW && !isIntervalCong &&
+          !isWrappedCong && !isOctagonCong && !isOctagonSW &&
+          !isOctagonSWKB && !isSign && !isSignExplicit && !isTermSW && !isEq &&
+          !isExplicit && !isBoth) {
         errs() << "Error: unknown native abstract domain '" << DomainOpt.getValue()
                << "'. Use --list-domains to see supported native domains.\n";
         return 1;
@@ -1197,9 +1267,154 @@ int main(int argc, char **argv) {
         state.print(outs());
       };
 
+      std::vector<CallGraph::LOI> errorLois;
+      if (Interprocedural && ErrorLocations)
+        errorLois = CallGraph::gatherErrorLocations(*module);
+
+      auto runNewNativeDomain = [&](const auto &dom, const auto &initial,
+                                    const char *domName, auto &&printer) {
+        using DomT = std::decay_t<decltype(dom)>;
+        using StateT = std::decay_t<decltype(initial)>;
+        if (Interprocedural && ErrorLocations) {
+          runInterproceduralErrorLocations<DomT, StateT>(
+              *module, entryFuncs, errorLois, dom, initial, domName,
+              ReachabilityOnly, sifaOpts, printer, oracle.get());
+        } else if (Interprocedural) {
+          StateT state =
+              targetBlock
+                  ? analyzeInterproceduralTo<StateT>(*module, entryFuncs,
+                                                     *targetFunc, *targetBlock,
+                                                     initial, dom, sifaOpts)
+                  : analyzeInterproceduralToReturn<StateT>(
+                        *module, entryFuncs, *targetFunc, initial, dom,
+                        sifaOpts);
+          printer(label, state);
+        } else {
+          StateT state =
+              targetBlock
+                  ? analyzeTo<StateT>(*targetFunc, *targetBlock, initial, dom,
+                                      sifaOpts)
+                  : analyzeToReturnGeneric(*targetFunc, initial, dom, sifaOpts);
+          printer(label, state);
+        }
+      };
+
+      if (isSplitWrapped) {
+        SplitWrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
+        runNewNativeDomain(
+            dom, SplitWrappedIntervalState(false), "split-wrapped",
+            [&](const std::string &lbl, const SplitWrappedIntervalState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "split-wrapped");
+            });
+      }
+      if (isKnownBits) {
+        KnownBitsDomain dom(nullptr, aa.get(), oracle.get());
+        runNewNativeDomain(
+            dom, KnownBitsState(false), "known-bits",
+            [&](const std::string &lbl, const KnownBitsState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "known-bits");
+            });
+      }
+      if (isSplitWrappedKB) {
+        ReducedSplitWrappedKnownBitsDomain dom(nullptr, aa.get(), oracle.get());
+        runNewNativeDomain(
+            dom, ReducedSplitWrappedKnownBitsState(false),
+            "split-wrapped+known-bits",
+            [&](const std::string &lbl,
+                const ReducedSplitWrappedKnownBitsState &st) {
+              reportNative(lbl, dom.isBottom(st), st,
+                           "split-wrapped+known-bits");
+            });
+      }
+      if (isSplitWrappedCong) {
+        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
+        CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
+        SplitWrappedCongruenceDomain dom(swDom, cDom);
+        using S = SplitWrappedCongruenceDomain::State;
+        runNewNativeDomain(
+            dom, dom.top(), "split-wrapped+congruence",
+            [&](const std::string &lbl, const S &st) {
+              reportNative(lbl, dom.isBottom(st), st.first,
+                           "split-wrapped+congruence");
+            });
+      }
+      if (isPackedOctagon) {
+        PackedOctagonDomain dom(nullptr, aa.get(), oracle.get());
+        runNewNativeDomain(
+            dom, PackedOctagonState(false), "packed-octagon",
+            [&](const std::string &lbl, const PackedOctagonState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "packed-octagon");
+            });
+      }
+      if (isOctagonSW) {
+        OctagonDomain oDom(nullptr, aa.get(), oracle.get());
+        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
+        OctagonSplitWrappedDomain dom(oDom, swDom);
+        using S = OctagonSplitWrappedDomain::State;
+        runNewNativeDomain(
+            dom, dom.top(), "octagon+split-wrapped",
+            [&](const std::string &lbl, const S &st) {
+              reportNative(lbl, dom.isBottom(st), st.first,
+                           "octagon+split-wrapped");
+            });
+      }
+      if (isOctagonSWKB) {
+        OctagonDomain oDom(nullptr, aa.get(), oracle.get());
+        ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa.get(),
+                                                   oracle.get());
+        OctagonSplitWrappedKnownBitsDomain dom(oDom, swkbDom);
+        using S = OctagonSplitWrappedKnownBitsDomain::State;
+        runNewNativeDomain(
+            dom, dom.top(), "octagon+split-wrapped+known-bits",
+            [&](const std::string &lbl, const S &st) {
+              reportNative(lbl, dom.isBottom(st), st.first,
+                           "octagon+split-wrapped+known-bits");
+            });
+      }
+      if (isGaugeSW) {
+        GaugeDomain gDom(nullptr, aa.get(), oracle.get());
+        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
+        GaugeSplitWrappedDomain dom(gDom, swDom);
+        using S = GaugeSplitWrappedDomain::State;
+        runNewNativeDomain(
+            dom, dom.top(), "gauge+split-wrapped",
+            [&](const std::string &lbl, const S &st) {
+              reportNative(lbl, dom.isBottom(st), st.first,
+                           "gauge+split-wrapped");
+            });
+      }
+      if (isSign) {
+        SignDomain dom(nullptr, aa.get(), oracle.get());
+        runNewNativeDomain(
+            dom, SignState(false), "sign",
+            [&](const std::string &lbl, const SignState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "sign");
+            });
+      }
+      if (isSignExplicit) {
+        ReducedSignExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
+        runNewNativeDomain(
+            dom, ReducedSignExplicitValueState(false), "sign+explicit-value",
+            [&](const std::string &lbl,
+                const ReducedSignExplicitValueState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "sign+explicit-value");
+            });
+      }
+      if (isTermSW) {
+        EqDomain eqDom(nullptr, aa.get(), oracle.get());
+        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
+        TermNumericDomain<SplitWrappedIntervalDomain> dom(eqDom, swDom);
+        using S = TermNumericDomain<SplitWrappedIntervalDomain>::State;
+        runNewNativeDomain(
+            dom, dom.top(), "term+split-wrapped",
+            [&](const std::string &lbl, const S &st) {
+              reportNative(lbl, dom.isBottom(st), st.second,
+                           "term+split-wrapped");
+            });
+      }
+
       if (Interprocedural && ErrorLocations) {
-        std::vector<CallGraph::LOI> lois =
-            CallGraph::gatherErrorLocations(*module);
+        const auto &lois = errorLois;
         if (isPureReachability) {
           ReachabilityDomain<Transition> dom;
           runInterproceduralErrorLocations<ReachabilityDomain<Transition>,

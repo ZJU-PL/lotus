@@ -39,11 +39,13 @@ set(SIFA_SOURCES
   Domain/Numeric/KnownBitsDomain.cpp
   Domain/Numeric/OctagonDomain.cpp
   Domain/Numeric/OctagonState.cpp
+  Domain/Numeric/PackedOctagonDomain.cpp
   Domain/Numeric/SplitWrappedIntervalDomain.cpp
   Domain/Numeric/WrappedIntervalDomain.cpp
   Domain/Symbolic/EqDomain.cpp
   Domain/Symbolic/ExplicitValueDomain.cpp
   Domain/Symbolic/NonZeroDomain.cpp
+  Domain/Symbolic/SignDomain.cpp
   # Fluid (explicit instantiations)
   Fluid/Instances.cpp
   # Interpreter (explicit instantiations + WTO engine)

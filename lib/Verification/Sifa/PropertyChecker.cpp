@@ -10,15 +10,21 @@
 #include "Verification/Sifa/CallGraph.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/Core/CompoundDomain.h"
+#include "Verification/Sifa/Domain/Core/ProductDomain.h"
+#include "Verification/Sifa/Domain/Core/ReducedProductDomain.h"
 #include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
-#include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
-#include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
-#include "Verification/Sifa/Domain/Symbolic/NonZeroDomain.h"
+#include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
-#include "Verification/Sifa/Domain/Core/ProductDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/NonZeroDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/SignDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/TermNumericDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
@@ -72,6 +78,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -623,6 +630,367 @@ template <> struct NativeQueryTraits<ExplicitValueDomain> {
   }
 };
 
+template <typename TraitsT, typename = void>
+struct HasNativeQueryZeroFact : std::false_type {};
+
+template <typename TraitsT>
+struct HasNativeQueryZeroFact<
+    TraitsT, std::void_t<decltype(TraitsT::queryZeroFact(
+                 std::declval<const typename TraitsT::State &>(),
+                 std::declval<const llvm::Value *>()))>> : std::true_type {};
+
+template <typename BaseDomainT>
+NonZeroFact queryNativeZeroFact(const typename BaseDomainT::State &state,
+                                const llvm::Value *v) {
+  using Traits = NativeQueryTraits<BaseDomainT>;
+  if constexpr (HasNativeQueryZeroFact<Traits>::value) {
+    return Traits::queryZeroFact(state, v);
+  } else {
+    (void)state;
+    (void)v;
+    return NonZeroFact::Top;
+  }
+}
+
+template <> struct NativeQueryTraits<SplitWrappedIntervalDomain> {
+  using State = SplitWrappedIntervalState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    return SplitWrappedIntervalDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return SplitWrappedIntervalDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    const PointerAbstractValue pv =
+        SplitWrappedIntervalDomain::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom() || !v || !v->getType()->isIntegerTy())
+      return NonZeroFact::Top;
+    const SplitWrappedInterval sw =
+        SplitWrappedIntervalDomain::querySplitWrapped(s, v);
+    if (sw.isBottom())
+      return NonZeroFact::Top;
+    if (sw.isSingleton() && sw.singletonBits() == 0)
+      return NonZeroFact::Zero;
+    if (!sw.containsZero())
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+};
+
+template <> struct NativeQueryTraits<KnownBitsDomain> {
+  using State = KnownBitsState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    return KnownBitsDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *,
+               const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return PointerAbstractValue::bottom();
+    return PointerAbstractValue::top();
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *,
+                         const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return Interval::bottom();
+    return Interval::top();
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom() || !v || !v->getType()->isIntegerTy())
+      return NonZeroFact::Top;
+    const KnownBitsValue kb = KnownBitsDomain::queryKnownBits(s, v);
+    if (kb.isBottom())
+      return NonZeroFact::Top;
+    if (kb.isZero())
+      return NonZeroFact::Zero;
+    if (kb.isNonZero())
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+};
+
+template <> struct NativeQueryTraits<ReducedSplitWrappedKnownBitsDomain> {
+  using State = ReducedSplitWrappedKnownBitsState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    return ReducedSplitWrappedKnownBitsDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return ReducedSplitWrappedKnownBitsDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    const PointerAbstractValue pv =
+        ReducedSplitWrappedKnownBitsDomain::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom())
+      return NonZeroFact::Top;
+    const NonZeroFact swNz =
+        NativeQueryTraits<SplitWrappedIntervalDomain>::queryZeroFact(
+            s.splitWrapped, v);
+    if (swNz != NonZeroFact::Top)
+      return swNz;
+    return NativeQueryTraits<KnownBitsDomain>::queryZeroFact(s.knownBits, v);
+  }
+};
+
+template <> struct NativeQueryTraits<PackedOctagonDomain> {
+  using State = PackedOctagonState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    return PackedOctagonDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return PackedOctagonDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom() || s.hasAnyNegativeSelfLoop())
+      return Interval::bottom();
+    const PointerAbstractValue pv =
+        PackedOctagonDomain::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
+};
+
+template <> struct NativeQueryTraits<SignDomain> {
+  using State = SignState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    if (s.isBottom())
+      return Interval::bottom();
+    return SignDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return PointerAbstractValue::bottom();
+    if (v && v->getType()->isPointerTy() &&
+        v->getType()->getPointerAddressSpace() == 0) {
+      const SignValue sv = SignDomain::querySign(s, v);
+      if (sv.isBottom())
+        return PointerAbstractValue::bottom();
+      if (sv.isDefinitelyZero())
+        return PointerAbstractValue::nullPtr();
+      if (sv.isDefinitelyNonZero()) {
+        PointerAbstractValue pv = PointerAbstractValue::top();
+        pv.mayBeNull = false;
+        return pv;
+      }
+    }
+    return PointerAbstractValue::top();
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *,
+                         const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return Interval::bottom();
+    return Interval::top();
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom() || !v)
+      return NonZeroFact::Top;
+    const SignValue sv = SignDomain::querySign(s, v);
+    if (sv.isBottom())
+      return NonZeroFact::Top;
+    if (sv.isDefinitelyZero())
+      return NonZeroFact::Zero;
+    if (sv.isDefinitelyNonZero())
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+};
+
+template <> struct NativeQueryTraits<ReducedSignExplicitValueDomain> {
+  using State = ReducedSignExplicitValueState;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    if (s.isBottom())
+      return Interval::bottom();
+    if (const auto c = ExplicitValueDomain::queryConstant(s.explicitVal, v))
+      return Interval::point(*c);
+    return ReducedSignExplicitValueDomain::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return PointerAbstractValue::bottom();
+    if (v && v->getType()->isPointerTy() &&
+        v->getType()->getPointerAddressSpace() == 0) {
+      const SignValue sv = ReducedSignExplicitValueDomain::querySign(s, v);
+      if (sv.isBottom())
+        return PointerAbstractValue::bottom();
+      if (sv.isDefinitelyZero())
+        return PointerAbstractValue::nullPtr();
+      if (sv.isDefinitelyNonZero()) {
+        PointerAbstractValue pv = PointerAbstractValue::top();
+        pv.mayBeNull = false;
+        return pv;
+      }
+      const Interval iv = queryInterval(s, v);
+      if (iv.isPoint() && iv.lo && *iv.lo == 0)
+        return PointerAbstractValue::nullPtr();
+    }
+    return PointerAbstractValue::top();
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *,
+                         const symabs_ai::HeapRegionOracle *) {
+    if (s.isBottom())
+      return Interval::bottom();
+    return Interval::top();
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom() || !v)
+      return NonZeroFact::Top;
+    const SignValue sv = ReducedSignExplicitValueDomain::querySign(s, v);
+    if (sv.isBottom())
+      return NonZeroFact::Top;
+    if (sv.isDefinitelyZero())
+      return NonZeroFact::Zero;
+    if (sv.isDefinitelyNonZero())
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+};
+
+template <typename D1, typename D2, typename Policy>
+struct NativeQueryTraits<ReducedDomainProduct<Transition, D1, D2, Policy>> {
+  using Dom = ReducedDomainProduct<Transition, D1, D2, Policy>;
+  using State = typename Dom::State;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return Interval::bottom();
+    Interval iv1 = NativeQueryTraits<D1>::queryInterval(s.first, v);
+    if (iv1.isBottom())
+      return Interval::bottom();
+    Interval iv2 = NativeQueryTraits<D2>::queryInterval(s.second, v);
+    Interval iv = iv1.intersect(iv2);
+    if constexpr (std::is_same_v<D2, CongruenceDomain>) {
+      Congruence c = CongruenceDomain::queryCongruence(s.second, v);
+      iv = c.refineInterval(iv);
+    }
+    return iv;
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue p1 =
+        NativeQueryTraits<D1>::queryPointer(s.first, v, oracle);
+    if (p1.isBottom())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue p2 =
+        NativeQueryTraits<D2>::queryPointer(s.second, v, oracle);
+    return p1.narrow(p2);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return Interval::bottom();
+    Interval r1 =
+        NativeQueryTraits<D1>::queryPtrRemainingBytes(s.first, v, oracle);
+    if (r1.isBottom())
+      return Interval::bottom();
+    Interval r2 =
+        NativeQueryTraits<D2>::queryPtrRemainingBytes(s.second, v, oracle);
+    return r1.intersect(r2);
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return NonZeroFact::Top;
+    const NonZeroFact n1 = queryNativeZeroFact<D1>(s.first, v);
+    if (n1 != NonZeroFact::Top)
+      return n1;
+    return queryNativeZeroFact<D2>(s.second, v);
+  }
+};
+
+template <typename NumDomainT>
+struct NativeQueryTraits<TermNumericDomain<NumDomainT>> {
+  using Dom = TermNumericDomain<NumDomainT>;
+  using State = typename Dom::State;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return Interval::bottom();
+    return Dom::queryInterval(s, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue p1 =
+        NativeQueryTraits<EqDomain>::queryPointer(s.first, v, oracle);
+    if (p1.isBottom())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue p2 =
+        NativeQueryTraits<NumDomainT>::queryPointer(s.second, v, oracle);
+    return p1.narrow(p2);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.first.isBottom() || s.second.isBottom())
+      return Interval::bottom();
+    return NativeQueryTraits<NumDomainT>::queryPtrRemainingBytes(s.second, v,
+                                                                 oracle);
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.first.isBottom() || s.second.isBottom() || !v)
+      return NonZeroFact::Top;
+    const NonZeroFact numNz = queryNativeZeroFact<NumDomainT>(s.second, v);
+    if (numNz != NonZeroFact::Top)
+      return numNz;
+    const llvm::Value *rep = s.first.find(v);
+    if (rep && rep != v && rep->getType() == v->getType()) {
+      const NonZeroFact repNz = queryNativeZeroFact<NumDomainT>(s.second, rep);
+      if (repNz != NonZeroFact::Top)
+        return repNz;
+    }
+    if (auto *intTy = llvm::dyn_cast<llvm::IntegerType>(v->getType())) {
+      if (intTy->getBitWidth() > 0 && intTy->getBitWidth() <= 64) {
+        const llvm::ConstantInt *zero = llvm::ConstantInt::get(intTy, 0);
+        if (s.first.areDefinitelyNotEqual(v, zero))
+          return NonZeroFact::NonZero;
+      }
+    }
+    return NonZeroFact::Top;
+  }
+};
+
 template <typename BaseDomainT>
 struct CombinedQuery {
   using BaseState = typename BaseDomainT::State;
@@ -676,6 +1044,10 @@ struct CombinedQuery {
     const NonZeroFact nzf = NonZeroDomain::queryFact(state.second, v);
     if (nzf != NonZeroFact::Top)
       return nzf;
+    const NonZeroFact baseNzf =
+        queryNativeZeroFact<BaseDomainT>(state.first, v);
+    if (baseNzf != NonZeroFact::Top)
+      return baseNzf;
     const Interval iv =
         NativeQueryTraits<BaseDomainT>::queryInterval(state.first, v);
     if (iv.isBottom())
@@ -699,6 +1071,9 @@ struct CombinedQuery {
                                      const llvm::Value *v, unsigned bw) {
     if (NonZeroDomain::queryFact(state.second, v) == NonZeroFact::NonZero)
       return true;
+    if (queryNativeZeroFact<BaseDomainT>(state.first, v) ==
+        NonZeroFact::NonZero)
+      return true;
     const Interval iv = queryInterval(state, v);
     if (iv.isBottom() || iv.containsZero())
       return false;
@@ -718,6 +1093,8 @@ struct CombinedQuery {
   static bool isDefinitelyZeroInt(const ProductState &state,
                                   const llvm::Value *v) {
     if (NonZeroDomain::queryFact(state.second, v) == NonZeroFact::Zero)
+      return true;
+    if (queryNativeZeroFact<BaseDomainT>(state.first, v) == NonZeroFact::Zero)
       return true;
     const Interval iv = queryInterval(state, v);
     return !iv.isBottom() && iv.isPoint() && iv.lo && *iv.lo == 0;
@@ -1122,9 +1499,115 @@ void seedBaseEntryGlobals(
   }
 }
 
-template <typename NumStateT>
 void seedBaseEntryGlobals(
-    std::pair<NumStateT, CongruenceState> &st,
+    SplitWrappedIntervalState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key,
+          SplitWrappedInterval::point(eg.value.intVal.getZExtValue(),
+                                      eg.intBits));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key,
+                                       SplitWrappedInterval::point(0, 64));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key, SplitWrappedIntervalDomain::queryPointer(
+                        st, eg.value.ptrTarget, oracle));
+      }
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    KnownBitsState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(eg.key,
+                                     KnownBitsValue::constant(eg.value.intVal));
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    ReducedSplitWrappedKnownBitsState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  seedBaseEntryGlobals(st.splitWrapped, inits, oracle);
+  seedBaseEntryGlobals(st.knownBits, inits, oracle);
+}
+
+void seedBaseEntryGlobals(
+    PackedOctagonState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key,
+            PackedOctagonDomain::queryPointer(st, eg.value.ptrTarget, oracle));
+      }
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    SignState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(eg.key,
+                                     SignValue::fromAPInt(eg.value.intVal));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.regionMemory().strongUpdate(eg.key, SignValue::eqz());
+      } else if (eg.value.kind ==
+                 symabs_ai::ConstantScalarInit::Kind::Pointer) {
+        st.regionMemory().strongUpdate(eg.key, SignValue::nez());
+      }
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    ReducedSignExplicitValueState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  seedBaseEntryGlobals(st.sign, inits, oracle);
+  seedBaseEntryGlobals(st.explicitVal, inits, oracle);
+}
+
+template <typename S1, typename S2>
+void seedBaseEntryGlobals(
+    std::pair<S1, S2> &st,
     const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
     const symabs_ai::HeapRegionOracle *oracle) {
   seedBaseEntryGlobals(st.first, inits, oracle);
@@ -2640,6 +3123,72 @@ void checkBlockNative(
   }
 }
 
+std::vector<int64_t> trimThresholdsCentered(std::vector<int64_t> raw,
+                                            std::size_t maxCount) {
+  std::sort(raw.begin(), raw.end());
+  raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+  if (raw.size() <= maxCount || maxCount < 2)
+    return raw;
+  std::vector<int64_t> kept;
+  kept.reserve(maxCount);
+  const auto zeroIt = std::lower_bound(raw.begin(), raw.end(), int64_t{0});
+  const std::size_t zeroPos = static_cast<std::size_t>(zeroIt - raw.begin());
+  const std::size_t negBudget = std::min<std::size_t>(zeroPos, maxCount / 4);
+  const std::size_t startIdx = zeroPos - negBudget;
+  const std::size_t endIdx = std::min(raw.size(), startIdx + maxCount - 2);
+  kept.push_back(raw.front());
+  for (std::size_t i = startIdx; i < endIdx; ++i)
+    kept.push_back(raw[i]);
+  kept.push_back(raw.back());
+  std::sort(kept.begin(), kept.end());
+  kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+  return kept;
+}
+
+std::vector<int64_t> collectPropertyThresholds(const llvm::Function &F,
+                                               std::size_t maxCount = 64) {
+  std::vector<int64_t> raw = collectLoopThresholds(F, maxCount);
+  auto pushWithNeighbors = [&](int64_t c) {
+    raw.push_back(c);
+    if (c > std::numeric_limits<int64_t>::min())
+      raw.push_back(c - 1);
+    if (c < std::numeric_limits<int64_t>::max())
+      raw.push_back(c + 1);
+  };
+  auto pushConst = [&](const llvm::Value *v) {
+    const auto *CI = llvm::dyn_cast_or_null<llvm::ConstantInt>(v);
+    if (!CI || CI->getBitWidth() <= 1 || CI->getBitWidth() > 64)
+      return;
+    const int64_t s = CI->getSExtValue();
+    pushWithNeighbors(s);
+    if (CI->getBitWidth() < 64) {
+      const int64_t u = static_cast<int64_t>(CI->getZExtValue());
+      if (u != s)
+        pushWithNeighbors(u);
+    }
+  };
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        pushConst(Cmp->getOperand(0));
+        pushConst(Cmp->getOperand(1));
+      } else if (const auto *SW = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+        unsigned added = 0;
+        for (const auto &c : SW->cases()) {
+          pushConst(c.getCaseValue());
+          if (++added >= 16)
+            break;
+        }
+      }
+      if (raw.size() >= maxCount * 4)
+        break;
+    }
+    if (raw.size() >= maxCount * 4)
+      break;
+  }
+  return trimThresholdsCentered(std::move(raw), maxCount);
+}
+
 template <typename BaseDomainT>
 PropertyCheckReport runNativePropertyChecks(
     const llvm::Module &M,
@@ -2731,7 +3280,7 @@ PropertyCheckReport runNativePropertyChecks(
   if (!interprocedural) {
     const llvm::Function &F = *entryFunctions.front();
     if (!propOpts || propOpts->useLoopThresholds)
-      loopOpts.thresholds = collectLoopThresholds(F);
+      loopOpts.thresholds = collectPropertyThresholds(F);
     std::vector<llvm::BasicBlock *> loiBlocks;
     loiBlocks.reserve(lois.size());
     for (const auto &loi : lois)
@@ -2789,17 +3338,12 @@ PropertyCheckReport runNativePropertyChecks(
     for (const llvm::Function *tf : targetFuncs) {
       if (!tf || tf->isDeclaration() || tf->empty())
         continue;
-      auto ft = collectLoopThresholds(*tf, 32);
+      auto ft = collectPropertyThresholds(*tf, 32);
       modThresholds.insert(modThresholds.end(), ft.begin(), ft.end());
       if (modThresholds.size() > 256)
         break;
     }
-    std::sort(modThresholds.begin(), modThresholds.end());
-    modThresholds.erase(std::unique(modThresholds.begin(), modThresholds.end()),
-                        modThresholds.end());
-    if (modThresholds.size() > 64)
-      modThresholds.resize(64);
-    loopOpts.thresholds = std::move(modThresholds);
+    loopOpts.thresholds = trimThresholdsCentered(std::move(modThresholds), 64);
   }
 
   MapBasedStorage<const llvm::BasicBlock *, ProductState> storage;
@@ -3263,6 +3807,177 @@ PropertyCheckReport runSymAbsPropertyChecks(
   return report;
 }
 
+PropertyCheckReport dispatchNativePropertyChecks(
+    const llvm::Module &M,
+    llvm::ArrayRef<const llvm::Function *> entryFunctions,
+    const llvm::Function *filterFunction,
+    llvm::ArrayRef<PropertyKind> properties, bool interprocedural,
+    lotus::AliasAnalysisWrapper *aa, const symabs_ai::HeapRegionOracle *oracle,
+    const SifaPropertyOptions &options) {
+  llvm::StringRef domSpec = llvm::StringRef(options.abstractDomain).trim();
+  if (domSpec.empty() || domSpec.equals_insensitive("Interval")) {
+    IntervalDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Octagon")) {
+    OctagonDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("PackedOctagon")) {
+    PackedOctagonDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Wrapped") ||
+      domSpec.equals_insensitive("WrappedInterval")) {
+    WrappedIntervalDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("SplitWrapped") ||
+      domSpec.equals_insensitive("SplitWrappedInterval")) {
+    SplitWrappedIntervalDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("KnownBits") ||
+      domSpec.equals_insensitive("TNum")) {
+    KnownBitsDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("SplitWrappedKnownBits")) {
+    ReducedSplitWrappedKnownBitsDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Congruence")) {
+    CongruenceDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Gauge")) {
+    GaugeDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("GaugeCongruence")) {
+    GaugeDomain iDom(nullptr, aa, oracle);
+    CongruenceDomain cDom(nullptr, aa, oracle);
+    ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("GaugeSplitWrapped")) {
+    GaugeDomain gDom(nullptr, aa, oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    GaugeSplitWrappedDomain dom(gDom, swDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("IntervalCongruence")) {
+    IntervalDomain iDom(nullptr, aa, oracle);
+    CongruenceDomain cDom(nullptr, aa, oracle);
+    ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("WrappedCongruence")) {
+    WrappedIntervalDomain wDom(nullptr, aa, oracle);
+    CongruenceDomain cDom(nullptr, aa, oracle);
+    ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("SplitWrappedCongruence")) {
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    CongruenceDomain cDom(nullptr, aa, oracle);
+    SplitWrappedCongruenceDomain dom(swDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("OctagonCongruence")) {
+    OctagonDomain oDom(nullptr, aa, oracle);
+    CongruenceDomain cDom(nullptr, aa, oracle);
+    ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("OctagonSplitWrapped")) {
+    OctagonDomain oDom(nullptr, aa, oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    OctagonSplitWrappedDomain dom(oDom, swDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("OctagonSplitWrappedKnownBits")) {
+    OctagonDomain oDom(nullptr, aa, oracle);
+    ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
+    OctagonSplitWrappedKnownBitsDomain dom(oDom, swkbDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Sign")) {
+    SignDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("SignExplicitValue")) {
+    ReducedSignExplicitValueDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("TermSplitWrapped")) {
+    EqDomain eqDom(nullptr, aa, oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    TermNumericDomain<SplitWrappedIntervalDomain> dom(eqDom, swDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Eq")) {
+    EqDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("ExplicitValue")) {
+    ExplicitValueDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  throw std::invalid_argument(
+      "Unsupported native domain for property checking: '" + domSpec.str() +
+      "'. Supported: Interval, Octagon, PackedOctagon, Wrapped, SplitWrapped, "
+      "SplitWrappedInterval, KnownBits, TNum, SplitWrappedKnownBits, "
+      "SplitWrappedCongruence, Congruence, Gauge, GaugeCongruence, "
+      "GaugeSplitWrapped, IntervalCongruence, WrappedCongruence, "
+      "OctagonCongruence, OctagonSplitWrapped, OctagonSplitWrappedKnownBits, "
+      "Sign, SignExplicitValue, TermSplitWrapped, Eq, ExplicitValue.");
+}
+
 } // namespace
 
 PropertyCheckReport
@@ -3296,76 +4011,8 @@ lotus::sifa::analyzeFunctionProperties(const llvm::Module &M,
     oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
   }
 
-  llvm::StringRef domSpec = llvm::StringRef(options.abstractDomain).trim();
-  if (domSpec.empty() || domSpec.equals_insensitive("Interval")) {
-    IntervalDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("Octagon")) {
-    OctagonDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("Wrapped") ||
-      domSpec.equals_insensitive("WrappedInterval")) {
-    WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("Congruence")) {
-    CongruenceDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("Gauge")) {
-    GaugeDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("GaugeCongruence")) {
-    GaugeDomain iDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("IntervalCongruence")) {
-    IntervalDomain iDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("WrappedCongruence")) {
-    WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("OctagonCongruence")) {
-    OctagonDomain oDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("Eq")) {
-    EqDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  if (domSpec.equals_insensitive("ExplicitValue")) {
-    ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entry, &F, dom, properties, false,
-                                   oracle.get(), &options);
-  }
-  throw std::invalid_argument(
-      "Unsupported native domain for property checking: '" + domSpec.str() +
-      "'. Supported: Interval, Octagon, Wrapped, Congruence, Gauge, "
-      "IntervalCongruence, WrappedCongruence, OctagonCongruence, GaugeCongruence, Eq, "
-      "ExplicitValue.");
+  return dispatchNativePropertyChecks(M, entry, &F, properties, false, aa.get(),
+                                      oracle.get(), options);
 }
 
 PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
@@ -3397,74 +4044,7 @@ PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
     oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
   }
 
-  llvm::StringRef domSpec = llvm::StringRef(ipOpts.abstractDomain).trim();
-  if (domSpec.empty() || domSpec.equals_insensitive("Interval")) {
-    IntervalDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("Octagon")) {
-    OctagonDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("Wrapped") ||
-      domSpec.equals_insensitive("WrappedInterval")) {
-    WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("Congruence")) {
-    CongruenceDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("Gauge")) {
-    GaugeDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("GaugeCongruence")) {
-    GaugeDomain iDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("IntervalCongruence")) {
-    IntervalDomain iDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("WrappedCongruence")) {
-    WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("OctagonCongruence")) {
-    OctagonDomain oDom(nullptr, aa.get(), oracle.get());
-    CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-    ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("Eq")) {
-    EqDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  if (domSpec.equals_insensitive("ExplicitValue")) {
-    ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
-    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
-                                   properties, true, oracle.get(), &ipOpts);
-  }
-  throw std::invalid_argument(
-      "Unsupported native domain for property checking: '" + domSpec.str() +
-      "'. Supported: Interval, Octagon, Wrapped, Congruence, Gauge, "
-      "IntervalCongruence, WrappedCongruence, OctagonCongruence, GaugeCongruence, Eq, "
-      "ExplicitValue.");
+  return dispatchNativePropertyChecks(M, entryFunctions, filterFunction,
+                                      properties, true, aa.get(), oracle.get(),
+                                      ipOpts);
 }

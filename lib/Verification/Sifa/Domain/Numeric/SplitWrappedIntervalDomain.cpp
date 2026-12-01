@@ -16,7 +16,7 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+// #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
@@ -1341,7 +1341,9 @@ SplitWrappedInterval splitWrappedFromSignedInterval(const Interval &iv,
 }
 
 void tightenSWOperand(SplitWrappedIntervalState &state, const llvm::Value *v,
-                      const SplitWrappedInterval &req, unsigned depth = 0) {
+                      const SplitWrappedInterval &req,
+                      const llvm::BasicBlock *guardBlock = nullptr,
+                      unsigned depth = 0) {
   if (state.isBottom() || !v || depth >= 6)
     return;
   if (!v->getType()->isIntegerTy() || v->getType()->getIntegerBitWidth() > 64)
@@ -1357,8 +1359,13 @@ void tightenSWOperand(SplitWrappedIntervalState &state, const llvm::Value *v,
   if (met != cur)
     state.set(v, met);
 
-  // Lightweight backward propagation through affine add/sub/casts so common
-  // LLVM patterns like (x - lo) <u width and zext/sext comparisons tighten x.
+  // Lightweight backward propagation through affine add/sub/casts is sound
+  // ONLY when `v` is defined in the same basic block as the guard (`guardBlock`),
+  // guaranteeing no intervening loop-header PHI overwrote `v`'s operands!
+  const auto *inst = llvm::dyn_cast<llvm::Instruction>(v);
+  if (!guardBlock || !inst || inst->getParent() != guardBlock)
+    return;
+
   if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(v)) {
     const llvm::Value *op0 = BO->getOperand(0);
     const llvm::Value *op1 = BO->getOperand(1);
@@ -1366,14 +1373,14 @@ void tightenSWOperand(SplitWrappedIntervalState &state, const llvm::Value *v,
     const SplitWrappedInterval r = getSplitWrapped(state, op1);
     if (BO->getOpcode() == llvm::Instruction::Add) {
       if (r.isSingleton())
-        tightenSWOperand(state, op0, met.sub(r), depth + 1);
+        tightenSWOperand(state, op0, met.sub(r), guardBlock, depth + 1);
       else if (l.isSingleton())
-        tightenSWOperand(state, op1, met.sub(l), depth + 1);
+        tightenSWOperand(state, op1, met.sub(l), guardBlock, depth + 1);
     } else if (BO->getOpcode() == llvm::Instruction::Sub) {
       if (r.isSingleton())
-        tightenSWOperand(state, op0, met.add(r), depth + 1);
+        tightenSWOperand(state, op0, met.add(r), guardBlock, depth + 1);
       else if (l.isSingleton())
-        tightenSWOperand(state, op1, l.sub(met), depth + 1);
+        tightenSWOperand(state, op1, l.sub(met), guardBlock, depth + 1);
     }
   } else if (const auto *ZE = llvm::dyn_cast<llvm::ZExtInst>(v)) {
     if (ZE->getSrcTy()->isIntegerTy() &&
@@ -1387,7 +1394,7 @@ void tightenSWOperand(SplitWrappedIntervalState &state, const llvm::Value *v,
         return;
       }
       tightenSWOperand(state, ZE->getOperand(0), allowed.truncTo(srcW),
-                       depth + 1);
+                       guardBlock, depth + 1);
     }
   } else if (const auto *SE = llvm::dyn_cast<llvm::SExtInst>(v)) {
     if (SE->getSrcTy()->isIntegerTy() &&
@@ -1401,7 +1408,7 @@ void tightenSWOperand(SplitWrappedIntervalState &state, const llvm::Value *v,
         return;
       }
       tightenSWOperand(state, SE->getOperand(0), allowed.truncTo(srcW),
-                       depth + 1);
+                       guardBlock, depth + 1);
     }
   }
 }
@@ -1468,9 +1475,9 @@ refineSWForPredicate(SplitWrappedIntervalState out, const llvm::ICmpInst &cmp,
   auto [refL, refR] = SplitWrappedInterval::refineComparison(pred, swL, swR);
   if (refL.isBottom() || refR.isBottom())
     return SplitWrappedIntervalState(true);
-  tightenSWOperand(out, lhs, refL);
+  tightenSWOperand(out, lhs, refL, cmp.getParent());
   if (!out.isBottom())
-    tightenSWOperand(out, rhs, refR);
+    tightenSWOperand(out, rhs, refR, cmp.getParent());
   return out;
 }
 

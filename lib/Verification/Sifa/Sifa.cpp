@@ -172,27 +172,132 @@ ExplicitValueState lotus::sifa::analyzeToWithExplicitValueDomain(
   return analyzeToWithExplicitValueDomain(F, target, initial, fluid, options);
 }
 
-static IntervalState runToReturnWithIntervalDomain(
-    const llvm::Function &F, const IntervalState &initial,
-    const IFluid<IntervalState> &fluid, SifaOptions options) {
+SplitWrappedIntervalState lotus::sifa::analyzeToWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const SplitWrappedIntervalState &initial,
+    const IFluid<SplitWrappedIntervalState> &fluid, SifaOptions options) {
+  SplitWrappedIntervalDomain domain(options.blockTransferPolicy.has_value()
+                                        ? &*options.blockTransferPolicy
+                                        : nullptr,
+                                    options.aliasAnalysis,
+                                    options.regionOracle);
+  return analyzeTo<SplitWrappedIntervalState>(F, target, initial, domain, fluid,
+                                              options);
+}
+
+SplitWrappedIntervalState lotus::sifa::analyzeToWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const SplitWrappedIntervalState &initial, SifaOptions options) {
+  NeverFluid<SplitWrappedIntervalState> fluid;
+  return analyzeToWithSplitWrappedIntervalDomain(F, target, initial, fluid,
+                                                 options);
+}
+
+KnownBitsState lotus::sifa::analyzeToWithKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const KnownBitsState &initial, const IFluid<KnownBitsState> &fluid,
+    SifaOptions options) {
+  KnownBitsDomain domain(options.blockTransferPolicy.has_value()
+                             ? &*options.blockTransferPolicy
+                             : nullptr,
+                         options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<KnownBitsState>(F, target, initial, domain, fluid, options);
+}
+
+KnownBitsState lotus::sifa::analyzeToWithKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const KnownBitsState &initial, SifaOptions options) {
+  NeverFluid<KnownBitsState> fluid;
+  return analyzeToWithKnownBitsDomain(F, target, initial, fluid, options);
+}
+
+ReducedSplitWrappedKnownBitsState
+lotus::sifa::analyzeToWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const ReducedSplitWrappedKnownBitsState &initial,
+    const IFluid<ReducedSplitWrappedKnownBitsState> &fluid,
+    SifaOptions options) {
+  ReducedSplitWrappedKnownBitsDomain domain(
+      options.blockTransferPolicy.has_value() ? &*options.blockTransferPolicy
+                                              : nullptr,
+      options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<ReducedSplitWrappedKnownBitsState>(F, target, initial,
+                                                      domain, fluid, options);
+}
+
+ReducedSplitWrappedKnownBitsState
+lotus::sifa::analyzeToWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const ReducedSplitWrappedKnownBitsState &initial, SifaOptions options) {
+  NeverFluid<ReducedSplitWrappedKnownBitsState> fluid;
+  return analyzeToWithReducedSplitWrappedKnownBitsDomain(F, target, initial,
+                                                         fluid, options);
+}
+
+PackedOctagonState lotus::sifa::analyzeToWithPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedOctagonState &initial, const IFluid<PackedOctagonState> &fluid,
+    SifaOptions options) {
+  PackedOctagonDomain domain(options.blockTransferPolicy.has_value()
+                                 ? &*options.blockTransferPolicy
+                                 : nullptr,
+                             options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<PackedOctagonState>(F, target, initial, domain, fluid,
+                                       options);
+}
+
+PackedOctagonState lotus::sifa::analyzeToWithPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedOctagonState &initial, SifaOptions options) {
+  NeverFluid<PackedOctagonState> fluid;
+  return analyzeToWithPackedOctagonDomain(F, target, initial, fluid, options);
+}
+
+SignState lotus::sifa::analyzeToWithSignDomain(const llvm::Function &F,
+                                               const llvm::BasicBlock &target,
+                                               const SignState &initial,
+                                               const IFluid<SignState> &fluid,
+                                               SifaOptions options) {
+  SignDomain domain(options.blockTransferPolicy.has_value()
+                        ? &*options.blockTransferPolicy
+                        : nullptr,
+                    options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<SignState>(F, target, initial, domain, fluid, options);
+}
+
+SignState lotus::sifa::analyzeToWithSignDomain(const llvm::Function &F,
+                                               const llvm::BasicBlock &target,
+                                               const SignState &initial,
+                                               SifaOptions options) {
+  NeverFluid<SignState> fluid;
+  return analyzeToWithSignDomain(F, target, initial, fluid, options);
+}
+
+template <typename DomainT>
+static typename DomainT::State runToReturnWithDomain(
+    const llvm::Function &F, const typename DomainT::State &initial,
+    const IFluid<typename DomainT::State> &fluid, SifaOptions options) {
+  using StateT = typename DomainT::State;
+  SifaLogger::setLevel(options.logLevel);
   SifaStats stats;
-  IntervalDomain domain(options.blockTransferPolicy.has_value()
-                            ? &*options.blockTransferPolicy
-                            : nullptr,
-                        options.aliasAnalysis, options.regionOracle);
+  DomainT domain(options.blockTransferPolicy.has_value()
+                     ? &*options.blockTransferPolicy
+                     : nullptr,
+                 options.aliasAnalysis, options.regionOracle);
   LoopFixpointOptions loopOpts;
   loopOpts.widenDelay = options.loopWidenDelay;
   loopOpts.enableNarrowing = options.enableNarrowing;
   loopOpts.narrowingIterations = options.narrowingIterations;
   if (options.useLoopThresholds)
-    loopOpts.thresholds = collectLoopThresholds(F);
+    loopOpts.thresholds =
+        lotus::sifa::detail::collectSignedAndUnsignedThresholds(F);
   if (options.engine == SifaEngineKind::Wto) {
-    WtoInterpreter<IntervalState> wto(stats, domain, fluid, std::move(loopOpts));
+    WtoInterpreter<StateT> wto(stats, domain, fluid, std::move(loopOpts));
     return wto.interpretForReturn(F, initial);
   }
-  DagInterpreter<Transition, IntervalState> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, IntervalState> loopSum(
-      stats, domain, fluid, ipr, nullptr, loopOpts);
+  DagInterpreter<Transition, StateT> ipr(stats, domain, fluid);
+  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr,
+                                                     nullptr, loopOpts);
   ipr.setLoopSummarizer(loopSum);
   ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
   return ipr.interpretForSingleMarker(
@@ -202,7 +307,7 @@ static IntervalState runToReturnWithIntervalDomain(
 IntervalState lotus::sifa::analyzeToReturnWithIntervalDomain(
     const llvm::Function &F, const IntervalState &initial,
     const IFluid<IntervalState> &fluid, SifaOptions options) {
-  return runToReturnWithIntervalDomain(F, initial, fluid, options);
+  return runToReturnWithDomain<IntervalDomain>(F, initial, fluid, options);
 }
 
 IntervalState
@@ -210,44 +315,91 @@ lotus::sifa::analyzeToReturnWithIntervalDomain(const llvm::Function &F,
                                                const IntervalState &initial,
                                                SifaOptions options) {
   NeverFluid<IntervalState> fluid;
-  return runToReturnWithIntervalDomain(F, initial, fluid, options);
-}
-
-static OctagonState runToReturnWithOctagonDomain(
-    const llvm::Function &F, const OctagonState &initial,
-    const IFluid<OctagonState> &fluid, SifaOptions options) {
-  SifaStats stats;
-  OctagonDomain domain(options.blockTransferPolicy.has_value()
-                           ? &*options.blockTransferPolicy
-                           : nullptr,
-                       options.aliasAnalysis, options.regionOracle);
-  LoopFixpointOptions loopOpts;
-  loopOpts.widenDelay = options.loopWidenDelay;
-  loopOpts.enableNarrowing = options.enableNarrowing;
-  loopOpts.narrowingIterations = options.narrowingIterations;
-  if (options.useLoopThresholds)
-    loopOpts.thresholds = collectLoopThresholds(F);
-  if (options.engine == SifaEngineKind::Wto) {
-    WtoInterpreter<OctagonState> wto(stats, domain, fluid, std::move(loopOpts));
-    return wto.interpretForReturn(F, initial);
-  }
-  DagInterpreter<Transition, OctagonState> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, OctagonState> loopSum(
-      stats, domain, fluid, ipr, nullptr, loopOpts);
-  ipr.setLoopSummarizer(loopSum);
-  ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
-  return ipr.interpretForSingleMarker(
-      res.getRegexDag(), res.getDagOverlayPathToReturn(), initial);
+  return runToReturnWithDomain<IntervalDomain>(F, initial, fluid, options);
 }
 
 OctagonState lotus::sifa::analyzeToReturnWithOctagonDomain(
     const llvm::Function &F, const OctagonState &initial,
     const IFluid<OctagonState> &fluid, SifaOptions options) {
-  return runToReturnWithOctagonDomain(F, initial, fluid, options);
+  return runToReturnWithDomain<OctagonDomain>(F, initial, fluid, options);
 }
 
 OctagonState lotus::sifa::analyzeToReturnWithOctagonDomain(
     const llvm::Function &F, const OctagonState &initial, SifaOptions options) {
   NeverFluid<OctagonState> fluid;
-  return runToReturnWithOctagonDomain(F, initial, fluid, options);
+  return runToReturnWithDomain<OctagonDomain>(F, initial, fluid, options);
+}
+
+SplitWrappedIntervalState
+lotus::sifa::analyzeToReturnWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const SplitWrappedIntervalState &initial,
+    const IFluid<SplitWrappedIntervalState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<SplitWrappedIntervalDomain>(F, initial, fluid,
+                                                           options);
+}
+
+SplitWrappedIntervalState
+lotus::sifa::analyzeToReturnWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const SplitWrappedIntervalState &initial,
+    SifaOptions options) {
+  NeverFluid<SplitWrappedIntervalState> fluid;
+  return runToReturnWithDomain<SplitWrappedIntervalDomain>(F, initial, fluid,
+                                                           options);
+}
+
+KnownBitsState lotus::sifa::analyzeToReturnWithKnownBitsDomain(
+    const llvm::Function &F, const KnownBitsState &initial,
+    const IFluid<KnownBitsState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<KnownBitsDomain>(F, initial, fluid, options);
+}
+
+KnownBitsState lotus::sifa::analyzeToReturnWithKnownBitsDomain(
+    const llvm::Function &F, const KnownBitsState &initial,
+    SifaOptions options) {
+  NeverFluid<KnownBitsState> fluid;
+  return runToReturnWithDomain<KnownBitsDomain>(F, initial, fluid, options);
+}
+
+ReducedSplitWrappedKnownBitsState
+lotus::sifa::analyzeToReturnWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const ReducedSplitWrappedKnownBitsState &initial,
+    const IFluid<ReducedSplitWrappedKnownBitsState> &fluid,
+    SifaOptions options) {
+  return runToReturnWithDomain<ReducedSplitWrappedKnownBitsDomain>(
+      F, initial, fluid, options);
+}
+
+ReducedSplitWrappedKnownBitsState
+lotus::sifa::analyzeToReturnWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const ReducedSplitWrappedKnownBitsState &initial,
+    SifaOptions options) {
+  NeverFluid<ReducedSplitWrappedKnownBitsState> fluid;
+  return runToReturnWithDomain<ReducedSplitWrappedKnownBitsDomain>(
+      F, initial, fluid, options);
+}
+
+PackedOctagonState lotus::sifa::analyzeToReturnWithPackedOctagonDomain(
+    const llvm::Function &F, const PackedOctagonState &initial,
+    const IFluid<PackedOctagonState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<PackedOctagonDomain>(F, initial, fluid, options);
+}
+
+PackedOctagonState lotus::sifa::analyzeToReturnWithPackedOctagonDomain(
+    const llvm::Function &F, const PackedOctagonState &initial,
+    SifaOptions options) {
+  NeverFluid<PackedOctagonState> fluid;
+  return runToReturnWithDomain<PackedOctagonDomain>(F, initial, fluid, options);
+}
+
+SignState lotus::sifa::analyzeToReturnWithSignDomain(
+    const llvm::Function &F, const SignState &initial,
+    const IFluid<SignState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<SignDomain>(F, initial, fluid, options);
+}
+
+SignState lotus::sifa::analyzeToReturnWithSignDomain(const llvm::Function &F,
+                                                     const SignState &initial,
+                                                     SifaOptions options) {
+  NeverFluid<SignState> fluid;
+  return runToReturnWithDomain<SignDomain>(F, initial, fluid, options);
 }

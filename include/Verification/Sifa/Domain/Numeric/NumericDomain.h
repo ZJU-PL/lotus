@@ -228,15 +228,15 @@ public:
   Interval query(const State &state, const LinearExpression &expression) const {
     if (domain_.isBottom(state))
       return Interval::bottom();
-    const auto bounds = evaluateLinearBounds(
+    const auto baseBounds = evaluateLinearBounds(
         expression,
         [&](const llvm::Value *v) { return query(state, v); }, true);
+    auto bounds = baseBounds;
     unsigned width = 64;
     for (const auto &term : expression.terms)
       if (term.first && term.first->getType()->isIntegerTy())
         width = std::max(width,
                          term.first->getType()->getIntegerBitWidth());
-    Interval result = bounds.wrapped(width);
     if constexpr (std::is_same<Domain, OctagonDomain>::value) {
       std::vector<std::pair<const llvm::Value *, int>> unitTerms;
       bool allUnit = true;
@@ -269,15 +269,23 @@ public:
           const std::size_t srcPos = 2 * idx1 + (s1 > 0 ? 1 : 0);
           const std::size_t dstNeg = 2 * idx0 + (s0 > 0 ? 1 : 0);
           const std::size_t srcNeg = 2 * idx1 + (s1 > 0 ? 0 : 1);
-          LinearExpressionBounds octBounds;
-          if (auto hiEdge = m.get(srcPos, dstPos))
-            octBounds.upper = Integer(*hiEdge) + expression.constant;
-          if (auto loEdge = m.get(srcNeg, dstNeg))
-            octBounds.lower = -Integer(*loEdge) + expression.constant;
-          result = result.intersect(octBounds.wrapped(width));
+          if (auto hiEdge = m.get(srcPos, dstPos)) {
+            Integer hi = Integer(*hiEdge) + expression.constant;
+            if (!bounds.upper || hi < *bounds.upper)
+              bounds.upper = hi;
+          }
+          if (auto loEdge = m.get(srcNeg, dstNeg)) {
+            Integer lo = -Integer(*loEdge) + expression.constant;
+            if (!bounds.lower || lo > *bounds.lower)
+              bounds.lower = lo;
+          }
+          if (bounds.lower && bounds.upper && *bounds.lower > *bounds.upper)
+            bounds.bottom = true;
         }
       }
-    } else if constexpr (std::is_same<Domain, GaugeDomain>::value) {
+    }
+    Interval result = bounds.wrapped(width);
+    if constexpr (std::is_same<Domain, GaugeDomain>::value) {
       if (expression.constant.fitsInt64()) {
         bool ok = true;
         GaugeValue acc = GaugeValue::point(expression.constant.int64());

@@ -10,11 +10,17 @@
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/Core/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/ReachabilityDomain.h"
+#include "Verification/Sifa/Domain/Core/ReducedProductDomain.h"
+#include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
+#include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
+#include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
-#include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
-#include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
-#include "Verification/Sifa/Domain/Core/ReachabilityDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/SignDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/TermNumericDomain.h"
 #include "Verification/Sifa/EngineKind.h"
 #include "Verification/Sifa/Fluid/IFluid.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
@@ -53,7 +59,90 @@ enum class SifaDomainKind {
   Octagon,
   Eq,
   ExplicitValue,
+  SplitWrappedInterval,
+  KnownBits,
+  SplitWrappedKnownBits,
+  SplitWrappedCongruence,
+  PackedOctagon,
+  OctagonSplitWrapped,
+  OctagonSplitWrappedKnownBits,
+  GaugeSplitWrapped,
+  Sign,
+  SignExplicitValue,
+  TermSplitWrapped,
 };
+
+namespace detail {
+
+/// Collect static integer thresholds for \p F, combining signed and small
+/// unsigned constants (with overflow-guarded c - 1, c, c + 1 neighbors) from
+/// ICmpInst and SwitchInst alongside collectLoopThresholds().
+inline std::vector<int64_t>
+collectSignedAndUnsignedThresholds(const llvm::Function &F,
+                                   std::size_t maxCount = 64) {
+  std::vector<int64_t> raw = collectLoopThresholds(F, maxCount);
+  auto pushWithNeighbors = [&](int64_t c) {
+    raw.push_back(c);
+    if (c > std::numeric_limits<int64_t>::min())
+      raw.push_back(c - 1);
+    if (c < std::numeric_limits<int64_t>::max())
+      raw.push_back(c + 1);
+  };
+  auto pushConst = [&](const llvm::Value *v) {
+    const auto *CI = llvm::dyn_cast_or_null<llvm::ConstantInt>(v);
+    if (!CI || CI->getBitWidth() <= 1 || CI->getBitWidth() > 64)
+      return;
+    const int64_t s = CI->getSExtValue();
+    pushWithNeighbors(s);
+    if (CI->getBitWidth() < 64) {
+      const int64_t u = static_cast<int64_t>(CI->getZExtValue());
+      if (u != s)
+        pushWithNeighbors(u);
+    }
+  };
+
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        pushConst(Cmp->getOperand(0));
+        pushConst(Cmp->getOperand(1));
+      } else if (const auto *SW = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+        unsigned added = 0;
+        for (const auto &c : SW->cases()) {
+          pushConst(c.getCaseValue());
+          if (++added >= 16)
+            break;
+        }
+      }
+      if (raw.size() >= maxCount * 4)
+        break;
+    }
+    if (raw.size() >= maxCount * 4)
+      break;
+  }
+
+  std::sort(raw.begin(), raw.end());
+  raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+  if (raw.size() > maxCount && maxCount >= 2) {
+    std::vector<int64_t> kept;
+    kept.reserve(maxCount);
+    const auto zeroIt = std::lower_bound(raw.begin(), raw.end(), int64_t{0});
+    const std::size_t zeroPos = static_cast<std::size_t>(zeroIt - raw.begin());
+    const std::size_t negBudget = std::min<std::size_t>(zeroPos, maxCount / 4);
+    const std::size_t startIdx = zeroPos - negBudget;
+    const std::size_t endIdx = std::min(raw.size(), startIdx + maxCount - 2);
+    kept.push_back(raw.front());
+    for (std::size_t i = startIdx; i < endIdx; ++i)
+      kept.push_back(raw[i]);
+    kept.push_back(raw.back());
+    std::sort(kept.begin(), kept.end());
+    kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+    return kept;
+  }
+  return raw;
+}
+
+} // namespace detail
 
 struct SifaOptions {
   InterpreterOptions interpreter;
@@ -110,7 +199,8 @@ StateT analyzeTo(const llvm::Function &F, const llvm::BasicBlock &target,
   loopOpts.enableNarrowing = options.enableNarrowing;
   loopOpts.narrowingIterations = options.narrowingIterations;
   if (options.useLoopThresholds)
-    loopOpts.thresholds = collectLoopThresholds(F);
+    loopOpts.thresholds =
+        lotus::sifa::detail::collectSignedAndUnsignedThresholds(F);
 
   if (options.engine == SifaEngineKind::Wto) {
     WtoInterpreter<StateT> wto(stats, domain, fluid, std::move(loopOpts));
@@ -159,7 +249,8 @@ StateT analyzeInterproceduralTo(
   loopOpts.enableNarrowing = options.enableNarrowing;
   loopOpts.narrowingIterations = options.narrowingIterations;
   if (options.useLoopThresholds)
-    loopOpts.thresholds = collectLoopThresholds(targetFunc, 64);
+    loopOpts.thresholds =
+        lotus::sifa::detail::collectSignedAndUnsignedThresholds(targetFunc, 64);
   CallSummarizerOptions callOpts;
   callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
@@ -247,7 +338,8 @@ StateT analyzeInterproceduralToReturn(
   loopOpts.enableNarrowing = options.enableNarrowing;
   loopOpts.narrowingIterations = options.narrowingIterations;
   if (options.useLoopThresholds)
-    loopOpts.thresholds = collectLoopThresholds(targetFunc, 64);
+    loopOpts.thresholds =
+        lotus::sifa::detail::collectSignedAndUnsignedThresholds(targetFunc, 64);
   CallSummarizerOptions callOpts;
   callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
@@ -405,6 +497,63 @@ ExplicitValueState analyzeToWithExplicitValueDomain(
 ExplicitValueState analyzeToWithExplicitValueDomain(
     const llvm::Function &F, const llvm::BasicBlock &target,
     const ExplicitValueState &initial, SifaOptions options = {});
+SplitWrappedIntervalState analyzeToWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const SplitWrappedIntervalState &initial,
+    const IFluid<SplitWrappedIntervalState> &fluid, SifaOptions options = {});
+SplitWrappedIntervalState analyzeToWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const SplitWrappedIntervalState &initial, SifaOptions options = {});
+KnownBitsState analyzeToWithKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const KnownBitsState &initial, const IFluid<KnownBitsState> &fluid,
+    SifaOptions options = {});
+KnownBitsState analyzeToWithKnownBitsDomain(const llvm::Function &F,
+                                            const llvm::BasicBlock &target,
+                                            const KnownBitsState &initial,
+                                            SifaOptions options = {});
+ReducedSplitWrappedKnownBitsState
+analyzeToWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const ReducedSplitWrappedKnownBitsState &initial,
+    const IFluid<ReducedSplitWrappedKnownBitsState> &fluid,
+    SifaOptions options = {});
+ReducedSplitWrappedKnownBitsState
+analyzeToWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const ReducedSplitWrappedKnownBitsState &initial, SifaOptions options = {});
+inline ReducedSplitWrappedKnownBitsState
+analyzeToWithSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const ReducedSplitWrappedKnownBitsState &initial,
+    const IFluid<ReducedSplitWrappedKnownBitsState> &fluid,
+    SifaOptions options = {}) {
+  return analyzeToWithReducedSplitWrappedKnownBitsDomain(F, target, initial,
+                                                         fluid, options);
+}
+inline ReducedSplitWrappedKnownBitsState
+analyzeToWithSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const ReducedSplitWrappedKnownBitsState &initial, SifaOptions options = {}) {
+  return analyzeToWithReducedSplitWrappedKnownBitsDomain(F, target, initial,
+                                                         options);
+}
+PackedOctagonState analyzeToWithPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedOctagonState &initial, const IFluid<PackedOctagonState> &fluid,
+    SifaOptions options = {});
+PackedOctagonState analyzeToWithPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedOctagonState &initial, SifaOptions options = {});
+SignState analyzeToWithSignDomain(const llvm::Function &F,
+                                  const llvm::BasicBlock &target,
+                                  const SignState &initial,
+                                  const IFluid<SignState> &fluid,
+                                  SifaOptions options = {});
+SignState analyzeToWithSignDomain(const llvm::Function &F,
+                                  const llvm::BasicBlock &target,
+                                  const SignState &initial,
+                                  SifaOptions options = {});
 
 /// Analyze to procedure exit (join of all return paths).
 /// Instruction-by-instruction transfer, no SMT. Use these for fast default
@@ -422,6 +571,55 @@ OctagonState analyzeToReturnWithOctagonDomain(const llvm::Function &F,
 OctagonState analyzeToReturnWithOctagonDomain(const llvm::Function &F,
                                               const OctagonState &initial,
                                               SifaOptions options = {});
+SplitWrappedIntervalState analyzeToReturnWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const SplitWrappedIntervalState &initial,
+    const IFluid<SplitWrappedIntervalState> &fluid, SifaOptions options = {});
+SplitWrappedIntervalState analyzeToReturnWithSplitWrappedIntervalDomain(
+    const llvm::Function &F, const SplitWrappedIntervalState &initial,
+    SifaOptions options = {});
+KnownBitsState analyzeToReturnWithKnownBitsDomain(
+    const llvm::Function &F, const KnownBitsState &initial,
+    const IFluid<KnownBitsState> &fluid, SifaOptions options = {});
+KnownBitsState analyzeToReturnWithKnownBitsDomain(const llvm::Function &F,
+                                                  const KnownBitsState &initial,
+                                                  SifaOptions options = {});
+ReducedSplitWrappedKnownBitsState
+analyzeToReturnWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const ReducedSplitWrappedKnownBitsState &initial,
+    const IFluid<ReducedSplitWrappedKnownBitsState> &fluid,
+    SifaOptions options = {});
+ReducedSplitWrappedKnownBitsState
+analyzeToReturnWithReducedSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const ReducedSplitWrappedKnownBitsState &initial,
+    SifaOptions options = {});
+inline ReducedSplitWrappedKnownBitsState
+analyzeToReturnWithSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const ReducedSplitWrappedKnownBitsState &initial,
+    const IFluid<ReducedSplitWrappedKnownBitsState> &fluid,
+    SifaOptions options = {}) {
+  return analyzeToReturnWithReducedSplitWrappedKnownBitsDomain(
+      F, initial, fluid, options);
+}
+inline ReducedSplitWrappedKnownBitsState
+analyzeToReturnWithSplitWrappedKnownBitsDomain(
+    const llvm::Function &F, const ReducedSplitWrappedKnownBitsState &initial,
+    SifaOptions options = {}) {
+  return analyzeToReturnWithReducedSplitWrappedKnownBitsDomain(F, initial,
+                                                               options);
+}
+PackedOctagonState analyzeToReturnWithPackedOctagonDomain(
+    const llvm::Function &F, const PackedOctagonState &initial,
+    const IFluid<PackedOctagonState> &fluid, SifaOptions options = {});
+PackedOctagonState analyzeToReturnWithPackedOctagonDomain(
+    const llvm::Function &F, const PackedOctagonState &initial,
+    SifaOptions options = {});
+SignState analyzeToReturnWithSignDomain(const llvm::Function &F,
+                                        const SignState &initial,
+                                        const IFluid<SignState> &fluid,
+                                        SifaOptions options = {});
+SignState analyzeToReturnWithSignDomain(const llvm::Function &F,
+                                        const SignState &initial,
+                                        SifaOptions options = {});
 
 } // namespace sifa
 } // namespace lotus
