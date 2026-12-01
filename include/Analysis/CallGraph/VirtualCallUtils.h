@@ -1,5 +1,7 @@
 #pragma once
 
+#include <vector>
+
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 
@@ -60,5 +62,8 @@ bool isHeapAllocatingFunction(llvm::StringRef FunName) noexcept;
 
 const llvm::Function *walkConstInitPath(const llvm::Constant *Init,
                                         llvm::ArrayRef<uint64_t> Indices);
+
+[[nodiscard]] std::vector<const llvm::DICompositeType *>
+collectAllocatedTypes(const llvm::Module &Mod);
 
 } // namespace lotus

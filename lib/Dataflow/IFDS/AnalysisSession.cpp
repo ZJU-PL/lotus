@@ -3,7 +3,7 @@
 #include "Analysis/CFG/ExternCallbackModel.h"
 #include "Analysis/CFG/GlobalCtorsDtorsModel.h"
 #include "Analysis/CallGraph/CallGraphBuilder.h"
-#include "Analysis/CallGraph/OTF/OTFResolver.h"
+#include "Analysis/CallGraph/Resolvers/OTFResolver.h"
 #include "Analysis/TypeHierarchy/DIBasedTypeHierarchy.h"
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
 

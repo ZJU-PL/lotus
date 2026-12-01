@@ -33,13 +33,12 @@
 #include "Alias/UnificationBased/DyckAA/DyckAliasAnalysis.h"
 #include "Alias/UnificationBased/DyckAA/DyckCallGraph.h"
 #include "Alias/UnificationBased/DyckAA/DyckCallGraphNode.h"
-#include "Analysis/CallGraph/FPA/CallGraphPass.h"
-#include "Analysis/CallGraph/FPA/Common.h"
-#include "Analysis/CallGraph/FPA/Config.h"
-#include "Analysis/CallGraph/FPA/FLTAPass.h"
-#include "Analysis/CallGraph/FPA/KELPPass.h"
-#include "Analysis/CallGraph/FPA/MLTADFPass.h"
-#include "Analysis/CallGraph/FPA/MLTAPass.h"
+#include "Analysis/CallGraph/Resolvers/FPA/CallGraphPass.h"
+#include "Analysis/CallGraph/Resolvers/FPA/Common.h"
+#include "Analysis/CallGraph/Resolvers/FPA/FLTAPass.h"
+#include "Analysis/CallGraph/Resolvers/FPA/KELPPass.h"
+#include "Analysis/CallGraph/Resolvers/FPA/MLTADFPass.h"
+#include "Analysis/CallGraph/Resolvers/FPA/MLTAPass.h"
 
 #include <chrono>
 #include <fstream>
@@ -323,13 +322,14 @@ static void buildCGWithAserPTA(llvm::Module &M, llvm::CallGraph &CG,
 
 // Build call graph using FPA
 static void buildCGWithFPA(llvm::Module &M, llvm::CallGraph &CG, CGType Type) {
+  using namespace lotus::fpa;
   GlobalContext GlobalCtx;
-  ModuleList Modules = {{&M, M.getName()}};
-  GlobalCtx.Modules = std::move(Modules);
-  GlobalCtx.ModuleMaps.insert({&M, M.getName()});
+  GlobalCtx.Config.debugMode = FPADebug;
+  GlobalCtx.Config.maxTypeLayer = FPAMaxTypeLayer;
 
-  debug_mode = FPADebug;
-  max_type_layer = FPAMaxTypeLayer;
+  ModuleList Modules = {{&M, M.getName()}};
+  GlobalCtx.Modules = Modules;
+  GlobalCtx.ModuleMaps.insert({&M, M.getName()});
 
   CallGraphPass *Pass = nullptr;
   switch (Type) {

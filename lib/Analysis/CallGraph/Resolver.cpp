@@ -1,9 +1,10 @@
 #include "Analysis/CallGraph/Resolver.h"
-#include "Analysis/CallGraph/CHA/CHAResolver.h"
+#include "Analysis/CallGraph/Resolvers/CHAResolver.h"
 #include "Analysis/CallGraph/CallGraph.h"
-#include "Analysis/CallGraph/OTF/OTFResolver.h"
-#include "Analysis/CallGraph/RTA/RTAResolver.h"
-#include "Analysis/CallGraph/VTA/VTAResolver.h"
+#include "Analysis/CallGraph/Resolvers/OTFResolver.h"
+#include "Analysis/CallGraph/Resolvers/RTAResolver.h"
+#include "Analysis/CallGraph/Resolvers/VTA/VTAResolver.h"
+#include "Analysis/CallGraph/Resolvers/FPA/FPAResolver.h"
 #include "Analysis/CallGraph/VirtualCallUtils.h"
 #include "Analysis/TypeHierarchy/DIBasedTypeHierarchy.h"
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
@@ -106,6 +107,11 @@ Resolver::create(CallGraphAnalysisType Ty, const llvm::Module *M,
     return std::make_unique<VTAResolver>(M, VTP, std::make_unique<RTAResolver>(M, VTP, TH));
   case CallGraphAnalysisType::OTF:
     return std::make_unique<OTFResolver>(M, VTP, TH);
+  case CallGraphAnalysisType::FLTA:
+  case CallGraphAnalysisType::MLTA:
+  case CallGraphAnalysisType::MLTADF:
+  case CallGraphAnalysisType::KELP:
+    return std::make_unique<FPAResolver>(M, VTP, Ty);
   case CallGraphAnalysisType::Invalid:
     llvm::report_fatal_error("Invalid callgraph algorithm specified");
   }

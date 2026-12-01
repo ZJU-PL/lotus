@@ -6,6 +6,60 @@
 
 namespace lotus {
 
+std::string toString(CallGraphAnalysisType CGA) {
+  switch (CGA) {
+  case CallGraphAnalysisType::NORESOLVE:
+    return "NORESOLVE";
+  case CallGraphAnalysisType::CHA:
+    return "CHA";
+  case CallGraphAnalysisType::RTA:
+    return "RTA";
+  case CallGraphAnalysisType::VTA:
+    return "VTA";
+  case CallGraphAnalysisType::OTF:
+    return "OTF";
+  case CallGraphAnalysisType::FLTA:
+    return "FLTA";
+  case CallGraphAnalysisType::MLTA:
+    return "MLTA";
+  case CallGraphAnalysisType::MLTADF:
+    return "MLTADF";
+  case CallGraphAnalysisType::KELP:
+    return "KELP";
+  case CallGraphAnalysisType::Invalid:
+    return "Invalid";
+  }
+  return "Invalid";
+}
+
+CallGraphAnalysisType toCallGraphAnalysisType(llvm::StringRef S) {
+  if (S.equals_insensitive("cha"))
+    return CallGraphAnalysisType::CHA;
+  if (S.equals_insensitive("rta"))
+    return CallGraphAnalysisType::RTA;
+  if (S.equals_insensitive("vta"))
+    return CallGraphAnalysisType::VTA;
+  if (S.equals_insensitive("otf"))
+    return CallGraphAnalysisType::OTF;
+  if (S.equals_insensitive("flta") || S.equals_insensitive("fpa-flta"))
+    return CallGraphAnalysisType::FLTA;
+  if (S.equals_insensitive("mlta") || S.equals_insensitive("fpa-mlta"))
+    return CallGraphAnalysisType::MLTA;
+  if (S.equals_insensitive("mltadf") || S.equals_insensitive("fpa-mltadf"))
+    return CallGraphAnalysisType::MLTADF;
+  if (S.equals_insensitive("kelp") || S.equals_insensitive("fpa-kelp"))
+    return CallGraphAnalysisType::KELP;
+  if (S.equals_insensitive("noresolve") || S.equals_insensitive("nores"))
+    return CallGraphAnalysisType::NORESOLVE;
+  return CallGraphAnalysisType::Invalid;
+}
+
+llvm::raw_ostream &operator<<(llvm::raw_ostream &OS,
+                              CallGraphAnalysisType CGA) {
+  return OS << toString(CGA);
+}
+
+
 void CallGraph::addCallEdge(const llvm::Instruction *CS,
                             const llvm::Function *Callee) {
   if (!CS || !Callee) {

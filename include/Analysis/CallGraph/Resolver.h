@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Analysis/CallGraph/CallGraphAnalysisType.h"
+#include "Analysis/CallGraph/CallGraph.h"
 #include "Analysis/CallGraph/VirtualCallUtils.h"
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
 

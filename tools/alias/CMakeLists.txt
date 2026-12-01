@@ -82,7 +82,7 @@ add_executable(lotus-alias-call-graph lotus-alias-call-graph.cpp)
 target_link_libraries(lotus-alias-call-graph PRIVATE
   CanaryDyckAA
   LotusAA
-  CanaryFPA
+  CanaryCallGraph
   AserPTA
   CanaryAliasCLIUtils
   ${LLVM_LINK_COMPONENTS}

@@ -1,11 +1,13 @@
 #pragma once
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -14,6 +16,23 @@ class Function;
 } // namespace llvm
 
 namespace lotus {
+
+enum class CallGraphAnalysisType {
+  NORESOLVE,
+  CHA,
+  RTA,
+  VTA,
+  OTF,
+  FLTA,
+  MLTA,
+  MLTADF,
+  KELP,
+  Invalid
+};
+
+std::string toString(CallGraphAnalysisType CGA);
+CallGraphAnalysisType toCallGraphAnalysisType(llvm::StringRef S);
+llvm::raw_ostream &operator<<(llvm::raw_ostream &OS, CallGraphAnalysisType CGA);
 
 class CallGraph {
 public:

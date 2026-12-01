@@ -1,7 +1,7 @@
 #pragma once
 
 #include "Analysis/CallGraph/CallGraph.h"
-#include "Analysis/CallGraph/CallGraphAnalysisType.h"
+#include "Analysis/CallGraph/CallGraph.h"
 #include "Analysis/CallGraph/Resolver.h"
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
 
