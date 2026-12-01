@@ -1,5 +1,5 @@
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/GaugeDomain.h"
+#include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "llvm/IR/Instructions.h"
 #include "gtest/gtest.h"

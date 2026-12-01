@@ -1,0 +1,2008 @@
+//===-- Verification/Sifa/Domain/WrappedIntervalDomain.cpp ----------------===//
+//
+// Modular wrapped interval abstract domain (Navas et al. VMCAI 2012) with
+// region memory, first-class pointer tracking, affine origin backward
+// refinement for unsigned range checks, threshold widening, and narrowing.
+//
+//===----------------------------------------------------------------------===//
+
+#include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
+
+#include "llvm/IR/Constants.h"
+#include "llvm/IR/GlobalValue.h"
+#include "llvm/IR/GlobalVariable.h"
+#include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
+#include "llvm/IR/Operator.h"
+#include "llvm/Support/Casting.h"
+#include "llvm/Support/raw_ostream.h"
+
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
+#include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
+#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
+#include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
+#include "Verification/Sifa/Domain/Primitives/MemoryEffects.h"
+#include "Verification/Sifa/HeapRegionOracle.h"
+
+#include <algorithm>
+#include <deque>
+#include <limits>
+#include <stdexcept>
+
+using namespace lotus::sifa;
+
+//===----------------------------------------------------------------------===//
+// WrappedInterval circle lattice operations
+//===----------------------------------------------------------------------===//
+
+WrappedInterval WrappedInterval::join(const WrappedInterval &other) const {
+  if (isBottom())
+    return other;
+  if (other.isBottom())
+    return *this;
+  const unsigned w = std::max(width_, other.width_);
+  const WrappedInterval a = coerceWidth(w);
+  const WrappedInterval b = other.coerceWidth(w);
+  if (a.isTop() || b.isTop())
+    return top(w);
+  if (b.leq(a))
+    return a;
+  if (a.leq(b))
+    return b;
+
+  const uint64_t m = maskForWidth(w);
+  const bool bLoInA = a.contains(b.lo_);
+  const bool aLoInB = b.contains(a.lo_);
+  if (bLoInA && aLoInB)
+    return top(w);
+  if (bLoInA)
+    return makeRange(a.lo_, b.hi_, w);
+  if (aLoInB)
+    return makeRange(b.lo_, a.hi_, w);
+
+  const uint64_t gapAB = (b.lo_ - a.hi_) & m;
+  const uint64_t gapBA = (a.lo_ - b.hi_) & m;
+  if (gapAB < gapBA)
+    return makeRange(a.lo_, b.hi_, w);
+  if (gapBA < gapAB)
+    return makeRange(b.lo_, a.hi_, w);
+  return (a.lo_ <= b.lo_) ? makeRange(a.lo_, b.hi_, w)
+                          : makeRange(b.lo_, a.hi_, w);
+}
+
+WrappedInterval WrappedInterval::meet(const WrappedInterval &other) const {
+  if (isBottom() || other.isBottom())
+    return bottom(std::max(width_, other.width_));
+  const unsigned w = std::max(width_, other.width_);
+  const WrappedInterval a = coerceWidth(w);
+  const WrappedInterval b = other.coerceWidth(w);
+  if (a.isTop())
+    return b;
+  if (b.isTop())
+    return a;
+  if (a.leq(b))
+    return a;
+  if (b.leq(a))
+    return b;
+
+  const bool aLoInB = b.contains(a.lo_);
+  const bool aHiInB = b.contains(a.hi_);
+  const bool bLoInA = a.contains(b.lo_);
+  const bool bHiInA = a.contains(b.hi_);
+  if (!aLoInB && !aHiInB && !bLoInA && !bHiInA)
+    return bottom(w);
+  if (aLoInB && aHiInB && bLoInA && bHiInA) {
+    WrappedInterval p1 = makeRange(a.lo_, b.hi_, w);
+    WrappedInterval p2 = makeRange(b.lo_, a.hi_, w);
+    return p1.join(p2);
+  }
+  if (aLoInB && bHiInA)
+    return makeRange(a.lo_, b.hi_, w);
+  if (bLoInA && aHiInB)
+    return makeRange(b.lo_, a.hi_, w);
+  return (a.cardinality() <= b.cardinality()) ? a : b;
+}
+
+WrappedInterval WrappedInterval::widen(const WrappedInterval &next) const {
+  if (isBottom())
+    return next;
+  if (next.isBottom())
+    return *this;
+  const unsigned w = std::max(width_, next.width_);
+  const WrappedInterval a = coerceWidth(w);
+  const WrappedInterval b = next.coerceWidth(w);
+  if (a.isTop() || b.isTop())
+    return top(w);
+  if (b.leq(a))
+    return a;
+
+  const WrappedInterval u = a.join(b);
+  if (u.isTop())
+    return top(w);
+
+  const __uint128_t maxCard =
+      (w >= 64) ? (__uint128_t{1} << 64) : (__uint128_t{1} << w);
+  const __uint128_t cA = a.cardinality();
+  const __uint128_t cU = u.cardinality();
+  __uint128_t nextCard = std::max(cA * 2, cU);
+  if (nextCard * 2 >= maxCard || cU >= (maxCard >> 1))
+    return top(w);
+
+  const uint64_t m = maskForWidth(w);
+  const uint64_t step = static_cast<uint64_t>(nextCard - 1);
+  if (u.lo_ == a.lo_) {
+    WrappedInterval candidate = makeRange(a.lo_, (a.lo_ + step) & m, w);
+    if (u.leq(candidate))
+      return candidate;
+  }
+  if (u.hi_ == a.hi_) {
+    WrappedInterval candidate = makeRange((a.hi_ - step) & m, a.hi_, w);
+    if (u.leq(candidate))
+      return candidate;
+  }
+  return makeRange(u.lo_, (u.lo_ + step) & m, w);
+}
+
+WrappedInterval WrappedInterval::widenWithThresholds(
+    const WrappedInterval &next, const std::vector<int64_t> &thresholds) const {
+  if (thresholds.empty())
+    return widen(next);
+  if (isBottom())
+    return next;
+  if (next.isBottom())
+    return *this;
+  const unsigned w = std::max(width_, next.width_);
+  const WrappedInterval a = coerceWidth(w);
+  const WrappedInterval b = next.coerceWidth(w);
+  if (a.isTop() || b.isTop())
+    return top(w);
+  if (b.leq(a))
+    return a;
+
+  // If neither crosses south pole (clean signed interval), apply signed
+  // threshold widening first.
+  if (!a.crossesSouthPole() && !b.crossesSouthPole()) {
+    Interval ia = a.toSignedInterval();
+    Interval ib = b.toSignedInterval();
+    Interval iw = ia.widenWithThresholds(ib, thresholds);
+    if (iw.lo && iw.hi && *iw.lo >= minSigned(w) && *iw.hi <= maxSigned(w)) {
+      return makeRange(static_cast<uint64_t>(*iw.lo),
+                       static_cast<uint64_t>(*iw.hi), w);
+    }
+  }
+  // Also try unsigned threshold jump if neither crosses north pole.
+  if (!a.crossesNorthPole() && !b.crossesNorthPole() &&
+      a.hi_ <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
+      b.hi_ <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+    Interval ia{static_cast<int64_t>(a.lo_), static_cast<int64_t>(a.hi_),
+                false};
+    Interval ib{static_cast<int64_t>(b.lo_), static_cast<int64_t>(b.hi_),
+                false};
+    Interval iw = ia.widenWithThresholds(ib, thresholds);
+    if (iw.lo && iw.hi && *iw.lo >= 0 &&
+        static_cast<uint64_t>(*iw.hi) <= maskForWidth(w)) {
+      return makeRange(static_cast<uint64_t>(*iw.lo),
+                       static_cast<uint64_t>(*iw.hi), w);
+    }
+  }
+  return a.widen(b);
+}
+
+WrappedInterval WrappedInterval::narrow(const WrappedInterval &next) const {
+  const auto intersection = meet(next);
+  return intersection.leq(*this) ? intersection : *this;
+}
+
+llvm::ConstantRange WrappedInterval::toConstantRange() const {
+  if (isBottom())
+    return llvm::ConstantRange::getEmpty(width_);
+  if (isTop())
+    return llvm::ConstantRange::getFull(width_);
+  return llvm::ConstantRange::getNonEmpty(llvm::APInt(width_, lo_),
+                                          llvm::APInt(width_, hi_) + 1);
+}
+
+WrappedInterval WrappedInterval::binary(unsigned opcode,
+                                        const WrappedInterval &other,
+                                        unsigned noWrapFlags) const {
+  const unsigned width = std::max(width_, other.width_);
+  const unsigned knownFlags = llvm::OverflowingBinaryOperator::NoSignedWrap |
+                              llvm::OverflowingBinaryOperator::NoUnsignedWrap;
+  if ((noWrapFlags & ~knownFlags) ||
+      (noWrapFlags && opcode != llvm::Instruction::Add &&
+       opcode != llvm::Instruction::Sub && opcode != llvm::Instruction::Mul &&
+       opcode != llvm::Instruction::Shl))
+    throw std::invalid_argument("Invalid wrapped arithmetic flags");
+  const auto lhs = coerceWidth(width), rhs = other.coerceWidth(width);
+  if (lhs.isBottom() || rhs.isBottom())
+    return bottom(width);
+  auto pointIs = [](const WrappedInterval &value, uint64_t constant) {
+    return value.isPoint() && value.lo() == constant;
+  };
+  const uint64_t allOnes = maskForWidth(width);
+  switch (opcode) {
+  case llvm::Instruction::Add:
+    if (pointIs(lhs, 0))
+      return rhs;
+    if (pointIs(rhs, 0))
+      return lhs;
+    break;
+  case llvm::Instruction::Sub:
+    if (pointIs(rhs, 0))
+      return lhs;
+    if (pointIs(lhs, 0) && noWrapFlags == 0)
+      return rhs.negate();
+    break;
+  case llvm::Instruction::Mul:
+    if (pointIs(lhs, 0) || pointIs(rhs, 0))
+      return point(0, width);
+    if (width != 1 ||
+        !(noWrapFlags & llvm::OverflowingBinaryOperator::NoSignedWrap)) {
+      if (pointIs(lhs, 1))
+        return rhs;
+      if (pointIs(rhs, 1))
+        return lhs;
+    }
+    break;
+  case llvm::Instruction::SDiv:
+    if (width > 1 && pointIs(rhs, 1))
+      return lhs;
+    break;
+  case llvm::Instruction::UDiv:
+    if (pointIs(rhs, 1))
+      return lhs;
+    break;
+  case llvm::Instruction::SRem:
+    if (width > 1 && pointIs(rhs, 1))
+      return point(0, width);
+    break;
+  case llvm::Instruction::URem:
+    if (pointIs(rhs, 1))
+      return point(0, width);
+    break;
+  case llvm::Instruction::Shl:
+  case llvm::Instruction::LShr:
+  case llvm::Instruction::AShr:
+    if (pointIs(rhs, 0))
+      return lhs;
+    break;
+  case llvm::Instruction::And:
+    if (pointIs(lhs, 0) || pointIs(rhs, 0))
+      return point(0, width);
+    if (pointIs(lhs, allOnes))
+      return rhs;
+    if (pointIs(rhs, allOnes))
+      return lhs;
+    break;
+  case llvm::Instruction::Or:
+    if (pointIs(lhs, allOnes) || pointIs(rhs, allOnes))
+      return point(allOnes, width);
+    if (pointIs(lhs, 0))
+      return rhs;
+    if (pointIs(rhs, 0))
+      return lhs;
+    break;
+  case llvm::Instruction::Xor:
+    if (pointIs(lhs, 0))
+      return rhs;
+    if (pointIs(rhs, 0))
+      return lhs;
+    if (pointIs(lhs, allOnes))
+      return rhs.bitNot();
+    if (pointIs(rhs, allOnes))
+      return lhs.bitNot();
+    break;
+  default:
+    throw std::invalid_argument("Unsupported wrapped integer operation");
+  }
+  const auto operation = static_cast<llvm::Instruction::BinaryOps>(opcode);
+  const auto result =
+      noWrapFlags
+          ? lhs.toConstantRange().overflowingBinaryOp(
+                operation, rhs.toConstantRange(), noWrapFlags)
+          : lhs.toConstantRange().binaryOp(operation, rhs.toConstantRange());
+  if (result.isEmptySet())
+    return bottom(width);
+  if (result.isFullSet())
+    return top(width);
+  return makeRange(result.getLower().getZExtValue(),
+                   (result.getUpper() - 1).getZExtValue(), width);
+}
+WrappedInterval WrappedInterval::negate() const {
+  if (isBottom() || isTop())
+    return *this;
+  return makeRange(uint64_t{0} - hi_, uint64_t{0} - lo_, width_);
+}
+WrappedInterval WrappedInterval::bitNot() const {
+  if (isBottom() || isTop())
+    return *this;
+  return makeRange(~hi_, ~lo_, width_);
+}
+WrappedInterval WrappedInterval::add(const WrappedInterval &other) const {
+  return binary(llvm::Instruction::Add, other);
+}
+WrappedInterval WrappedInterval::sub(const WrappedInterval &other) const {
+  return binary(llvm::Instruction::Sub, other);
+}
+WrappedInterval WrappedInterval::mul(const WrappedInterval &other) const {
+  return binary(llvm::Instruction::Mul, other);
+}
+
+WrappedInterval WrappedInterval::zextTo(unsigned dstW) const {
+  dstW = clampWidth(dstW);
+  if (isBottom())
+    return bottom(dstW);
+  if (dstW <= width_)
+    return truncTo(dstW);
+  const uint64_t m = maskForWidth(width_);
+  if (isTop() || crossesNorthPole())
+    return makeRange(0, m, dstW);
+  return makeRange(lo_, hi_, dstW);
+}
+
+WrappedInterval WrappedInterval::sextTo(unsigned dstW) const {
+  dstW = clampWidth(dstW);
+  if (isBottom())
+    return bottom(dstW);
+  if (dstW <= width_)
+    return truncTo(dstW);
+  if (isTop() || crossesSouthPole()) {
+    return makeRange(static_cast<uint64_t>(minSigned(width_)),
+                     static_cast<uint64_t>(maxSigned(width_)), dstW);
+  }
+  return makeRange(static_cast<uint64_t>(signExtend(lo_, width_)),
+                   static_cast<uint64_t>(signExtend(hi_, width_)), dstW);
+}
+
+WrappedInterval WrappedInterval::truncTo(unsigned dstW) const {
+  dstW = clampWidth(dstW);
+  if (isBottom())
+    return bottom(dstW);
+  if (dstW >= width_)
+    return (width_ == dstW) ? *this : top(dstW);
+  if (isTop())
+    return top(dstW);
+  const __uint128_t dstCard =
+      (dstW >= 64) ? (__uint128_t{1} << 64) : (__uint128_t{1} << dstW);
+  if (cardinality() >= dstCard)
+    return top(dstW);
+  const uint64_t dm = maskForWidth(dstW);
+  return makeRange(lo_ & dm, hi_ & dm, dstW);
+}
+
+//===----------------------------------------------------------------------===//
+// WrappedIntervalDomain helpers & transfer
+//===----------------------------------------------------------------------===//
+
+namespace {
+
+unsigned valueBitWidth(const llvm::Value *V) {
+  if (V && V->getType()->isIntegerTy()) {
+    unsigned bw = V->getType()->getIntegerBitWidth();
+    return std::max(1u, std::min(64u, bw));
+  }
+  return 64;
+}
+
+WrappedInterval getWrappedValue(const WrappedIntervalState &state,
+                                const llvm::Value *V) {
+  if (!V)
+    return WrappedInterval::top(64);
+  if (state.isBottom())
+    return WrappedInterval::bottom(valueBitWidth(V));
+  if (auto opt = state.get(V))
+    return *opt;
+  if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    if (C->getBitWidth() >= 1 && C->getBitWidth() <= 64)
+      return WrappedInterval::point(C->getZExtValue(), C->getBitWidth());
+    return WrappedInterval::top(64);
+  }
+  if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(V)) {
+    if (CPN->getType()->getPointerAddressSpace() == 0)
+      return WrappedInterval::point(0, 64);
+  }
+  return WrappedInterval::top(valueBitWidth(V));
+}
+
+Interval getSignedInterval(const WrappedIntervalState &state,
+                           const llvm::Value *V) {
+  if (!V)
+    return Interval::top();
+  if (state.isBottom())
+    return Interval::bottom();
+  if (V->getType()->isIntegerTy() && V->getType()->getIntegerBitWidth() > 64)
+    return Interval::top();
+  if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    if (C->getBitWidth() > 64)
+      return Interval::top();
+    if (C->getBitWidth() == 1)
+      return Interval::point(C->isZero() ? 0 : 1);
+    return Interval::point(C->getSExtValue());
+  }
+  if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(V)) {
+    if (CPN->getType()->getPointerAddressSpace() == 0)
+      return Interval::point(0);
+  }
+  if (auto opt = state.get(V))
+    return opt->toSignedInterval();
+  return Interval::top();
+}
+
+bool isFunctionLocalValue(const llvm::Function *F, const llvm::Value *V) {
+  if (!F || !V)
+    return false;
+  if (const auto *I = llvm::dyn_cast<llvm::Instruction>(V))
+    return I->getFunction() == F;
+  if (const auto *A = llvm::dyn_cast<llvm::Argument>(V))
+    return A->getParent() == F;
+  if (const auto *BB = llvm::dyn_cast<llvm::BasicBlock>(V))
+    return BB->getParent() == F;
+  return false;
+}
+
+PointerAbstractValue resolvePointerValue(const WrappedIntervalState &state,
+                                         const llvm::Value *V,
+                                         const HeapRegionOracle *oracle,
+                                         const llvm::DataLayout *dl,
+                                         const llvm::Function *F) {
+  if (!dl && oracle)
+    dl = &oracle->getDataLayout();
+  if (!V || !V->getType()->isPointerTy())
+    return PointerAbstractValue::top();
+  if (state.isBottom())
+    return PointerAbstractValue::bottom();
+  if (const auto *CPN = llvm::dyn_cast<llvm::ConstantPointerNull>(V)) {
+    if (CPN->getType()->getPointerAddressSpace() == 0)
+      return PointerAbstractValue::nullPtr();
+    return PointerAbstractValue::top();
+  }
+  if (auto opt = state.getPointer(V))
+    return *opt;
+
+  if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(V)) {
+    const bool nullable = GV->hasExternalWeakLinkage();
+    if (oracle && !GV->isDeclaration()) {
+      std::optional<uint32_t> rid;
+      if (F) {
+        ResolvedAccess ra = oracle->resolveAccess(*F, nullptr, GV, 0, nullptr);
+        if (ra.kind == AccessResolutionKind::ExactTargets &&
+            ra.targets.size() == 1 && ra.targets.front().isValid()) {
+          rid = ra.targets.front().regionId;
+        }
+      }
+      if (!rid)
+        rid = oracle->getGlobalRegionId(GV);
+      if (rid) {
+        Interval allocIv = Interval::top();
+        if (auto sz = oracle->getConstantObjectSizeBytes(*rid)) {
+          if (*sz <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+            allocIv = Interval::point(static_cast<int64_t>(*sz));
+        }
+        return PointerAbstractValue::singleton(*rid, Interval::point(0),
+                                               allocIv, nullable);
+      }
+    }
+    PointerAbstractValue p = PointerAbstractValue::top();
+    p.mayBeNull = nullable;
+    return p;
+  }
+  if (const auto *Fn = llvm::dyn_cast<llvm::Function>(V)) {
+    PointerAbstractValue p = PointerAbstractValue::top();
+    p.mayBeNull = Fn->hasExternalWeakLinkage();
+    return p;
+  }
+  if (const auto *Arg = llvm::dyn_cast<llvm::Argument>(V)) {
+    PointerAbstractValue p = PointerAbstractValue::top();
+    p.mayBeNull =
+        !(Arg->hasNonNullAttr() || Arg->getDereferenceableBytes() > 0);
+    const uint64_t deref = Arg->getDereferenceableBytes();
+    if (deref > 0 &&
+        deref <= static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+      p.offset = Interval::point(0);
+      p.allocBytes = Interval{static_cast<int64_t>(deref), std::nullopt, false};
+    }
+    return p;
+  }
+  if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(V)) {
+    if (CE->getOpcode() == llvm::Instruction::BitCast)
+      return resolvePointerValue(state, CE->getOperand(0), oracle, dl, F);
+    if (CE->getOpcode() == llvm::Instruction::GetElementPtr && dl) {
+      const auto *GEP = llvm::cast<llvm::GEPOperator>(CE);
+      PointerAbstractValue base =
+          resolvePointerValue(state, GEP->getPointerOperand(), oracle, dl, F);
+      if (base.isBottom())
+        return base;
+      const Interval delta =
+          computeGepByteDelta(*GEP, *dl, [&](const llvm::Value *idx) {
+            return getSignedInterval(state, idx);
+          });
+      return addPointerOffset(base, delta, GEP->isInBounds());
+    }
+  }
+  return PointerAbstractValue::top();
+}
+
+void foldRecencyForRegion(WrappedIntervalState &state, uint32_t summaryId,
+                          uint32_t recentId) {
+  if (summaryId == 0 || recentId == 0 || summaryId == recentId)
+    return;
+  state.regionMemory().foldRecentToSummary(recentId, summaryId);
+  state.pointerRegionMemory().foldRecentToSummary(recentId, summaryId);
+  state.zeroInitRegions().erase(recentId);
+  for (auto &kv : state.pointers())
+    kv.second.replaceRegionId(recentId, summaryId);
+  state.pointerRegionMemory().transformValues([&](PointerAbstractValue &pv) {
+    pv.replaceRegionId(recentId, summaryId);
+  });
+}
+
+using OriginKind = WrappedIntervalState::AffineOrigin::Kind;
+
+WrappedInterval originImage(const WrappedIntervalState &state,
+                            const llvm::Value *result,
+                            const WrappedIntervalState::AffineOrigin &origin) {
+  auto base = getWrappedValue(state, origin.base);
+  const unsigned width = valueBitWidth(result);
+  switch (origin.kind) {
+  case OriginKind::ZExt:
+    return base.zextTo(width);
+  case OriginKind::SExt:
+    return base.sextTo(width);
+  case OriginKind::Trunc:
+    return base.truncTo(width);
+  case OriginKind::Add:
+    return base.add(getWrappedValue(state, origin.other));
+  case OriginKind::Sub:
+    return base.sub(getWrappedValue(state, origin.other));
+  case OriginKind::Definition:
+    return getWrappedValue(state, result);
+  case OriginKind::Affine:
+    if (base.width() != width)
+      return WrappedInterval::top(width);
+    return (origin.sign > 0 ? base : base.negate())
+        .add(
+            WrappedInterval::point(static_cast<uint64_t>(origin.delta), width));
+  }
+  return WrappedInterval::top(width);
+}
+
+std::vector<std::pair<uint64_t, uint64_t>>
+unsignedSegments(const WrappedInterval &value) {
+  if (value.isBottom())
+    return {};
+  const uint64_t maximum = WrappedInterval::maskForWidth(value.width());
+  if (value.isTop())
+    return {{0, maximum}};
+  if (value.crossesNorthPole())
+    return {{value.lo(), maximum}, {0, value.hi()}};
+  return {{value.lo(), value.hi()}};
+}
+
+WrappedInterval truncationPreimage(const WrappedInterval &current,
+                                   const WrappedInterval &required) {
+  if (current.isBottom() || required.isBottom())
+    return WrappedInterval::bottom(current.width());
+  if (required.width() >= current.width())
+    return required.truncTo(current.width());
+  if (required.isTop())
+    return current;
+  const unsigned lowWidth = required.width();
+  uint64_t buckets = 0;
+  for (const auto &segment : unsignedSegments(current)) {
+    const uint64_t count =
+        (segment.second >> lowWidth) - (segment.first >> lowWidth) + 1;
+    if (count > 16 || buckets > 16 - count) {
+      buckets = 17;
+      break;
+    }
+    buckets += count;
+  }
+  if (buckets <= 16) {
+    auto result = WrappedInterval::bottom(current.width());
+    for (const auto &segment : unsignedSegments(current)) {
+      const uint64_t first = segment.first >> lowWidth,
+                     last = segment.second >> lowWidth;
+      for (uint64_t bucket = first;; ++bucket) {
+        const uint64_t base = bucket << lowWidth;
+        for (const auto &low : unsignedSegments(required)) {
+          const uint64_t lower = std::max(segment.first, base + low.first);
+          const uint64_t upper = std::min(segment.second, base + low.second);
+          if (lower <= upper)
+            result = result.join(
+                WrappedInterval::makeRange(lower, upper, current.width()));
+        }
+        if (bucket == last)
+          break;
+      }
+    }
+    return result;
+  }
+  if (required.isPoint()) {
+    auto congruence = Congruence::constant(
+        WrappedInterval::signExtend(required.lo(), lowWidth));
+    const auto period =
+        Congruence::constant(1).scale(Integer::powerOfTwo(lowWidth));
+    congruence = congruence.join(congruence.add(period));
+    const auto refined = congruence.refineInterval(current.toSignedInterval());
+    if (refined.isBottom())
+      return WrappedInterval::bottom(current.width());
+    return WrappedInterval::makeRange(static_cast<uint64_t>(*refined.lo),
+                                      static_cast<uint64_t>(*refined.hi),
+                                      current.width());
+  }
+  return current;
+}
+
+WrappedInterval originPreimage(const WrappedIntervalState &state,
+                               const llvm::Value *result,
+                               const WrappedIntervalState::AffineOrigin &origin,
+                               const WrappedInterval &required) {
+  const auto current = getWrappedValue(state, origin.base);
+  const unsigned sourceWidth = valueBitWidth(origin.base),
+                 width = valueBitWidth(result);
+  switch (origin.kind) {
+  case OriginKind::Affine: {
+    if (sourceWidth != width)
+      return current;
+    const auto offset =
+        WrappedInterval::point(static_cast<uint64_t>(origin.delta), width);
+    return origin.sign > 0 ? required.sub(offset)
+                           : required.negate().add(offset);
+  }
+  case OriginKind::ZExt:
+  case OriginKind::SExt: {
+    if (sourceWidth >= width)
+      return current;
+    const auto source = WrappedInterval::top(sourceWidth);
+    const auto image = origin.kind == OriginKind::ZExt ? source.zextTo(width)
+                                                       : source.sextTo(width);
+    return required.meet(image).truncTo(sourceWidth);
+  }
+  case OriginKind::Trunc:
+    return sourceWidth > width ? truncationPreimage(current, required)
+                               : current;
+  case OriginKind::Add:
+    return required.sub(getWrappedValue(state, origin.other));
+  case OriginKind::Sub:
+    return required.add(getWrappedValue(state, origin.other));
+  case OriginKind::Definition:
+    return current;
+  }
+  return current;
+}
+
+void tightenWrappedOperand(WrappedIntervalState &out, const llvm::Value *v,
+                           const WrappedInterval &req) {
+  if (out.isBottom() || !v)
+    return;
+  std::deque<std::pair<const llvm::Value *, WrappedInterval>> worklist;
+  std::unordered_set<const llvm::Value *> visited;
+  worklist.emplace_back(v, req);
+  const std::size_t budget =
+      std::max<std::size_t>(32, 8 * (out.origins().size() + 1));
+  for (std::size_t step = 0; step < budget && !worklist.empty(); ++step) {
+    auto request = worklist.front();
+    worklist.pop_front();
+    const auto current = getWrappedValue(out, request.first);
+    const auto allowed = current.meet(request.second);
+    if (allowed.isBottom()) {
+      out.setBottom(true);
+      return;
+    }
+    // Circular intersections need not have a greatest lower bound. Keep the
+    // current arc if the chosen cover would widen it, but propagate the safe
+    // intersection cover through origin relations.
+    const auto refined = allowed.leq(current) ? allowed : current;
+    const bool changed = !current.leq(refined);
+    if (llvm::isa<llvm::Constant>(request.first))
+      continue;
+    if (changed)
+      out.set(request.first, refined);
+    const bool first = visited.insert(request.first).second;
+    if (!changed && !first)
+      continue;
+    if (auto origin = out.getOrigin(request.first);
+        origin && origin->kind != OriginKind::Definition) {
+      worklist.emplace_back(
+          origin->base, originPreimage(out, request.first, *origin, allowed));
+      if (origin->other && (origin->kind == OriginKind::Add ||
+                            origin->kind == OriginKind::Sub)) {
+        const auto base = getWrappedValue(out, origin->base);
+        worklist.emplace_back(origin->other, origin->kind == OriginKind::Add
+                                                 ? allowed.sub(base)
+                                                 : base.sub(allowed));
+      }
+    }
+    for (auto *user : out.originUsers(request.first)) {
+      const auto origin = out.getOrigin(user);
+      if (origin)
+        worklist.emplace_back(user, originImage(out, user, *origin));
+    }
+  }
+}
+
+WrappedIntervalState refineForPredicate(WrappedIntervalState out,
+                                        const llvm::ICmpInst &cmp, bool truthy,
+                                        const HeapRegionOracle *oracle,
+                                        const llvm::DataLayout *dl) {
+  if (out.isBottom())
+    return out;
+  const llvm::Value *lhs = cmp.getOperand(0);
+  const llvm::Value *rhs = cmp.getOperand(1);
+  const llvm::Function *F = cmp.getFunction();
+  llvm::CmpInst::Predicate pred =
+      truthy ? cmp.getPredicate() : cmp.getInversePredicate();
+
+  if (lhs->getType()->isPointerTy() && rhs->getType()->isPointerTy()) {
+    PointerAbstractValue pL = resolvePointerValue(out, lhs, oracle, dl, F);
+    PointerAbstractValue pR = resolvePointerValue(out, rhs, oracle, dl, F);
+    if (pL.isBottom() || pR.isBottom())
+      return WrappedIntervalState(true);
+    if (pred == llvm::CmpInst::ICMP_EQ) {
+      if (pL.isDefinitelyNull() && !llvm::isa<llvm::Constant>(rhs)) {
+        if (pR.isDefinitelyNonNull())
+          return WrappedIntervalState(true);
+        out.setPointer(rhs, PointerAbstractValue::nullPtr());
+        out.set(rhs, WrappedInterval::point(0, 64));
+        return out;
+      }
+      if (pR.isDefinitelyNull() && !llvm::isa<llvm::Constant>(lhs)) {
+        if (pL.isDefinitelyNonNull())
+          return WrappedIntervalState(true);
+        out.setPointer(lhs, PointerAbstractValue::nullPtr());
+        out.set(lhs, WrappedInterval::point(0, 64));
+        return out;
+      }
+    } else if (pred == llvm::CmpInst::ICMP_NE) {
+      if (pL.isDefinitelyNull() && pR.isDefinitelyNull())
+        return WrappedIntervalState(true);
+      if (pL.isDefinitelyNull() && !llvm::isa<llvm::Constant>(rhs)) {
+        pR.mayBeNull = false;
+        out.setPointer(rhs, pR);
+      } else if (pR.isDefinitelyNull() && !llvm::isa<llvm::Constant>(lhs)) {
+        pL.mayBeNull = false;
+        out.setPointer(lhs, pL);
+      }
+    } else if (llvm::CmpInst::isUnsigned(pred)) {
+      auto bL = pL.singleKnownRegionId();
+      auto bR = pR.singleKnownRegionId();
+      if (bL && bR && *bL == *bR && pL.offset.lo && *pL.offset.lo >= 0 &&
+          pR.offset.lo && *pR.offset.lo >= 0) {
+        Interval oL = pL.offset, oR = pR.offset;
+        if (pred == llvm::CmpInst::ICMP_ULT && oR.hi &&
+            *oR.hi > std::numeric_limits<int64_t>::min())
+          oL = oL.intersect(Interval{std::nullopt, *oR.hi - 1, false});
+        else if (pred == llvm::CmpInst::ICMP_ULE)
+          oL = oL.intersect(Interval{std::nullopt, oR.hi, false});
+        else if (pred == llvm::CmpInst::ICMP_UGT && oR.lo &&
+                 *oR.lo < std::numeric_limits<int64_t>::max())
+          oL = oL.intersect(Interval{*oR.lo + 1, std::nullopt, false});
+        else if (pred == llvm::CmpInst::ICMP_UGE)
+          oL = oL.intersect(Interval{oR.lo, std::nullopt, false});
+        if (oL.isBottom())
+          return WrappedIntervalState(true);
+        pL.offset = oL;
+        if (!llvm::isa<llvm::Constant>(lhs))
+          out.setPointer(lhs, pL);
+      }
+    }
+    return out;
+  }
+
+  if (!lhs->getType()->isIntegerTy() ||
+      lhs->getType()->getIntegerBitWidth() > 64)
+    return out;
+  const unsigned width = valueBitWidth(lhs);
+  const auto left = getWrappedValue(out, lhs),
+             right = getWrappedValue(out, rhs);
+  if (left.isBottom() || right.isBottom())
+    return WrappedIntervalState(true);
+  if (lhs == rhs && !llvm::isa<llvm::UndefValue>(lhs) &&
+      !llvm::isa<llvm::PoisonValue>(lhs))
+    return llvm::ICmpInst::compare(llvm::APInt(width, 0), llvm::APInt(width, 0),
+                                   pred)
+               ? out
+               : WrappedIntervalState(true);
+  auto convert = [width](const WrappedInterval &value) {
+    if (value.isTop())
+      return llvm::ConstantRange::getFull(width);
+    return llvm::ConstantRange::getNonEmpty(llvm::APInt(width, value.lo()),
+                                            llvm::APInt(width, value.hi()) + 1);
+  };
+  auto wrapped = [width](const llvm::ConstantRange &value) {
+    if (value.isEmptySet())
+      return WrappedInterval::bottom(width);
+    if (value.isFullSet())
+      return WrappedInterval::top(width);
+    return WrappedInterval::makeRange(value.getLower().getZExtValue(),
+                                      (value.getUpper() - 1).getZExtValue(),
+                                      width);
+  };
+  const auto leftAllowed =
+      llvm::ConstantRange::makeAllowedICmpRegion(pred, convert(right));
+  const auto rightAllowed = llvm::ConstantRange::makeAllowedICmpRegion(
+      llvm::CmpInst::getSwappedPredicate(pred), convert(left));
+  tightenWrappedOperand(out, lhs, wrapped(leftAllowed));
+  tightenWrappedOperand(out, rhs, wrapped(rightAllowed));
+  return out;
+}
+
+WrappedIntervalState refineForCondition(WrappedIntervalState out,
+                                        const llvm::Value *cond, bool truthy,
+                                        const HeapRegionOracle *oracle,
+                                        const llvm::DataLayout *dl,
+                                        unsigned depth = 0) {
+  if (out.isBottom() || !cond)
+    return out;
+  if (const auto *C = llvm::dyn_cast<llvm::ConstantInt>(cond))
+    return ((!C->isZero()) == truthy) ? out : WrappedIntervalState(true);
+  if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(cond)) {
+    out = refineForPredicate(std::move(out), *cmp, truthy, oracle, dl);
+    if (!out.isBottom() &&
+        !propagateComparison(
+            *cmp, truthy,
+            [&](const llvm::Value *v) { return getSignedInterval(out, v); },
+            [&](const llvm::Value *v, const Interval &iv) {
+              WrappedIntervalDomain::refineInterval(out, v, iv);
+              return !out.isBottom();
+            },
+            [&](const llvm::Value *value) {
+              const auto origin = out.getOrigin(value);
+              return origin && origin->fromInstruction;
+            }))
+      return WrappedIntervalState(true);
+    if (out.isBottom())
+      return out;
+  } else if (const auto *bo = llvm::dyn_cast<llvm::BinaryOperator>(cond)) {
+    if (bo->getType()->isIntegerTy(1) && depth < 8) {
+      if ((bo->getOpcode() == llvm::Instruction::And && truthy) ||
+          (bo->getOpcode() == llvm::Instruction::Or && !truthy)) {
+        std::vector<std::pair<const llvm::Value *, unsigned>> pending{
+            {cond, depth}},
+            atoms;
+        while (!pending.empty()) {
+          auto item = pending.back();
+          pending.pop_back();
+          const auto *node = llvm::dyn_cast<llvm::BinaryOperator>(item.first);
+          if (node && item.second < 8 && node->getType()->isIntegerTy(1) &&
+              ((node->getOpcode() == llvm::Instruction::And && truthy) ||
+               (node->getOpcode() == llvm::Instruction::Or && !truthy))) {
+            tightenWrappedOperand(out, node,
+                                  WrappedInterval::point(truthy ? 1 : 0, 1));
+            pending.emplace_back(node->getOperand(1), item.second + 1);
+            pending.emplace_back(node->getOperand(0), item.second + 1);
+          } else
+            atoms.push_back(item);
+        }
+        for (unsigned cycle = 0; cycle < 8 && !out.isBottom(); ++cycle) {
+          const auto before = out;
+          for (const auto &atom : atoms) {
+            out = refineForCondition(std::move(out), atom.first, truthy, oracle,
+                                     dl, atom.second);
+            if (out.isBottom())
+              return out;
+          }
+          if (out == before)
+            break;
+        }
+      } else if (bo->getOpcode() == llvm::Instruction::Xor) {
+        if (const auto *c0 =
+                llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(0));
+            c0 && c0->getBitWidth() == 1) {
+          out = refineForCondition(std::move(out), bo->getOperand(1),
+                                   c0->isOne() ? !truthy : truthy, oracle, dl,
+                                   depth + 1);
+        } else if (const auto *c1 =
+                       llvm::dyn_cast<llvm::ConstantInt>(bo->getOperand(1));
+                   c1 && c1->getBitWidth() == 1) {
+          out = refineForCondition(std::move(out), bo->getOperand(0),
+                                   c1->isOne() ? !truthy : truthy, oracle, dl,
+                                   depth + 1);
+        }
+      }
+    }
+  } else if (const auto *z = llvm::dyn_cast<llvm::ZExtInst>(cond)) {
+    if (z->getSrcTy()->isIntegerTy(1) && depth < 8)
+      return refineForCondition(std::move(out), z->getOperand(0), truthy,
+                                oracle, dl, depth + 1);
+  }
+  if (cond->getType()->isIntegerTy() &&
+      cond->getType()->getIntegerBitWidth() <= 64) {
+    const unsigned width = valueBitWidth(cond);
+    const auto allowed =
+        truthy ? WrappedInterval::makeRange(
+                     1, WrappedInterval::maskForWidth(width), width)
+               : WrappedInterval::point(0, width);
+    tightenWrappedOperand(out, cond, allowed);
+  }
+  return out;
+}
+
+WrappedInterval transferWrappedScalar(const llvm::Instruction &I,
+                                      WrappedIntervalState &out,
+                                      const HeapRegionOracle *oracle,
+                                      const llvm::DataLayout *dl) {
+  const unsigned w = valueBitWidth(&I);
+  const auto *op0 = I.getNumOperands() >= 1 ? I.getOperand(0) : nullptr;
+  const auto *op1 = I.getNumOperands() >= 2 ? I.getOperand(1) : nullptr;
+  auto rememberOrigin = [&](WrappedIntervalState::AffineOrigin origin) {
+    origin.fromInstruction = true;
+    out.setOrigin(&I, origin);
+  };
+  if (const auto *binary = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+    if (op0 == op1 && !llvm::isa<llvm::UndefValue>(op0) &&
+        !llvm::isa<llvm::PoisonValue>(op0)) {
+      if (I.getOpcode() == llvm::Instruction::Sub ||
+          I.getOpcode() == llvm::Instruction::Xor)
+        return WrappedInterval::point(0, w);
+      if (I.getOpcode() == llvm::Instruction::And ||
+          I.getOpcode() == llvm::Instruction::Or) {
+        rememberOrigin({op0, 0});
+        return getWrappedValue(out, op0);
+      }
+    }
+    auto remember = [&](const llvm::Value *base, int64_t delta = 0,
+                        int sign = 1) { rememberOrigin({base, delta, sign}); };
+    const auto *const leftConstant = llvm::dyn_cast<llvm::ConstantInt>(op0);
+    const auto *const rightConstant = llvm::dyn_cast<llvm::ConstantInt>(op1);
+    if (I.getOpcode() == llvm::Instruction::Add) {
+      if (rightConstant)
+        remember(op0, rightConstant->getSExtValue());
+      else if (leftConstant)
+        remember(op1, leftConstant->getSExtValue());
+      else
+        rememberOrigin({op0, 0, 1, OriginKind::Add, op1});
+    } else if (I.getOpcode() == llvm::Instruction::Sub) {
+      if (rightConstant)
+        remember(op0, (-rightConstant->getValue()).getSExtValue());
+      else if (leftConstant)
+        remember(op1, leftConstant->getSExtValue(), -1);
+      else
+        rememberOrigin({op0, 0, 1, OriginKind::Sub, op1});
+    } else if (I.getOpcode() == llvm::Instruction::Mul) {
+      if (rightConstant && rightConstant->isOne())
+        remember(op0);
+      else if (leftConstant && leftConstant->isOne())
+        remember(op1);
+      else if (rightConstant && rightConstant->isMinusOne())
+        remember(op0, 0, -1);
+      else if (leftConstant && leftConstant->isMinusOne())
+        remember(op1, 0, -1);
+    } else if (I.getOpcode() == llvm::Instruction::Xor) {
+      if (rightConstant && rightConstant->isZero())
+        remember(op0);
+      else if (leftConstant && leftConstant->isZero())
+        remember(op1);
+      else if (rightConstant && rightConstant->isMinusOne())
+        remember(op0, -1, -1);
+      else if (leftConstant && leftConstant->isMinusOne())
+        remember(op1, -1, -1);
+    } else if (I.getOpcode() == llvm::Instruction::And) {
+      if (rightConstant && rightConstant->isMinusOne())
+        remember(op0);
+      else if (leftConstant && leftConstant->isMinusOne())
+        remember(op1);
+    } else if (I.getOpcode() == llvm::Instruction::Or) {
+      if (rightConstant && rightConstant->isZero())
+        remember(op0);
+      else if (leftConstant && leftConstant->isZero())
+        remember(op1);
+    } else if (I.isShift() && rightConstant && rightConstant->isZero()) {
+      remember(op0);
+    } else if (I.getOpcode() == llvm::Instruction::UDiv && rightConstant &&
+               rightConstant->isOne()) {
+      remember(op0);
+    } else if (I.getOpcode() == llvm::Instruction::SDiv && rightConstant) {
+      if (w > 1 && rightConstant->isOne())
+        remember(op0);
+      else if (rightConstant->isMinusOne())
+        remember(op0, 0, -1);
+    }
+    auto rememberDefinition = [&]() {
+      const llvm::Value *base = llvm::isa<llvm::Constant>(op0) ? op1 : op0;
+      const llvm::Value *other = base == op0 ? op1 : op0;
+      rememberOrigin({base, 0, 1, OriginKind::Definition, other});
+    };
+    if (I.getOpcode() == llvm::Instruction::Mul && !out.getOrigin(&I))
+      rememberDefinition();
+    unsigned flags = 0;
+    if (const auto *overflow =
+            llvm::dyn_cast<llvm::OverflowingBinaryOperator>(binary)) {
+      if (overflow->hasNoSignedWrap())
+        flags |= llvm::OverflowingBinaryOperator::NoSignedWrap;
+      if (overflow->hasNoUnsignedWrap())
+        flags |= llvm::OverflowingBinaryOperator::NoUnsignedWrap;
+    }
+    if (flags) {
+      const auto left = getWrappedValue(out, op0).toConstantRange();
+      const auto right = getWrappedValue(out, op1).toConstantRange();
+      bool guaranteed = true;
+      for (unsigned flag :
+           {static_cast<unsigned>(
+                llvm::OverflowingBinaryOperator::NoSignedWrap),
+            static_cast<unsigned>(
+                llvm::OverflowingBinaryOperator::NoUnsignedWrap)}) {
+        if ((flags & flag) && !llvm::ConstantRange::makeGuaranteedNoWrapRegion(
+                                   binary->getOpcode(), right, flag)
+                                   .contains(left))
+          guaranteed = false;
+      }
+      // A possibly-poison result cannot impose an unconditional relation on
+      // unrelated input guards. Its definition may be expanded only when a
+      // comparison consumes it, where defined execution is required.
+      if (!guaranteed)
+        rememberDefinition();
+    }
+    auto result = getWrappedValue(out, op0).binary(
+        binary->getOpcode(), getWrappedValue(out, op1), flags);
+    if (result.isBottom()) {
+      out.clearOrigin(&I);
+      return WrappedInterval::top(w);
+    }
+    return result;
+  }
+  switch (I.getOpcode()) {
+  case llvm::Instruction::Trunc:
+    rememberOrigin({op0, 0, 1, OriginKind::Trunc});
+    return getWrappedValue(out, op0).truncTo(w);
+  case llvm::Instruction::ZExt:
+    rememberOrigin({op0, 0, 1, OriginKind::ZExt});
+    return getWrappedValue(out, op0).zextTo(w);
+  case llvm::Instruction::SExt:
+    rememberOrigin({op0, 0, 1, OriginKind::SExt});
+    return getWrappedValue(out, op0).sextTo(w);
+  case llvm::Instruction::BitCast:
+    if (op0->getType()->isIntegerTy() && valueBitWidth(op0) == w)
+      rememberOrigin({op0, 0});
+    return getWrappedValue(out, op0).coerceWidth(w);
+  case llvm::Instruction::PtrToInt:
+  case llvm::Instruction::IntToPtr:
+    return getWrappedValue(out, op0).coerceWidth(w);
+  case llvm::Instruction::Select: {
+    WrappedInterval cond = getWrappedValue(out, I.getOperand(0));
+    WrappedInterval tv = getWrappedValue(out, I.getOperand(1));
+    WrappedInterval fv = getWrappedValue(out, I.getOperand(2));
+    if (!cond.isBottom() && !cond.containsZero()) {
+      rememberOrigin({I.getOperand(1), 0});
+      return tv;
+    }
+    if (cond.isPoint() && cond.lo() == 0) {
+      rememberOrigin({I.getOperand(2), 0});
+      return fv;
+    }
+    return tv.join(fv);
+  }
+  case llvm::Instruction::ICmp: {
+    const auto *Cmp = llvm::cast<llvm::ICmpInst>(&I);
+    WrappedInterval L = getWrappedValue(out, op0);
+    WrappedInterval R = getWrappedValue(out, op1);
+    if (L.isBottom() || R.isBottom())
+      return WrappedInterval::bottom(1);
+    WrappedIntervalState tSt = refineForPredicate(out, *Cmp, true, oracle, dl);
+    WrappedIntervalState fSt = refineForPredicate(out, *Cmp, false, oracle, dl);
+    if (tSt.isBottom() && fSt.isBottom())
+      return WrappedInterval::bottom(1);
+    if (fSt.isBottom())
+      return WrappedInterval::point(1, 1);
+    if (tSt.isBottom())
+      return WrappedInterval::point(0, 1);
+    return WrappedInterval::top(1);
+  }
+  default:
+    return WrappedInterval::top(w);
+  }
+}
+
+} // namespace
+
+const HeapRegionOracle *
+WrappedIntervalDomain::resolveOracle(const llvm::Module *M) const {
+  if (oracle_)
+    return oracle_;
+  if (!aliasAnalysis_ || !M)
+    return nullptr;
+  if (!ownedOracle_ || ownedOracleModule_ != M) {
+    ownedOracle_ = std::make_shared<HeapRegionOracle>(*M, aliasAnalysis_);
+    ownedOracleModule_ = M;
+  }
+  return ownedOracle_.get();
+}
+
+bool WrappedIntervalDomain::leq(const State &a, const State &b) const {
+  if (a.isBottom())
+    return true;
+  if (b.isBottom())
+    return false;
+  for (const auto &kv : b.values()) {
+    WrappedInterval wa =
+        a.get(kv.first).value_or(WrappedInterval::top(kv.second.width()));
+    if (!wa.leq(kv.second))
+      return false;
+  }
+  for (const auto &entry : b.origins()) {
+    const auto origin = a.getOrigin(entry.first);
+    if (!origin || !origin->implies(entry.second))
+      return false;
+  }
+  if (!a.regionMemory().leq(b.regionMemory()))
+    return false;
+  if (!a.pointerRegionMemory().leq(b.pointerRegionMemory()))
+    return false;
+  for (const auto &kv : b.pointers()) {
+    auto pa = a.getPointer(kv.first).value_or(PointerAbstractValue::top());
+    if (!pa.leq(kv.second))
+      return false;
+  }
+  for (uint32_t z : b.zeroInitRegions()) {
+    if (a.zeroInitRegions().count(z) == 0)
+      return false;
+  }
+  return true;
+}
+
+WrappedIntervalState WrappedIntervalDomain::join(const State &a,
+                                                 const State &b) const {
+  if (a.isBottom())
+    return b;
+  if (b.isBottom())
+    return a;
+  State r(false);
+  for (const auto &kv : a.values()) {
+    auto ob = b.get(kv.first);
+    if (!ob)
+      continue;
+    r.set(kv.first, kv.second.join(*ob));
+  }
+  for (const auto &kv : a.origins()) {
+    auto ob = b.getOrigin(kv.first);
+    if (ob && ob->sameRelation(kv.second)) {
+      auto origin = kv.second;
+      origin.fromInstruction = origin.fromInstruction && ob->fromInstruction;
+      r.setOrigin(kv.first, origin);
+    }
+  }
+  r.regionMemory() = a.regionMemory();
+  r.regionMemory().joinWith(b.regionMemory());
+  r.pointerRegionMemory() = a.pointerRegionMemory();
+  r.pointerRegionMemory().joinWith(b.pointerRegionMemory());
+  for (const auto &kv : a.pointers()) {
+    auto ob = b.getPointer(kv.first);
+    if (!ob)
+      continue;
+    r.setPointer(kv.first, kv.second.join(*ob));
+  }
+  for (uint32_t z : a.zeroInitRegions()) {
+    if (b.zeroInitRegions().count(z) != 0)
+      r.zeroInitRegions().insert(z);
+  }
+  return r;
+}
+
+WrappedIntervalState WrappedIntervalDomain::widen(const State &previous,
+                                                  const State &next) const {
+  return widenWithThresholds(previous, next, {});
+}
+
+WrappedIntervalState WrappedIntervalDomain::widenWithThresholds(
+    const State &previous, const State &next,
+    const std::vector<int64_t> &thresholds) const {
+  if (next.isBottom())
+    return previous;
+  if (previous.isBottom())
+    return next;
+  State r(false);
+  for (const auto &kv : next.values()) {
+    auto op = previous.get(kv.first);
+    if (!op)
+      continue;
+    r.set(kv.first, thresholds.empty()
+                        ? op->widen(kv.second)
+                        : op->widenWithThresholds(kv.second, thresholds));
+  }
+  for (const auto &kv : next.origins()) {
+    auto op = previous.getOrigin(kv.first);
+    if (op && op->sameRelation(kv.second)) {
+      auto origin = kv.second;
+      origin.fromInstruction = origin.fromInstruction && op->fromInstruction;
+      r.setOrigin(kv.first, origin);
+    }
+  }
+  r.regionMemory() = previous.regionMemory();
+  r.regionMemory().widenWithFn(
+      next.regionMemory(), [&](const Interval &a, const Interval &b) {
+        return thresholds.empty() ? a.widen(b)
+                                  : a.widenWithThresholds(b, thresholds);
+      });
+  r.pointerRegionMemory() = previous.pointerRegionMemory();
+  r.pointerRegionMemory().widenWithFn(
+      next.pointerRegionMemory(),
+      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+        return thresholds.empty() ? a.widen(b)
+                                  : a.widenWithThresholds(b, thresholds);
+      });
+  for (const auto &kv : next.pointers()) {
+    auto op = previous.getPointer(kv.first);
+    if (!op)
+      continue;
+    r.setPointer(kv.first, thresholds.empty() ? op->widen(kv.second)
+                                              : op->widenWithThresholds(
+                                                    kv.second, thresholds));
+  }
+  for (uint32_t z : previous.zeroInitRegions()) {
+    if (next.zeroInitRegions().count(z) != 0)
+      r.zeroInitRegions().insert(z);
+  }
+  return r;
+}
+
+WrappedIntervalState WrappedIntervalDomain::narrow(const State &previous,
+                                                   const State &next) const {
+  if (previous.isBottom() || next.isBottom())
+    return bottom();
+  State r(false);
+  for (const auto &kv : previous.values()) {
+    auto on = next.get(kv.first);
+    WrappedInterval wv = on ? kv.second.narrow(*on) : kv.second;
+    if (wv.isBottom())
+      return bottom();
+    r.set(kv.first, wv);
+  }
+  for (const auto &kv : next.values()) {
+    if (!previous.get(kv.first).has_value())
+      r.set(kv.first, kv.second);
+  }
+  for (const auto &kv : previous.origins())
+    r.setOrigin(kv.first, kv.second);
+  for (const auto &kv : next.origins()) {
+    auto old = previous.getOrigin(kv.first);
+    if (!old)
+      r.setOrigin(kv.first, kv.second);
+    else if (old->sameRelation(kv.second)) {
+      old->fromInstruction = old->fromInstruction || kv.second.fromInstruction;
+      r.setOrigin(kv.first, *old);
+    }
+  }
+  bool hitBottom = false;
+  r.regionMemory() = previous.regionMemory();
+  r.regionMemory().narrowWithFn(next.regionMemory(),
+                                [&](const Interval &a, const Interval &b) {
+                                  Interval n = a.narrow(b);
+                                  if (n.isBottom())
+                                    hitBottom = true;
+                                  return n;
+                                });
+  if (hitBottom)
+    return bottom();
+  r.pointerRegionMemory() = previous.pointerRegionMemory();
+  r.pointerRegionMemory().narrowWithFn(
+      next.pointerRegionMemory(),
+      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+        PointerAbstractValue n = a.narrow(b);
+        if (n.isBottom())
+          hitBottom = true;
+        return n;
+      });
+  if (hitBottom)
+    return bottom();
+  for (const auto &kv : previous.pointers()) {
+    auto on = next.getPointer(kv.first);
+    PointerAbstractValue pv = on ? kv.second.narrow(*on) : kv.second;
+    if (pv.isBottom())
+      return bottom();
+    r.setPointer(kv.first, pv);
+  }
+  for (const auto &kv : next.pointers()) {
+    if (!previous.getPointer(kv.first).has_value())
+      r.setPointer(kv.first, kv.second);
+  }
+  r.zeroInitRegions() = previous.zeroInitRegions();
+  r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
+                             next.zeroInitRegions().end());
+  return r;
+}
+
+WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
+                                                 const State &in) const {
+  if (in.isBottom() || t.kind != TransitionKind::Edge || !t.source)
+    return in;
+
+  State out = in;
+  const llvm::Function &F = *t.source->getParent();
+  const llvm::Module *M = F.getParent();
+  const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
+
+  auto havocNonConfined = [&]() {
+    if (!O) {
+      out.clearRegionMemory();
+      return;
+    }
+    auto notConfined = [&](const RegionKey &k) {
+      return !O->isStrictlyLocalTo(k.regionId, F);
+    };
+    out.regionMemory().eraseIf(notConfined);
+    out.pointerRegionMemory().eraseIf(notConfined);
+    for (auto zit = out.zeroInitRegions().begin();
+         zit != out.zeroInitRegions().end();) {
+      if (!O->isStrictlyLocalTo(*zit, F))
+        zit = out.zeroInitRegions().erase(zit);
+      else
+        ++zit;
+    }
+  };
+
+  auto applyCallEffect = [&](const llvm::CallBase &CB) {
+    if (!O) {
+      if (CB.getType()->isPointerTy())
+        out.setPointer(&CB, PointerAbstractValue::top());
+      else if (CB.getType()->isIntegerTy() &&
+               CB.getType()->getIntegerBitWidth() <= 64)
+        out.set(&CB, WrappedInterval::top(valueBitWidth(&CB)));
+      return;
+    }
+    const CallModRefEffect eff = O->resolveModRef(CB);
+    if (eff.modifiesUnknownMemory) {
+      havocNonConfined();
+    } else if (!eff.modifiedRegions.empty()) {
+      std::vector<RegionKey> expanded = eff.modifiedRegions;
+      for (const RegionKey &mk : eff.modifiedRegions) {
+        if (auto rId = O->findRecentRegion(mk.regionId))
+          expanded.push_back(RegionKey{*rId, mk.offset, mk.size, true});
+      }
+      out.regionMemory().havocRegions(expanded);
+      out.pointerRegionMemory().havocRegions(expanded);
+      for (const RegionKey &mk : expanded)
+        out.zeroInitRegions().erase(mk.regionId);
+    }
+    if (eff.updatesOptind && eff.optindRegion) {
+      out.regionMemory().strongUpdate(*eff.optindRegion,
+                                      Interval{1, std::nullopt, false});
+    }
+    if (CB.getType()->isPointerTy()) {
+      if (eff.returnsFreshAllocation) {
+        std::optional<uint32_t> summaryId =
+            O->getCanonicalAllocationRegionId(F, CB);
+        uint32_t effId = 0;
+        if (summaryId) {
+          const uint32_t recentId = O->getOrCreateRecentRegion(*summaryId);
+          if (recentId != 0) {
+            foldRecencyForRegion(out, *summaryId, recentId);
+            effId = recentId;
+          } else {
+            effId = *summaryId;
+          }
+          out.regionMemory().havocRegionId(effId);
+          out.pointerRegionMemory().havocRegionId(effId);
+          out.zeroInitRegions().erase(effId);
+          if (eff.returnsZeroInitialized) {
+            out.zeroInitRegions().insert(effId);
+            out.regionMemory().setSmashed(effId, Interval::point(0), 0);
+            out.pointerRegionMemory().setSmashed(
+                effId, PointerAbstractValue::nullPtr(), 0);
+          }
+        }
+        Interval allocIv = Interval::top();
+        if (eff.freshAllocSizeBytes &&
+            *eff.freshAllocSizeBytes <=
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          allocIv =
+              Interval::point(static_cast<int64_t>(*eff.freshAllocSizeBytes));
+        } else {
+          const DynamicAllocSizeArgs args = O->getDynamicAllocSizeArgs(CB);
+          if (args.sizeArgIdx >= 0 &&
+              static_cast<unsigned>(args.sizeArgIdx) < CB.arg_size()) {
+            Interval s = getSignedInterval(
+                out, CB.getArgOperand(static_cast<unsigned>(args.sizeArgIdx)));
+            if (!s.isBottom() && s.lo && *s.lo >= 0)
+              allocIv = s;
+          }
+        }
+        const PointerObjectFacts pof = O->getPointerObjectFacts(F, &CB);
+        out.setPointer(
+            &CB, PointerAbstractValue::singleton(effId, Interval::point(0),
+                                                 allocIv, pof.mayBeNull));
+      } else if (eff.returnsAliasToArg0 && CB.arg_size() >= 1) {
+        PointerAbstractValue pv =
+            resolvePointerValue(out, CB.getArgOperand(0), O, dl, &F);
+        const PointerObjectFacts pof = O->getPointerObjectFacts(F, &CB);
+        if (!pv.isBottom()) {
+          if (eff.returnsAliasSubpointer && !pv.isDefinitelyNull())
+            pv.offset = pv.offset.add(Interval{0, std::nullopt, false});
+          if (eff.returnsArg0OrNull) {
+            if (!pv.isDefinitelyNull())
+              pv.mayBeNull = pof.mayBeNull;
+          } else if (!pof.mayBeNull) {
+            pv.mayBeNull = false;
+          }
+        }
+        out.setPointer(&CB, pv);
+      } else {
+        const PointerObjectFacts pof = O->getPointerObjectFacts(F, &CB);
+        PointerAbstractValue pv = PointerAbstractValue::top();
+        pv.mayBeNull = pof.mayBeNull;
+        out.setPointer(&CB, pv);
+      }
+    } else if (CB.getType()->isIntegerTy() &&
+               CB.getType()->getIntegerBitWidth() <= 64) {
+      const unsigned bw = valueBitWidth(&CB);
+      Interval retIv = Interval::top();
+      if (eff.returnIntMin.has_value())
+        retIv.lo = *eff.returnIntMin;
+      if (eff.returnIntMax.has_value())
+        retIv.hi = *eff.returnIntMax;
+      if (eff.returnIntMaxArgIdx >= 0 &&
+          static_cast<unsigned>(eff.returnIntMaxArgIdx) < CB.arg_size()) {
+        const Interval argIv = getSignedInterval(
+            out,
+            CB.getArgOperand(static_cast<unsigned>(eff.returnIntMaxArgIdx)));
+        if (!argIv.isBottom() && argIv.lo && *argIv.lo >= 0 && argIv.hi) {
+          retIv.hi = retIv.hi ? std::min(*retIv.hi, *argIv.hi) : argIv.hi;
+        }
+      }
+      WrappedInterval wRes = WrappedInterval::top(bw);
+      if (retIv.lo && *retIv.lo >= WrappedInterval::minSigned(bw)) {
+        const int64_t hiBound =
+            retIv.hi ? std::min(*retIv.hi, WrappedInterval::maxSigned(bw))
+                     : WrappedInterval::maxSigned(bw);
+        if (*retIv.lo <= hiBound) {
+          wRes = WrappedInterval::makeRange(static_cast<uint64_t>(*retIv.lo),
+                                            static_cast<uint64_t>(hiBound), bw);
+        }
+      }
+      out.set(&CB, wRes);
+    }
+  };
+
+  auto it = t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
+  while (it != t.source->end() && llvm::isa<llvm::PHINode>(&*it))
+    ++it;
+
+  for (; it != t.source->end(); ++it) {
+    const llvm::Instruction &I = *it;
+    if (&I == t.stopBefore || I.isTerminator())
+      break;
+    if (const auto *MSI = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
+      const Interval length = getSignedInterval(out, MSI->getLength());
+      if (length.isPoint() && *length.lo == 0)
+        continue;
+    }
+    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+      out.clearRegionMemory();
+    }
+    out.forgetOriginRelations(&I);
+    if (I.getType()->isVoidTy()) {
+      if (O && dl && llvm::isa<llvm::StoreInst>(&I)) {
+        const auto *SI = llvm::cast<llvm::StoreInst>(&I);
+        llvm::Type *valTy = SI->getValueOperand()->getType();
+        const auto ts = dl->getTypeStoreSize(valTy);
+        if (ts.isScalable()) {
+          havocNonConfined();
+        } else {
+          ResolvedAccess ra = O->resolveAccess(F, &I, SI->getPointerOperand(),
+                                               ts.getFixedSize(), valTy);
+          if (ra.kind == AccessResolutionKind::ExactTargets) {
+            for (const RegionKey &rk : ra.targets)
+              out.zeroInitRegions().erase(rk.regionId);
+            if (!SI->isVolatile() && valTy->isPointerTy()) {
+              const PointerAbstractValue pv =
+                  resolvePointerValue(out, SI->getValueOperand(), O, dl, &F);
+              out.pointerRegionMemory().store(ra.targets, pv);
+              if (pv.isDefinitelyNull())
+                out.regionMemory().store(ra.targets, Interval::point(0));
+              else
+                out.regionMemory().havocRegions(ra.targets);
+            } else if (!SI->isVolatile() && valTy->isIntegerTy()) {
+              const Interval iv = getSignedInterval(out, SI->getValueOperand());
+              out.regionMemory().store(ra.targets, iv);
+              out.pointerRegionMemory().havocRegions(ra.targets);
+            } else {
+              out.regionMemory().havocRegions(ra.targets);
+              out.pointerRegionMemory().havocRegions(ra.targets);
+            }
+          } else if (ra.kind == AccessResolutionKind::Unknown) {
+            havocNonConfined();
+          }
+        }
+      } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+        const llvm::Value *op =
+            CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
+                                   : nullptr;
+        const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
+        if (callee &&
+            (callee->getName() == "llvm.assume" ||
+             callee->getName() == "__VERIFIER_assume" ||
+             callee->getName() == "__CPROVER_assume") &&
+            CB->arg_size() >= 1) {
+          out = refineForCondition(std::move(out), CB->getArgOperand(0), true,
+                                   O, dl);
+          if (out.isBottom())
+            return out;
+        } else if (O && llvm::isa<llvm::MemSetInst>(&I)) {
+          const auto *MSI = llvm::cast<llvm::MemSetInst>(&I);
+          const PointerAbstractValue destination =
+              resolvePointerValue(out, MSI->getRawDest(), O, dl, &F);
+          uint64_t lenConst = 0;
+          if (const auto *LCI =
+                  llvm::dyn_cast<llvm::ConstantInt>(MSI->getLength())) {
+            if (LCI->getBitWidth() <= 64)
+              lenConst = LCI->getZExtValue();
+          }
+          ResolvedAccess ra =
+              O->resolveAccess(F, &I, MSI->getRawDest(), lenConst, nullptr);
+          const auto *ValCI =
+              llvm::dyn_cast<llvm::ConstantInt>(MSI->getValue());
+          const bool isZeroByte = ValCI && ValCI->isZero();
+          if (ra.kind == AccessResolutionKind::ExactTargets) {
+            for (const RegionKey &rk : ra.targets) {
+              out.zeroInitRegions().erase(rk.regionId);
+              out.regionMemory().havocRegionId(rk.regionId);
+              out.pointerRegionMemory().havocRegionId(rk.regionId);
+              if (auto recent = O->findRecentRegion(rk.regionId)) {
+                out.zeroInitRegions().erase(*recent);
+                out.regionMemory().havocRegionId(*recent);
+                out.pointerRegionMemory().havocRegionId(*recent);
+              }
+            }
+            // An object-wide fact requires a definite complete overwrite.
+            // Partial, unknown-length and may-target writes only invalidate.
+            if (isZeroByte && !MSI->isVolatile() && ra.targets.size() == 1 &&
+                ra.targets.front().isValid() && !destination.mayBeNull &&
+                destination.offset.isPoint() && *destination.offset.lo == 0 &&
+                O->isSingleLiveObjectRegion(ra.targets.front().regionId)) {
+              const uint32_t region = ra.targets.front().regionId;
+              std::optional<int64_t> maxObjectBytes;
+              if (const auto bytes = O->getConstantObjectSizeBytes(region)) {
+                if (*bytes <=
+                    static_cast<uint64_t>(std::numeric_limits<int64_t>::max()))
+                  maxObjectBytes = static_cast<int64_t>(*bytes);
+              } else if (destination.allocBytes.lo &&
+                         destination.allocBytes.hi &&
+                         *destination.allocBytes.lo >= 0) {
+                maxObjectBytes = *destination.allocBytes.hi;
+              }
+              const Interval length = getSignedInterval(out, MSI->getLength());
+              if (maxObjectBytes && length.lo &&
+                  *length.lo >= *maxObjectBytes) {
+                out.zeroInitRegions().insert(region);
+                out.regionMemory().setSmashed(region, Interval::point(0), 0);
+                out.pointerRegionMemory().setSmashed(
+                    region, PointerAbstractValue::nullPtr(), 0);
+              }
+            }
+          } else if (ra.kind == AccessResolutionKind::Unknown) {
+            havocNonConfined();
+          }
+        } else {
+          applyCallEffect(*CB);
+        }
+      }
+      continue;
+    }
+
+    if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      applyCallEffect(*CB);
+      continue;
+    }
+
+    if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+      Interval allocIv = Interval::top();
+      if (dl && AI->getAllocatedType() && AI->getAllocatedType()->isSized()) {
+        const auto ts = dl->getTypeAllocSize(AI->getAllocatedType());
+        if (!ts.isScalable() &&
+            ts.getFixedSize() <=
+                static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+          Interval elemSz =
+              Interval::point(static_cast<int64_t>(ts.getFixedSize()));
+          Interval cnt = AI->isArrayAllocation()
+                             ? getSignedInterval(out, AI->getArraySize())
+                             : Interval::point(1);
+          if (!cnt.isBottom() && cnt.lo && *cnt.lo >= 0)
+            allocIv = cnt.multiply(elemSz);
+        }
+      }
+      uint32_t effId = 0;
+      if (O) {
+        if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
+          effId = *rid;
+          out.regionMemory().havocRegionId(effId);
+          out.pointerRegionMemory().havocRegionId(effId);
+          out.zeroInitRegions().erase(effId);
+        }
+      }
+      out.setPointer(&I, PointerAbstractValue::singleton(
+                             effId, Interval::point(0), allocIv, false));
+    } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+      PointerAbstractValue bp =
+          resolvePointerValue(out, GEP->getPointerOperand(), O, dl, &F);
+      if (dl && !bp.isBottom()) {
+        Interval delta =
+            computeGepByteDelta(*llvm::cast<llvm::GEPOperator>(GEP), *dl,
+                                [&](const llvm::Value *idx) {
+                                  return getSignedInterval(out, idx);
+                                });
+        bp = addPointerOffset(bp, delta, GEP->isInBounds());
+      }
+      out.setPointer(&I, bp);
+    } else if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+      if (LI->getType()->isPointerTy()) {
+        PointerAbstractValue pLoaded = PointerAbstractValue::top();
+        if (O && dl && !LI->isVolatile()) {
+          const auto ts = dl->getTypeStoreSize(LI->getType());
+          if (!ts.isScalable()) {
+            ResolvedAccess ra =
+                O->resolveAccess(F, &I, LI->getPointerOperand(),
+                                 ts.getFixedSize(), LI->getType());
+            if (ra.kind == AccessResolutionKind::ExactTargets &&
+                !ra.targets.empty()) {
+              pLoaded = out.pointerRegionMemory().load(ra.targets);
+            }
+          }
+        }
+        out.setPointer(&I, pLoaded);
+      } else if (LI->getType()->isIntegerTy() &&
+                 LI->getType()->getIntegerBitWidth() <= 64) {
+        WrappedInterval wLoaded = WrappedInterval::top(valueBitWidth(&I));
+        if (O && dl && !LI->isVolatile()) {
+          const auto ts = dl->getTypeStoreSize(LI->getType());
+          if (!ts.isScalable()) {
+            ResolvedAccess ra =
+                O->resolveAccess(F, &I, LI->getPointerOperand(),
+                                 ts.getFixedSize(), LI->getType());
+            if (ra.kind == AccessResolutionKind::ExactTargets &&
+                !ra.targets.empty()) {
+              Interval iv = out.regionMemory().load(ra.targets);
+              if (!iv.isBottom() && !iv.isTop() && iv.lo && iv.hi &&
+                  *iv.lo >= WrappedInterval::minSigned(wLoaded.width()) &&
+                  *iv.hi <= WrappedInterval::maxSigned(wLoaded.width())) {
+                wLoaded = WrappedInterval::makeRange(
+                    static_cast<uint64_t>(*iv.lo),
+                    static_cast<uint64_t>(*iv.hi), wLoaded.width());
+              }
+            }
+          }
+        }
+        out.set(&I, wLoaded);
+      }
+    } else if (I.getType()->isPointerTy()) {
+      PointerAbstractValue ptrRes = PointerAbstractValue::top();
+      if (llvm::isa<llvm::BitCastInst>(&I)) {
+        ptrRes = resolvePointerValue(out, I.getOperand(0), O, dl, &F);
+      } else if (const auto *ASC =
+                     llvm::dyn_cast<llvm::AddrSpaceCastInst>(&I)) {
+        if (ASC->getSrcAddressSpace() == 0 && ASC->getDestAddressSpace() == 0)
+          ptrRes = resolvePointerValue(out, I.getOperand(0), O, dl, &F);
+      } else if (llvm::isa<llvm::IntToPtrInst>(&I)) {
+        WrappedInterval wv = getWrappedValue(out, I.getOperand(0));
+        if (wv.isPoint() && wv.lo() == 0)
+          ptrRes = PointerAbstractValue::nullPtr();
+        else if (!wv.isBottom() && !wv.containsZero())
+          ptrRes.mayBeNull = false;
+      } else if (const auto *SI = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+        WrappedInterval cond = getWrappedValue(out, SI->getCondition());
+        PointerAbstractValue tp =
+            resolvePointerValue(out, SI->getTrueValue(), O, dl, &F);
+        PointerAbstractValue fp =
+            resolvePointerValue(out, SI->getFalseValue(), O, dl, &F);
+        if (!cond.isBottom() && !cond.containsZero())
+          ptrRes = tp;
+        else if (cond.isPoint() && cond.lo() == 0)
+          ptrRes = fp;
+        else
+          ptrRes = tp.join(fp);
+      }
+      out.setPointer(&I, ptrRes);
+    } else if (I.getType()->isIntegerTy() &&
+               I.getType()->getIntegerBitWidth() <= 64) {
+      out.set(&I, transferWrappedScalar(I, out, O, dl));
+      if (out.isBottom())
+        return out;
+    }
+  }
+
+  if (t.stopBefore == nullptr && t.landsAtBlockEntry()) {
+    const llvm::Instruction *term = t.source->getTerminator();
+    if (const auto *br = llvm::dyn_cast<llvm::BranchInst>(term);
+        br && br->isConditional()) {
+      if (br->getSuccessor(0) == br->getSuccessor(1)) {
+        if (br->getSuccessor(0) != t.target)
+          return bottom();
+      } else if (br->getSuccessor(0) == t.target) {
+        out =
+            refineForCondition(std::move(out), br->getCondition(), true, O, dl);
+      } else if (br->getSuccessor(1) == t.target) {
+        out = refineForCondition(std::move(out), br->getCondition(), false, O,
+                                 dl);
+      } else {
+        return bottom();
+      }
+    } else if (const auto *sw = llvm::dyn_cast<llvm::SwitchInst>(term)) {
+      const llvm::Value *cond = sw->getCondition();
+      if (cond && cond->getType()->isIntegerTy() &&
+          cond->getType()->getIntegerBitWidth() <= 64 &&
+          !llvm::isa<llvm::Constant>(cond)) {
+        const unsigned cw = valueBitWidth(cond);
+        WrappedInterval matched = WrappedInterval::bottom(cw);
+        const bool isDefault = (sw->getDefaultDest() == t.target);
+        for (const auto &c : sw->cases()) {
+          if (c.getCaseSuccessor() == t.target) {
+            matched = matched.join(
+                WrappedInterval::point(c.getCaseValue()->getZExtValue(), cw));
+          }
+        }
+        if (!matched.isBottom() && !isDefault) {
+          tightenWrappedOperand(out, cond, matched);
+        }
+      }
+    }
+    if (out.isBottom())
+      return out;
+    if (t.target) {
+      std::vector<std::pair<const llvm::PHINode *, WrappedInterval>> updates;
+      std::vector<std::pair<const llvm::PHINode *, PointerAbstractValue>>
+          ptrUpdates;
+      for (const llvm::Instruction &I : *t.target) {
+        const auto *phi = llvm::dyn_cast<llvm::PHINode>(&I);
+        if (!phi)
+          break;
+        const int idx =
+            phi->getBasicBlockIndex(const_cast<llvm::BasicBlock *>(t.source));
+        const llvm::Value *inc =
+            idx >= 0 ? phi->getIncomingValue(static_cast<unsigned>(idx))
+                     : nullptr;
+        if (phi->getType()->isPointerTy()) {
+          ptrUpdates.emplace_back(
+              phi, resolvePointerValue(out, inc, O, dl, t.target->getParent()));
+        } else if (phi->getType()->isIntegerTy() &&
+                   phi->getType()->getIntegerBitWidth() <= 64) {
+          updates.emplace_back(phi, getWrappedValue(out, inc));
+        }
+      }
+      for (const auto &u : updates) {
+        out.forgetOriginRelations(u.first);
+        out.set(u.first, u.second);
+      }
+      for (const auto &u : ptrUpdates)
+        out.setPointer(u.first, u.second);
+    }
+  }
+  return out;
+}
+
+WrappedIntervalState
+WrappedIntervalDomain::postCall(const Transition &t,
+                                const State &callerState) const {
+  if (callerState.isBottom() || !t.call || !t.callee)
+    return callerState;
+  State projected(false);
+  const llvm::Function *caller =
+      t.source ? t.source->getParent() : t.call->getFunction();
+  const llvm::Module *M = t.callee ? t.callee->getParent()
+                                   : (caller ? caller->getParent() : nullptr);
+  const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
+
+  for (const auto &kv : callerState.values()) {
+    if (!isFunctionLocalValue(caller, kv.first))
+      projected.set(kv.first, kv.second);
+  }
+  for (const auto &kv : callerState.pointers()) {
+    if (!isFunctionLocalValue(caller, kv.first))
+      projected.setPointer(kv.first, kv.second);
+  }
+  projected.regionMemory() = callerState.regionMemory();
+  projected.pointerRegionMemory() = callerState.pointerRegionMemory();
+  projected.zeroInitRegions() = callerState.zeroInitRegions();
+  if (O) {
+    auto inaccessible = [&](uint32_t id) {
+      return (caller && O->isStrictlyLocalTo(id, *caller)) ||
+             O->isLocalAllocaOf(id, *t.callee);
+    };
+    auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
+    projected.regionMemory().eraseIf(drop);
+    projected.pointerRegionMemory().eraseIf(drop);
+    for (auto it = projected.zeroInitRegions().begin();
+         it != projected.zeroInitRegions().end();) {
+      if (inaccessible(*it))
+        it = projected.zeroInitRegions().erase(it);
+      else
+        ++it;
+    }
+  }
+  unsigned actualIdx = 0;
+  for (const llvm::Argument &formal : t.callee->args()) {
+    if (actualIdx >= t.call->arg_size())
+      break;
+    const llvm::Value *actual = t.call->getArgOperand(actualIdx);
+    if (formal.getType()->isPointerTy()) {
+      projected.setPointer(
+          &formal, resolvePointerValue(callerState, actual, O, dl, caller));
+    } else if (formal.getType()->isIntegerTy() &&
+               formal.getType()->getIntegerBitWidth() <= 64) {
+      projected.set(&formal, getWrappedValue(callerState, actual));
+    }
+    ++actualIdx;
+  }
+  return projected;
+}
+
+WrappedIntervalState
+WrappedIntervalDomain::postReturn(const Transition &t, const State &callerState,
+                                  const State &calleeSummary) const {
+  if (callerState.isBottom() || calleeSummary.isBottom())
+    return bottom();
+  State out = callerState;
+  if (t.call)
+    out.forgetOriginRelations(t.call);
+  const llvm::Function *caller =
+      t.source ? t.source->getParent()
+               : (t.call ? t.call->getFunction() : nullptr);
+  const llvm::Function *callee = t.callee;
+  const llvm::Module *M =
+      callee ? callee->getParent() : (caller ? caller->getParent() : nullptr);
+  const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
+
+  out.regionMemory() = calleeSummary.regionMemory();
+  out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
+  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
+  if (O) {
+    auto inaccessible = [&](uint32_t id) {
+      return (callee && O->isLocalAllocaOf(id, *callee)) ||
+             (caller && O->isStrictlyLocalTo(id, *caller));
+    };
+    auto drop = [&](const RegionKey &key) {
+      return inaccessible(key.regionId);
+    };
+    out.regionMemory().eraseIf(drop);
+    out.pointerRegionMemory().eraseIf(drop);
+    for (auto it = out.zeroInitRegions().begin();
+         it != out.zeroInitRegions().end();) {
+      if (inaccessible(*it))
+        it = out.zeroInitRegions().erase(it);
+      else
+        ++it;
+    }
+  }
+  if (O && caller) {
+    std::set<uint32_t> privateRegions;
+    auto collect = [&](const auto &memory) {
+      for (const auto &kv : memory.entries())
+        if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
+          privateRegions.insert(kv.first.regionId);
+      for (const auto &kv : memory.smashedEntries())
+        if (O->isStrictlyLocalTo(kv.first, *caller))
+          privateRegions.insert(kv.first);
+    };
+    collect(callerState.regionMemory());
+    collect(callerState.pointerRegionMemory());
+    for (uint32_t region : callerState.zeroInitRegions())
+      if (O->isStrictlyLocalTo(region, *caller)) {
+        privateRegions.insert(region);
+        out.zeroInitRegions().insert(region);
+      }
+    for (uint32_t region : privateRegions) {
+      out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
+      out.pointerRegionMemory().copyRegionFrom(
+          callerState.pointerRegionMemory(), region);
+    }
+  }
+  if (t.call && !t.call->getType()->isVoidTy() && callee) {
+    if (t.call->getType()->isPointerTy()) {
+      PointerAbstractValue acc = PointerAbstractValue::bottom();
+      for (const llvm::BasicBlock &bb : *callee) {
+        if (const auto *ret =
+                llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator());
+            ret && ret->getNumOperands() > 0) {
+          PointerAbstractValue p = resolvePointerValue(
+              calleeSummary, ret->getReturnValue(), O, dl, callee);
+          acc = acc.isBottom() ? p : acc.join(p);
+        }
+      }
+      out.setPointer(t.call,
+                     acc.isBottom() ? PointerAbstractValue::top() : acc);
+    } else if (t.call->getType()->isIntegerTy() &&
+               t.call->getType()->getIntegerBitWidth() <= 64) {
+      WrappedInterval acc = WrappedInterval::bottom(valueBitWidth(t.call));
+      for (const llvm::BasicBlock &bb : *callee) {
+        if (const auto *ret =
+                llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator());
+            ret && ret->getNumOperands() > 0) {
+          WrappedInterval wv =
+              getWrappedValue(calleeSummary, ret->getReturnValue());
+          acc = acc.isBottom() ? wv : acc.join(wv);
+        }
+      }
+      out.set(t.call, acc.isBottom()
+                          ? WrappedInterval::top(valueBitWidth(t.call))
+                          : acc);
+    }
+  }
+  return out;
+}
+
+WrappedInterval WrappedIntervalDomain::queryWrapped(const State &state,
+                                                    const llvm::Value *v) {
+  return getWrappedValue(state, v);
+}
+
+Interval WrappedIntervalDomain::queryInterval(const State &state,
+                                              const llvm::Value *v) {
+  return getSignedInterval(state, v);
+}
+
+PointerAbstractValue
+WrappedIntervalDomain::queryPointer(const State &state, const llvm::Value *v,
+                                    const HeapRegionOracle *oracle) {
+  const llvm::Module *M = nullptr;
+  const llvm::Function *F = nullptr;
+  if (const auto *I = llvm::dyn_cast_or_null<llvm::Instruction>(v)) {
+    F = I->getFunction();
+    M = F ? F->getParent() : nullptr;
+  } else if (const auto *Arg = llvm::dyn_cast_or_null<llvm::Argument>(v)) {
+    F = Arg->getParent();
+    M = F ? F->getParent() : nullptr;
+  } else if (const auto *GV = llvm::dyn_cast_or_null<llvm::GlobalValue>(v)) {
+    M = GV->getParent();
+  }
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
+  return resolvePointerValue(state, v, oracle, dl, F);
+}
+
+WrappedIntervalState WrappedIntervalDomain::assumeCondition(
+    const State &in, const llvm::Value *condition, bool truthy) const {
+  const llvm::Module *M = nullptr;
+  if (const auto *I = llvm::dyn_cast_or_null<llvm::Instruction>(condition))
+    M = I->getFunction() ? I->getFunction()->getParent() : nullptr;
+  const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
+  const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
+  return refineForCondition(in, condition, truthy, O, dl);
+}
+
+void WrappedIntervalState::print(llvm::raw_ostream &out) const {
+  if (isBottom_) {
+    out << "  bottom\n";
+    return;
+  }
+  if (values_.empty() && pointers_.empty()) {
+    out << "  top\n";
+    return;
+  }
+  for (const auto &kv : values_) {
+    out << "  ";
+    if (kv.first && kv.first->hasName())
+      out << "%" << kv.first->getName();
+    else
+      out << kv.first;
+    out << " : ";
+    if (kv.second.isBottom())
+      out << "bottom";
+    else if (kv.second.isTop())
+      out << "top";
+    else
+      out << "[" << kv.second.lo() << ", " << kv.second.hi() << "]_i"
+          << kv.second.width();
+    out << "\n";
+  }
+}
+
+void WrappedIntervalDomain::refineInterval(State &state, const llvm::Value *v,
+                                           const Interval &iv) {
+  if (iv.isBottom()) {
+    state.setBottom(true);
+    return;
+  }
+  if (!v || !v->getType()->isIntegerTy() ||
+      v->getType()->getIntegerBitWidth() > 64)
+    return;
+  const unsigned w = valueBitWidth(v);
+  auto bounded = iv.intersect(machine_integer::range(w));
+  if (bounded.isBottom()) {
+    state.setBottom(true);
+    return;
+  }
+  tightenWrappedOperand(
+      state, v,
+      WrappedInterval::makeRange(static_cast<uint64_t>(*bounded.lo),
+                                 static_cast<uint64_t>(*bounded.hi), w));
+}

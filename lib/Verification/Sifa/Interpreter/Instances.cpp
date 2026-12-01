@@ -1,6 +1,6 @@
 // Explicit instantiations for Interpreter types used by Sifa and SifaSymAbs.
 #include "Verification/Sifa/Cfg/Transition.h"
-#include "Verification/Sifa/Domain/ReachabilityDomain.h"
+#include "Verification/Sifa/Domain/Core/ReachabilityDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"

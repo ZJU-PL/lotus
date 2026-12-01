@@ -1,0 +1,698 @@
+//===-- Verification/Sifa/Domain/Core/ProductDomain.cpp -------------------===//
+//
+// Out-of-line implementations and explicit instantiations for
+// ReducedNumericCongruenceDomain<NumDomainT>.
+//
+//===----------------------------------------------------------------------===//
+
+#include "Verification/Sifa/Domain/Core/ProductDomain.h"
+
+#include <deque>
+
+namespace lotus {
+namespace sifa {
+
+template <typename NumDomainT>
+typename ReducedNumericCongruenceDomain<NumDomainT>::State
+ReducedNumericCongruenceDomain<NumDomainT>::post(const Transition &t, const State &in) const {
+  if (isBottom(in))
+    return bottom();
+  State out = reduce(in);
+  if (t.kind != TransitionKind::Edge || !t.source)
+    return reduce({numDom_.post(t, out.first), congDom_.post(t, out.second)});
+  auto it =
+      t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
+  for (; it != t.source->end() && &*it != t.stopBefore && !it->isTerminator();
+       ++it) {
+    if (llvm::isa<llvm::PHINode>(*it))
+      continue;
+    Transition step = t;
+    step.segmentStart = &*it;
+    step.stopBefore = it->getNextNode();
+    step.target = nullptr;
+    out = reduce(
+        {numDom_.post(step, out.first), congDom_.post(step, out.second)});
+    if (isBottom(out))
+      return bottom();
+  }
+  if (!t.stopBefore && it != t.source->end()) {
+    Transition edge = t;
+    edge.segmentStart = &*it;
+    out = reduce(
+        {numDom_.post(edge, out.first), congDom_.post(edge, out.second)});
+  }
+  return out;
+}
+
+template <typename NumDomainT>
+typename ReducedNumericCongruenceDomain<NumDomainT>::ReductionResult
+ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
+    State s, std::size_t maxSteps) const {
+  if (isBottom(s))
+    return {bottom(), ReductionStatus::Bottom, 0};
+  std::set<ReductionItem> known, pending;
+  std::deque<ReductionItem> worklist;
+  std::map<uintptr_t, Congruence> gaugeCounterCongs;
+
+  auto enqueue = [&](const ReductionItem &item) {
+    if (pending.insert(item).second)
+      worklist.push_back(item);
+  };
+  auto discover = [&]() {
+    auto add = [&](const ReductionItem &item) {
+      if (known.insert(item).second)
+        enqueue(item);
+    };
+    for (auto *v : NumDomainT::trackedVariables(s.first))
+      add(ReductionItem::scalar(v));
+    for (const auto &entry : s.second.values())
+      add(ReductionItem::scalar(entry.first));
+    if constexpr (std::is_same<NumState, WrappedIntervalState>::value) {
+      // A relation can track an otherwise unconstrained operand. Refining
+      // its result can materialize that operand during this reduction.
+      for (const auto &entry : s.first.origins()) {
+        add(ReductionItem::scalar(entry.first));
+        add(ReductionItem::scalar(entry.second.base));
+        if (entry.second.other)
+          add(ReductionItem::scalar(entry.second.other));
+      }
+    }
+    auto memory = [&](const auto &map) {
+      for (const auto &entry : map.entries())
+        add(ReductionItem::cell(entry.first));
+      for (const auto &entry : map.smashedEntries())
+        add(ReductionItem::summary(entry.first, entry.second.elemBytes));
+    };
+    memory(s.first.regionMemory());
+    memory(s.second.regionMemory());
+    if constexpr (std::is_same<NumState, OctagonState>::value)
+      for (const auto &key : NumDomainT::trackedRegionMemory(s.first))
+        add(ReductionItem::cell(key));
+  };
+  discover();
+
+  auto scheduleDependents = [&](const ReductionItem &sourceItem,
+                                bool numericalChanged, bool memoryChanged,
+                                bool congruenceChanged,
+                                const std::set<uintptr_t> &changedCounters,
+                                const std::vector<ReductionItem> &extraQueue) {
+    discover();
+    for (const auto &extra : extraQueue)
+      if (known.count(extra))
+        enqueue(extra);
+
+    if (memoryChanged && sourceItem.kind != ReductionItem::Scalar) {
+      const uint32_t regionId = sourceItem.key.regionId;
+      for (const auto &dep : known) {
+        if (dep.kind != ReductionItem::Scalar && dep.key.regionId == regionId)
+          enqueue(dep);
+      }
+    }
+
+    if constexpr (std::is_same<NumState, OctagonState>::value) {
+      if (numericalChanged || congruenceChanged) {
+        std::optional<std::size_t> startIdx = octagonVarIndex(s.first, sourceItem);
+        if (startIdx) {
+          const auto &m = s.first.closedMatrix();
+          const std::size_t nVars = m.numVars();
+          if (*startIdx < nVars) {
+            std::vector<std::uint8_t> visited(nVars, 0);
+            std::vector<std::size_t> queue;
+            visited[*startIdx] = 1;
+            queue.push_back(*startIdx);
+            for (std::size_t head = 0; head < queue.size(); ++head) {
+              const std::size_t u = queue[head];
+              for (int su = 0; su < 2; ++su) {
+                m.forEachRowEntry(2 * u + su, [&](std::size_t col, int64_t) {
+                  const std::size_t v = col / 2;
+                  if (v < nVars && !visited[v]) {
+                    visited[v] = 1;
+                    queue.push_back(v);
+                  }
+                });
+              }
+            }
+            for (const auto &kv : s.first.varToIndex())
+              if (kv.second < nVars && visited[kv.second])
+                enqueue(ReductionItem::scalar(kv.first));
+            for (const auto &kv : s.first.regionToIndex())
+              if (kv.second < nVars && visited[kv.second])
+                enqueue(ReductionItem::cell(kv.first));
+          }
+        }
+      }
+    } else if constexpr (std::is_same<NumState, GaugeState>::value) {
+      if (!changedCounters.empty()) {
+        auto usesChanged = [&](const GaugeValue &gv) -> bool {
+          for (const auto &t : gv.lb.coeffs)
+            if (changedCounters.count(t.first))
+              return true;
+          for (const auto &t : gv.ub.coeffs)
+            if (changedCounters.count(t.first))
+              return true;
+          return false;
+        };
+        for (const auto &kv : s.first.values())
+          if (usesChanged(kv.second))
+            enqueue(ReductionItem::scalar(kv.first));
+        for (const auto &kv : s.first.regionMemory().entries())
+          if (usesChanged(kv.second))
+            enqueue(ReductionItem::cell(kv.first));
+        for (const auto &kv : s.first.regionMemory().smashedEntries())
+          if (usesChanged(kv.second.val))
+            enqueue(ReductionItem::summary(kv.first, kv.second.elemBytes));
+      }
+    } else if constexpr (std::is_same<NumState, WrappedIntervalState>::value) {
+      if ((numericalChanged || congruenceChanged) &&
+          sourceItem.kind == ReductionItem::Scalar) {
+        enqueue(sourceItem);
+        auto it = s.first.origins().find(sourceItem.variable);
+        if (it != s.first.origins().end()) {
+          if (it->second.base)
+            enqueue(ReductionItem::scalar(it->second.base));
+          if (it->second.other)
+            enqueue(ReductionItem::scalar(it->second.other));
+        }
+        for (const llvm::Value *user :
+             s.first.originUsers(sourceItem.variable)) {
+          if (user)
+            enqueue(ReductionItem::scalar(user));
+        }
+      }
+    } else {
+      // Non-relational IntervalDomain: scalar changes affect only the scalar
+      // itself; memory changes are already scoped by regionId above.
+      if (numericalChanged && sourceItem.kind == ReductionItem::Scalar)
+        enqueue(sourceItem);
+    }
+  };
+
+  std::size_t steps = 0;
+  while (!worklist.empty() && steps < maxSteps) {
+    const auto item = worklist.front();
+    worklist.pop_front();
+    pending.erase(item);
+    ++steps;
+    bool numericalChanged = false, memoryChanged = false,
+         congruenceChanged = false;
+    std::set<uintptr_t> changedCounters;
+    std::vector<ReductionItem> extraQueue;
+
+    if (item.kind == ReductionItem::Scalar) {
+      const auto iv = NumDomainT::queryInterval(s.first, item.variable);
+      const auto oldCongruence =
+          CongruenceDomain::queryCongruence(s.second, item.variable);
+      auto c = oldCongruence;
+      if constexpr (std::is_same<NumState, GaugeState>::value)
+        c = c.meet(gaugeCongruence(s.first, s.first.get(item.variable),
+                                   &gaugeCounterCongs));
+      const auto refined = c.refineInterval(iv);
+      if (refined.isBottom())
+        return {bottom(), ReductionStatus::Bottom, steps};
+      if (!(refined == iv)) {
+        if constexpr (std::is_same<NumState, GaugeState>::value) {
+          const auto countersBefore = s.first.counterBounds();
+          const NumState before = s.first;
+          NumDomainT::refineInterval(s.first, item.variable, refined);
+          numericalChanged = !(before == s.first);
+          collectChangedCounters(countersBefore, s.first.counterBounds(),
+                                 changedCounters);
+        } else {
+          const NumState before = s.first;
+          NumDomainT::refineInterval(s.first, item.variable, refined);
+          numericalChanged = !(before == s.first);
+        }
+      }
+      if (refined.isPoint())
+        c = c.meet(Congruence::constant(*refined.lo));
+      if (c != oldCongruence) {
+        s.second.set(item.variable, c);
+        congruenceChanged = true;
+      }
+      if constexpr (std::is_same<NumState, GaugeState>::value) {
+        if (!isBottom(s)) {
+          if (propagateGaugeCounterCongruence(
+                  s.first, s.first.get(item.variable), c, gaugeCounterCongs,
+                  changedCounters)) {
+            numericalChanged = true;
+          }
+        }
+      }
+    } else {
+      const auto numericalBefore = s.first.regionMemory();
+      const auto congruenceBefore = s.second.regionMemory();
+      if constexpr (std::is_same<NumState, GaugeState>::value) {
+        const auto countersBefore = s.first.counterBounds();
+        const NumState before = s.first;
+        reduceMemory(s, item, &gaugeCounterCongs, &changedCounters);
+        numericalChanged = !(before == s.first);
+        collectChangedCounters(countersBefore, s.first.counterBounds(),
+                               changedCounters);
+      } else if constexpr (std::is_same<NumState, OctagonState>::value) {
+        const NumState before = s.first;
+        reduceMemory(s, item, nullptr, nullptr);
+        numericalChanged = !(before == s.first);
+      } else {
+        reduceMemory(s, item, nullptr, nullptr);
+      }
+      memoryChanged = !(numericalBefore == s.first.regionMemory()) ||
+                      !(congruenceBefore == s.second.regionMemory());
+      congruenceChanged = !(congruenceBefore == s.second.regionMemory());
+    }
+
+    if (isBottom(s))
+      return {bottom(), ReductionStatus::Bottom, steps};
+
+    // Inter-variable equality / difference / sum propagation for Octagon.
+    if constexpr (std::is_same<NumState, OctagonState>::value) {
+      if (item.kind != ReductionItem::Summary) {
+        bool octNumChanged = false, octCongChanged = false;
+        propagateOctagonRelations(s, item, octNumChanged, octCongChanged,
+                                  extraQueue);
+        numericalChanged = numericalChanged || octNumChanged;
+        congruenceChanged = congruenceChanged || octCongChanged;
+        if (isBottom(s))
+          return {bottom(), ReductionStatus::Bottom, steps};
+      }
+    }
+
+    if (numericalChanged || memoryChanged || congruenceChanged ||
+        !changedCounters.empty() || !extraQueue.empty()) {
+      scheduleDependents(item, numericalChanged, memoryChanged,
+                         congruenceChanged, changedCounters, extraQueue);
+    }
+  }
+  return {std::move(s), worklist.empty() ? ReductionStatus::FixedPoint
+                                      : ReductionStatus::BudgetExhausted,
+          steps};
+}
+
+template <typename NumDomainT>
+Congruence ReducedNumericCongruenceDomain<NumDomainT>::gaugeCongruence(
+    const GaugeState &state, const GaugeValue &value,
+    const std::map<uintptr_t, Congruence> *counterCongs) {
+  if (value.isBottom())
+    return Congruence::bottom();
+  // An affine enclosure is an equality only when its two finite forms
+  // coincide. Different lower/upper forms do not imply a modular class.
+  if (!value.lb.finite || !value.ub.finite ||
+      value.lb.constant != value.ub.constant ||
+      value.lb.coeffs != value.ub.coeffs)
+    return Congruence::top();
+  auto result = Congruence::constant(value.lb.constant);
+  for (const auto &term : value.lb.coeffs) {
+    const auto bound = state.getCounterBound(term.first);
+    auto counter = bound.isPoint() ? Congruence::constant(*bound.lo)
+                                   : Congruence::top();
+    if (counterCongs) {
+      auto it = counterCongs->find(term.first);
+      if (it != counterCongs->end())
+        counter = counter.meet(it->second);
+    }
+    // Congruence addition computes the coefficient gcd. Its unbounded
+    // arithmetic also handles INT64_MIN and large singleton products.
+    result = result.add(counter.scale(Integer(term.second)));
+  }
+  return result;
+}
+
+template <typename NumDomainT>
+void ReducedNumericCongruenceDomain<NumDomainT>::collectChangedCounters(const std::map<uintptr_t, Interval> &before,
+                                   const std::map<uintptr_t, Interval> &after,
+                                   std::set<uintptr_t> &changed) {
+  for (const auto &kv : after) {
+    auto it = before.find(kv.first);
+    if (it == before.end() || !(it->second == kv.second))
+      changed.insert(kv.first);
+  }
+  for (const auto &kv : before) {
+    if (!after.count(kv.first))
+      changed.insert(kv.first);
+  }
+}
+
+template <typename NumDomainT>
+bool ReducedNumericCongruenceDomain<NumDomainT>::propagateGaugeCounterCongruence(
+    GaugeState &state, const GaugeValue &value, const Congruence &itemCong,
+    std::map<uintptr_t, Congruence> &counterCongs,
+    std::set<uintptr_t> &changedCounters) {
+  if (state.isBottom() || value.isBottom() || itemCong.isTop())
+    return false;
+  if (!value.lb.finite || !value.ub.finite ||
+      value.lb.constant != value.ub.constant ||
+      value.lb.coeffs != value.ub.coeffs || value.lb.coeffs.size() != 1)
+    return false;
+  const auto &term = *value.lb.coeffs.begin();
+  if (term.second == 0)
+    return false;
+  const uintptr_t cid = term.first;
+  const Congruence derived =
+      itemCong.sub(Congruence::constant(value.lb.constant))
+          .preimageMultiply(Integer(term.second));
+  if (derived.isBottom()) {
+    state.setBottom(true);
+    return true;
+  }
+  auto it = counterCongs.find(cid);
+  const Congruence oldC =
+      (it == counterCongs.end()) ? Congruence::top() : it->second;
+  const Congruence nextC = oldC.meet(derived);
+  if (nextC.isBottom()) {
+    state.setBottom(true);
+    return true;
+  }
+  bool changed = false;
+  if (nextC != oldC) {
+    counterCongs[cid] = nextC;
+    changedCounters.insert(cid);
+    changed = true;
+  }
+  const Interval oldIv = state.getCounterBound(cid);
+  const Interval refinedIv = nextC.refineInterval(oldIv);
+  if (refinedIv.isBottom()) {
+    state.setBottom(true);
+    return true;
+  }
+  if (!(refinedIv == oldIv)) {
+    state.setCounterBound(cid, refinedIv);
+    changedCounters.insert(cid);
+    changed = true;
+  }
+  return changed;
+}
+
+template <typename NumDomainT>
+std::optional<std::size_t>
+ReducedNumericCongruenceDomain<NumDomainT>::octagonVarIndex(const OctagonState &state, const ReductionItem &item) {
+  if (item.kind == ReductionItem::Scalar) {
+    auto it = state.varToIndex().find(item.variable);
+    if (it != state.varToIndex().end())
+      return it->second;
+  } else if (item.kind == ReductionItem::Cell) {
+    auto it = state.regionToIndex().find(item.key);
+    if (it != state.regionToIndex().end())
+      return it->second;
+  }
+  return std::nullopt;
+}
+
+template <typename NumDomainT>
+Congruence ReducedNumericCongruenceDomain<NumDomainT>::itemCongruence(const CongruenceState &congState,
+                                 const ReductionItem &item) {
+  if (item.kind == ReductionItem::Scalar)
+    return CongruenceDomain::queryCongruence(congState, item.variable);
+  if (item.kind == ReductionItem::Cell)
+    return congState.regionMemory().lookup(item.key);
+  return Congruence::top();
+}
+
+template <typename NumDomainT>
+bool ReducedNumericCongruenceDomain<NumDomainT>::setItemCongruence(CongruenceState &congState,
+                              const ReductionItem &item,
+                              const Congruence &c) {
+  if (c.isBottom()) {
+    congState.setBottom(true);
+    return true;
+  }
+  const Congruence oldC = itemCongruence(congState, item);
+  const Congruence nextC = oldC.meet(c);
+  if (nextC.isBottom()) {
+    congState.setBottom(true);
+    return true;
+  }
+  if (nextC == oldC)
+    return false;
+  if (item.kind == ReductionItem::Scalar) {
+    if (item.variable && !llvm::isa<llvm::Constant>(item.variable))
+      congState.set(item.variable, nextC);
+  } else if (item.kind == ReductionItem::Cell) {
+    congState.regionMemory().refineCellWithFn(
+        item.key, nextC,
+        [](const Congruence &a, const Congruence &b) { return a.meet(b); });
+  }
+  return true;
+}
+
+template <typename NumDomainT>
+void ReducedNumericCongruenceDomain<NumDomainT>::propagateOctagonRelations(State &s, const ReductionItem &item,
+                                      bool &numericalChanged,
+                                      bool &congruenceChanged,
+                                      std::vector<ReductionItem> &extraQueue) {
+  if constexpr (std::is_same<NumState, OctagonState>::value) {
+    auto uOpt = octagonVarIndex(s.first, item);
+    if (!uOpt)
+      return;
+    const std::size_t u = *uOpt;
+    const auto &m = s.first.closedMatrix();
+    const std::size_t nVars = m.numVars();
+    if (u >= nVars)
+      return;
+
+    // Collect explicit neighbor variable indices of `u` in the sparse matrix.
+    std::set<std::size_t> neighbors;
+    for (int su = 0; su < 2; ++su) {
+      m.forEachRowEntry(2 * u + su, [&](std::size_t col, int64_t) {
+        const std::size_t v = col / 2;
+        if (v < nVars && v != u)
+          neighbors.insert(v);
+      });
+    }
+    if (neighbors.empty())
+      return;
+
+    // Map neighbor indices to their corresponding ReductionItem.
+    std::map<std::size_t, ReductionItem> idxToItem;
+    for (const auto &kv : s.first.varToIndex())
+      if (neighbors.count(kv.second))
+        idxToItem.emplace(kv.second, ReductionItem::scalar(kv.first));
+    for (const auto &kv : s.first.regionToIndex())
+      if (neighbors.count(kv.second))
+        idxToItem.emplace(kv.second, ReductionItem::cell(kv.first));
+    if (idxToItem.empty())
+      return;
+
+    auto boundIntervalFromEdges = [](std::optional<int64_t> negLo,
+                                     std::optional<int64_t> hi) -> Interval {
+      std::optional<int64_t> lo;
+      if (negLo) {
+        int64_t v = 0;
+        if (!__builtin_sub_overflow(int64_t{0}, *negLo, &v))
+          lo = v;
+      }
+      if (lo && hi && *lo > *hi)
+        return Interval::bottom();
+      return Interval{lo, hi, false};
+    };
+
+    for (const auto &kv : idxToItem) {
+      const std::size_t v = kv.first;
+      const ReductionItem &vItem = kv.second;
+      const auto &closed = s.first.closedMatrix();
+      Congruence cU = itemCongruence(s.second, item);
+      Congruence cV = itemCongruence(s.second, vItem);
+
+      // 1) Difference relation: v - u in [-m(2v, 2u), m(2u, 2v)].
+      const Interval diffIv =
+          boundIntervalFromEdges(closed.get(2 * v, 2 * u),
+                                 closed.get(2 * u, 2 * v));
+      if (diffIv.isBottom()) {
+        s.second.setBottom(true);
+        return;
+      }
+      if (diffIv.isPoint() && diffIv.lo) {
+        const Congruence k = Congruence::constant(*diffIv.lo);
+        if (!cU.isTop() && setItemCongruence(s.second, vItem, cU.add(k))) {
+          congruenceChanged = true;
+          extraQueue.push_back(vItem);
+          if (s.second.isBottom())
+            return;
+          cV = itemCongruence(s.second, vItem);
+        }
+        if (!cV.isTop() && setItemCongruence(s.second, item, cV.sub(k))) {
+          congruenceChanged = true;
+          extraQueue.push_back(item);
+          if (s.second.isBottom())
+            return;
+          cU = itemCongruence(s.second, item);
+        }
+      }
+      if (!cU.isTop() && !cV.isTop() && (diffIv.lo || diffIv.hi)) {
+        const Interval refinedDiff = cV.sub(cU).refineInterval(diffIv);
+        if (refinedDiff.isBottom()) {
+          s.second.setBottom(true);
+          return;
+        }
+        if (refinedDiff.hi && (!diffIv.hi || *refinedDiff.hi < *diffIv.hi)) {
+          if (s.first.tightenEdge(2 * u, 2 * v, *refinedDiff.hi)) {
+            numericalChanged = true;
+            if (s.first.isBottom())
+              return;
+          }
+        }
+        if (refinedDiff.lo && (!diffIv.lo || *refinedDiff.lo > *diffIv.lo)) {
+          int64_t negLo = 0;
+          if (!__builtin_sub_overflow(int64_t{0}, *refinedDiff.lo, &negLo)) {
+            if (s.first.tightenEdge(2 * v, 2 * u, negLo)) {
+              numericalChanged = true;
+              if (s.first.isBottom())
+                return;
+            }
+          }
+        }
+      }
+
+      // 2) Sum relation: u + v in [-m(2v, 2u+1), m(2u+1, 2v)].
+      const auto &closedAfterDiff = s.first.closedMatrix();
+      const Interval sumIv =
+          boundIntervalFromEdges(closedAfterDiff.get(2 * v, 2 * u + 1),
+                                 closedAfterDiff.get(2 * u + 1, 2 * v));
+      if (sumIv.isBottom()) {
+        s.second.setBottom(true);
+        return;
+      }
+      if (sumIv.isPoint() && sumIv.lo) {
+        const Congruence k = Congruence::constant(*sumIv.lo);
+        if (!cU.isTop() && setItemCongruence(s.second, vItem, k.sub(cU))) {
+          congruenceChanged = true;
+          extraQueue.push_back(vItem);
+          if (s.second.isBottom())
+            return;
+          cV = itemCongruence(s.second, vItem);
+        }
+        if (!cV.isTop() && setItemCongruence(s.second, item, k.sub(cV))) {
+          congruenceChanged = true;
+          extraQueue.push_back(item);
+          if (s.second.isBottom())
+            return;
+          cU = itemCongruence(s.second, item);
+        }
+      }
+      if (!cU.isTop() && !cV.isTop() && (sumIv.lo || sumIv.hi)) {
+        const Interval refinedSum = cU.add(cV).refineInterval(sumIv);
+        if (refinedSum.isBottom()) {
+          s.second.setBottom(true);
+          return;
+        }
+        if (refinedSum.hi && (!sumIv.hi || *refinedSum.hi < *sumIv.hi)) {
+          if (s.first.tightenEdge(2 * u + 1, 2 * v, *refinedSum.hi)) {
+            numericalChanged = true;
+            if (s.first.isBottom())
+              return;
+          }
+        }
+        if (refinedSum.lo && (!sumIv.lo || *refinedSum.lo > *sumIv.lo)) {
+          int64_t negLo = 0;
+          if (!__builtin_sub_overflow(int64_t{0}, *refinedSum.lo, &negLo)) {
+            if (s.first.tightenEdge(2 * v, 2 * u + 1, negLo)) {
+              numericalChanged = true;
+              if (s.first.isBottom())
+                return;
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+template <typename NumDomainT>
+void ReducedNumericCongruenceDomain<NumDomainT>::reduceMemory(State &s, const ReductionItem &item,
+                         std::map<uintptr_t, Congruence> *counterCongs,
+                         std::set<uintptr_t> *changedCounters) {
+  const bool summary = item.kind == ReductionItem::Summary;
+  const auto &key = item.key;
+  auto &numeric = s.first.regionMemory();
+  auto &modular = s.second.regionMemory();
+  const auto value = summary ? numeric.lookupSmashed(key.regionId, key.size)
+                             : numeric.lookup(key);
+  const auto oldCongruence =
+      summary ? modular.lookupSmashed(key.regionId, key.size)
+              : modular.lookup(key);
+  auto iv = memoryInterval(s.first, value);
+  if constexpr (std::is_same<NumState, OctagonState>::value)
+    if (!summary)
+      iv = NumDomainT::queryRegionMemory(s.first, key);
+  auto c = oldCongruence.meet(memoryCongruence(s.first, value, counterCongs));
+  // Summary constraints are universal for matching accesses. A precise
+  // cell can use a summary, but must never refine every cell in its region.
+  auto compatible = [&](uint64_t width) {
+    return width == 0 ||
+           (width == key.size &&
+            (summary || width == 1 ||
+             (key.offset >= 0 &&
+              static_cast<uint64_t>(key.offset) % width == 0)));
+  };
+  for (const auto &entry : numeric.smashedEntries()) {
+    if (entry.first == key.regionId && compatible(entry.second.elemBytes)) {
+      iv = iv.intersect(memoryInterval(s.first, entry.second.val));
+      c = c.meet(memoryCongruence(s.first, entry.second.val, counterCongs));
+    }
+  }
+  for (const auto &entry : modular.smashedEntries())
+    if (entry.first == key.regionId && compatible(entry.second.elemBytes))
+      c = c.meet(entry.second.val);
+  const auto refined = c.refineInterval(iv);
+  if (refined.isBottom()) {
+    s.second.setBottom(true);
+    return;
+  }
+  if (refined.isPoint())
+    c = c.meet(Congruence::constant(*refined.lo));
+  if constexpr (std::is_same<NumState, GaugeState>::value) {
+    const auto narrowed = GaugeDomain::refineValue(s.first, value, refined);
+    if (!(narrowed == value)) {
+      auto meet = [&](const GaugeValue &a, const GaugeValue &b) {
+        const auto both = a.toInterval(s.first.counterBounds())
+                              .intersect(b.toInterval(s.first.counterBounds()));
+        // Refine both sets of counters; retain the existing cell's affine
+        // form. The other form is still represented by its summary fact.
+        auto result = GaugeDomain::refineValue(s.first, a.isTop() ? b : a, both);
+        (void)GaugeDomain::refineValue(s.first, b, both);
+        return result;
+      };
+      if (summary)
+        numeric.refineSmashedWithFn(key.regionId, key.size, narrowed, meet);
+      else
+        numeric.refineCellWithFn(key, narrowed, meet);
+    }
+    if (!s.first.isBottom() && counterCongs && changedCounters) {
+      propagateGaugeCounterCongruence(s.first, narrowed, c, *counterCongs,
+                                      *changedCounters);
+    }
+  } else if constexpr (std::is_same<NumState, OctagonState>::value) {
+    if (!summary) {
+      // Even an unchanged effective interval may represent a sparse/summary
+      // constraint not yet propagated through the relational DBM.
+      NumDomainT::refineRegionMemory(s.first, key, refined);
+    } else if (!(refined == value)) {
+      numeric.refineSmashedWithFn(
+          key.regionId, key.size, refined,
+          [](const Interval &a, const Interval &b) { return a.intersect(b); });
+    }
+  } else if (!(refined == value)) {
+    auto meet = [](const Interval &a, const Interval &b) {
+      return a.intersect(b);
+    };
+    if (summary)
+      numeric.refineSmashedWithFn(key.regionId, key.size, refined, meet);
+    else
+      numeric.refineCellWithFn(key, refined, meet);
+  }
+  if (c != oldCongruence) {
+    auto meet = [](const Congruence &a, const Congruence &b) {
+      return a.meet(b);
+    };
+    if (summary)
+      modular.refineSmashedWithFn(key.regionId, key.size, c, meet);
+    else
+      modular.refineCellWithFn(key, c, meet);
+  }
+}
+
+template class ReducedNumericCongruenceDomain<IntervalDomain>;
+template class ReducedNumericCongruenceDomain<WrappedIntervalDomain>;
+template class ReducedNumericCongruenceDomain<OctagonDomain>;
+template class ReducedNumericCongruenceDomain<GaugeDomain>;
+
+} // namespace sifa
+} // namespace lotus

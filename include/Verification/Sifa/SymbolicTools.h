@@ -7,7 +7,7 @@
 
 #pragma once
 
-#include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 #include "Verification/Sifa/Statistics/SifaStats.h"
 
 namespace lotus {

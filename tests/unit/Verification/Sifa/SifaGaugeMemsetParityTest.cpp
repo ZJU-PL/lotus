@@ -1,6 +1,6 @@
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/GaugeDomain.h"
+#include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "gtest/gtest.h"
 

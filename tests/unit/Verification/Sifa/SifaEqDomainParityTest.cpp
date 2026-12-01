@@ -1,5 +1,5 @@
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/EqDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "gtest/gtest.h"
 
 using namespace llvm;

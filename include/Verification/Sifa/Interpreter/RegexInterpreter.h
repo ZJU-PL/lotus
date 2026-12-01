@@ -16,7 +16,7 @@
 #pragma once
 
 #include "Utils/Algorithms/PathExpressions/Regex.h"
-#include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 
 #include <cstddef>
 #include <stdexcept>

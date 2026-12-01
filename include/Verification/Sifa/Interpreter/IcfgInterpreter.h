@@ -14,7 +14,7 @@
 #include "Verification/Sifa/Caches/ProcedureResourceCache.h"
 #include "Verification/Sifa/CallGraph.h"
 #include "Verification/Sifa/Cfg/Transition.h"
-#include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 #include "Verification/Sifa/Fluid/IFluid.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Storage/MapBasedStorage.h"

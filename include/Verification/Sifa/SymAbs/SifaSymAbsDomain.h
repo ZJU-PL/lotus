@@ -14,7 +14,7 @@
 #pragma once
 
 #include "Verification/Sifa/Cfg/Transition.h"
-#include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"

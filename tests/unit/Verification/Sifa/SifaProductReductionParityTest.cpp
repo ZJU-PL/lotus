@@ -1,6 +1,6 @@
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/OctagonDomain.h"
-#include "Verification/Sifa/Domain/ProductDomain.h"
+#include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Core/ProductDomain.h"
 #include "gtest/gtest.h"
 
 using namespace llvm;
@@ -405,5 +405,136 @@ TEST(SifaProductReductionParity, BudgetExhaustionIsExplicitAndResumable) {
   EXPECT_EQ(completed.state, product.reduceWithStatus(state).state);
   EXPECT_EQ(product.reduceWithStatus(product.bottom(), 0).status,
             Product::ReductionStatus::Bottom);
+}
+
+TEST(SifaProductReductionParity, OctagonEqualityAndDifferencePropagateCongruences) {
+  LLVMContext context;
+  auto module = parseModuleChecked(
+      context, "define void @f(i32 %x, i32 %y, i32 %z) { ret void }",
+      "ProductOctagonRelations");
+  auto *function = module->getFunction("f");
+  auto *x = function->getArg(0), *y = function->getArg(1), *z = function->getArg(2);
+  OctagonDomain numeric;
+  CongruenceDomain modular;
+  using Product = ReducedNumericCongruenceDomain<OctagonDomain>;
+  Product product(numeric, modular);
+
+  // 1) Equality x - y == 4 with y == 1 (mod 8) => x == 5 (mod 8), and
+  //    sum equality y + z == 10 => z == 1 (mod 8) without either being constant.
+  auto state = product.top();
+  LinearExpression diffEq;
+  diffEq.terms[x] = 1;
+  diffEq.terms[y] = -1;
+  diffEq.constant = -4;
+  LinearExpression sumEq;
+  sumEq.terms[y] = 1;
+  sumEq.terms[z] = 1;
+  sumEq.constant = -10;
+  numeric.addConstraints(
+      state.first,
+      {{diffEq, LinearRelation::Equal}, {sumEq, LinearRelation::Equal}});
+  numeric.refineInterval(state.first, y, {0, 100, false});
+  state.second.set(y, Congruence::create(8, 1));
+  auto reduced = product.reduceWithStatus(state);
+  ASSERT_EQ(reduced.status, Product::ReductionStatus::FixedPoint);
+  EXPECT_EQ(modular.queryCongruence(reduced.state.second, x),
+            Congruence::create(8, 5));
+  EXPECT_EQ(modular.queryCongruence(reduced.state.second, z),
+            Congruence::create(8, 1));
+
+  // 2) Congruence -> Octagon difference refinement:
+  //    0 <= x - y <= 5, x == 0 (mod 4), y == 2 (mod 4) => x - y == 2.
+  auto diffState = product.top();
+  OctagonMatrix m(2);
+  m.set(2, 0, 5); // x - y <= 5
+  m.set(0, 2, 0); // y - x <= 0 => x - y >= 0
+  m.strongClosureInPlace();
+  diffState.first = OctagonState({{x, 0}, {y, 1}}, m, false, true);
+  diffState.second.set(x, Congruence::create(4, 0));
+  diffState.second.set(y, Congruence::create(4, 2));
+  auto diffReduced = product.reduceWithStatus(diffState);
+  ASSERT_EQ(diffReduced.status, Product::ReductionStatus::FixedPoint);
+  const auto &closed = diffReduced.state.first.closedMatrix();
+  const std::size_t ix = diffReduced.state.first.varToIndex().at(x);
+  const std::size_t iy = diffReduced.state.first.varToIndex().at(y);
+  EXPECT_EQ(closed.get(2 * iy, 2 * ix), 2);
+  EXPECT_EQ(closed.get(2 * ix, 2 * iy), -2);
+
+  // 3) Difference contradiction detected via congruences:
+  //    0 <= x - y <= 1 with x - y == 2 (mod 4) => Bottom.
+  OctagonMatrix mBot(2);
+  mBot.set(2, 0, 1);
+  mBot.set(0, 2, 0);
+  mBot.strongClosureInPlace();
+  diffState.first = OctagonState({{x, 0}, {y, 1}}, mBot, false, true);
+  auto botReduced = product.reduceWithStatus(diffState);
+  EXPECT_EQ(botReduced.status, Product::ReductionStatus::Bottom);
+  EXPECT_TRUE(product.isBottom(botReduced.state));
+}
+
+TEST(SifaProductReductionParity, GaugeCounterCongruencePropagatesAcrossDependents) {
+  LLVMContext context;
+  auto module = parseModuleChecked(
+      context, "define void @f(i32 %x, i32 %y) { ret void }",
+      "ProductGaugeCounterCong");
+  auto *function = module->getFunction("f");
+  auto *x = function->getArg(0), *y = function->getArg(1);
+  GaugeDomain numeric;
+  CongruenceDomain modular;
+  using Product = ReducedNumericCongruenceDomain<GaugeDomain>;
+  Product product(numeric, modular);
+
+  auto state = product.top();
+  state.first.setCounterBound(97, {1, 10, false});
+  state.first.set(x, exactGauge(97, 1, 0));
+  state.first.set(y, exactGauge(97, 2, 1));
+  state.second.set(x, Congruence::create(4, 0));
+  auto reduced = product.reduceWithStatus(state);
+  ASSERT_EQ(reduced.status, Product::ReductionStatus::FixedPoint);
+  EXPECT_EQ(reduced.state.first.getCounterBound(97), (Interval{4, 8, false}));
+  EXPECT_EQ(modular.queryCongruence(reduced.state.second, y),
+            Congruence::create(8, 1));
+  EXPECT_EQ(numeric.queryInterval(reduced.state.first, y),
+            (Interval{9, 17, false}));
+}
+
+TEST(SifaProductReductionParity, DependencySchedulingAvoidsUnrelatedRevisits) {
+  LLVMContext context;
+  std::string ir = "define void @f(";
+  for (unsigned i = 0; i < 32; ++i) {
+    if (i)
+      ir += ", ";
+    ir += "i32 %v" + std::to_string(i);
+  }
+  ir += ") { ret void }";
+  auto module = parseModuleChecked(context, ir, "ProductDependencySchedule");
+  auto *function = module->getFunction("f");
+  OctagonDomain numeric;
+  CongruenceDomain modular;
+  using Product = ReducedNumericCongruenceDomain<OctagonDomain>;
+  Product product(numeric, modular);
+
+  auto state = product.top();
+  // Pair (v0, v1) is coupled by v0 == v1; v2..v31 are independent unary vars.
+  OctagonMatrix m(32);
+  m.set(0, 2, 0);
+  m.set(2, 0, 0);
+  for (std::size_t i = 0; i < 32; ++i) {
+    m.set(2 * i, 2 * i + 1, 0);
+    m.set(2 * i + 1, 2 * i, 200);
+  }
+  m.strongClosureInPlace();
+  std::unordered_map<const llvm::Value *, std::size_t> vmap;
+  for (unsigned i = 0; i < 32; ++i)
+    vmap[function->getArg(i)] = i;
+  state.first = OctagonState(std::move(vmap), std::move(m), false, true);
+  state.second.set(function->getArg(0), Congruence::constant(12));
+  auto reduced = product.reduceWithStatus(state);
+  ASSERT_EQ(reduced.status, Product::ReductionStatus::FixedPoint);
+  EXPECT_EQ(modular.queryCongruence(reduced.state.second, function->getArg(1)),
+            Congruence::constant(12));
+  // With component-scoped scheduling, refining (v0, v1) should NOT re-enqueue
+  // all 30 unrelated variables.
+  EXPECT_LT(reduced.steps, 48u);
 }
 } // namespace

@@ -1,5 +1,5 @@
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/GaugeDomain.h"
+#include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
 #include "gtest/gtest.h"
 
 using namespace llvm;
@@ -218,5 +218,140 @@ TEST(SifaGaugeLatticeParity, MemoryJoinUpperBoundsUseCoefficientDomination) {
   EXPECT_TRUE(GaugeRegionOps::leq(GaugeValue::point(0), enclosure));
   EXPECT_TRUE(GaugeRegionOps::leq(GaugeValue::bottom(), enclosure));
   EXPECT_TRUE(GaugeRegionOps::leq(enclosure, GaugeValue::top()));
+}
+
+TEST(SifaGaugeLatticeParity, CounterAlignmentPreservesRelationsAcrossJoinWidenAndLeq) {
+  LLVMContext context;
+  auto module = parseModuleChecked(
+      context, "define void @f(i32 %x, i32 %y) { ret void }",
+      "GaugeCounterAlignment");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0), *y = f->getArg(1);
+  GaugeDomain domain;
+
+  // Different counter IDs representing the same loop induction progression.
+  auto a = domain.top(), b = domain.top();
+  a.setCounterBound(101, {0, 5, false});
+  a.set(x, gauge(101, 1, 0));
+  a.set(y, gauge(101, 4, 0));
+  b.setCounterBound(202, {2, 8, false});
+  b.set(x, gauge(202, 1, 0));
+  b.set(y, gauge(202, 4, 0));
+
+  auto joined = domain.join(a, b);
+  EXPECT_EQ(joined.get(x), gauge(101, 1, 0));
+  EXPECT_EQ(joined.get(y), gauge(101, 4, 0));
+  EXPECT_EQ(joined.getCounterBound(101), (Interval{0, 8, false}));
+  EXPECT_TRUE(domain.leq(a, joined));
+  EXPECT_TRUE(domain.leq(b, joined));
+
+  // Phase-shifted counter: c3 = c1 - 2 (x = c3 + 2, y = 4*c3 + 8, c3 in [0, 5]).
+  auto shifted = domain.top();
+  shifted.setCounterBound(303, {0, 5, false});
+  shifted.set(x, gauge(303, 1, 2));
+  shifted.set(y, gauge(303, 4, 8));
+  auto joinedShifted = domain.join(a, shifted);
+  EXPECT_EQ(joinedShifted.get(x), gauge(101, 1, 0));
+  EXPECT_EQ(joinedShifted.get(y), gauge(101, 4, 0));
+  EXPECT_EQ(joinedShifted.getCounterBound(101), (Interval{0, 7, false}));
+  EXPECT_TRUE(domain.leq(shifted, joinedShifted));
+
+  // Widen aligns c2 -> c1 and preserves exact y = 4*x instead of interval fallback.
+  auto widened = domain.widen(a, b);
+  EXPECT_EQ(widened.get(x), gauge(101, 1, 0));
+  EXPECT_EQ(widened.get(y), gauge(101, 4, 0));
+  EXPECT_EQ(widened.getCounterBound(101), (Interval{0, std::nullopt, false}));
+  EXPECT_TRUE(domain.leq(a, widened));
+  EXPECT_TRUE(domain.leq(b, widened));
+}
+
+TEST(SifaGaugeLatticeParity, NarrowPreservesAlignedRelationsFromNext) {
+  LLVMContext context;
+  auto module = parseModuleChecked(
+      context, "define void @f(i32 %x, i32 %y, i32 %w) { ret void }",
+      "GaugeAlignedNarrow");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0), *y = f->getArg(1), *w = f->getArg(2);
+  GaugeDomain domain;
+  const RegionKey cell{91, 0, 4, false};
+
+  auto previous = domain.top(), next = domain.top();
+  previous.setCounterBound(111, {0, std::nullopt, false});
+  previous.set(x, gauge(111, 2, 1));
+
+  next.setCounterBound(222, {2, 4, false});
+  next.set(x, gauge(222, 2, 1));
+  next.set(w, gauge(222, 5, 3));
+  next.regionMemory().strongUpdate(cell, gauge(222, 4, 0));
+
+  auto narrowed = domain.narrow(previous, next);
+  ASSERT_FALSE(narrowed.isBottom());
+  EXPECT_EQ(narrowed.getCounterBound(111), (Interval{2, 4, false}));
+  EXPECT_EQ(narrowed.get(w), gauge(111, 5, 3));
+  EXPECT_EQ(narrowed.regionMemory().lookup(cell), gauge(111, 4, 0));
+  EXPECT_TRUE(domain.leq(narrowed, previous));
+
+  // Incompatible shifts on two shared exact equalities yield bottom.
+  auto cPrev = domain.top(), cNext = domain.top();
+  cPrev.setCounterBound(111, {0, 10, false});
+  cPrev.set(x, gauge(111, 1, 0));
+  cPrev.set(y, gauge(111, 1, 0));
+  cNext.setCounterBound(222, {0, 10, false});
+  cNext.set(x, gauge(222, 1, 0));
+  cNext.set(y, gauge(222, 1, 1));
+  EXPECT_TRUE(domain.narrow(cPrev, cNext).isBottom());
+}
+
+TEST(SifaGaugeLatticeParity, SymbolicMemoryWideningPreservesStableRelationsAndConverges) {
+  GaugeDomain domain;
+  const RegionKey cellA{101, 0, 4, false};
+  const RegionKey cellB{102, 0, 4, false};
+  const RegionKey cellC{103, 0, 4, false};
+
+  // 1) Uniform constant step in memory interpolates into a loop counter.
+  auto p0 = domain.top(), n0 = domain.top();
+  p0.regionMemory().strongUpdate(cellA, GaugeValue::point(0));
+  n0.regionMemory().strongUpdate(cellA, GaugeValue::point(4));
+  auto w0 = domain.widen(p0, n0);
+  const auto interpCell = w0.regionMemory().lookup(cellA);
+  EXPECT_FALSE(interpCell.isTop());
+  ASSERT_EQ(interpCell.lb.coeffs.size(), 1u);
+  EXPECT_EQ(interpCell.lb.coeffs.begin()->second, 4);
+  EXPECT_EQ(interpCell.ub.coeffs.begin()->second, 4);
+
+  // 2) Asymmetric affine growth keeps stable lower bound instead of Top.
+  auto p1 = domain.top(), n1 = domain.top();
+  p1.setCounterBound(55, {0, 10, false});
+  n1.setCounterBound(55, {0, 10, false});
+  p1.regionMemory().strongUpdate(cellB, gauge(55, 2, 1));
+  auto grown = gauge(55, 2, 1);
+  grown.ub.constant = 5;
+  n1.regionMemory().strongUpdate(cellB, grown);
+  auto w1 = domain.widen(p1, n1);
+  const auto mem1 = w1.regionMemory().lookup(cellB);
+  EXPECT_TRUE(mem1.lb.finite);
+  EXPECT_EQ(mem1.lb.constant, 1);
+  EXPECT_EQ(mem1.lb.coeffs, (std::map<uintptr_t, int64_t>{{55, 2}}));
+  EXPECT_FALSE(mem1.ub.finite);
+  EXPECT_TRUE(domain.leq(p1, w1));
+  EXPECT_TRUE(domain.leq(n1, w1));
+
+  // 3) Multi-counter coefficient shrinkage preserves stable terms and converges.
+  auto prevVal = gauge(55, 2, 0);
+  prevVal.lb.coeffs[66] = prevVal.ub.coeffs[66] = 3;
+  auto nextVal = gauge(55, 2, 0);
+  nextVal.lb.coeffs[66] = 1;
+  nextVal.ub.coeffs[66] = 2;
+  auto w2 = GaugeRegionOps::widen(prevVal, nextVal);
+  EXPECT_TRUE(w2.lb.finite);
+  EXPECT_EQ(w2.lb.coeffs, (std::map<uintptr_t, int64_t>{{55, 2}}));
+  EXPECT_TRUE(w2.ub.finite);
+  EXPECT_EQ(w2.ub.coeffs, (std::map<uintptr_t, int64_t>{{55, 2}, {66, 3}}));
+  EXPECT_TRUE(GaugeRegionOps::leq(prevVal, w2));
+  EXPECT_TRUE(GaugeRegionOps::leq(nextVal, w2));
+  // Fixed point reached on next widening step.
+  auto w3 = GaugeRegionOps::widen(w2, nextVal);
+  EXPECT_EQ(w3, w2);
+  (void)cellC;
 }
 } // namespace

@@ -1,12 +1,12 @@
 #include "llvm/IR/Instructions.h"
 
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/CongruenceDomain.h"
-#include "Verification/Sifa/Domain/GaugeDomain.h"
-#include "Verification/Sifa/Domain/MachineInteger.h"
-#include "Verification/Sifa/Domain/NumericDomain.h"
-#include "Verification/Sifa/Domain/OctagonDomain.h"
-#include "Verification/Sifa/Domain/ProductDomain.h"
+#include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
+#include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
+#include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
+#include "Verification/Sifa/Domain/Numeric/NumericDomain.h"
+#include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Core/ProductDomain.h"
 #include "gtest/gtest.h"
 
 using namespace lotus::sifa;

@@ -1,6 +1,6 @@
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/ExplicitValueDomain.h"
-#include "Verification/Sifa/Domain/NonZeroDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/NonZeroDomain.h"
 #include "gtest/gtest.h"
 
 using namespace llvm;

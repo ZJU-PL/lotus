@@ -14,7 +14,7 @@
 #pragma once
 
 #include "Verification/Sifa/Caches/StarDagCache.h"
-#include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 #include "Verification/Sifa/Fluid/IFluid.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/RegexDag/FullOverlay.h"

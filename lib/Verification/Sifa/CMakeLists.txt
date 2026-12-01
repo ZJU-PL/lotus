@@ -28,12 +28,20 @@ set(SIFA_SOURCES
   Caches/TopsortCache.cpp
   # Cfg
   Cfg/Transition.cpp
-  # Domain (instruction-level block transfer)
-  Domain/CongruenceDomain.cpp
-  Domain/GaugeDomain.cpp
-  Domain/IntervalDomain.cpp
-  Domain/OctagonDomain.cpp
-  Domain/WrappedIntervalDomain.cpp
+  # Domain (Core / Primitives / Numeric / Symbolic)
+  Domain/Core/ProductDomain.cpp
+  Domain/Primitives/IntervalValue.cpp
+  Domain/Primitives/OctagonMatrix.cpp
+  Domain/Primitives/PointerAbstractValue.cpp
+  Domain/Numeric/CongruenceDomain.cpp
+  Domain/Numeric/GaugeDomain.cpp
+  Domain/Numeric/IntervalDomain.cpp
+  Domain/Numeric/OctagonDomain.cpp
+  Domain/Numeric/OctagonState.cpp
+  Domain/Numeric/WrappedIntervalDomain.cpp
+  Domain/Symbolic/EqDomain.cpp
+  Domain/Symbolic/ExplicitValueDomain.cpp
+  Domain/Symbolic/NonZeroDomain.cpp
   # Fluid (explicit instantiations)
   Fluid/Instances.cpp
   # Interpreter (explicit instantiations + WTO engine)

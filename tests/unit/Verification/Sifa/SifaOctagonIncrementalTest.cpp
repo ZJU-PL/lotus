@@ -1,9 +1,9 @@
 #include "llvm/IR/Instructions.h"
 
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/LinearConstraints.h"
-#include "Verification/Sifa/Domain/OctagonDomain.h"
-#include "Verification/Sifa/Domain/OctagonMatrix.h"
+#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
+#include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Primitives/OctagonMatrix.h"
 #include "gtest/gtest.h"
 
 #include <array>
@@ -224,8 +224,9 @@ TEST(SifaOctagonIncremental, HeadroomBoundaryUsesCertifiedFastPath) {
 }
 
 TEST(SifaOctagonIncremental,
-     OverflowFallbackRetainsFullClosureEvaluationOrder) {
+     OverflowFallbackUsesWideArithmeticForCancellationAndNegativeCycles) {
   constexpr int64_t maximum = std::numeric_limits<int64_t>::max();
+  constexpr int64_t minimum = std::numeric_limits<int64_t>::min();
   OctagonMatrix actual(4);
   actual.strongClosureInPlace();
   OctagonMatrix expected = actual;
@@ -234,12 +235,49 @@ TEST(SifaOctagonIncremental,
   EXPECT_EQ(addAndCompare(actual, expected, 2, 4, 1), Update::FullClosure);
   EXPECT_EQ(addAndCompare(actual, expected, 4, 6, -maximum),
             Update::FullClosure);
-  // The path MAX + 1 - MAX has a representable total, but the first Floyd
-  // pass skips its overflowing prefix. Preserve that established policy,
-  // including running another full pass for an otherwise redundant update.
-  EXPECT_FALSE(actual.get(0, 6).has_value());
-  EXPECT_EQ(addAndCompare(actual, expected, 0, 0, 0), Update::FullClosure);
+  // Wide __int128 temporary closure captures MAX + 1 - MAX = 1 in a single pass.
   EXPECT_EQ(actual.get(0, 6), 1);
+  EXPECT_EQ(actual.get(7, 1), 1);
+  // Closing a negative cycle hidden behind positive overflow detects bottom.
+  EXPECT_EQ(addAndCompare(actual, expected, 6, 0, -2), Update::FullClosure);
+  EXPECT_TRUE(actual.hasNegativeSelfLoop());
+
+  // Negative overflow cancellation: MIN + (-1) + MAX = -2.
+  OctagonMatrix negCancel(4);
+  negCancel.set(0, 2, minimum);
+  negCancel.set(2, 4, -1);
+  negCancel.set(4, 6, maximum);
+  negCancel.strongClosureInPlace();
+  EXPECT_FALSE(negCancel.hasNegativeSelfLoop());
+  EXPECT_EQ(negCancel.get(0, 6), -2);
+
+  // Single-variable negative overflow contradiction: MIN + (-1) < 0.
+  OctagonMatrix unaryNegOverflow(1);
+  unaryNegOverflow.set(0, 1, minimum);
+  unaryNegOverflow.set(1, 0, -1);
+  unaryNegOverflow.strongClosureInPlace();
+  EXPECT_TRUE(unaryNegOverflow.hasNegativeSelfLoop());
+}
+
+TEST(SifaOctagonIncremental, SparseStorageScalesSubQuadratically) {
+  constexpr std::size_t nVars = 256;
+  OctagonMatrix matrix(nVars);
+  for (std::size_t v = 0; v < nVars; ++v) {
+    matrix.set(2 * v, 2 * v + 1, 0);
+    matrix.set(2 * v + 1, 2 * v, 200);
+  }
+  for (std::size_t v = 0; v < 64; v += 2) {
+    matrix.set(2 * v, 2 * (v + 1), 5);
+    matrix.set(2 * (v + 1), 2 * v, 5);
+  }
+  matrix.strongClosureInPlace();
+  EXPECT_FALSE(matrix.hasNegativeSelfLoop());
+  EXPECT_EQ(matrix.get(2 * 200 + 1, 2 * 250), 200);
+  const std::size_t denseBytes =
+      (2 * nVars) * (2 * nVars) * (sizeof(int64_t) + 1);
+  EXPECT_LT(matrix.estimatedMemoryBytes() * 10, denseBytes);
+  EXPECT_EQ(matrix.tightenAndClose(0, 2, 3), Update::Incremental);
+  EXPECT_EQ(matrix.get(0, 2), 3);
 }
 
 llvm::Instruction *findInstruction(llvm::Function *function,

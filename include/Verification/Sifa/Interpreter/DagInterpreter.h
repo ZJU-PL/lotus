@@ -10,7 +10,7 @@
 
 #include "Verification/Sifa/Caches/TopsortCache.h"
 #include "Verification/Sifa/Cfg/Transition.h"
-#include "Verification/Sifa/Domain/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/AbstractDomain.h"
 #include "Verification/Sifa/Fluid/IFluid.h"
 #include "Verification/Sifa/Interpreter/IEnterCallRegistrar.h"
 #include "Verification/Sifa/Interpreter/NoOpEnterCallRegistrar.h"

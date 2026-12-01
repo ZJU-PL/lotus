@@ -1,4 +1,4 @@
-#include "Verification/Sifa/Domain/IntervalValue.h"
+#include "Verification/Sifa/Domain/Primitives/IntervalValue.h"
 #include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 #include "gtest/gtest.h"
 
