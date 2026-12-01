@@ -174,6 +174,61 @@ public:
   Interval query(const State &state, const llvm::Value *v) const {
     return Domain::queryInterval(state, v);
   }
+  Interval querySigned(const State &state, const llvm::Value *v) const {
+    return query(state, v);
+  }
+  Interval queryUnsigned(const State &state, const llvm::Value *v) const {
+    if (!v || !v->getType()->isIntegerTy())
+      return Interval::top();
+    return machine_integer::toUnsignedInterval(
+        query(state, v), v->getType()->getIntegerBitWidth());
+  }
+  /// Project an affine expression through the domain's interval view.
+  /// Machine-width wrapping is handled by the same evaluator used by
+  /// assignment and backward assignment.
+  Interval query(const State &state, const LinearExpression &expression) const {
+    const auto bounds = evaluateLinearBounds(
+        expression,
+        [&](const llvm::Value *v) { return query(state, v); }, true);
+    unsigned width = 64;
+    for (const auto &term : expression.terms)
+      if (term.first && term.first->getType()->isIntegerTy())
+        width = std::max(width,
+                         term.first->getType()->getIntegerBitWidth());
+    return bounds.wrapped(width);
+  }
+  bool isBottom(const State &state) const { return domain_.isBottom(state); }
+  bool leq(const State &lhs, const State &rhs) const {
+    return domain_.leq(lhs, rhs);
+  }
+  bool equal(const State &lhs, const State &rhs) const {
+    return domain_.equal(lhs, rhs);
+  }
+  State join(const State &lhs, const State &rhs) const {
+    return domain_.join(lhs, rhs);
+  }
+  State widen(const State &lhs, const State &rhs) const {
+    return domain_.widen(lhs, rhs);
+  }
+  State widenWithThresholds(const State &lhs, const State &rhs,
+                            const std::vector<int64_t> &thresholds) const {
+    return domain_.widenWithThresholds(lhs, rhs, thresholds);
+  }
+  State narrow(const State &lhs, const State &rhs) const {
+    return domain_.narrow(lhs, rhs);
+  }
+  State meet(const State &lhs, const State &rhs) const {
+    return domain_.meet(lhs, rhs);
+  }
+  bool supportsMeet() const { return domain_.supportsMeet(); }
+  bool supportsNarrowing() const { return domain_.supportsNarrowing(); }
+  State assume(State state, const llvm::Value *condition,
+               bool truthy = true) const {
+    return domain_.assumeCondition(state, condition, truthy);
+  }
+  State post(const Transition &transition, const State &state) const {
+    return domain_.post(transition, state);
+  }
   State refine(State state, const llvm::Value *v, const Interval &value) const {
     requireInteger(v);
     Domain::refineInterval(state, v, value);
@@ -590,6 +645,10 @@ public:
       }
     }
     return result;
+  }
+  std::vector<LinearConstraint>
+  toLinearConstraintSystem(const State &state) const {
+    return toConstraints(state);
   }
 };
 } // namespace sifa

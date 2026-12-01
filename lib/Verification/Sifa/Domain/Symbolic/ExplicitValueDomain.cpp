@@ -6,6 +6,8 @@
 
 #include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 
+#include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
+
 namespace lotus {
 namespace sifa {
 
@@ -572,6 +574,21 @@ std::optional<int64_t> ExplicitValueDomain::queryConstant(const State &state,
   return ev.value;
 }
 
+std::optional<uint64_t>
+ExplicitValueDomain::queryUnsignedConstant(const State &state,
+                                           const llvm::Value *v) {
+  auto value = queryConstant(state, v);
+  if (!value)
+    return std::nullopt;
+  if (!v || !v->getType()->isIntegerTy() ||
+      v->getType()->getIntegerBitWidth() > 64)
+    return static_cast<uint64_t>(*value);
+  const unsigned width = v->getType()->getIntegerBitWidth();
+  if (width == 64)
+    return static_cast<uint64_t>(*value);
+  return static_cast<uint64_t>(*value) & ((uint64_t{1} << width) - 1);
+}
+
 bool ExplicitValueDomain::isFunctionLocalValue(const llvm::Function *F,
                                    const llvm::Value *V) {
   if (!F || !V)
@@ -865,6 +882,20 @@ ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &
                           : 64;
   if (bw == 0 || bw > 64)
     return ExplicitValue::top();
+
+  // Use LLVM's ConstantRange arithmetic for exact constants.  This preserves
+  // machine-width wrapping and the signed/unsigned distinction, including
+  // shifts, instead of relying on host int64_t overflow behavior.
+  if (auto scalar = machine_integer::transfer(
+          I, [&](const llvm::Value *v) {
+            const ExplicitValue value = getConst(state, v);
+            return value.isTop() ? Interval::top()
+                                 : Interval::point(*value.value);
+          })) {
+    if (scalar->isPoint())
+      return ExplicitValue::constant(*scalar->lo);
+  }
+
   switch (I.getOpcode()) {
   case llvm::Instruction::Add: {
     auto L = getConst(state, I.getOperand(0));
@@ -988,8 +1019,13 @@ ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &
   case llvm::Instruction::And: {
     auto L = getConst(state, I.getOperand(0));
     auto R = getConst(state, I.getOperand(1));
+    const int64_t allOnes = bw == 1 ? 1 : -1;
     if ((!L.isTop() && *L.value == 0) || (!R.isTop() && *R.value == 0))
       return ExplicitValue::constant(0);
+    if (!L.isTop() && *L.value == allOnes)
+      return R;
+    if (!R.isTop() && *R.value == allOnes)
+      return L;
     if (!L.isTop() && !R.isTop())
       return ExplicitValue::constant(
           normalizeForBitWidth(*L.value & *R.value, bw));
@@ -998,6 +1034,15 @@ ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &
   case llvm::Instruction::Or: {
     auto L = getConst(state, I.getOperand(0));
     auto R = getConst(state, I.getOperand(1));
+    const int64_t allOnes = bw == 1 ? 1 : -1;
+    if (!L.isTop() && *L.value == allOnes)
+      return ExplicitValue::constant(allOnes);
+    if (!R.isTop() && *R.value == allOnes)
+      return ExplicitValue::constant(allOnes);
+    if (!L.isTop() && *L.value == 0)
+      return R;
+    if (!R.isTop() && *R.value == 0)
+      return L;
     if (!L.isTop() && !R.isTop())
       return ExplicitValue::constant(
           normalizeForBitWidth(*L.value | *R.value, bw));
@@ -1008,11 +1053,28 @@ ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &
       return ExplicitValue::constant(0);
     auto L = getConst(state, I.getOperand(0));
     auto R = getConst(state, I.getOperand(1));
+    if (!L.isTop() && *L.value == 0)
+      return R;
+    if (!R.isTop() && *R.value == 0)
+      return L;
     if (!L.isTop() && !R.isTop())
       return ExplicitValue::constant(
           normalizeForBitWidth(*L.value ^ *R.value, bw));
     return ExplicitValue::top();
   }
+  case llvm::Instruction::Shl:
+  case llvm::Instruction::LShr:
+  case llvm::Instruction::AShr: {
+    // The exact-constant path above handles constant operands. Preserve the
+    // common zero-shift identity when only the shift amount is known.
+    const ExplicitValue amount = getConst(state, I.getOperand(1));
+    if (!amount.isTop() && *amount.value == 0)
+      return getConst(state, I.getOperand(0));
+    return ExplicitValue::top();
+  }
+  case llvm::Instruction::Freeze:
+    // Freeze preserves a defined operand value; it only removes poison.
+    return getConst(state, I.getOperand(0));
   case llvm::Instruction::ICmp: {
     const auto *Cmp = llvm::cast<llvm::ICmpInst>(&I);
     if (bw != 1)
@@ -1064,6 +1126,8 @@ ExplicitValue ExplicitValueDomain::transferInstruction(const llvm::Instruction &
   }
   case llvm::Instruction::PHI: {
     auto *Phi = llvm::cast<llvm::PHINode>(&I);
+    if (Phi->getNumIncomingValues() == 0)
+      return ExplicitValue::top();
     ExplicitValue acc = getConst(state, Phi->getIncomingValue(0));
     for (unsigned i = 1, e = Phi->getNumIncomingValues(); i < e; ++i)
       acc = acc.join(getConst(state, Phi->getIncomingValue(i)));

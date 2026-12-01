@@ -7,6 +7,8 @@
 #include "Verification/Sifa/Domain/Numeric/NumericDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Core/ProductDomain.h"
+#include "Verification/Sifa/Domain/Primitives/TermToInterval.h"
+#include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 #include "gtest/gtest.h"
 
 using namespace lotus::sifa;
@@ -52,6 +54,50 @@ TEST(SifaDomain, MachineIntegerRegressions) {
     EXPECT_EQ(wd.queryInterval(ws, &inst), Interval::point(expected[n]));
     ++n;
   }
+}
+
+TEST(SifaDomain, ExplicitValuesUseMachineWidthForWrappingAndShifts) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f() {
+      %wrapped = add i64 9223372036854775807, 1
+      %shifted = shl i8 3, 2
+      %logical = lshr i8 -1, 1
+      ret void
+    })IR",
+                                   "ExplicitMachineArithmetic");
+  auto *bb = &module->getFunction("f")->getEntryBlock();
+  Transition t;
+  t.source = bb;
+  t.stopBefore = bb->getTerminator();
+  ExplicitValueDomain domain;
+  auto state = domain.post(t, domain.top());
+  EXPECT_EQ(ExplicitValueDomain::queryConstant(
+                state, &*std::next(bb->begin(), 0)),
+            std::optional<int64_t>(std::numeric_limits<int64_t>::min()));
+  EXPECT_EQ(ExplicitValueDomain::queryConstant(
+                state, &*std::next(bb->begin(), 1)),
+            std::optional<int64_t>(12));
+  EXPECT_EQ(ExplicitValueDomain::queryConstant(
+                state, &*std::next(bb->begin(), 2)),
+            std::optional<int64_t>(127));
+}
+
+TEST(SifaDomain, GaugeExposesRepresentableMeet) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, "define void @f(i32 %x) { ret void }",
+                                   "GaugeMeet");
+  auto *x = module->getFunction("f")->getArg(0);
+  GaugeDomain domain;
+  EXPECT_TRUE(domain.supportsMeet());
+  auto a = domain.top();
+  auto b = domain.top();
+  a.set(x, GaugeValue::fromInterval({0, 10, false}));
+  b.set(x, GaugeValue::fromInterval({5, 15, false}));
+  auto m = domain.meet(a, b);
+  EXPECT_TRUE(domain.leq(m, a));
+  EXPECT_TRUE(domain.leq(m, b));
+  EXPECT_EQ(domain.queryInterval(m, x), (Interval{5, 10, false}));
 }
 
 TEST(SifaDomain, CongruenceLatticeAndLargeCRT) {
@@ -298,6 +344,14 @@ TEST(SifaDomain, NumericalAPIProjectionRenamingAndBackwardAssignment) {
   auto state = domain.top();
   state.set(x, {0, 10, false});
   state.set(y, Interval::point(7));
+  LinearExpression projected;
+  projected.terms[x] = 1;
+  projected.terms[y] = 1;
+  EXPECT_EQ(api.query(state, projected), (Interval{7, 17, false}));
+  state.set(x, {-2, -1, false});
+  EXPECT_EQ(api.queryUnsigned(state, x),
+            (Interval{4294967294LL, 4294967295LL, false}));
+  state.set(x, {0, 10, false});
   auto renamed = api.rename(state, {{x, y}, {y, x}});
   EXPECT_EQ(api.query(renamed, x), Interval::point(7));
   EXPECT_EQ(api.query(renamed, y), (Interval{0, 10, false}));
@@ -344,6 +398,28 @@ TEST(SifaDomain, NumericalAPIProjectionRenamingAndBackwardAssignment) {
   EXPECT_THROW(api.rename(state, {{x, z}, {y, z}}), std::invalid_argument);
 }
 
+TEST(SifaDomain, TermToIntervalCoversMachineArithmeticAndCasts) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i8 %x) {
+      %mul = mul i8 %x, 3
+      %shift = shl i8 %mul, 1
+      %wide = zext i8 %shift to i32
+      ret void
+    })IR",
+                                   "TermIntervalArithmetic");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0);
+  std::unordered_map<const llvm::Value *, Interval> values;
+  values[x] = Interval{1, 2, false};
+  auto &mul = *std::next(f->getEntryBlock().begin(), 0);
+  auto &shift = *std::next(f->getEntryBlock().begin(), 1);
+  auto &wide = *std::next(f->getEntryBlock().begin(), 2);
+  EXPECT_EQ(TermToInterval::evaluate(&mul, values), (Interval{3, 6, false}));
+  EXPECT_EQ(TermToInterval::evaluate(&shift, values), (Interval{6, 12, false}));
+  EXPECT_EQ(TermToInterval::evaluate(&wide, values), (Interval{6, 12, false}));
+}
+
 TEST(SifaDomain, GaugeCounterLifecycleAndSymbolicMemory) {
   LLVMContext ctx;
   auto module = parseModuleChecked(ctx, "define void @f(i32 %x) { ret void }",
@@ -367,6 +443,13 @@ TEST(SifaDomain, GaugeCounterLifecycleAndSymbolicMemory) {
   EXPECT_EQ(domain.queryInterval(state, x), Interval::point(11));
   EXPECT_TRUE(state.get(x).lb.coeffs.empty());
   EXPECT_TRUE(state.regionMemory().lookup(key).lb.coeffs.empty());
+  GaugeValue divisible = GaugeValue::point(4);
+  divisible.lb.coeffs[1] = 2;
+  divisible.ub.coeffs[1] = 2;
+  auto divided = divisible.divideExact(2);
+  ASSERT_TRUE(divided.has_value());
+  EXPECT_EQ(divided->toInterval({{1, Interval{0, 3, false}}}),
+            (Interval{2, 5, false}));
   state.setCounterBound(1, {0, 10, false});
   state.setCounterBound(2, {3, 4, false});
   value = GaugeValue::point(0);

@@ -377,6 +377,46 @@ GaugeValue GaugeValue::scale(int64_t k) const {
   return out;
 }
 
+std::optional<GaugeValue> GaugeValue::divideExact(int64_t k) const {
+  if (isBottom_ || k == 0)
+    return std::nullopt;
+  if (k < 0) {
+    if (k == std::numeric_limits<int64_t>::min())
+      return std::nullopt;
+    auto positive = scale(-1).divideExact(-k);
+    return positive;
+  }
+  auto divideBound = [k](const GaugeBound &bound)
+      -> std::optional<GaugeBound> {
+    if (!bound.finite)
+      return bound;
+    if (bound.constant % k != 0)
+      return std::nullopt;
+    GaugeBound result = bound;
+    result.constant /= k;
+    for (auto &term : result.coeffs) {
+      if (term.second % k != 0)
+        return std::nullopt;
+      term.second /= k;
+    }
+    for (auto it = result.coeffs.begin(); it != result.coeffs.end();) {
+      if (it->second == 0)
+        it = result.coeffs.erase(it);
+      else
+        ++it;
+    }
+    return result;
+  };
+  auto lower = divideBound(lb);
+  auto upper = divideBound(ub);
+  if (!lower || !upper)
+    return std::nullopt;
+  GaugeValue result;
+  result.lb = *lower;
+  result.ub = *upper;
+  return result;
+}
+
 GaugeValue GaugeValue::shiftCounter(uintptr_t cid, int64_t delta) const {
   if (isBottom_)
     return bottom();
@@ -1875,6 +1915,14 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
     } else if (I.getType()->isIntegerTy() &&
                I.getType()->getIntegerBitWidth() <= 64) {
       GaugeValue gv = GaugeValue::top();
+      auto gaugeConstant = [](const GaugeValue &value)
+          -> std::optional<int64_t> {
+        if (value.isBottom() || !value.lb.finite || !value.ub.finite ||
+            !value.lb.coeffs.empty() || !value.ub.coeffs.empty() ||
+            value.lb.constant != value.ub.constant)
+          return std::nullopt;
+        return value.lb.constant;
+      };
       if (I.getOpcode() == llvm::Instruction::Add) {
         gv = queryGauge(out, I.getOperand(0))
                  .add(queryGauge(out, I.getOperand(1)));
@@ -1887,9 +1935,15 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
           gv = queryGauge(out, I.getOperand(0))
                    .sub(queryGauge(out, I.getOperand(1)));
       } else if (I.getOpcode() == llvm::Instruction::Mul) {
-        if (auto k1 = constantIntValue(I.getOperand(1)))
+        auto k1 = constantIntValue(I.getOperand(1));
+        if (!k1)
+          k1 = gaugeConstant(queryGauge(out, I.getOperand(1)));
+        auto k0 = constantIntValue(I.getOperand(0));
+        if (!k0)
+          k0 = gaugeConstant(queryGauge(out, I.getOperand(0)));
+        if (k1)
           gv = queryGauge(out, I.getOperand(0)).scale(*k1);
-        else if (auto k0 = constantIntValue(I.getOperand(0)))
+        else if (k0)
           gv = queryGauge(out, I.getOperand(1)).scale(*k0);
         else {
           Interval a = queryGaugeInterval(out, I.getOperand(0));
@@ -1897,9 +1951,104 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
           gv = GaugeValue::fromInterval(a.multiply(b));
         }
       } else if (I.getOpcode() == llvm::Instruction::Shl) {
-        if (auto sh = constantIntValue(I.getOperand(1));
-            sh && *sh >= 0 && *sh < 63)
+        auto sh = constantIntValue(I.getOperand(1));
+        if (!sh)
+          sh = gaugeConstant(queryGauge(out, I.getOperand(1)));
+        if (sh && *sh >= 0 && *sh < 63)
           gv = queryGauge(out, I.getOperand(0)).scale(int64_t{1} << *sh);
+      } else if (I.getOpcode() == llvm::Instruction::SDiv ||
+                 I.getOpcode() == llvm::Instruction::UDiv) {
+        // Division by one is an exact affine identity for both signed and
+        // unsigned machine arithmetic. Other divisors use the
+        // ConstantRange fallback below.
+        auto divisor = constantIntValue(I.getOperand(1));
+        if (!divisor)
+          divisor = gaugeConstant(queryGauge(out, I.getOperand(1)));
+        if (divisor && *divisor == 1) {
+          gv = queryGauge(out, I.getOperand(0));
+        } else if (divisor && *divisor != 0) {
+          const GaugeValue operand = queryGauge(out, I.getOperand(0));
+          const Interval operandInterval =
+              queryGaugeInterval(out, I.getOperand(0));
+          const bool unsignedSafe =
+              I.getOpcode() != llvm::Instruction::UDiv ||
+              (operandInterval.lo && *operandInterval.lo >= 0);
+          const bool signedMinSafe =
+              I.getOpcode() != llvm::Instruction::SDiv ||
+              *divisor != -1 ||
+              (operandInterval.lo &&
+               *operandInterval.lo > std::numeric_limits<int64_t>::min()) ||
+              (operandInterval.hi &&
+               *operandInterval.hi < std::numeric_limits<int64_t>::min());
+          const bool unsignedDivisorRepresentable =
+              I.getOpcode() != llvm::Instruction::UDiv || *divisor > 0;
+          if (unsignedSafe && signedMinSafe && unsignedDivisorRepresentable) {
+            if (auto exact = operand.divideExact(*divisor))
+              gv = *exact;
+          }
+        }
+      } else if (I.getOpcode() == llvm::Instruction::SRem ||
+                 I.getOpcode() == llvm::Instruction::URem) {
+        auto divisor = constantIntValue(I.getOperand(1));
+        if (!divisor)
+          divisor = gaugeConstant(queryGauge(out, I.getOperand(1)));
+        if (divisor && *divisor == 1)
+          gv = GaugeValue::point(0);
+      } else if (I.getOpcode() == llvm::Instruction::LShr ||
+                 I.getOpcode() == llvm::Instruction::AShr) {
+        auto amount = constantIntValue(I.getOperand(1));
+        if (!amount)
+          amount = gaugeConstant(queryGauge(out, I.getOperand(1)));
+        if (amount && *amount == 0)
+          gv = queryGauge(out, I.getOperand(0));
+        else if (amount && *amount > 0 && *amount < 63) {
+          const int64_t divisor = int64_t{1} << *amount;
+          const GaugeValue operand = queryGauge(out, I.getOperand(0));
+          const Interval operandInterval =
+              queryGaugeInterval(out, I.getOperand(0));
+          if (I.getOpcode() == llvm::Instruction::AShr ||
+              (operandInterval.lo && *operandInterval.lo >= 0)) {
+            if (auto exact = operand.divideExact(divisor))
+              gv = *exact;
+          }
+        }
+      } else if (I.getOpcode() == llvm::Instruction::And ||
+                 I.getOpcode() == llvm::Instruction::Or ||
+                 I.getOpcode() == llvm::Instruction::Xor) {
+        const auto lhs = queryGauge(out, I.getOperand(0));
+        const auto rhs = queryGauge(out, I.getOperand(1));
+        auto lhsConstant = constantIntValue(I.getOperand(0));
+        if (!lhsConstant)
+          lhsConstant = gaugeConstant(lhs);
+        auto rhsConstant = constantIntValue(I.getOperand(1));
+        if (!rhsConstant)
+          rhsConstant = gaugeConstant(rhs);
+        const unsigned width = I.getType()->getIntegerBitWidth();
+        // Constants are kept in signed form by constantIntValue(); the
+        // all-ones bit pattern is therefore -1 except for i1, represented as
+        // the native boolean value 1.
+        const int64_t allOnes = width == 1 ? 1 : -1;
+        if (I.getOpcode() == llvm::Instruction::And) {
+          if ((lhsConstant && *lhsConstant == 0) ||
+              (rhsConstant && *rhsConstant == 0))
+            gv = GaugeValue::point(0);
+          else if (lhsConstant && *lhsConstant == allOnes)
+            gv = rhs;
+          else if (rhsConstant && *rhsConstant == allOnes)
+            gv = lhs;
+        } else if (I.getOpcode() == llvm::Instruction::Or) {
+          if (lhsConstant && *lhsConstant == 0)
+            gv = rhs;
+          else if (rhsConstant && *rhsConstant == 0)
+            gv = lhs;
+        } else if (I.getOpcode() == llvm::Instruction::Xor) {
+          if (I.getOperand(0) == I.getOperand(1))
+            gv = GaugeValue::point(0);
+          else if (lhsConstant && *lhsConstant == 0)
+            gv = rhs;
+          else if (rhsConstant && *rhsConstant == 0)
+            gv = lhs;
+        }
       } else if (const auto *SI = llvm::dyn_cast<llvm::SelectInst>(&I)) {
         Interval cond = queryGaugeInterval(out, SI->getCondition());
         GaugeValue tv = queryGauge(out, SI->getTrueValue());

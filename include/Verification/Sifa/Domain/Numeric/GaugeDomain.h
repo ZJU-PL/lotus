@@ -136,6 +136,9 @@ struct GaugeValue {
   GaugeValue add(const GaugeValue &rhs) const;
   GaugeValue sub(const GaugeValue &rhs) const;
   GaugeValue scale(int64_t k) const;
+  /// Exact affine division when every finite coefficient is divisible by k.
+  /// Returns nullopt when truncation would destroy the gauge form.
+  std::optional<GaugeValue> divideExact(int64_t k) const;
   GaugeValue shiftCounter(uintptr_t cid, int64_t delta) const;
   GaugeValue remapCounters(const GaugeCounterMap &mapping) const;
   GaugeValue widen(const GaugeValue &next,
@@ -330,6 +333,11 @@ public:
   State
   widenWithThresholds(const State &previous, const State &next,
                       const std::vector<int64_t> &thresholds) const override;
+  /// Strongest representable conjunction of two affine gauge states.
+  State meet(const State &previous, const State &next) const override {
+    return narrow(previous, next);
+  }
+  bool supportsMeet() const override { return true; }
   State narrow(const State &previous, const State &next) const override;
   bool supportsNarrowing() const override { return true; }
   bool prefersImmediateInterpolationWidening() const override { return true; }

@@ -225,6 +225,9 @@ public:
   /// Query the known constant value for \p v in \p state if available.
   static std::optional<int64_t> queryConstant(const State &state,
                                               const llvm::Value *v);
+  /// Return a known constant interpreted as an unsigned bit-pattern.
+  static std::optional<uint64_t>
+  queryUnsignedConstant(const State &state, const llvm::Value *v);
 
   /// Narrow \p in by assuming \p condition evaluates to \p truthy.
   State assumeCondition(const State &in, const llvm::Value *condition,

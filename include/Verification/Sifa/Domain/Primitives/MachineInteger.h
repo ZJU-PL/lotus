@@ -22,6 +22,36 @@ inline Interval range(unsigned bits) {
           llvm::APInt::getSignedMaxValue(bits).getSExtValue(), false};
 }
 
+/// Unsigned value range for an integer bit-width, represented in the native
+/// signed interval carrier.  Width 64 cannot represent the upper half in an
+/// int64_t endpoint, so it deliberately remains half-unbounded.
+inline Interval unsignedRange(unsigned bits) {
+  if (!bits || bits > 64)
+    return Interval::top();
+  if (bits == 1)
+    return {0, 1, false};
+  if (bits == 64)
+    return {0, std::nullopt, false};
+  return {0, static_cast<int64_t>((uint64_t{1} << bits) - 1), false};
+}
+
+/// Project a signed interval to the corresponding unsigned bit-pattern
+/// interval.  This is a hull projection when the signed interval crosses zero
+/// or when the unsigned endpoint is not representable by int64_t.
+inline Interval toUnsignedInterval(const Interval &value, unsigned bits) {
+  if (value.isBottom() || !bits || bits > 64)
+    return value.isBottom() ? Interval::bottom() : Interval::top();
+  if (bits == 1)
+    return value.intersect(unsignedRange(bits));
+  if (value.lo && *value.lo >= 0)
+    return value.intersect(unsignedRange(bits));
+  if (value.hi && *value.hi < 0 && bits < 64) {
+    const int64_t modulus = static_cast<int64_t>(uint64_t{1} << bits);
+    return {modulus + *value.lo, modulus + *value.hi, false};
+  }
+  return unsignedRange(bits);
+}
+
 inline llvm::ConstantRange toRange(const Interval &value, unsigned bits) {
   if (value.isBottom())
     return llvm::ConstantRange::getEmpty(bits);
