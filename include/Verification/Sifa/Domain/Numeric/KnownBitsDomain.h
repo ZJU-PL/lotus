@@ -12,6 +12,7 @@
 #pragma once
 
 #include "llvm/ADT/APInt.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/InstrTypes.h"
@@ -216,11 +217,11 @@ struct KnownBitsRegionOps {
   }
 };
 
-/// Functional state for KnownBitsDomain backed by PersistentMap (O(1) copy +
-/// pointer-identity short-circuiting) and sparse region memory.
+/// State for KnownBitsDomain backed by copy-on-write DenseMap (O(1) copy +
+/// in-place mutation) and sparse region memory.
 class KnownBitsState {
 public:
-  using ValueMap = PersistentMap<const llvm::Value *, KnownBitsValue>;
+  using ValueMap = llvm::DenseMap<const llvm::Value *, KnownBitsValue>;
   using RegionMap = RegionMemoryMap<KnownBitsValue, KnownBitsRegionOps>;
 
   KnownBitsState() = default;
@@ -230,7 +231,7 @@ public:
   void setBottom(bool b) {
     isBottom_ = b;
     if (isBottom_) {
-      values_ = ValueMap{};
+      values_.clear();
       regionMemory_.clear();
       zeroInitRegions_.clear();
     }
@@ -239,10 +240,11 @@ public:
   std::optional<KnownBitsValue> get(const llvm::Value *v) const {
     if (isBottom_ || !v)
       return std::nullopt;
-    const KnownBitsValue *found = values_.find(v);
-    if (!found)
+    const auto &m = values_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
-    return *found;
+    return it->second;
   }
 
   void set(const llvm::Value *v, KnownBitsValue kb) {
@@ -252,24 +254,58 @@ public:
       setBottom(true);
       return;
     }
-    if (kb.isTop())
-      values_ = values_.erase(v);
-    else
-      values_ = values_.set(v, std::move(kb));
+    if (kb.isTop()) {
+      const auto &m = values_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        values_.clear();
+        return;
+      }
+      values_.write().erase(v);
+    } else {
+      const auto &m = values_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == kb)
+        return;
+      values_.write()[v] = std::move(kb);
+    }
   }
 
-  const ValueMap &values() const { return values_; }
-  ValueMap &values() { return values_; }
+  const ValueMap &values() const { return values_.read(); }
+  ValueMap &values() { return values_.write(); }
+  bool sameValuesBacking(const KnownBitsState &o) const {
+    return values_.sameBacking(o.values_);
+  }
 
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
+  const RegionMap &regionMemoryRead() const { return regionMemory_.read(); }
 
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_.write(); }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return zeroInitRegions_.read();
+  }
+  const std::set<uint32_t> &zeroInitRegionsRead() const {
+    return zeroInitRegions_.read();
+  }
+
+  void eraseZeroInitRegion(uint32_t rid) {
+    const auto &z = zeroInitRegions_.read();
+    if (z.find(rid) == z.end())
+      return;
+    if (z.size() == 1) {
+      zeroInitRegions_.clear();
+      return;
+    }
+    zeroInitRegions_.write().erase(rid);
+  }
 
   void clearRegionMemory() {
-    regionMemory_.clear();
-    zeroInitRegions_.clear();
+    if (!regionMemory_.empty())
+      regionMemory_.clear();
+    if (!zeroInitRegions_.empty())
+      zeroInitRegions_.clear();
   }
 
   bool operator==(const KnownBitsState &o) const {
@@ -285,10 +321,55 @@ public:
   void print(llvm::raw_ostream &out) const;
 
 private:
+  friend class KnownBitsDomain;
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> kEmpty = std::make_shared<T>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() != 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+    std::shared_ptr<T> ptr_;
+  };
+
   bool isBottom_ = false;
-  ValueMap values_;
-  RegionMap regionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
+  CowStorage<ValueMap> values_;
+  CowStorage<RegionMap> regionMemory_;
+  CowStorage<std::set<uint32_t>> zeroInitRegions_;
 };
 
 /// Bit-level KnownBits (tnum) abstract domain for Sifa.
@@ -299,9 +380,9 @@ public:
 
   static std::vector<const llvm::Value *> trackedVariables(const State &state) {
     std::vector<const llvm::Value *> result;
-    state.values().forEach([&](const llvm::Value *v, const KnownBitsValue &) {
-      result.push_back(v);
-    });
+    result.reserve(state.values().size());
+    for (const auto &kv : state.values())
+      result.push_back(kv.first);
     return result;
   }
 

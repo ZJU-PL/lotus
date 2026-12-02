@@ -22,6 +22,7 @@
 #include "Verification/Sifa/HeapRegionOracle.h"
 
 #include <algorithm>
+#include <array>
 #include <limits>
 #include <set>
 
@@ -31,15 +32,25 @@ namespace {
 
 constexpr unsigned kMaxCongruenceBitWidth = 1024;
 
+const Integer &cachedPowerOfTwoSmall(unsigned bits) {
+  static const auto *const kTable = []() {
+    auto *arr = new std::array<Integer, 65>();
+    for (unsigned i = 0; i <= 64; ++i)
+      (*arr)[i] = Integer::powerOfTwo(i);
+    return arr;
+  }();
+  return (*kTable)[bits];
+}
+
 Integer integerFromAPIntUnsigned(const llvm::APInt &v) {
   if (v.getActiveBits() <= 64)
     return Integer::unsignedValue(v.getZExtValue());
   Integer result = 0;
   const uint64_t *words = v.getRawData();
   const unsigned numWords = v.getNumWords();
+  const Integer &two64 = cachedPowerOfTwoSmall(64);
   for (unsigned i = numWords; i > 0; --i) {
-    result = result * Integer::powerOfTwo(64) +
-             Integer::unsignedValue(words[i - 1]);
+    result = result * two64 + Integer::unsignedValue(words[i - 1]);
   }
   return result;
 }
@@ -55,6 +66,14 @@ Integer integerFromAPIntSigned(const llvm::APInt &v) {
 std::pair<Integer, Integer> signedRangeBounds(unsigned width) {
   if (width == 1)
     return {Integer(0), Integer(1)};
+  if (width < 64) {
+    const int64_t half = int64_t{1} << (width - 1);
+    return {Integer(-half), Integer(half - 1)};
+  }
+  if (width == 64) {
+    return {Integer(std::numeric_limits<int64_t>::min()),
+            Integer(std::numeric_limits<int64_t>::max())};
+  }
   const Integer half = Integer::powerOfTwo(width - 1);
   return {-half, half - 1};
 }
@@ -403,8 +422,11 @@ Congruence Congruence::logicalShiftRight(unsigned amount,
   }
   // Unsigned reinterpretation may add 2^width to negative values. Reduce
   // modulo that translation before taking the quotient by 2^amount.
-  const Integer modulus = gcd(mod_, Integer::powerOfTwo(width));
-  const Integer divisor = Integer::powerOfTwo(amount);
+  const Integer modulus =
+      gcd(mod_, width <= 64 ? cachedPowerOfTwoSmall(width)
+                            : Integer::powerOfTwo(width));
+  const Integer divisor =
+      amount <= 64 ? cachedPowerOfTwoSmall(amount) : Integer::powerOfTwo(amount);
   if (modulus % divisor != 0)
     return top();
   return fromIntegers(modulus / divisor, modulo(rem_, modulus) / divisor);
@@ -471,10 +493,12 @@ Congruence Congruence::toUnsigned(unsigned width) const {
       return constant(1);
     return top();
   }
-  const Integer twoW = Integer::powerOfTwo(width);
-  const Integer half = Integer::powerOfTwo(width - 1);
-  const auto pos = feasibleRangeIn(*this, Integer(0), half - 1);
-  const auto neg = feasibleRangeIn(*this, -half, Integer(-1));
+  const Integer &twoWRef = cachedPowerOfTwoSmall(width);
+  const Integer twoWStorage = width <= 64 ? Integer() : Integer::powerOfTwo(width);
+  const Integer &twoW = width <= 64 ? twoWRef : twoWStorage;
+  const auto [minS, maxS] = signedRangeBounds(width);
+  const auto pos = feasibleRangeIn(*this, Integer(0), maxS);
+  const auto neg = feasibleRangeIn(*this, minS, Integer(-1));
   if (!pos && !neg)
     return top();
   if (pos && !neg) {
@@ -623,10 +647,45 @@ Congruence Congruence::wrapToBitWidth(unsigned w, bool noSignedWrap,
     return bottom();
   if (!w || w > kMaxCongruenceBitWidth)
     return top();
+  if (mod_ == 1)
+    return *this;
   if (mod_ == 0) {
+    if (w <= 64 && rem_.fitsInt64()) {
+      const int64_t r = rem_.int64();
+      if (w == 1)
+        return constant((static_cast<uint64_t>(r) & 1u) ? 1 : 0);
+      if (w == 64)
+        return *this;
+      const uint64_t mask = (uint64_t{1} << w) - 1;
+      return constant(llvm::SignExtend64(static_cast<uint64_t>(r) & mask, w));
+    }
     auto bits = rem_.bits(w);
     return w == 1 ? constant(bits.isZero() ? 0 : 1)
                   : constant(bits, /*isSigned=*/true);
+  }
+  if (!noSignedWrap && !noUnsignedWrap && w <= 64 && mod_.fitsInt64()) {
+    const uint64_t m = static_cast<uint64_t>(mod_.int64());
+    const unsigned tz = llvm::countTrailingZeros(m);
+    const unsigned k = std::min(tz, w);
+    if (k == 0)
+      return top();
+    if (k < w && k < 63) {
+      const int64_t newMod = int64_t{1} << k;
+      if (rem_.fitsInt64()) {
+        int64_t newRem = rem_.int64() % newMod;
+        if (newRem < 0)
+          newRem += newMod;
+        return create(static_cast<uint64_t>(newMod), newRem);
+      }
+      return fromIntegers(Integer(newMod), rem_);
+    }
+    if (k == w && rem_.fitsInt64()) {
+      // w < 64 here since m <= INT64_MAX implies tz <= 62 < 64.
+      const uint64_t u =
+          static_cast<uint64_t>(rem_.int64()) & ((uint64_t{1} << w) - 1);
+      return w == 1 ? constant(u ? 1 : 0)
+                    : constant(llvm::SignExtend64(u, w));
+    }
   }
   const auto [minS, maxS] = signedRangeBounds(w);
   if (noSignedWrap && w > 1) {
@@ -641,19 +700,21 @@ Congruence Congruence::wrapToBitWidth(unsigned w, bool noSignedWrap,
     return *this;
   }
   if (noUnsignedWrap && w > 1) {
-    const Integer twoW = Integer::powerOfTwo(w);
-    const Integer half = Integer::powerOfTwo(w - 1);
+    const Integer &twoW =
+        w <= 64 ? cachedPowerOfTwoSmall(w) : Integer::powerOfTwo(w);
     const auto feasible = feasibleRangeIn(*this, Integer(0), twoW - 1);
     if (!feasible)
       return top();
     if (feasible->first == feasible->second)
       return constant(feasible->first.bits(w), /*isSigned=*/true);
-    if (feasible->second < half)
+    if (feasible->second <= maxS)
       return *this;
-    if (feasible->first >= half)
+    if (feasible->first > maxS)
       return fromIntegers(mod_, rem_ - twoW);
   }
-  const auto wrapped = fromIntegers(gcd(mod_, Integer::powerOfTwo(w)), rem_);
+  const Integer &twoW =
+      w <= 64 ? cachedPowerOfTwoSmall(w) : Integer::powerOfTwo(w);
+  const auto wrapped = fromIntegers(gcd(mod_, twoW), rem_);
   const auto represented = feasibleRangeIn(wrapped, minS, maxS);
   if (represented && represented->first == represented->second)
     return constant(represented->first);
@@ -662,6 +723,8 @@ Congruence Congruence::wrapToBitWidth(unsigned w, bool noSignedWrap,
 Interval Congruence::refineInterval(const Interval &iv) const {
   if (isBottom_ || iv.isBottom())
     return Interval::bottom();
+  if (mod_ == 1)
+    return iv;
   if (mod_ == 0) {
     if (!rem_.fitsInt64()) {
       if ((iv.lo && rem_ < Integer(*iv.lo)) ||
@@ -672,6 +735,39 @@ Interval Congruence::refineInterval(const Interval &iv) const {
     return iv.intersect(Interval::point(rem_.int64()));
   }
   std::optional<int64_t> lo = iv.lo, hi = iv.hi;
+  if (mod_.fitsInt64() && rem_.fitsInt64()) {
+    const __int128 m = mod_.int64();
+    const __int128 r = rem_.int64();
+    if (lo) {
+      __int128 remLo = static_cast<__int128>(*lo) % m;
+      if (remLo < 0)
+        remLo += m;
+      const __int128 delta = (r >= remLo) ? (r - remLo) : (m - (remLo - r));
+      const __int128 n = static_cast<__int128>(*lo) + delta;
+      if (n > std::numeric_limits<int64_t>::max()) {
+        if (hi && n > *hi)
+          return Interval::bottom();
+      } else {
+        lo = static_cast<int64_t>(n);
+      }
+    }
+    if (hi) {
+      __int128 remHi = static_cast<__int128>(*hi) % m;
+      if (remHi < 0)
+        remHi += m;
+      const __int128 delta = (remHi >= r) ? (remHi - r) : (m - (r - remHi));
+      const __int128 n = static_cast<__int128>(*hi) - delta;
+      if (n < std::numeric_limits<int64_t>::min()) {
+        if (lo && n < *lo)
+          return Interval::bottom();
+      } else {
+        hi = static_cast<int64_t>(n);
+      }
+    }
+    if (lo && hi && *lo > *hi)
+      return Interval::bottom();
+    return {lo, hi, false};
+  }
   if (lo) {
     Integer n = Integer(*lo) + modulo(rem_ - Integer(*lo), mod_);
     if (!n.fitsInt64()) {

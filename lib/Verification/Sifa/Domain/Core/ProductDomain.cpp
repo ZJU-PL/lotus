@@ -7,6 +7,8 @@
 
 #include "Verification/Sifa/Domain/Core/ProductDomain.h"
 
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -15,6 +17,33 @@
 
 namespace lotus {
 namespace sifa {
+
+namespace {
+
+template <typename ItemT> struct ReductionItemDenseInfo {
+  static inline ItemT getEmptyKey() {
+    ItemT k;
+    k.kind = static_cast<typename ItemT::Kind>(-1);
+    return k;
+  }
+  static inline ItemT getTombstoneKey() {
+    ItemT k;
+    k.kind = static_cast<typename ItemT::Kind>(-2);
+    return k;
+  }
+  static unsigned getHashValue(const ItemT &item) {
+    if (item.kind == ItemT::Scalar)
+      return llvm::hash_combine(static_cast<int>(item.kind), item.variable);
+    return llvm::hash_combine(static_cast<int>(item.kind), item.key.regionId,
+                              item.key.offset, item.key.size,
+                              item.key.isSummary);
+  }
+  static bool isEqual(const ItemT &lhs, const ItemT &rhs) {
+    return lhs == rhs;
+  }
+};
+
+} // namespace
 
 template <typename NumDomainT>
 typename ReducedNumericCongruenceDomain<NumDomainT>::State
@@ -90,7 +119,7 @@ ReducedNumericCongruenceDomain<NumDomainT>::post(const Transition &t, const Stat
     State next{numDom_.post(step, out.first), congDom_.post(step, out.second)};
     if (isBottom(next))
       return bottom();
-    if (llvm::isa<llvm::CallBase>(I)) {
+    if (llvm::isa<llvm::CallBase>(I) && I.mayWriteToMemory()) {
       out = reduce(std::move(next));
     } else {
       seeds.clear();
@@ -170,7 +199,9 @@ ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
   if (isBottom(s))
     return {bottom(), ReductionStatus::Bottom, 0};
   const bool seeded = (seeds != nullptr);
-  llvm::SmallSet<ReductionItem, 16> known, pending;
+  using ItemSet =
+      llvm::DenseSet<ReductionItem, ReductionItemDenseInfo<ReductionItem>>;
+  ItemSet known, pending;
   llvm::SmallVector<ReductionItem, 16> worklist;
   std::map<uintptr_t, Congruence> gaugeCounterCongs;
 
@@ -184,8 +215,17 @@ ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
       if (known.insert(item).second)
         enqueue(item);
     };
-    for (auto *v : NumDomainT::trackedVariables(s.first))
-      add(ReductionItem::scalar(v));
+    if constexpr (std::is_same<NumState, IntervalState>::value) {
+      // Non-relational IntervalDomain only interacts with Congruence on a scalar
+      // when either Congruence has a constraint for it or Interval is a point/bottom.
+      for (const auto &entry : s.first.intervals()) {
+        if (entry.second.isPoint() || entry.second.isBottom())
+          add(ReductionItem::scalar(entry.first));
+      }
+    } else {
+      for (auto *v : NumDomainT::trackedVariables(s.first))
+        add(ReductionItem::scalar(v));
+    }
     for (const auto &entry : s.second.values())
       add(ReductionItem::scalar(entry.first));
     if constexpr (std::is_same<NumState, WrappedIntervalState>::value) {
@@ -387,14 +427,16 @@ ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
 
   std::size_t steps = 0;
   std::size_t head = 0;
+  std::set<uintptr_t> changedCounters;
+  std::vector<ReductionItem> extraQueue;
   while (head < worklist.size() && steps < maxSteps) {
     const auto item = worklist[head++];
     pending.erase(item);
     ++steps;
     bool numericalChanged = false, memoryChanged = false,
          congruenceChanged = false;
-    std::set<uintptr_t> changedCounters;
-    std::vector<ReductionItem> extraQueue;
+    changedCounters.clear();
+    extraQueue.clear();
 
     if (item.kind == ReductionItem::Scalar) {
       const auto oldCongruence =
@@ -919,13 +961,13 @@ void ReducedNumericCongruenceDomain<NumDomainT>::reduceMemory(State &s, const Re
                          std::set<uintptr_t> *changedCounters) {
   const bool summary = item.kind == ReductionItem::Summary;
   const auto &key = item.key;
-  auto &numeric = s.first.regionMemory();
-  auto &modular = s.second.regionMemory();
-  const auto value = summary ? numeric.lookupSmashed(key.regionId, key.size)
-                             : numeric.lookup(key);
+  const auto &numericRO = std::as_const(s.first).regionMemory();
+  const auto &modularRO = std::as_const(s.second).regionMemory();
+  const auto value = summary ? numericRO.lookupSmashed(key.regionId, key.size)
+                             : numericRO.lookup(key);
   const auto oldCongruence =
-      summary ? modular.lookupSmashed(key.regionId, key.size)
-              : modular.lookup(key);
+      summary ? modularRO.lookupSmashed(key.regionId, key.size)
+              : modularRO.lookup(key);
   auto iv = memoryInterval(s.first, value);
   if constexpr (std::is_same<NumState, OctagonState>::value)
     if (!summary)
@@ -940,13 +982,13 @@ void ReducedNumericCongruenceDomain<NumDomainT>::reduceMemory(State &s, const Re
              (key.offset >= 0 &&
               static_cast<uint64_t>(key.offset) % width == 0)));
   };
-  for (const auto &entry : numeric.smashedEntries()) {
+  for (const auto &entry : numericRO.smashedEntries()) {
     if (entry.first == key.regionId && compatible(entry.second.elemBytes)) {
       iv = iv.intersect(memoryInterval(s.first, entry.second.val));
       c = c.meet(memoryCongruence(s.first, entry.second.val, counterCongs));
     }
   }
-  for (const auto &entry : modular.smashedEntries())
+  for (const auto &entry : modularRO.smashedEntries())
     if (entry.first == key.regionId && compatible(entry.second.elemBytes))
       c = c.meet(entry.second.val);
   const auto refined = c.refineInterval(iv);
@@ -959,6 +1001,7 @@ void ReducedNumericCongruenceDomain<NumDomainT>::reduceMemory(State &s, const Re
   if constexpr (std::is_same<NumState, GaugeState>::value) {
     const auto narrowed = GaugeDomain::refineValue(s.first, value, refined);
     if (!(narrowed == value)) {
+      auto &numeric = s.first.regionMemory();
       auto meet = [&](const GaugeValue &a, const GaugeValue &b) {
         const auto both = a.toInterval(s.first.counterBounds())
                               .intersect(b.toInterval(s.first.counterBounds()));
@@ -983,11 +1026,12 @@ void ReducedNumericCongruenceDomain<NumDomainT>::reduceMemory(State &s, const Re
       // constraint not yet propagated through the relational DBM.
       NumDomainT::refineRegionMemory(s.first, key, refined);
     } else if (!(refined == value)) {
-      numeric.refineSmashedWithFn(
+      s.first.regionMemory().refineSmashedWithFn(
           key.regionId, key.size, refined,
           [](const Interval &a, const Interval &b) { return a.intersect(b); });
     }
   } else if (!(refined == value)) {
+    auto &numeric = s.first.regionMemory();
     auto meet = [](const Interval &a, const Interval &b) {
       return a.intersect(b);
     };
@@ -997,6 +1041,7 @@ void ReducedNumericCongruenceDomain<NumDomainT>::reduceMemory(State &s, const Re
       numeric.refineCellWithFn(key, refined, meet);
   }
   if (c != oldCongruence) {
+    auto &modular = s.second.regionMemory();
     auto meet = [](const Congruence &a, const Congruence &b) {
       return a.meet(b);
     };

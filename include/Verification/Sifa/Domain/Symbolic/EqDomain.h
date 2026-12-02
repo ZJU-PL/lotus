@@ -6,6 +6,8 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
@@ -48,7 +50,8 @@ struct HerbrandTerm {
   unsigned bitWidth = 0;   // Integer result bit width (0 for pointers)
   uint64_t memVersion = 0; // Memory version for kArraySelectKind (0 for pure)
   uint64_t extraTag = 0;   // Disambiguating type/element tag
-  std::vector<const llvm::Value *> args; // Canonicalized operand roots
+  llvm::SmallVector<const llvm::Value *, 2>
+      args; // Canonicalized operand roots
 
   bool isArraySelect() const { return kind == kArraySelectKind; }
 
@@ -156,7 +159,7 @@ public:
   /// Region memory: content of region is equivalent to representative.
   const llvm::Value *getMemory(const llvm::Value *region) const;
   void setMemory(const llvm::Value *region, const llvm::Value *rep);
-  const std::unordered_map<const llvm::Value *, const llvm::Value *> &
+  const llvm::DenseMap<const llvm::Value *, const llvm::Value *> &
   memory() const {
     return memory_;
   }
@@ -287,17 +290,20 @@ private:
   }
 
   bool isBottom_ = false;
-  mutable std::unordered_map<const llvm::Value *, const llvm::Value *>
+  mutable llvm::DenseMap<const llvm::Value *, const llvm::Value *>
       parent_; // path compression in find()
-  std::unordered_map<const llvm::Value *,
-                     std::map<unsigned, const llvm::ConstantInt *>>
+  llvm::DenseMap<const llvm::Value *,
+                 llvm::SmallDenseMap<unsigned, const llvm::ConstantInt *, 2>>
       integerConstants_; // representative -> constants, indexed by bit width
-  std::unordered_map<const llvm::Value *, const llvm::Value *>
+  llvm::DenseMap<const llvm::Value *, const llvm::Value *>
       memory_; // region -> representative
   std::map<RegionKey, const llvm::Value *> regionMemory_;
   std::set<DisequalityPair> disequalities_; // canonical pairs r1 < r2
   std::map<HerbrandTerm, const llvm::Value *> terms_;
   uint64_t memVersion_ = 0;
+  bool hasNullPointer_ = false;
+
+  friend class EqDomain;
 };
 
 /// Equality domain implementing AbstractDomain<Transition, EqState>.
@@ -417,7 +423,7 @@ private:
 
   static const llvm::Value *returnedRepresentative(
       const llvm::Function &callee, const EqState &summary,
-      const std::unordered_map<const llvm::Value *, const llvm::Value *>
+      const llvm::DenseMap<const llvm::Value *, const llvm::Value *>
           &canonByRoot);
 
   static const llvm::Value *

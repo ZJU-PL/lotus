@@ -498,6 +498,59 @@ WrappedInterval WrappedInterval::binary(unsigned opcode,
     throw std::invalid_argument("Unsupported wrapped integer operation");
   }
   if (noWrapFlags == 0) {
+    if (lhs.isPoint() && rhs.isPoint()) {
+      const uint64_t a = lhs.lo_;
+      const uint64_t b = rhs.lo_;
+      switch (opcode) {
+      case llvm::Instruction::Add:
+        return point(a + b, width);
+      case llvm::Instruction::Sub:
+        return point(a - b, width);
+      case llvm::Instruction::Mul:
+        return point(a * b, width);
+      case llvm::Instruction::And:
+        return point(a & b, width);
+      case llvm::Instruction::Or:
+        return point(a | b, width);
+      case llvm::Instruction::Xor:
+        return point(a ^ b, width);
+      case llvm::Instruction::Shl:
+        return (b >= width) ? bottom(width) : point(a << b, width);
+      case llvm::Instruction::LShr:
+        return (b >= width) ? bottom(width) : point(a >> b, width);
+      case llvm::Instruction::AShr:
+        return (b >= width)
+                   ? bottom(width)
+                   : point(static_cast<uint64_t>(signExtend(a, width) >> b),
+                           width);
+      default:
+        break;
+      }
+    }
+    if (opcode == llvm::Instruction::LShr && rhs.isPoint()) {
+      if (rhs.lo_ >= width)
+        return bottom(width);
+      if (lhs.isTop())
+        return makeRange(0, allOnes >> rhs.lo_, width);
+      if (!lhs.crossesNorthPole())
+        return makeRange(lhs.lo_ >> rhs.lo_, lhs.hi_ >> rhs.lo_, width);
+    } else if (opcode == llvm::Instruction::AShr && rhs.isPoint()) {
+      if (rhs.lo_ >= width)
+        return bottom(width);
+      if (!lhs.isTop() && !lhs.crossesSouthPole()) {
+        return makeRange(
+            static_cast<uint64_t>(signExtend(lhs.lo_, width) >> rhs.lo_),
+            static_cast<uint64_t>(signExtend(lhs.hi_, width) >> rhs.lo_),
+            width);
+      }
+    } else if (opcode == llvm::Instruction::And && rhs.isPoint() &&
+               ((rhs.lo_ + 1) & rhs.lo_) == 0) {
+      const uint64_t msk = rhs.lo_;
+      if (!lhs.isTop() && !lhs.crossesNorthPole() && lhs.hi_ <= msk)
+        return lhs;
+      if (lhs.isTop() || lhs.cardinality() > msk)
+        return makeRange(0, msk, width);
+    }
     if (lhs.isTop() || rhs.isTop()) {
       if (opcode == llvm::Instruction::Add ||
           opcode == llvm::Instruction::Sub ||

@@ -724,9 +724,98 @@ SplitWrappedInterval SplitWrappedInterval::binary(
   if (lhs.isBottom() || rhs.isBottom())
     return bottom(w);
 
+  const uint64_t m = maskForWidth(w);
+  if (noWrapFlags == 0 && lhs.isSingleton() && rhs.isSingleton()) {
+    const uint64_t a = lhs.singletonBits();
+    const uint64_t b = rhs.singletonBits();
+    switch (opcode) {
+    case llvm::Instruction::Add:
+      return point((a + b) & m, w);
+    case llvm::Instruction::Sub:
+      return point((a - b) & m, w);
+    case llvm::Instruction::Mul:
+      return point((a * b) & m, w);
+    case llvm::Instruction::And:
+      return point(a & b, w);
+    case llvm::Instruction::Or:
+      return point(a | b, w);
+    case llvm::Instruction::Xor:
+      return point(a ^ b, w);
+    case llvm::Instruction::Shl:
+      return (b >= w) ? bottom(w) : point((a << b) & m, w);
+    case llvm::Instruction::LShr:
+      return (b >= w) ? bottom(w) : point(a >> b, w);
+    case llvm::Instruction::AShr:
+      return (b >= w)
+                 ? bottom(w)
+                 : point(static_cast<uint64_t>(signExtend(a, w) >> b) & m, w);
+    default:
+      break;
+    }
+  }
+
+  if (noWrapFlags == 0 && (opcode == llvm::Instruction::Add ||
+                           opcode == llvm::Instruction::Sub)) {
+    const __uint128_t cap =
+        (w >= 64) ? (__uint128_t{1} << 64) : (__uint128_t{1} << w);
+    llvm::SmallVector<std::pair<uint64_t, uint64_t>, 2> aSegs, bSegs;
+    if (lhs.hasH0_)
+      aSegs.emplace_back(lhs.lo0_, lhs.hi0_);
+    if (lhs.hasH1_)
+      aSegs.emplace_back(lhs.lo1_, lhs.hi1_);
+    if (rhs.hasH0_)
+      bSegs.emplace_back(rhs.lo0_, rhs.hi0_);
+    if (rhs.hasH1_)
+      bSegs.emplace_back(rhs.lo1_, rhs.hi1_);
+
+    SplitWrappedInterval acc = bottom(w);
+    const uint64_t h1Max = maxH1(w);
+    for (const auto &segA : aSegs) {
+      const __uint128_t spanA = segA.second - segA.first;
+      for (const auto &segB : bSegs) {
+        const __uint128_t spanB = segB.second - segB.first;
+        if (spanA + spanB >= cap - 1)
+          return top(w);
+        uint64_t resLo = 0;
+        uint64_t resHi = 0;
+        if (opcode == llvm::Instruction::Add) {
+          resLo = static_cast<uint64_t>(
+              (static_cast<__uint128_t>(segA.first) + segB.first) & m);
+          resHi = static_cast<uint64_t>(
+              (static_cast<__uint128_t>(segA.second) + segB.second) & m);
+        } else {
+          resLo = static_cast<uint64_t>(
+              (static_cast<__uint128_t>(segA.first) - segB.second) & m);
+          resHi = static_cast<uint64_t>(
+              (static_cast<__uint128_t>(segA.second) - segB.first) & m);
+        }
+        if (resLo <= resHi) {
+          acc = acc.join(fromUnsignedRange(resLo, resHi, w));
+        } else {
+          acc = acc.join(fromUnsignedRange(resLo, h1Max, w))
+                    .join(fromUnsignedRange(0, resHi, w));
+        }
+        if (acc.isTop())
+          return acc;
+      }
+    }
+    return acc;
+  }
+
   const auto op = static_cast<llvm::Instruction::BinaryOps>(opcode);
-  const auto lhsRanges = lhs.toHemisphereRanges();
-  const auto rhsRanges = rhs.toHemisphereRanges();
+  llvm::SmallVector<llvm::ConstantRange, 2> lhsRanges, rhsRanges;
+  if (lhs.hasH0_)
+    lhsRanges.push_back(llvm::ConstantRange::getNonEmpty(
+        llvm::APInt(w, lhs.lo0_), llvm::APInt(w, lhs.hi0_) + 1));
+  if (lhs.hasH1_)
+    lhsRanges.push_back(llvm::ConstantRange::getNonEmpty(
+        llvm::APInt(w, lhs.lo1_), llvm::APInt(w, lhs.hi1_) + 1));
+  if (rhs.hasH0_)
+    rhsRanges.push_back(llvm::ConstantRange::getNonEmpty(
+        llvm::APInt(w, rhs.lo0_), llvm::APInt(w, rhs.hi0_) + 1));
+  if (rhs.hasH1_)
+    rhsRanges.push_back(llvm::ConstantRange::getNonEmpty(
+        llvm::APInt(w, rhs.lo1_), llvm::APInt(w, rhs.hi1_) + 1));
   SplitWrappedInterval acc = bottom(w);
   for (const llvm::ConstantRange &rA : lhsRanges) {
     for (const llvm::ConstantRange &rB : rhsRanges) {
@@ -3014,7 +3103,12 @@ void ReducedSplitWrappedKnownBitsDomain::reduce(State &state) {
   if (!state.splitWrapped.values().empty() ||
       !state.knownBits.values().empty()) {
     const auto swSnapshot = state.splitWrapped.values();
-    const auto kbSnapshot = state.knownBits.values();
+    llvm::SmallVector<const llvm::Value *, 16> kbOnlyVars;
+    kbOnlyVars.reserve(state.knownBits.values().size());
+    for (const auto &kv : state.knownBits.values()) {
+      if (!swSnapshot.find(kv.first))
+        kbOnlyVars.push_back(kv.first);
+    }
     swSnapshot.forEach(
         [&](const llvm::Value *v, const SplitWrappedInterval &) {
           if (!state.isBottom())
@@ -3024,10 +3118,10 @@ void ReducedSplitWrappedKnownBitsDomain::reduce(State &state) {
       state.isReduced = true;
       return;
     }
-    kbSnapshot.forEach([&](const llvm::Value *v, const KnownBitsValue &) {
-      if (!state.isBottom() && !swSnapshot.find(v))
+    for (const llvm::Value *v : kbOnlyVars) {
+      if (!state.isBottom())
         reduceVariable(state, v);
-    });
+    }
     if (state.isBottom()) {
       state.isReduced = true;
       return;
@@ -3057,7 +3151,7 @@ ReducedSplitWrappedKnownBitsDomain::join(const State &a, const State &b) const {
     return a;
   if (a.isReduced && b.isReduced &&
       a.splitWrapped.values().sameRoot(b.splitWrapped.values()) &&
-      a.knownBits.values().sameRoot(b.knownBits.values()) &&
+      a.knownBits.sameValuesBacking(b.knownBits) &&
       a.splitWrapped.regionMemory() == b.splitWrapped.regionMemory() &&
       a.knownBits.regionMemory() == b.knownBits.regionMemory()) {
     return State(swDomain_.join(a.splitWrapped, b.splitWrapped),
@@ -3079,7 +3173,7 @@ ReducedSplitWrappedKnownBitsDomain::meet(const State &a, const State &b) const {
             kbDomain_.meet(a.knownBits, b.knownBits), false);
   if (a.isReduced && b.isReduced &&
       a.splitWrapped.values().sameRoot(b.splitWrapped.values()) &&
-      a.knownBits.values().sameRoot(b.knownBits.values()) &&
+      a.knownBits.sameValuesBacking(b.knownBits) &&
       a.splitWrapped.regionMemory() == b.splitWrapped.regionMemory() &&
       a.knownBits.regionMemory() == b.knownBits.regionMemory()) {
     res.isReduced = true;

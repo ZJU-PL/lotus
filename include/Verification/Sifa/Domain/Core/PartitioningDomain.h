@@ -722,6 +722,11 @@ public:
     }
     if (groupedCallee.empty())
       return bottom();
+    if (callerState.partitions().size() * groupedCallee.partitions().size() >
+        2 * maxPartitions_) {
+      coalesceToCapInPlace(groupedCallee,
+                           std::max<std::size_t>(1, maxPartitions_ / 4));
+    }
     const BaseState collapsedSummary = collapse(groupedCallee);
     State out;
     for (const auto &ck : callerState.partitions()) {
@@ -754,13 +759,22 @@ public:
                    const State &calleeSummary) const override {
     if (isBottom(callerState) || isBottom(calleeSummary))
       return bottom();
-    const BaseState collapsedSummary = collapse(calleeSummary);
+    std::optional<State> coarsenedStorage;
+    const State *summaryPtr = &calleeSummary;
+    if (callerState.partitions().size() * calleeSummary.partitions().size() >
+        2 * maxPartitions_) {
+      coarsenedStorage.emplace(calleeSummary);
+      coalesceToCapInPlace(*coarsenedStorage,
+                           std::max<std::size_t>(1, maxPartitions_ / 4));
+      summaryPtr = &*coarsenedStorage;
+    }
+    const BaseState collapsedSummary = collapse(*summaryPtr);
     State out;
     for (const auto &ck : callerState.partitions()) {
       if (base_.isBottom(ck.second))
         continue;
       bool matchedAny = false;
-      for (const auto &sk : calleeSummary.partitions()) {
+      for (const auto &sk : summaryPtr->partitions()) {
         if (base_.isBottom(sk.second) || !ck.first.isCompatibleWith(sk.first))
           continue;
         matchedAny = true;
@@ -894,9 +908,33 @@ private:
     return out;
   }
 
-  void coalesceToCapInPlace(State &s) const {
+  void coalesceToCapInPlace(
+      State &s, std::optional<std::size_t> capOverride = std::nullopt) const {
+    const std::size_t cap =
+        std::max<std::size_t>(1, capOverride.value_or(maxPartitions_));
     auto &parts = s.partitions();
-    while (parts.size() > maxPartitions_) {
+    if (parts.size() > 2 * cap) {
+      // Collapse excess tail/unmatched entries into emptyKey() in O(K) before
+      // running prefix-preserving merges on the remaining bounded slice.
+      PartitionKey emptyKey = PartitionKey::emptyKey();
+      auto emptyIt = parts.find(emptyKey);
+      BaseState emptyState =
+          (emptyIt != parts.end()) ? emptyIt->second : base_.bottom();
+      if (emptyIt != parts.end())
+        parts.erase(emptyIt);
+      while (parts.size() + 1 > 2 * cap) {
+        auto victim = parts.begin();
+        emptyState = base_.join(emptyState, victim->second);
+        parts.erase(victim);
+      }
+      if (!base_.isBottom(emptyState)) {
+        auto [it, inserted] =
+            parts.try_emplace(std::move(emptyKey), std::move(emptyState));
+        if (!inserted)
+          it->second = base_.join(it->second, emptyState);
+      }
+    }
+    while (parts.size() > cap) {
       // Lexicographic ordering of PartitionKey groups keys sharing prefixes
       // adjacently. Scan adjacent pairs in O(K) first, and only perform a
       // bounded full pairwise scan for small maps when adjacent keys share 0
@@ -954,7 +992,7 @@ private:
             parts.try_emplace(std::move(emptyKey), std::move(emptyState));
         if (!inserted)
           emptyIt->second = std::move(emptyState);
-        while (parts.size() > maxPartitions_) {
+        while (parts.size() > cap) {
           auto victim = std::next(parts.begin());
           emptyIt->second = base_.join(emptyIt->second, victim->second);
           parts.erase(victim);

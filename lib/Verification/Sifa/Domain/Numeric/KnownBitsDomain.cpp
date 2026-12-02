@@ -1158,48 +1158,80 @@ KnownBitsDomain::resolveOracle(const llvm::Module *M) const {
 }
 
 bool KnownBitsDomain::leq(const State &a, const State &b) const {
-  if (a.isBottom())
+  if (&a == &b || a.isBottom())
     return true;
   if (b.isBottom())
     return false;
-  if (!a.values().leq(b.values(), [](const KnownBitsValue &va,
-                                     const KnownBitsValue &vb) {
-        return va.leq(vb);
-      }))
-    return false;
-  if (!a.regionMemory().leq(b.regionMemory()))
-    return false;
-  for (uint32_t z : b.zeroInitRegions()) {
-    if (a.zeroInitRegions().count(z) == 0)
+  const auto &av = a.values();
+  const auto &bv = b.values();
+  if (!a.sameValuesBacking(b)) {
+    if (bv.size() > av.size())
       return false;
+    for (const auto &kv : bv) {
+      auto it = av.find(kv.first);
+      if (it == av.end() || !it->second.leq(kv.second))
+        return false;
+    }
+  }
+  if (!a.regionMemory_.sameBacking(b.regionMemory_) &&
+      !a.regionMemory().leq(b.regionMemory()))
+    return false;
+  if (!a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+    for (uint32_t z : b.zeroInitRegions()) {
+      if (a.zeroInitRegions().count(z) == 0)
+        return false;
+    }
   }
   return true;
 }
 
 KnownBitsState KnownBitsDomain::join(const State &a, const State &b) const {
+  if (&a == &b)
+    return a;
   if (a.isBottom())
     return b;
   if (b.isBottom())
     return a;
-  if (a.values().sameRoot(b.values()) && a.regionMemory() == b.regionMemory() &&
-      a.zeroInitRegions() == b.zeroInitRegions())
+  const bool sameVals = a.sameValuesBacking(b);
+  const bool sameMem = a.regionMemory_ == b.regionMemory_;
+  const bool sameZero = a.zeroInitRegions_ == b.zeroInitRegions_;
+  if (sameVals && sameMem && sameZero)
     return a;
 
   State r(false);
-  r.values() = a.values().intersectKeys(
-      b.values(),
-      [](const KnownBitsValue &va,
-         const KnownBitsValue &vb) -> std::optional<KnownBitsValue> {
-        KnownBitsValue j = va.join(vb);
-        if (j.isTop())
-          return std::nullopt;
-        return j;
-      });
-  r.regionMemory() = a.regionMemory();
-  r.regionMemory().joinWith(b.regionMemory());
-  for (uint32_t z : a.zeroInitRegions()) {
-    if (b.zeroInitRegions().count(z) != 0)
-      r.zeroInitRegions().insert(z);
+  if (sameVals) {
+    r.values_ = a.values_;
+  } else {
+    const auto &av = a.values();
+    const auto &bv = b.values();
+    const auto &smaller = (av.size() <= bv.size()) ? av : bv;
+    const auto &larger = (av.size() <= bv.size()) ? bv : av;
+    auto &rv = r.values();
+    rv.reserve(smaller.size());
+    for (const auto &kv : smaller) {
+      auto it = larger.find(kv.first);
+      if (it == larger.end())
+        continue;
+      KnownBitsValue j = kv.second.join(it->second);
+      if (!j.isTop())
+        rv.try_emplace(kv.first, std::move(j));
+    }
+    if (rv.empty())
+      r.values_.clear();
+  }
+  if (sameMem) {
+    r.regionMemory_ = a.regionMemory_;
+  } else if (!a.regionMemory_.empty() && !b.regionMemory_.empty()) {
+    r.regionMemory_ = a.regionMemory_;
+    r.regionMemory().joinWith(b.regionMemory());
+  }
+  if (sameZero) {
+    r.zeroInitRegions_ = a.zeroInitRegions_;
+  } else if (!a.zeroInitRegions_.empty() && !b.zeroInitRegions_.empty()) {
+    for (uint32_t z : a.zeroInitRegions()) {
+      if (b.zeroInitRegions().count(z) != 0)
+        r.zeroInitRegions().insert(z);
+    }
   }
   return r;
 }
@@ -1207,42 +1239,66 @@ KnownBitsState KnownBitsDomain::join(const State &a, const State &b) const {
 KnownBitsState KnownBitsDomain::meet(const State &a, const State &b) const {
   if (a.isBottom() || b.isBottom())
     return bottom();
-  if (a.values().sameRoot(b.values()) && a.regionMemory() == b.regionMemory() &&
-      a.zeroInitRegions() == b.zeroInitRegions())
+  if (&a == &b)
+    return a;
+  if (a.sameValuesBacking(b) && a.regionMemory_ == b.regionMemory_ &&
+      a.zeroInitRegions_ == b.zeroInitRegions_)
     return a;
 
   bool hitBottom = false;
   State r(false);
-  r.values() = a.values().unionKeys(
-      b.values(),
-      [&](const KnownBitsValue &va,
-          const KnownBitsValue &vb) -> std::optional<KnownBitsValue> {
-        KnownBitsValue m = va.meet(vb);
-        if (m.isBottom()) {
-          hitBottom = true;
-          return std::nullopt;
-        }
-        if (m.isTop())
-          return std::nullopt;
-        return m;
-      });
-  if (hitBottom)
-    return bottom();
-
-  r.regionMemory() = a.regionMemory();
-  r.regionMemory().meetWithFn(
-      b.regionMemory(), [&](const KnownBitsValue &va, const KnownBitsValue &vb) {
-        KnownBitsValue m = va.meet(vb);
+  if (a.sameValuesBacking(b)) {
+    r.values_ = a.values_;
+  } else {
+    const auto &av = a.values();
+    const auto &bv = b.values();
+    auto &rv = r.values();
+    rv.reserve(av.size() + bv.size());
+    for (const auto &kv : av) {
+      auto it = bv.find(kv.first);
+      if (it == bv.end()) {
+        if (!kv.second.isTop())
+          rv.try_emplace(kv.first, kv.second);
+      } else {
+        KnownBitsValue m = kv.second.meet(it->second);
         if (m.isBottom())
-          hitBottom = true;
-        return m;
-      });
-  if (hitBottom)
-    return bottom();
+          return bottom();
+        if (!m.isTop())
+          rv.try_emplace(kv.first, std::move(m));
+      }
+    }
+    for (const auto &kv : bv) {
+      if (av.find(kv.first) == av.end() && !kv.second.isTop())
+        rv.try_emplace(kv.first, kv.second);
+    }
+    if (rv.empty())
+      r.values_.clear();
+  }
 
-  r.zeroInitRegions() = a.zeroInitRegions();
-  r.zeroInitRegions().insert(b.zeroInitRegions().begin(),
-                             b.zeroInitRegions().end());
+  if (a.regionMemory_ == b.regionMemory_) {
+    r.regionMemory_ = a.regionMemory_;
+  } else {
+    r.regionMemory_ = a.regionMemory_;
+    r.regionMemory().meetWithFn(
+        b.regionMemory(), [&](const KnownBitsValue &va, const KnownBitsValue &vb) {
+          KnownBitsValue m = va.meet(vb);
+          if (m.isBottom())
+            hitBottom = true;
+          return m;
+        });
+    if (hitBottom)
+      return bottom();
+  }
+
+  if (a.zeroInitRegions_ == b.zeroInitRegions_) {
+    r.zeroInitRegions_ = a.zeroInitRegions_;
+  } else {
+    if (!a.zeroInitRegions_.empty())
+      r.zeroInitRegions_ = a.zeroInitRegions_;
+    if (!b.zeroInitRegions_.empty())
+      r.zeroInitRegions().insert(b.zeroInitRegions().begin(),
+                                 b.zeroInitRegions().end());
+  }
   return r;
 }
 
@@ -1262,16 +1318,20 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
       out.clearRegionMemory();
       return;
     }
-    auto notConfined = [&](const RegionKey &k) {
-      return !O->isStrictlyLocalTo(k.regionId, F);
-    };
-    out.regionMemory().eraseIf(notConfined);
-    for (auto zit = out.zeroInitRegions().begin();
-         zit != out.zeroInitRegions().end();) {
-      if (!O->isStrictlyLocalTo(*zit, F))
-        zit = out.zeroInitRegions().erase(zit);
-      else
-        ++zit;
+    if (!out.regionMemory_.empty()) {
+      auto notConfined = [&](const RegionKey &k) {
+        return !O->isStrictlyLocalTo(k.regionId, F);
+      };
+      out.regionMemory().eraseIf(notConfined);
+    }
+    if (!out.zeroInitRegions_.empty()) {
+      for (auto zit = out.zeroInitRegions().begin();
+           zit != out.zeroInitRegions().end();) {
+        if (!O->isStrictlyLocalTo(*zit, F))
+          zit = out.zeroInitRegions().erase(zit);
+        else
+          ++zit;
+      }
     }
   };
 
@@ -1290,11 +1350,14 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
         if (auto rId = O->findRecentRegion(mk.regionId))
           expanded.push_back(RegionKey{*rId, mk.offset, mk.size, true});
       }
-      out.regionMemory().havocRegions(expanded);
-      for (const RegionKey &mk : expanded)
-        out.zeroInitRegions().erase(mk.regionId);
+      if (!out.regionMemory_.empty())
+        out.regionMemory().havocRegions(expanded);
+      if (!out.zeroInitRegions_.empty()) {
+        for (const RegionKey &mk : expanded)
+          out.eraseZeroInitRegion(mk.regionId);
+      }
     }
-    if (eff.updatesOptind && eff.optindRegion) {
+    if (eff.updatesOptind && eff.optindRegion && !out.regionMemory_.empty()) {
       out.regionMemory().havocRegions({*eff.optindRegion});
     }
     if (CB.getType()->isPointerTy() && eff.returnsFreshAllocation) {
@@ -1302,12 +1365,14 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
         uint32_t effId = *summaryId;
         const uint32_t recentId = O->getOrCreateRecentRegion(*summaryId);
         if (recentId != 0) {
-          out.regionMemory().foldRecentToSummary(recentId, *summaryId);
-          out.zeroInitRegions().erase(recentId);
+          if (!out.regionMemory_.empty())
+            out.regionMemory().foldRecentToSummary(recentId, *summaryId);
+          out.eraseZeroInitRegion(recentId);
           effId = recentId;
         }
-        out.regionMemory().havocRegionId(effId);
-        out.zeroInitRegions().erase(effId);
+        if (!out.regionMemory_.empty())
+          out.regionMemory().havocRegionId(effId);
+        out.eraseZeroInitRegion(effId);
         if (eff.returnsZeroInitialized) {
           out.zeroInitRegions().insert(effId);
         }
@@ -1357,26 +1422,29 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
                 F, &I, SI->getPointerOperand(), ts.getFixedSize(),
                 SI->getValueOperand()->getType());
             if (ra.kind == AccessResolutionKind::ExactTargets) {
-              out.regionMemory().havocRegions(ra.targets);
+              if (!out.regionMemory_.empty())
+                out.regionMemory().havocRegions(ra.targets);
               for (const RegionKey &rk : ra.targets)
-                out.zeroInitRegions().erase(rk.regionId);
+                out.eraseZeroInitRegion(rk.regionId);
             } else if (ra.kind == AccessResolutionKind::Unknown) {
               havocNonConfined();
             }
           }
         } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
           if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
-            out.regionMemory().havocRegionId(*rid);
-            out.zeroInitRegions().erase(*rid);
+            if (!out.regionMemory_.empty())
+              out.regionMemory().havocRegionId(*rid);
+            out.eraseZeroInitRegion(*rid);
           }
         } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
           const CallModRefEffect eff = O->resolveModRef(*CB);
           if (eff.modifiesUnknownMemory)
             havocNonConfined();
           else if (!eff.modifiedRegions.empty()) {
-            out.regionMemory().havocRegions(eff.modifiedRegions);
+            if (!out.regionMemory_.empty())
+              out.regionMemory().havocRegions(eff.modifiedRegions);
             for (const RegionKey &mk : eff.modifiedRegions)
-              out.zeroInitRegions().erase(mk.regionId);
+              out.eraseZeroInitRegion(mk.regionId);
           }
         }
       }
@@ -1408,11 +1476,11 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
                                                  ts.getFixedSize(), valTy);
             if (ra.kind == AccessResolutionKind::ExactTargets) {
               for (const RegionKey &rk : ra.targets)
-                out.zeroInitRegions().erase(rk.regionId);
+                out.eraseZeroInitRegion(rk.regionId);
               if (!SI->isVolatile() && valTy->isIntegerTy()) {
                 out.regionMemory().store(ra.targets,
                                          getKnownBits(out, SI->getValueOperand()));
-              } else {
+              } else if (!out.regionMemory_.empty()) {
                 out.regionMemory().havocRegions(ra.targets);
               }
             } else if (ra.kind == AccessResolutionKind::Unknown) {
@@ -1484,8 +1552,9 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
       if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
         if (O) {
           if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
-            out.regionMemory().havocRegionId(*rid);
-            out.zeroInitRegions().erase(*rid);
+            if (!out.regionMemory_.empty())
+              out.regionMemory().havocRegionId(*rid);
+            out.eraseZeroInitRegion(*rid);
           }
         }
         continue;
@@ -1495,7 +1564,8 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
         if (LI->getType()->isIntegerTy()) {
           const unsigned bw = kbBitWidth(&I);
           KnownBitsValue loaded = KnownBitsValue::top(bw);
-          if (O && dl && !LI->isVolatile()) {
+          if (O && dl && !LI->isVolatile() &&
+              (!out.regionMemory_.empty() || !out.zeroInitRegions_.empty())) {
             const auto ts = dl->getTypeStoreSize(LI->getType());
             if (!ts.isScalable()) {
               ResolvedAccess ra =
@@ -1503,14 +1573,14 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
                                    ts.getFixedSize(), LI->getType());
               if (ra.kind == AccessResolutionKind::ExactTargets &&
                   !ra.targets.empty()) {
-                KnownBitsValue raw = out.regionMemory().load(ra.targets);
+                KnownBitsValue raw = out.regionMemoryRead().load(ra.targets);
                 if (!raw.isTop() && raw.bitWidth() == bw) {
                   loaded = raw;
-                } else {
+                } else if (!out.zeroInitRegions_.empty()) {
                   bool allZeroInit = true;
                   for (const RegionKey &rk : ra.targets) {
                     if (!rk.isValid() ||
-                        out.zeroInitRegions().count(rk.regionId) == 0) {
+                        out.zeroInitRegionsRead().count(rk.regionId) == 0) {
                       allZeroInit = false;
                       break;
                     }
@@ -1581,7 +1651,8 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
       return out;
 
     if (t.target) {
-      std::vector<std::pair<const llvm::PHINode *, KnownBitsValue>> updates;
+      llvm::SmallVector<std::pair<const llvm::PHINode *, KnownBitsValue>, 8>
+          updates;
       for (const llvm::Instruction &I : *t.target) {
         const auto *phi = llvm::dyn_cast<llvm::PHINode>(&I);
         if (!phi)
@@ -1624,26 +1695,36 @@ KnownBitsState KnownBitsDomain::postCall(const Transition &t,
                                    : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
 
-  callerState.values().forEach(
-      [&](const llvm::Value *v, const KnownBitsValue &kb) {
-        if (!isFunctionLocalValue(caller, v))
-          projected.set(v, kb);
-      });
-  projected.regionMemory() = callerState.regionMemory();
-  projected.zeroInitRegions() = callerState.zeroInitRegions();
+  const auto &cv = callerState.values();
+  if (!cv.empty()) {
+    auto &pv = projected.values();
+    pv.reserve(cv.size());
+    for (const auto &kv : cv) {
+      if (!isFunctionLocalValue(caller, kv.first) && !kv.second.isTop())
+        pv.try_emplace(kv.first, kv.second);
+    }
+    if (pv.empty())
+      projected.values_.clear();
+  }
+  projected.regionMemory_ = callerState.regionMemory_;
+  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
   if (O) {
     auto inaccessible = [&](uint32_t id) {
       return (caller && O->isStrictlyLocalTo(id, *caller)) ||
              O->isLocalAllocaOf(id, *t.callee);
     };
-    projected.regionMemory().eraseIf(
-        [&](const RegionKey &k) { return inaccessible(k.regionId); });
-    for (auto it = projected.zeroInitRegions().begin();
-         it != projected.zeroInitRegions().end();) {
-      if (inaccessible(*it))
-        it = projected.zeroInitRegions().erase(it);
-      else
-        ++it;
+    if (!projected.regionMemory_.empty()) {
+      projected.regionMemory().eraseIf(
+          [&](const RegionKey &k) { return inaccessible(k.regionId); });
+    }
+    if (!projected.zeroInitRegions_.empty()) {
+      for (auto it = projected.zeroInitRegions().begin();
+           it != projected.zeroInitRegions().end();) {
+        if (inaccessible(*it))
+          it = projected.zeroInitRegions().erase(it);
+        else
+          ++it;
+      }
     }
   }
   unsigned actualIdx = 0;
@@ -1672,36 +1753,46 @@ KnownBitsState KnownBitsDomain::postReturn(const Transition &t,
       callee ? callee->getParent() : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
 
-  out.regionMemory() = calleeSummary.regionMemory();
-  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
+  out.regionMemory_ = calleeSummary.regionMemory_;
+  out.zeroInitRegions_ = calleeSummary.zeroInitRegions_;
   if (O) {
     auto inaccessible = [&](uint32_t id) {
       return (callee && O->isLocalAllocaOf(id, *callee)) ||
              (caller && O->isStrictlyLocalTo(id, *caller));
     };
-    out.regionMemory().eraseIf(
-        [&](const RegionKey &k) { return inaccessible(k.regionId); });
-    for (auto it = out.zeroInitRegions().begin();
-         it != out.zeroInitRegions().end();) {
-      if (inaccessible(*it))
-        it = out.zeroInitRegions().erase(it);
-      else
-        ++it;
+    if (!out.regionMemory_.empty()) {
+      out.regionMemory().eraseIf(
+          [&](const RegionKey &k) { return inaccessible(k.regionId); });
+    }
+    if (!out.zeroInitRegions_.empty()) {
+      for (auto it = out.zeroInitRegions().begin();
+           it != out.zeroInitRegions().end();) {
+        if (inaccessible(*it))
+          it = out.zeroInitRegions().erase(it);
+        else
+          ++it;
+      }
     }
   }
-  if (O && caller) {
-    std::set<uint32_t> privateRegions;
+  if (O && caller &&
+      (!callerState.regionMemory_.empty() ||
+       !callerState.zeroInitRegions_.empty())) {
+    llvm::SmallVector<uint32_t, 8> privateRegions;
+    auto addPrivate = [&](uint32_t id) {
+      if (llvm::find(privateRegions, id) == privateRegions.end())
+        privateRegions.push_back(id);
+    };
     for (const auto &kv : callerState.regionMemory().entries()) {
       if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-        privateRegions.insert(kv.first.regionId);
+        addPrivate(kv.first.regionId);
     }
     for (const auto &kv : callerState.regionMemory().smashedEntries()) {
       if (O->isStrictlyLocalTo(kv.first, *caller))
-        privateRegions.insert(kv.first);
+        addPrivate(kv.first);
     }
     for (uint32_t region : callerState.zeroInitRegions()) {
       if (O->isStrictlyLocalTo(region, *caller)) {
-        privateRegions.insert(region);
+        addPrivate(region);
         out.zeroInitRegions().insert(region);
       }
     }
@@ -1786,14 +1877,14 @@ void KnownBitsState::print(llvm::raw_ostream &out) const {
     out << "  top\n";
     return;
   }
-  values_.forEach([&](const llvm::Value *v, const KnownBitsValue &kb) {
+  for (const auto &kv : values_.read()) {
     out << "  ";
-    if (v && v->hasName())
-      out << "%" << v->getName();
+    if (kv.first && kv.first->hasName())
+      out << "%" << kv.first->getName();
     else
-      out << v;
+      out << kv.first;
     out << " : ";
-    kb.print(out);
+    kv.second.print(out);
     out << "\n";
-  });
+  }
 }
