@@ -554,16 +554,20 @@ private:
 struct ReducedSplitWrappedKnownBitsState {
   SplitWrappedIntervalState splitWrapped;
   KnownBitsState knownBits;
+  bool isReduced = true;
 
   ReducedSplitWrappedKnownBitsState() = default;
   explicit ReducedSplitWrappedKnownBitsState(bool isBot)
-      : splitWrapped(isBot), knownBits(isBot) {}
+      : splitWrapped(isBot), knownBits(isBot), isReduced(true) {}
   ReducedSplitWrappedKnownBitsState(SplitWrappedIntervalState sw,
-                                    KnownBitsState kb)
-      : splitWrapped(std::move(sw)), knownBits(std::move(kb)) {
+                                    KnownBitsState kb,
+                                    bool reduced = false)
+      : splitWrapped(std::move(sw)), knownBits(std::move(kb)),
+        isReduced(reduced) {
     if (splitWrapped.isBottom() || knownBits.isBottom()) {
       splitWrapped.setBottom(true);
       knownBits.setBottom(true);
+      isReduced = true;
     }
   }
 

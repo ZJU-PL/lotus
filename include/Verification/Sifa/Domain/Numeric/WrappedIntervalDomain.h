@@ -9,6 +9,8 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Value.h"
 
@@ -28,8 +30,6 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace llvm {
@@ -290,8 +290,14 @@ public:
     bool operator==(const AffineOrigin &o) const {
       return sameRelation(o) && fromInstruction == o.fromInstruction;
     }
+    bool operator!=(const AffineOrigin &o) const { return !(*this == o); }
   };
 
+  using ValueMap = llvm::DenseMap<const llvm::Value *, WrappedInterval>;
+  using OriginMap = llvm::DenseMap<const llvm::Value *, AffineOrigin>;
+  using OriginUserSet = llvm::SmallPtrSet<const llvm::Value *, 2>;
+  using OriginUserMap = llvm::DenseMap<const llvm::Value *, OriginUserSet>;
+  using PointerMap = llvm::DenseMap<const llvm::Value *, PointerAbstractValue>;
   using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
   using WrappedRegionMap = std::map<RegionKey, WrappedInterval>;
   using PointerRegionMap =
@@ -316,8 +322,9 @@ public:
   }
 
   std::optional<WrappedInterval> get(const llvm::Value *v) const {
-    auto it = values_.find(v);
-    if (it == values_.end())
+    const auto &m = values_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -328,19 +335,30 @@ public:
       setBottom(true);
       return;
     }
-    if (wv.isTop())
-      values_.erase(v);
-    else
-      values_[v] = std::move(wv);
+    if (wv.isTop()) {
+      const auto &m = values_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        values_.clear();
+        return;
+      }
+      values_.write().erase(v);
+    } else {
+      const auto &m = values_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == wv)
+        return;
+      values_.write()[v] = std::move(wv);
+    }
   }
-  const std::unordered_map<const llvm::Value *, WrappedInterval> &
-  values() const {
-    return values_;
-  }
+  ValueMap &valuesWrite() { return values_.write(); }
+  const ValueMap &values() const { return values_.read(); }
 
   std::optional<AffineOrigin> getOrigin(const llvm::Value *v) const {
-    auto it = origins_.find(v);
-    if (it == origins_.end())
+    const auto &m = origins_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -360,57 +378,84 @@ public:
         (origin.other == v || !origin.other->getType()->isIntegerTy() ||
          origin.other->getType()->getIntegerBitWidth() > 64))
       return;
-    origins_[v] = origin;
-    originUsers_[origin.base].insert(v);
+    origins_.write()[v] = origin;
+    auto &uMap = originUsers_.write();
+    uMap[origin.base].insert(v);
     if (origin.other)
-      originUsers_[origin.other].insert(v);
+      uMap[origin.other].insert(v);
   }
   void clearOrigin(const llvm::Value *v) {
-    auto found = origins_.find(v);
-    if (found == origins_.end())
+    const auto &oRead = origins_.read();
+    auto foundRead = oRead.find(v);
+    if (foundRead == oRead.end())
       return;
-    for (const auto *source : {found->second.base, found->second.other}) {
-      auto users = originUsers_.find(source);
-      if (users != originUsers_.end()) {
+    const AffineOrigin oldOrigin = foundRead->second;
+    if (oRead.size() == 1) {
+      origins_.clear();
+      originUsers_.clear();
+      return;
+    }
+    origins_.write().erase(v);
+    auto &uMap = originUsers_.write();
+    for (const auto *source : {oldOrigin.base, oldOrigin.other}) {
+      if (!source)
+        continue;
+      auto users = uMap.find(source);
+      if (users != uMap.end()) {
         users->second.erase(v);
         if (users->second.empty())
-          originUsers_.erase(users);
+          uMap.erase(users);
       }
     }
-    origins_.erase(found);
   }
   void forgetOriginRelations(const llvm::Value *v) {
-    auto users = originUsers_.find(v);
-    if (users != originUsers_.end()) {
-      const auto dependents = users->second;
-      for (auto *dependent : dependents)
+    const auto &uRead = originUsers_.read();
+    auto users = uRead.find(v);
+    if (users != uRead.end()) {
+      const OriginUserSet dependents = users->second;
+      for (const auto *dependent : dependents)
         clearOrigin(dependent);
     }
     clearOrigin(v);
   }
-  const std::unordered_set<const llvm::Value *> &
-  originUsers(const llvm::Value *v) const {
-    static const std::unordered_set<const llvm::Value *> empty;
-    auto found = originUsers_.find(v);
-    return found == originUsers_.end() ? empty : found->second;
+  const OriginUserSet &originUsers(const llvm::Value *v) const {
+    static const OriginUserSet empty;
+    const auto &uMap = originUsers_.read();
+    auto found = uMap.find(v);
+    return found == uMap.end() ? empty : found->second;
   }
-  const std::unordered_map<const llvm::Value *, AffineOrigin> &origins() const {
-    return origins_;
+  const OriginMap &origins() const { return origins_.read(); }
+  bool hasAnyOriginRelation(const llvm::Value *v) const {
+    if (!v)
+      return false;
+    return origins_.read().count(v) != 0 || originUsers_.read().count(v) != 0;
   }
 
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
-  WrappedRegionMap &wrappedRegionMemory() { return wrappedRegionMemory_; }
-  const WrappedRegionMap &wrappedRegionMemory() const {
-    return wrappedRegionMemory_;
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
+  const RegionMap &regionMemoryRead() const { return regionMemory_.read(); }
+  WrappedRegionMap &wrappedRegionMemory() {
+    return wrappedRegionMemory_.write();
   }
-  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  const WrappedRegionMap &wrappedRegionMemory() const {
+    return wrappedRegionMemory_.read();
+  }
+  const WrappedRegionMap &wrappedRegionMemoryRead() const {
+    return wrappedRegionMemory_.read();
+  }
+  PointerRegionMap &pointerRegionMemory() {
+    return pointerRegionMemory_.write();
+  }
   const PointerRegionMap &pointerRegionMemory() const {
-    return pointerRegionMemory_;
+    return pointerRegionMemory_.read();
+  }
+  const PointerRegionMap &pointerRegionMemoryRead() const {
+    return pointerRegionMemory_.read();
   }
   std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
-    auto it = pointers_.find(v);
-    if (it == pointers_.end())
+    const auto &m = pointers_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -421,20 +466,32 @@ public:
       setBottom(true);
       return;
     }
-    if (p.isTop())
-      pointers_.erase(v);
-    else
-      pointers_[v] = std::move(p);
+    if (p.isTop()) {
+      const auto &m = pointers_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        pointers_.clear();
+        return;
+      }
+      pointers_.write().erase(v);
+    } else {
+      const auto &m = pointers_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == p)
+        return;
+      pointers_.write()[v] = std::move(p);
+    }
   }
-  std::unordered_map<const llvm::Value *, PointerAbstractValue> &pointers() {
-    return pointers_;
+  PointerMap &pointers() { return pointers_.write(); }
+  const PointerMap &pointers() const { return pointers_.read(); }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_.write(); }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return zeroInitRegions_.read();
   }
-  const std::unordered_map<const llvm::Value *, PointerAbstractValue> &
-  pointers() const {
-    return pointers_;
+  const std::set<uint32_t> &zeroInitRegionsRead() const {
+    return zeroInitRegions_.read();
   }
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
   void clearRegionMemory() {
     regionMemory_.clear();
     wrappedRegionMemory_.clear();
@@ -454,21 +511,67 @@ public:
            pointerRegionMemory_ == o.pointerRegionMemory_ &&
            zeroInitRegions_ == o.zeroInitRegions_;
   }
+  bool operator!=(const WrappedIntervalState &o) const {
+    return !(*this == o);
+  }
 
   void print(llvm::raw_ostream &out) const;
 
 private:
+  friend class WrappedIntervalDomain;
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> empty = std::make_shared<T>();
+      return empty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() > 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+
+    std::shared_ptr<T> ptr_;
+  };
+
   bool isBottom_ = false;
-  std::unordered_map<const llvm::Value *, WrappedInterval> values_;
-  std::unordered_map<const llvm::Value *, AffineOrigin> origins_;
-  std::unordered_map<const llvm::Value *,
-                     std::unordered_set<const llvm::Value *>>
-      originUsers_;
-  RegionMap regionMemory_;
-  WrappedRegionMap wrappedRegionMemory_;
-  std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
-  PointerRegionMap pointerRegionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
+  CowStorage<ValueMap> values_;
+  CowStorage<OriginMap> origins_;
+  CowStorage<OriginUserMap> originUsers_;
+  CowStorage<RegionMap> regionMemory_;
+  CowStorage<WrappedRegionMap> wrappedRegionMemory_;
+  CowStorage<PointerMap> pointers_;
+  CowStorage<PointerRegionMap> pointerRegionMemory_;
+  CowStorage<std::set<uint32_t>> zeroInitRegions_;
 };
 
 class WrappedIntervalDomain final
@@ -477,6 +580,7 @@ public:
   using State = WrappedIntervalState;
   static std::vector<const llvm::Value *> trackedVariables(const State &state) {
     std::vector<const llvm::Value *> result;
+    result.reserve(state.values().size());
     for (const auto &entry : state.values())
       result.push_back(entry.first);
     return result;

@@ -7,6 +7,10 @@
 
 #include "Verification/Sifa/Domain/Core/ProductDomain.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallSet.h"
+#include "llvm/ADT/SmallVector.h"
+
 #include <deque>
 
 namespace lotus {
@@ -52,6 +56,26 @@ ReducedNumericCongruenceDomain<NumDomainT>::post(const Transition &t, const Stat
     }
   };
 
+  auto collectEdgeConditionSeeds =
+      [&](const llvm::Value *expr, std::vector<ReductionItem> &outSeeds,
+          llvm::SmallPtrSetImpl<const llvm::Value *> &seen, unsigned depth,
+          auto &self) -> void {
+    if (!expr || depth > 8 || llvm::isa<llvm::Constant>(expr))
+      return;
+    if (!seen.insert(expr).second)
+      return;
+    if (expr->getType()->isIntegerTy())
+      outSeeds.push_back(ReductionItem::scalar(expr));
+    if (const auto *I = llvm::dyn_cast<llvm::Instruction>(expr)) {
+      if (llvm::isa<llvm::ICmpInst>(I) || llvm::isa<llvm::BinaryOperator>(I) ||
+          llvm::isa<llvm::CastInst>(I) || llvm::isa<llvm::SelectInst>(I)) {
+        for (const llvm::Value *op : I->operands())
+          self(op, outSeeds, seen, depth + 1, self);
+      }
+    }
+  };
+
+  std::vector<ReductionItem> seeds;
   auto it =
       t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
   for (; it != t.source->end() && &*it != t.stopBefore && !it->isTerminator();
@@ -69,7 +93,7 @@ ReducedNumericCongruenceDomain<NumDomainT>::post(const Transition &t, const Stat
     if (llvm::isa<llvm::CallBase>(I)) {
       out = reduce(std::move(next));
     } else {
-      std::vector<ReductionItem> seeds;
+      seeds.clear();
       if (I.getType()->isIntegerTy())
         seeds.push_back(ReductionItem::scalar(&I));
       for (const llvm::Use &U : I.operands()) {
@@ -91,8 +115,49 @@ ReducedNumericCongruenceDomain<NumDomainT>::post(const Transition &t, const Stat
   if (!t.stopBefore && it != t.source->end()) {
     Transition edge = t;
     edge.segmentStart = &*it;
-    out = reduce(
-        {numDom_.post(edge, out.first), congDom_.post(edge, out.second)});
+    State next{numDom_.post(edge, out.first), congDom_.post(edge, out.second)};
+    if (isBottom(next))
+      return bottom();
+    if (t.landsAtBlockEntry()) {
+      seeds.clear();
+      llvm::SmallPtrSet<const llvm::Value *, 16> seen;
+      const llvm::Instruction *term = t.source->getTerminator();
+      if (const auto *br = llvm::dyn_cast_or_null<llvm::BranchInst>(term);
+          br && br->isConditional() &&
+          br->getSuccessor(0) != br->getSuccessor(1)) {
+        collectEdgeConditionSeeds(br->getCondition(), seeds, seen, 0,
+                                  collectEdgeConditionSeeds);
+      } else if (const auto *sw = llvm::dyn_cast_or_null<llvm::SwitchInst>(term)) {
+        if (const llvm::Value *cond = sw->getCondition()) {
+          if (cond->getType()->isIntegerTy())
+            seeds.push_back(ReductionItem::scalar(cond));
+        }
+      }
+      if (t.target) {
+        for (const llvm::Instruction &PI : *t.target) {
+          if (!llvm::isa<llvm::PHINode>(&PI))
+            break;
+          if (PI.getType()->isIntegerTy())
+            seeds.push_back(ReductionItem::scalar(&PI));
+        }
+      } else if (t.targetOrdinal == 0) {
+        const llvm::Function &F = *t.source->getParent();
+        if (!F.empty()) {
+          if (const auto *ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(term);
+              ret && ret->getNumOperands() > 0 &&
+              ret->getReturnValue()->getType()->isIntegerTy()) {
+            seeds.push_back(ReductionItem::scalar(&F.getEntryBlock()));
+          }
+        }
+      }
+      out = seeds.empty()
+                ? std::move(next)
+                : reduceWithStatus(std::move(next), kDefaultReductionBudget,
+                                   &seeds)
+                      .state;
+    } else {
+      out = reduce(std::move(next));
+    }
   }
   return out;
 }
@@ -105,8 +170,8 @@ ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
   if (isBottom(s))
     return {bottom(), ReductionStatus::Bottom, 0};
   const bool seeded = (seeds != nullptr);
-  std::set<ReductionItem> known, pending;
-  std::deque<ReductionItem> worklist;
+  llvm::SmallSet<ReductionItem, 16> known, pending;
+  llvm::SmallVector<ReductionItem, 16> worklist;
   std::map<uintptr_t, Congruence> gaugeCounterCongs;
 
   auto enqueue = [&](const ReductionItem &item) {
@@ -321,9 +386,9 @@ ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
   };
 
   std::size_t steps = 0;
-  while (!worklist.empty() && steps < maxSteps) {
-    const auto item = worklist.front();
-    worklist.pop_front();
+  std::size_t head = 0;
+  while (head < worklist.size() && steps < maxSteps) {
+    const auto item = worklist[head++];
     pending.erase(item);
     ++steps;
     bool numericalChanged = false, memoryChanged = false,
@@ -438,6 +503,11 @@ ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
             numericalChanged = !(before == s.first);
             collectChangedCounters(countersBefore, s.first.counterBounds(),
                                    changedCounters);
+          } else if constexpr (std::is_same<NumState, IntervalState>::value) {
+            const auto oldIv = s.first.get(item.variable);
+            NumDomainT::refineInterval(s.first, item.variable, refined);
+            numericalChanged =
+                s.first.isBottom() || !(oldIv == s.first.get(item.variable));
           } else {
             const NumState before = s.first;
             NumDomainT::refineInterval(s.first, item.variable, refined);
@@ -505,8 +575,9 @@ ReducedNumericCongruenceDomain<NumDomainT>::reduceWithStatus(
                          congruenceChanged, changedCounters, extraQueue);
     }
   }
-  return {std::move(s), worklist.empty() ? ReductionStatus::FixedPoint
-                                      : ReductionStatus::BudgetExhausted,
+  return {std::move(s),
+          head >= worklist.size() ? ReductionStatus::FixedPoint
+                                  : ReductionStatus::BudgetExhausted,
           steps};
 }
 

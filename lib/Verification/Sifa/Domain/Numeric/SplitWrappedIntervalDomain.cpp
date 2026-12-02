@@ -7,6 +7,8 @@
 
 #include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -14,6 +16,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/MathExtras.h"
 #include "llvm/Support/raw_ostream.h"
 
 // #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
@@ -1007,69 +1010,89 @@ bool SplitWrappedInterval::reduceWithKnownBits(SplitWrappedInterval &sw,
   if (sw.width() != kb.bitWidth())
     return false;
 
+  const uint64_t widthMask = maskForWidth(w);
+  const uint64_t signBit = uint64_t{1} << (w - 1);
+  const uint64_t origZ = kb.knownZero().getZExtValue() & widthMask;
+  const uint64_t origO = kb.knownOne().getZExtValue() & widthMask;
+
   const SplitWrappedInterval origSW = sw;
-  const KnownBitsValue origKB = kb;
 
-  llvm::KnownBits msb0Mask(w);
-  msb0Mask.Zero.setSignBit();
-  llvm::KnownBits msb1Mask(w);
-  msb1Mask.One.setSignBit();
+  bool hasH0 = sw.hasH0_ && ((origO & signBit) == 0);
+  uint64_t lo0 = sw.lo0_, hi0 = sw.hi0_;
+  uint64_t hz0 = origZ | signBit;
+  uint64_t ho0 = origO;
 
-  KnownBitsValue kb0 = kb.meet(KnownBitsValue::fromKnownBits(msb0Mask));
-  KnownBitsValue kb1 = kb.meet(KnownBitsValue::fromKnownBits(msb1Mask));
+  bool hasH1 = sw.hasH1_ && ((origZ & signBit) == 0);
+  uint64_t lo1 = sw.lo1_, hi1 = sw.hi1_;
+  uint64_t hz1 = origZ;
+  uint64_t ho1 = origO | signBit;
 
   auto reduceOneHemisphere = [&](bool &hasH, uint64_t &lo, uint64_t &hi,
-                                 KnownBitsValue &hKB) {
-    if (!hasH || hKB.isBottom()) {
+                                 uint64_t &hz, uint64_t &ho) {
+    if (!hasH || (hz & ho) != 0) {
       hasH = false;
-      hKB = KnownBitsValue::bottom(w);
       return;
     }
     for (unsigned round = 0; round < 2; ++round) {
-      const uint64_t zMask = hKB.knownZero().getZExtValue();
-      const uint64_t oMask = hKB.knownOne().getZExtValue();
-      const auto newLo = minMatchGE(lo, zMask, oMask, w);
-      const auto newHi = maxMatchLE(hi, zMask, oMask, w);
+      const auto newLo = minMatchGE(lo, hz, ho, w);
+      const auto newHi = maxMatchLE(hi, hz, ho, w);
       if (!newLo || !newHi || *newLo > *newHi) {
         hasH = false;
-        hKB = KnownBitsValue::bottom(w);
         return;
       }
       const bool boundsChanged = (*newLo != lo || *newHi != hi);
       lo = *newLo;
       hi = *newHi;
 
-      const llvm::ConstantRange cr = llvm::ConstantRange::getNonEmpty(
-          llvm::APInt(w, lo), llvm::APInt(w, hi) + 1);
-      const KnownBitsValue nextKB =
-          hKB.meet(KnownBitsValue::fromConstantRange(cr));
-      if (nextKB.isBottom()) {
+      const uint64_t diff = lo ^ hi;
+      uint64_t commonMask;
+      if (diff == 0) {
+        commonMask = widthMask;
+      } else {
+        const unsigned varyingLowBits = 64u - llvm::countLeadingZeros(diff);
+        commonMask = (varyingLowBits >= w)
+                         ? uint64_t{0}
+                         : ((~uint64_t{0} << varyingLowBits) & widthMask);
+      }
+      const uint64_t nextZ = hz | ((~lo) & commonMask);
+      const uint64_t nextO = ho | (lo & commonMask);
+      if ((nextZ & nextO) != 0) {
         hasH = false;
-        hKB = KnownBitsValue::bottom(w);
         return;
       }
-      const bool bitsChanged = (nextKB != hKB);
-      hKB = nextKB;
+      const bool bitsChanged = (nextZ != hz || nextO != ho);
+      hz = nextZ;
+      ho = nextO;
       if (!boundsChanged && !bitsChanged)
         break;
     }
   };
 
-  bool hasH0 = sw.hasH0_;
-  uint64_t lo0 = sw.lo0_, hi0 = sw.hi0_;
-  bool hasH1 = sw.hasH1_;
-  uint64_t lo1 = sw.lo1_, hi1 = sw.hi1_;
+  reduceOneHemisphere(hasH0, lo0, hi0, hz0, ho0);
+  reduceOneHemisphere(hasH1, lo1, hi1, hz1, ho1);
 
-  reduceOneHemisphere(hasH0, lo0, hi0, kb0);
-  reduceOneHemisphere(hasH1, lo1, hi1, kb1);
-
-  sw = fromHemispheres(w, hasH0, lo0, hi0, hasH1, lo1, hi1);
-  kb = kb0.join(kb1);
-  if (sw.isBottom() || kb.isBottom()) {
+  if (!hasH0 && !hasH1) {
     sw = bottom(w);
     kb = KnownBitsValue::bottom(w);
+    return true;
   }
-  return (sw != origSW) || (kb != origKB);
+
+  sw = fromHemispheres(w, hasH0, lo0, hi0, hasH1, lo1, hi1);
+  const uint64_t outZ = (hasH0 && hasH1) ? (hz0 & hz1) : (hasH0 ? hz0 : hz1);
+  const uint64_t outO = (hasH0 && hasH1) ? (ho0 & ho1) : (hasH0 ? ho0 : ho1);
+  if (sw.isBottom() || (outZ & outO) != 0) {
+    sw = bottom(w);
+    kb = KnownBitsValue::bottom(w);
+    return true;
+  }
+  const bool kbChanged = (outZ != origZ || outO != origO);
+  if (kbChanged) {
+    llvm::KnownBits joined(w);
+    joined.Zero = llvm::APInt(w, outZ);
+    joined.One = llvm::APInt(w, outO);
+    kb = KnownBitsValue::fromKnownBits(std::move(joined));
+  }
+  return kbChanged || (sw != origSW);
 }
 
 SplitWrappedInterval
@@ -2919,28 +2942,23 @@ void ReducedSplitWrappedKnownBitsDomain::reduceVariable(State &state,
   }
 }
 
-void ReducedSplitWrappedKnownBitsDomain::reduce(State &state) {
+namespace {
+
+void reduceRegionMemoryCells(ReducedSplitWrappedKnownBitsState &state) {
   if (state.isBottom())
     return;
-  std::unordered_set<const llvm::Value *> vars;
-  state.splitWrapped.values().forEach(
-      [&](const llvm::Value *v, const SplitWrappedInterval &) {
-        vars.insert(v);
-      });
-  state.knownBits.values().forEach(
-      [&](const llvm::Value *v, const KnownBitsValue &) { vars.insert(v); });
-  for (const llvm::Value *v : vars) {
-    reduceVariable(state, v);
-    if (state.isBottom())
-      return;
-  }
-
-  // Also reduce matching cells in regionMemory().
-  std::set<RegionKey> keys;
+  if (state.splitWrapped.regionMemory().empty() &&
+      state.knownBits.regionMemory().empty())
+    return;
+  llvm::SmallVector<RegionKey, 16> keys;
+  keys.reserve(state.splitWrapped.regionMemory().entries().size() +
+               state.knownBits.regionMemory().entries().size());
   for (const auto &kv : state.splitWrapped.regionMemory().entries())
-    keys.insert(kv.first);
-  for (const auto &kv : state.knownBits.regionMemory().entries())
-    keys.insert(kv.first);
+    keys.push_back(kv.first);
+  for (const auto &kv : state.knownBits.regionMemory().entries()) {
+    if (state.splitWrapped.regionMemory().entries().count(kv.first) == 0)
+      keys.push_back(kv.first);
+  }
   for (const RegionKey &k : keys) {
     SplitWrappedInterval sw = state.splitWrapped.regionMemory().lookup(k);
     KnownBitsValue kb = state.knownBits.regionMemory().lookup(k);
@@ -2966,9 +2984,62 @@ void ReducedSplitWrappedKnownBitsDomain::reduce(State &state) {
   }
 }
 
+void collectConditionVars(
+    const llvm::Value *expr,
+    llvm::SmallVectorImpl<const llvm::Value *> &outVars,
+    llvm::SmallPtrSetImpl<const llvm::Value *> &seen, unsigned depth = 0) {
+  if (!expr || depth > 8 || llvm::isa<llvm::Constant>(expr))
+    return;
+  if (!seen.insert(expr).second)
+    return;
+  if (expr->getType()->isIntegerTy() &&
+      expr->getType()->getIntegerBitWidth() <= 64)
+    outVars.push_back(expr);
+  if (const auto *I = llvm::dyn_cast<llvm::Instruction>(expr)) {
+    if (llvm::isa<llvm::ICmpInst>(I) || llvm::isa<llvm::BinaryOperator>(I) ||
+        llvm::isa<llvm::CastInst>(I) || llvm::isa<llvm::SelectInst>(I)) {
+      for (const llvm::Value *op : I->operands())
+        collectConditionVars(op, outVars, seen, depth + 1);
+    }
+  }
+}
+
+} // namespace
+
+void ReducedSplitWrappedKnownBitsDomain::reduce(State &state) {
+  if (state.isBottom()) {
+    state.isReduced = true;
+    return;
+  }
+  if (!state.splitWrapped.values().empty() ||
+      !state.knownBits.values().empty()) {
+    const auto swSnapshot = state.splitWrapped.values();
+    const auto kbSnapshot = state.knownBits.values();
+    swSnapshot.forEach(
+        [&](const llvm::Value *v, const SplitWrappedInterval &) {
+          if (!state.isBottom())
+            reduceVariable(state, v);
+        });
+    if (state.isBottom()) {
+      state.isReduced = true;
+      return;
+    }
+    kbSnapshot.forEach([&](const llvm::Value *v, const KnownBitsValue &) {
+      if (!state.isBottom() && !swSnapshot.find(v))
+        reduceVariable(state, v);
+    });
+    if (state.isBottom()) {
+      state.isReduced = true;
+      return;
+    }
+  }
+  reduceRegionMemoryCells(state);
+  state.isReduced = true;
+}
+
 bool ReducedSplitWrappedKnownBitsDomain::leq(const State &a,
                                              const State &b) const {
-  if (a.isBottom())
+  if (&a == &b || a.isBottom())
     return true;
   if (b.isBottom())
     return false;
@@ -2978,12 +3049,22 @@ bool ReducedSplitWrappedKnownBitsDomain::leq(const State &a,
 
 ReducedSplitWrappedKnownBitsState
 ReducedSplitWrappedKnownBitsDomain::join(const State &a, const State &b) const {
+  if (&a == &b)
+    return a;
   if (a.isBottom())
     return b;
   if (b.isBottom())
     return a;
+  if (a.isReduced && b.isReduced &&
+      a.splitWrapped.values().sameRoot(b.splitWrapped.values()) &&
+      a.knownBits.values().sameRoot(b.knownBits.values()) &&
+      a.splitWrapped.regionMemory() == b.splitWrapped.regionMemory() &&
+      a.knownBits.regionMemory() == b.knownBits.regionMemory()) {
+    return State(swDomain_.join(a.splitWrapped, b.splitWrapped),
+                 kbDomain_.join(a.knownBits, b.knownBits), true);
+  }
   State res(swDomain_.join(a.splitWrapped, b.splitWrapped),
-            kbDomain_.join(a.knownBits, b.knownBits));
+            kbDomain_.join(a.knownBits, b.knownBits), false);
   reduce(res);
   return res;
 }
@@ -2992,8 +3073,18 @@ ReducedSplitWrappedKnownBitsState
 ReducedSplitWrappedKnownBitsDomain::meet(const State &a, const State &b) const {
   if (a.isBottom() || b.isBottom())
     return bottom();
+  if (&a == &b)
+    return a;
   State res(swDomain_.meet(a.splitWrapped, b.splitWrapped),
-            kbDomain_.meet(a.knownBits, b.knownBits));
+            kbDomain_.meet(a.knownBits, b.knownBits), false);
+  if (a.isReduced && b.isReduced &&
+      a.splitWrapped.values().sameRoot(b.splitWrapped.values()) &&
+      a.knownBits.values().sameRoot(b.knownBits.values()) &&
+      a.splitWrapped.regionMemory() == b.splitWrapped.regionMemory() &&
+      a.knownBits.regionMemory() == b.knownBits.regionMemory()) {
+    res.isReduced = true;
+    return res;
+  }
   reduce(res);
   return res;
 }
@@ -3007,7 +3098,7 @@ ReducedSplitWrappedKnownBitsDomain::widen(const State &previous,
     return next;
   // Delay reduction on widen to preserve widening termination.
   return State(swDomain_.widen(previous.splitWrapped, next.splitWrapped),
-               kbDomain_.widen(previous.knownBits, next.knownBits));
+               kbDomain_.widen(previous.knownBits, next.knownBits), false);
 }
 
 ReducedSplitWrappedKnownBitsState
@@ -3021,7 +3112,7 @@ ReducedSplitWrappedKnownBitsDomain::widenWithThresholds(
   // Delay reduction on widenWithThresholds to preserve widening termination.
   return State(swDomain_.widenWithThresholds(previous.splitWrapped,
                                              next.splitWrapped, thresholds),
-               kbDomain_.widen(previous.knownBits, next.knownBits));
+               kbDomain_.widen(previous.knownBits, next.knownBits), false);
 }
 
 ReducedSplitWrappedKnownBitsState
@@ -3029,8 +3120,10 @@ ReducedSplitWrappedKnownBitsDomain::narrow(const State &previous,
                                            const State &next) const {
   if (previous.isBottom() || next.isBottom())
     return bottom();
+  if (&previous == &next && previous.isReduced)
+    return previous;
   State res(swDomain_.narrow(previous.splitWrapped, next.splitWrapped),
-            kbDomain_.narrow(previous.knownBits, next.knownBits));
+            kbDomain_.narrow(previous.knownBits, next.knownBits), false);
   reduce(res);
   return res;
 }
@@ -3043,7 +3136,7 @@ ReducedSplitWrappedKnownBitsDomain::narrowWithThresholds(
     return bottom();
   State res(swDomain_.narrowWithThresholds(previous.splitWrapped,
                                            next.splitWrapped, thresholds),
-            kbDomain_.narrow(previous.knownBits, next.knownBits));
+            kbDomain_.narrow(previous.knownBits, next.knownBits), false);
   reduce(res);
   return res;
 }
@@ -3054,8 +3147,99 @@ ReducedSplitWrappedKnownBitsDomain::post(const Transition &t,
   if (in.isBottom())
     return in;
   State res(swDomain_.post(t, in.splitWrapped),
-            kbDomain_.post(t, in.knownBits));
-  reduce(res);
+            kbDomain_.post(t, in.knownBits), false);
+  if (res.isBottom()) {
+    res.isReduced = true;
+    return res;
+  }
+  if (!in.isReduced || t.kind != TransitionKind::Edge || !t.source) {
+    reduce(res);
+    return res;
+  }
+
+  bool wroteMem = false;
+  llvm::SmallVector<const llvm::Value *, 16> condVars;
+  llvm::SmallPtrSet<const llvm::Value *, 16> condSeen;
+
+  auto it = t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
+  while (it != t.source->end() && llvm::isa<llvm::PHINode>(&*it))
+    ++it;
+  for (; it != t.source->end(); ++it) {
+    const llvm::Instruction &I = *it;
+    if (&I == t.stopBefore || I.isTerminator())
+      break;
+    if (I.mayWriteToMemory())
+      wroteMem = true;
+    if (I.getType()->isIntegerTy() && I.getType()->getIntegerBitWidth() <= 64) {
+      reduceVariable(res, &I);
+      if (res.isBottom())
+        return res;
+    } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
+      const llvm::Value *op = CB->getCalledOperand()
+                                  ? CB->getCalledOperand()->stripPointerCasts()
+                                  : nullptr;
+      const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
+      if (callee &&
+          (callee->getName() == "llvm.assume" ||
+           callee->getName() == "__VERIFIER_assume" ||
+           callee->getName() == "__CPROVER_assume") &&
+          CB->arg_size() >= 1) {
+        collectConditionVars(CB->getArgOperand(0), condVars, condSeen);
+      }
+    }
+  }
+  if (t.stopBefore == nullptr && t.landsAtBlockEntry()) {
+    const llvm::Instruction *term = t.source->getTerminator();
+    if (const auto *br = llvm::dyn_cast_or_null<llvm::BranchInst>(term);
+        br && br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1)) {
+      collectConditionVars(br->getCondition(), condVars, condSeen);
+    } else if (const auto *sw = llvm::dyn_cast_or_null<llvm::SwitchInst>(term)) {
+      if (const llvm::Value *cond = sw->getCondition()) {
+        if (cond->getType()->isIntegerTy() &&
+            cond->getType()->getIntegerBitWidth() <= 64) {
+          reduceVariable(res, cond);
+          if (res.isBottom())
+            return res;
+        }
+      }
+    }
+    if (t.target) {
+      for (const llvm::Instruction &I : *t.target) {
+        if (!llvm::isa<llvm::PHINode>(&I))
+          break;
+        if (I.getType()->isIntegerTy() &&
+            I.getType()->getIntegerBitWidth() <= 64) {
+          reduceVariable(res, &I);
+          if (res.isBottom())
+            return res;
+        }
+      }
+    } else if (t.targetOrdinal == 0) {
+      const llvm::Function &F = *t.source->getParent();
+      if (!F.empty()) {
+        if (const auto *ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(
+                t.source->getTerminator());
+            ret && ret->getNumOperands() > 0 &&
+            ret->getReturnValue()->getType()->isIntegerTy() &&
+            ret->getReturnValue()->getType()->getIntegerBitWidth() <= 64) {
+          reduceVariable(res, &F.getEntryBlock());
+          if (res.isBottom())
+            return res;
+        }
+      }
+    }
+  }
+  for (const llvm::Value *cv : condVars) {
+    reduceVariable(res, cv);
+    if (res.isBottom())
+      return res;
+  }
+  if (wroteMem) {
+    reduceRegionMemoryCells(res);
+    if (res.isBottom())
+      return res;
+  }
+  res.isReduced = true;
   return res;
 }
 
@@ -3065,7 +3249,23 @@ ReducedSplitWrappedKnownBitsDomain::postCall(const Transition &t,
   if (callerState.isBottom())
     return callerState;
   State res(swDomain_.postCall(t, callerState.splitWrapped),
-            kbDomain_.postCall(t, callerState.knownBits));
+            kbDomain_.postCall(t, callerState.knownBits), false);
+  if (res.isBottom()) {
+    res.isReduced = true;
+    return res;
+  }
+  if (callerState.isReduced && t.callee) {
+    for (const llvm::Argument &formal : t.callee->args()) {
+      if (formal.getType()->isIntegerTy() &&
+          formal.getType()->getIntegerBitWidth() <= 64) {
+        reduceVariable(res, &formal);
+        if (res.isBottom())
+          return res;
+      }
+    }
+    res.isReduced = true;
+    return res;
+  }
   reduce(res);
   return res;
 }
@@ -3079,7 +3279,23 @@ ReducedSplitWrappedKnownBitsDomain::postReturn(
   State res(swDomain_.postReturn(t, callerState.splitWrapped,
                                  calleeSummary.splitWrapped),
             kbDomain_.postReturn(t, callerState.knownBits,
-                                 calleeSummary.knownBits));
+                                 calleeSummary.knownBits),
+            false);
+  if (res.isBottom()) {
+    res.isReduced = true;
+    return res;
+  }
+  if (callerState.isReduced && calleeSummary.isReduced) {
+    if (t.call && t.call->getType()->isIntegerTy() &&
+        t.call->getType()->getIntegerBitWidth() <= 64) {
+      reduceVariable(res, t.call);
+      if (res.isBottom())
+        return res;
+    }
+    reduceRegionMemoryCells(res);
+    res.isReduced = true;
+    return res;
+  }
   reduce(res);
   return res;
 }
@@ -3152,7 +3368,23 @@ ReducedSplitWrappedKnownBitsDomain::assumeCondition(
   if (in.isBottom())
     return in;
   State res(swDomain_.assumeCondition(in.splitWrapped, condition, truthy),
-            kbDomain_.assumeCondition(in.knownBits, condition, truthy));
+            kbDomain_.assumeCondition(in.knownBits, condition, truthy), false);
+  if (res.isBottom()) {
+    res.isReduced = true;
+    return res;
+  }
+  if (in.isReduced) {
+    llvm::SmallVector<const llvm::Value *, 16> condVars;
+    llvm::SmallPtrSet<const llvm::Value *, 16> condSeen;
+    collectConditionVars(condition, condVars, condSeen);
+    for (const llvm::Value *cv : condVars) {
+      reduceVariable(res, cv);
+      if (res.isBottom())
+        return res;
+    }
+    res.isReduced = true;
+    return res;
+  }
   reduce(res);
   return res;
 }

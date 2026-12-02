@@ -14,6 +14,8 @@
 
 #pragma once
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -104,11 +106,11 @@ struct PartitionKey {
   static constexpr std::size_t kDefaultMaxVars = 4;
 
   /// Strictly sorted by `first` with unique `first` pointers.
-  std::vector<Entry> bindings;
+  llvm::SmallVector<Entry, 4> bindings;
 
   PartitionKey() = default;
-  explicit PartitionKey(std::vector<Entry> entries)
-      : bindings(std::move(entries)) {
+  explicit PartitionKey(llvm::ArrayRef<Entry> entries)
+      : bindings(entries.begin(), entries.end()) {
     std::sort(bindings.begin(), bindings.end(),
               [](const Entry &a, const Entry &b) { return a.first < b.first; });
     bindings.erase(
@@ -230,6 +232,26 @@ struct PartitionKey {
       }
     }
     return j == general.bindings.size();
+  }
+
+  /// Zero-allocation count of identical `(var, val)` bindings.
+  std::size_t commonBindingCount(const PartitionKey &other) const noexcept {
+    std::size_t count = 0;
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < bindings.size() && j < other.bindings.size()) {
+      if (bindings[i].first < other.bindings[j].first) {
+        ++i;
+      } else if (other.bindings[j].first < bindings[i].first) {
+        ++j;
+      } else {
+        if (bindings[i].second == other.bindings[j].second)
+          ++count;
+        ++i;
+        ++j;
+      }
+    }
+    return count;
   }
 
   /// Intersection of identical `(var, val)` bindings (used when coalescing).
@@ -435,31 +457,63 @@ public:
   bool isTop(const State &s) const override { return leq(top(), s); }
 
   bool leq(const State &a, const State &b) const override {
-    if (isBottom(a))
+    if (&a == &b || isBottom(a))
       return true;
     if (isBottom(b))
       return false;
-    for (const auto &pa : a.partitions()) {
+    const auto &aParts = a.partitions();
+    const auto &bParts = b.partitions();
+    if (aParts.size() == 1 && bParts.size() == 1) {
+      const auto &pa = *aParts.begin();
+      const auto &pb = *bParts.begin();
+      if (pa.first.isMoreSpecificThan(pb.first))
+        return base_.leq(pa.second, pb.second);
+      return base_.isBottom(pa.second);
+    }
+    const auto emptyIt = bParts.begin();
+    const bool bHasEmpty = (emptyIt != bParts.end() && emptyIt->first.empty() &&
+                            !base_.isBottom(emptyIt->second));
+    for (const auto &pa : aParts) {
       if (base_.isBottom(pa.second))
         continue;
+      auto exact = bParts.find(pa.first);
+      if (exact != bParts.end() && !base_.isBottom(exact->second) &&
+          base_.leq(pa.second, exact->second))
+        continue;
+      if (bHasEmpty && base_.leq(pa.second, emptyIt->second))
+        continue;
       BaseState covered = base_.bottom();
-      for (const auto &pb : b.partitions()) {
+      bool satisfied = false;
+      for (const auto &pb : bParts) {
         if (base_.isBottom(pb.second))
           continue;
-        if (pa.first.isMoreSpecificThan(pb.first))
+        if (pa.first.isMoreSpecificThan(pb.first)) {
           covered = base_.join(covered, pb.second);
+          if (base_.leq(pa.second, covered)) {
+            satisfied = true;
+            break;
+          }
+        }
       }
-      if (!base_.leq(pa.second, covered))
+      if (!satisfied)
         return false;
     }
     return true;
   }
 
   State join(const State &a, const State &b) const override {
+    if (&a == &b)
+      return a;
     if (isBottom(a))
       return normalize(b);
     if (isBottom(b))
       return normalize(a);
+    if (a.partitions().size() == 1 && b.partitions().size() == 1) {
+      const auto &pa = *a.partitions().begin();
+      const auto &pb = *b.partitions().begin();
+      if (pa.first == pb.first)
+        return lift(base_.join(pa.second, pb.second), pa.first);
+    }
     State out = normalize(a);
     for (const auto &kv : b.partitions()) {
       if (base_.isBottom(kv.second))
@@ -467,7 +521,8 @@ public:
       insertOrJoin(out, kv.first, kv.second);
     }
     out.setWidenedCollapsed(false);
-    return coalesceToCap(std::move(out));
+    coalesceToCapInPlace(out);
+    return out;
   }
 
   State widen(const State &prev, const State &next) const override {
@@ -559,16 +614,30 @@ public:
     if (isBottom(in))
       return bottom();
     State out;
-    for (const auto &kv : in.partitions()) {
-      if (base_.isBottom(kv.second))
-        continue;
-      BaseState nextState = base_.post(t, kv.second);
-      if (base_.isBottom(nextState))
-        continue;
-      PartitionKey nextKey = updateKeyForTransition(t, kv.first, nextState);
-      insertOrJoin(out, nextKey, std::move(nextState));
+    if constexpr (std::is_same_v<LabelT, Transition>) {
+      const TransitionKeyPlan plan = buildTransitionKeyPlan(t, in);
+      for (const auto &kv : in.partitions()) {
+        if (base_.isBottom(kv.second))
+          continue;
+        BaseState nextState = base_.post(t, kv.second);
+        if (base_.isBottom(nextState))
+          continue;
+        PartitionKey nextKey = applyTransitionKeyPlan(plan, kv.first, nextState);
+        insertOrJoin(out, nextKey, std::move(nextState));
+      }
+    } else {
+      for (const auto &kv : in.partitions()) {
+        if (base_.isBottom(kv.second))
+          continue;
+        BaseState nextState = base_.post(t, kv.second);
+        if (base_.isBottom(nextState))
+          continue;
+        insertOrJoin(out, kv.first, std::move(nextState));
+      }
     }
-    return coalesceToCap(std::move(out));
+    if (out.size() > maxPartitions_)
+      coalesceToCapInPlace(out);
+    return out;
   }
 
   State postCall(const Label &t, const State &callerState) const override {
@@ -583,7 +652,7 @@ public:
         continue;
       PartitionKey projectedKey = kv.first;
       if constexpr (std::is_same_v<LabelT, Transition>) {
-        if (t.callee) {
+        if (t.callee && !projectedKey.empty()) {
           projectedKey = projectedKey.eraseIf([&](const llvm::Value *v) {
             return partitioning_detail::isFunctionLocalValue(t.callee, v);
           });
@@ -591,7 +660,9 @@ public:
       }
       insertOrJoin(out, projectedKey, std::move(calleeIn));
     }
-    return coalesceToCap(std::move(out));
+    if (out.size() > maxPartitions_)
+      coalesceToCapInPlace(out);
+    return out;
   }
 
   State postCall(const State &callerState) const override {
@@ -607,38 +678,65 @@ public:
       if (!base_.isBottom(calleeIn))
         insertOrJoin(out, kv.first, std::move(calleeIn));
     }
-    return coalesceToCap(std::move(out));
+    return out;
   }
 
   State postReturn(const Label &t, const State &callerState,
                    const State &calleeSummary) const override {
     if (isBottom(callerState) || isBottom(calleeSummary))
       return bottom();
-    const BaseState collapsedSummary = collapse(calleeSummary);
+    if (callerState.partitions().size() == 1 &&
+        calleeSummary.partitions().size() == 1) {
+      const auto &ck = *callerState.partitions().begin();
+      const auto &sk = *calleeSummary.partitions().begin();
+      PartitionKey cleanCalleeKey = sk.first;
+      if constexpr (std::is_same_v<LabelT, Transition>) {
+        if (t.callee && !cleanCalleeKey.empty()) {
+          cleanCalleeKey = cleanCalleeKey.eraseIf([&](const llvm::Value *v) {
+            return partitioning_detail::isFunctionLocalValue(t.callee, v);
+          });
+        }
+      }
+      BaseState retState = base_.postReturn(t, ck.second, sk.second);
+      if (base_.isBottom(retState))
+        return bottom();
+      PartitionKey outKey = ck.first.isCompatibleWith(cleanCalleeKey)
+                                ? ck.first.mergeCompatible(cleanCalleeKey,
+                                                           maxKeyVars_)
+                                : ck.first;
+      return lift(std::move(retState), std::move(outKey));
+    }
+    State groupedCallee;
+    for (const auto &sk : calleeSummary.partitions()) {
+      if (base_.isBottom(sk.second))
+        continue;
+      PartitionKey cleanCalleeKey = sk.first;
+      if constexpr (std::is_same_v<LabelT, Transition>) {
+        if (t.callee && !cleanCalleeKey.empty()) {
+          cleanCalleeKey = cleanCalleeKey.eraseIf([&](const llvm::Value *v) {
+            return partitioning_detail::isFunctionLocalValue(t.callee, v);
+          });
+        }
+      }
+      insertOrJoin(groupedCallee, cleanCalleeKey, sk.second);
+    }
+    if (groupedCallee.empty())
+      return bottom();
+    const BaseState collapsedSummary = collapse(groupedCallee);
     State out;
     for (const auto &ck : callerState.partitions()) {
       if (base_.isBottom(ck.second))
         continue;
       bool matchedAny = false;
-      for (const auto &sk : calleeSummary.partitions()) {
-        if (base_.isBottom(sk.second))
-          continue;
-        PartitionKey cleanCalleeKey = sk.first;
-        if constexpr (std::is_same_v<LabelT, Transition>) {
-          if (t.callee) {
-            cleanCalleeKey = cleanCalleeKey.eraseIf([&](const llvm::Value *v) {
-              return partitioning_detail::isFunctionLocalValue(t.callee, v);
-            });
-          }
-        }
-        if (!ck.first.isCompatibleWith(cleanCalleeKey))
+      for (const auto &sk : groupedCallee.partitions()) {
+        if (!ck.first.isCompatibleWith(sk.first))
           continue;
         matchedAny = true;
         BaseState retState = base_.postReturn(t, ck.second, sk.second);
         if (base_.isBottom(retState))
           continue;
         PartitionKey mergedKey =
-            ck.first.mergeCompatible(cleanCalleeKey, maxKeyVars_);
+            ck.first.mergeCompatible(sk.first, maxKeyVars_);
         insertOrJoin(out, mergedKey, std::move(retState));
       }
       if (!matchedAny) {
@@ -647,7 +745,9 @@ public:
           insertOrJoin(out, ck.first, std::move(retState));
       }
     }
-    return coalesceToCap(std::move(out));
+    if (out.size() > maxPartitions_)
+      coalesceToCapInPlace(out);
+    return out;
   }
 
   State postReturn(const State &callerState,
@@ -769,14 +869,22 @@ private:
                     BaseState state) const {
     if (base_.isBottom(state))
       return;
-    auto it = out.partitions().find(key);
-    if (it == out.partitions().end())
-      out.partitions().emplace(key, std::move(state));
-    else
+    auto [it, inserted] = out.partitions().try_emplace(key, std::move(state));
+    if (!inserted)
       it->second = base_.join(it->second, state);
   }
 
+  bool hasAnyBottom(const State &s) const {
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        return true;
+    }
+    return false;
+  }
+
   State normalize(const State &s) const {
+    if (!hasAnyBottom(s))
+      return s;
     State out;
     out.setWidenedCollapsed(s.isWidenedCollapsed());
     for (const auto &kv : s.partitions()) {
@@ -786,28 +894,72 @@ private:
     return out;
   }
 
-  /// Coalesce partitions until `size <= maxPartitions_`.
-  /// Merging `(k1, s1)` and `(k2, s2)` under `k1.commonBindings(k2)` with
-  /// `base_.join(s1, s2)` preserves soundness (`k1, k2` are both more specific
-  /// than `k1.commonBindings(k2)`).
-  State coalesceToCap(State s) const {
-    while (s.partitions().size() > maxPartitions_) {
-      auto &parts = s.partitions();
-      // Prefer merging a pair sharing the longest common key prefix to
-      // minimize precision loss; ties break by oldest/smallest keys.
+  void coalesceToCapInPlace(State &s) const {
+    auto &parts = s.partitions();
+    while (parts.size() > maxPartitions_) {
+      // Lexicographic ordering of PartitionKey groups keys sharing prefixes
+      // adjacently. Scan adjacent pairs in O(K) first, and only perform a
+      // bounded full pairwise scan for small maps when adjacent keys share 0
+      // bindings.
       auto bestA = parts.begin();
       auto bestB = std::next(bestA);
-      std::size_t bestCommon = bestA->first.commonBindings(bestB->first).size();
+      std::size_t bestCommon = bestA->first.commonBindingCount(bestB->first);
 
-      for (auto itA = parts.begin(); itA != parts.end(); ++itA) {
-        for (auto itB = std::next(itA); itB != parts.end(); ++itB) {
-          const std::size_t c = itA->first.commonBindings(itB->first).size();
+      if (bestCommon < maxKeyVars_) {
+        for (auto it = bestB; std::next(it) != parts.end(); ++it) {
+          auto nxt = std::next(it);
+          const std::size_t c = it->first.commonBindingCount(nxt->first);
           if (c > bestCommon) {
             bestCommon = c;
-            bestA = itA;
-            bestB = itB;
+            bestA = it;
+            bestB = nxt;
+            if (bestCommon >= maxKeyVars_)
+              break;
           }
         }
+        if (bestCommon == 0 && parts.size() <= 24) {
+          for (auto itA = parts.begin(); itA != parts.end(); ++itA) {
+            if (itA->first.empty())
+              continue;
+            for (auto itB = std::next(itA); itB != parts.end(); ++itB) {
+              if (itB->first.empty())
+                continue;
+              const std::size_t c = itA->first.commonBindingCount(itB->first);
+              if (c > bestCommon) {
+                bestCommon = c;
+                bestA = itA;
+                bestB = itB;
+                if (bestCommon >= maxKeyVars_)
+                  break;
+              }
+            }
+            if (bestCommon >= maxKeyVars_)
+              break;
+          }
+        }
+      }
+
+      if (bestCommon == 0) {
+        // When no pair shares any binding (or in a large map with disjoint
+        // adjacent prefixes), collapsing into emptyKey() shrinks to cap in O(K).
+        PartitionKey emptyKey = PartitionKey::emptyKey();
+        BaseState emptyState = base_.join(bestA->second, bestB->second);
+        auto existingEmpty = parts.find(emptyKey);
+        if (existingEmpty != parts.end() && existingEmpty != bestA &&
+            existingEmpty != bestB)
+          emptyState = base_.join(existingEmpty->second, emptyState);
+        parts.erase(bestB);
+        parts.erase(bestA);
+        auto [emptyIt, inserted] =
+            parts.try_emplace(std::move(emptyKey), std::move(emptyState));
+        if (!inserted)
+          emptyIt->second = std::move(emptyState);
+        while (parts.size() > maxPartitions_) {
+          auto victim = std::next(parts.begin());
+          emptyIt->second = base_.join(emptyIt->second, victim->second);
+          parts.erase(victim);
+        }
+        break;
       }
 
       PartitionKey mergedKey = bestA->first.commonBindings(bestB->first);
@@ -816,6 +968,14 @@ private:
       parts.erase(bestA);
       insertOrJoin(s, mergedKey, std::move(mergedState));
     }
+  }
+
+  /// Coalesce partitions until `size <= maxPartitions_`.
+  /// Merging `(k1, s1)` and `(k2, s2)` under `k1.commonBindings(k2)` with
+  /// `base_.join(s1, s2)` preserves soundness (`k1, k2` are both more specific
+  /// than `k1.commonBindings(k2)`).
+  State coalesceToCap(State s) const {
+    coalesceToCapInPlace(s);
     return s;
   }
 
@@ -827,8 +987,20 @@ private:
     if (isBottom(next))
       return normalize(prev);
 
-    const State pNorm = normalize(prev);
-    const State nNorm = normalize(next);
+    std::optional<State> pStorage;
+    const State *pPtr = &prev;
+    if (hasAnyBottom(prev)) {
+      pStorage.emplace(normalize(prev));
+      pPtr = &*pStorage;
+    }
+    std::optional<State> nStorage;
+    const State *nPtr = &next;
+    if (hasAnyBottom(next)) {
+      nStorage.emplace(normalize(next));
+      nPtr = &*nStorage;
+    }
+    const State &pNorm = *pPtr;
+    const State &nNorm = *nPtr;
 
     // Once collapsed by widening, stay collapsed so widening is guaranteed to
     // converge in finitely many steps (no split/collapse oscillation).
@@ -839,14 +1011,29 @@ private:
       return out;
     }
 
-    // Count distinct keys across prev and next.
-    std::set<PartitionKey> allKeys;
-    for (const auto &kv : pNorm.partitions())
-      allKeys.insert(kv.first);
-    for (const auto &kv : nNorm.partitions())
-      allKeys.insert(kv.first);
+    // Count distinct sorted keys across pNorm and nNorm without allocations.
+    const auto &pParts = pNorm.partitions();
+    const auto &nParts = nNorm.partitions();
+    std::size_t distinctCount = 0;
+    {
+      auto itP = pParts.begin();
+      auto itN = nParts.begin();
+      while (itP != pParts.end() && itN != nParts.end()) {
+        ++distinctCount;
+        if (itP->first < itN->first)
+          ++itP;
+        else if (itN->first < itP->first)
+          ++itN;
+        else {
+          ++itP;
+          ++itN;
+        }
+      }
+      distinctCount += static_cast<std::size_t>(std::distance(itP, pParts.end()));
+      distinctCount += static_cast<std::size_t>(std::distance(itN, nParts.end()));
+    }
 
-    if (allKeys.size() > maxPartitions_) {
+    if (distinctCount > maxPartitions_) {
       BaseState w = widenFn(collapse(pNorm), collapse(nNorm));
       State out = lift(std::move(w), PartitionKey::emptyKey());
       out.setWidenedCollapsed(true);
@@ -854,17 +1041,25 @@ private:
     }
 
     State out;
-    for (const PartitionKey &k : allKeys) {
-      auto itP = pNorm.partitions().find(k);
-      auto itN = nNorm.partitions().find(k);
-      if (itP != pNorm.partitions().end() && itN != nNorm.partitions().end()) {
-        insertOrJoin(out, k, widenFn(itP->second, itN->second));
-      } else if (itP != pNorm.partitions().end()) {
-        insertOrJoin(out, k, itP->second);
+    auto itP = pParts.begin();
+    auto itN = nParts.begin();
+    while (itP != pParts.end() && itN != nParts.end()) {
+      if (itP->first < itN->first) {
+        insertOrJoin(out, itP->first, itP->second);
+        ++itP;
+      } else if (itN->first < itP->first) {
+        insertOrJoin(out, itN->first, itN->second);
+        ++itN;
       } else {
-        insertOrJoin(out, k, itN->second);
+        insertOrJoin(out, itP->first, widenFn(itP->second, itN->second));
+        ++itP;
+        ++itN;
       }
     }
+    for (; itP != pParts.end(); ++itP)
+      insertOrJoin(out, itP->first, itP->second);
+    for (; itN != nParts.end(); ++itN)
+      insertOrJoin(out, itN->first, itN->second);
     return out;
   }
 
@@ -893,105 +1088,127 @@ private:
     return coalesceToCap(std::move(out));
   }
 
-  PartitionKey updateKeyForTransition(const Label &t,
-                                      const PartitionKey &inKey,
-                                      const BaseState &nextState) const {
-    PartitionKey key = inKey;
-    if constexpr (std::is_same_v<LabelT, Transition>) {
-      if (t.kind != TransitionKind::Edge || !t.source)
-        return key;
+  struct TransitionKeyPlan {
+    bool validEdge = false;
+    llvm::SmallVector<const llvm::Value *, 8> killedVars;
+    llvm::SmallVector<PartitionKey::Entry, 2> addedBindings;
+  };
 
-      // Drop stale bindings for SSA definitions re-executed in this segment
-      // (e.g., across loop backedges) or incoming PHIs at t.target.
-      if (!key.empty()) {
-        auto it =
-            t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
-        while (it != t.source->end() && llvm::isa<llvm::PHINode>(&*it))
-          ++it;
-        for (; it != t.source->end(); ++it) {
-          const llvm::Instruction &I = *it;
-          if (&I == t.stopBefore || I.isTerminator())
+  TransitionKeyPlan buildTransitionKeyPlan(const Transition &t,
+                                           const State &in) const {
+    TransitionKeyPlan plan;
+    if (t.kind != TransitionKind::Edge || !t.source)
+      return plan;
+    plan.validEdge = true;
+
+    bool anyNonEmptyKey = false;
+    for (const auto &kv : in.partitions()) {
+      if (!kv.first.empty()) {
+        anyNonEmptyKey = true;
+        break;
+      }
+    }
+    if (anyNonEmptyKey) {
+      auto it =
+          t.segmentStart ? t.segmentStart->getIterator() : t.source->begin();
+      while (it != t.source->end() && llvm::isa<llvm::PHINode>(&*it))
+        ++it;
+      for (; it != t.source->end(); ++it) {
+        const llvm::Instruction &I = *it;
+        if (&I == t.stopBefore || I.isTerminator())
+          break;
+        if (!I.getType()->isVoidTy())
+          plan.killedVars.push_back(&I);
+      }
+      if (t.target && t.landsAtBlockEntry()) {
+        for (const llvm::Instruction &I : *t.target) {
+          if (!llvm::isa<llvm::PHINode>(&I))
             break;
-          if (key.contains(&I))
-            key = key.withoutVar(&I);
-        }
-        if (t.target && t.landsAtBlockEntry()) {
-          for (const llvm::Instruction &I : *t.target) {
-            if (!llvm::isa<llvm::PHINode>(&I))
-              break;
-            if (key.contains(&I))
-              key = key.withoutVar(&I);
-          }
+          plan.killedVars.push_back(&I);
         }
       }
+    }
 
-      // Tag branch guards and switch discriminants on terminator edges.
-      if (t.stopBefore == nullptr && t.landsAtBlockEntry()) {
-        const llvm::Instruction *term = t.source->getTerminator();
-        if (const auto *br = llvm::dyn_cast_or_null<llvm::BranchInst>(term)) {
-          if (br->isConditional() &&
-              br->getSuccessor(0) != br->getSuccessor(1)) {
-            const llvm::Value *cond = br->getCondition();
-            const int64_t branchVal = (br->getSuccessor(0) == t.target) ? 1 : 0;
-            if (shouldPartitionOn(cond, /*isBoolGuard=*/true))
-              key = key.withBinding(cond, branchVal, maxKeyVars_);
+    if (t.stopBefore == nullptr && t.landsAtBlockEntry()) {
+      const llvm::Instruction *term = t.source->getTerminator();
+      if (const auto *br = llvm::dyn_cast_or_null<llvm::BranchInst>(term)) {
+        if (br->isConditional() && br->getSuccessor(0) != br->getSuccessor(1)) {
+          const llvm::Value *cond = br->getCondition();
+          const int64_t branchVal = (br->getSuccessor(0) == t.target) ? 1 : 0;
+          if (shouldPartitionOn(cond, /*isBoolGuard=*/true))
+            plan.addedBindings.emplace_back(cond, branchVal);
 
-            // Also recognize `icmp eq/ne %flag, C` patterns for flag variables.
-            if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(cond)) {
-              const llvm::Value *lhs = cmp->getOperand(0);
-              const llvm::Value *rhs = cmp->getOperand(1);
-              const auto *cLhs = llvm::dyn_cast<llvm::ConstantInt>(lhs);
-              const auto *cRhs = llvm::dyn_cast<llvm::ConstantInt>(rhs);
-              if ((cLhs != nullptr) != (cRhs != nullptr)) {
-                const llvm::ConstantInt *ci = cLhs ? cLhs : cRhs;
-                const llvm::Value *var = cLhs ? rhs : lhs;
-                if (ci->getBitWidth() <= 64 && !llvm::isa<llvm::Constant>(var)) {
-                  const int64_t cVal = ci->getSExtValue();
-                  const llvm::CmpInst::Predicate pred =
-                      branchVal == 1 ? cmp->getPredicate()
-                                     : cmp->getInversePredicate();
-                  if (pred == llvm::CmpInst::ICMP_EQ &&
-                      (partitionVars_.count(var) != 0 ||
-                       (autoPartition_ && var->getType()->isIntegerTy(1)))) {
-                    key = key.withBinding(var, cVal, maxKeyVars_);
-                  } else if (pred == llvm::CmpInst::ICMP_NE && cVal == 0 &&
-                             var->getType()->isIntegerTy(1) &&
-                             shouldPartitionOn(var, /*isBoolGuard=*/true)) {
-                    key = key.withBinding(var, 1, maxKeyVars_);
-                  }
+          if (const auto *cmp = llvm::dyn_cast<llvm::ICmpInst>(cond)) {
+            const llvm::Value *lhs = cmp->getOperand(0);
+            const llvm::Value *rhs = cmp->getOperand(1);
+            const auto *cLhs = llvm::dyn_cast<llvm::ConstantInt>(lhs);
+            const auto *cRhs = llvm::dyn_cast<llvm::ConstantInt>(rhs);
+            if ((cLhs != nullptr) != (cRhs != nullptr)) {
+              const llvm::ConstantInt *ci = cLhs ? cLhs : cRhs;
+              const llvm::Value *var = cLhs ? rhs : lhs;
+              if (ci->getBitWidth() <= 64 && !llvm::isa<llvm::Constant>(var)) {
+                const int64_t cVal = ci->getSExtValue();
+                const llvm::CmpInst::Predicate pred =
+                    branchVal == 1 ? cmp->getPredicate()
+                                   : cmp->getInversePredicate();
+                if (pred == llvm::CmpInst::ICMP_EQ &&
+                    (partitionVars_.count(var) != 0 ||
+                     (autoPartition_ && var->getType()->isIntegerTy(1)))) {
+                  plan.addedBindings.emplace_back(var, cVal);
+                } else if (pred == llvm::CmpInst::ICMP_NE && cVal == 0 &&
+                           var->getType()->isIntegerTy(1) &&
+                           shouldPartitionOn(var, /*isBoolGuard=*/true)) {
+                  plan.addedBindings.emplace_back(var, 1);
                 }
               }
             }
           }
-        } else if (const auto *sw =
-                       llvm::dyn_cast_or_null<llvm::SwitchInst>(term)) {
-          const llvm::Value *disc = sw->getCondition();
-          if (t.target && t.target != sw->getDefaultDest() &&
-              shouldPartitionOn(disc, /*isBoolGuard=*/true)) {
-            std::optional<int64_t> uniqueVal;
-            bool multiple = false;
-            for (const auto &ch : sw->cases()) {
-              if (ch.getCaseSuccessor() != t.target)
-                continue;
-              const llvm::ConstantInt *cv = ch.getCaseValue();
-              if (!cv || cv->getBitWidth() > 64) {
-                multiple = true;
-                break;
-              }
-              if (uniqueVal.has_value()) {
-                multiple = true;
-                break;
-              }
-              uniqueVal = cv->getSExtValue();
+        }
+      } else if (const auto *sw = llvm::dyn_cast_or_null<llvm::SwitchInst>(term)) {
+        const llvm::Value *disc = sw->getCondition();
+        if (t.target && t.target != sw->getDefaultDest() &&
+            shouldPartitionOn(disc, /*isBoolGuard=*/true)) {
+          std::optional<int64_t> uniqueVal;
+          bool multiple = false;
+          for (const auto &ch : sw->cases()) {
+            if (ch.getCaseSuccessor() != t.target)
+              continue;
+            const llvm::ConstantInt *cv = ch.getCaseValue();
+            if (!cv || cv->getBitWidth() > 64) {
+              multiple = true;
+              break;
             }
-            if (uniqueVal.has_value() && !multiple)
-              key = key.withBinding(disc, *uniqueVal, maxKeyVars_);
+            if (uniqueVal.has_value()) {
+              multiple = true;
+              break;
+            }
+            uniqueVal = cv->getSExtValue();
           }
+          if (uniqueVal.has_value() && !multiple)
+            plan.addedBindings.emplace_back(disc, *uniqueVal);
         }
       }
+    }
+    return plan;
+  }
 
-      // Synchronize explicit partition variables with singleton base intervals.
-      if constexpr (partitioning_detail::HasQueryInterval<BaseDomainT>::value) {
+  PartitionKey applyTransitionKeyPlan(const TransitionKeyPlan &plan,
+                                      const PartitionKey &inKey,
+                                      const BaseState &nextState) const {
+    if (!plan.validEdge)
+      return inKey;
+    PartitionKey key = inKey;
+    if (!key.empty() && !plan.killedVars.empty()) {
+      for (const llvm::Value *v : plan.killedVars) {
+        if (key.contains(v))
+          key = key.withoutVar(v);
+      }
+    }
+    for (const auto &binding : plan.addedBindings)
+      key = key.withBinding(binding.first, binding.second, maxKeyVars_);
+
+    if constexpr (partitioning_detail::HasQueryInterval<BaseDomainT>::value) {
+      if (!partitionVars_.empty()) {
         for (const llvm::Value *pv : partitionVars_) {
           const Interval iv = BaseDomainT::queryInterval(nextState, pv);
           if (iv.isPoint() && iv.lo.has_value()) {
@@ -1002,9 +1219,6 @@ private:
           }
         }
       }
-    } else {
-      (void)t;
-      (void)nextState;
     }
     return key;
   }

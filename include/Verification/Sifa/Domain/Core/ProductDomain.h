@@ -490,6 +490,13 @@ public:
         return std::less<const llvm::Value *>()(variable, other.variable);
       return key < other.key;
     }
+    bool operator==(const ReductionItem &other) const {
+      if (kind != other.kind)
+        return false;
+      if (kind == Scalar)
+        return variable == other.variable;
+      return key == other.key;
+    }
   };
 
   enum class ReductionStatus { FixedPoint, Bottom, BudgetExhausted };

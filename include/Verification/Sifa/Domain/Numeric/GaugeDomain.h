@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Value.h"
 
@@ -28,7 +29,6 @@
 #include <memory>
 #include <optional>
 #include <set>
-#include <unordered_map>
 
 namespace llvm {
 class Module;
@@ -171,6 +171,7 @@ struct GaugeValue {
       return isBottom_ == o.isBottom_;
     return lb == o.lb && ub == o.ub;
   }
+  bool operator!=(const GaugeValue &o) const { return !(*this == o); }
 };
 
 struct GaugeRegionOps {
@@ -212,6 +213,10 @@ struct GaugeRegionOps {
 
 class GaugeState {
 public:
+  using ValueMap = llvm::DenseMap<const llvm::Value *, GaugeValue>;
+  using PointerMap = llvm::DenseMap<const llvm::Value *, PointerAbstractValue>;
+  using GaugeOffsetMap = llvm::DenseMap<const llvm::Value *, GaugeValue>;
+  using CounterBoundMap = std::map<uintptr_t, Interval>;
   using RegionMap = RegionMemoryMap<GaugeValue, GaugeRegionOps>;
   using PointerRegionMap =
       RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
@@ -237,8 +242,9 @@ public:
   GaugeValue get(const llvm::Value *v) const {
     if (isBottom_)
       return GaugeValue::bottom();
-    auto it = values_.find(v);
-    return (it == values_.end()) ? GaugeValue::top() : it->second;
+    const auto &m = values_.read();
+    auto it = m.find(v);
+    return (it == m.end()) ? GaugeValue::top() : it->second;
   }
   void set(const llvm::Value *v, GaugeValue gv) {
     if (!v || isBottom_)
@@ -247,24 +253,37 @@ public:
       setBottom(true);
       return;
     }
-    if (gv.isTop())
-      values_.erase(v);
-    else
-      values_[v] = std::move(gv);
+    if (gv.isTop()) {
+      const auto &m = values_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        values_.clear();
+        return;
+      }
+      values_.write().erase(v);
+    } else {
+      const auto &m = values_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == gv)
+        return;
+      values_.write()[v] = std::move(gv);
+    }
   }
-  const std::unordered_map<const llvm::Value *, GaugeValue> &values() const {
-    return values_;
-  }
+  ValueMap &valuesWrite() { return values_.write(); }
+  const ValueMap &values() const { return values_.read(); }
 
-  std::map<uintptr_t, Interval> &counterBounds() { return counterBounds_; }
-  const std::map<uintptr_t, Interval> &counterBounds() const {
-    return counterBounds_;
+  CounterBoundMap &counterBounds() { return counterBounds_.write(); }
+  const CounterBoundMap &counterBounds() const { return counterBounds_.read(); }
+  const CounterBoundMap &counterBoundsRead() const {
+    return counterBounds_.read();
   }
   Interval getCounterBound(uintptr_t cid) const {
     if (isBottom_)
       return Interval::bottom();
-    auto it = counterBounds_.find(cid);
-    return (it == counterBounds_.end())
+    const auto &m = counterBounds_.read();
+    auto it = m.find(cid);
+    return (it == m.end())
                ? Interval{int64_t{0}, std::nullopt, false}
                : it->second;
   }
@@ -278,22 +297,28 @@ public:
     }
     if (!iv.lo || *iv.lo < 0)
       iv.lo = 0;
-    counterBounds_[cid] = iv;
-    auto secIt = sections_.find(cid);
-    if (secIt != sections_.end()) {
+    const auto &cbRead = counterBounds_.read();
+    auto cbIt = cbRead.find(cid);
+    if (cbIt == cbRead.end() || !(cbIt->second == iv))
+      counterBounds_.write()[cid] = iv;
+    const auto &secRead = sections_.read();
+    auto secIt = secRead.find(cid);
+    if (secIt != secRead.end()) {
       if (!secIt->second.has_value() ||
           iv.intersect(Interval::point(*secIt->second)).isBottom())
-        sections_.erase(secIt);
+        sections_.write().erase(cid);
     }
   }
 
-  GaugeSectionState &sections() { return sections_; }
-  const GaugeSectionState &sections() const { return sections_; }
+  GaugeSectionState &sections() { return sections_.write(); }
+  const GaugeSectionState &sections() const { return sections_.read(); }
+  const GaugeSectionState &sectionsRead() const { return sections_.read(); }
   std::optional<int64_t> getSection(uintptr_t cid) const {
     if (isBottom_)
       return std::nullopt;
-    auto it = sections_.find(cid);
-    if (it == sections_.end())
+    const auto &m = sections_.read();
+    auto it = m.find(cid);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -301,16 +326,29 @@ public:
     if (isBottom_)
       return;
     if (!val) {
-      sections_.erase(cid);
+      clearSection(cid);
       return;
     }
     if (*val < 0) {
       setBottom(true);
       return;
     }
-    sections_[cid] = *val;
+    const auto &m = sections_.read();
+    auto it = m.find(cid);
+    if (it != m.end() && it->second == *val)
+      return;
+    sections_.write()[cid] = *val;
   }
-  void clearSection(uintptr_t cid) { sections_.erase(cid); }
+  void clearSection(uintptr_t cid) {
+    const auto &m = sections_.read();
+    if (m.find(cid) == m.end())
+      return;
+    if (m.size() == 1) {
+      sections_.clear();
+      return;
+    }
+    sections_.write().erase(cid);
+  }
 
   /// Explicit counter lifecycle methods (IKOS SectionDomain + GaugeDomain).
   void counterInit(uintptr_t cid, int64_t initVal = 0);
@@ -319,15 +357,22 @@ public:
   void counterUnmark(uintptr_t cid);
   void counterForget(uintptr_t cid);
 
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
-  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
+  const RegionMap &regionMemoryRead() const { return regionMemory_.read(); }
+  PointerRegionMap &pointerRegionMemory() {
+    return pointerRegionMemory_.write();
+  }
   const PointerRegionMap &pointerRegionMemory() const {
-    return pointerRegionMemory_;
+    return pointerRegionMemory_.read();
+  }
+  const PointerRegionMap &pointerRegionMemoryRead() const {
+    return pointerRegionMemory_.read();
   }
   std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
-    auto it = pointers_.find(v);
-    if (it == pointers_.end())
+    const auto &m = pointers_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -339,35 +384,58 @@ public:
       return;
     }
     if (p.isTop()) {
-      pointers_.erase(v);
-      pointerGaugeOffsets_.erase(v);
+      const auto &pm = pointers_.read();
+      if (pm.find(v) != pm.end()) {
+        if (pm.size() == 1)
+          pointers_.clear();
+        else
+          pointers_.write().erase(v);
+      }
+      const auto &om = pointerGaugeOffsets_.read();
+      if (om.find(v) != om.end()) {
+        if (om.size() == 1)
+          pointerGaugeOffsets_.clear();
+        else
+          pointerGaugeOffsets_.write().erase(v);
+      }
       return;
     }
     if (p.isDefinitelyNull()) {
-      pointerGaugeOffsets_.erase(v);
+      const auto &om = pointerGaugeOffsets_.read();
+      if (om.find(v) != om.end()) {
+        if (om.size() == 1)
+          pointerGaugeOffsets_.clear();
+        else
+          pointerGaugeOffsets_.write().erase(v);
+      }
     } else {
-      auto offIt = pointerGaugeOffsets_.find(v);
-      if (offIt != pointerGaugeOffsets_.end() &&
-          offIt->second.toInterval(counterBounds_)
+      const auto &om = pointerGaugeOffsets_.read();
+      auto offIt = om.find(v);
+      if (offIt != om.end() &&
+          offIt->second.toInterval(counterBounds_.read())
               .intersect(p.offset)
               .isBottom()) {
-        pointerGaugeOffsets_.erase(offIt);
+        if (om.size() == 1)
+          pointerGaugeOffsets_.clear();
+        else
+          pointerGaugeOffsets_.write().erase(v);
       }
     }
-    pointers_[v] = std::move(p);
+    const auto &pm = pointers_.read();
+    auto it = pm.find(v);
+    if (it != pm.end() && it->second == p)
+      return;
+    pointers_.write()[v] = std::move(p);
   }
-  std::unordered_map<const llvm::Value *, PointerAbstractValue> &pointers() {
-    return pointers_;
-  }
-  const std::unordered_map<const llvm::Value *, PointerAbstractValue> &
-  pointers() const {
-    return pointers_;
-  }
+  PointerMap &pointers() { return pointers_.write(); }
+  const PointerMap &pointers() const { return pointers_.read(); }
+  const PointerMap &pointersRead() const { return pointers_.read(); }
   std::optional<GaugeValue> getPointerGaugeOffset(const llvm::Value *v) const {
     if (isBottom_ || !v)
       return std::nullopt;
-    auto it = pointerGaugeOffsets_.find(v);
-    if (it == pointerGaugeOffsets_.end())
+    const auto &m = pointerGaugeOffsets_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -378,20 +446,39 @@ public:
       setBottom(true);
       return;
     }
-    if (gv.isTop())
-      pointerGaugeOffsets_.erase(v);
-    else
-      pointerGaugeOffsets_[v] = std::move(gv);
+    if (gv.isTop()) {
+      const auto &m = pointerGaugeOffsets_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        pointerGaugeOffsets_.clear();
+        return;
+      }
+      pointerGaugeOffsets_.write().erase(v);
+    } else {
+      const auto &m = pointerGaugeOffsets_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == gv)
+        return;
+      pointerGaugeOffsets_.write()[v] = std::move(gv);
+    }
   }
-  std::unordered_map<const llvm::Value *, GaugeValue> &pointerGaugeOffsets() {
-    return pointerGaugeOffsets_;
+  GaugeOffsetMap &pointerGaugeOffsets() {
+    return pointerGaugeOffsets_.write();
   }
-  const std::unordered_map<const llvm::Value *, GaugeValue> &
-  pointerGaugeOffsets() const {
-    return pointerGaugeOffsets_;
+  const GaugeOffsetMap &pointerGaugeOffsets() const {
+    return pointerGaugeOffsets_.read();
   }
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
+  const GaugeOffsetMap &pointerGaugeOffsetsRead() const {
+    return pointerGaugeOffsets_.read();
+  }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_.write(); }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return zeroInitRegions_.read();
+  }
+  const std::set<uint32_t> &zeroInitRegionsRead() const {
+    return zeroInitRegions_.read();
+  }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -410,19 +497,65 @@ public:
            pointerRegionMemory_ == o.pointerRegionMemory_ &&
            zeroInitRegions_ == o.zeroInitRegions_;
   }
+  bool operator!=(const GaugeState &o) const { return !(*this == o); }
 
   void print(llvm::raw_ostream &out) const;
 
 private:
+  friend class GaugeDomain;
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> empty = std::make_shared<T>();
+      return empty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() > 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+
+    std::shared_ptr<T> ptr_;
+  };
+
   bool isBottom_ = false;
-  std::unordered_map<const llvm::Value *, GaugeValue> values_;
-  std::map<uintptr_t, Interval> counterBounds_;
-  GaugeSectionState sections_;
-  RegionMap regionMemory_;
-  std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
-  std::unordered_map<const llvm::Value *, GaugeValue> pointerGaugeOffsets_;
-  PointerRegionMap pointerRegionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
+  CowStorage<ValueMap> values_;
+  CowStorage<CounterBoundMap> counterBounds_;
+  CowStorage<GaugeSectionState> sections_;
+  CowStorage<RegionMap> regionMemory_;
+  CowStorage<PointerMap> pointers_;
+  CowStorage<GaugeOffsetMap> pointerGaugeOffsets_;
+  CowStorage<PointerRegionMap> pointerRegionMemory_;
+  CowStorage<std::set<uint32_t>> zeroInitRegions_;
 };
 
 class GaugeDomain final : public AbstractDomain<Transition, GaugeState> {

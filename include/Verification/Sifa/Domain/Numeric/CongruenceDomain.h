@@ -9,6 +9,7 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Value.h"
@@ -162,7 +163,7 @@ struct CongruenceRegionOps {
 
 class CongruenceState {
 public:
-  using Map = std::unordered_map<const llvm::Value *, Congruence>;
+  using Map = llvm::DenseMap<const llvm::Value *, Congruence>;
   using RegionMap = RegionMemoryMap<Congruence, CongruenceRegionOps>;
 
   CongruenceState() = default;

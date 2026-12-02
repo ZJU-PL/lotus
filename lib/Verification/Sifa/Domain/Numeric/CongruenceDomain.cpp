@@ -1127,17 +1127,21 @@ CongruenceDomain::resolveOracle(const llvm::Module *M) const {
 }
 
 bool CongruenceDomain::leq(const State &a, const State &b) const {
-  if (a.isBottom())
+  if (&a == &b || a.isBottom())
     return true;
   if (b.isBottom())
     return false;
   if (!a.values_.sameBacking(b.values_)) {
+    if (a.values().size() < b.values().size())
+      return false;
     for (const auto &kv : b.values()) {
       if (!a.get(kv.first).leq(kv.second))
         return false;
     }
   }
   if (!a.ptrAligns_.sameBacking(b.ptrAligns_)) {
+    if (a.ptrAligns().size() < b.ptrAligns().size())
+      return false;
     for (const auto &kv : b.ptrAligns()) {
       if (!a.getPtrAlignment(kv.first).leq(kv.second))
         return false;
@@ -1148,6 +1152,8 @@ bool CongruenceDomain::leq(const State &a, const State &b) const {
 }
 
 CongruenceState CongruenceDomain::join(const State &a, const State &b) const {
+  if (&a == &b)
+    return a;
   if (a.isBottom())
     return b;
   if (b.isBottom())
@@ -1160,20 +1166,42 @@ CongruenceState CongruenceDomain::join(const State &a, const State &b) const {
   if (a.values_.sameBacking(b.values_)) {
     r.values_ = a.values_;
   } else if (!a.values_.empty() && !b.values_.empty()) {
-    for (const auto &kv : a.values()) {
-      Congruence cb = b.get(kv.first);
-      if (!cb.isTop())
-        r.set(kv.first, kv.second.join(cb));
+    const auto &av = a.values();
+    const auto &bv = b.values();
+    const auto &smallV = (av.size() <= bv.size()) ? av : bv;
+    const auto &largeV = (av.size() <= bv.size()) ? bv : av;
+    auto &rv = r.values_.write();
+    rv.reserve(smallV.size());
+    for (const auto &kv : smallV) {
+      auto it = largeV.find(kv.first);
+      if (it == largeV.end())
+        continue;
+      Congruence joined = kv.second.join(it->second);
+      if (!joined.isTop())
+        rv.try_emplace(kv.first, std::move(joined));
     }
+    if (rv.empty())
+      r.values_.clear();
   }
   if (a.ptrAligns_.sameBacking(b.ptrAligns_)) {
     r.ptrAligns_ = a.ptrAligns_;
   } else if (!a.ptrAligns_.empty() && !b.ptrAligns_.empty()) {
-    for (const auto &kv : a.ptrAligns()) {
-      Congruence cb = b.getPtrAlignment(kv.first);
-      if (!cb.isTop())
-        r.setPtrAlignment(kv.first, kv.second.join(cb));
+    const auto &ap = a.ptrAligns();
+    const auto &bp = b.ptrAligns();
+    const auto &smallP = (ap.size() <= bp.size()) ? ap : bp;
+    const auto &largeP = (ap.size() <= bp.size()) ? bp : ap;
+    auto &rp = r.ptrAligns_.write();
+    rp.reserve(smallP.size());
+    for (const auto &kv : smallP) {
+      auto it = largeP.find(kv.first);
+      if (it == largeP.end())
+        continue;
+      Congruence joined = kv.second.join(it->second);
+      if (!joined.isTop())
+        rp.try_emplace(kv.first, std::move(joined));
     }
+    if (rp.empty())
+      r.ptrAligns_.clear();
   }
   if (a.regionMemory_.sameBacking(b.regionMemory_)) {
     r.regionMemory_ = a.regionMemory_;
@@ -2013,16 +2041,28 @@ CongruenceState CongruenceDomain::postCall(const Transition &t,
                                    : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
-  for (const auto &kv : callerState.values()) {
-    if (!isFunctionLocalValue(caller, kv.first))
-      projected.set(kv.first, kv.second);
+  if (!callerState.values().empty()) {
+    auto &pv = projected.values_.write();
+    pv.reserve(callerState.values().size() + t.callee->arg_size());
+    for (const auto &kv : callerState.values()) {
+      if (!isFunctionLocalValue(caller, kv.first))
+        pv.try_emplace(kv.first, kv.second);
+    }
+    if (pv.empty())
+      projected.values_.clear();
   }
-  for (const auto &kv : callerState.ptrAligns()) {
-    if (!isFunctionLocalValue(caller, kv.first))
-      projected.setPtrAlignment(kv.first, kv.second);
+  if (!callerState.ptrAligns().empty()) {
+    auto &pp = projected.ptrAligns_.write();
+    pp.reserve(callerState.ptrAligns().size() + t.callee->arg_size());
+    for (const auto &kv : callerState.ptrAligns()) {
+      if (!isFunctionLocalValue(caller, kv.first))
+        pp.try_emplace(kv.first, kv.second);
+    }
+    if (pp.empty())
+      projected.ptrAligns_.clear();
   }
   projected.regionMemory_ = callerState.regionMemory_;
-  if (O) {
+  if (O && !projected.regionMemory_.empty()) {
     projected.regionMemory().eraseIf([&](const RegionKey &k) {
       return (caller && O->isStrictlyLocalTo(k.regionId, *caller)) ||
              O->isLocalAllocaOf(k.regionId, *t.callee);

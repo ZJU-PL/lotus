@@ -983,11 +983,11 @@ Interval queryGaugeInterval(const GaugeState &state, const llvm::Value *V) {
 }
 
 void tightenPointerOffsetsFromGauges(GaugeState &state) {
-  if (state.isBottom() || state.pointerGaugeOffsets().empty())
+  if (state.isBottom() || state.pointerGaugeOffsetsRead().empty())
     return;
   std::vector<std::pair<const llvm::Value *, PointerAbstractValue>> updates;
-  for (const auto &kv : state.pointerGaugeOffsets()) {
-    const Interval symIv = kv.second.toInterval(state.counterBounds());
+  for (const auto &kv : state.pointerGaugeOffsetsRead()) {
+    const Interval symIv = kv.second.toInterval(state.counterBoundsRead());
     if (symIv.isBottom()) {
       state.setBottom(true);
       return;
@@ -2062,10 +2062,27 @@ GaugeState GaugeDomain::remapStateCounters(const State &source,
 }
 
 bool GaugeDomain::leq(const State &a, const State &b) const {
-  if (a.isBottom())
+  if (&a == &b || a.isBottom())
     return true;
   if (b.isBottom())
     return false;
+  if (a.pointers_.sameBacking(b.pointers_) &&
+      a.values_.sameBacking(b.values_) &&
+      a.counterBounds_.sameBacking(b.counterBounds_) &&
+      a.sections_.sameBacking(b.sections_) &&
+      a.regionMemory_.sameBacking(b.regionMemory_) &&
+      a.pointerGaugeOffsets_.sameBacking(b.pointerGaugeOffsets_) &&
+      a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_) &&
+      a.zeroInitRegions_.sameBacking(b.zeroInitRegions_))
+    return true;
+  if (!a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+    if (a.zeroInitRegionsRead().size() < b.zeroInitRegionsRead().size())
+      return false;
+  }
+  if (!a.pointers_.sameBacking(b.pointers_)) {
+    if (a.pointersRead().size() < b.pointersRead().size())
+      return false;
+  }
 
   auto collectStateCounters = [](const State &st, std::set<uintptr_t> &out) {
     for (const auto &c : st.counterBounds())
@@ -2217,8 +2234,18 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
 
   const State *checkedA = &a;
   State alignedA;
-  bool valsOk = checkDirect(a, a, nullptr, 0) &&
-                a.regionMemory().leq(b.regionMemory());
+  bool valsOk = false;
+  if (a.values_.sameBacking(b.values_) &&
+      a.counterBounds_.sameBacking(b.counterBounds_) &&
+      a.sections_.sameBacking(b.sections_) &&
+      a.regionMemory_.sameBacking(b.regionMemory_) &&
+      a.pointerGaugeOffsets_.sameBacking(b.pointerGaugeOffsets_)) {
+    valsOk = true;
+  } else {
+    valsOk = checkDirect(a, a, nullptr, 0) &&
+             (a.regionMemory_.sameBacking(b.regionMemory_) ||
+              a.regionMemory().leq(b.regionMemory()));
+  }
   if (!valsOk) {
     auto alignment = inferCounterAlignment(b, a, /*requireFunctional=*/false);
     if (!alignment.mapping.empty()) {
@@ -2294,24 +2321,40 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
   if (!valsOk)
     return false;
   (void)checkedA;
-  if (!a.pointerRegionMemory().leq(b.pointerRegionMemory()))
+  if (!a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_) &&
+      !a.pointerRegionMemory().leq(b.pointerRegionMemory()))
     return false;
-  for (const auto &kv : b.pointers()) {
-    auto pa = a.getPointer(kv.first).value_or(PointerAbstractValue::top());
-    if (!pa.leq(kv.second))
-      return false;
+  if (!a.pointers_.sameBacking(b.pointers_)) {
+    for (const auto &kv : b.pointers()) {
+      auto pa = a.getPointer(kv.first).value_or(PointerAbstractValue::top());
+      if (!pa.leq(kv.second))
+        return false;
+    }
   }
-  for (uint32_t z : b.zeroInitRegions()) {
-    if (a.zeroInitRegions().count(z) == 0)
-      return false;
+  if (!a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+    for (uint32_t z : b.zeroInitRegions()) {
+      if (a.zeroInitRegions().count(z) == 0)
+        return false;
+    }
   }
   return true;
 }
 
 GaugeState GaugeDomain::join(const State &a, const State &b) const {
+  if (&a == &b)
+    return a;
   if (a.isBottom())
     return b;
   if (b.isBottom())
+    return a;
+  if (a.values_.sameBacking(b.values_) &&
+      a.counterBounds_.sameBacking(b.counterBounds_) &&
+      a.sections_.sameBacking(b.sections_) &&
+      a.regionMemory_.sameBacking(b.regionMemory_) &&
+      a.pointers_.sameBacking(b.pointers_) &&
+      a.pointerGaugeOffsets_.sameBacking(b.pointerGaugeOffsets_) &&
+      a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_) &&
+      a.zeroInitRegions_.sameBacking(b.zeroInitRegions_))
     return a;
   auto alignment = inferCounterAlignment(a, b, /*requireFunctional=*/false);
   const State alignedBStorage =
@@ -2448,18 +2491,53 @@ GaugeState GaugeDomain::join(const State &a, const State &b) const {
         cid, aUse->getCounterBound(cid).join(bUse->getCounterBound(cid)));
   }
   r.regionMemory() = std::move(memoryJoin);
-  r.pointerRegionMemory() = a.pointerRegionMemory();
-  r.pointerRegionMemory().joinWith(b.pointerRegionMemory());
-  for (const auto &kv : a.pointers()) {
-    auto ob = b.getPointer(kv.first);
-    if (!ob)
-      continue;
-    r.setPointer(kv.first, kv.second.join(*ob));
+  if (a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_)) {
+    r.pointerRegionMemory_ = a.pointerRegionMemory_;
+  } else if (!a.pointerRegionMemoryRead().empty() &&
+             !b.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory() = a.pointerRegionMemory();
+    r.pointerRegionMemory().joinWith(b.pointerRegionMemory());
   }
-  tightenPointerOffsetsFromGauges(r);
-  for (uint32_t z : a.zeroInitRegions()) {
-    if (b.zeroInitRegions().count(z) != 0)
-      r.zeroInitRegions().insert(z);
+  if (a.pointers_.sameBacking(b.pointers_)) {
+    r.pointers_ = a.pointers_;
+  } else {
+    const auto &ap = a.pointersRead();
+    const auto &bp = b.pointersRead();
+    if (!ap.empty() && !bp.empty()) {
+      const auto &smallP = (ap.size() <= bp.size()) ? ap : bp;
+      const auto &largeP = (ap.size() <= bp.size()) ? bp : ap;
+      auto &rp = r.pointers();
+      rp.reserve(smallP.size());
+      for (const auto &kv : smallP) {
+        auto it = largeP.find(kv.first);
+        if (it == largeP.end())
+          continue;
+        PointerAbstractValue joined = kv.second.join(it->second);
+        if (!joined.isTop())
+          rp.try_emplace(kv.first, std::move(joined));
+      }
+      if (rp.empty())
+        r.pointers_.clear();
+    }
+  }
+  if (!r.pointerGaugeOffsetsRead().empty())
+    tightenPointerOffsetsFromGauges(r);
+  if (a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+    r.zeroInitRegions_ = a.zeroInitRegions_;
+  } else if (!a.zeroInitRegionsRead().empty() &&
+             !b.zeroInitRegionsRead().empty()) {
+    const auto &az = a.zeroInitRegionsRead();
+    const auto &bz = b.zeroInitRegionsRead();
+    const auto &smallZ = (az.size() <= bz.size()) ? az : bz;
+    const auto &largeZ = (az.size() <= bz.size()) ? bz : az;
+    std::set<uint32_t> *rz = nullptr;
+    for (uint32_t z : smallZ) {
+      if (largeZ.count(z) != 0) {
+        if (!rz)
+          rz = &r.zeroInitRegions();
+        rz->insert(z);
+      }
+    }
   }
   return r;
 }
@@ -3510,14 +3588,27 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
     auto notConfined = [&](const RegionKey &k) {
       return !O->isStrictlyLocalTo(k.regionId, F);
     };
-    out.regionMemory().eraseIf(notConfined);
-    out.pointerRegionMemory().eraseIf(notConfined);
-    for (auto it = out.zeroInitRegions().begin();
-         it != out.zeroInitRegions().end();) {
-      if (!O->isStrictlyLocalTo(*it, F))
-        it = out.zeroInitRegions().erase(it);
-      else
-        ++it;
+    if (!out.regionMemoryRead().empty())
+      out.regionMemory().eraseIf(notConfined);
+    if (!out.pointerRegionMemoryRead().empty())
+      out.pointerRegionMemory().eraseIf(notConfined);
+    if (!out.zeroInitRegionsRead().empty()) {
+      bool any = false;
+      for (uint32_t z : out.zeroInitRegionsRead()) {
+        if (!O->isStrictlyLocalTo(z, F)) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &zr = out.zeroInitRegions();
+        for (auto it = zr.begin(); it != zr.end();) {
+          if (!O->isStrictlyLocalTo(*it, F))
+            it = zr.erase(it);
+          else
+            ++it;
+        }
+      }
     }
   };
 
@@ -4399,40 +4490,71 @@ GaugeState GaugeDomain::postCall(const Transition &t,
   const llvm::Module *M = t.callee->getParent();
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
-  for (const auto &kv : callerState.values()) {
-    if (!isFunctionLocalValue(caller, kv.first) &&
-        !isFunctionLocalValue(t.callee, kv.first))
-      projected.set(kv.first, kv.second);
+  if (!callerState.values().empty()) {
+    auto &pv = projected.values_.write();
+    pv.reserve(callerState.values().size() + t.callee->arg_size());
+    for (const auto &kv : callerState.values()) {
+      if (!isFunctionLocalValue(caller, kv.first) &&
+          !isFunctionLocalValue(t.callee, kv.first))
+        pv.try_emplace(kv.first, kv.second);
+    }
+    if (pv.empty())
+      projected.values_.clear();
   }
-  for (const auto &kv : callerState.pointers()) {
-    if (!isFunctionLocalValue(caller, kv.first) &&
-        !isFunctionLocalValue(t.callee, kv.first))
-      projected.setPointer(kv.first, kv.second);
+  if (!callerState.pointers().empty()) {
+    auto &pp = projected.pointers();
+    pp.reserve(callerState.pointers().size() + t.callee->arg_size());
+    for (const auto &kv : callerState.pointers()) {
+      if (!isFunctionLocalValue(caller, kv.first) &&
+          !isFunctionLocalValue(t.callee, kv.first))
+        pp.try_emplace(kv.first, kv.second);
+    }
+    if (pp.empty())
+      projected.pointers_.clear();
   }
-  for (const auto &kv : callerState.pointerGaugeOffsets()) {
-    if (!isFunctionLocalValue(caller, kv.first) &&
-        !isFunctionLocalValue(t.callee, kv.first))
-      projected.setPointerGaugeOffset(kv.first, kv.second);
+  if (!callerState.pointerGaugeOffsets().empty()) {
+    auto &po = projected.pointerGaugeOffsets();
+    po.reserve(callerState.pointerGaugeOffsets().size() + t.callee->arg_size());
+    for (const auto &kv : callerState.pointerGaugeOffsets()) {
+      if (!isFunctionLocalValue(caller, kv.first) &&
+          !isFunctionLocalValue(t.callee, kv.first))
+        po.try_emplace(kv.first, kv.second);
+    }
+    if (po.empty())
+      projected.pointerGaugeOffsets_.clear();
   }
-  projected.counterBounds() = callerState.counterBounds();
-  projected.sections() = callerState.sections();
-  projected.regionMemory() = callerState.regionMemory();
-  projected.pointerRegionMemory() = callerState.pointerRegionMemory();
-  projected.zeroInitRegions() = callerState.zeroInitRegions();
+  projected.counterBounds_ = callerState.counterBounds_;
+  projected.sections_ = callerState.sections_;
+  projected.regionMemory_ = callerState.regionMemory_;
+  projected.pointerRegionMemory_ = callerState.pointerRegionMemory_;
+  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
   if (O) {
     auto inaccessible = [&](uint32_t id) {
       return (caller && O->isStrictlyLocalTo(id, *caller)) ||
              O->isLocalAllocaOf(id, *t.callee);
     };
     auto drop = [&](const RegionKey &key) { return inaccessible(key.regionId); };
-    projected.regionMemory().eraseIf(drop);
-    projected.pointerRegionMemory().eraseIf(drop);
-    for (auto it = projected.zeroInitRegions().begin();
-         it != projected.zeroInitRegions().end();) {
-      if (inaccessible(*it))
-        it = projected.zeroInitRegions().erase(it);
-      else
-        ++it;
+    if (!projected.regionMemoryRead().empty())
+      projected.regionMemory().eraseIf(drop);
+    if (!projected.pointerRegionMemoryRead().empty())
+      projected.pointerRegionMemory().eraseIf(drop);
+    if (!projected.zeroInitRegionsRead().empty()) {
+      bool any = false;
+      for (uint32_t z : projected.zeroInitRegionsRead()) {
+        if (inaccessible(z)) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &zr = projected.zeroInitRegions();
+        for (auto it = zr.begin(); it != zr.end();) {
+          if (inaccessible(*it))
+            it = zr.erase(it);
+          else
+            ++it;
+        }
+      }
     }
   }
   unsigned ai = 0;
@@ -4683,12 +4805,12 @@ void GaugeState::print(llvm::raw_ostream &out) const {
     out << "  bottom\n";
     return;
   }
-  if (values_.empty() && pointers_.empty()) {
+  if (values_.read().empty() && pointers_.read().empty()) {
     out << "  top\n";
     return;
   }
-  for (const auto &kv : values_) {
-    Interval iv = kv.second.toInterval(counterBounds_);
+  for (const auto &kv : values_.read()) {
+    Interval iv = kv.second.toInterval(counterBounds_.read());
     out << "  ";
     if (kv.first && kv.first->hasName())
       out << "%" << kv.first->getName();
@@ -4866,18 +4988,35 @@ void GaugeState::counterForget(uintptr_t counter) {
     setBottom(true);
     return;
   }
-  auto vals = values_;
-  for (const auto &entry : vals)
-    set(entry.first, entry.second.coalesceCounter(counter, bounds));
-  regionMemory_.transformValues([&](GaugeValue &value) {
-    value = value.coalesceCounter(counter, bounds);
-  });
-  auto ptrOffs = pointerGaugeOffsets_;
-  for (const auto &entry : ptrOffs)
-    setPointerGaugeOffset(entry.first,
-                          entry.second.coalesceCounter(counter, bounds));
-  sections_.erase(counter);
-  counterBounds_.erase(counter);
+  if (!values_.read().empty()) {
+    const auto vals = values_;
+    for (const auto &entry : vals.read()) {
+      if (entry.second.lb.coeffs.count(counter) ||
+          entry.second.ub.coeffs.count(counter))
+        set(entry.first, entry.second.coalesceCounter(counter, bounds));
+    }
+  }
+  if (!regionMemory_.read().empty()) {
+    regionMemory_.write().transformValues([&](GaugeValue &value) {
+      value = value.coalesceCounter(counter, bounds);
+    });
+  }
+  if (!pointerGaugeOffsets_.read().empty()) {
+    const auto ptrOffs = pointerGaugeOffsets_;
+    for (const auto &entry : ptrOffs.read()) {
+      if (entry.second.lb.coeffs.count(counter) ||
+          entry.second.ub.coeffs.count(counter))
+        setPointerGaugeOffset(entry.first,
+                              entry.second.coalesceCounter(counter, bounds));
+    }
+  }
+  clearSection(counter);
+  if (counterBounds_.read().count(counter) != 0) {
+    if (counterBounds_.read().size() == 1)
+      counterBounds_.clear();
+    else
+      counterBounds_.write().erase(counter);
+  }
   tightenPointerOffsetsFromGauges(*this);
 }
 
@@ -4891,7 +5030,7 @@ void GaugeState::counterInit(uintptr_t counter, int64_t initVal) {
   counterForget(counter);
   if (isBottom_)
     return;
-  sections_[counter] = initVal;
+  sections_.write()[counter] = initVal;
   setCounterBound(counter, Interval::point(initVal));
 }
 
@@ -4899,11 +5038,12 @@ void GaugeState::counterMark(uintptr_t counter) {
   if (isBottom_)
     return;
   int64_t lo = 0;
-  if (auto it = counterBounds_.find(counter);
-      it != counterBounds_.end() && it->second.lo && *it->second.lo > 0) {
+  const auto &cb = counterBounds_.read();
+  if (auto it = cb.find(counter);
+      it != cb.end() && it->second.lo && *it->second.lo > 0) {
     lo = *it->second.lo;
   }
-  sections_.erase(counter);
+  clearSection(counter);
   setCounterBound(counter, Interval{lo, std::nullopt, false});
 }
 
@@ -4912,25 +5052,38 @@ void GaugeState::counterIncrement(uintptr_t counter, int64_t delta) {
     throw std::invalid_argument("Gauge counter increments must be nonnegative");
   if (isBottom_)
     return;
-  if (auto secIt = sections_.find(counter);
-      secIt != sections_.end() && secIt->second.has_value()) {
+  const auto &secRead = sections_.read();
+  if (auto secIt = secRead.find(counter);
+      secIt != secRead.end() && secIt->second.has_value()) {
     bool ok = true;
     int64_t nextSec = satAdd64(*secIt->second, delta, ok);
     if (ok && nextSec >= 0)
-      secIt->second = nextSec;
+      sections_.write()[counter] = nextSec;
     else
-      sections_.erase(secIt);
+      clearSection(counter);
   }
   const Interval bounds = getCounterBound(counter).add(Interval::point(delta));
-  auto vals = values_;
-  for (const auto &entry : vals)
-    set(entry.first, entry.second.shiftCounter(counter, -delta));
-  regionMemory_.transformValues(
-      [&](GaugeValue &value) { value = value.shiftCounter(counter, -delta); });
-  auto ptrOffs = pointerGaugeOffsets_;
-  for (const auto &entry : ptrOffs)
-    setPointerGaugeOffset(entry.first,
-                          entry.second.shiftCounter(counter, -delta));
+  if (!values_.read().empty()) {
+    const auto vals = values_;
+    for (const auto &entry : vals.read()) {
+      if (entry.second.lb.coeffs.count(counter) ||
+          entry.second.ub.coeffs.count(counter))
+        set(entry.first, entry.second.shiftCounter(counter, -delta));
+    }
+  }
+  if (!regionMemory_.read().empty()) {
+    regionMemory_.write().transformValues(
+        [&](GaugeValue &value) { value = value.shiftCounter(counter, -delta); });
+  }
+  if (!pointerGaugeOffsets_.read().empty()) {
+    const auto ptrOffs = pointerGaugeOffsets_;
+    for (const auto &entry : ptrOffs.read()) {
+      if (entry.second.lb.coeffs.count(counter) ||
+          entry.second.ub.coeffs.count(counter))
+        setPointerGaugeOffset(entry.first,
+                              entry.second.shiftCounter(counter, -delta));
+    }
+  }
   setCounterBound(counter, bounds);
 }
 
