@@ -8,6 +8,7 @@
 
 #include "Verification/Sifa/RegexDag/RegexDag.h"
 
+#include <cstdint>
 #include <queue>
 #include <unordered_map>
 #include <unordered_set>
@@ -21,71 +22,32 @@ public:
   using Dag = RegexDag<L>;
   using Node = RegexDagNode<L>;
 
-  std::vector<Node *> topsort(const Dag &dag) {
+  const std::vector<Node *> &topsort(const Dag &dag) {
+    const std::uint64_t id = dag.id();
+    const std::uint64_t version = dag.version();
     const auto it = cache_.find(&dag);
-    if (it != cache_.end() && isStillValid(dag, it->second)) {
-      return it->second;
+    if (it != cache_.end() && it->second.id == id &&
+        it->second.version == version) {
+      return it->second.order;
     }
-    auto order = compute(dag);
-    cache_[&dag] = order;
-    return order;
+    CacheEntry &entry = cache_[&dag];
+    entry.id = id;
+    entry.version = version;
+    entry.order = compute(dag);
+    return entry.order;
   }
 
 private:
+  struct CacheEntry {
+    std::uint64_t id = 0;
+    std::uint64_t version = 0;
+    std::vector<Node *> order;
+  };
+
   std::vector<Node *> compute(const Dag &dag);
-  bool isStillValid(const Dag &dag, const std::vector<Node *> &order) const;
 
-  std::unordered_map<const Dag *, std::vector<Node *>> cache_;
+  std::unordered_map<const Dag *, CacheEntry> cache_;
 };
-
-template <typename L>
-bool TopsortCache<L>::isStillValid(const Dag &dag,
-                                   const std::vector<Node *> &order) const {
-  std::unordered_set<Node *> nodes;
-  std::queue<Node *> q;
-  if (dag.getSource()) {
-    q.push(dag.getSource());
-    nodes.insert(dag.getSource());
-  }
-  while (!q.empty()) {
-    Node *cur = q.front();
-    q.pop();
-    for (Node *n : cur->getOutgoingNodes()) {
-      if (nodes.insert(n).second) {
-        q.push(n);
-      }
-    }
-  }
-
-  if (order.size() != nodes.size()) {
-    return false;
-  }
-
-  std::unordered_map<Node *, std::size_t> pos;
-  pos.reserve(order.size());
-  for (std::size_t i = 0; i < order.size(); ++i) {
-    Node *n = order[i];
-    if (nodes.erase(n) == 0) {
-      return false;
-    }
-    pos.emplace(n, i);
-  }
-  if (!nodes.empty()) {
-    return false;
-  }
-
-  for (const auto &kv : pos) {
-    Node *src = kv.first;
-    const std::size_t srcPos = kv.second;
-    for (Node *dst : src->getOutgoingNodes()) {
-      auto dstIt = pos.find(dst);
-      if (dstIt != pos.end() && srcPos >= dstIt->second) {
-        return false;
-      }
-    }
-  }
-  return true;
-}
 
 template <typename L>
 std::vector<typename TopsortCache<L>::Node *>

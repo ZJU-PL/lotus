@@ -1,5 +1,6 @@
 #include "Verification/Sifa/Procedure/ProcedureGraph.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
@@ -124,7 +125,11 @@ ProcedureGraph::ProcedureGraph(const llvm::Function &F) {
       continue;
     }
 
+    llvm::SmallPtrSet<const llvm::BasicBlock *, 8> seenSuccs;
     for (const llvm::BasicBlock *succBB : llvm::successors(&BB)) {
+      if (!seenSuccs.insert(succBB).second) {
+        continue;
+      }
       Node dst =
           getOrCreateBlockEntryNode(const_cast<llvm::BasicBlock *>(succBB));
       addEdge(src, dst, segmentStart, nullptr);

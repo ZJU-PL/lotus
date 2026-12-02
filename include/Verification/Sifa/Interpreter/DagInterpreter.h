@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 
 #include "Verification/Sifa/Caches/TopsortCache.h"
@@ -65,7 +66,7 @@ public:
                                  const State &initialInput) {
     MapBasedStorage<const llvm::BasicBlock *, State> storage;
 
-    auto order = topsortCache_.topsort(dag);
+    const auto &order = topsortCache_.topsort(dag);
     PriorityWorklist<Node *, State> worklist(
         order,
         [&](const State &a, const State &b) { return domain_.join(a, b); });
@@ -88,9 +89,7 @@ public:
       if (earlyExitAfterStep(overlay, cur, curOut)) {
         continue;
       }
-      for (Node *succ : overlay.successorsOf(cur)) {
-        worklist.add(succ, curOut);
-      }
+      propagateSuccessors(overlay, cur, curOut, worklist);
     }
 
     return storage.getSingletonOrDefault(domain_.bottom());
@@ -104,7 +103,7 @@ public:
                      const State &initialInput,
                      MapBasedStorage<const llvm::BasicBlock *, State> &storage,
                      IEnterCallRegistrar<State> &enterCallRegistrar) {
-    auto order = topsortCache_.topsort(dag);
+    const auto &order = topsortCache_.topsort(dag);
     PriorityWorklist<Node *, State> worklist(
         order,
         [&](const State &a, const State &b) { return domain_.join(a, b); });
@@ -128,13 +127,116 @@ public:
       if (earlyExitAfterStep(overlay, cur, curOut)) {
         continue;
       }
-      for (Node *succ : overlay.successorsOf(cur)) {
-        worklist.add(succ, curOut);
-      }
+      propagateSuccessors(overlay, cur, curOut, worklist);
     }
   }
 
 private:
+  template <typename X = L>
+  typename std::enable_if<std::is_same<X, Transition>::value, void>::type
+  propagateSuccessors(const IDagOverlay<L> &overlay, Node *cur,
+                      const State &curOut,
+                      PriorityWorklist<Node *, State> &worklist) {
+    const auto succs = overlay.successorsOf(cur);
+    if (succs.size() <= 1 || !domain_.supportsSplitBlockTransfer()) {
+      for (Node *succ : succs) {
+        worklist.add(succ, curOut);
+      }
+      return;
+    }
+
+    // Group single-predecessor literal Edge successors sharing (srcBB,
+    // segmentStart) so multi-way branches/switches execute the block body
+    // segment `[segmentStart, term)` once instead of once per outgoing edge.
+    struct SplitCandidate {
+      Node *node = nullptr;
+      const Transition *trans = nullptr;
+    };
+    llvm::SmallVector<SplitCandidate, 8> candidates;
+    const llvm::BasicBlock *commonSrc = nullptr;
+    const llvm::Instruction *commonSegStart = nullptr;
+    const llvm::Instruction *commonTerm = nullptr;
+    bool homogeneous = true;
+
+    for (Node *succ : succs) {
+      if (!succ || succ->getIncomingNodes().size() != 1) {
+        homogeneous = false;
+        break;
+      }
+      const auto &rx = succ->getContent();
+      const auto *lit =
+          rx ? dynamic_cast<const lotus::pathexpressions::Literal<L> *>(
+                   rx.get())
+             : nullptr;
+      if (!lit) {
+        homogeneous = false;
+        break;
+      }
+      const Transition &t = lit->getLetter();
+      if (t.kind != TransitionKind::Edge || !t.source || !t.target ||
+          t.stopBefore != nullptr || !t.segmentStart) {
+        homogeneous = false;
+        break;
+      }
+      const llvm::Instruction *term = t.source->getTerminator();
+      if (!term || t.segmentStart == term) {
+        homogeneous = false;
+        break;
+      }
+      if (!commonSrc) {
+        commonSrc = t.source;
+        commonSegStart = t.segmentStart;
+        commonTerm = term;
+      } else if (t.source != commonSrc || t.segmentStart != commonSegStart) {
+        homogeneous = false;
+        break;
+      }
+      candidates.push_back({succ, &t});
+    }
+
+    if (!homogeneous || candidates.size() < 2) {
+      for (Node *succ : succs) {
+        worklist.add(succ, curOut);
+      }
+      return;
+    }
+
+    State bodyIn = curOut;
+    if (fluid_.shallBeAbstracted(bodyIn)) {
+      bodyIn = domain_.alpha(bodyIn);
+    }
+    const Transition bodyT = Transition::makeEdge(
+        0, commonSrc, commonSrc, 0, 1, commonSegStart, commonTerm);
+    const State bodyOut = domain_.post(bodyT, bodyIn);
+    if (domain_.isBottomLiteral(bodyOut) ||
+        domain_.isEqBottomResult(bodyOut).isTrueForAbstraction()) {
+      return;
+    }
+
+    for (const SplitCandidate &cand : candidates) {
+      const Transition &orig = *cand.trans;
+      const Transition termT = Transition::makeEdge(
+          orig.id, orig.source, orig.target, orig.sourceOrdinal,
+          orig.targetOrdinal, commonTerm, nullptr);
+      const State edgeOut = domain_.post(termT, bodyOut);
+      if (earlyExitAfterStep(overlay, cand.node, edgeOut)) {
+        continue;
+      }
+      for (Node *next : overlay.successorsOf(cand.node)) {
+        worklist.add(next, edgeOut);
+      }
+    }
+  }
+
+  template <typename X = L>
+  typename std::enable_if<!std::is_same<X, Transition>::value, void>::type
+  propagateSuccessors(const IDagOverlay<L> &overlay, Node *cur,
+                      const State &curOut,
+                      PriorityWorklist<Node *, State> &worklist) {
+    for (Node *succ : overlay.successorsOf(cur)) {
+      worklist.add(succ, curOut);
+    }
+  }
   bool earlyExitAfterStep(const IDagOverlay<L> &overlay, Node *curNode,
                           const State &curOut) {
     bool earlyExit = domain_.isBottomLiteral(curOut);

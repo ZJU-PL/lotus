@@ -1,5 +1,6 @@
 #include "Verification/Sifa/Procedure/ProcedureGraphBuilder.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/InstrTypes.h"
@@ -66,7 +67,11 @@ void addTailEdges(ProcedureGraph &pg, ProcedureGraph::Node srcNode, Block srcBB,
     return;
   }
 
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 8> seenSuccs;
   for (const llvm::BasicBlock *succBB : llvm::successors(srcBB)) {
+    if (!seenSuccs.insert(succBB).second) {
+      continue;
+    }
     Block succ = const_cast<llvm::BasicBlock *>(succBB);
     if (!reachable.count(succ)) {
       continue;

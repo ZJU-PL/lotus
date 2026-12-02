@@ -20,6 +20,7 @@
 #include "Utils/Algorithms/PathExpressions/Regex.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 #include <vector>
 
@@ -33,7 +34,8 @@ public:
   using Label = L;
   using RegexRef = lotus::pathexpressions::RegexRef<L>;
 
-  explicit RegexDagNode(RegexRef content) : content_(std::move(content)) {}
+  explicit RegexDagNode(RegexRef content, std::uint64_t *dagVersion = nullptr)
+      : content_(std::move(content)), dagVersion_(dagVersion) {}
 
   const RegexRef &getContent() const { return content_; }
 
@@ -63,6 +65,7 @@ public:
     }
     outgoing_.push_back(succ);
     succ->connectIncomingInternal(this);
+    bumpDagVersion();
   }
 
   void connectIncoming(RegexDagNode<L> *pred) {
@@ -75,6 +78,7 @@ public:
     }
     incoming_.push_back(pred);
     pred->connectOutgoingInternal(this);
+    bumpDagVersion();
   }
 
   /// Fast O(1) edge insertion when caller guarantees \p pred is not yet
@@ -85,6 +89,7 @@ public:
     }
     incoming_.push_back(pred);
     pred->outgoing_.push_back(this);
+    bumpDagVersion();
   }
 
   /// Fast O(1) edge insertion when caller guarantees \p succ is not yet
@@ -95,40 +100,67 @@ public:
     }
     outgoing_.push_back(succ);
     succ->incoming_.push_back(this);
+    bumpDagVersion();
   }
 
   void removeOutgoing(RegexDagNode<L> *succ) {
+    const std::size_t before = outgoing_.size();
     outgoing_.erase(std::remove(outgoing_.begin(), outgoing_.end(), succ),
                     outgoing_.end());
+    if (outgoing_.size() != before) {
+      bumpDagVersion();
+    }
   }
 
   template <typename Pred> void removeOutgoingIf(Pred &&pred) {
+    const std::size_t before = outgoing_.size();
     outgoing_.erase(
         std::remove_if(outgoing_.begin(), outgoing_.end(), std::forward<Pred>(pred)),
         outgoing_.end());
+    if (outgoing_.size() != before) {
+      bumpDagVersion();
+    }
   }
 
   void removeIncoming(RegexDagNode<L> *pred) {
+    const std::size_t before = incoming_.size();
     incoming_.erase(std::remove(incoming_.begin(), incoming_.end(), pred),
                     incoming_.end());
+    if (incoming_.size() != before) {
+      bumpDagVersion();
+    }
   }
 
   template <typename Pred> void removeIncomingIf(Pred &&pred) {
+    const std::size_t before = incoming_.size();
     incoming_.erase(
         std::remove_if(incoming_.begin(), incoming_.end(), std::forward<Pred>(pred)),
         incoming_.end());
+    if (incoming_.size() != before) {
+      bumpDagVersion();
+    }
   }
 
   void clearEdges() {
-    outgoing_.clear();
-    incoming_.clear();
+    if (!outgoing_.empty() || !incoming_.empty()) {
+      outgoing_.clear();
+      incoming_.clear();
+      bumpDagVersion();
+    }
   }
 
 private:
+  void bumpDagVersion() const {
+    if (dagVersion_) {
+      ++(*dagVersion_);
+    }
+  }
+
   void connectOutgoingInternal(RegexDagNode<L> *succ) {
     if (std::find(outgoing_.begin(), outgoing_.end(), succ) ==
         outgoing_.end()) {
       outgoing_.push_back(succ);
+      bumpDagVersion();
     }
   }
 
@@ -136,6 +168,7 @@ private:
     if (std::find(incoming_.begin(), incoming_.end(), pred) ==
         incoming_.end()) {
       incoming_.push_back(pred);
+      bumpDagVersion();
     }
   }
 
@@ -143,6 +176,7 @@ private:
   std::shared_ptr<const RegexDag<L>> subDag_;
   std::vector<RegexDagNode<L> *> outgoing_;
   std::vector<RegexDagNode<L> *> incoming_;
+  std::uint64_t *dagVersion_ = nullptr;
 };
 
 } // namespace sifa
