@@ -9,6 +9,8 @@
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Alias/UnificationBased/seadsa/CompleteCallGraph.hh"
+#include "Alias/UnificationBased/seadsa/Global.hh"
+#include "Alias/UnificationBased/seadsa/Graph.hh"
 #include "Transform/MergeGEP.h"
 #include "Transform/RemoveUnreachableBlocks.h"
 #include "Transform/SimplifyExtractValue.h"
@@ -594,9 +596,12 @@ bool peelEligibleLoops(Module &M) {
 
 } // namespace
 
-bool preprocessVerificationModule(Module &M,
-                                  const VerificationPreprocessOptions &opts,
-                                  lotus::AliasAnalysisWrapper *AA) {
+bool preprocessVerificationModule(
+    Module &M, const VerificationPreprocessOptions &opts,
+    lotus::AliasAnalysisWrapper *AA,
+    std::shared_ptr<lotus::AliasAnalysisWrapper> *outReusableAA) {
+  if (outReusableAA)
+    outReusableAA->reset();
   if (!opts.enable)
     return false;
 
@@ -627,7 +632,46 @@ bool preprocessVerificationModule(Module &M,
       changed = true;
   }
 
-  auto runFunctionNormPasses = [&](bool withLoops) {
+  // 3. Lower llvm.*.with.overflow intrinsics into scalar integer ops, then
+  // prune unreachable blocks and promote allocas before ConstantExpr lowering.
+  if (opts.simplifyAggregates) {
+    if (lowerWithOverflowIntrinsics(M))
+      changed = true;
+  }
+  {
+    PassBuilder PB;
+    LoopAnalysisManager LAM;
+    FunctionAnalysisManager FAM;
+    CGSCCAnalysisManager CGAM;
+    ModuleAnalysisManager MAM;
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+
+    FunctionPassManager FPM;
+    if (opts.removeUnreachableBlocks)
+      FPM.addPass(RemoveUnreachableBlocksPass());
+    if (opts.promoteMem2Reg)
+      FPM.addPass(PromotePass());
+    if (!FPM.isEmpty()) {
+      ModulePassManager MPM;
+      MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
+      PreservedAnalyses pa = MPM.run(M, MAM);
+      if (!pa.areAllPreserved())
+        changed = true;
+    }
+  }
+
+  // 4. Lower ConstantExprs safely (after mem2reg promotes allocas).
+  if (opts.lowerConstantExprs) {
+    if (lowerConstantExprsSafely(M))
+      changed = true;
+  }
+
+  // 5. Run aggregate simplification / GEP merging / loop canonicalization once.
+  {
     PassBuilder PB;
     LoopAnalysisManager LAM;
     FunctionAnalysisManager FAM;
@@ -647,42 +691,18 @@ bool preprocessVerificationModule(Module &M,
     if (opts.mergeGEPs) {
       MPM.addPass(MergeArrayGEP());
     }
-
-    FunctionPassManager FPM;
-    if (opts.removeUnreachableBlocks)
-      FPM.addPass(RemoveUnreachableBlocksPass());
-    if (opts.promoteMem2Reg)
-      FPM.addPass(PromotePass());
-    if (withLoops && opts.simplifyLoops) {
+    if (opts.simplifyLoops) {
+      FunctionPassManager FPM;
       FPM.addPass(LoopSimplifyPass());
       FPM.addPass(LCSSAPass());
-    }
-    if (!FPM.isEmpty())
       MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
-
+    }
     if (!MPM.isEmpty()) {
       PreservedAnalyses pa = MPM.run(M, MAM);
       if (!pa.areAllPreserved())
         changed = true;
     }
-  };
-
-  // 3. Lower llvm.*.with.overflow intrinsics into scalar integer ops, then
-  // run mem2reg + aggregate simplification + unreachable pruning.
-  if (opts.simplifyAggregates) {
-    if (lowerWithOverflowIntrinsics(M))
-      changed = true;
   }
-  runFunctionNormPasses(/*withLoops=*/false);
-
-  // 4. Lower ConstantExprs safely (after mem2reg promotes allocas).
-  if (opts.lowerConstantExprs) {
-    if (lowerConstantExprsSafely(M))
-      changed = true;
-  }
-
-  // 5. Re-run aggregate simplification / GEP merging / mem2reg / loop simplify.
-  runFunctionNormPasses(/*withLoops=*/opts.simplifyLoops);
 
   // 6. Optional unsigned range-check lowering and loop peeling.
   if (opts.lowerUnsignedICmp) {
@@ -696,22 +716,30 @@ bool preprocessVerificationModule(Module &M,
 
   // 7. Closed indirect-call devirtualization backed by SeaDsa.
   if (opts.devirtualize && !isAliasAnalysisOff(opts.aliasAnalysis)) {
-    std::unique_ptr<lotus::AliasAnalysisWrapper> ownedAA;
+    const StringRef aaVariant = StringRef(opts.aliasAnalysis).trim();
+    const bool isSeaDsaCS = aaVariant.empty() ||
+                            aaVariant.equals_insensitive("seadsa") ||
+                            aaVariant.equals_insensitive("seadsa-cs");
+    const bool isSeaDsaCI = aaVariant.equals_insensitive("seadsa-ci");
+    const bool isRequestedSeaDsa = isSeaDsaCS || isSeaDsaCI;
+
+    std::shared_ptr<lotus::AliasAnalysisWrapper> ownedAA;
     lotus::AliasAnalysisWrapper *useAA = AA;
-    // Always re-run fresh SeaDsa if module was already transformed so call
-    // graph and indirect-call sets see post-mem2reg/post-ctor IR.
+    // Always run SeaDsa after steps 1-6 so call graph and indirect-call sets
+    // see post-mem2reg/post-ctor IR.
     if (!useAA || changed) {
-      auto cfg = StringRef(opts.aliasAnalysis).trim().equals_insensitive("seadsa-ci")
-                     ? lotus::AAConfig::SeaDsa_CI()
-                     : lotus::AAConfig::SeaDsa();
+      auto cfg =
+          isSeaDsaCS ? lotus::AAConfig::SeaDsa() : lotus::AAConfig::SeaDsa_CI();
       try {
         ownedAA = lotus::AliasAnalysisFactory::create(M, cfg);
-        if (!ownedAA || !ownedAA->isInitialized()) {
+        if ((!ownedAA || !ownedAA->isInitialized()) && isSeaDsaCS) {
           ownedAA =
               lotus::AliasAnalysisFactory::create(M, lotus::AAConfig::SeaDsa_CI());
         }
         if (ownedAA && ownedAA->isInitialized())
           useAA = ownedAA.get();
+        else
+          ownedAA.reset();
       } catch (...) {
         ownedAA.reset();
       }
@@ -737,12 +765,38 @@ bool preprocessVerificationModule(Module &M,
                   : true;
           return true;
         };
-        if (devirtualizeIndirectCalls(M, resolver, opts.maxDevirtTargets)) {
+        std::vector<std::pair<CallBase *, Instruction *>> derivedValues;
+        auto onDerivedValue = [&](CallBase &origCB, Instruction &derivedInst) {
+          derivedValues.emplace_back(&origCB, &derivedInst);
+        };
+        if (devirtualizeIndirectCalls(M, resolver, opts.maxDevirtTargets,
+                                      nullptr, onDerivedValue)) {
           changed = true;
-          // Clean up any trivial PHIs/unreachable blocks introduced by devirt.
-          runFunctionNormPasses(/*withLoops=*/false);
+          // Bind Sea-DSA cells on cloned calls/PHIs/casts so downstream
+          // queries see consistent points-to cells without re-running Sea-DSA.
+          if (seadsa::GlobalAnalysis *ga = useAA->getSeaDsaGlobalAnalysis()) {
+            for (const auto &kv : derivedValues) {
+              CallBase *origCB = kv.first;
+              Instruction *derived = kv.second;
+              if (!origCB || !derived)
+                continue;
+              Function *caller = origCB->getFunction();
+              if (!caller || !ga->hasGraph(*caller))
+                continue;
+              seadsa::Graph &G = ga->getGraph(*caller);
+              if (!G.hasCell(*origCB) || G.hasCell(*derived))
+                continue;
+              const seadsa::Cell origCell = G.getCell(*origCB);
+              if (!origCell.isNull())
+                G.mkCell(*derived, origCell);
+            }
+          }
         }
       }
+    }
+
+    if (outReusableAA && ownedAA && isRequestedSeaDsa) {
+      *outReusableAA = std::move(ownedAA);
     }
   }
 

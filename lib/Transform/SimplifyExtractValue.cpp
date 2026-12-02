@@ -47,13 +47,14 @@ STATISTIC(numErased, "Number of Instructions Deleted");
 //
 PreservedAnalyses SimplifyEV::run(Module &M, ModuleAnalysisManager &) {
   bool erased_this_run = false;
-  // Repeat till no change
-  bool changed;
-  do {
-    changed = false;
-    for (Module::iterator F = M.begin(); F != M.end(); ++F) {
-      for (Function::iterator B = F->begin(), FE = F->end(); B != FE; ++B) {
-        for (BasicBlock::iterator I = B->begin(), BE = B->end(); I != BE;) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    bool changed = false;
+    do {
+      changed = false;
+      for (BasicBlock &B : F) {
+        for (BasicBlock::iterator I = B.begin(), BE = B.end(); I != BE;) {
           ExtractValueInst *EV = dyn_cast<ExtractValueInst>(I++);
           if (!EV)
             continue;
@@ -216,8 +217,8 @@ PreservedAnalyses SimplifyEV::run(Module &M, ModuleAnalysisManager &) {
           }
         }
       }
-    }
-  } while (changed);
+    } while (changed);
+  }
   return erased_this_run ? PreservedAnalyses::none()
                          : PreservedAnalyses::all();
 }

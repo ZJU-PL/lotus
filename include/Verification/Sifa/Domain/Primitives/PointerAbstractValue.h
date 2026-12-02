@@ -7,6 +7,7 @@
 
 #pragma once
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
@@ -16,9 +17,10 @@
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
 #include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <optional>
-#include <set>
+#include <utility>
 #include <vector>
 
 namespace lotus {
@@ -33,9 +35,80 @@ struct PointerAbstractValue {
 
   static constexpr std::size_t kMaxTrackedBases = 64;
 
+  class RegionIdSet {
+  public:
+    using value_type = uint32_t;
+    using const_iterator = const uint32_t *;
+    using iterator = const_iterator;
+    using size_type = std::size_t;
+
+    const_iterator begin() const noexcept { return vec_.begin(); }
+    const_iterator end() const noexcept { return vec_.end(); }
+    bool empty() const noexcept { return vec_.empty(); }
+    size_type size() const noexcept { return vec_.size(); }
+    void clear() noexcept { vec_.clear(); }
+
+    size_type count(uint32_t id) const {
+      if (vec_.empty())
+        return 0;
+      if (vec_.size() == 1)
+        return vec_[0] == id ? 1u : 0u;
+      return std::binary_search(vec_.begin(), vec_.end(), id) ? 1u : 0u;
+    }
+
+    std::pair<const_iterator, bool> insert(uint32_t id) {
+      if (vec_.empty()) {
+        vec_.push_back(id);
+        return {vec_.begin(), true};
+      }
+      if (id > vec_.back()) {
+        vec_.push_back(id);
+        return {vec_.end() - 1, true};
+      }
+      auto *it = std::lower_bound(vec_.begin(), vec_.end(), id);
+      if (it != vec_.end() && *it == id)
+        return {it, false};
+      auto *inserted = vec_.insert(it, id);
+      return {inserted, true};
+    }
+
+    template <typename It> void insert(It first, It last) {
+      if (first == last)
+        return;
+      if (vec_.empty()) {
+        vec_.append(first, last);
+        std::sort(vec_.begin(), vec_.end());
+        vec_.erase(std::unique(vec_.begin(), vec_.end()), vec_.end());
+        return;
+      }
+      for (; first != last; ++first)
+        insert(*first);
+    }
+
+    size_type erase(uint32_t id) {
+      if (vec_.empty())
+        return 0;
+      auto *it = std::lower_bound(vec_.begin(), vec_.end(), id);
+      if (it == vec_.end() || *it != id)
+        return 0;
+      vec_.erase(it);
+      return 1;
+    }
+
+    bool operator==(const RegionIdSet &other) const noexcept {
+      return vec_ == other.vec_;
+    }
+    bool operator!=(const RegionIdSet &other) const noexcept {
+      return vec_ != other.vec_;
+    }
+
+  private:
+    llvm::SmallVector<uint32_t, 2> vec_;
+  };
+
   BaseKind kind = BaseKind::Unknown;
   bool mayBeNull = true;
-  std::set<uint32_t> regionIds;
+  RegionIdSet regionIds;
   Interval offset = Interval::top();
   Interval allocBytes = Interval::top();
 

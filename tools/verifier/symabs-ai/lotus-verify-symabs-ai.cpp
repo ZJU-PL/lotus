@@ -409,6 +409,7 @@ int main(int argc, char **argv) {
   }
 
   const bool enablePreprocess = PreprocessOpt && !NoPreprocessOpt;
+  std::shared_ptr<lotus::AliasAnalysisWrapper> precomputedAA;
   if (enablePreprocess) {
     lotus::verification::transform::VerificationPreprocessOptions preOpts;
     preOpts.enable = true;
@@ -416,8 +417,8 @@ int main(int argc, char **argv) {
     preOpts.peelLoops = PeelLoopsOpt;
     preOpts.lowerUnsignedICmp = LowerUnsignedICmpOpt;
     preOpts.aliasAnalysis = AliasAnalysisVariant.getValue();
-    lotus::verification::transform::preprocessVerificationModule(*module,
-                                                                 preOpts);
+    lotus::verification::transform::preprocessVerificationModule(
+        *module, preOpts, nullptr, &precomputedAA);
   }
 
   try {
@@ -673,8 +674,9 @@ int main(int argc, char **argv) {
     std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
     std::unique_ptr<HeapRegionOracle> oracle;
     if (!aaOff && (memoryVariant == "RegionModel" || runningChecks)) {
-      aa = createVerificationAliasAnalysis(*module,
-                                           AliasAnalysisVariant.getValue());
+      aa = precomputedAA ? precomputedAA
+                         : createVerificationAliasAnalysis(
+                               *module, AliasAnalysisVariant.getValue());
       oracle = std::make_unique<HeapRegionOracle>(*module, aa.get());
     }
 

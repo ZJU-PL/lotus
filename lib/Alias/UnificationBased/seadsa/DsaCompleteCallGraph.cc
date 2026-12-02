@@ -1,4 +1,5 @@
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/ADT/SCCIterator.h>
 #include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -136,8 +137,6 @@ void CompleteCallGraphAnalysis::mergeGraphs(Graph &fromG, Graph &toG) {
   }
 
   cloneCallSites(C, fromG, toG);
-  // possibly created many indirect links, compress
-  toG.compress();
 }
 
 // Copy callsites from callee to caller graph using the cloner.
@@ -410,13 +409,17 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
   /// To keep track if there is a change in the callgraph
   bool change = true;
   unsigned numIter = 1;
+  DenseSet<const Graph *> prevDirty;
+  DenseSet<std::pair<const CallBase *, const Function *>> newEdges;
   while (change) {
+    DenseSet<const Graph *> currDirty;
     /// This loop performs a bottom-up traversal while inlining
     /// callee's graphs into callers. The callgraph is augmented with
     /// new edges after each iteration.
     for (auto it = scc_begin(&*m_complete_cg); !it.isAtEnd(); ++it) {
       auto &scc = *it;
       GraphRef fGraph = nullptr;
+      bool sccModified = false;
 
       for (CallGraphNode *cgn : scc) {
         Function *fn = cgn->getFunction();
@@ -430,6 +433,7 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
         if (numIter == 1) {
           la.runOnFunction(*fn, *fGraph);
           graphs[fn] = fGraph;
+          sccModified = true;
         } else {
           // After the first bottom-up iteration, a new cycle in the
           // callgraph can be created so we merge all SCC's graphs
@@ -439,47 +443,86 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
 
             mergeGraphs(*(graphs[fn]), *fGraph);
             graphs[fn] = fGraph;
+            sccModified = true;
           }
         }
       }
       std::vector<CallGraphNode *> cgns = call_graph_utils::SortedCGNs(scc);
-      for (CallGraphNode *cgn : cgns) {
-        Function *fn = cgn->getFunction();
-        if (!fn || fn->isDeclaration() || fn->empty()) continue;
+      bool sccNeedsWork = (numIter == 1) || sccModified;
+      if (!sccNeedsWork && fGraph) {
+        for (CallGraphNode *cgn : cgns) {
+          for (auto &callRecord : *cgn) {
+            if (!callRecord.first.hasValue()) continue;
+            auto *cbPtr = dyn_cast_or_null<CallBase>(*callRecord.first);
+            if (!cbPtr) continue;
+            CallBase &CB = *cbPtr;
+            const Function *callee = nullptr;
+            if (CB.isIndirectCall()) {
+              callee = callRecord.second->getFunction();
+              if (callee && !callee->isDeclaration() && !callee->empty() &&
+                  newEdges.count({&CB, callee})) {
+                sccNeedsWork = true;
+                break;
+              }
+            } else {
+              DsaCallSite dsaCS(CB);
+              callee = dsaCS.getCallee();
+            }
+            if (!callee || callee->isDeclaration() || callee->empty())
+              continue;
+            const Graph *calleeG = graphs.find(callee)->second.get();
+            if (currDirty.count(calleeG) || prevDirty.count(calleeG)) {
+              sccNeedsWork = true;
+              break;
+            }
+          }
+          if (sccNeedsWork) break;
+        }
+      }
 
-        static int cnt = 0;
-        // Inline direct and indirect calls
-        for (auto &callRecord : *cgn) {
-          if (!callRecord.first.hasValue()) continue;
-          auto *cbPtr = dyn_cast_or_null<CallBase>(*callRecord.first);
-          if (!cbPtr) continue;
-          CallBase &CB = *cbPtr;
-          if (CB.isIndirectCall()) {
-            // indirect call:
-            //
-            // the indirect call might have been already resolved so
-            // we ask the call graph for a possible callee.
-            const Function *callee = callRecord.second->getFunction();
-            if (!callee || callee->isDeclaration() || callee->empty()) {
-              continue;
+      if (sccNeedsWork) {
+        if (numIter > 1 && fGraph)
+          currDirty.insert(fGraph.get());
+        for (CallGraphNode *cgn : cgns) {
+          Function *fn = cgn->getFunction();
+          if (!fn || fn->isDeclaration() || fn->empty()) continue;
+
+          static int cnt = 0;
+          // Inline direct and indirect calls
+          for (auto &callRecord : *cgn) {
+            if (!callRecord.first.hasValue()) continue;
+            auto *cbPtr = dyn_cast_or_null<CallBase>(*callRecord.first);
+            if (!cbPtr) continue;
+            CallBase &CB = *cbPtr;
+            if (CB.isIndirectCall()) {
+              // indirect call:
+              //
+              // the indirect call might have been already resolved so
+              // we ask the call graph for a possible callee.
+              const Function *callee = callRecord.second->getFunction();
+              if (!callee || callee->isDeclaration() || callee->empty()) {
+                continue;
+              }
+              DsaCallSite dsaCS(CB, *callee);
+              inlineCallee(dsaCS, numIter, cnt);
+            } else {
+              DsaCallSite dsaCS(CB);
+              const Function *callee = dsaCS.getCallee();
+              // XXX: callee can be still nullptr if the callee is asm
+              if (!callee || callee->isDeclaration() || callee->empty()) {
+                continue;
+              }
+              // direct call
+              inlineCallee(dsaCS, numIter, cnt);
             }
-            DsaCallSite dsaCS(CB, *callee);
-            inlineCallee(dsaCS, numIter, cnt);
-          } else {
-            DsaCallSite dsaCS(CB);
-            const Function *callee = dsaCS.getCallee();
-            // XXX: callee can be still nullptr if the callee is asm
-            if (!callee || callee->isDeclaration() || callee->empty()) {
-              continue;
-            }
-            // direct call
-            inlineCallee(dsaCS, numIter, cnt);
           }
         }
       }
 
-      if (fGraph) fGraph->compress();
+      if (fGraph && sccNeedsWork) fGraph->compress();
     }
+    newEdges.clear();
+    prevDirty = std::move(currDirty);
     //// end bottom-up phase
 
     /// Add new edges in the call graph.
@@ -578,6 +621,7 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
 		    << fn->getName() << " with callsite=" << *cb << "\n";);
                 CGNCaller->addCalledFunction(cb, CGNCallee);
                 m_callees[cs.getInstruction()].push_back(fn);
+                newEdges.insert({cb, fn});
                 change = true;
               }
             }
@@ -603,13 +647,7 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
       }
     }
 
-    // FIXME: avoid traverse again callsites.
-    for (auto &kv : graphs) {
-      for (DsaCallSite &cs : kv.second->callsites()) {
-        cs.markCloned(false);
-      }
-    }
-
+    // Preserve cloned marks on unchanged SCCs since edges grow monotonically.
     ++numIter;
   }
 

@@ -26,6 +26,7 @@ class raw_ostream;
 namespace lotus {
 class AliasAnalysisWrapper;
 } // namespace lotus
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Value.h"
@@ -35,7 +36,6 @@ class AliasAnalysisWrapper;
 #include <memory>
 #include <optional>
 #include <set>
-#include <unordered_map>
 
 namespace lotus {
 namespace sifa {
@@ -44,9 +44,8 @@ namespace sifa {
 /// memory (region -> Interval for Load/Store) + first-class pointer tracking.
 class IntervalState {
 public:
-  using Map = std::unordered_map<const llvm::Value *, Interval>;
-  using PointerMap =
-      std::unordered_map<const llvm::Value *, PointerAbstractValue>;
+  using Map = llvm::DenseMap<const llvm::Value *, Interval>;
+  using PointerMap = llvm::DenseMap<const llvm::Value *, PointerAbstractValue>;
   using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
   using PointerRegionMap =
       RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
@@ -99,6 +98,7 @@ public:
       intervals_.write()[v] = std::move(i);
     }
   }
+  Map &intervalsWrite() { return intervals_.write(); }
   const Map &intervals() const { return intervals_.read(); }
 
   /// Region memory (allocas, globals). Used when alias analysis is set.
@@ -355,16 +355,24 @@ public:
     if (b.isBottom())
       return false;
     if (!a.intervals_.sameBacking(b.intervals_)) {
-      for (const auto &kv : b.intervals()) {
-        const Interval ia = a.get(kv.first).value_or(Interval::top());
-        if (!intervalLeq(ia, kv.second))
+      const State::Map &am = a.intervals();
+      const State::Map &bm = b.intervals();
+      if (am.size() < bm.size())
+        return false;
+      for (const auto &kv : bm) {
+        auto it = am.find(kv.first);
+        if (it == am.end() || !intervalLeq(it->second, kv.second))
           return false;
       }
     }
     if (!a.memory_.sameBacking(b.memory_)) {
-      for (const auto &kv : b.memory()) {
-        const Interval ia = a.getMemory(kv.first).value_or(Interval::top());
-        if (!intervalLeq(ia, kv.second))
+      const State::Map &am = a.memory();
+      const State::Map &bm = b.memory();
+      if (am.size() < bm.size())
+        return false;
+      for (const auto &kv : bm) {
+        auto it = am.find(kv.first);
+        if (it == am.end() || !intervalLeq(it->second, kv.second))
           return false;
       }
     }
@@ -375,9 +383,13 @@ public:
         !a.pointerRegionMemory().leq(b.pointerRegionMemory()))
       return false;
     if (!a.pointers_.sameBacking(b.pointers_)) {
-      for (const auto &kv : b.pointers()) {
-        auto pa = a.getPointer(kv.first).value_or(PointerAbstractValue::top());
-        if (!pa.leq(kv.second))
+      const State::PointerMap &ap = a.pointers();
+      const State::PointerMap &bp = b.pointers();
+      for (const auto &kv : bp) {
+        if (kv.second.isTop())
+          continue;
+        auto it = ap.find(kv.first);
+        if (it == ap.end() || !it->second.leq(kv.second))
           return false;
       }
     }
@@ -414,21 +426,45 @@ public:
     if (a.intervals_.sameBacking(b.intervals_)) {
       r.intervals_ = a.intervals_;
     } else if (!a.intervals_.empty() && !b.intervals_.empty()) {
-      for (const auto &kv : a.intervals()) {
-        auto ob = b.get(kv.first);
-        if (!ob)
+      const State::Map &am = a.intervals();
+      const State::Map &bm = b.intervals();
+      const State::Map &smallM = (am.size() <= bm.size()) ? am : bm;
+      const State::Map &largeM = (&smallM == &am) ? bm : am;
+      State::Map *rm = nullptr;
+      for (const auto &kv : smallM) {
+        auto it = largeM.find(kv.first);
+        if (it == largeM.end())
           continue;
-        r.set(kv.first, kv.second.join(*ob));
+        Interval j = kv.second.join(it->second);
+        if (!j.isTop()) {
+          if (!rm) {
+            rm = &r.intervals_.write();
+            rm->reserve(smallM.size());
+          }
+          rm->try_emplace(kv.first, std::move(j));
+        }
       }
     }
     if (a.memory_.sameBacking(b.memory_)) {
       r.memory_ = a.memory_;
     } else if (!a.memory_.empty() && !b.memory_.empty()) {
-      for (const auto &kv : a.memory()) {
-        auto ob = b.getMemory(kv.first);
-        if (!ob)
+      const State::Map &am = a.memory();
+      const State::Map &bm = b.memory();
+      const State::Map &smallM = (am.size() <= bm.size()) ? am : bm;
+      const State::Map &largeM = (&smallM == &am) ? bm : am;
+      State::Map *rm = nullptr;
+      for (const auto &kv : smallM) {
+        auto it = largeM.find(kv.first);
+        if (it == largeM.end())
           continue;
-        r.setMemory(kv.first, kv.second.join(*ob));
+        Interval j = kv.second.join(it->second);
+        if (!j.isTop()) {
+          if (!rm) {
+            rm = &r.memory_.write();
+            rm->reserve(smallM.size());
+          }
+          rm->try_emplace(kv.first, std::move(j));
+        }
       }
     }
     if (a.regionMemory_.sameBacking(b.regionMemory_)) {
@@ -447,11 +483,23 @@ public:
     if (a.pointers_.sameBacking(b.pointers_)) {
       r.pointers_ = a.pointers_;
     } else if (!a.pointers_.empty() && !b.pointers_.empty()) {
-      for (const auto &kv : a.pointers()) {
-        auto ob = b.getPointer(kv.first);
-        if (!ob)
+      const State::PointerMap &ap = a.pointers();
+      const State::PointerMap &bp = b.pointers();
+      const State::PointerMap &smallP = (ap.size() <= bp.size()) ? ap : bp;
+      const State::PointerMap &largeP = (&smallP == &ap) ? bp : ap;
+      State::PointerMap *rp = nullptr;
+      for (const auto &kv : smallP) {
+        auto it = largeP.find(kv.first);
+        if (it == largeP.end())
           continue;
-        r.setPointer(kv.first, kv.second.join(*ob));
+        PointerAbstractValue j = kv.second.join(it->second);
+        if (!j.isTop()) {
+          if (!rp) {
+            rp = &r.pointers_.write();
+            rp->reserve(smallP.size());
+          }
+          rp->try_emplace(kv.first, std::move(j));
+        }
       }
     }
     if (a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
@@ -493,26 +541,57 @@ public:
     if (previous.intervals_.sameBacking(next.intervals_)) {
       r.intervals_ = previous.intervals_;
     } else if (!previous.intervals_.empty() && !next.intervals_.empty()) {
-      for (const auto &kv : next.intervals()) {
-        const llvm::Value *v = kv.first;
-        const Interval &in = kv.second;
-        auto op = previous.get(v);
-        // Absent in previous means previous[v] == top; widening top stays top.
-        if (!op)
-          continue;
-        r.set(v, op->widen(in));
+      const State::Map &pm = previous.intervals();
+      const State::Map &nm = next.intervals();
+      State::Map *rm = nullptr;
+      if (pm.size() <= nm.size()) {
+        for (const auto &kv : pm) {
+          auto it = nm.find(kv.first);
+          if (it == nm.end())
+            continue;
+          Interval w = kv.second.widen(it->second);
+          if (!w.isTop()) {
+            if (!rm) {
+              rm = &r.intervals_.write();
+              rm->reserve(pm.size());
+            }
+            rm->try_emplace(kv.first, std::move(w));
+          }
+        }
+      } else {
+        for (const auto &kv : nm) {
+          auto it = pm.find(kv.first);
+          if (it == pm.end())
+            continue;
+          Interval w = it->second.widen(kv.second);
+          if (!w.isTop()) {
+            if (!rm) {
+              rm = &r.intervals_.write();
+              rm->reserve(nm.size());
+            }
+            rm->try_emplace(kv.first, std::move(w));
+          }
+        }
       }
     }
     if (previous.memory_.sameBacking(next.memory_)) {
       r.memory_ = previous.memory_;
     } else if (!previous.memory_.empty() && !next.memory_.empty()) {
-      for (const auto &kv : next.memory()) {
-        const llvm::Value *reg = kv.first;
-        const Interval &in = kv.second;
-        auto op = previous.getMemory(reg);
-        if (!op)
+      const State::Map &pm = previous.memory();
+      const State::Map &nm = next.memory();
+      State::Map *rm = nullptr;
+      for (const auto &kv : nm) {
+        auto it = pm.find(kv.first);
+        if (it == pm.end())
           continue;
-        r.setMemory(reg, op->widen(in));
+        Interval w = it->second.widen(kv.second);
+        if (!w.isTop()) {
+          if (!rm) {
+            rm = &r.memory_.write();
+            rm->reserve(nm.size());
+          }
+          rm->try_emplace(kv.first, std::move(w));
+        }
       }
     }
     if (previous.regionMemory_.sameBacking(next.regionMemory_)) {
@@ -531,11 +610,37 @@ public:
     if (previous.pointers_.sameBacking(next.pointers_)) {
       r.pointers_ = previous.pointers_;
     } else if (!previous.pointers_.empty() && !next.pointers_.empty()) {
-      for (const auto &kv : next.pointers()) {
-        auto op = previous.getPointer(kv.first);
-        if (!op)
-          continue;
-        r.setPointer(kv.first, op->widen(kv.second));
+      const State::PointerMap &pp = previous.pointers();
+      const State::PointerMap &np = next.pointers();
+      State::PointerMap *rp = nullptr;
+      if (pp.size() <= np.size()) {
+        for (const auto &kv : pp) {
+          auto it = np.find(kv.first);
+          if (it == np.end())
+            continue;
+          PointerAbstractValue w = kv.second.widen(it->second);
+          if (!w.isTop()) {
+            if (!rp) {
+              rp = &r.pointers_.write();
+              rp->reserve(pp.size());
+            }
+            rp->try_emplace(kv.first, std::move(w));
+          }
+        }
+      } else {
+        for (const auto &kv : np) {
+          auto it = pp.find(kv.first);
+          if (it == pp.end())
+            continue;
+          PointerAbstractValue w = it->second.widen(kv.second);
+          if (!w.isTop()) {
+            if (!rp) {
+              rp = &r.pointers_.write();
+              rp->reserve(np.size());
+            }
+            rp->try_emplace(kv.first, std::move(w));
+          }
+        }
       }
     }
     if (previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_)) {

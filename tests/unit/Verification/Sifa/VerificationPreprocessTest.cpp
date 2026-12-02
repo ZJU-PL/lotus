@@ -1,4 +1,7 @@
 #include "Verification/Transform/VerificationPreprocess.h"
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Alias/UnificationBased/seadsa/Global.hh"
+#include "Alias/UnificationBased/seadsa/Graph.hh"
 #include "Verification/Sifa/PropertyChecker.h"
 #include "Verification/Transform/DevirtFunctions.h"
 
@@ -290,6 +293,111 @@ TEST(VerificationPreprocessTest, NullableIndirectCallKeepsNullCheckAfterDevirt) 
   auto report = lotus::sifa::analyzeFunctionProperties(
       *M, *F, {symabs_ai::PropertyKind::NullDereference}, propOpts);
   EXPECT_GT(report.totals.potentialViolations(), 0u);
+}
+
+TEST(VerificationPreprocessTest,
+     ExportsReusableSeaDsaAndPropagatesCellsAcrossDevirtualizedPointerCalls) {
+  LLVMContext ctx;
+  const char *ir = R"IR(
+    @buf_a = internal global [4 x i32] zeroinitializer, align 4
+
+    declare void @__VERIFIER_assert(i32)
+
+    define internal i32* @pick_a() {
+      %p = getelementptr inbounds [4 x i32], [4 x i32]* @buf_a, i64 0, i64 0
+      ret i32* %p
+    }
+
+    define internal i32* @pick_b() {
+      %p = getelementptr inbounds [4 x i32], [4 x i32]* @buf_a, i64 0, i64 1
+      ret i32* %p
+    }
+
+    define i32 @helper_check(i32 %x) {
+      %nz = icmp ne i32 %x, 0
+      %z = zext i1 %nz to i32
+      call void @__VERIFIER_assert(i32 %z)
+      ret i32 %x
+    }
+
+    define i32 @main(i1 %flag) {
+    entry:
+      %fp = select i1 %flag, i32* ()* @pick_a, i32* ()* @pick_b
+      %base = call i32* %fp()
+      %elem = getelementptr inbounds i32, i32* %base, i64 1
+      store i32 42, i32* %elem, align 4
+      %v = load i32, i32* %elem, align 4
+      %r = call i32 @helper_check(i32 %v)
+      ret i32 %r
+    }
+  )IR";
+
+  auto M = parseIR(ctx, ir);
+  ASSERT_NE(M, nullptr);
+
+  lotus::verification::transform::VerificationPreprocessOptions opts;
+  opts.enable = true;
+  opts.devirtualize = true;
+  opts.aliasAnalysis = "seadsa-ci";
+  std::shared_ptr<lotus::AliasAnalysisWrapper> reusableAA;
+  EXPECT_TRUE(lotus::verification::transform::preprocessVerificationModule(
+      *M, opts, nullptr, &reusableAA));
+  std::string verifyErr;
+  raw_string_ostream vos(verifyErr);
+  EXPECT_FALSE(verifyModule(*M, &vos)) << verifyErr;
+
+  ASSERT_NE(reusableAA, nullptr);
+  EXPECT_TRUE(reusableAA->isInitialized());
+
+  Function *mainFn = M->getFunction("main");
+  ASSERT_NE(mainFn, nullptr);
+  seadsa::GlobalAnalysis *ga = reusableAA->getSeaDsaGlobalAnalysis();
+  ASSERT_NE(ga, nullptr);
+  ASSERT_TRUE(ga->hasGraph(*mainFn));
+  seadsa::Graph &G = ga->getGraph(*mainFn);
+
+  unsigned directPickCalls = 0;
+  for (Instruction &I : instructions(*mainFn)) {
+    if (auto *CB = dyn_cast<CallBase>(&I)) {
+      Function *callee = CB->getCalledFunction();
+      if (callee && (callee->getName() == "pick_a" ||
+                     callee->getName() == "pick_b")) {
+        ++directPickCalls;
+        EXPECT_TRUE(G.hasCell(*CB));
+      }
+    }
+    if (auto *PN = dyn_cast<PHINode>(&I)) {
+      if (PN->getType()->isPointerTy()) {
+        EXPECT_TRUE(G.hasCell(*PN));
+        std::vector<const Value *> pts;
+        EXPECT_TRUE(reusableAA->getPointsToSet(PN, pts));
+        EXPECT_FALSE(pts.empty());
+      }
+    }
+  }
+  EXPECT_EQ(directPickCalls, 2u);
+
+  lotus::sifa::SifaPropertyOptions propOpts;
+  propOpts.abstractDomain = "Interval";
+  propOpts.interprocedural = true;
+  propOpts.aliasAnalysis = "seadsa-ci";
+  propOpts.precomputedAliasAnalysis = reusableAA;
+  auto report = lotus::sifa::analyzeInterproceduralProperties(
+      *M, mainFn,
+      {symabs_ai::PropertyKind::NullDereference,
+       symabs_ai::PropertyKind::BufferOverflow,
+       symabs_ai::PropertyKind::Assertion},
+      propOpts);
+
+  std::string printed;
+  raw_string_ostream pos(printed);
+  report.print(pos, /*includeSafeAndUnreachable=*/true);
+  EXPECT_NE(printed.find("helper_check::"), std::string::npos);
+  EXPECT_NE(printed.find("main::"), std::string::npos);
+  EXPECT_EQ(report.byProperty[symabs_ai::PropertyKind::BufferOverflow]
+                .potentialViolations(),
+            0u)
+      << printed;
 }
 
 } // namespace

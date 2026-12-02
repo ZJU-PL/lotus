@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -31,7 +32,6 @@
 #include <memory>
 #include <set>
 #include <stdexcept>
-#include <unordered_map>
 #include <vector>
 
 namespace llvm {
@@ -63,7 +63,7 @@ struct NonZeroRegionOps {
 
 class NonZeroState {
 public:
-  using Map = std::unordered_map<const llvm::Value *, NonZeroFact>;
+  using Map = llvm::DenseMap<const llvm::Value *, NonZeroFact>;
   using RegionMap = RegionMemoryMap<NonZeroFact, NonZeroRegionOps>;
 
   NonZeroState() = default;

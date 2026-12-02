@@ -183,14 +183,15 @@ void Cloner::copyAllocationSites(
     assert(site);
     to.addAllocSite(*site);
 
-    // -- update call paths on cloned allocation site
-    importCallPaths(*site, to.getGraph()->getAllocSite(*as));
+    // -- update call paths on cloned allocation site (skip when tracking off)
+    if (DsaAllocSite::isCallPathTrackingEnabled())
+      importCallPaths(*site, to.getGraph()->getAllocSite(*as));
   }
 }
 
 void Cloner::importCallPaths(DsaAllocSite &site,
                              std::optional<DsaAllocSite *> other) {
-  if (isUnset())
+  if (isUnset() || !DsaAllocSite::isCallPathTrackingEnabled())
     return;
 
   assert(other.has_value());

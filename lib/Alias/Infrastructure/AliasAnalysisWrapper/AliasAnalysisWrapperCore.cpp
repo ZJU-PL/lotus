@@ -383,7 +383,6 @@ void AliasAnalysisWrapper::initialize() {
           }
           state->dsaLibFuncInfo = std::make_unique<seadsa::DsaLibFuncInfo>();
           state->dsaLibFuncInfo->initialize(*_module);
-          state->globalCG = std::make_unique<llvm::CallGraph>(*_module);
           state->completeCGInput = std::make_unique<llvm::CallGraph>(*_module);
           state->completeCG =
               std::make_unique<seadsa::CompleteCallGraphAnalysis>(
@@ -395,6 +394,7 @@ void AliasAnalysisWrapper::initialize() {
           const bool wantCS =
               (_config.ctxSens != AAConfig::ContextSensitivity::None);
           if (wantCS) {
+            state->globalCG = std::make_unique<llvm::CallGraph>(*_module);
             state->globalAnalysis =
                 std::make_unique<seadsa::ContextSensitiveGlobalAnalysis>(
                     _module->getDataLayout(), *_tli, *state->allocInfo,
@@ -405,7 +405,8 @@ void AliasAnalysisWrapper::initialize() {
             state->globalAnalysis =
                 std::make_unique<seadsa::ContextInsensitiveGlobalAnalysis>(
                     _module->getDataLayout(), *_tli, *state->allocInfo,
-                    *state->dsaLibFuncInfo, *state->globalCG,
+                    *state->dsaLibFuncInfo,
+                    state->completeCG->getCompleteCallGraphRef(),
                     *state->setFactory, /*useFlatMemory=*/false);
             state->isContextSensitive = false;
           }

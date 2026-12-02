@@ -77,10 +77,11 @@ bool PointerAbstractValue::leq(const PointerAbstractValue &other) const {
   if (kind == BaseKind::Unknown && other.kind != BaseKind::Unknown)
     return false;
   if (kind == BaseKind::KnownSet && other.kind == BaseKind::KnownSet) {
-    for (uint32_t id : regionIds) {
-      if (other.regionIds.count(id) == 0)
-        return false;
-    }
+    if (regionIds.size() > other.regionIds.size())
+      return false;
+    if (!std::includes(other.regionIds.begin(), other.regionIds.end(),
+                       regionIds.begin(), regionIds.end()))
+      return false;
   }
   if (!regionIds.empty() || other.kind == BaseKind::Unknown) {
     if (!IntervalRegionOps::leq(offset, other.offset))
@@ -286,7 +287,7 @@ PointerAbstractValue::narrow(const PointerAbstractValue &next) const {
     r.kind = BaseKind::KnownSet;
     r.regionIds = next.regionIds;
   } else if (kind == BaseKind::KnownSet && next.kind == BaseKind::KnownSet) {
-    std::set<uint32_t> inter;
+    PointerAbstractValue::RegionIdSet inter;
     for (uint32_t id : regionIds) {
       if (next.regionIds.count(id) != 0)
         inter.insert(id);

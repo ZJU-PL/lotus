@@ -37,8 +37,11 @@ bool isIndirectCallSite(const CallBase &CB) {
   return !isa<Function>(called->stripPointerCastsAndAliases());
 }
 
-void splitNullGuardForCallInst(CallInst *CI, CallInst *&nonNullCall) {
+void splitNullGuardForCallInst(CallInst *CI, CallInst *&nonNullCall,
+                               CallInst *&nullCallOut, PHINode *&phiOut) {
   nonNullCall = CI;
+  nullCallOut = nullptr;
+  phiOut = nullptr;
   if (!CI)
     return;
   Value *calledOp = CI->getCalledOperand();
@@ -63,8 +66,9 @@ void splitNullGuardForCallInst(CallInst *CI, CallInst *&nonNullCall) {
   BasicBlock *nonNullBB = BasicBlock::Create(ctx, "devirt.nonnull", F, contBB);
   BranchInst::Create(nullBB, nonNullBB, cmpNull, origBB);
 
-  Instruction *nullCall = CI->clone();
+  auto *nullCall = cast<CallInst>(CI->clone());
   nullCall->insertBefore(BranchInst::Create(contBB, nullBB));
+  nullCallOut = nullCall;
 
   CI->moveBefore(BranchInst::Create(contBB, nonNullBB));
   nonNullCall = CI;
@@ -74,6 +78,7 @@ void splitNullGuardForCallInst(CallInst *CI, CallInst *&nonNullCall) {
     CI->replaceAllUsesWith(phi);
     phi->addIncoming(nullCall, nullBB);
     phi->addIncoming(CI, nonNullBB);
+    phiOut = phi;
   }
   (void)splitBefore;
 }
@@ -82,9 +87,27 @@ void splitNullGuardForCallInst(CallInst *CI, CallInst *&nonNullCall) {
 
 bool devirtualizeIndirectCalls(Module &M,
                                const IndirectCallTargetResolver &resolver,
-                               unsigned maxTargets, DevirtStats *stats) {
+                               unsigned maxTargets, DevirtStats *stats,
+                               const DerivedValueCallback &onDerivedValue) {
   if (!resolver || maxTargets == 0)
     return false;
+
+  auto notifyIfThenElse = [&](CallBase &origCB, CallBase &newInst) {
+    if (!onDerivedValue || origCB.getType()->isVoidTy())
+      return;
+    onDerivedValue(origCB, newInst);
+    for (User *U : newInst.users()) {
+      if (auto *UI = dyn_cast<Instruction>(U)) {
+        onDerivedValue(origCB, *UI);
+        if (isa<CastInst>(UI)) {
+          for (User *U2 : UI->users()) {
+            if (auto *UI2 = dyn_cast<Instruction>(U2))
+              onDerivedValue(origCB, *UI2);
+          }
+        }
+      }
+    }
+  };
 
   std::unordered_map<const Function *, unsigned> funcOrder;
   unsigned idx = 0;
@@ -150,7 +173,8 @@ bool devirtualizeIndirectCalls(Module &M,
     // promoteCallWithIfThenElse chain leaving original invoke in else.
     if (isa<InvokeInst>(CB) && mayBeNull) {
       for (Function *F : targets) {
-        llvm::promoteCallWithIfThenElse(*CB, F);
+        CallBase &newInst = llvm::promoteCallWithIfThenElse(*CB, F);
+        notifyIfThenElse(*CB, newInst);
       }
       changed = true;
       if (stats) {
@@ -164,13 +188,24 @@ bool devirtualizeIndirectCalls(Module &M,
     if (mayBeNull) {
       if (auto *CI = dyn_cast<CallInst>(CB)) {
         CallInst *nonNullCI = nullptr;
-        splitNullGuardForCallInst(CI, nonNullCI);
+        CallInst *nullCall = nullptr;
+        PHINode *nullPHI = nullptr;
+        splitNullGuardForCallInst(CI, nonNullCI, nullCall, nullPHI);
         targetCB = nonNullCI;
+        if (onDerivedValue && !CI->getType()->isVoidTy()) {
+          if (nullCall)
+            onDerivedValue(*CB, *nullCall);
+          if (nullPHI)
+            onDerivedValue(*CB, *nullPHI);
+        }
       }
     }
 
     if (targets.size() == 1) {
-      llvm::promoteCall(*targetCB, targets.front());
+      CastInst *retBitCast = nullptr;
+      llvm::promoteCall(*targetCB, targets.front(), &retBitCast);
+      if (onDerivedValue && retBitCast)
+        onDerivedValue(*CB, *retBitCast);
       changed = true;
       if (stats) {
         ++stats->numResolvedCalls;
@@ -180,9 +215,13 @@ bool devirtualizeIndirectCalls(Module &M,
     }
 
     for (size_t i = 0; i + 1 < targets.size(); ++i) {
-      llvm::promoteCallWithIfThenElse(*targetCB, targets[i]);
+      CallBase &newInst = llvm::promoteCallWithIfThenElse(*targetCB, targets[i]);
+      notifyIfThenElse(*CB, newInst);
     }
-    llvm::promoteCall(*targetCB, targets.back());
+    CastInst *retBitCast = nullptr;
+    llvm::promoteCall(*targetCB, targets.back(), &retBitCast);
+    if (onDerivedValue && retBitCast)
+      onDerivedValue(*CB, *retBitCast);
 
     changed = true;
     if (stats) {

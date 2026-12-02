@@ -31,12 +31,14 @@
 #include <cstdint>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <string>
 #include <unordered_set>
 #include <vector>
 
+#include <llvm/ADT/SmallString.h>
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/Constants.h>
@@ -48,6 +50,8 @@
 #include <llvm/IR/InstrTypes.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -57,12 +61,128 @@ namespace symabs_ai {
 
 namespace {
 
-std::string formatInstructionText(const llvm::Instruction *I) {
+const llvm::Module *getModuleForLocation(const llvm::Function *F,
+                                         const llvm::BasicBlock *BB,
+                                         const llvm::Instruction *I) {
+  if (F && F->getParent())
+    return F->getParent();
+  if (BB && BB->getModule())
+    return BB->getModule();
+  if (I && I->getFunction() && I->getFunction()->getParent())
+    return I->getFunction()->getParent();
+  return nullptr;
+}
+
+void formatFastOperand(const llvm::Value *V, llvm::raw_ostream &os,
+                       llvm::ModuleSlotTracker *mst) {
+  if (!V) {
+    os << "<null>";
+    return;
+  }
+  if (llvm::isa<llvm::GlobalValue>(V)) {
+    if (V->hasName()) {
+      os << '@' << V->getName();
+    } else if (mst) {
+      V->printAsOperand(os, false, *mst);
+    } else {
+      os << "@global";
+    }
+    return;
+  }
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(V)) {
+    if (CI->getBitWidth() == 1)
+      os << (CI->isOne() ? "true" : "false");
+    else
+      CI->getValue().print(os, true);
+    return;
+  }
+  if (llvm::isa<llvm::ConstantPointerNull>(V)) {
+    os << "null";
+    return;
+  }
+  if (llvm::isa<llvm::PoisonValue>(V)) {
+    os << "poison";
+    return;
+  }
+  if (llvm::isa<llvm::UndefValue>(V)) {
+    os << "undef";
+    return;
+  }
+  if (llvm::isa<llvm::ConstantAggregateZero>(V)) {
+    os << "zeroinitializer";
+    return;
+  }
+  if (const auto *CFP = llvm::dyn_cast<llvm::ConstantFP>(V)) {
+    llvm::SmallString<32> buf;
+    CFP->getValueAPF().toString(buf);
+    os << buf;
+    return;
+  }
+  if (llvm::isa<llvm::Constant>(V)) {
+    os << "<const>";
+    return;
+  }
+  if (V->hasName()) {
+    os << '%' << V->getName();
+    return;
+  }
+  if (mst) {
+    const int slot = mst->getLocalSlot(V);
+    if (slot >= 0) {
+      os << '%' << slot;
+      return;
+    }
+    V->printAsOperand(os, false, *mst);
+    return;
+  }
+  os << "%tmp";
+}
+
+std::string formatInstructionText(const llvm::Instruction *I,
+                                  llvm::ModuleSlotTracker *mst = nullptr) {
   if (!I)
     return "<null>";
+  if (mst && I->getFunction())
+    mst->incorporateFunction(*I->getFunction());
   std::string s;
   llvm::raw_string_ostream os(s);
-  I->print(os);
+  if (!I->getType()->isVoidTy()) {
+    formatFastOperand(I, os, mst);
+    os << " = ";
+  }
+  os << I->getOpcodeName();
+  if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(I)) {
+    os << ' ';
+    if (const llvm::Function *callee = CB->getCalledFunction()) {
+      formatFastOperand(callee, os, mst);
+    } else {
+      formatFastOperand(CB->getCalledOperand(), os, mst);
+    }
+    os << '(';
+    for (unsigned i = 0, e = CB->arg_size(); i < e; ++i) {
+      if (i)
+        os << ", ";
+      if (os.tell() >= 145) {
+        os << "...";
+        break;
+      }
+      formatFastOperand(CB->getArgOperand(i), os, mst);
+    }
+    os << ')';
+  } else {
+    const unsigned n = I->getNumOperands();
+    if (n > 0)
+      os << ' ';
+    for (unsigned i = 0; i < n; ++i) {
+      if (i)
+        os << ", ";
+      if (os.tell() >= 145) {
+        os << "...";
+        break;
+      }
+      formatFastOperand(I->getOperand(i), os, mst);
+    }
+  }
   std::string trimmed = llvm::StringRef(os.str()).trim().str();
   if (trimmed.size() > 140)
     trimmed = trimmed.substr(0, 137) + "...";
@@ -71,11 +191,12 @@ std::string formatInstructionText(const llvm::Instruction *I) {
 
 std::string formatLocationTag(const llvm::Function *F,
                               const llvm::BasicBlock *BB,
-                              const llvm::Instruction *I) {
+                              const llvm::Instruction *I,
+                              llvm::ModuleSlotTracker *mst = nullptr) {
   std::string fName = F ? F->getName().str() : "<unknown>";
   std::string bbName =
       (BB && BB->hasName()) ? BB->getName().str() : "(unnamed)";
-  return fName + "::" + bbName + " [" + formatInstructionText(I) + "]";
+  return fName + "::" + bbName + " [" + formatInstructionText(I, mst) + "]";
 }
 
 bool isSupportedScalarIntType(llvm::Type *ty) {
@@ -733,15 +854,29 @@ void PropertyCheckReport::addFinding(PropertyCheckFinding finding) {
 
 void PropertyCheckReport::print(llvm::raw_ostream &out,
                                 bool includeSafeAndUnreachable) const {
+  const llvm::Module *cachedModule = nullptr;
+  std::unique_ptr<llvm::ModuleSlotTracker> mst;
   for (const auto &f : findings) {
     if (!includeSafeAndUnreachable &&
         (f.verdict == PropertyVerdict::Safe ||
          f.verdict == PropertyVerdict::Unreachable)) {
       continue;
     }
+    const llvm::Module *M =
+        getModuleForLocation(f.function, f.block, f.instruction);
+    if (M) {
+      if (M != cachedModule) {
+        cachedModule = M;
+        mst = std::make_unique<llvm::ModuleSlotTracker>(
+            M, /*ShouldInitializeAllMetadata=*/false);
+      }
+    } else {
+      cachedModule = nullptr;
+      mst.reset();
+    }
     out << "[" << propertyVerdictName(f.verdict) << "] "
         << propertyKindName(f.kind) << " at "
-        << formatLocationTag(f.function, f.block, f.instruction);
+        << formatLocationTag(f.function, f.block, f.instruction, mst.get());
     if (!f.sourceFile.empty())
       out << " {" << f.sourceFile << ":" << f.sourceLine << ":"
           << f.sourceColumn << "}";

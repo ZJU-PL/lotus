@@ -1075,13 +1075,33 @@ IntervalState projectCallState(const Transition &t,
 
   IntervalState projected(false);
   const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
-  for (const auto &kv : callerState.intervals()) {
-    if (!isFunctionLocalValue(caller, kv.first))
-      projected.set(kv.first, kv.second);
-  }
-  for (const auto &kv : callerState.pointers()) {
-    if (!isFunctionLocalValue(caller, kv.first))
-      projected.setPointer(kv.first, kv.second);
+  {
+    const auto &ci = callerState.intervals();
+    if (!ci.empty()) {
+      IntervalState::Map *pi = nullptr;
+      for (const auto &kv : ci) {
+        if (!isFunctionLocalValue(caller, kv.first)) {
+          if (!pi) {
+            pi = &projected.intervalsWrite();
+            pi->reserve(ci.size());
+          }
+          pi->try_emplace(kv.first, kv.second);
+        }
+      }
+    }
+    const auto &cp = callerState.pointers();
+    if (!cp.empty()) {
+      IntervalState::PointerMap *pp = nullptr;
+      for (const auto &kv : cp) {
+        if (!isFunctionLocalValue(caller, kv.first)) {
+          if (!pp) {
+            pp = &projected.pointers();
+            pp->reserve(cp.size());
+          }
+          pp->try_emplace(kv.first, kv.second);
+        }
+      }
+    }
   }
   projected.shareMemoryFrom(callerState);
   projected.shareRegionStateFrom(callerState);

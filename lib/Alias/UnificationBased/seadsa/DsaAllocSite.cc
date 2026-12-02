@@ -32,6 +32,10 @@ llvm::StringRef getTrackedASName() {
   return valueName;
 }
 
+bool DsaAllocSite::isCallPathTrackingEnabled() {
+  return !TrackAllocSite.empty();
+}
+
 void DsaAllocSite::importCallPaths(const DsaAllocSite &other,
                                    const DsaCallSite &cs, bool bu) {
   // Only copy paths from an allocation site corresponding to the same value.

@@ -86,6 +86,26 @@ bool domainNeedsRegionModel(llvm::StringRef spec) {
   return false;
 }
 
+bool isAliasAnalysisOffSpec(llvm::StringRef spec) {
+  llvm::StringRef v = spec.trim();
+  return v.equals_insensitive("off") || v.equals_insensitive("none") ||
+         v.equals_insensitive("false");
+}
+
+void attachPrecomputedRegionOracle(
+    const llvm::Module &M, const SifaSymAbsOptions &options,
+    const std::shared_ptr<SymAbsResultOwner> &owner) {
+  const bool aaOff = isAliasAnalysisOffSpec(options.aliasAnalysis);
+  const bool wantsRegion = domainNeedsRegionModel(options.abstractDomain) ||
+                           (options.useRegionModel && !aaOff);
+  if (!aaOff && wantsRegion && options.precomputedAliasAnalysis) {
+    owner->aa = options.precomputedAliasAnalysis;
+    owner->oracle =
+        std::make_unique<symabs_ai::HeapRegionOracle>(M, owner->aa.get());
+    owner->mctx->setHeapRegionOracle(owner->oracle.get());
+  }
+}
+
 void logProfileTiming(const char *stage,
                       std::chrono::steady_clock::duration elapsed) {
   if (!profileEnabled()) {
@@ -351,6 +371,7 @@ static SymAbsState runForTarget(const llvm::Module &M, const llvm::Function &F,
   SifaLogger::progress("Building module context...");
   stageStart = std::chrono::steady_clock::now();
   owner->mctx = std::make_unique<symabs_ai::ModuleContext>(mod, cfg);
+  attachPrecomputedRegionOracle(M, options, owner);
   logProfileTiming("ModuleContext",
                    std::chrono::steady_clock::now() - stageStart);
   SifaLogger::progress("Building function context and analyzer...");
@@ -443,6 +464,7 @@ static SymAbsState runForReturn(const llvm::Module &M, const llvm::Function &F,
   SifaLogger::progress("Building module context...");
   stageStart = std::chrono::steady_clock::now();
   owner->mctx = std::make_unique<symabs_ai::ModuleContext>(mod, cfg);
+  attachPrecomputedRegionOracle(M, options, owner);
   logProfileTiming("ModuleContext",
                    std::chrono::steady_clock::now() - stageStart);
   SifaLogger::progress("Building function context and analyzer...");
@@ -528,12 +550,6 @@ lotus::sifa::analyzeSymAbsToReturn(const llvm::Module &M,
 
 namespace {
 
-bool isAliasAnalysisOffSpec(llvm::StringRef spec) {
-  llvm::StringRef v = spec.trim();
-  return v.equals_insensitive("off") || v.equals_insensitive("none") ||
-         v.equals_insensitive("false");
-}
-
 bool moduleHasInvoke(const llvm::Module &M) {
   for (const llvm::Function &F : M) {
     if (F.isDeclaration() || F.empty())
@@ -580,8 +596,10 @@ SymAbsState runInterproceduralSymAbs(
       domainNeedsRegionModel(options.abstractDomain) ||
       (options.useRegionModel && !aaOff);
   if (!aaOff && wantsRegion) {
-    owner->aa = symabs_ai::createVerificationAliasAnalysis(
-        const_cast<llvm::Module &>(M), options.aliasAnalysis);
+    owner->aa = options.precomputedAliasAnalysis
+                    ? options.precomputedAliasAnalysis
+                    : symabs_ai::createVerificationAliasAnalysis(
+                          const_cast<llvm::Module &>(M), options.aliasAnalysis);
     owner->oracle = std::make_unique<symabs_ai::HeapRegionOracle>(
         M, owner->aa.get());
   }

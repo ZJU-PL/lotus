@@ -11,6 +11,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <memory>
 #include <string>
 
 namespace llvm {
@@ -18,6 +19,8 @@ class raw_ostream;
 } // namespace llvm
 
 namespace lotus {
+class AliasAnalysisWrapper;
+
 namespace sifa {
 
 struct SifaSymAbsOptions {
@@ -88,6 +91,9 @@ struct SifaSymAbsOptions {
 
   /// Enable partitioned RegionModel in SymAbsAI configuration.
   bool useRegionModel = false;
+
+  /// Optional precomputed alias analysis to reuse instead of rebuilding.
+  std::shared_ptr<lotus::AliasAnalysisWrapper> precomputedAliasAnalysis;
 
   /// When non-null, progress messages are written here during analysis.
   /// Also configures SifaLogger output when provided.

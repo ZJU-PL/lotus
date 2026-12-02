@@ -848,8 +848,10 @@ lotus::sifa::analyzeFunctionProperties(const llvm::Module &M,
   std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
   std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
   if (detail::isAliasAnalysisEnabled(options.aliasAnalysis)) {
-    aa = symabs_ai::createVerificationAliasAnalysis(
-        const_cast<llvm::Module &>(M), options.aliasAnalysis);
+    aa = options.precomputedAliasAnalysis
+             ? options.precomputedAliasAnalysis
+             : symabs_ai::createVerificationAliasAnalysis(
+                   const_cast<llvm::Module &>(M), options.aliasAnalysis);
     oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
   }
 
@@ -881,8 +883,10 @@ PropertyCheckReport lotus::sifa::analyzeInterproceduralProperties(
   std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
   std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
   if (detail::isAliasAnalysisEnabled(ipOpts.aliasAnalysis)) {
-    aa = symabs_ai::createVerificationAliasAnalysis(
-        const_cast<llvm::Module &>(M), ipOpts.aliasAnalysis);
+    aa = ipOpts.precomputedAliasAnalysis
+             ? ipOpts.precomputedAliasAnalysis
+             : symabs_ai::createVerificationAliasAnalysis(
+                   const_cast<llvm::Module &>(M), ipOpts.aliasAnalysis);
     oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
   }
 

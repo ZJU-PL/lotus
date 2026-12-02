@@ -104,6 +104,7 @@ struct Interval {
       return isBottom() == rhs.isBottom();
     return lo == rhs.lo && hi == rhs.hi;
   }
+  bool operator!=(const Interval &rhs) const { return !(*this == rhs); }
 };
 
 struct IntervalRegionOps {

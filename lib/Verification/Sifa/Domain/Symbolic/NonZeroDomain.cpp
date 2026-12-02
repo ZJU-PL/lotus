@@ -40,9 +40,8 @@ const llvm::Module *moduleForInstruction(const llvm::Instruction &I) {
   return nullptr;
 }
 
-bool factsEqualIgnoringTop(
-    const std::unordered_map<const llvm::Value *, NonZeroFact> &a,
-    const std::unordered_map<const llvm::Value *, NonZeroFact> &b) {
+bool factsEqualIgnoringTop(const NonZeroState::Map &a,
+                           const NonZeroState::Map &b) {
   for (const auto &kv : a) {
     if (kv.second == NonZeroFact::Top)
       continue;
@@ -197,11 +196,12 @@ void NonZeroState::project(const std::set<const llvm::Value *> &keep) {
   if (!anyErase)
     return;
   auto &m = facts_.write();
-  for (auto it = m.begin(); it != m.end();)
+  for (auto it = m.begin(); it != m.end();) {
     if (!llvm::isa<llvm::Constant>(it->first) && !keep.count(it->first))
-      it = m.erase(it);
+      m.erase(it++);
     else
       ++it;
+  }
 }
 
 void NonZeroState::rename(const std::map<const llvm::Value *, const llvm::Value *> &names) {
@@ -254,8 +254,13 @@ bool NonZeroDomain::leq(const State &a, const State &b) const {
   if (b.isBottom())
     return false;
   if (!a.facts_.sameBacking(b.facts_)) {
-    for (const auto &kv : b.facts()) {
-      if (a.get(kv.first) != kv.second)
+    const auto &af = a.facts();
+    const auto &bf = b.facts();
+    if (af.size() < bf.size())
+      return false;
+    for (const auto &kv : bf) {
+      auto it = af.find(kv.first);
+      if (it == af.end() || it->second != kv.second)
         return false;
     }
   }
@@ -263,6 +268,8 @@ bool NonZeroDomain::leq(const State &a, const State &b) const {
       !a.regionMemory().leq(b.regionMemory()))
     return false;
   if (!a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+    if (a.zeroInitRegions().size() < b.zeroInitRegions().size())
+      return false;
     for (uint32_t z : b.zeroInitRegions()) {
       if (a.zeroInitRegions().count(z) == 0)
         return false;
@@ -284,9 +291,20 @@ NonZeroDomain::State NonZeroDomain::join(const State &a, const State &b) const {
   if (a.facts_.sameBacking(b.facts_)) {
     out.facts_ = a.facts_;
   } else if (!a.facts_.empty() && !b.facts_.empty()) {
-    for (const auto &kv : a.facts()) {
-      if (b.get(kv.first) == kv.second)
-        out.set(kv.first, kv.second);
+    const auto &af = a.facts();
+    const auto &bf = b.facts();
+    const auto &smallF = (af.size() <= bf.size()) ? af : bf;
+    const auto &largeF = (&smallF == &af) ? bf : af;
+    NonZeroState::Map *of = nullptr;
+    for (const auto &kv : smallF) {
+      auto it = largeF.find(kv.first);
+      if (it != largeF.end() && it->second == kv.second) {
+        if (!of) {
+          of = &out.facts_.write();
+          of->reserve(smallF.size());
+        }
+        of->try_emplace(kv.first, kv.second);
+      }
     }
   }
   if (a.regionMemory_.sameBacking(b.regionMemory_)) {
@@ -877,9 +895,20 @@ NonZeroDomain::State NonZeroDomain::postCall(const Transition &t,
       t.callee ? t.callee->getParent()
                : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
-  for (const auto &kv : callerState.facts()) {
-    if (!isFunctionLocalValue(caller, kv.first))
-      projected.set(kv.first, kv.second);
+  {
+    const auto &cf = callerState.facts();
+    if (!cf.empty()) {
+      NonZeroState::Map *pf = nullptr;
+      for (const auto &kv : cf) {
+        if (!isFunctionLocalValue(caller, kv.first)) {
+          if (!pf) {
+            pf = &projected.facts_.write();
+            pf->reserve(cf.size());
+          }
+          pf->try_emplace(kv.first, kv.second);
+        }
+      }
+    }
   }
   projected.regionMemory_ = callerState.regionMemory_;
   projected.zeroInitRegions_ = callerState.zeroInitRegions_;

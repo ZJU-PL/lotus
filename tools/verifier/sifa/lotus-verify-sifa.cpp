@@ -625,6 +625,7 @@ int main(int argc, char **argv) {
   }
 
   const bool enablePreprocess = PreprocessOpt && !NoPreprocessOpt;
+  std::shared_ptr<lotus::AliasAnalysisWrapper> precomputedAA;
   if (enablePreprocess) {
     if (!materializeAllModule(*module, argv[0]))
       return 1;
@@ -634,8 +635,8 @@ int main(int argc, char **argv) {
     preOpts.peelLoops = PeelLoopsOpt;
     preOpts.lowerUnsignedICmp = LowerUnsignedICmpOpt;
     preOpts.aliasAnalysis = AliasAnalysisOpt.getValue();
-    lotus::verification::transform::preprocessVerificationModule(*module,
-                                                                 preOpts);
+    lotus::verification::transform::preprocessVerificationModule(
+        *module, preOpts, nullptr, &precomputedAA);
   }
 
   if (ListBlocks) {
@@ -730,7 +731,9 @@ int main(int argc, char **argv) {
             std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
       propOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
       propOpts.logLevel = logLevel;
+      propOpts.precomputedAliasAnalysis = precomputedAA;
       propOpts.symAbsOptions.abstractDomain = DomainOpt.getValue();
+      propOpts.symAbsOptions.precomputedAliasAnalysis = precomputedAA;
       propOpts.symAbsOptions.representAllInstructions =
           (RepresentAll.getNumOccurrences() > 0) ? RepresentAll.getValue()
                                                  : true;
@@ -763,6 +766,12 @@ int main(int argc, char **argv) {
 
       if (!UseSymAbs &&
           StringRef(DomainOpt.getValue()).trim().equals_insensitive("both")) {
+        if (!propOpts.precomputedAliasAnalysis &&
+            !isAliasAnalysisOff(propOpts.aliasAnalysis)) {
+          precomputedAA = symabs_ai::createVerificationAliasAnalysis(
+              *module, propOpts.aliasAnalysis);
+          propOpts.precomputedAliasAnalysis = precomputedAA;
+        }
         runAndPrintProps("Interval");
         runAndPrintProps("Octagon");
       } else {
@@ -807,6 +816,7 @@ int main(int argc, char **argv) {
       options.enableNarrowing = !NoNarrowingOpt.getValue();
       options.narrowingIterations = NarrowingIterationsOpt.getValue();
       options.logLevel = logLevel;
+      options.precomputedAliasAnalysis = precomputedAA;
       if (logLevel >= SifaLogLevel::Progress)
         options.progressStream = &errs();
 
@@ -882,8 +892,10 @@ int main(int argc, char **argv) {
         std::shared_ptr<lotus::AliasAnalysisWrapper> aa;
         std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
         if (!aaOff && (useRegionModel || options.useRegionModel)) {
-          aa = symabs_ai::createVerificationAliasAnalysis(*module,
-                                                          options.aliasAnalysis);
+          aa = precomputedAA
+                   ? precomputedAA
+                   : symabs_ai::createVerificationAliasAnalysis(
+                         *module, options.aliasAnalysis);
           oracle =
               std::make_unique<symabs_ai::HeapRegionOracle>(*module, aa.get());
         }
@@ -1054,8 +1066,10 @@ int main(int argc, char **argv) {
       std::unique_ptr<symabs_ai::HeapRegionOracle> oracle;
       if (!isPureReachability &&
           !isAliasAnalysisOff(AliasAnalysisOpt.getValue())) {
-        aa = symabs_ai::createVerificationAliasAnalysis(
-            *module, AliasAnalysisOpt.getValue());
+        aa = precomputedAA
+                 ? precomputedAA
+                 : symabs_ai::createVerificationAliasAnalysis(
+                       *module, AliasAnalysisOpt.getValue());
         oracle =
             std::make_unique<symabs_ai::HeapRegionOracle>(*module, aa.get());
         sifaOpts.aliasAnalysis = aa.get();

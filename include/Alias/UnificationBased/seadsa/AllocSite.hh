@@ -45,6 +45,9 @@ public:
 
   bool hasCallPaths() const { return !m_callPaths.empty(); }
 
+  /// Returns true only when `-sea-dsa-track-alloc-site` debugging is active.
+  static bool isCallPathTrackingEnabled();
+
   void print(llvm::raw_ostream &os = llvm::errs()) const;
   void printCallPaths(llvm::raw_ostream &os = llvm::errs()) const;
 

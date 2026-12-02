@@ -21,6 +21,7 @@
 #include "llvm/ADT/StringRef.h"
 
 #include <limits>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -30,6 +31,8 @@ class Module;
 } // namespace llvm
 
 namespace lotus {
+class AliasAnalysisWrapper;
+
 namespace sifa {
 
 using PropertyKind = symabs_ai::PropertyKind;
@@ -88,6 +91,8 @@ struct SifaPropertyOptions {
   /// Precise recursive summaries are opt-in, matching CLAM's default.
   bool analyzeRecursiveFunctions = false;
   SifaLogLevel logLevel = SifaLogLevel::None;
+  /// Optional precomputed alias analysis to reuse instead of rebuilding.
+  std::shared_ptr<lotus::AliasAnalysisWrapper> precomputedAliasAnalysis;
   SifaSymAbsOptions symAbsOptions = defaultPropertySymAbsOptions();
 };
 

@@ -47,13 +47,15 @@ static bool simplifyGEP(GetElementPtrInst *GEP);
 //  false - The module was not modified.
 //
 PreservedAnalyses MergeArrayGEP::run(Module &M, ModuleAnalysisManager &) {
-  bool changed;
   bool changed_any = false;
-  do {
-    changed = false;
-    for (Module::iterator F = M.begin(); F != M.end(); ++F) {
-      for (Function::iterator B = F->begin(), FE = F->end(); B != FE; ++B) {
-        for (BasicBlock::iterator I = B->begin(), BE = B->end(); I != BE;) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    bool changed = false;
+    do {
+      changed = false;
+      for (BasicBlock &B : F) {
+        for (BasicBlock::iterator I = B.begin(), BE = B.end(); I != BE;) {
           GetElementPtrInst *GEP = dyn_cast<GetElementPtrInst>(I++);
           if (GEP == NULL)
             continue;
@@ -63,8 +65,8 @@ PreservedAnalyses MergeArrayGEP::run(Module &M, ModuleAnalysisManager &) {
           }
         }
       }
-    }
-  } while (changed);
+    } while (changed);
+  }
   return changed_any ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }
 

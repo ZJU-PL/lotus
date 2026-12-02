@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <memory>
 #include <string>
 
 namespace llvm {
@@ -41,10 +42,14 @@ struct VerificationPreprocessOptions {
 };
 
 /// Run the verification IR preprocessing pipeline on \p M.
+/// When \p outReusableAA is non-null and Sea-DSA is constructed for the
+/// requested Sea-DSA variant, stores that initialized AliasAnalysisWrapper so
+/// downstream analyses can reuse it without re-running Sea-DSA.
 /// Returns true if \p M was modified.
-bool preprocessVerificationModule(llvm::Module &M,
-                                  const VerificationPreprocessOptions &opts = {},
-                                  lotus::AliasAnalysisWrapper *AA = nullptr);
+bool preprocessVerificationModule(
+    llvm::Module &M, const VerificationPreprocessOptions &opts = {},
+    lotus::AliasAnalysisWrapper *AA = nullptr,
+    std::shared_ptr<lotus::AliasAnalysisWrapper> *outReusableAA = nullptr);
 
 } // namespace transform
 } // namespace verification

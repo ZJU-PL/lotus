@@ -16,6 +16,7 @@
 namespace llvm {
 class CallBase;
 class Function;
+class Instruction;
 class Module;
 } // namespace llvm
 
@@ -38,12 +39,17 @@ using IndirectCallTargetResolver = std::function<bool(
     llvm::CallBase &CB, std::vector<llvm::Function *> &outTargets,
     bool &outIsClosed, bool &outMayBeNull)>;
 
+/// Optional callback invoked when devirtualization introduces a new call,
+/// cast, or PHI node representing the result of \p origCB.
+using DerivedValueCallback =
+    std::function<void(llvm::CallBase &origCB, llvm::Instruction &derivedInst)>;
+
 /// Devirtualize closed indirect call sites in \p M with up to \p maxTargets
 /// type-compatible candidate callees. Returns true if \p M was modified.
-bool devirtualizeIndirectCalls(llvm::Module &M,
-                               const IndirectCallTargetResolver &resolver,
-                               unsigned maxTargets = 16,
-                               DevirtStats *stats = nullptr);
+bool devirtualizeIndirectCalls(
+    llvm::Module &M, const IndirectCallTargetResolver &resolver,
+    unsigned maxTargets = 16, DevirtStats *stats = nullptr,
+    const DerivedValueCallback &onDerivedValue = {});
 
 } // namespace transform
 } // namespace verification

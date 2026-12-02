@@ -51,14 +51,15 @@ STATISTIC(numErased, "Number of Instructions Deleted");
 //
 PreservedAnalyses SimplifyIV::run(Module &M, ModuleAnalysisManager &) {
   bool erased_this_run = false;
-  // Repeat till no change
-  bool changed;
-  do {
-    changed = false;
-    std::vector<StoreInst *> worklist;
-    for (Module::iterator F = M.begin(); F != M.end(); ++F) {
-      for (Function::iterator B = F->begin(), FE = F->end(); B != FE; ++B) {
-        for (BasicBlock::iterator I = B->begin(), BE = B->end(); I != BE;) {
+  for (Function &F : M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    bool changed = false;
+    do {
+      changed = false;
+      std::vector<StoreInst *> worklist;
+      for (BasicBlock &B : F) {
+        for (BasicBlock::iterator I = B.begin(), BE = B.end(); I != BE;) {
           InsertValueInst *IV = dyn_cast<InsertValueInst>(I++);
           if (!IV)
             continue;
@@ -96,13 +97,13 @@ PreservedAnalyses SimplifyIV::run(Module &M, ModuleAnalysisManager &) {
           worklist.push_back(SI);
         }
       }
-    }
-    while (!worklist.empty()) {
-      StoreInst *SI = worklist.back();
-      worklist.pop_back();
-      SI->eraseFromParent();
-    }
-  } while (changed);
+      while (!worklist.empty()) {
+        StoreInst *SI = worklist.back();
+        worklist.pop_back();
+        SI->eraseFromParent();
+      }
+    } while (changed);
+  }
   return erased_this_run ? PreservedAnalyses::none()
                          : PreservedAnalyses::all();
 }
