@@ -66,9 +66,10 @@ bool EqState::hasDistinctKnownConstants(const llvm::Value *ra,
   if (ca && cb && ca->getBitWidth() == cb->getBitWidth() &&
       ca->getValue() != cb->getValue())
     return true;
-  auto ita = integerConstants_.find(ra);
-  auto itb = integerConstants_.find(rb);
-  if (ita != integerConstants_.end() && itb != integerConstants_.end()) {
+  const auto &icRead = integerConstants_.read();
+  auto ita = icRead.find(ra);
+  auto itb = icRead.find(rb);
+  if (ita != icRead.end() && itb != icRead.end()) {
     for (const auto &kv : ita->second) {
       auto ob = itb->second.find(kv.first);
       if (ob != itb->second.end() &&
@@ -76,12 +77,12 @@ bool EqState::hasDistinctKnownConstants(const llvm::Value *ra,
         return true;
     }
   }
-  if (ca && itb != integerConstants_.end()) {
+  if (ca && itb != icRead.end()) {
     auto ob = itb->second.find(ca->getBitWidth());
     if (ob != itb->second.end() && ca->getValue() != ob->second->getValue())
       return true;
   }
-  if (cb && ita != integerConstants_.end()) {
+  if (cb && ita != icRead.end()) {
     auto oa = ita->second.find(cb->getBitWidth());
     if (oa != ita->second.end() && cb->getValue() != oa->second->getValue())
       return true;
@@ -93,22 +94,38 @@ bool EqState::impliesTerm(const HerbrandTerm &term,
                           const llvm::Value *rep) const {
   if (isBottom_)
     return true;
-  if (!rep)
+  if (!rep || terms_.empty())
     return false;
   HerbrandTerm canon = canonicalizeTerm(term);
-  auto it = terms_.find(canon);
-  if (it == terms_.end())
+  const auto &tMap = terms_.read();
+  auto it = tMap.find(canon);
+  if (it == tMap.end())
     return false;
   return find(it->second) == find(rep);
 }
 
 void EqState::clearArrayTerms() {
-  for (auto it = terms_.begin(); it != terms_.end();) {
+  const auto &tRead = terms_.read();
+  if (tRead.empty())
+    return;
+  bool anyArray = false;
+  for (const auto &kv : tRead) {
+    if (kv.first.isArraySelect()) {
+      anyArray = true;
+      break;
+    }
+  }
+  if (!anyArray)
+    return;
+  auto &tMap = terms_.write();
+  for (auto it = tMap.begin(); it != tMap.end();) {
     if (it->first.isArraySelect())
-      it = terms_.erase(it);
+      it = tMap.erase(it);
     else
       ++it;
   }
+  if (tMap.empty())
+    terms_.clear();
 }
 
 void EqState::addDisequality(const llvm::Value *a, const llvm::Value *b) {
@@ -124,7 +141,7 @@ void EqState::addDisequality(const llvm::Value *a, const llvm::Value *b) {
     return;
   ensure(ra);
   ensure(rb);
-  disequalities_.insert(makeCanonicalPair(ra, rb));
+  disequalities_.write().insert(makeCanonicalPair(ra, rb));
 }
 
 bool EqState::areDefinitelyNotEqual(const llvm::Value *a,
@@ -137,7 +154,8 @@ bool EqState::areDefinitelyNotEqual(const llvm::Value *a,
   const llvm::Value *rb = find(b);
   if (ra == rb)
     return false;
-  if (disequalities_.count(makeCanonicalPair(ra, rb)) != 0)
+  if (!disequalities_.empty() &&
+      disequalities_.read().count(makeCanonicalPair(ra, rb)) != 0)
     return true;
   return hasDistinctKnownConstants(ra, rb);
 }
@@ -150,24 +168,39 @@ void EqState::registerTerm(HerbrandTerm term, const llvm::Value *v) {
       return;
   }
   HerbrandTerm canon = canonicalizeTerm(std::move(term));
-  auto it = terms_.find(canon);
-  if (it != terms_.end()) {
-    unite(v, it->second);
-    return;
-  }
-  if (terms_.size() >= kMaxHerbrandTerms) {
-    // Evict stale array-select terms from older memory versions first.
-    for (auto tit = terms_.begin();
-         tit != terms_.end() && terms_.size() >= kMaxHerbrandTerms;) {
-      if (tit->first.isArraySelect() && tit->first.memVersion < memVersion_)
-        tit = terms_.erase(tit);
-      else
-        ++tit;
-    }
-    if (terms_.size() >= kMaxHerbrandTerms)
+  {
+    const auto &tRead = terms_.read();
+    auto it = tRead.find(canon);
+    if (it != tRead.end()) {
+      const llvm::Value *existing = it->second;
+      unite(v, existing);
       return;
+    }
+    if (tRead.size() >= kMaxHerbrandTerms) {
+      bool anyEvict = false;
+      for (const auto &kv : tRead) {
+        if (kv.first.isArraySelect() && kv.first.memVersion < memVersion_) {
+          anyEvict = true;
+          break;
+        }
+      }
+      if (!anyEvict)
+        return;
+      auto &tMap = terms_.write();
+      for (auto tit = tMap.begin();
+           tit != tMap.end() && tMap.size() >= kMaxHerbrandTerms;) {
+        if (tit->first.isArraySelect() && tit->first.memVersion < memVersion_)
+          tit = tMap.erase(tit);
+        else
+          ++tit;
+      }
+      if (tMap.size() >= kMaxHerbrandTerms)
+        return;
+      tMap.emplace(std::move(canon), find(v));
+      return;
+    }
   }
-  terms_.emplace(std::move(canon), find(v));
+  terms_.write().emplace(std::move(canon), find(v));
 }
 
 const llvm::Value * EqState::find(const llvm::Value *v) const {
@@ -208,44 +241,50 @@ void EqState::unite(const llvm::Value *a, const llvm::Value *b) {
     if (ra == rb)
       continue;
 
-    if (disequalities_.count(makeCanonicalPair(ra, rb)) != 0) {
+    if (!disequalities_.empty() &&
+        disequalities_.read().count(makeCanonicalPair(ra, rb)) != 0) {
       setBottom(true);
       return;
     }
 
     ensure(ra);
     ensure(rb);
-    auto ca = integerConstants_.find(ra);
-    auto cb = integerConstants_.find(rb);
-    if (ca != integerConstants_.end() && cb != integerConstants_.end()) {
-      for (const auto &constant : ca->second) {
-        auto other = cb->second.find(constant.first);
-        if (other != cb->second.end() &&
-            constant.second->getValue() != other->second->getValue()) {
-          setBottom(true);
-          return;
+    if (!integerConstants_.empty()) {
+      const auto &icRead = integerConstants_.read();
+      auto ca = icRead.find(ra);
+      auto cb = icRead.find(rb);
+      if (ca != icRead.end() && cb != icRead.end()) {
+        for (const auto &constant : ca->second) {
+          auto other = cb->second.find(constant.first);
+          if (other != cb->second.end() &&
+              constant.second->getValue() != other->second->getValue()) {
+            setBottom(true);
+            return;
+          }
         }
       }
-    }
-    if (ca != integerConstants_.end()) {
-      auto constants = std::move(ca->second);
-      integerConstants_.erase(ca);
-      auto &target = integerConstants_[rb];
-      target.insert(constants.begin(), constants.end());
+      if (ca != icRead.end()) {
+        auto &icWrite = integerConstants_.write();
+        auto caW = icWrite.find(ra);
+        auto constants = std::move(caW->second);
+        icWrite.erase(caW);
+        auto &target = icWrite[rb];
+        target.insert(constants.begin(), constants.end());
+      }
     }
     parent_[ra] = rb;
 
     if (!disequalities_.empty()) {
       bool anyDiseqUsesRa = false;
-      for (const auto &dq : disequalities_) {
+      for (const auto &dq : disequalities_.read()) {
         if (dq.first == ra || dq.second == ra) {
           anyDiseqUsesRa = true;
           break;
         }
       }
       if (anyDiseqUsesRa) {
-        std::set<DisequalityPair> updated;
-        for (const auto &dq : disequalities_) {
+        DisequalitySet updated;
+        for (const auto &dq : disequalities_.read()) {
           const llvm::Value *d1 = (dq.first == ra) ? rb : find(dq.first);
           const llvm::Value *d2 = (dq.second == ra) ? rb : find(dq.second);
           if (d1 == d2) {
@@ -254,13 +293,13 @@ void EqState::unite(const llvm::Value *a, const llvm::Value *b) {
           }
           updated.insert(makeCanonicalPair(d1, d2));
         }
-        disequalities_ = std::move(updated);
+        disequalities_.replaceWith(std::move(updated));
       }
     }
 
     if (!terms_.empty()) {
       bool anyTermUsesRa = false;
-      for (const auto &kv : terms_) {
+      for (const auto &kv : terms_.read()) {
         if (kv.second == ra) {
           anyTermUsesRa = true;
           break;
@@ -275,8 +314,8 @@ void EqState::unite(const llvm::Value *a, const llvm::Value *b) {
           break;
       }
       if (anyTermUsesRa) {
-        std::map<HerbrandTerm, const llvm::Value *> updatedTerms;
-        for (const auto &kv : terms_) {
+        TermMap updatedTerms;
+        for (const auto &kv : terms_.read()) {
           HerbrandTerm canon = canonicalizeTerm(kv.first);
           const llvm::Value *rep = find(kv.second);
           auto ins = updatedTerms.emplace(std::move(canon), rep);
@@ -284,7 +323,7 @@ void EqState::unite(const llvm::Value *a, const llvm::Value *b) {
             worklist.emplace_back(ins.first->second, rep);
           }
         }
-        terms_ = std::move(updatedTerms);
+        terms_.replaceWith(std::move(updatedTerms));
       }
     }
   }
@@ -294,7 +333,7 @@ void EqState::ensure(const llvm::Value *v) {
   if (!isBottom_ && v && parent_.find(v) == parent_.end()) {
     parent_[v] = v;
     if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(v))
-      integerConstants_[v][constant->getBitWidth()] = constant;
+      integerConstants_.write()[v][constant->getBitWidth()] = constant;
     else if (llvm::isa<llvm::ConstantPointerNull>(v))
       hasNullPointer_ = true;
   }
@@ -305,8 +344,11 @@ const llvm::ConstantInt * EqState::knownInteger(const llvm::Value *v) const {
     return nullptr;
   if (const auto *constant = llvm::dyn_cast<llvm::ConstantInt>(v))
     return constant;
-  auto it = integerConstants_.find(find(v));
-  if (it == integerConstants_.end())
+  if (integerConstants_.empty())
+    return nullptr;
+  const auto &ic = integerConstants_.read();
+  auto it = ic.find(find(v));
+  if (it == ic.end())
     return nullptr;
   auto constant = it->second.find(v->getType()->getIntegerBitWidth());
   return constant == it->second.end() ? nullptr : constant->second;
@@ -318,27 +360,27 @@ void EqState::isolate(const llvm::Value *v) {
   auto remapOrDropAux = [&](const llvm::Value *replacement) {
     if (!disequalities_.empty()) {
       bool anyDiseqMentionsV = false;
-      for (const auto &dq : disequalities_) {
+      for (const auto &dq : disequalities_.read()) {
         if (dq.first == v || dq.second == v) {
           anyDiseqMentionsV = true;
           break;
         }
       }
       if (anyDiseqMentionsV) {
-        std::set<DisequalityPair> updated;
-        for (const auto &dq : disequalities_) {
+        DisequalitySet updated;
+        for (const auto &dq : disequalities_.read()) {
           const llvm::Value *d1 = (dq.first == v) ? replacement : dq.first;
           const llvm::Value *d2 = (dq.second == v) ? replacement : dq.second;
           if (!d1 || !d2 || d1 == d2)
             continue;
           updated.insert(makeCanonicalPair(d1, d2));
         }
-        disequalities_ = std::move(updated);
+        disequalities_.replaceWith(std::move(updated));
       }
     }
     if (!terms_.empty()) {
       bool anyTermMentionsV = false;
-      for (const auto &kv : terms_) {
+      for (const auto &kv : terms_.read()) {
         if (kv.second == v) {
           anyTermMentionsV = true;
           break;
@@ -353,8 +395,8 @@ void EqState::isolate(const llvm::Value *v) {
           break;
       }
       if (anyTermMentionsV) {
-        std::map<HerbrandTerm, const llvm::Value *> updatedTerms;
-        for (const auto &kv : terms_) {
+        TermMap updatedTerms;
+        for (const auto &kv : terms_.read()) {
           const llvm::Value *rep = (kv.second == v) ? replacement : kv.second;
           if (!rep)
             continue;
@@ -377,27 +419,87 @@ void EqState::isolate(const llvm::Value *v) {
           }
           updatedTerms.emplace(std::move(t), rep);
         }
-        terms_ = std::move(updatedTerms);
+        terms_.replaceWith(std::move(updatedTerms));
+      }
+    }
+  };
+  auto eraseFromMemoryVal = [&](const llvm::Value *target) {
+    if (!memory_.empty()) {
+      bool any = false;
+      for (const auto &kv : memory_.read()) {
+        if (kv.second == target) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &mw = memory_.write();
+        for (auto it = mw.begin(); it != mw.end();) {
+          auto cur = it++;
+          if (cur->second == target)
+            mw.erase(cur);
+        }
+        if (mw.empty())
+          memory_.clear();
+      }
+    }
+    if (!regionMemory_.empty()) {
+      bool any = false;
+      for (const auto &kv : regionMemory_.read()) {
+        if (kv.second == target) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &rmw = regionMemory_.write();
+        for (auto it = rmw.begin(); it != rmw.end();) {
+          if (it->second == target)
+            it = rmw.erase(it);
+          else
+            ++it;
+        }
+        if (rmw.empty())
+          regionMemory_.clear();
+      }
+    }
+  };
+  auto replaceInMemoryVal = [&](const llvm::Value *oldVal,
+                                const llvm::Value *newVal) {
+    if (!memory_.empty()) {
+      bool any = false;
+      for (const auto &kv : memory_.read()) {
+        if (kv.second == oldVal) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        for (auto &kv : memory_.write()) {
+          if (kv.second == oldVal)
+            kv.second = newVal;
+        }
+      }
+    }
+    if (!regionMemory_.empty()) {
+      bool any = false;
+      for (const auto &kv : regionMemory_.read()) {
+        if (kv.second == oldVal) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        for (auto &kv : regionMemory_.write()) {
+          if (kv.second == oldVal)
+            kv.second = newVal;
+        }
       }
     }
   };
   auto itV = parent_.find(v);
   if (itV == parent_.end()) {
-    if (!memory_.empty()) {
-      for (auto it = memory_.begin(); it != memory_.end();) {
-        auto cur = it++;
-        if (cur->second == v)
-          memory_.erase(cur);
-      }
-    }
-    if (!regionMemory_.empty()) {
-      for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
-        if (it->second == v)
-          it = regionMemory_.erase(it);
-        else
-          ++it;
-      }
-    }
+    eraseFromMemoryVal(v);
     remapOrDropAux(nullptr);
     return;
   }
@@ -419,38 +521,14 @@ void EqState::isolate(const llvm::Value *v) {
         if (kv.first != v && kv.second == v)
           kv.second = newRoot;
       }
-      for (auto &kv : memory_) {
-        if (kv.second == v)
-          kv.second = newRoot;
-      }
-      for (auto &kv : regionMemory_) {
-        if (kv.second == v)
-          kv.second = newRoot;
-      }
+      replaceInMemoryVal(v, newRoot);
       remapOrDropAux(newRoot);
     } else {
-      for (auto it = memory_.begin(); it != memory_.end();) {
-        auto cur = it++;
-        if (cur->second == v)
-          memory_.erase(cur);
-      }
-      for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
-        if (it->second == v)
-          it = regionMemory_.erase(it);
-        else
-          ++it;
-      }
+      eraseFromMemoryVal(v);
       remapOrDropAux(nullptr);
     }
   } else if (newRoot) {
-    for (auto &kv : memory_) {
-      if (kv.second == v)
-        kv.second = oldRoot;
-    }
-    for (auto &kv : regionMemory_) {
-      if (kv.second == v)
-        kv.second = oldRoot;
-    }
+    replaceInMemoryVal(v, oldRoot);
     remapOrDropAux(oldRoot);
   }
   parent_.erase(v);
@@ -462,11 +540,11 @@ std::unordered_set<const llvm::Value *> EqState::keys() const {
   std::unordered_set<const llvm::Value *> k;
   for (const auto &p : parent_)
     k.insert(p.first);
-  for (const auto &p : memory_)
+  for (const auto &p : memory_.read())
     k.insert(p.second);
-  for (const auto &p : regionMemory_)
+  for (const auto &p : regionMemory_.read())
     k.insert(p.second);
-  for (const auto &dq : disequalities_) {
+  for (const auto &dq : disequalities_.read()) {
     k.insert(dq.first);
     k.insert(dq.second);
   }
@@ -502,10 +580,11 @@ void EqState::assignCopy(const llvm::Value *destination, const llvm::Value *sour
 }
 
 const llvm::Value * EqState::getMemory(const llvm::Value *region) const {
-  if (isBottom_)
+  if (isBottom_ || memory_.empty())
     return nullptr;
-  auto it = memory_.find(region);
-  if (it == memory_.end())
+  const auto &m = memory_.read();
+  auto it = m.find(region);
+  if (it == m.end())
     return nullptr;
   return find(it->second);
 }
@@ -513,17 +592,31 @@ const llvm::Value * EqState::getMemory(const llvm::Value *region) const {
 void EqState::setMemory(const llvm::Value *region, const llvm::Value *rep) {
   if (isBottom_)
     return;
-  if (rep)
-    memory_[region] = find(rep);
-  else
-    memory_.erase(region);
+  if (rep) {
+    const llvm::Value *r = find(rep);
+    const auto &mRead = memory_.read();
+    auto it = mRead.find(region);
+    if (it != mRead.end() && it->second == r)
+      return;
+    memory_.write()[region] = r;
+  } else {
+    const auto &mRead = memory_.read();
+    if (mRead.find(region) == mRead.end())
+      return;
+    if (mRead.size() == 1) {
+      memory_.clear();
+      return;
+    }
+    memory_.write().erase(region);
+  }
 }
 
 const llvm::Value * EqState::getRegionMemory(const RegionKey &k) const {
-  if (isBottom_ || !k.isValid())
+  if (isBottom_ || !k.isValid() || regionMemory_.empty())
     return nullptr;
-  auto it = regionMemory_.find(k);
-  if (it == regionMemory_.end())
+  const auto &rm = regionMemory_.read();
+  auto it = rm.find(k);
+  if (it == rm.end())
     return nullptr;
   return find(it->second);
 }
@@ -531,14 +624,30 @@ const llvm::Value * EqState::getRegionMemory(const RegionKey &k) const {
 void EqState::setRegionMemory(const RegionKey &k, const llvm::Value *rep) {
   if (isBottom_ || !k.isValid())
     return;
-  for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
-    if (k.overlaps(it->first))
-      it = regionMemory_.erase(it);
-    else
-      ++it;
+  if (!regionMemory_.empty()) {
+    bool anyOverlap = false;
+    for (const auto &kv : regionMemory_.read()) {
+      if (k.overlaps(kv.first)) {
+        anyOverlap = true;
+        break;
+      }
+    }
+    if (anyOverlap) {
+      auto &rm = regionMemory_.write();
+      for (auto it = rm.begin(); it != rm.end();) {
+        if (k.overlaps(it->first))
+          it = rm.erase(it);
+        else
+          ++it;
+      }
+      if (rm.empty() && !rep) {
+        regionMemory_.clear();
+        return;
+      }
+    }
   }
   if (rep)
-    regionMemory_[k] = find(rep);
+    regionMemory_.write()[k] = find(rep);
 }
 
 void EqState::constrainRegionMemory(const RegionKey &k, const llvm::Value *rep) {
@@ -548,27 +657,53 @@ void EqState::constrainRegionMemory(const RegionKey &k, const llvm::Value *rep) 
   if (const llvm::Value *previous = getRegionMemory(k))
     unite(previous, rep);
   if (!isBottom_)
-    regionMemory_[k] = find(rep);
+    regionMemory_.write()[k] = find(rep);
 }
 
 void EqState::havocRegionKey(const RegionKey &k) {
-  if (!k.isValid())
+  if (!k.isValid() || regionMemory_.empty())
     return;
-  for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+  bool any = false;
+  for (const auto &kv : regionMemory_.read()) {
+    if (k.overlaps(kv.first)) {
+      any = true;
+      break;
+    }
+  }
+  if (!any)
+    return;
+  auto &rm = regionMemory_.write();
+  for (auto it = rm.begin(); it != rm.end();) {
     if (k.overlaps(it->first))
-      it = regionMemory_.erase(it);
+      it = rm.erase(it);
     else
       ++it;
   }
+  if (rm.empty())
+    regionMemory_.clear();
 }
 
 void EqState::havocRegionId(uint32_t rid) {
-  for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+  if (regionMemory_.empty())
+    return;
+  bool any = false;
+  for (const auto &kv : regionMemory_.read()) {
+    if (kv.first.regionId == rid) {
+      any = true;
+      break;
+    }
+  }
+  if (!any)
+    return;
+  auto &rm = regionMemory_.write();
+  for (auto it = rm.begin(); it != rm.end();) {
     if (it->first.regionId == rid)
-      it = regionMemory_.erase(it);
+      it = rm.erase(it);
     else
       ++it;
   }
+  if (rm.empty())
+    regionMemory_.clear();
 }
 
 EqState EqState::join(const EqState &other) const {
@@ -603,9 +738,10 @@ EqState EqState::join(const EqState &other) const {
     }
   }
   if (!memory_.empty() && !other.memory_.empty()) {
-    for (const auto &kv : memory_) {
-      auto itO = other.memory_.find(kv.first);
-      if (itO == other.memory_.end())
+    const auto &om = other.memory_.read();
+    for (const auto &kv : memory_.read()) {
+      auto itO = om.find(kv.first);
+      if (itO == om.end())
         continue;
       const auto key = std::make_pair(find(kv.second), other.find(itO->second));
       auto repIt = repByPair.find(key);
@@ -617,16 +753,17 @@ EqState EqState::join(const EqState &other) const {
     }
   }
   if (!regionMemory_.empty() && !other.regionMemory_.empty()) {
-    for (const auto &kv : regionMemory_) {
-      auto itO = other.regionMemory_.find(kv.first);
-      if (itO == other.regionMemory_.end())
+    const auto &orm = other.regionMemory_.read();
+    for (const auto &kv : regionMemory_.read()) {
+      auto itO = orm.find(kv.first);
+      if (itO == orm.end())
         continue;
       const auto key = std::make_pair(find(kv.second), other.find(itO->second));
       auto repIt = repByPair.find(key);
       if (repIt != repByPair.end()) {
-        out.regionMemory_[kv.first] = out.find(repIt->second);
+        out.regionMemory_.write()[kv.first] = out.find(repIt->second);
       } else if (key.first == key.second && key.first) {
-        out.regionMemory_[kv.first] = out.find(key.first);
+        out.regionMemory_.write()[kv.first] = out.find(key.first);
       }
     }
   }
@@ -635,18 +772,18 @@ EqState EqState::join(const EqState &other) const {
   if (!disequalities_.empty() || !other.disequalities_.empty() ||
       (!integerConstants_.empty() && !other.integerConstants_.empty())) {
     llvm::SmallPtrSet<const llvm::Value *, 32> activeA;
-    for (const auto &dq : disequalities_) {
+    for (const auto &dq : disequalities_.read()) {
       activeA.insert(find(dq.first));
       activeA.insert(find(dq.second));
     }
-    for (const auto &kv : integerConstants_)
+    for (const auto &kv : integerConstants_.read())
       activeA.insert(find(kv.first));
     llvm::SmallPtrSet<const llvm::Value *, 32> activeB;
-    for (const auto &dq : other.disequalities_) {
+    for (const auto &dq : other.disequalities_.read()) {
       activeB.insert(other.find(dq.first));
       activeB.insert(other.find(dq.second));
     }
-    for (const auto &kv : other.integerConstants_)
+    for (const auto &kv : other.integerConstants_.read())
       activeB.insert(other.find(kv.first));
 
     llvm::SmallVector<const llvm::Value *, 32> activeReps;
@@ -673,13 +810,13 @@ EqState EqState::join(const EqState &other) const {
         }
       }
     }
-    for (const auto &dq : disequalities_) {
+    for (const auto &dq : disequalities_.read()) {
       if (other.areDefinitelyNotEqual(dq.first, dq.second) &&
           !out.areDefinitelyNotEqual(dq.first, dq.second)) {
         out.addDisequality(dq.first, dq.second);
       }
     }
-    for (const auto &dq : other.disequalities_) {
+    for (const auto &dq : other.disequalities_.read()) {
       if (areDefinitelyNotEqual(dq.first, dq.second) &&
           !out.areDefinitelyNotEqual(dq.first, dq.second)) {
         out.addDisequality(dq.first, dq.second);
@@ -694,6 +831,8 @@ EqState EqState::join(const EqState &other) const {
   out.memVersion_ = std::max(memVersion_, other.memVersion_);
   const bool allowArraySelect = (memVersion_ == other.memVersion_);
   if (!terms_.empty() && !other.terms_.empty()) {
+    const auto &tA = terms_.read();
+    const auto &tB = other.terms_.read();
     using RepPairList =
         llvm::SmallVector<std::pair<const llvm::Value *, const llvm::Value *>,
                           2>;
@@ -725,9 +864,9 @@ EqState EqState::join(const EqState &other) const {
         return ra;
       return nullptr;
     };
-    auto itA = terms_.begin();
-    auto itB = other.terms_.begin();
-    while (itA != terms_.end() && itB != other.terms_.end()) {
+    auto itA = tA.begin();
+    auto itB = tB.begin();
+    while (itA != tA.end() && itB != tB.end()) {
       const int cmp = compareTermSig(itA->first, itB->first);
       if (cmp < 0) {
         ++itA;
@@ -738,11 +877,10 @@ EqState EqState::join(const EqState &other) const {
         continue;
       }
       auto endA = std::next(itA);
-      while (endA != terms_.end() && compareTermSig(itA->first, endA->first) == 0)
+      while (endA != tA.end() && compareTermSig(itA->first, endA->first) == 0)
         ++endA;
       auto endB = std::next(itB);
-      while (endB != other.terms_.end() &&
-             compareTermSig(itB->first, endB->first) == 0)
+      while (endB != tB.end() && compareTermSig(itB->first, endB->first) == 0)
         ++endB;
       if (!(itA->first.isArraySelect() && !allowArraySelect)) {
         using BIter = decltype(itB);
@@ -818,13 +956,13 @@ EqState EqState::join(const EqState &other) const {
       itA = endA;
       itB = endB;
     }
-    for (const auto &kv : terms_) {
+    for (const auto &kv : tA) {
       if (kv.first.isArraySelect() && !allowArraySelect)
         continue;
       if (other.impliesTerm(kv.first, kv.second))
         out.registerTerm(kv.first, kv.second);
     }
-    for (const auto &kv : other.terms_) {
+    for (const auto &kv : tB) {
       if (kv.first.isArraySelect() && !allowArraySelect)
         continue;
       if (impliesTerm(kv.first, kv.second))
@@ -843,27 +981,27 @@ EqState EqState::meet(const EqState &other) const {
     if (out.isBottom_)
       return out;
   }
-  for (const auto &kv : other.memory_) {
+  for (const auto &kv : other.memory_.read()) {
     if (const llvm::Value *previous = out.getMemory(kv.first))
       out.unite(previous, kv.second);
     if (out.isBottom_)
       return out;
-    out.memory_[kv.first] = out.find(kv.second);
+    out.memory_.write()[kv.first] = out.find(kv.second);
   }
-  for (const auto &kv : other.regionMemory_) {
+  for (const auto &kv : other.regionMemory_.read()) {
     if (const llvm::Value *previous = out.getRegionMemory(kv.first))
       out.unite(previous, kv.second);
     if (out.isBottom_)
       return out;
-    out.regionMemory_[kv.first] = out.find(kv.second);
+    out.regionMemory_.write()[kv.first] = out.find(kv.second);
   }
-  for (const auto &dq : other.disequalities_) {
+  for (const auto &dq : other.disequalities_.read()) {
     out.addDisequality(dq.first, dq.second);
     if (out.isBottom_)
       return out;
   }
   out.memVersion_ = std::max(out.memVersion_, other.memVersion_);
-  for (const auto &kv : other.terms_) {
+  for (const auto &kv : other.terms_.read()) {
     out.registerTerm(kv.first, kv.second);
     if (out.isBottom_)
       return out;
@@ -884,29 +1022,37 @@ bool EqState::isContainedIn(const EqState &b) const {
     if (rb != v && find(v) != find(rb))
       return false;
   }
-  for (const auto &kv : b.memory_) {
-    const llvm::Value *ma = getMemory(kv.first);
-    if (!ma)
-      return false;
-    const llvm::Value *mb = b.find(kv.second);
-    if (find(ma) != find(mb))
-      return false;
+  if (!memory_.sameBacking(b.memory_)) {
+    for (const auto &kv : b.memory_.read()) {
+      const llvm::Value *ma = getMemory(kv.first);
+      if (!ma)
+        return false;
+      const llvm::Value *mb = b.find(kv.second);
+      if (find(ma) != find(mb))
+        return false;
+    }
   }
-  for (const auto &kv : b.regionMemory_) {
-    const llvm::Value *ma = getRegionMemory(kv.first);
-    if (!ma)
-      return false;
-    const llvm::Value *mb = b.find(kv.second);
-    if (find(ma) != find(mb))
-      return false;
+  if (!regionMemory_.sameBacking(b.regionMemory_)) {
+    for (const auto &kv : b.regionMemory_.read()) {
+      const llvm::Value *ma = getRegionMemory(kv.first);
+      if (!ma)
+        return false;
+      const llvm::Value *mb = b.find(kv.second);
+      if (find(ma) != find(mb))
+        return false;
+    }
   }
-  for (const auto &dq : b.disequalities_) {
-    if (!areDefinitelyNotEqual(dq.first, dq.second))
-      return false;
+  if (!disequalities_.sameBacking(b.disequalities_)) {
+    for (const auto &dq : b.disequalities_.read()) {
+      if (!areDefinitelyNotEqual(dq.first, dq.second))
+        return false;
+    }
   }
-  for (const auto &kv : b.terms_) {
-    if (!impliesTerm(kv.first, kv.second))
-      return false;
+  if (!terms_.sameBacking(b.terms_)) {
+    for (const auto &kv : b.terms_.read()) {
+      if (!impliesTerm(kv.first, kv.second))
+        return false;
+    }
   }
   return true;
 }
@@ -922,7 +1068,8 @@ void EqState::rebuildIntegerConstants() {
   for (const auto &entry : parent_)
     if (const auto *constant =
             llvm::dyn_cast<llvm::ConstantInt>(entry.first))
-      integerConstants_[find(constant)][constant->getBitWidth()] = constant;
+      integerConstants_.write()[find(constant)][constant->getBitWidth()] =
+          constant;
 }
 
 std::vector<const llvm::Value *> EqDomain::trackedVariables(const EqState &s) {
@@ -1623,7 +1770,7 @@ EqState EqDomain::postCall(const Transition &t,
   };
   for (const auto &kv : callerState.parent_)
     bindNonLocal(kv.first);
-  for (const auto &kv : callerState.memory_) {
+  for (const auto &kv : callerState.memory_.read()) {
     bindNonLocal(kv.second);
     const llvm::Value *root = callerState.find(kv.second);
     auto it = canonByRoot.find(root);
@@ -1746,7 +1893,7 @@ EqState EqDomain::postReturn(const Transition &t, const EqState &callerState,
     if (!bindSummaryNonLocal(kv.first))
       return out;
   }
-  for (const auto &kv : calleeSummary.memory_) {
+  for (const auto &kv : calleeSummary.memory_.read()) {
     if (!bindSummaryNonLocal(kv.second))
       return out;
   }
@@ -2342,7 +2489,7 @@ EqState EqDomain::applyIncomingPhis(const Transition &t, EqState out) {
     const llvm::Value *r = out.find(kv.first);
     nonPhiRep.try_emplace(r, kv.first);
   }
-  for (const auto &kv : out.memory_) {
+  for (const auto &kv : out.memory_.read()) {
     if (!targetPhiSet.count(kv.second))
       nonPhiRep.try_emplace(out.find(kv.second), kv.second);
   }

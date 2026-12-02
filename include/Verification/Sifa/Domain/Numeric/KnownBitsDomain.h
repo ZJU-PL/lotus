@@ -92,23 +92,60 @@ public:
     return v;
   }
 
+  static KnownBitsValue fromWords(unsigned width, uint64_t zero, uint64_t one) {
+    const unsigned w = normalizeWidth(width);
+    if (w <= 64) {
+      const uint64_t m = (w == 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+      zero &= m;
+      one &= m;
+      if ((zero & one) != 0)
+        return bottom(w);
+      return fromWordsKnownValid(w, zero, one);
+    }
+    llvm::KnownBits kb(w);
+    kb.Zero = llvm::APInt(w, zero);
+    kb.One = llvm::APInt(w, one);
+    if (kb.hasConflict())
+      return bottom(w);
+    return fromKnownBits(std::move(kb));
+  }
+
+  static KnownBitsValue fromWordsKnownValid(unsigned width, uint64_t zero,
+                                            uint64_t one) {
+    const unsigned w = normalizeWidth(width);
+    KnownBitsValue v(w, false);
+    if (zero != 0)
+      v.bits_.Zero = zero;
+    if (one != 0)
+      v.bits_.One = one;
+    return v;
+  }
+
   static KnownBitsValue fromConstantRange(const llvm::ConstantRange &cr);
 
   unsigned bitWidth() const { return bits_.getBitWidth(); }
+  uint64_t zeroWord64() const { return *bits_.Zero.getRawData(); }
+  uint64_t oneWord64() const { return *bits_.One.getRawData(); }
   const llvm::KnownBits &raw() const { return bits_; }
   const llvm::APInt &knownZero() const { return bits_.Zero; }
   const llvm::APInt &knownOne() const { return bits_.One; }
   llvm::APInt unknownMask() const { return ~(bits_.Zero | bits_.One); }
 
-  bool isBottom() const { return isBottom_ || bits_.hasConflict(); }
-  bool isTop() const { return !isBottom() && bits_.isUnknown(); }
-  bool hasConflict() const { return isBottom_ || bits_.hasConflict(); }
-  bool isConstant() const { return !isBottom() && bits_.isConstant(); }
-  bool isZero() const { return !isBottom() && bits_.isZero(); }
-  bool isAllOnes() const { return !isBottom() && bits_.isAllOnes(); }
-  bool isNonZero() const { return !isBottom() && bits_.isNonZero(); }
-  bool isNegative() const { return !isBottom() && bits_.isNegative(); }
-  bool isNonNegative() const { return !isBottom() && bits_.isNonNegative(); }
+  bool isBottom() const { return isBottom_; }
+  bool isTop() const {
+    if (isBottom_)
+      return false;
+    if (bits_.getBitWidth() <= 64)
+      return *bits_.Zero.getRawData() == 0 && *bits_.One.getRawData() == 0;
+    return bits_.isUnknown();
+  }
+  bool hasConflict() const { return isBottom_; }
+  bool isConstant() const { return !isBottom_ && bits_.isConstant(); }
+  bool isZero() const { return !isBottom_ && bits_.isZero(); }
+  bool isAllOnes() const { return !isBottom_ && bits_.isAllOnes(); }
+  bool isNonZero() const { return !isBottom_ && bits_.isNonZero(); }
+  bool isNegative() const { return !isBottom_ && bits_.isNegative(); }
+  bool isNonNegative() const { return !isBottom_ && bits_.isNonNegative(); }
 
   const llvm::APInt &constantValue() const { return bits_.getConstant(); }
 
@@ -176,12 +213,16 @@ public:
   Interval toUnsignedInterval() const;
 
   bool operator==(const KnownBitsValue &other) const {
-    if (isBottom() || other.isBottom())
-      return isBottom() == other.isBottom();
-    if (isTop() && other.isTop())
-      return true;
-    return bitWidth() == other.bitWidth() && bits_.Zero == other.bits_.Zero &&
-           bits_.One == other.bits_.One;
+    if (isBottom_ || other.isBottom_)
+      return isBottom_ == other.isBottom_;
+    const unsigned w = bitWidth();
+    if (w != other.bitWidth())
+      return isTop() && other.isTop();
+    if (w <= 64) {
+      return *bits_.Zero.getRawData() == *other.bits_.Zero.getRawData() &&
+             *bits_.One.getRawData() == *other.bits_.One.getRawData();
+    }
+    return bits_.Zero == other.bits_.Zero && bits_.One == other.bits_.One;
   }
   bool operator!=(const KnownBitsValue &other) const {
     return !(*this == other);

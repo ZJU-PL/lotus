@@ -112,7 +112,7 @@ public:
 
   /// Stored canonicalized disequality pairs (r1 < r2).
   const std::set<DisequalityPair> &disequalities() const {
-    return disequalities_;
+    return disequalities_.read();
   }
 
   /// Register a Herbrand term for \p v; if an equivalent term already exists,
@@ -121,14 +121,17 @@ public:
 
   /// Stored canonicalized Herbrand terms.
   const std::map<HerbrandTerm, const llvm::Value *> &terms() const {
-    return terms_;
+    return terms_.read();
   }
 
   /// Current memory version tag for array-select Herbrand terms.
   uint64_t memVersion() const { return memVersion_; }
   void bumpMemVersion() { ++memVersion_; }
   void clearArrayTerms();
-  void clearTerms() { terms_.clear(); }
+  void clearTerms() {
+    if (!terms_.empty())
+      terms_.clear();
+  }
 
   /// Integer value of a class, independent of union-find representative choice.
   /// Only constants of the queried width are used; pointer constants are never
@@ -161,9 +164,12 @@ public:
   void setMemory(const llvm::Value *region, const llvm::Value *rep);
   const llvm::DenseMap<const llvm::Value *, const llvm::Value *> &
   memory() const {
-    return memory_;
+    return memory_.read();
   }
-  void clearMemory() { memory_.clear(); }
+  void clearMemory() {
+    if (!memory_.empty())
+      memory_.clear();
+  }
 
   const llvm::Value *getRegionMemory(const RegionKey &k) const;
   void setRegionMemory(const RegionKey &k, const llvm::Value *rep);
@@ -173,17 +179,35 @@ public:
   void havocRegionKey(const RegionKey &k);
   void havocRegionId(uint32_t rid);
   template <typename Pred> void eraseRegionMemoryIf(Pred pred) {
-    for (auto it = regionMemory_.begin(); it != regionMemory_.end();) {
+    const auto &ro = regionMemory_.read();
+    if (ro.empty())
+      return;
+    bool any = false;
+    for (const auto &kv : ro) {
+      if (pred(kv.first)) {
+        any = true;
+        break;
+      }
+    }
+    if (!any)
+      return;
+    auto &rm = regionMemory_.write();
+    for (auto it = rm.begin(); it != rm.end();) {
       if (pred(it->first))
-        it = regionMemory_.erase(it);
+        it = rm.erase(it);
       else
         ++it;
     }
+    if (rm.empty())
+      regionMemory_.clear();
   }
   const std::map<RegionKey, const llvm::Value *> &regionMemory() const {
-    return regionMemory_;
+    return regionMemory_.read();
   }
-  void clearRegionMemory() { regionMemory_.clear(); }
+  void clearRegionMemory() {
+    if (!regionMemory_.empty())
+      regionMemory_.clear();
+  }
 
   EqState join(const EqState &other) const;
 
@@ -238,15 +262,15 @@ private:
       else
         out.ensure(replacement);
     }
-    for (const auto &entry : memory_) {
+    for (const auto &entry : memory_.read()) {
       auto it = surviving.find(find(entry.second));
       if (it != surviving.end())
-        out.memory_[entry.first] = out.find(it->second);
+        out.memory_.write()[entry.first] = out.find(it->second);
     }
-    for (const auto &entry : regionMemory_) {
+    for (const auto &entry : regionMemory_.read()) {
       auto it = surviving.find(find(entry.second));
       if (it != surviving.end())
-        out.regionMemory_[entry.first] = out.find(it->second);
+        out.regionMemory_.write()[entry.first] = out.find(it->second);
     }
     auto mapValue = [&](const llvm::Value *v) -> const llvm::Value * {
       if (!v)
@@ -256,7 +280,7 @@ private:
         return it->second;
       return transform(v);
     };
-    for (const auto &dq : disequalities_) {
+    for (const auto &dq : disequalities_.read()) {
       const llvm::Value *r1 = mapValue(dq.first);
       const llvm::Value *r2 = mapValue(dq.second);
       if (r1 && r2) {
@@ -266,7 +290,7 @@ private:
       }
     }
     out.memVersion_ = memVersion_;
-    for (const auto &entry : terms_) {
+    for (const auto &entry : terms_.read()) {
       const llvm::Value *rep = mapValue(entry.second);
       if (!rep)
         continue;
@@ -289,17 +313,63 @@ private:
     return out;
   }
 
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    void replaceWith(T val) { ptr_ = std::make_shared<T>(std::move(val)); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> kEmpty = std::make_shared<T>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() != 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+    std::shared_ptr<T> ptr_;
+  };
+
+  using IntegerConstantMap = llvm::DenseMap<
+      const llvm::Value *,
+      llvm::SmallDenseMap<unsigned, const llvm::ConstantInt *, 2>>;
+  using MemoryMap = llvm::DenseMap<const llvm::Value *, const llvm::Value *>;
+  using RegionMemoryStdMap = std::map<RegionKey, const llvm::Value *>;
+  using DisequalitySet = std::set<DisequalityPair>;
+  using TermMap = std::map<HerbrandTerm, const llvm::Value *>;
+
   bool isBottom_ = false;
   mutable llvm::DenseMap<const llvm::Value *, const llvm::Value *>
       parent_; // path compression in find()
-  llvm::DenseMap<const llvm::Value *,
-                 llvm::SmallDenseMap<unsigned, const llvm::ConstantInt *, 2>>
+  CowStorage<IntegerConstantMap>
       integerConstants_; // representative -> constants, indexed by bit width
-  llvm::DenseMap<const llvm::Value *, const llvm::Value *>
-      memory_; // region -> representative
-  std::map<RegionKey, const llvm::Value *> regionMemory_;
-  std::set<DisequalityPair> disequalities_; // canonical pairs r1 < r2
-  std::map<HerbrandTerm, const llvm::Value *> terms_;
+  CowStorage<MemoryMap> memory_; // region -> representative
+  CowStorage<RegionMemoryStdMap> regionMemory_;
+  CowStorage<DisequalitySet> disequalities_; // canonical pairs r1 < r2
+  CowStorage<TermMap> terms_;
   uint64_t memVersion_ = 0;
   bool hasNullPointer_ = false;
 

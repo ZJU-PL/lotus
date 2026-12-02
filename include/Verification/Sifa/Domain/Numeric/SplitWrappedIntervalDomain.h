@@ -20,6 +20,7 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/InstrTypes.h"
@@ -31,7 +32,6 @@
 #include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Sifa/Domain/Primitives/IntervalValue.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInt.h"
-#include "Verification/Sifa/Domain/Primitives/PersistentMap.h"
 #include "Verification/Sifa/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
@@ -329,13 +329,13 @@ struct SplitWrappedIntervalRegionOps {
   }
 };
 
-/// State for SplitWrappedIntervalDomain backed by PersistentMap (O(1) copy +
-/// pointer-identity short-circuiting), direct SplitWrappedInterval region
-/// memory, and first-class pointer tracking.
+/// State for SplitWrappedIntervalDomain backed by copy-on-write DenseMap
+/// (O(1) copy + pointer-identity short-circuiting), direct
+/// SplitWrappedInterval region memory, and first-class pointer tracking.
 class SplitWrappedIntervalState {
 public:
-  using ValueMap = PersistentMap<const llvm::Value *, SplitWrappedInterval>;
-  using PointerMap = PersistentMap<const llvm::Value *, PointerAbstractValue>;
+  using ValueMap = llvm::DenseMap<const llvm::Value *, SplitWrappedInterval>;
+  using PointerMap = llvm::DenseMap<const llvm::Value *, PointerAbstractValue>;
   using RegionMap =
       RegionMemoryMap<SplitWrappedInterval, SplitWrappedIntervalRegionOps>;
   using PointerRegionMap =
@@ -348,8 +348,8 @@ public:
   void setBottom(bool b) {
     isBottom_ = b;
     if (isBottom_) {
-      values_ = ValueMap{};
-      pointers_ = PointerMap{};
+      values_.clear();
+      pointers_.clear();
       regionMemory_.clear();
       pointerRegionMemory_.clear();
       zeroInitRegions_.clear();
@@ -359,10 +359,11 @@ public:
   std::optional<SplitWrappedInterval> get(const llvm::Value *v) const {
     if (isBottom_ || !v)
       return std::nullopt;
-    const SplitWrappedInterval *found = values_.find(v);
-    if (!found)
+    const auto &m = values_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
-    return *found;
+    return it->second;
   }
 
   void set(const llvm::Value *v, SplitWrappedInterval sw) {
@@ -372,22 +373,38 @@ public:
       setBottom(true);
       return;
     }
-    if (sw.isTop())
-      values_ = values_.erase(v);
-    else
-      values_ = values_.set(v, std::move(sw));
+    if (sw.isTop()) {
+      const auto &m = values_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        values_.clear();
+        return;
+      }
+      values_.write().erase(v);
+    } else {
+      const auto &m = values_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == sw)
+        return;
+      values_.write()[v] = std::move(sw);
+    }
   }
 
-  const ValueMap &values() const { return values_; }
-  ValueMap &values() { return values_; }
+  const ValueMap &values() const { return values_.read(); }
+  ValueMap &values() { return values_.write(); }
+  bool sameValuesBacking(const SplitWrappedIntervalState &o) const {
+    return values_.sameBacking(o.values_);
+  }
 
   std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
     if (isBottom_ || !v)
       return std::nullopt;
-    const PointerAbstractValue *found = pointers_.find(v);
-    if (!found)
+    const auto &m = pointers_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
-    return *found;
+    return it->second;
   }
 
   void setPointer(const llvm::Value *v, PointerAbstractValue p) {
@@ -397,30 +414,79 @@ public:
       setBottom(true);
       return;
     }
-    if (p.isTop())
-      pointers_ = pointers_.erase(v);
-    else
-      pointers_ = pointers_.set(v, std::move(p));
+    if (p.isTop()) {
+      const auto &m = pointers_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        pointers_.clear();
+        return;
+      }
+      pointers_.write().erase(v);
+    } else {
+      const auto &m = pointers_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == p)
+        return;
+      pointers_.write()[v] = std::move(p);
+    }
   }
 
-  const PointerMap &pointers() const { return pointers_; }
-  PointerMap &pointers() { return pointers_; }
+  const PointerMap &pointers() const { return pointers_.read(); }
+  PointerMap &pointers() { return pointers_.write(); }
+  bool samePointersBacking(const SplitWrappedIntervalState &o) const {
+    return pointers_.sameBacking(o.pointers_);
+  }
 
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
+  const RegionMap &regionMemoryRead() const { return regionMemory_.read(); }
+  bool sameRegionMemoryBacking(const SplitWrappedIntervalState &o) const {
+    return regionMemory_.sameBacking(o.regionMemory_);
+  }
 
-  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  PointerRegionMap &pointerRegionMemory() {
+    return pointerRegionMemory_.write();
+  }
   const PointerRegionMap &pointerRegionMemory() const {
-    return pointerRegionMemory_;
+    return pointerRegionMemory_.read();
+  }
+  const PointerRegionMap &pointerRegionMemoryRead() const {
+    return pointerRegionMemory_.read();
+  }
+  bool samePointerRegionMemoryBacking(
+      const SplitWrappedIntervalState &o) const {
+    return pointerRegionMemory_.sameBacking(o.pointerRegionMemory_);
   }
 
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_.write(); }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return zeroInitRegions_.read();
+  }
+  const std::set<uint32_t> &zeroInitRegionsRead() const {
+    return zeroInitRegions_.read();
+  }
+  bool sameZeroInitRegionsBacking(const SplitWrappedIntervalState &o) const {
+    return zeroInitRegions_.sameBacking(o.zeroInitRegions_);
+  }
+  void eraseZeroInitRegion(uint32_t rid) {
+    const auto &z = zeroInitRegions_.read();
+    if (z.find(rid) == z.end())
+      return;
+    if (z.size() == 1) {
+      zeroInitRegions_.clear();
+      return;
+    }
+    zeroInitRegions_.write().erase(rid);
+  }
 
   void clearRegionMemory() {
-    regionMemory_.clear();
-    pointerRegionMemory_.clear();
-    zeroInitRegions_.clear();
+    if (!regionMemory_.empty())
+      regionMemory_.clear();
+    if (!pointerRegionMemory_.empty())
+      pointerRegionMemory_.clear();
+    if (!zeroInitRegions_.empty())
+      zeroInitRegions_.clear();
   }
 
   bool operator==(const SplitWrappedIntervalState &o) const {
@@ -440,12 +506,59 @@ public:
   void print(llvm::raw_ostream &out) const;
 
 private:
+  friend class SplitWrappedIntervalDomain;
+  friend class ReducedSplitWrappedKnownBitsDomain;
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> kEmpty = std::make_shared<T>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() > 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+
+    std::shared_ptr<T> ptr_;
+  };
+
   bool isBottom_ = false;
-  ValueMap values_;
-  PointerMap pointers_;
-  RegionMap regionMemory_;
-  PointerRegionMap pointerRegionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
+  CowStorage<ValueMap> values_;
+  CowStorage<PointerMap> pointers_;
+  CowStorage<RegionMap> regionMemory_;
+  CowStorage<PointerRegionMap> pointerRegionMemory_;
+  CowStorage<std::set<uint32_t>> zeroInitRegions_;
 };
 
 /// Split Wrapped Interval abstract domain for Sifa.
@@ -456,10 +569,9 @@ public:
 
   static std::vector<const llvm::Value *> trackedVariables(const State &state) {
     std::vector<const llvm::Value *> result;
-    state.values().forEach(
-        [&](const llvm::Value *v, const SplitWrappedInterval &) {
-          result.push_back(v);
-        });
+    result.reserve(state.values().size());
+    for (const auto &entry : state.values())
+      result.push_back(entry.first);
     return result;
   }
 

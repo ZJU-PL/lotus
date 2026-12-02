@@ -1012,8 +1012,7 @@ void foldRecencyForRegion(WrappedIntervalState &state, uint32_t summaryId,
       }
     }
   }
-  if (state.zeroInitRegionsRead().count(recentId) != 0)
-    state.zeroInitRegions().erase(recentId);
+  state.eraseZeroInitRegion(recentId);
   const auto &pRead = const_cast<const WrappedIntervalState &>(state).pointers();
   bool anyPointerRef = false;
   for (const auto &kv : pRead) {
@@ -1549,19 +1548,30 @@ WrappedInterval transferWrappedScalar(const llvm::Instruction &I,
           flags |= llvm::OverflowingBinaryOperator::NoUnsignedWrap;
       }
     }
+    const WrappedInterval leftW = getWrappedValue(out, op0);
+    const WrappedInterval rightW = getWrappedValue(out, op1);
     if (flags) {
-      const auto left = getWrappedValue(out, op0).toConstantRange();
-      const auto right = getWrappedValue(out, op1).toConstantRange();
       bool guaranteed = true;
-      for (unsigned flag :
-           {static_cast<unsigned>(
-                llvm::OverflowingBinaryOperator::NoSignedWrap),
-            static_cast<unsigned>(
-                llvm::OverflowingBinaryOperator::NoUnsignedWrap)}) {
-        if ((flags & flag) && !llvm::ConstantRange::makeGuaranteedNoWrapRegion(
-                                   binary->getOpcode(), right, flag)
-                                   .contains(left))
+      if (leftW.isTop()) {
+        if (!(rightW.isPoint() && rightW.lo() == 0))
           guaranteed = false;
+      } else if (rightW.isTop()) {
+        if (!(binary->getOpcode() == llvm::Instruction::Add &&
+              leftW.isPoint() && leftW.lo() == 0))
+          guaranteed = false;
+      } else {
+        const auto left = leftW.toConstantRange();
+        const auto right = rightW.toConstantRange();
+        for (unsigned flag :
+             {static_cast<unsigned>(
+                  llvm::OverflowingBinaryOperator::NoSignedWrap),
+              static_cast<unsigned>(
+                  llvm::OverflowingBinaryOperator::NoUnsignedWrap)}) {
+          if ((flags & flag) && !llvm::ConstantRange::makeGuaranteedNoWrapRegion(
+                                     binary->getOpcode(), right, flag)
+                                     .contains(left))
+            guaranteed = false;
+        }
       }
       // A possibly-poison result cannot impose an unconditional relation on
       // unrelated input guards. Its definition may be expanded only when a
@@ -1569,8 +1579,7 @@ WrappedInterval transferWrappedScalar(const llvm::Instruction &I,
       if (!guaranteed)
         rememberDefinition();
     }
-    auto result = getWrappedValue(out, op0).binary(
-        binary->getOpcode(), getWrappedValue(out, op1), flags);
+    auto result = leftW.binary(binary->getOpcode(), rightW, flags);
     if (result.isBottom()) {
       out.clearOrigin(&I);
       return WrappedInterval::top(w);
@@ -1821,9 +1830,9 @@ WrappedIntervalState WrappedIntervalDomain::join(const State &a,
           origin.fromInstruction =
               origin.fromInstruction && it->second.fromInstruction;
           ro->try_emplace(kv.first, origin);
-          (*ru)[origin.base].insert(kv.first);
-          if (origin.other)
-            (*ru)[origin.other].insert(kv.first);
+          (*ru)[origin.base].push_back(kv.first);
+          if (origin.other && origin.other != origin.base)
+            (*ru)[origin.other].push_back(kv.first);
         }
       }
     }
@@ -1996,9 +2005,9 @@ WrappedIntervalState WrappedIntervalDomain::widenWithThresholds(
           origin.fromInstruction =
               origin.fromInstruction && it->second.fromInstruction;
           ro->try_emplace(kv.first, origin);
-          (*ru)[origin.base].insert(kv.first);
-          if (origin.other)
-            (*ru)[origin.other].insert(kv.first);
+          (*ru)[origin.base].push_back(kv.first);
+          if (origin.other && origin.other != origin.base)
+            (*ru)[origin.other].push_back(kv.first);
         }
       }
     }
@@ -2182,9 +2191,9 @@ WrappedIntervalState WrappedIntervalDomain::widenWithMachineThresholds(
           origin.fromInstruction =
               origin.fromInstruction && it->second.fromInstruction;
           ro->try_emplace(kv.first, origin);
-          (*ru)[origin.base].insert(kv.first);
-          if (origin.other)
-            (*ru)[origin.other].insert(kv.first);
+          (*ru)[origin.base].push_back(kv.first);
+          if (origin.other && origin.other != origin.base)
+            (*ru)[origin.other].push_back(kv.first);
         }
       }
     }
@@ -2680,11 +2689,16 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
         if (auto rId = O->findRecentRegion(mk.regionId))
           expanded.push_back(RegionKey{*rId, mk.offset, mk.size, true});
       }
-      out.regionMemory().havocRegions(expanded);
-      havocWrappedRegions(out, expanded);
-      out.pointerRegionMemory().havocRegions(expanded);
-      for (const RegionKey &mk : expanded)
-        out.zeroInitRegions().erase(mk.regionId);
+      if (!out.regionMemoryRead().empty())
+        out.regionMemory().havocRegions(expanded);
+      if (!out.wrappedRegionMemoryRead().empty())
+        havocWrappedRegions(out, expanded);
+      if (!out.pointerRegionMemoryRead().empty())
+        out.pointerRegionMemory().havocRegions(expanded);
+      if (!out.zeroInitRegionsRead().empty()) {
+        for (const RegionKey &mk : expanded)
+          out.eraseZeroInitRegion(mk.regionId);
+      }
     }
     if (eff.updatesOptind && eff.optindRegion) {
       out.regionMemory().strongUpdate(*eff.optindRegion,
@@ -2704,10 +2718,13 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
           } else {
             effId = *summaryId;
           }
-          out.regionMemory().havocRegionId(effId);
-          havocWrappedRegionId(out, effId);
-          out.pointerRegionMemory().havocRegionId(effId);
-          out.zeroInitRegions().erase(effId);
+          if (!out.regionMemoryRead().empty())
+            out.regionMemory().havocRegionId(effId);
+          if (!out.wrappedRegionMemoryRead().empty())
+            havocWrappedRegionId(out, effId);
+          if (!out.pointerRegionMemoryRead().empty())
+            out.pointerRegionMemory().havocRegionId(effId);
+          out.eraseZeroInitRegion(effId);
           if (eff.returnsZeroInitialized) {
             out.zeroInitRegions().insert(effId);
             out.regionMemory().setSmashed(effId, Interval::point(0), 0);
@@ -2790,11 +2807,16 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
         if (auto rId = O->findRecentRegion(rk.regionId))
           expanded.push_back(RegionKey{*rId, rk.offset, rk.size, true});
       }
-      for (const RegionKey &rk : expanded)
-        out.zeroInitRegions().erase(rk.regionId);
-      out.regionMemory().havocRegions(expanded);
-      havocWrappedRegions(out, expanded);
-      out.pointerRegionMemory().havocRegions(expanded);
+      if (!out.zeroInitRegionsRead().empty()) {
+        for (const RegionKey &rk : expanded)
+          out.eraseZeroInitRegion(rk.regionId);
+      }
+      if (!out.regionMemoryRead().empty())
+        out.regionMemory().havocRegions(expanded);
+      if (!out.wrappedRegionMemoryRead().empty())
+        havocWrappedRegions(out, expanded);
+      if (!out.pointerRegionMemoryRead().empty())
+        out.pointerRegionMemory().havocRegions(expanded);
     };
     for (; it != t.source->end(); ++it) {
       const llvm::Instruction &I = *it;
@@ -2819,15 +2841,21 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
           }
         } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
           if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
-            out.regionMemory().havocRegionId(*rid);
-            havocWrappedRegionId(out, *rid);
-            out.pointerRegionMemory().havocRegionId(*rid);
-            out.zeroInitRegions().erase(*rid);
+            if (!out.regionMemoryRead().empty())
+              out.regionMemory().havocRegionId(*rid);
+            if (!out.wrappedRegionMemoryRead().empty())
+              havocWrappedRegionId(out, *rid);
+            if (!out.pointerRegionMemoryRead().empty())
+              out.pointerRegionMemory().havocRegionId(*rid);
+            out.eraseZeroInitRegion(*rid);
             if (auto rId = O->findRecentRegion(*rid)) {
-              out.regionMemory().havocRegionId(*rId);
-              havocWrappedRegionId(out, *rId);
-              out.pointerRegionMemory().havocRegionId(*rId);
-              out.zeroInitRegions().erase(*rId);
+              if (!out.regionMemoryRead().empty())
+                out.regionMemory().havocRegionId(*rId);
+              if (!out.wrappedRegionMemoryRead().empty())
+                havocWrappedRegionId(out, *rId);
+              if (!out.pointerRegionMemoryRead().empty())
+                out.pointerRegionMemory().havocRegionId(*rId);
+              out.eraseZeroInitRegion(*rId);
             }
           }
         } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
@@ -2871,16 +2899,19 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
             ResolvedAccess ra = O->resolveAccess(F, &I, SI->getPointerOperand(),
                                                  ts.getFixedSize(), valTy);
             if (ra.kind == AccessResolutionKind::ExactTargets) {
-              for (const RegionKey &rk : ra.targets)
-                out.zeroInitRegions().erase(rk.regionId);
+              if (!out.zeroInitRegionsRead().empty()) {
+                for (const RegionKey &rk : ra.targets)
+                  out.eraseZeroInitRegion(rk.regionId);
+              }
               if (!SI->isVolatile() && valTy->isPointerTy()) {
                 const PointerAbstractValue pv =
                     resolvePointerValue(out, SI->getValueOperand(), O, dl, &F);
                 out.pointerRegionMemory().store(ra.targets, pv);
-                havocWrappedRegions(out, ra.targets);
+                if (!out.wrappedRegionMemoryRead().empty())
+                  havocWrappedRegions(out, ra.targets);
                 if (pv.isDefinitelyNull())
                   out.regionMemory().store(ra.targets, Interval::point(0));
-                else
+                else if (!out.regionMemoryRead().empty())
                   out.regionMemory().havocRegions(ra.targets);
               } else if (!SI->isVolatile() && valTy->isIntegerTy()) {
                 const Interval iv = getSignedInterval(out, SI->getValueOperand());
@@ -2889,14 +2920,18 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
                   storeWrappedRegion(
                       out, ra.targets,
                       getWrappedValue(out, SI->getValueOperand()));
-                } else {
+                } else if (!out.wrappedRegionMemoryRead().empty()) {
                   havocWrappedRegions(out, ra.targets);
                 }
-                out.pointerRegionMemory().havocRegions(ra.targets);
+                if (!out.pointerRegionMemoryRead().empty())
+                  out.pointerRegionMemory().havocRegions(ra.targets);
               } else {
-                out.regionMemory().havocRegions(ra.targets);
-                havocWrappedRegions(out, ra.targets);
-                out.pointerRegionMemory().havocRegions(ra.targets);
+                if (!out.regionMemoryRead().empty())
+                  out.regionMemory().havocRegions(ra.targets);
+                if (!out.wrappedRegionMemoryRead().empty())
+                  havocWrappedRegions(out, ra.targets);
+                if (!out.pointerRegionMemoryRead().empty())
+                  out.pointerRegionMemory().havocRegions(ra.targets);
               }
             } else if (ra.kind == AccessResolutionKind::Unknown) {
               havocNonConfined();
@@ -2907,11 +2942,17 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
               CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
                                      : nullptr;
           const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
-          if (callee &&
-              (callee->getName() == "llvm.assume" ||
-               callee->getName() == "__VERIFIER_assume" ||
-               callee->getName() == "__CPROVER_assume") &&
-              CB->arg_size() >= 1) {
+          bool isAssume = false;
+          if (callee && CB->arg_size() >= 1) {
+            if (callee->getIntrinsicID() == llvm::Intrinsic::assume) {
+              isAssume = true;
+            } else {
+              const llvm::StringRef cname = callee->getName();
+              isAssume =
+                  (cname == "__VERIFIER_assume" || cname == "__CPROVER_assume");
+            }
+          }
+          if (isAssume) {
             out = refineForCondition(std::move(out), CB->getArgOperand(0), true,
                                      O, dl);
             if (out.isBottom())
@@ -2933,15 +2974,21 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
             const bool isZeroByte = ValCI && ValCI->isZero();
             if (ra.kind == AccessResolutionKind::ExactTargets) {
               for (const RegionKey &rk : ra.targets) {
-                out.zeroInitRegions().erase(rk.regionId);
-                out.regionMemory().havocRegionId(rk.regionId);
-                havocWrappedRegionId(out, rk.regionId);
-                out.pointerRegionMemory().havocRegionId(rk.regionId);
+                out.eraseZeroInitRegion(rk.regionId);
+                if (!out.regionMemoryRead().empty())
+                  out.regionMemory().havocRegionId(rk.regionId);
+                if (!out.wrappedRegionMemoryRead().empty())
+                  havocWrappedRegionId(out, rk.regionId);
+                if (!out.pointerRegionMemoryRead().empty())
+                  out.pointerRegionMemory().havocRegionId(rk.regionId);
                 if (auto recent = O->findRecentRegion(rk.regionId)) {
-                  out.zeroInitRegions().erase(*recent);
-                  out.regionMemory().havocRegionId(*recent);
-                  havocWrappedRegionId(out, *recent);
-                  out.pointerRegionMemory().havocRegionId(*recent);
+                  out.eraseZeroInitRegion(*recent);
+                  if (!out.regionMemoryRead().empty())
+                    out.regionMemory().havocRegionId(*recent);
+                  if (!out.wrappedRegionMemoryRead().empty())
+                    havocWrappedRegionId(out, *recent);
+                  if (!out.pointerRegionMemoryRead().empty())
+                    out.pointerRegionMemory().havocRegionId(*recent);
                 }
               }
               // An object-wide fact requires a definite complete overwrite.
@@ -3005,10 +3052,13 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
         if (O) {
           if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
             effId = *rid;
-            out.regionMemory().havocRegionId(effId);
-            havocWrappedRegionId(out, effId);
-            out.pointerRegionMemory().havocRegionId(effId);
-            out.zeroInitRegions().erase(effId);
+            if (!out.regionMemoryRead().empty())
+              out.regionMemory().havocRegionId(effId);
+            if (!out.wrappedRegionMemoryRead().empty())
+              havocWrappedRegionId(out, effId);
+            if (!out.pointerRegionMemoryRead().empty())
+              out.pointerRegionMemory().havocRegionId(effId);
+            out.eraseZeroInitRegion(effId);
           }
         }
         out.setPointer(&I, PointerAbstractValue::singleton(

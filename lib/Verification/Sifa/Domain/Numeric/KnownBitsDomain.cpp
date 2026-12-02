@@ -41,6 +41,18 @@ KnownBitsValue::fromConstantRange(const llvm::ConstantRange &cr) {
   // Upper != 0), so every bit can be either 0 or 1.
   if (cr.isWrappedSet())
     return top(w);
+  if (w <= 64) {
+    const uint64_t lo = cr.getLower().getZExtValue();
+    const uint64_t hi = (cr.getUpper() - 1).getZExtValue();
+    const uint64_t diff = lo ^ hi;
+    const unsigned varyingLowBits = 64u - llvm::countLeadingZeros(diff);
+    if (varyingLowBits >= w)
+      return top(w);
+    const uint64_t widthMask =
+        (w == 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+    const uint64_t commonMask = (~uint64_t{0} << varyingLowBits) & widthMask;
+    return fromWordsKnownValid(w, (~lo) & commonMask, lo & commonMask);
+  }
   const llvm::APInt lo = cr.getLower();
   const llvm::APInt hi = cr.getUpper() - 1;
   const llvm::APInt diff = lo ^ hi;
@@ -60,8 +72,14 @@ bool KnownBitsValue::leq(const KnownBitsValue &other) const {
     return true;
   if (other.isBottom() || isTop())
     return false;
-  if (bitWidth() != other.bitWidth())
+  const unsigned w = bitWidth();
+  if (w != other.bitWidth())
     return false;
+  if (w <= 64) {
+    const uint64_t oz = other.zeroWord64();
+    const uint64_t oo = other.oneWord64();
+    return (oz & zeroWord64()) == oz && (oo & oneWord64()) == oo;
+  }
   return (other.bits_.Zero & bits_.Zero) == other.bits_.Zero &&
          (other.bits_.One & bits_.One) == other.bits_.One;
 }
@@ -74,6 +92,11 @@ KnownBitsValue KnownBitsValue::join(const KnownBitsValue &other) const {
   const unsigned w = std::max(bitWidth(), other.bitWidth());
   if (isTop() || other.isTop() || bitWidth() != other.bitWidth())
     return top(w);
+  if (w <= 64) {
+    const uint64_t z = zeroWord64() & other.zeroWord64();
+    const uint64_t o = oneWord64() & other.oneWord64();
+    return fromWordsKnownValid(w, z, o);
+  }
   return fromKnownBits(llvm::KnownBits::commonBits(bits_, other.bits_));
 }
 
@@ -84,15 +107,127 @@ KnownBitsValue KnownBitsValue::meet(const KnownBitsValue &other) const {
     return other;
   if (other.isTop())
     return *this;
-  if (bitWidth() != other.bitWidth())
+  const unsigned w = bitWidth();
+  if (w != other.bitWidth())
     return *this;
-  llvm::KnownBits res(bitWidth());
+  if (w <= 64) {
+    const uint64_t z = zeroWord64() | other.zeroWord64();
+    const uint64_t o = oneWord64() | other.oneWord64();
+    if ((z & o) != 0)
+      return bottom(w);
+    return fromWordsKnownValid(w, z, o);
+  }
+  llvm::KnownBits res(w);
   res.Zero = bits_.Zero | other.bits_.Zero;
   res.One = bits_.One | other.bits_.One;
   if (res.hasConflict())
-    return bottom(bitWidth());
+    return bottom(w);
   return fromKnownBits(std::move(res));
 }
+
+namespace {
+
+constexpr uint64_t kbMask(unsigned w) noexcept {
+  return (w >= 64) ? ~uint64_t{0} : ((uint64_t{1} << w) - 1);
+}
+
+int64_t kbSignExtend64(uint64_t v, unsigned w) noexcept {
+  v &= kbMask(w);
+  if (w == 0 || w >= 64)
+    return static_cast<int64_t>(v);
+  const uint64_t signBit = uint64_t{1} << (w - 1);
+  if (v & signBit)
+    v |= ~kbMask(w);
+  return static_cast<int64_t>(v);
+}
+
+KnownBitsValue commonPrefixKnownBits64(uint64_t lo, uint64_t hi,
+                                       unsigned w) noexcept {
+  if (lo == hi)
+    return KnownBitsValue::fromWordsKnownValid(w, (~lo) & kbMask(w), lo & kbMask(w));
+  const uint64_t diff = (lo ^ hi) & kbMask(w);
+  const unsigned varyingLowBits = 64u - llvm::countLeadingZeros(diff);
+  if (varyingLowBits >= w)
+    return KnownBitsValue::top(w);
+  const uint64_t commonMask = (~uint64_t{0} << varyingLowBits) & kbMask(w);
+  return KnownBitsValue::fromWordsKnownValid(w, (~lo) & commonMask,
+                                             lo & commonMask);
+}
+
+KnownBitsValue computeAddSubWords64(bool isAdd, bool nsw, bool nuw, unsigned w,
+                                    uint64_t lz, uint64_t lo, uint64_t rz,
+                                    uint64_t ro) {
+  const uint64_t m = kbMask(w);
+  const uint64_t rhsZ = isAdd ? rz : ro;
+  const uint64_t rhsO = isAdd ? ro : rz;
+  const uint64_t lMax = (~lz) & m;
+  const uint64_t rMax = (~rhsZ) & m;
+  const uint64_t c = isAdd ? uint64_t{0} : uint64_t{1};
+  const uint64_t sumZero = (lMax + rMax + c) & m;
+  const uint64_t sumOne = (lo + rhsO + c) & m;
+  const uint64_t carryKnownZero = ~(sumZero ^ lz ^ rhsZ);
+  const uint64_t carryKnownOne = sumOne ^ lo ^ rhsO;
+  const uint64_t known =
+      (lz | lo) & (rhsZ | rhsO) & (carryKnownZero | carryKnownOne) & m;
+  uint64_t outZ = (~sumZero) & known;
+  uint64_t outO = sumOne & known;
+
+  const uint64_t signBit = uint64_t{1} << (w - 1);
+  if (nsw && ((outZ | outO) & signBit) == 0) {
+    if ((lz & signBit) != 0 && (rhsZ & signBit) != 0)
+      outZ |= signBit;
+    else if ((lo & signBit) != 0 && (rhsO & signBit) != 0)
+      outO |= signBit;
+  }
+
+  KnownBitsValue res = KnownBitsValue::fromWordsKnownValid(w, outZ, outO);
+  if (res.isConstant())
+    return res;
+
+  if (nuw && !nsw) {
+    const __uint128_t uMin1 = lo;
+    const __uint128_t uMax1 = lMax;
+    const __uint128_t uMin2 = ro;
+    const __uint128_t uMax2 = (~rz) & m;
+    if (isAdd) {
+      const __uint128_t sumLo = uMin1 + uMin2;
+      if (sumLo > m)
+        return KnownBitsValue::bottom(w);
+      const __uint128_t sumHi = std::min<__uint128_t>(uMax1 + uMax2, m);
+      res = res.meet(commonPrefixKnownBits64(static_cast<uint64_t>(sumLo),
+                                             static_cast<uint64_t>(sumHi), w));
+    } else {
+      if (uMax1 < uMin2)
+        return KnownBitsValue::bottom(w);
+      const uint64_t diffLo =
+          (uMin1 > uMax2) ? static_cast<uint64_t>(uMin1 - uMax2) : 0;
+      const uint64_t diffHi = static_cast<uint64_t>(uMax1 - uMin2);
+      res = res.meet(commonPrefixKnownBits64(diffLo, diffHi, w));
+    }
+  } else if (nsw && !nuw && w > 1) {
+    const __int128 minS = kbSignExtend64(signBit, w);
+    const __int128 maxS = static_cast<__int128>(signBit - 1);
+    const __int128 sMin1 = kbSignExtend64((lo & ~signBit) | (lMax & signBit), w);
+    const __int128 sMax1 = kbSignExtend64((lMax & ~signBit) | (lo & signBit), w);
+    const __int128 rMin = kbSignExtend64((ro & ~signBit) | (((~rz) & m) & signBit), w);
+    const __int128 rMax = kbSignExtend64((((~rz) & m) & ~signBit) | (ro & signBit), w);
+    const __int128 rawLo = isAdd ? (sMin1 + rMin) : (sMin1 - rMax);
+    const __int128 rawHi = isAdd ? (sMax1 + rMax) : (sMax1 - rMin);
+    const __int128 cLo = std::max(rawLo, minS);
+    const __int128 cHi = std::min(rawHi, maxS);
+    if (cLo > cHi)
+      return KnownBitsValue::bottom(w);
+    // Common bits only exist if endpoints share the same sign.
+    if ((cLo < 0) == (cHi < 0)) {
+      res = res.meet(commonPrefixKnownBits64(
+          static_cast<uint64_t>(static_cast<int64_t>(cLo)) & m,
+          static_cast<uint64_t>(static_cast<int64_t>(cHi)) & m, w));
+    }
+  }
+  return res;
+}
+
+} // namespace
 
 KnownBitsValue KnownBitsValue::add(const KnownBitsValue &rhs, bool nsw,
                                    bool nuw) const {
@@ -101,10 +236,15 @@ KnownBitsValue KnownBitsValue::add(const KnownBitsValue &rhs, bool nsw,
     return bottom(w);
   if (bitWidth() != rhs.bitWidth())
     return top(w);
+  if (isTop() && rhs.isTop())
+    return top(w);
+  if (w <= 64 && !(nsw && nuw))
+    return computeAddSubWords64(true, nsw, nuw, w, zeroWord64(), oneWord64(),
+                                rhs.zeroWord64(), rhs.oneWord64());
   llvm::KnownBits kb =
       llvm::KnownBits::computeForAddSub(/*Add=*/true, nsw, bits_, rhs.bits_);
   KnownBitsValue res = fromKnownBits(std::move(kb));
-  if (res.isBottom())
+  if (res.isBottom() || res.isConstant())
     return res;
   if (nuw || nsw) {
     unsigned flags = 0;
@@ -119,7 +259,8 @@ KnownBitsValue KnownBitsValue::add(const KnownBitsValue &rhs, bool nsw,
                                            flags);
     if (cr.isEmptySet())
       return bottom(w);
-    res = res.meet(fromConstantRange(cr));
+    if (!cr.isFullSet())
+      res = res.meet(fromConstantRange(cr));
   }
   return res;
 }
@@ -131,10 +272,15 @@ KnownBitsValue KnownBitsValue::sub(const KnownBitsValue &rhs, bool nsw,
     return bottom(w);
   if (bitWidth() != rhs.bitWidth())
     return top(w);
+  if (isTop() && rhs.isTop())
+    return top(w);
+  if (w <= 64 && !(nsw && nuw))
+    return computeAddSubWords64(false, nsw, nuw, w, zeroWord64(), oneWord64(),
+                                rhs.zeroWord64(), rhs.oneWord64());
   llvm::KnownBits kb =
       llvm::KnownBits::computeForAddSub(/*Add=*/false, nsw, bits_, rhs.bits_);
   KnownBitsValue res = fromKnownBits(std::move(kb));
-  if (res.isBottom())
+  if (res.isBottom() || res.isConstant())
     return res;
   if (nuw || nsw) {
     unsigned flags = 0;
@@ -149,7 +295,8 @@ KnownBitsValue KnownBitsValue::sub(const KnownBitsValue &rhs, bool nsw,
                                            flags);
     if (cr.isEmptySet())
       return bottom(w);
-    res = res.meet(fromConstantRange(cr));
+    if (!cr.isFullSet())
+      res = res.meet(fromConstantRange(cr));
   }
   return res;
 }
@@ -230,6 +377,10 @@ KnownBitsValue KnownBitsValue::and_(const KnownBitsValue &rhs) const {
     return bottom(w);
   if (bitWidth() != rhs.bitWidth())
     return top(w);
+  if (w <= 64) {
+    return fromWordsKnownValid(w, zeroWord64() | rhs.zeroWord64(),
+                               oneWord64() & rhs.oneWord64());
+  }
   return fromKnownBits(bits_ & rhs.bits_);
 }
 
@@ -239,6 +390,10 @@ KnownBitsValue KnownBitsValue::or_(const KnownBitsValue &rhs) const {
     return bottom(w);
   if (bitWidth() != rhs.bitWidth())
     return top(w);
+  if (w <= 64) {
+    return fromWordsKnownValid(w, zeroWord64() & rhs.zeroWord64(),
+                               oneWord64() | rhs.oneWord64());
+  }
   return fromKnownBits(bits_ | rhs.bits_);
 }
 
@@ -248,12 +403,19 @@ KnownBitsValue KnownBitsValue::xor_(const KnownBitsValue &rhs) const {
     return bottom(w);
   if (bitWidth() != rhs.bitWidth())
     return top(w);
+  if (w <= 64) {
+    const uint64_t z1 = zeroWord64(), o1 = oneWord64();
+    const uint64_t z2 = rhs.zeroWord64(), o2 = rhs.oneWord64();
+    return fromWordsKnownValid(w, (z1 & z2) | (o1 & o2), (z1 & o2) | (o1 & z2));
+  }
   return fromKnownBits(bits_ ^ rhs.bits_);
 }
 
 KnownBitsValue KnownBitsValue::bitNot() const {
   if (isBottom() || isTop())
     return *this;
+  if (bitWidth() <= 64)
+    return fromWordsKnownValid(bitWidth(), oneWord64(), zeroWord64());
   llvm::KnownBits res(bitWidth());
   res.Zero = bits_.One;
   res.One = bits_.Zero;
@@ -270,6 +432,21 @@ KnownBitsValue KnownBitsValue::shl(const KnownBitsValue &rhs) const {
   const unsigned w = bitWidth();
   if (isBottom() || rhs.isBottom())
     return bottom(w);
+  if (w <= 64 && rhs.bitWidth() <= 64) {
+    const uint64_t m = kbMask(w);
+    const uint64_t rm = kbMask(rhs.bitWidth());
+    const uint64_t rMin = rhs.oneWord64();
+    if (rMin >= w)
+      return bottom(w);
+    const uint64_t rMax = (~rhs.zeroWord64()) & rm;
+    if (rMin == rMax) {
+      const unsigned k = static_cast<unsigned>(rMin);
+      const uint64_t fill = (k == 0) ? 0 : ((uint64_t{1} << k) - 1);
+      const uint64_t oz = ((zeroWord64() << k) | fill) & m;
+      const uint64_t oo = (oneWord64() << k) & m;
+      return fromWordsKnownValid(w, oz, oo);
+    }
+  }
   if (rhs.bits_.getMinValue().uge(w))
     return bottom(w);
   return fromKnownBits(llvm::KnownBits::shl(bits_, rhs.bits_));
@@ -279,6 +456,21 @@ KnownBitsValue KnownBitsValue::lshr(const KnownBitsValue &rhs) const {
   const unsigned w = bitWidth();
   if (isBottom() || rhs.isBottom())
     return bottom(w);
+  if (w <= 64 && rhs.bitWidth() <= 64) {
+    const uint64_t m = kbMask(w);
+    const uint64_t rm = kbMask(rhs.bitWidth());
+    const uint64_t rMin = rhs.oneWord64();
+    if (rMin >= w)
+      return bottom(w);
+    const uint64_t rMax = (~rhs.zeroWord64()) & rm;
+    if (rMin == rMax) {
+      const unsigned k = static_cast<unsigned>(rMin);
+      const uint64_t fill = (k == 0) ? 0 : (m ^ (m >> k));
+      const uint64_t oz = ((zeroWord64() >> k) | fill) & m;
+      const uint64_t oo = (oneWord64() >> k) & m;
+      return fromWordsKnownValid(w, oz, oo);
+    }
+  }
   if (rhs.bits_.getMinValue().uge(w))
     return bottom(w);
   return fromKnownBits(llvm::KnownBits::lshr(bits_, rhs.bits_));
@@ -288,6 +480,26 @@ KnownBitsValue KnownBitsValue::ashr(const KnownBitsValue &rhs) const {
   const unsigned w = bitWidth();
   if (isBottom() || rhs.isBottom())
     return bottom(w);
+  if (w <= 64 && rhs.bitWidth() <= 64) {
+    const uint64_t m = kbMask(w);
+    const uint64_t rm = kbMask(rhs.bitWidth());
+    const uint64_t rMin = rhs.oneWord64();
+    if (rMin >= w)
+      return bottom(w);
+    const uint64_t rMax = (~rhs.zeroWord64()) & rm;
+    if (rMin == rMax) {
+      const unsigned k = static_cast<unsigned>(rMin);
+      const uint64_t signBit = uint64_t{1} << (w - 1);
+      const uint64_t highFill = (k == 0) ? 0 : (m ^ (m >> k));
+      uint64_t oz = (zeroWord64() >> k) & m;
+      uint64_t oo = (oneWord64() >> k) & m;
+      if (zeroWord64() & signBit)
+        oz |= highFill;
+      if (oneWord64() & signBit)
+        oo |= highFill;
+      return fromWordsKnownValid(w, oz, oo);
+    }
+  }
   if (rhs.bits_.getMinValue().uge(w))
     return bottom(w);
   return fromKnownBits(llvm::KnownBits::ashr(bits_, rhs.bits_));
@@ -297,9 +509,14 @@ KnownBitsValue KnownBitsValue::trunc(unsigned dstWidth) const {
   dstWidth = normalizeWidth(dstWidth);
   if (isBottom())
     return bottom(dstWidth);
-  if (dstWidth == bitWidth())
+  const unsigned srcWidth = bitWidth();
+  if (dstWidth == srcWidth)
     return *this;
-  if (dstWidth > bitWidth())
+  if (dstWidth <= 64 && srcWidth <= 64) {
+    const uint64_t m = kbMask(dstWidth);
+    return fromWordsKnownValid(dstWidth, zeroWord64() & m, oneWord64() & m);
+  }
+  if (dstWidth > srcWidth)
     return fromKnownBits(bits_.anyext(dstWidth));
   return fromKnownBits(bits_.trunc(dstWidth));
 }
@@ -308,9 +525,19 @@ KnownBitsValue KnownBitsValue::zext(unsigned dstWidth) const {
   dstWidth = normalizeWidth(dstWidth);
   if (isBottom())
     return bottom(dstWidth);
-  if (dstWidth == bitWidth())
+  const unsigned srcWidth = bitWidth();
+  if (dstWidth == srcWidth)
     return *this;
-  if (dstWidth < bitWidth())
+  if (dstWidth <= 64 && srcWidth <= 64) {
+    if (dstWidth < srcWidth) {
+      const uint64_t m = kbMask(dstWidth);
+      return fromWordsKnownValid(dstWidth, zeroWord64() & m, oneWord64() & m);
+    }
+    const uint64_t dm = kbMask(dstWidth);
+    const uint64_t sm = kbMask(srcWidth);
+    return fromWordsKnownValid(dstWidth, zeroWord64() | (dm ^ sm), oneWord64());
+  }
+  if (dstWidth < srcWidth)
     return fromKnownBits(bits_.trunc(dstWidth));
   return fromKnownBits(bits_.zext(dstWidth));
 }
@@ -319,9 +546,26 @@ KnownBitsValue KnownBitsValue::sext(unsigned dstWidth) const {
   dstWidth = normalizeWidth(dstWidth);
   if (isBottom())
     return bottom(dstWidth);
-  if (dstWidth == bitWidth())
+  const unsigned srcWidth = bitWidth();
+  if (dstWidth == srcWidth)
     return *this;
-  if (dstWidth < bitWidth())
+  if (dstWidth <= 64 && srcWidth <= 64) {
+    if (dstWidth < srcWidth) {
+      const uint64_t m = kbMask(dstWidth);
+      return fromWordsKnownValid(dstWidth, zeroWord64() & m, oneWord64() & m);
+    }
+    const uint64_t dm = kbMask(dstWidth);
+    const uint64_t sm = kbMask(srcWidth);
+    const uint64_t signBit = uint64_t{1} << (srcWidth - 1);
+    uint64_t oz = zeroWord64();
+    uint64_t oo = oneWord64();
+    if (oz & signBit)
+      oz |= (dm ^ sm);
+    if (oo & signBit)
+      oo |= (dm ^ sm);
+    return fromWordsKnownValid(dstWidth, oz, oo);
+  }
+  if (dstWidth < srcWidth)
     return fromKnownBits(bits_.trunc(dstWidth));
   return fromKnownBits(bits_.sext(dstWidth));
 }
@@ -337,61 +581,126 @@ std::optional<bool> fromLLVMOptional(llvm::Optional<bool> v) {
 std::optional<bool> KnownBitsValue::eq(const KnownBitsValue &rhs) const {
   if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
     return std::nullopt;
+  const unsigned w = bitWidth();
+  if (w <= 64) {
+    const uint64_t z1 = zeroWord64(), o1 = oneWord64();
+    const uint64_t z2 = rhs.zeroWord64(), o2 = rhs.oneWord64();
+    if ((z1 & o2) != 0 || (o1 & z2) != 0)
+      return false;
+    if ((z1 | o1) == kbMask(w) && z1 == z2 && o1 == o2)
+      return true;
+    return std::nullopt;
+  }
   return fromLLVMOptional(llvm::KnownBits::eq(bits_, rhs.bits_));
 }
 
 std::optional<bool> KnownBitsValue::ne(const KnownBitsValue &rhs) const {
   if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
     return std::nullopt;
+  if (bitWidth() <= 64) {
+    if (auto e = eq(rhs))
+      return !*e;
+    return std::nullopt;
+  }
   return fromLLVMOptional(llvm::KnownBits::ne(bits_, rhs.bits_));
 }
 
 std::optional<bool> KnownBitsValue::ult(const KnownBitsValue &rhs) const {
   if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
     return std::nullopt;
+  const unsigned w = bitWidth();
+  if (w <= 64) {
+    const uint64_t m = kbMask(w);
+    const uint64_t lMin = oneWord64();
+    const uint64_t lMax = (~zeroWord64()) & m;
+    const uint64_t rMin = rhs.oneWord64();
+    const uint64_t rMax = (~rhs.zeroWord64()) & m;
+    if (lMax < rMin)
+      return true;
+    if (lMin >= rMax)
+      return false;
+    return std::nullopt;
+  }
   return fromLLVMOptional(llvm::KnownBits::ult(bits_, rhs.bits_));
 }
 
 std::optional<bool> KnownBitsValue::ule(const KnownBitsValue &rhs) const {
   if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
     return std::nullopt;
+  const unsigned w = bitWidth();
+  if (w <= 64) {
+    const uint64_t m = kbMask(w);
+    const uint64_t lMin = oneWord64();
+    const uint64_t lMax = (~zeroWord64()) & m;
+    const uint64_t rMin = rhs.oneWord64();
+    const uint64_t rMax = (~rhs.zeroWord64()) & m;
+    if (lMax <= rMin)
+      return true;
+    if (lMin > rMax)
+      return false;
+    return std::nullopt;
+  }
   return fromLLVMOptional(llvm::KnownBits::ule(bits_, rhs.bits_));
 }
 
 std::optional<bool> KnownBitsValue::ugt(const KnownBitsValue &rhs) const {
-  if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
-    return std::nullopt;
-  return fromLLVMOptional(llvm::KnownBits::ugt(bits_, rhs.bits_));
+  return rhs.ult(*this);
 }
 
 std::optional<bool> KnownBitsValue::uge(const KnownBitsValue &rhs) const {
-  if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
-    return std::nullopt;
-  return fromLLVMOptional(llvm::KnownBits::uge(bits_, rhs.bits_));
+  return rhs.ule(*this);
 }
 
 std::optional<bool> KnownBitsValue::slt(const KnownBitsValue &rhs) const {
   if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
     return std::nullopt;
+  const unsigned w = bitWidth();
+  if (w <= 64) {
+    const uint64_t m = kbMask(w);
+    const uint64_t signBit = uint64_t{1} << (w - 1);
+    const uint64_t lMaxU = (~zeroWord64()) & m;
+    const uint64_t rMaxU = (~rhs.zeroWord64()) & m;
+    const int64_t lMin = kbSignExtend64((oneWord64() & ~signBit) | (lMaxU & signBit), w);
+    const int64_t lMax = kbSignExtend64((lMaxU & ~signBit) | (oneWord64() & signBit), w);
+    const int64_t rMin = kbSignExtend64((rhs.oneWord64() & ~signBit) | (rMaxU & signBit), w);
+    const int64_t rMax = kbSignExtend64((rMaxU & ~signBit) | (rhs.oneWord64() & signBit), w);
+    if (lMax < rMin)
+      return true;
+    if (lMin >= rMax)
+      return false;
+    return std::nullopt;
+  }
   return fromLLVMOptional(llvm::KnownBits::slt(bits_, rhs.bits_));
 }
 
 std::optional<bool> KnownBitsValue::sle(const KnownBitsValue &rhs) const {
   if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
     return std::nullopt;
+  const unsigned w = bitWidth();
+  if (w <= 64) {
+    const uint64_t m = kbMask(w);
+    const uint64_t signBit = uint64_t{1} << (w - 1);
+    const uint64_t lMaxU = (~zeroWord64()) & m;
+    const uint64_t rMaxU = (~rhs.zeroWord64()) & m;
+    const int64_t lMin = kbSignExtend64((oneWord64() & ~signBit) | (lMaxU & signBit), w);
+    const int64_t lMax = kbSignExtend64((lMaxU & ~signBit) | (oneWord64() & signBit), w);
+    const int64_t rMin = kbSignExtend64((rhs.oneWord64() & ~signBit) | (rMaxU & signBit), w);
+    const int64_t rMax = kbSignExtend64((rMaxU & ~signBit) | (rhs.oneWord64() & signBit), w);
+    if (lMax <= rMin)
+      return true;
+    if (lMin > rMax)
+      return false;
+    return std::nullopt;
+  }
   return fromLLVMOptional(llvm::KnownBits::sle(bits_, rhs.bits_));
 }
 
 std::optional<bool> KnownBitsValue::sgt(const KnownBitsValue &rhs) const {
-  if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
-    return std::nullopt;
-  return fromLLVMOptional(llvm::KnownBits::sgt(bits_, rhs.bits_));
+  return rhs.slt(*this);
 }
 
 std::optional<bool> KnownBitsValue::sge(const KnownBitsValue &rhs) const {
-  if (isBottom() || rhs.isBottom() || bitWidth() != rhs.bitWidth())
-    return std::nullopt;
-  return fromLLVMOptional(llvm::KnownBits::sge(bits_, rhs.bits_));
+  return rhs.sle(*this);
 }
 
 std::optional<bool> KnownBitsValue::icmp(llvm::CmpInst::Predicate pred,
@@ -1492,11 +1801,17 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
               CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
                                      : nullptr;
           const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
-          if (callee &&
-              (callee->getName() == "llvm.assume" ||
-               callee->getName() == "__VERIFIER_assume" ||
-               callee->getName() == "__CPROVER_assume") &&
-              CB->arg_size() >= 1) {
+          bool isAssume = false;
+          if (callee && CB->arg_size() >= 1) {
+            if (callee->getIntrinsicID() == llvm::Intrinsic::assume) {
+              isAssume = true;
+            } else {
+              const llvm::StringRef cname = callee->getName();
+              isAssume =
+                  (cname == "__VERIFIER_assume" || cname == "__CPROVER_assume");
+            }
+          }
+          if (isAssume) {
             out = refineForCondition(std::move(out), CB->getArgOperand(0), true);
             if (out.isBottom())
               return out;
@@ -1512,11 +1827,13 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
                 O->resolveAccess(F, &I, MSI->getRawDest(), lenConst, nullptr);
             if (ra.kind == AccessResolutionKind::ExactTargets) {
               for (const RegionKey &rk : ra.targets) {
-                out.zeroInitRegions().erase(rk.regionId);
-                out.regionMemory().havocRegionId(rk.regionId);
+                out.eraseZeroInitRegion(rk.regionId);
+                if (!out.regionMemory_.empty())
+                  out.regionMemory().havocRegionId(rk.regionId);
                 if (auto recent = O->findRecentRegion(rk.regionId)) {
-                  out.zeroInitRegions().erase(*recent);
-                  out.regionMemory().havocRegionId(*recent);
+                  out.eraseZeroInitRegion(*recent);
+                  if (!out.regionMemory_.empty())
+                    out.regionMemory().havocRegionId(*recent);
                 }
               }
               const auto *ValCI =
@@ -1718,12 +2035,21 @@ KnownBitsState KnownBitsDomain::postCall(const Transition &t,
           [&](const RegionKey &k) { return inaccessible(k.regionId); });
     }
     if (!projected.zeroInitRegions_.empty()) {
-      for (auto it = projected.zeroInitRegions().begin();
-           it != projected.zeroInitRegions().end();) {
-        if (inaccessible(*it))
-          it = projected.zeroInitRegions().erase(it);
-        else
-          ++it;
+      bool any = false;
+      for (uint32_t z : projected.zeroInitRegionsRead()) {
+        if (inaccessible(z)) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &zr = projected.zeroInitRegions();
+        for (auto it = zr.begin(); it != zr.end();) {
+          if (inaccessible(*it))
+            it = zr.erase(it);
+          else
+            ++it;
+        }
       }
     }
   }
@@ -1765,12 +2091,21 @@ KnownBitsState KnownBitsDomain::postReturn(const Transition &t,
           [&](const RegionKey &k) { return inaccessible(k.regionId); });
     }
     if (!out.zeroInitRegions_.empty()) {
-      for (auto it = out.zeroInitRegions().begin();
-           it != out.zeroInitRegions().end();) {
-        if (inaccessible(*it))
-          it = out.zeroInitRegions().erase(it);
-        else
-          ++it;
+      bool any = false;
+      for (uint32_t z : out.zeroInitRegionsRead()) {
+        if (inaccessible(z)) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &zr = out.zeroInitRegions();
+        for (auto it = zr.begin(); it != zr.end();) {
+          if (inaccessible(*it))
+            it = zr.erase(it);
+          else
+            ++it;
+        }
       }
     }
   }

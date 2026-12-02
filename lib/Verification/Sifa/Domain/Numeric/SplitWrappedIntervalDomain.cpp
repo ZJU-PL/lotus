@@ -724,25 +724,75 @@ SplitWrappedInterval SplitWrappedInterval::binary(
   if (lhs.isBottom() || rhs.isBottom())
     return bottom(w);
 
+  if (lhs.isTop() && rhs.isTop() && noWrapFlags == 0 &&
+      opcode != llvm::Instruction::SDiv && opcode != llvm::Instruction::UDiv &&
+      opcode != llvm::Instruction::SRem && opcode != llvm::Instruction::URem)
+    return top(w);
+
   const uint64_t m = maskForWidth(w);
-  if (noWrapFlags == 0 && lhs.isSingleton() && rhs.isSingleton()) {
+  if (lhs.isSingleton() && rhs.isSingleton()) {
     const uint64_t a = lhs.singletonBits();
     const uint64_t b = rhs.singletonBits();
+    auto checkWrapFlags = [&](__int128 sVal, __uint128_t uVal) -> bool {
+      if ((noWrapFlags & llvm::OverflowingBinaryOperator::NoSignedWrap) != 0) {
+        if (sVal < minSigned(w) || sVal > maxSigned(w))
+          return false;
+      }
+      if ((noWrapFlags & llvm::OverflowingBinaryOperator::NoUnsignedWrap) != 0) {
+        if (uVal > m)
+          return false;
+      }
+      return true;
+    };
     switch (opcode) {
-    case llvm::Instruction::Add:
+    case llvm::Instruction::Add: {
+      if (noWrapFlags &&
+          !checkWrapFlags(static_cast<__int128>(signExtend(a, w)) +
+                              signExtend(b, w),
+                          static_cast<__uint128_t>(a) + b))
+        return bottom(w);
       return point((a + b) & m, w);
-    case llvm::Instruction::Sub:
+    }
+    case llvm::Instruction::Sub: {
+      if (noWrapFlags &&
+          !checkWrapFlags(static_cast<__int128>(signExtend(a, w)) -
+                              signExtend(b, w),
+                          (a < b) ? (static_cast<__uint128_t>(m) + 1)
+                                  : static_cast<__uint128_t>(a - b)))
+        return bottom(w);
       return point((a - b) & m, w);
-    case llvm::Instruction::Mul:
+    }
+    case llvm::Instruction::Mul: {
+      if (noWrapFlags) {
+        const __int128 sa = signExtend(a, w);
+        const __int128 sb = signExtend(b, w);
+        if (!checkWrapFlags(sa * sb, static_cast<__uint128_t>(a) * b))
+          return bottom(w);
+      }
       return point((a * b) & m, w);
+    }
     case llvm::Instruction::And:
       return point(a & b, w);
     case llvm::Instruction::Or:
       return point(a | b, w);
     case llvm::Instruction::Xor:
       return point(a ^ b, w);
-    case llvm::Instruction::Shl:
-      return (b >= w) ? bottom(w) : point((a << b) & m, w);
+    case llvm::Instruction::Shl: {
+      if (b >= w)
+        return bottom(w);
+      if (noWrapFlags && b > 0) {
+        if ((noWrapFlags & llvm::OverflowingBinaryOperator::NoUnsignedWrap) &&
+            (a >> (w - b)) != 0)
+          return bottom(w);
+        if (noWrapFlags & llvm::OverflowingBinaryOperator::NoSignedWrap) {
+          const int64_t sa = signExtend(a, w);
+          const int64_t shifted = signExtend((a << b) & m, w);
+          if ((shifted >> b) != sa)
+            return bottom(w);
+        }
+      }
+      return point((a << b) & m, w);
+    }
     case llvm::Instruction::LShr:
       return (b >= w) ? bottom(w) : point(a >> b, w);
     case llvm::Instruction::AShr:
@@ -754,8 +804,116 @@ SplitWrappedInterval SplitWrappedInterval::binary(
     }
   }
 
-  if (noWrapFlags == 0 && (opcode == llvm::Instruction::Add ||
-                           opcode == llvm::Instruction::Sub)) {
+  if (noWrapFlags == 0) {
+    if (rhs.isSingleton()) {
+      const uint64_t c = rhs.singletonBits();
+      if (opcode == llvm::Instruction::And) {
+        if (c == 0)
+          return point(0, w);
+        if (c == m)
+          return lhs;
+        if ((c & (c + 1)) == 0) {
+          SplitWrappedInterval acc = bottom(w);
+          auto applyMaskSeg = [&](uint64_t lo, uint64_t hi) {
+            if ((lo & ~c) == (hi & ~c))
+              acc = acc.join(fromUnsignedRange(lo & c, hi & c, w));
+            else
+              acc = acc.join(fromUnsignedRange(0, c, w));
+          };
+          if (lhs.hasH0_)
+            applyMaskSeg(lhs.lo0_, lhs.hi0_);
+          if (lhs.hasH1_)
+            applyMaskSeg(lhs.lo1_, lhs.hi1_);
+          return acc;
+        }
+      } else if (opcode == llvm::Instruction::Or) {
+        if (c == 0)
+          return lhs;
+        if (c == m)
+          return point(m, w);
+      } else if (opcode == llvm::Instruction::Xor) {
+        if (c == 0)
+          return lhs;
+        if (c == m)
+          return lhs.bitNot();
+      } else if (opcode == llvm::Instruction::Mul) {
+        if (c == 0)
+          return point(0, w);
+        if (c == 1)
+          return lhs;
+      } else if (opcode == llvm::Instruction::LShr) {
+        if (c >= w)
+          return bottom(w);
+        SplitWrappedInterval acc = bottom(w);
+        if (lhs.hasH0_)
+          acc = acc.join(fromUnsignedRange(lhs.lo0_ >> c, lhs.hi0_ >> c, w));
+        if (lhs.hasH1_)
+          acc = acc.join(fromUnsignedRange(lhs.lo1_ >> c, lhs.hi1_ >> c, w));
+        return acc;
+      } else if (opcode == llvm::Instruction::AShr) {
+        if (c >= w)
+          return bottom(w);
+        SplitWrappedInterval acc = bottom(w);
+        if (lhs.hasH0_)
+          acc = acc.join(fromUnsignedRange(lhs.lo0_ >> c, lhs.hi0_ >> c, w));
+        if (lhs.hasH1_) {
+          const int64_t sLo = signExtend(lhs.lo1_, w) >> c;
+          const int64_t sHi = signExtend(lhs.hi1_, w) >> c;
+          acc = acc.join(fromSignedRange(sLo, sHi, w));
+        }
+        return acc;
+      } else if (opcode == llvm::Instruction::Shl && c == 0) {
+        return lhs;
+      }
+    } else if (lhs.isSingleton()) {
+      const uint64_t c = lhs.singletonBits();
+      if (opcode == llvm::Instruction::And) {
+        if (c == 0)
+          return point(0, w);
+        if (c == m)
+          return rhs;
+      } else if (opcode == llvm::Instruction::Or) {
+        if (c == 0)
+          return rhs;
+        if (c == m)
+          return point(m, w);
+      } else if (opcode == llvm::Instruction::Xor) {
+        if (c == 0)
+          return rhs;
+        if (c == m)
+          return rhs.bitNot();
+      } else if (opcode == llvm::Instruction::Mul) {
+        if (c == 0)
+          return point(0, w);
+        if (c == 1)
+          return rhs;
+      }
+    }
+    if ((opcode == llvm::Instruction::LShr ||
+         opcode == llvm::Instruction::AShr) &&
+        !rhs.hasH1_ && rhs.hasH0_ && rhs.hi0_ < w) {
+      const uint64_t rLo = rhs.lo0_;
+      const uint64_t rHi = rhs.hi0_;
+      SplitWrappedInterval acc = bottom(w);
+      if (opcode == llvm::Instruction::LShr) {
+        if (lhs.hasH0_)
+          acc = acc.join(fromUnsignedRange(lhs.lo0_ >> rHi, lhs.hi0_ >> rLo, w));
+        if (lhs.hasH1_)
+          acc = acc.join(fromUnsignedRange(lhs.lo1_ >> rHi, lhs.hi1_ >> rLo, w));
+      } else {
+        if (lhs.hasH0_)
+          acc = acc.join(fromUnsignedRange(lhs.lo0_ >> rHi, lhs.hi0_ >> rLo, w));
+        if (lhs.hasH1_) {
+          const int64_t sLo = signExtend(lhs.lo1_, w) >> rLo;
+          const int64_t sHi = signExtend(lhs.hi1_, w) >> rHi;
+          acc = acc.join(fromSignedRange(sLo, sHi, w));
+        }
+      }
+      return acc;
+    }
+  }
+
+  if (opcode == llvm::Instruction::Add || opcode == llvm::Instruction::Sub) {
     const __uint128_t cap =
         (w >= 64) ? (__uint128_t{1} << 64) : (__uint128_t{1} << w);
     llvm::SmallVector<std::pair<uint64_t, uint64_t>, 2> aSegs, bSegs;
@@ -770,30 +928,86 @@ SplitWrappedInterval SplitWrappedInterval::binary(
 
     SplitWrappedInterval acc = bottom(w);
     const uint64_t h1Max = maxH1(w);
+    const bool hasNSW =
+        (noWrapFlags & llvm::OverflowingBinaryOperator::NoSignedWrap) != 0;
+    const bool hasNUW =
+        (noWrapFlags & llvm::OverflowingBinaryOperator::NoUnsignedWrap) != 0;
+    const __int128 sMinDom = minSigned(w);
+    const __int128 sMaxDom = maxSigned(w);
+
     for (const auto &segA : aSegs) {
       const __uint128_t spanA = segA.second - segA.first;
       for (const auto &segB : bSegs) {
-        const __uint128_t spanB = segB.second - segB.first;
-        if (spanA + spanB >= cap - 1)
-          return top(w);
-        uint64_t resLo = 0;
-        uint64_t resHi = 0;
-        if (opcode == llvm::Instruction::Add) {
-          resLo = static_cast<uint64_t>(
-              (static_cast<__uint128_t>(segA.first) + segB.first) & m);
-          resHi = static_cast<uint64_t>(
-              (static_cast<__uint128_t>(segA.second) + segB.second) & m);
+        if (noWrapFlags == 0) {
+          const __uint128_t spanB = segB.second - segB.first;
+          if (spanA + spanB >= cap - 1)
+            return top(w);
+          uint64_t resLo = 0;
+          uint64_t resHi = 0;
+          if (opcode == llvm::Instruction::Add) {
+            resLo = static_cast<uint64_t>(
+                (static_cast<__uint128_t>(segA.first) + segB.first) & m);
+            resHi = static_cast<uint64_t>(
+                (static_cast<__uint128_t>(segA.second) + segB.second) & m);
+          } else {
+            resLo = static_cast<uint64_t>(
+                (static_cast<__uint128_t>(segA.first) - segB.second) & m);
+            resHi = static_cast<uint64_t>(
+                (static_cast<__uint128_t>(segA.second) - segB.first) & m);
+          }
+          if (resLo <= resHi) {
+            acc = acc.join(fromUnsignedRange(resLo, resHi, w));
+          } else {
+            acc = acc.join(fromUnsignedRange(resLo, h1Max, w))
+                      .join(fromUnsignedRange(0, resHi, w));
+          }
         } else {
-          resLo = static_cast<uint64_t>(
-              (static_cast<__uint128_t>(segA.first) - segB.second) & m);
-          resHi = static_cast<uint64_t>(
-              (static_cast<__uint128_t>(segA.second) - segB.first) & m);
-        }
-        if (resLo <= resHi) {
-          acc = acc.join(fromUnsignedRange(resLo, resHi, w));
-        } else {
-          acc = acc.join(fromUnsignedRange(resLo, h1Max, w))
-                    .join(fromUnsignedRange(0, resHi, w));
+          SplitWrappedInterval pairRes = top(w);
+          if (hasNSW) {
+            const __int128 sLoA = signExtend(segA.first, w);
+            const __int128 sHiA = signExtend(segA.second, w);
+            const __int128 sLoB = signExtend(segB.first, w);
+            const __int128 sHiB = signExtend(segB.second, w);
+            const __int128 rawLo = (opcode == llvm::Instruction::Add)
+                                       ? (sLoA + sLoB)
+                                       : (sLoA - sHiB);
+            const __int128 rawHi = (opcode == llvm::Instruction::Add)
+                                       ? (sHiA + sHiB)
+                                       : (sHiA - sLoB);
+            const __int128 cLo = std::max(rawLo, sMinDom);
+            const __int128 cHi = std::min(rawHi, sMaxDom);
+            if (cLo > cHi)
+              continue;
+            pairRes = fromSignedRange(static_cast<int64_t>(cLo),
+                                      static_cast<int64_t>(cHi), w);
+          }
+          if (hasNUW) {
+            __int128 cLo = 0;
+            __int128 cHi = -1;
+            if (opcode == llvm::Instruction::Add) {
+              const __uint128_t uLo =
+                  static_cast<__uint128_t>(segA.first) + segB.first;
+              const __uint128_t uHi =
+                  static_cast<__uint128_t>(segA.second) + segB.second;
+              if (uLo > m)
+                continue;
+              cLo = static_cast<__int128>(uLo);
+              cHi = static_cast<__int128>(std::min<__uint128_t>(uHi, m));
+            } else {
+              if (segA.second < segB.first)
+                continue;
+              cLo = (segA.first > segB.second)
+                        ? static_cast<__int128>(segA.first - segB.second)
+                        : 0;
+              cHi = static_cast<__int128>(segA.second - segB.first);
+            }
+            const SplitWrappedInterval uRes = fromUnsignedRange(
+                static_cast<uint64_t>(cLo), static_cast<uint64_t>(cHi), w);
+            pairRes = hasNSW ? pairRes.meet(uRes) : uRes;
+            if (pairRes.isBottom())
+              continue;
+          }
+          acc = acc.join(pairRes);
         }
         if (acc.isTop())
           return acc;
@@ -1092,6 +1306,8 @@ bool SplitWrappedInterval::reduceWithKnownBits(SplitWrappedInterval &sw,
     return false;
 
   const unsigned w = sw.isTop() ? clampWidth(kb.bitWidth()) : sw.width();
+  if (sw.isTop() && kb.isTop())
+    return false;
   if (sw.isTop())
     sw = top(w);
   if (kb.isTop())
@@ -1101,8 +1317,13 @@ bool SplitWrappedInterval::reduceWithKnownBits(SplitWrappedInterval &sw,
 
   const uint64_t widthMask = maskForWidth(w);
   const uint64_t signBit = uint64_t{1} << (w - 1);
-  const uint64_t origZ = kb.knownZero().getZExtValue() & widthMask;
-  const uint64_t origO = kb.knownOne().getZExtValue() & widthMask;
+  const uint64_t origZ = kb.zeroWord64() & widthMask;
+  const uint64_t origO = kb.oneWord64() & widthMask;
+  if (origZ == 0 && origO == 0 && sw.hasH0_ && sw.hasH1_)
+    return false;
+  if (sw.isSingleton() && (origZ | origO) == widthMask &&
+      origO == sw.singletonBits())
+    return false;
 
   const SplitWrappedInterval origSW = sw;
 
@@ -1123,15 +1344,31 @@ bool SplitWrappedInterval::reduceWithKnownBits(SplitWrappedInterval &sw,
       return;
     }
     for (unsigned round = 0; round < 2; ++round) {
-      const auto newLo = minMatchGE(lo, hz, ho, w);
-      const auto newHi = maxMatchLE(hi, hz, ho, w);
-      if (!newLo || !newHi || *newLo > *newHi) {
+      uint64_t targetLo = lo;
+      if (((lo & hz) | ((~lo) & ho)) != 0) {
+        const auto newLo = minMatchGE(lo, hz, ho, w);
+        if (!newLo) {
+          hasH = false;
+          return;
+        }
+        targetLo = *newLo;
+      }
+      uint64_t targetHi = hi;
+      if (((hi & hz) | ((~hi) & ho)) != 0) {
+        const auto newHi = maxMatchLE(hi, hz, ho, w);
+        if (!newHi) {
+          hasH = false;
+          return;
+        }
+        targetHi = *newHi;
+      }
+      if (targetLo > targetHi) {
         hasH = false;
         return;
       }
-      const bool boundsChanged = (*newLo != lo || *newHi != hi);
-      lo = *newLo;
-      hi = *newHi;
+      const bool boundsChanged = (targetLo != lo || targetHi != hi);
+      lo = targetLo;
+      hi = targetHi;
 
       const uint64_t diff = lo ^ hi;
       uint64_t commonMask;
@@ -1175,12 +1412,8 @@ bool SplitWrappedInterval::reduceWithKnownBits(SplitWrappedInterval &sw,
     return true;
   }
   const bool kbChanged = (outZ != origZ || outO != origO);
-  if (kbChanged) {
-    llvm::KnownBits joined(w);
-    joined.Zero = llvm::APInt(w, outZ);
-    joined.One = llvm::APInt(w, outO);
-    kb = KnownBitsValue::fromKnownBits(std::move(joined));
-  }
+  if (kbChanged)
+    kb = KnownBitsValue::fromWordsKnownValid(w, outZ, outO);
   return kbChanged || (sw != origSW);
 }
 
@@ -1407,25 +1640,32 @@ void foldSWRecencyForRegion(SplitWrappedIntervalState &state,
                             uint32_t summaryId, uint32_t recentId) {
   if (summaryId == 0 || recentId == 0 || summaryId == recentId)
     return;
-  const bool recentWasZeroInit = state.zeroInitRegions().count(recentId) != 0;
-  state.regionMemory().foldRecentToSummary(recentId, summaryId);
-  state.pointerRegionMemory().foldRecentToSummary(recentId, summaryId);
+  const bool recentWasZeroInit =
+      state.zeroInitRegionsRead().count(recentId) != 0;
+  if (!state.regionMemoryRead().empty())
+    state.regionMemory().foldRecentToSummary(recentId, summaryId);
+  if (!state.pointerRegionMemoryRead().empty())
+    state.pointerRegionMemory().foldRecentToSummary(recentId, summaryId);
   if (!recentWasZeroInit)
-    state.zeroInitRegions().erase(summaryId);
-  state.zeroInitRegions().erase(recentId);
-  std::vector<std::pair<const llvm::Value *, PointerAbstractValue>> ptrUpdates;
-  state.pointers().forEach(
-      [&](const llvm::Value *v, const PointerAbstractValue &pv) {
-        PointerAbstractValue copy = pv;
-        copy.replaceRegionId(recentId, summaryId);
-        if (copy != pv)
-          ptrUpdates.emplace_back(v, std::move(copy));
-      });
-  for (auto &u : ptrUpdates)
-    state.setPointer(u.first, std::move(u.second));
-  state.pointerRegionMemory().transformValues([&](PointerAbstractValue &pv) {
-    pv.replaceRegionId(recentId, summaryId);
-  });
+    state.eraseZeroInitRegion(summaryId);
+  state.eraseZeroInitRegion(recentId);
+  if (!state.pointers().empty()) {
+    llvm::SmallVector<std::pair<const llvm::Value *, PointerAbstractValue>, 8>
+        ptrUpdates;
+    for (const auto &kv : state.pointers()) {
+      PointerAbstractValue copy = kv.second;
+      copy.replaceRegionId(recentId, summaryId);
+      if (copy != kv.second)
+        ptrUpdates.emplace_back(kv.first, std::move(copy));
+    }
+    for (auto &u : ptrUpdates)
+      state.setPointer(u.first, std::move(u.second));
+  }
+  if (!state.pointerRegionMemoryRead().empty()) {
+    state.pointerRegionMemory().transformValues([&](PointerAbstractValue &pv) {
+      pv.replaceRegionId(recentId, summaryId);
+    });
+  }
 }
 
 SplitWrappedInterval splitWrappedFromSignedInterval(const Interval &iv,
@@ -1783,69 +2023,134 @@ SplitWrappedIntervalDomain::resolveOracle(const llvm::Module *M) const {
 }
 
 bool SplitWrappedIntervalDomain::leq(const State &a, const State &b) const {
-  if (a.isBottom())
+  if (&a == &b || a.isBottom())
     return true;
   if (b.isBottom())
     return false;
-  if (!a.values().leq(b.values(), [](const SplitWrappedInterval &va,
-                                     const SplitWrappedInterval &vb) {
-        return va.leq(vb);
-      }))
-    return false;
-  if (!a.pointers().leq(b.pointers(), [](const PointerAbstractValue &pa,
-                                         const PointerAbstractValue &pb) {
-        return pa.leq(pb);
-      }))
-    return false;
-  if (!a.regionMemory().leq(b.regionMemory()))
-    return false;
-  if (!a.pointerRegionMemory().leq(b.pointerRegionMemory()))
-    return false;
-  for (uint32_t z : b.zeroInitRegions()) {
-    if (a.zeroInitRegions().count(z) == 0)
+  if (!a.sameValuesBacking(b)) {
+    const auto &av = a.values();
+    const auto &bv = b.values();
+    if (av.size() < bv.size())
       return false;
+    for (const auto &kv : bv) {
+      auto it = av.find(kv.first);
+      if (it == av.end() || !it->second.leq(kv.second))
+        return false;
+    }
+  }
+  if (!a.samePointersBacking(b)) {
+    const auto &ap = a.pointers();
+    const auto &bp = b.pointers();
+    if (ap.size() < bp.size())
+      return false;
+    for (const auto &kv : bp) {
+      auto it = ap.find(kv.first);
+      if (it == ap.end() || !it->second.leq(kv.second))
+        return false;
+    }
+  }
+  if (!a.sameRegionMemoryBacking(b) &&
+      !a.regionMemoryRead().leq(b.regionMemoryRead()))
+    return false;
+  if (!a.samePointerRegionMemoryBacking(b) &&
+      !a.pointerRegionMemoryRead().leq(b.pointerRegionMemoryRead()))
+    return false;
+  if (!a.sameZeroInitRegionsBacking(b)) {
+    for (uint32_t z : b.zeroInitRegionsRead()) {
+      if (a.zeroInitRegionsRead().count(z) == 0)
+        return false;
+    }
   }
   return true;
 }
 
 SplitWrappedIntervalState SplitWrappedIntervalDomain::join(
     const State &a, const State &b) const {
+  if (&a == &b)
+    return a;
   if (a.isBottom())
     return b;
   if (b.isBottom())
     return a;
-  if (a.values().sameRoot(b.values()) && a.pointers().sameRoot(b.pointers()) &&
-      a.regionMemory() == b.regionMemory() &&
-      a.pointerRegionMemory() == b.pointerRegionMemory() &&
-      a.zeroInitRegions() == b.zeroInitRegions())
+  if (a.sameValuesBacking(b) && a.samePointersBacking(b) &&
+      a.sameRegionMemoryBacking(b) && a.samePointerRegionMemoryBacking(b) &&
+      a.sameZeroInitRegionsBacking(b))
     return a;
 
   State r(false);
-  r.values() = a.values().intersectKeys(
-      b.values(),
-      [](const SplitWrappedInterval &va,
-         const SplitWrappedInterval &vb) -> std::optional<SplitWrappedInterval> {
-        SplitWrappedInterval j = va.join(vb);
-        if (j.isTop())
-          return std::nullopt;
-        return j;
-      });
-  r.pointers() = a.pointers().intersectKeys(
-      b.pointers(),
-      [](const PointerAbstractValue &pa,
-         const PointerAbstractValue &pb) -> std::optional<PointerAbstractValue> {
-        PointerAbstractValue j = pa.join(pb);
-        if (j.isTop())
-          return std::nullopt;
-        return j;
-      });
-  r.regionMemory() = a.regionMemory();
-  r.regionMemory().joinWith(b.regionMemory());
-  r.pointerRegionMemory() = a.pointerRegionMemory();
-  r.pointerRegionMemory().joinWith(b.pointerRegionMemory());
-  for (uint32_t z : a.zeroInitRegions()) {
-    if (b.zeroInitRegions().count(z) != 0)
-      r.zeroInitRegions().insert(z);
+  if (a.sameValuesBacking(b)) {
+    r.values_ = a.values_;
+  } else {
+    const auto &av = a.values();
+    const auto &bv = b.values();
+    if (!av.empty() && !bv.empty()) {
+      const auto &smallV = (av.size() <= bv.size()) ? av : bv;
+      const auto &largeV = (av.size() <= bv.size()) ? bv : av;
+      auto &rv = r.values_.write();
+      rv.reserve(smallV.size());
+      for (const auto &kv : smallV) {
+        auto it = largeV.find(kv.first);
+        if (it == largeV.end())
+          continue;
+        SplitWrappedInterval j = kv.second.join(it->second);
+        if (!j.isTop())
+          rv.try_emplace(kv.first, std::move(j));
+      }
+      if (rv.empty())
+        r.values_.clear();
+    }
+  }
+  if (a.samePointersBacking(b)) {
+    r.pointers_ = a.pointers_;
+  } else {
+    const auto &ap = a.pointers();
+    const auto &bp = b.pointers();
+    if (!ap.empty() && !bp.empty()) {
+      const auto &smallP = (ap.size() <= bp.size()) ? ap : bp;
+      const auto &largeP = (ap.size() <= bp.size()) ? bp : ap;
+      auto &rp = r.pointers_.write();
+      rp.reserve(smallP.size());
+      for (const auto &kv : smallP) {
+        auto it = largeP.find(kv.first);
+        if (it == largeP.end())
+          continue;
+        PointerAbstractValue j = kv.second.join(it->second);
+        if (!j.isTop())
+          rp.try_emplace(kv.first, std::move(j));
+      }
+      if (rp.empty())
+        r.pointers_.clear();
+    }
+  }
+  if (a.sameRegionMemoryBacking(b)) {
+    r.regionMemory_ = a.regionMemory_;
+  } else if (!a.regionMemoryRead().empty() && !b.regionMemoryRead().empty()) {
+    r.regionMemory() = a.regionMemoryRead();
+    r.regionMemory().joinWith(b.regionMemoryRead());
+  }
+  if (a.samePointerRegionMemoryBacking(b)) {
+    r.pointerRegionMemory_ = a.pointerRegionMemory_;
+  } else if (!a.pointerRegionMemoryRead().empty() &&
+             !b.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory() = a.pointerRegionMemoryRead();
+    r.pointerRegionMemory().joinWith(b.pointerRegionMemoryRead());
+  }
+  if (a.sameZeroInitRegionsBacking(b)) {
+    r.zeroInitRegions_ = a.zeroInitRegions_;
+  } else if (!a.zeroInitRegionsRead().empty() &&
+             !b.zeroInitRegionsRead().empty()) {
+    const auto &az = a.zeroInitRegionsRead();
+    const auto &bz = b.zeroInitRegionsRead();
+    const auto &smallZ = (az.size() <= bz.size()) ? az : bz;
+    const auto &largeZ = (az.size() <= bz.size()) ? bz : az;
+    std::set<uint32_t> *rz = nullptr;
+    for (uint32_t z : smallZ) {
+      if (largeZ.count(z) != 0) {
+        if (!rz)
+          rz = &r.zeroInitRegions();
+        rz->insert(z);
+      }
+    }
   }
   return r;
 }
@@ -1854,73 +2159,123 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::meet(
     const State &a, const State &b) const {
   if (a.isBottom() || b.isBottom())
     return bottom();
-  if (a.values().sameRoot(b.values()) && a.pointers().sameRoot(b.pointers()) &&
-      a.regionMemory() == b.regionMemory() &&
-      a.pointerRegionMemory() == b.pointerRegionMemory() &&
-      a.zeroInitRegions() == b.zeroInitRegions())
+  if (&a == &b)
+    return a;
+  if (a.sameValuesBacking(b) && a.samePointersBacking(b) &&
+      a.sameRegionMemoryBacking(b) && a.samePointerRegionMemoryBacking(b) &&
+      a.sameZeroInitRegionsBacking(b))
     return a;
 
   bool hitBottom = false;
   State r(false);
-  r.values() = a.values().unionKeys(
-      b.values(),
-      [&](const SplitWrappedInterval &va,
-          const SplitWrappedInterval &vb) -> std::optional<SplitWrappedInterval> {
-        SplitWrappedInterval m = va.meet(vb);
-        if (m.isBottom()) {
-          hitBottom = true;
-          return std::nullopt;
-        }
-        if (m.isTop())
-          return std::nullopt;
-        return m;
-      });
-  if (hitBottom)
-    return bottom();
+  if (a.sameValuesBacking(b)) {
+    r.values_ = a.values_;
+  } else if (b.values().empty()) {
+    r.values_ = a.values_;
+  } else if (a.values().empty()) {
+    r.values_ = b.values_;
+  } else {
+    const auto &av = a.values();
+    const auto &bv = b.values();
+    auto &rv = r.values_.write();
+    rv.reserve(av.size() + bv.size());
+    for (const auto &kv : av) {
+      auto it = bv.find(kv.first);
+      if (it == bv.end()) {
+        rv.try_emplace(kv.first, kv.second);
+        continue;
+      }
+      SplitWrappedInterval m = kv.second.meet(it->second);
+      if (m.isBottom())
+        return bottom();
+      if (!m.isTop())
+        rv.try_emplace(kv.first, std::move(m));
+    }
+    for (const auto &kv : bv) {
+      if (av.find(kv.first) == av.end())
+        rv.try_emplace(kv.first, kv.second);
+    }
+    if (rv.empty())
+      r.values_.clear();
+  }
 
-  r.pointers() = a.pointers().unionKeys(
-      b.pointers(),
-      [&](const PointerAbstractValue &pa,
-          const PointerAbstractValue &pb) -> std::optional<PointerAbstractValue> {
-        PointerAbstractValue m = pa.narrow(pb);
-        if (m.isBottom()) {
-          hitBottom = true;
-          return std::nullopt;
-        }
-        if (m.isTop())
-          return std::nullopt;
-        return m;
-      });
-  if (hitBottom)
-    return bottom();
+  if (a.samePointersBacking(b)) {
+    r.pointers_ = a.pointers_;
+  } else if (b.pointers().empty()) {
+    r.pointers_ = a.pointers_;
+  } else if (a.pointers().empty()) {
+    r.pointers_ = b.pointers_;
+  } else {
+    const auto &ap = a.pointers();
+    const auto &bp = b.pointers();
+    auto &rp = r.pointers_.write();
+    rp.reserve(ap.size() + bp.size());
+    for (const auto &kv : ap) {
+      auto it = bp.find(kv.first);
+      if (it == bp.end()) {
+        rp.try_emplace(kv.first, kv.second);
+        continue;
+      }
+      PointerAbstractValue m = kv.second.narrow(it->second);
+      if (m.isBottom())
+        return bottom();
+      if (!m.isTop())
+        rp.try_emplace(kv.first, std::move(m));
+    }
+    for (const auto &kv : bp) {
+      if (ap.find(kv.first) == ap.end())
+        rp.try_emplace(kv.first, kv.second);
+    }
+    if (rp.empty())
+      r.pointers_.clear();
+  }
 
-  r.regionMemory() = a.regionMemory();
-  r.regionMemory().meetWithFn(
-      b.regionMemory(),
-      [&](const SplitWrappedInterval &va, const SplitWrappedInterval &vb) {
-        SplitWrappedInterval m = va.meet(vb);
-        if (m.isBottom())
-          hitBottom = true;
-        return m;
-      });
-  if (hitBottom)
-    return bottom();
+  if (a.sameRegionMemoryBacking(b) || b.regionMemoryRead().empty()) {
+    r.regionMemory_ = a.regionMemory_;
+  } else if (a.regionMemoryRead().empty()) {
+    r.regionMemory_ = b.regionMemory_;
+  } else {
+    r.regionMemory() = a.regionMemoryRead();
+    r.regionMemory().meetWithFn(
+        b.regionMemoryRead(),
+        [&](const SplitWrappedInterval &va, const SplitWrappedInterval &vb) {
+          SplitWrappedInterval m = va.meet(vb);
+          if (m.isBottom())
+            hitBottom = true;
+          return m;
+        });
+    if (hitBottom)
+      return bottom();
+  }
 
-  r.pointerRegionMemory() = a.pointerRegionMemory();
-  r.pointerRegionMemory().meetWithFn(
-      b.pointerRegionMemory(),
-      [&](const PointerAbstractValue &pa, const PointerAbstractValue &pb) {
-        PointerAbstractValue m = pa.narrow(pb);
-        if (m.isBottom())
-          hitBottom = true;
-        return m;
-      });
-  if (hitBottom)
-    return bottom();
+  if (a.samePointerRegionMemoryBacking(b) ||
+      b.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory_ = a.pointerRegionMemory_;
+  } else if (a.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory_ = b.pointerRegionMemory_;
+  } else {
+    r.pointerRegionMemory() = a.pointerRegionMemoryRead();
+    r.pointerRegionMemory().meetWithFn(
+        b.pointerRegionMemoryRead(),
+        [&](const PointerAbstractValue &pa, const PointerAbstractValue &pb) {
+          PointerAbstractValue m = pa.narrow(pb);
+          if (m.isBottom())
+            hitBottom = true;
+          return m;
+        });
+    if (hitBottom)
+      return bottom();
+  }
 
-  r.zeroInitRegions() = a.zeroInitRegions();
-  r.zeroInitRegions().insert(b.zeroInitRegions().begin(),
-                             b.zeroInitRegions().end());
+  if (a.sameZeroInitRegionsBacking(b) || b.zeroInitRegionsRead().empty()) {
+    r.zeroInitRegions_ = a.zeroInitRegions_;
+  } else if (a.zeroInitRegionsRead().empty()) {
+    r.zeroInitRegions_ = b.zeroInitRegions_;
+  } else {
+    r.zeroInitRegions() = a.zeroInitRegionsRead();
+    r.zeroInitRegions().insert(b.zeroInitRegionsRead().begin(),
+                               b.zeroInitRegionsRead().end());
+  }
   return r;
 }
 
@@ -1932,53 +2287,130 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::widen(
 SplitWrappedIntervalState SplitWrappedIntervalDomain::widenWithThresholds(
     const State &previous, const State &next,
     const std::vector<int64_t> &thresholds) const {
+  if (&previous == &next)
+    return previous;
   if (next.isBottom())
     return previous;
   if (previous.isBottom())
     return next;
   State r(false);
-  r.values() = previous.values().intersectKeys(
-      next.values(),
-      [&](const SplitWrappedInterval &prevV,
-          const SplitWrappedInterval &nextV) -> std::optional<SplitWrappedInterval> {
-        SplitWrappedInterval wv =
-            thresholds.empty()
-                ? prevV.widen(nextV, wideningGrowthRate_)
-                : prevV.widenWithThresholds(nextV, thresholds,
-                                            wideningGrowthRate_);
-        if (wv.isTop())
-          return std::nullopt;
-        return wv;
-      });
-  r.pointers() = previous.pointers().intersectKeys(
-      next.pointers(),
-      [&](const PointerAbstractValue &prevP,
-          const PointerAbstractValue &nextP) -> std::optional<PointerAbstractValue> {
-        PointerAbstractValue wp =
-            thresholds.empty() ? prevP.widen(nextP)
-                               : prevP.widenWithThresholds(nextP, thresholds);
-        if (wp.isTop())
-          return std::nullopt;
-        return wp;
-      });
-  r.regionMemory() = previous.regionMemory();
-  r.regionMemory().widenWithFn(
-      next.regionMemory(),
-      [&](const SplitWrappedInterval &a, const SplitWrappedInterval &b) {
-        return thresholds.empty()
-                   ? a.widen(b, wideningGrowthRate_)
-                   : a.widenWithThresholds(b, thresholds, wideningGrowthRate_);
-      });
-  r.pointerRegionMemory() = previous.pointerRegionMemory();
-  r.pointerRegionMemory().widenWithFn(
-      next.pointerRegionMemory(),
-      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
-        return thresholds.empty() ? a.widen(b)
-                                  : a.widenWithThresholds(b, thresholds);
-      });
-  for (uint32_t z : previous.zeroInitRegions()) {
-    if (next.zeroInitRegions().count(z) != 0)
-      r.zeroInitRegions().insert(z);
+  if (previous.sameValuesBacking(next)) {
+    r.values_ = previous.values_;
+  } else {
+    const auto &pv = previous.values();
+    const auto &nv = next.values();
+    if (!pv.empty() && !nv.empty()) {
+      auto &rv = r.values_.write();
+      rv.reserve(std::min(pv.size(), nv.size()));
+      if (nv.size() <= pv.size()) {
+        for (const auto &kv : nv) {
+          auto it = pv.find(kv.first);
+          if (it == pv.end())
+            continue;
+          SplitWrappedInterval wv =
+              thresholds.empty()
+                  ? it->second.widen(kv.second, wideningGrowthRate_)
+                  : it->second.widenWithThresholds(kv.second, thresholds,
+                                                   wideningGrowthRate_);
+          if (!wv.isTop())
+            rv.try_emplace(kv.first, std::move(wv));
+        }
+      } else {
+        for (const auto &kv : pv) {
+          auto it = nv.find(kv.first);
+          if (it == nv.end())
+            continue;
+          SplitWrappedInterval wv =
+              thresholds.empty()
+                  ? kv.second.widen(it->second, wideningGrowthRate_)
+                  : kv.second.widenWithThresholds(it->second, thresholds,
+                                                  wideningGrowthRate_);
+          if (!wv.isTop())
+            rv.try_emplace(kv.first, std::move(wv));
+        }
+      }
+      if (rv.empty())
+        r.values_.clear();
+    }
+  }
+  if (previous.samePointersBacking(next)) {
+    r.pointers_ = previous.pointers_;
+  } else {
+    const auto &pp = previous.pointers();
+    const auto &np = next.pointers();
+    if (!pp.empty() && !np.empty()) {
+      auto &rp = r.pointers_.write();
+      rp.reserve(std::min(pp.size(), np.size()));
+      if (np.size() <= pp.size()) {
+        for (const auto &kv : np) {
+          auto it = pp.find(kv.first);
+          if (it == pp.end())
+            continue;
+          PointerAbstractValue wp =
+              thresholds.empty()
+                  ? it->second.widen(kv.second)
+                  : it->second.widenWithThresholds(kv.second, thresholds);
+          if (!wp.isTop())
+            rp.try_emplace(kv.first, std::move(wp));
+        }
+      } else {
+        for (const auto &kv : pp) {
+          auto it = np.find(kv.first);
+          if (it == np.end())
+            continue;
+          PointerAbstractValue wp =
+              thresholds.empty()
+                  ? kv.second.widen(it->second)
+                  : kv.second.widenWithThresholds(it->second, thresholds);
+          if (!wp.isTop())
+            rp.try_emplace(kv.first, std::move(wp));
+        }
+      }
+      if (rp.empty())
+        r.pointers_.clear();
+    }
+  }
+  if (previous.sameRegionMemoryBacking(next)) {
+    r.regionMemory_ = previous.regionMemory_;
+  } else if (!previous.regionMemoryRead().empty() &&
+             !next.regionMemoryRead().empty()) {
+    r.regionMemory() = previous.regionMemoryRead();
+    r.regionMemory().widenWithFn(
+        next.regionMemoryRead(),
+        [&](const SplitWrappedInterval &a, const SplitWrappedInterval &b) {
+          return thresholds.empty()
+                     ? a.widen(b, wideningGrowthRate_)
+                     : a.widenWithThresholds(b, thresholds, wideningGrowthRate_);
+        });
+  }
+  if (previous.samePointerRegionMemoryBacking(next)) {
+    r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+  } else if (!previous.pointerRegionMemoryRead().empty() &&
+             !next.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory() = previous.pointerRegionMemoryRead();
+    r.pointerRegionMemory().widenWithFn(
+        next.pointerRegionMemoryRead(),
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          return thresholds.empty() ? a.widen(b)
+                                    : a.widenWithThresholds(b, thresholds);
+        });
+  }
+  if (previous.sameZeroInitRegionsBacking(next)) {
+    r.zeroInitRegions_ = previous.zeroInitRegions_;
+  } else if (!previous.zeroInitRegionsRead().empty() &&
+             !next.zeroInitRegionsRead().empty()) {
+    const auto &pz = previous.zeroInitRegionsRead();
+    const auto &nz = next.zeroInitRegionsRead();
+    const auto &smallZ = (pz.size() <= nz.size()) ? pz : nz;
+    const auto &largeZ = (pz.size() <= nz.size()) ? nz : pz;
+    std::set<uint32_t> *rz = nullptr;
+    for (uint32_t z : smallZ) {
+      if (largeZ.count(z) != 0) {
+        if (!rz)
+          rz = &r.zeroInitRegions();
+        rz->insert(z);
+      }
+    }
   }
   return r;
 }
@@ -1988,6 +2420,8 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::widenWithMachineThresholds
     const std::vector<MachineInt> &thresholds) const {
   if (thresholds.empty())
     return widen(previous, next);
+  if (&previous == &next)
+    return previous;
   if (next.isBottom())
     return previous;
   if (previous.isBottom())
@@ -2002,43 +2436,115 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::widenWithMachineThresholds
   signedTs.erase(std::unique(signedTs.begin(), signedTs.end()), signedTs.end());
 
   State r(false);
-  r.values() = previous.values().intersectKeys(
-      next.values(),
-      [&](const SplitWrappedInterval &prevV,
-          const SplitWrappedInterval &nextV) -> std::optional<SplitWrappedInterval> {
-        SplitWrappedInterval wv = prevV.widenWithMachineThresholds(
-            nextV, thresholds, wideningGrowthRate_);
-        if (wv.isTop())
-          return std::nullopt;
-        return wv;
-      });
-  r.pointers() = previous.pointers().intersectKeys(
-      next.pointers(),
-      [&](const PointerAbstractValue &prevP,
-          const PointerAbstractValue &nextP) -> std::optional<PointerAbstractValue> {
-        PointerAbstractValue wp =
-            signedTs.empty() ? prevP.widen(nextP)
-                             : prevP.widenWithThresholds(nextP, signedTs);
-        if (wp.isTop())
-          return std::nullopt;
-        return wp;
-      });
-  r.regionMemory() = previous.regionMemory();
-  r.regionMemory().widenWithFn(
-      next.regionMemory(),
-      [&](const SplitWrappedInterval &a, const SplitWrappedInterval &b) {
-        return a.widenWithMachineThresholds(b, thresholds, wideningGrowthRate_);
-      });
-  r.pointerRegionMemory() = previous.pointerRegionMemory();
-  r.pointerRegionMemory().widenWithFn(
-      next.pointerRegionMemory(),
-      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
-        return signedTs.empty() ? a.widen(b)
-                                : a.widenWithThresholds(b, signedTs);
-      });
-  for (uint32_t z : previous.zeroInitRegions()) {
-    if (next.zeroInitRegions().count(z) != 0)
-      r.zeroInitRegions().insert(z);
+  if (previous.sameValuesBacking(next)) {
+    r.values_ = previous.values_;
+  } else {
+    const auto &pv = previous.values();
+    const auto &nv = next.values();
+    if (!pv.empty() && !nv.empty()) {
+      auto &rv = r.values_.write();
+      rv.reserve(std::min(pv.size(), nv.size()));
+      if (nv.size() <= pv.size()) {
+        for (const auto &kv : nv) {
+          auto it = pv.find(kv.first);
+          if (it == pv.end())
+            continue;
+          SplitWrappedInterval wv = it->second.widenWithMachineThresholds(
+              kv.second, thresholds, wideningGrowthRate_);
+          if (!wv.isTop())
+            rv.try_emplace(kv.first, std::move(wv));
+        }
+      } else {
+        for (const auto &kv : pv) {
+          auto it = nv.find(kv.first);
+          if (it == nv.end())
+            continue;
+          SplitWrappedInterval wv = kv.second.widenWithMachineThresholds(
+              it->second, thresholds, wideningGrowthRate_);
+          if (!wv.isTop())
+            rv.try_emplace(kv.first, std::move(wv));
+        }
+      }
+      if (rv.empty())
+        r.values_.clear();
+    }
+  }
+  if (previous.samePointersBacking(next)) {
+    r.pointers_ = previous.pointers_;
+  } else {
+    const auto &pp = previous.pointers();
+    const auto &np = next.pointers();
+    if (!pp.empty() && !np.empty()) {
+      auto &rp = r.pointers_.write();
+      rp.reserve(std::min(pp.size(), np.size()));
+      if (np.size() <= pp.size()) {
+        for (const auto &kv : np) {
+          auto it = pp.find(kv.first);
+          if (it == pp.end())
+            continue;
+          PointerAbstractValue wp =
+              signedTs.empty()
+                  ? it->second.widen(kv.second)
+                  : it->second.widenWithThresholds(kv.second, signedTs);
+          if (!wp.isTop())
+            rp.try_emplace(kv.first, std::move(wp));
+        }
+      } else {
+        for (const auto &kv : pp) {
+          auto it = np.find(kv.first);
+          if (it == np.end())
+            continue;
+          PointerAbstractValue wp =
+              signedTs.empty()
+                  ? kv.second.widen(it->second)
+                  : kv.second.widenWithThresholds(it->second, signedTs);
+          if (!wp.isTop())
+            rp.try_emplace(kv.first, std::move(wp));
+        }
+      }
+      if (rp.empty())
+        r.pointers_.clear();
+    }
+  }
+  if (previous.sameRegionMemoryBacking(next)) {
+    r.regionMemory_ = previous.regionMemory_;
+  } else if (!previous.regionMemoryRead().empty() &&
+             !next.regionMemoryRead().empty()) {
+    r.regionMemory() = previous.regionMemoryRead();
+    r.regionMemory().widenWithFn(
+        next.regionMemoryRead(),
+        [&](const SplitWrappedInterval &a, const SplitWrappedInterval &b) {
+          return a.widenWithMachineThresholds(b, thresholds, wideningGrowthRate_);
+        });
+  }
+  if (previous.samePointerRegionMemoryBacking(next)) {
+    r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+  } else if (!previous.pointerRegionMemoryRead().empty() &&
+             !next.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory() = previous.pointerRegionMemoryRead();
+    r.pointerRegionMemory().widenWithFn(
+        next.pointerRegionMemoryRead(),
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          return signedTs.empty() ? a.widen(b)
+                                  : a.widenWithThresholds(b, signedTs);
+        });
+  }
+  if (previous.sameZeroInitRegionsBacking(next)) {
+    r.zeroInitRegions_ = previous.zeroInitRegions_;
+  } else if (!previous.zeroInitRegionsRead().empty() &&
+             !next.zeroInitRegionsRead().empty()) {
+    const auto &pz = previous.zeroInitRegionsRead();
+    const auto &nz = next.zeroInitRegionsRead();
+    const auto &smallZ = (pz.size() <= nz.size()) ? pz : nz;
+    const auto &largeZ = (pz.size() <= nz.size()) ? nz : pz;
+    std::set<uint32_t> *rz = nullptr;
+    for (uint32_t z : smallZ) {
+      if (largeZ.count(z) != 0) {
+        if (!rz)
+          rz = &r.zeroInitRegions();
+        rz->insert(z);
+      }
+    }
   }
   return r;
 }
@@ -2053,72 +2559,122 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::narrowWithThresholds(
     const std::vector<int64_t> &thresholds) const {
   if (previous.isBottom() || next.isBottom())
     return bottom();
+  if (&previous == &next)
+    return previous;
 
   bool hitBottom = false;
   State r(false);
-  r.values() = previous.values().unionKeys(
-      next.values(),
-      [&](const SplitWrappedInterval &prevV,
-          const SplitWrappedInterval &nextV) -> std::optional<SplitWrappedInterval> {
-        SplitWrappedInterval nv =
-            thresholds.empty() ? prevV.narrow(nextV)
-                               : prevV.narrowWithThresholds(nextV, thresholds);
-        if (nv.isBottom()) {
-          hitBottom = true;
-          return std::nullopt;
-        }
-        if (nv.isTop())
-          return std::nullopt;
-        return nv;
-      });
-  if (hitBottom)
-    return bottom();
+  if (previous.sameValuesBacking(next) || next.values().empty()) {
+    r.values_ = previous.values_;
+  } else if (previous.values().empty()) {
+    r.values_ = next.values_;
+  } else {
+    const auto &pv = previous.values();
+    const auto &nv = next.values();
+    auto &rv = r.values_.write();
+    rv.reserve(pv.size() + nv.size());
+    for (const auto &kv : pv) {
+      auto it = nv.find(kv.first);
+      if (it == nv.end()) {
+        rv.try_emplace(kv.first, kv.second);
+        continue;
+      }
+      SplitWrappedInterval n =
+          thresholds.empty() ? kv.second.narrow(it->second)
+                             : kv.second.narrowWithThresholds(it->second,
+                                                              thresholds);
+      if (n.isBottom())
+        return bottom();
+      if (!n.isTop())
+        rv.try_emplace(kv.first, std::move(n));
+    }
+    for (const auto &kv : nv) {
+      if (pv.find(kv.first) == pv.end())
+        rv.try_emplace(kv.first, kv.second);
+    }
+    if (rv.empty())
+      r.values_.clear();
+  }
 
-  r.pointers() = previous.pointers().unionKeys(
-      next.pointers(),
-      [&](const PointerAbstractValue &prevP,
-          const PointerAbstractValue &nextP) -> std::optional<PointerAbstractValue> {
-        PointerAbstractValue np = prevP.narrow(nextP);
-        if (np.isBottom()) {
-          hitBottom = true;
-          return std::nullopt;
-        }
-        if (np.isTop())
-          return std::nullopt;
-        return np;
-      });
-  if (hitBottom)
-    return bottom();
+  if (previous.samePointersBacking(next) || next.pointers().empty()) {
+    r.pointers_ = previous.pointers_;
+  } else if (previous.pointers().empty()) {
+    r.pointers_ = next.pointers_;
+  } else {
+    const auto &pp = previous.pointers();
+    const auto &np = next.pointers();
+    auto &rp = r.pointers_.write();
+    rp.reserve(pp.size() + np.size());
+    for (const auto &kv : pp) {
+      auto it = np.find(kv.first);
+      if (it == np.end()) {
+        rp.try_emplace(kv.first, kv.second);
+        continue;
+      }
+      PointerAbstractValue p = kv.second.narrow(it->second);
+      if (p.isBottom())
+        return bottom();
+      if (!p.isTop())
+        rp.try_emplace(kv.first, std::move(p));
+    }
+    for (const auto &kv : np) {
+      if (pp.find(kv.first) == pp.end())
+        rp.try_emplace(kv.first, kv.second);
+    }
+    if (rp.empty())
+      r.pointers_.clear();
+  }
 
-  r.regionMemory() = previous.regionMemory();
-  r.regionMemory().narrowWithFn(
-      next.regionMemory(),
-      [&](const SplitWrappedInterval &a, const SplitWrappedInterval &b) {
-        SplitWrappedInterval n =
-            thresholds.empty() ? a.narrow(b)
-                               : a.narrowWithThresholds(b, thresholds);
-        if (n.isBottom())
-          hitBottom = true;
-        return n;
-      });
-  if (hitBottom)
-    return bottom();
+  if (previous.sameRegionMemoryBacking(next) ||
+      next.regionMemoryRead().empty()) {
+    r.regionMemory_ = previous.regionMemory_;
+  } else if (previous.regionMemoryRead().empty()) {
+    r.regionMemory_ = next.regionMemory_;
+  } else {
+    r.regionMemory() = previous.regionMemoryRead();
+    r.regionMemory().narrowWithFn(
+        next.regionMemoryRead(),
+        [&](const SplitWrappedInterval &a, const SplitWrappedInterval &b) {
+          SplitWrappedInterval n =
+              thresholds.empty() ? a.narrow(b)
+                                 : a.narrowWithThresholds(b, thresholds);
+          if (n.isBottom())
+            hitBottom = true;
+          return n;
+        });
+    if (hitBottom)
+      return bottom();
+  }
 
-  r.pointerRegionMemory() = previous.pointerRegionMemory();
-  r.pointerRegionMemory().narrowWithFn(
-      next.pointerRegionMemory(),
-      [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
-        PointerAbstractValue n = a.narrow(b);
-        if (n.isBottom())
-          hitBottom = true;
-        return n;
-      });
-  if (hitBottom)
-    return bottom();
+  if (previous.samePointerRegionMemoryBacking(next) ||
+      next.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+  } else if (previous.pointerRegionMemoryRead().empty()) {
+    r.pointerRegionMemory_ = next.pointerRegionMemory_;
+  } else {
+    r.pointerRegionMemory() = previous.pointerRegionMemoryRead();
+    r.pointerRegionMemory().narrowWithFn(
+        next.pointerRegionMemoryRead(),
+        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+          PointerAbstractValue n = a.narrow(b);
+          if (n.isBottom())
+            hitBottom = true;
+          return n;
+        });
+    if (hitBottom)
+      return bottom();
+  }
 
-  r.zeroInitRegions() = previous.zeroInitRegions();
-  r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
-                             next.zeroInitRegions().end());
+  if (previous.sameZeroInitRegionsBacking(next) ||
+      next.zeroInitRegionsRead().empty()) {
+    r.zeroInitRegions_ = previous.zeroInitRegions_;
+  } else if (previous.zeroInitRegionsRead().empty()) {
+    r.zeroInitRegions_ = next.zeroInitRegions_;
+  } else {
+    r.zeroInitRegions() = previous.zeroInitRegionsRead();
+    r.zeroInitRegions().insert(next.zeroInitRegionsRead().begin(),
+                               next.zeroInitRegionsRead().end());
+  }
   return r;
 }
 
@@ -2141,14 +2697,27 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
     auto notConfined = [&](const RegionKey &k) {
       return !O->isStrictlyLocalTo(k.regionId, F);
     };
-    out.regionMemory().eraseIf(notConfined);
-    out.pointerRegionMemory().eraseIf(notConfined);
-    for (auto zit = out.zeroInitRegions().begin();
-         zit != out.zeroInitRegions().end();) {
-      if (!O->isStrictlyLocalTo(*zit, F))
-        zit = out.zeroInitRegions().erase(zit);
-      else
-        ++zit;
+    if (!out.regionMemoryRead().empty())
+      out.regionMemory().eraseIf(notConfined);
+    if (!out.pointerRegionMemoryRead().empty())
+      out.pointerRegionMemory().eraseIf(notConfined);
+    if (!out.zeroInitRegionsRead().empty()) {
+      bool any = false;
+      for (uint32_t z : out.zeroInitRegionsRead()) {
+        if (!O->isStrictlyLocalTo(z, F)) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &zr = out.zeroInitRegions();
+        for (auto zit = zr.begin(); zit != zr.end();) {
+          if (!O->isStrictlyLocalTo(*zit, F))
+            zit = zr.erase(zit);
+          else
+            ++zit;
+        }
+      }
     }
   };
 
@@ -2170,10 +2739,14 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
         if (auto rId = O->findRecentRegion(mk.regionId))
           expanded.push_back(RegionKey{*rId, mk.offset, mk.size, true});
       }
-      out.regionMemory().havocRegions(expanded);
-      out.pointerRegionMemory().havocRegions(expanded);
-      for (const RegionKey &mk : expanded)
-        out.zeroInitRegions().erase(mk.regionId);
+      if (!out.regionMemoryRead().empty())
+        out.regionMemory().havocRegions(expanded);
+      if (!out.pointerRegionMemoryRead().empty())
+        out.pointerRegionMemory().havocRegions(expanded);
+      if (!out.zeroInitRegionsRead().empty()) {
+        for (const RegionKey &mk : expanded)
+          out.eraseZeroInitRegion(mk.regionId);
+      }
     }
     if (eff.updatesOptind && eff.optindRegion) {
       out.regionMemory().strongUpdate(
@@ -2194,9 +2767,11 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
           } else {
             effId = *summaryId;
           }
-          out.regionMemory().havocRegionId(effId);
-          out.pointerRegionMemory().havocRegionId(effId);
-          out.zeroInitRegions().erase(effId);
+          if (!out.regionMemoryRead().empty())
+            out.regionMemory().havocRegionId(effId);
+          if (!out.pointerRegionMemoryRead().empty())
+            out.pointerRegionMemory().havocRegionId(effId);
+          out.eraseZeroInitRegion(effId);
           if (eff.returnsZeroInitialized) {
             out.zeroInitRegions().insert(effId);
             out.pointerRegionMemory().setSmashed(
@@ -2288,29 +2863,39 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
                 F, &I, SI->getPointerOperand(), ts.getFixedSize(),
                 SI->getValueOperand()->getType());
             if (ra.kind == AccessResolutionKind::ExactTargets) {
-              out.regionMemory().havocRegions(ra.targets);
-              out.pointerRegionMemory().havocRegions(ra.targets);
-              for (const RegionKey &rk : ra.targets)
-                out.zeroInitRegions().erase(rk.regionId);
+              if (!out.regionMemoryRead().empty())
+                out.regionMemory().havocRegions(ra.targets);
+              if (!out.pointerRegionMemoryRead().empty())
+                out.pointerRegionMemory().havocRegions(ra.targets);
+              if (!out.zeroInitRegionsRead().empty()) {
+                for (const RegionKey &rk : ra.targets)
+                  out.eraseZeroInitRegion(rk.regionId);
+              }
             } else if (ra.kind == AccessResolutionKind::Unknown) {
               havocNonConfined();
             }
           }
         } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
           if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
-            out.regionMemory().havocRegionId(*rid);
-            out.pointerRegionMemory().havocRegionId(*rid);
-            out.zeroInitRegions().erase(*rid);
+            if (!out.regionMemoryRead().empty())
+              out.regionMemory().havocRegionId(*rid);
+            if (!out.pointerRegionMemoryRead().empty())
+              out.pointerRegionMemory().havocRegionId(*rid);
+            out.eraseZeroInitRegion(*rid);
           }
         } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
           const CallModRefEffect eff = O->resolveModRef(*CB);
           if (eff.modifiesUnknownMemory)
             havocNonConfined();
           else if (!eff.modifiedRegions.empty()) {
-            out.regionMemory().havocRegions(eff.modifiedRegions);
-            out.pointerRegionMemory().havocRegions(eff.modifiedRegions);
-            for (const RegionKey &mk : eff.modifiedRegions)
-              out.zeroInitRegions().erase(mk.regionId);
+            if (!out.regionMemoryRead().empty())
+              out.regionMemory().havocRegions(eff.modifiedRegions);
+            if (!out.pointerRegionMemoryRead().empty())
+              out.pointerRegionMemory().havocRegions(eff.modifiedRegions);
+            if (!out.zeroInitRegionsRead().empty()) {
+              for (const RegionKey &mk : eff.modifiedRegions)
+                out.eraseZeroInitRegion(mk.regionId);
+            }
           }
         }
       }
@@ -2344,21 +2929,27 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
             ResolvedAccess ra = O->resolveAccess(F, &I, SI->getPointerOperand(),
                                                  ts.getFixedSize(), valTy);
             if (ra.kind == AccessResolutionKind::ExactTargets) {
-              for (const RegionKey &rk : ra.targets)
-                out.zeroInitRegions().erase(rk.regionId);
+              if (!out.zeroInitRegionsRead().empty()) {
+                for (const RegionKey &rk : ra.targets)
+                  out.eraseZeroInitRegion(rk.regionId);
+              }
               if (!SI->isVolatile() && valTy->isPointerTy()) {
                 const PointerAbstractValue pv =
                     resolveSWPointerValue(out, SI->getValueOperand(), O, dl, &F);
                 out.pointerRegionMemory().store(ra.targets, pv);
-                out.regionMemory().havocRegions(ra.targets);
+                if (!out.regionMemoryRead().empty())
+                  out.regionMemory().havocRegions(ra.targets);
               } else if (!SI->isVolatile() && valTy->isIntegerTy() &&
                          valTy->getIntegerBitWidth() <= 64) {
                 out.regionMemory().store(
                     ra.targets, getSplitWrapped(out, SI->getValueOperand()));
-                out.pointerRegionMemory().havocRegions(ra.targets);
+                if (!out.pointerRegionMemoryRead().empty())
+                  out.pointerRegionMemory().havocRegions(ra.targets);
               } else {
-                out.regionMemory().havocRegions(ra.targets);
-                out.pointerRegionMemory().havocRegions(ra.targets);
+                if (!out.regionMemoryRead().empty())
+                  out.regionMemory().havocRegions(ra.targets);
+                if (!out.pointerRegionMemoryRead().empty())
+                  out.pointerRegionMemory().havocRegions(ra.targets);
               }
             } else if (ra.kind == AccessResolutionKind::Unknown) {
               havocNonConfined();
@@ -2369,11 +2960,17 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
               CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
                                      : nullptr;
           const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
-          if (callee &&
-              (callee->getName() == "llvm.assume" ||
-               callee->getName() == "__VERIFIER_assume" ||
-               callee->getName() == "__CPROVER_assume") &&
-              CB->arg_size() >= 1) {
+          bool isAssume = false;
+          if (callee && CB->arg_size() >= 1) {
+            if (callee->getIntrinsicID() == llvm::Intrinsic::assume) {
+              isAssume = true;
+            } else {
+              const llvm::StringRef cname = callee->getName();
+              isAssume =
+                  (cname == "__VERIFIER_assume" || cname == "__CPROVER_assume");
+            }
+          }
+          if (isAssume) {
             out = refineSWForCondition(std::move(out), CB->getArgOperand(0),
                                        true, O, dl);
             if (out.isBottom())
@@ -2395,13 +2992,17 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
             const bool isZeroByte = ValCI && ValCI->isZero();
             if (ra.kind == AccessResolutionKind::ExactTargets) {
               for (const RegionKey &rk : ra.targets) {
-                out.zeroInitRegions().erase(rk.regionId);
-                out.regionMemory().havocRegionId(rk.regionId);
-                out.pointerRegionMemory().havocRegionId(rk.regionId);
+                out.eraseZeroInitRegion(rk.regionId);
+                if (!out.regionMemoryRead().empty())
+                  out.regionMemory().havocRegionId(rk.regionId);
+                if (!out.pointerRegionMemoryRead().empty())
+                  out.pointerRegionMemory().havocRegionId(rk.regionId);
                 if (auto recent = O->findRecentRegion(rk.regionId)) {
-                  out.zeroInitRegions().erase(*recent);
-                  out.regionMemory().havocRegionId(*recent);
-                  out.pointerRegionMemory().havocRegionId(*recent);
+                  out.eraseZeroInitRegion(*recent);
+                  if (!out.regionMemoryRead().empty())
+                    out.regionMemory().havocRegionId(*recent);
+                  if (!out.pointerRegionMemoryRead().empty())
+                    out.pointerRegionMemory().havocRegionId(*recent);
                 }
               }
               if (isZeroByte && !MSI->isVolatile() && ra.targets.size() == 1 &&
@@ -2463,9 +3064,11 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
         if (O) {
           if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
             effId = *rid;
-            out.regionMemory().havocRegionId(effId);
-            out.pointerRegionMemory().havocRegionId(effId);
-            out.zeroInitRegions().erase(effId);
+            if (!out.regionMemoryRead().empty())
+              out.regionMemory().havocRegionId(effId);
+            if (!out.pointerRegionMemoryRead().empty())
+              out.pointerRegionMemory().havocRegionId(effId);
+            out.eraseZeroInitRegion(effId);
           }
         }
         out.setPointer(&I, PointerAbstractValue::singleton(
@@ -2493,7 +3096,7 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
                                    ts.getFixedSize(), LI->getType());
               if (ra.kind == AccessResolutionKind::ExactTargets &&
                   !ra.targets.empty()) {
-                pLoaded = out.pointerRegionMemory().load(ra.targets);
+                pLoaded = out.pointerRegionMemoryRead().load(ra.targets);
               }
             }
           }
@@ -2510,14 +3113,14 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
                                    ts.getFixedSize(), LI->getType());
               if (ra.kind == AccessResolutionKind::ExactTargets &&
                   !ra.targets.empty()) {
-                SplitWrappedInterval raw = out.regionMemory().load(ra.targets);
+                SplitWrappedInterval raw = out.regionMemoryRead().load(ra.targets);
                 if (!raw.isTop() && raw.width() == bw) {
                   loaded = raw;
-                } else {
+                } else if (!out.zeroInitRegionsRead().empty()) {
                   bool allZeroInit = true;
                   for (const RegionKey &rk : ra.targets) {
                     if (!rk.isValid() ||
-                        out.zeroInitRegions().count(rk.regionId) == 0) {
+                        out.zeroInitRegionsRead().count(rk.regionId) == 0) {
                       allZeroInit = false;
                       break;
                     }
@@ -2706,19 +3309,29 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postCall(
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
 
-  callerState.values().forEach(
-      [&](const llvm::Value *v, const SplitWrappedInterval &sw) {
-        if (!isSWFunctionLocalValue(caller, v))
-          projected.set(v, sw);
-      });
-  callerState.pointers().forEach(
-      [&](const llvm::Value *v, const PointerAbstractValue &pv) {
-        if (!isSWFunctionLocalValue(caller, v))
-          projected.setPointer(v, pv);
-      });
-  projected.regionMemory() = callerState.regionMemory();
-  projected.pointerRegionMemory() = callerState.pointerRegionMemory();
-  projected.zeroInitRegions() = callerState.zeroInitRegions();
+  if (!callerState.values().empty()) {
+    auto &pv = projected.values_.write();
+    pv.reserve(callerState.values().size() + t.callee->arg_size());
+    for (const auto &kv : callerState.values()) {
+      if (!isSWFunctionLocalValue(caller, kv.first))
+        pv.try_emplace(kv.first, kv.second);
+    }
+    if (pv.empty())
+      projected.values_.clear();
+  }
+  if (!callerState.pointers().empty()) {
+    auto &pp = projected.pointers_.write();
+    pp.reserve(callerState.pointers().size() + t.callee->arg_size());
+    for (const auto &kv : callerState.pointers()) {
+      if (!isSWFunctionLocalValue(caller, kv.first))
+        pp.try_emplace(kv.first, kv.second);
+    }
+    if (pp.empty())
+      projected.pointers_.clear();
+  }
+  projected.regionMemory_ = callerState.regionMemory_;
+  projected.pointerRegionMemory_ = callerState.pointerRegionMemory_;
+  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
   if (O) {
     const symabs_ai::FunctionMemoryFootprint *fp =
         t.callee ? &O->getTransitiveFunctionFootprint(*t.callee) : nullptr;
@@ -2736,14 +3349,27 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postCall(
       return false;
     };
     auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
-    projected.regionMemory().eraseIf(drop);
-    projected.pointerRegionMemory().eraseIf(drop);
-    for (auto it = projected.zeroInitRegions().begin();
-         it != projected.zeroInitRegions().end();) {
-      if (inaccessible(*it))
-        it = projected.zeroInitRegions().erase(it);
-      else
-        ++it;
+    if (!projected.regionMemoryRead().empty())
+      projected.regionMemory().eraseIf(drop);
+    if (!projected.pointerRegionMemoryRead().empty())
+      projected.pointerRegionMemory().eraseIf(drop);
+    if (!projected.zeroInitRegionsRead().empty()) {
+      bool any = false;
+      for (uint32_t z : projected.zeroInitRegionsRead()) {
+        if (inaccessible(z)) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &zr = projected.zeroInitRegions();
+        for (auto it = zr.begin(); it != zr.end();) {
+          if (inaccessible(*it))
+            it = zr.erase(it);
+          else
+            ++it;
+        }
+      }
     }
   }
   unsigned actualIdx = 0;
@@ -2778,9 +3404,9 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postReturn(
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
 
-  out.regionMemory() = calleeSummary.regionMemory();
-  out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
-  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
+  out.regionMemory_ = calleeSummary.regionMemory_;
+  out.pointerRegionMemory_ = calleeSummary.pointerRegionMemory_;
+  out.zeroInitRegions_ = calleeSummary.zeroInitRegions_;
   const symabs_ai::FunctionMemoryFootprint *fp =
       (O && callee) ? &O->getTransitiveFunctionFootprint(*callee) : nullptr;
   auto isPreservedFromCaller = [&](uint32_t id) {
@@ -2802,17 +3428,33 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postReturn(
              isPreservedFromCaller(id);
     };
     auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
-    out.regionMemory().eraseIf(drop);
-    out.pointerRegionMemory().eraseIf(drop);
-    for (auto it = out.zeroInitRegions().begin();
-         it != out.zeroInitRegions().end();) {
-      if (inaccessible(*it))
-        it = out.zeroInitRegions().erase(it);
-      else
-        ++it;
+    if (!out.regionMemoryRead().empty())
+      out.regionMemory().eraseIf(drop);
+    if (!out.pointerRegionMemoryRead().empty())
+      out.pointerRegionMemory().eraseIf(drop);
+    if (!out.zeroInitRegionsRead().empty()) {
+      bool any = false;
+      for (uint32_t z : out.zeroInitRegionsRead()) {
+        if (inaccessible(z)) {
+          any = true;
+          break;
+        }
+      }
+      if (any) {
+        auto &zr = out.zeroInitRegions();
+        for (auto it = zr.begin(); it != zr.end();) {
+          if (inaccessible(*it))
+            it = zr.erase(it);
+          else
+            ++it;
+        }
+      }
     }
   }
-  if (O) {
+  if (O &&
+      (!callerState.regionMemoryRead().empty() ||
+       !callerState.pointerRegionMemoryRead().empty() ||
+       !callerState.zeroInitRegionsRead().empty())) {
     std::set<uint32_t> preservedRegions;
     auto collect = [&](const auto &memory) {
       for (const auto &kv : memory.entries())
@@ -2822,18 +3464,21 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postReturn(
         if (isPreservedFromCaller(kv.first))
           preservedRegions.insert(kv.first);
     };
-    collect(callerState.regionMemory());
-    collect(callerState.pointerRegionMemory());
-    for (uint32_t region : callerState.zeroInitRegions()) {
+    collect(callerState.regionMemoryRead());
+    collect(callerState.pointerRegionMemoryRead());
+    for (uint32_t region : callerState.zeroInitRegionsRead()) {
       if (isPreservedFromCaller(region)) {
         preservedRegions.insert(region);
         out.zeroInitRegions().insert(region);
       }
     }
     for (uint32_t region : preservedRegions) {
-      out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
-      out.pointerRegionMemory().copyRegionFrom(
-          callerState.pointerRegionMemory(), region);
+      if (!callerState.regionMemoryRead().empty())
+        out.regionMemory().copyRegionFrom(callerState.regionMemoryRead(),
+                                          region);
+      if (!callerState.pointerRegionMemoryRead().empty())
+        out.pointerRegionMemory().copyRegionFrom(
+            callerState.pointerRegionMemoryRead(), region);
     }
   }
 
@@ -2962,20 +3607,22 @@ void SplitWrappedIntervalState::print(llvm::raw_ostream &out) const {
     out << "  bottom\n";
     return;
   }
-  if (values_.empty() && pointers_.empty()) {
+  const auto &vals = values_.read();
+  if (vals.empty() && pointers_.empty()) {
     out << "  top\n";
     return;
   }
-  values_.forEach([&](const llvm::Value *v, const SplitWrappedInterval &sw) {
+  for (const auto &kv : vals) {
+    const llvm::Value *v = kv.first;
     out << "  ";
     if (v && v->hasName())
       out << "%" << v->getName();
     else
       out << v;
     out << " : ";
-    sw.print(out);
+    kv.second.print(out);
     out << "\n";
-  });
+  }
 }
 
 //===----------------------------------------------------------------------===//
@@ -3000,24 +3647,37 @@ void ReducedSplitWrappedKnownBitsDomain::reduceVariable(State &state,
   if (v->getType()->isIntegerTy() && v->getType()->getIntegerBitWidth() > 64)
     return;
 
-  auto optSW = state.splitWrapped.get(v);
-  auto optKB = state.knownBits.get(v);
-  if (!optSW && !optKB)
+  const auto &swMap = state.splitWrapped.values();
+  const auto &kbMap = state.knownBits.values();
+  auto swIt = swMap.find(v);
+  auto kbIt = kbMap.find(v);
+  if (swIt == swMap.end() && kbIt == kbMap.end())
+    return;
+
+  if (swIt != swMap.end() && kbIt == kbMap.end() &&
+      swIt->second.hasH0() && swIt->second.hasH1())
+    return;
+  if (swIt != swMap.end() && kbIt != kbMap.end() &&
+      swIt->second.isSingleton() && kbIt->second.bitWidth() <= 64 &&
+      kbIt->second.isConstant() &&
+      kbIt->second.oneWord64() == swIt->second.singletonBits())
     return;
 
   unsigned w = 64;
   if (v->getType()->isIntegerTy()) {
     w = v->getType()->getIntegerBitWidth();
-  } else if (optSW) {
-    w = optSW->width();
-  } else if (optKB && optKB->bitWidth() <= 64) {
-    w = optKB->bitWidth();
+  } else if (swIt != swMap.end()) {
+    w = swIt->second.width();
+  } else if (kbIt != kbMap.end() && kbIt->second.bitWidth() <= 64) {
+    w = kbIt->second.bitWidth();
   } else {
     return;
   }
 
-  SplitWrappedInterval sw = optSW ? *optSW : SplitWrappedInterval::top(w);
-  KnownBitsValue kb = optKB ? *optKB : KnownBitsValue::top(w);
+  SplitWrappedInterval sw =
+      (swIt != swMap.end()) ? swIt->second : SplitWrappedInterval::top(w);
+  KnownBitsValue kb =
+      (kbIt != kbMap.end()) ? kbIt->second : KnownBitsValue::top(w);
   if (sw.width() != w || kb.bitWidth() != w)
     return;
 
@@ -3036,21 +3696,21 @@ namespace {
 void reduceRegionMemoryCells(ReducedSplitWrappedKnownBitsState &state) {
   if (state.isBottom())
     return;
-  if (state.splitWrapped.regionMemory().empty() &&
-      state.knownBits.regionMemory().empty())
+  const auto &swRM = state.splitWrapped.regionMemoryRead();
+  const auto &kbRM = state.knownBits.regionMemoryRead();
+  if (swRM.empty() && kbRM.empty())
     return;
   llvm::SmallVector<RegionKey, 16> keys;
-  keys.reserve(state.splitWrapped.regionMemory().entries().size() +
-               state.knownBits.regionMemory().entries().size());
-  for (const auto &kv : state.splitWrapped.regionMemory().entries())
+  keys.reserve(swRM.entries().size() + kbRM.entries().size());
+  for (const auto &kv : swRM.entries())
     keys.push_back(kv.first);
-  for (const auto &kv : state.knownBits.regionMemory().entries()) {
-    if (state.splitWrapped.regionMemory().entries().count(kv.first) == 0)
+  for (const auto &kv : kbRM.entries()) {
+    if (swRM.entries().count(kv.first) == 0)
       keys.push_back(kv.first);
   }
   for (const RegionKey &k : keys) {
-    SplitWrappedInterval sw = state.splitWrapped.regionMemory().lookup(k);
-    KnownBitsValue kb = state.knownBits.regionMemory().lookup(k);
+    SplitWrappedInterval sw = state.splitWrapped.regionMemoryRead().lookup(k);
+    KnownBitsValue kb = state.knownBits.regionMemoryRead().lookup(k);
     if (sw.isTop() && kb.isTop())
       continue;
     if (kb.bitWidth() > 64)
@@ -3100,31 +3760,23 @@ void ReducedSplitWrappedKnownBitsDomain::reduce(State &state) {
     state.isReduced = true;
     return;
   }
-  if (!state.splitWrapped.values().empty() ||
-      !state.knownBits.values().empty()) {
-    const auto swSnapshot = state.splitWrapped.values();
-    llvm::SmallVector<const llvm::Value *, 16> kbOnlyVars;
-    kbOnlyVars.reserve(state.knownBits.values().size());
-    for (const auto &kv : state.knownBits.values()) {
-      if (!swSnapshot.find(kv.first))
-        kbOnlyVars.push_back(kv.first);
+  const auto &swVals = state.splitWrapped.values();
+  const auto &kbVals = state.knownBits.values();
+  if (!swVals.empty() || !kbVals.empty()) {
+    llvm::SmallVector<const llvm::Value *, 32> vars;
+    vars.reserve(swVals.size() + kbVals.size());
+    for (const auto &kv : swVals)
+      vars.push_back(kv.first);
+    for (const auto &kv : kbVals) {
+      if (swVals.find(kv.first) == swVals.end())
+        vars.push_back(kv.first);
     }
-    swSnapshot.forEach(
-        [&](const llvm::Value *v, const SplitWrappedInterval &) {
-          if (!state.isBottom())
-            reduceVariable(state, v);
-        });
-    if (state.isBottom()) {
-      state.isReduced = true;
-      return;
-    }
-    for (const llvm::Value *v : kbOnlyVars) {
-      if (!state.isBottom())
-        reduceVariable(state, v);
-    }
-    if (state.isBottom()) {
-      state.isReduced = true;
-      return;
+    for (const llvm::Value *v : vars) {
+      reduceVariable(state, v);
+      if (state.isBottom()) {
+        state.isReduced = true;
+        return;
+      }
     }
   }
   reduceRegionMemoryCells(state);
@@ -3149,13 +3801,17 @@ ReducedSplitWrappedKnownBitsDomain::join(const State &a, const State &b) const {
     return b;
   if (b.isBottom())
     return a;
-  if (a.isReduced && b.isReduced &&
-      a.splitWrapped.values().sameRoot(b.splitWrapped.values()) &&
-      a.knownBits.sameValuesBacking(b.knownBits) &&
-      a.splitWrapped.regionMemory() == b.splitWrapped.regionMemory() &&
-      a.knownBits.regionMemory() == b.knownBits.regionMemory()) {
-    return State(swDomain_.join(a.splitWrapped, b.splitWrapped),
-                 kbDomain_.join(a.knownBits, b.knownBits), true);
+  if (a.isReduced && b.isReduced) {
+    State res(swDomain_.join(a.splitWrapped, b.splitWrapped),
+              kbDomain_.join(a.knownBits, b.knownBits), false);
+    if ((!res.splitWrapped.regionMemoryRead().empty() ||
+         !res.knownBits.regionMemoryRead().empty()) &&
+        (!a.splitWrapped.sameRegionMemoryBacking(b.splitWrapped) ||
+         a.knownBits.regionMemoryRead() != b.knownBits.regionMemoryRead())) {
+      reduceRegionMemoryCells(res);
+    }
+    res.isReduced = true;
+    return res;
   }
   State res(swDomain_.join(a.splitWrapped, b.splitWrapped),
             kbDomain_.join(a.knownBits, b.knownBits), false);
@@ -3172,10 +3828,10 @@ ReducedSplitWrappedKnownBitsDomain::meet(const State &a, const State &b) const {
   State res(swDomain_.meet(a.splitWrapped, b.splitWrapped),
             kbDomain_.meet(a.knownBits, b.knownBits), false);
   if (a.isReduced && b.isReduced &&
-      a.splitWrapped.values().sameRoot(b.splitWrapped.values()) &&
+      a.splitWrapped.sameValuesBacking(b.splitWrapped) &&
       a.knownBits.sameValuesBacking(b.knownBits) &&
-      a.splitWrapped.regionMemory() == b.splitWrapped.regionMemory() &&
-      a.knownBits.regionMemory() == b.knownBits.regionMemory()) {
+      a.splitWrapped.sameRegionMemoryBacking(b.splitWrapped) &&
+      a.knownBits.regionMemoryRead() == b.knownBits.regionMemoryRead()) {
     res.isReduced = true;
     return res;
   }
@@ -3251,6 +3907,14 @@ ReducedSplitWrappedKnownBitsDomain::post(const Transition &t,
     return res;
   }
 
+  const bool trackMem = !res.splitWrapped.regionMemoryRead().empty() ||
+                        !res.knownBits.regionMemoryRead().empty();
+  if (!trackMem && res.splitWrapped.values().empty() &&
+      res.knownBits.values().empty()) {
+    res.isReduced = true;
+    return res;
+  }
+
   bool wroteMem = false;
   llvm::SmallVector<const llvm::Value *, 16> condVars;
   llvm::SmallPtrSet<const llvm::Value *, 16> condSeen;
@@ -3262,23 +3926,28 @@ ReducedSplitWrappedKnownBitsDomain::post(const Transition &t,
     const llvm::Instruction &I = *it;
     if (&I == t.stopBefore || I.isTerminator())
       break;
-    if (I.mayWriteToMemory())
+    if (trackMem && I.mayWriteToMemory())
       wroteMem = true;
     if (I.getType()->isIntegerTy() && I.getType()->getIntegerBitWidth() <= 64) {
       reduceVariable(res, &I);
       if (res.isBottom())
         return res;
     } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
-      const llvm::Value *op = CB->getCalledOperand()
-                                  ? CB->getCalledOperand()->stripPointerCasts()
-                                  : nullptr;
-      const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(op);
-      if (callee &&
-          (callee->getName() == "llvm.assume" ||
-           callee->getName() == "__VERIFIER_assume" ||
-           callee->getName() == "__CPROVER_assume") &&
-          CB->arg_size() >= 1) {
-        collectConditionVars(CB->getArgOperand(0), condVars, condSeen);
+      if (CB->arg_size() >= 1) {
+        const llvm::Function *callee = CB->getCalledFunction();
+        if (!callee && CB->getCalledOperand())
+          callee = llvm::dyn_cast<llvm::Function>(
+              CB->getCalledOperand()->stripPointerCasts());
+        if (callee) {
+          bool isAssume = callee->getIntrinsicID() == llvm::Intrinsic::assume;
+          if (!isAssume) {
+            const llvm::StringRef cname = callee->getName();
+            isAssume =
+                (cname == "__VERIFIER_assume" || cname == "__CPROVER_assume");
+          }
+          if (isAssume)
+            collectConditionVars(CB->getArgOperand(0), condVars, condSeen);
+        }
       }
     }
   }

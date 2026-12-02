@@ -616,14 +616,21 @@ public:
     State out;
     if constexpr (std::is_same_v<LabelT, Transition>) {
       const TransitionKeyPlan plan = buildTransitionKeyPlan(t, in);
+      const bool keysUnchanged =
+          plan.killedVars.empty() && plan.addedBindings.empty();
       for (const auto &kv : in.partitions()) {
         if (base_.isBottom(kv.second))
           continue;
         BaseState nextState = base_.post(t, kv.second);
         if (base_.isBottom(nextState))
           continue;
-        PartitionKey nextKey = applyTransitionKeyPlan(plan, kv.first, nextState);
-        insertOrJoin(out, nextKey, std::move(nextState));
+        if (keysUnchanged) {
+          out.partitions().emplace_hint(out.partitions().end(), kv.first,
+                                        std::move(nextState));
+        } else {
+          PartitionKey nextKey = applyTransitionKeyPlan(plan, kv.first, nextState);
+          insertOrJoin(out, nextKey, std::move(nextState));
+        }
       }
     } else {
       for (const auto &kv : in.partitions()) {
@@ -632,7 +639,8 @@ public:
         BaseState nextState = base_.post(t, kv.second);
         if (base_.isBottom(nextState))
           continue;
-        insertOrJoin(out, kv.first, std::move(nextState));
+        out.partitions().emplace_hint(out.partitions().end(), kv.first,
+                                      std::move(nextState));
       }
     }
     if (out.size() > maxPartitions_)
@@ -725,7 +733,7 @@ public:
     if (callerState.partitions().size() * groupedCallee.partitions().size() >
         2 * maxPartitions_) {
       coalesceToCapInPlace(groupedCallee,
-                           std::max<std::size_t>(1, maxPartitions_ / 4));
+                           std::max<std::size_t>(1, maxPartitions_ / 8));
     }
     const BaseState collapsedSummary = collapse(groupedCallee);
     State out;
@@ -765,7 +773,7 @@ public:
         2 * maxPartitions_) {
       coarsenedStorage.emplace(calleeSummary);
       coalesceToCapInPlace(*coarsenedStorage,
-                           std::max<std::size_t>(1, maxPartitions_ / 4));
+                           std::max<std::size_t>(1, maxPartitions_ / 8));
       summaryPtr = &*coarsenedStorage;
     }
     const BaseState collapsedSummary = collapse(*summaryPtr);

@@ -295,7 +295,16 @@ public:
 
   using ValueMap = llvm::DenseMap<const llvm::Value *, WrappedInterval>;
   using OriginMap = llvm::DenseMap<const llvm::Value *, AffineOrigin>;
-  using OriginUserSet = llvm::SmallPtrSet<const llvm::Value *, 2>;
+  struct OriginUserSet : llvm::SmallVector<const llvm::Value *, 2> {
+    using llvm::SmallVector<const llvm::Value *, 2>::SmallVector;
+    std::size_t count(const llvm::Value *v) const {
+      for (const llvm::Value *e : *this) {
+        if (e == v)
+          return 1u;
+      }
+      return 0u;
+    }
+  };
   using OriginUserMap = llvm::DenseMap<const llvm::Value *, OriginUserSet>;
   using PointerMap = llvm::DenseMap<const llvm::Value *, PointerAbstractValue>;
   using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
@@ -365,26 +374,40 @@ public:
   void setOrigin(const llvm::Value *v, AffineOrigin origin) {
     if (isBottom_)
       return;
-    clearOrigin(v);
     if (!v || !origin.base || origin.base == v ||
         llvm::isa<llvm::Constant>(origin.base) ||
         !v->getType()->isIntegerTy() ||
         !origin.base->getType()->isIntegerTy() ||
         v->getType()->getIntegerBitWidth() > 64 ||
         origin.base->getType()->getIntegerBitWidth() > 64 ||
-        (origin.sign != 1 && origin.sign != -1))
+        (origin.sign != 1 && origin.sign != -1) ||
+        (origin.other &&
+         (origin.other == v || !origin.other->getType()->isIntegerTy() ||
+          origin.other->getType()->getIntegerBitWidth() > 64))) {
+      clearOrigin(v);
       return;
-    if (origin.other &&
-        (origin.other == v || !origin.other->getType()->isIntegerTy() ||
-         origin.other->getType()->getIntegerBitWidth() > 64))
+    }
+    const auto &oRead = origins_.read();
+    auto existing = oRead.find(v);
+    if (existing != oRead.end() && existing->second == origin)
       return;
+    clearOrigin(v);
     origins_.write()[v] = origin;
     auto &uMap = originUsers_.write();
-    uMap[origin.base].insert(v);
+    auto addUniqueUser = [](OriginUserSet &vec, const llvm::Value *u) {
+      for (const llvm::Value *e : vec) {
+        if (e == u)
+          return;
+      }
+      vec.push_back(u);
+    };
+    addUniqueUser(uMap[origin.base], v);
     if (origin.other)
-      uMap[origin.other].insert(v);
+      addUniqueUser(uMap[origin.other], v);
   }
   void clearOrigin(const llvm::Value *v) {
+    if (origins_.empty())
+      return;
     const auto &oRead = origins_.read();
     auto foundRead = oRead.find(v);
     if (foundRead == oRead.end())
@@ -402,13 +425,22 @@ public:
         continue;
       auto users = uMap.find(source);
       if (users != uMap.end()) {
-        users->second.erase(v);
-        if (users->second.empty())
+        auto &vec = users->second;
+        for (std::size_t i = 0; i < vec.size(); ++i) {
+          if (vec[i] == v) {
+            vec[i] = vec.back();
+            vec.pop_back();
+            break;
+          }
+        }
+        if (vec.empty())
           uMap.erase(users);
       }
     }
   }
   void forgetOriginRelations(const llvm::Value *v) {
+    if (origins_.empty())
+      return;
     const auto &uRead = originUsers_.read();
     auto users = uRead.find(v);
     if (users != uRead.end()) {
@@ -492,11 +524,25 @@ public:
   const std::set<uint32_t> &zeroInitRegionsRead() const {
     return zeroInitRegions_.read();
   }
+  void eraseZeroInitRegion(uint32_t rid) {
+    const auto &z = zeroInitRegions_.read();
+    if (z.find(rid) == z.end())
+      return;
+    if (z.size() == 1) {
+      zeroInitRegions_.clear();
+      return;
+    }
+    zeroInitRegions_.write().erase(rid);
+  }
   void clearRegionMemory() {
-    regionMemory_.clear();
-    wrappedRegionMemory_.clear();
-    pointerRegionMemory_.clear();
-    zeroInitRegions_.clear();
+    if (!regionMemory_.empty())
+      regionMemory_.clear();
+    if (!wrappedRegionMemory_.empty())
+      wrappedRegionMemory_.clear();
+    if (!pointerRegionMemory_.empty())
+      pointerRegionMemory_.clear();
+    if (!zeroInitRegions_.empty())
+      zeroInitRegions_.clear();
   }
 
   bool operator==(const WrappedIntervalState &o) const {
@@ -542,6 +588,7 @@ private:
       return *ptr_;
     }
     void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
     bool sameBacking(const CowStorage &other) const {
       return ptr_ == other.ptr_;
     }
@@ -658,7 +705,7 @@ private:
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
   const HeapRegionOracle *oracle_ = nullptr;
   WrapPolicy wrapPolicy_ = WrapPolicy::AssumeNoUB;
-  unsigned wideningGrowthFactor_ = 2;
+  unsigned wideningGrowthFactor_ = 8;
   mutable std::shared_ptr<const HeapRegionOracle> ownedOracle_;
   mutable const llvm::Module *ownedOracleModule_ = nullptr;
 };
