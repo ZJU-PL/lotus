@@ -62,6 +62,7 @@ struct WorkingOctagon {
   std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers;
   OctagonState::PointerRegionMap pointerRegionMemory;
   std::set<uint32_t> zeroInitRegions;
+  std::set<uint32_t> foldedRecentRegions;
 
   explicit WorkingOctagon(const OctagonState &s,
                           std::size_t maxVars = kMaxOctagonVars)
@@ -74,7 +75,8 @@ struct WorkingOctagon {
         overflowIntervals(s.overflowIntervals()), memory(s.memory()),
         regionMemory(s.regionMemory()), pointers(s.pointers()),
         pointerRegionMemory(s.pointerRegionMemory()),
-        zeroInitRegions(s.zeroInitRegions()) {}
+        zeroInitRegions(s.zeroInitRegions()),
+        foldedRecentRegions(s.foldedRecentRegions()) {}
 
   std::size_t totalMatrixVars() const {
     return varToIndex.size() + regionToIndex.size() + ptrOffsetToIndex.size() +
@@ -224,6 +226,7 @@ struct WorkingOctagon {
       out.setPointer(kv.first, kv.second);
     out.pointerRegionMemory() = std::move(pointerRegionMemory);
     out.zeroInitRegions() = std::move(zeroInitRegions);
+    out.foldedRecentRegions() = std::move(foldedRecentRegions);
     return out;
   }
 };
@@ -925,9 +928,13 @@ void foldRecencyForWorkingRegion(WorkingOctagon &w, uint32_t summaryId,
                                  uint32_t recentId) {
   if (summaryId == 0 || recentId == 0 || summaryId == recentId)
     return;
+  const bool recentWasZeroInit = w.zeroInitRegions.count(recentId) != 0;
   w.regionMemory.foldRecentToSummary(recentId, summaryId);
   w.pointerRegionMemory.foldRecentToSummary(recentId, summaryId);
+  if (!recentWasZeroInit)
+    w.zeroInitRegions.erase(summaryId);
   w.zeroInitRegions.erase(recentId);
+  w.foldedRecentRegions.insert(recentId);
   for (auto &kv : w.pointers)
     kv.second.replaceRegionId(recentId, summaryId);
   w.pointerRegionMemory.transformValues([&](PointerAbstractValue &pv) {
@@ -1517,10 +1524,22 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
       if (baseL && baseR && *baseL == *baseR) {
         const Interval off = pL.offset.intersect(pR.offset);
         const Interval sz = pL.allocBytes.intersect(pR.allocBytes);
+        const bool bothMayBeNull = pL.mayBeNull && pR.mayBeNull;
         if (off.isBottom() || sz.isBottom()) {
+          if (bothMayBeNull) {
+            if (!llvm::isa<llvm::Constant>(lhsValue))
+              w.pointers[lhsValue] = PointerAbstractValue::nullPtr();
+            tightenWorkingInterval(w, lhsValue, Interval::point(0));
+            if (!llvm::isa<llvm::Constant>(rhsValue))
+              w.pointers[rhsValue] = PointerAbstractValue::nullPtr();
+            tightenWorkingInterval(w, rhsValue, Interval::point(0));
+            return;
+          }
           w.isBottom = true;
           return;
         }
+        pL.mayBeNull = bothMayBeNull;
+        pR.mayBeNull = bothMayBeNull;
         pL.offset = off;
         pL.allocBytes = sz;
         pR.offset = off;
@@ -1537,20 +1556,26 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
           else
             w.pointers[rhsValue] = pR;
         }
-        auto lOff = ensurePtrOffsetVar(w, lhsValue);
-        auto rOff = ensurePtrOffsetVar(w, rhsValue);
-        if (lOff && !off.isTop())
-          tightenIndexInterval(w, *lOff, off);
-        if (rOff && !off.isTop())
-          tightenIndexInterval(w, *rOff, off);
-        if (lOff && rOff) {
-          tightenDifference(w, *lOff, *rOff, 0);
-          tightenDifference(w, *rOff, *lOff, 0);
+        if (!bothMayBeNull) {
+          auto lOff = ensurePtrOffsetVar(w, lhsValue);
+          auto rOff = ensurePtrOffsetVar(w, rhsValue);
+          if (lOff && !off.isTop())
+            tightenIndexInterval(w, *lOff, off);
+          if (rOff && !off.isTop())
+            tightenIndexInterval(w, *rOff, off);
+          if (lOff && rOff) {
+            tightenDifference(w, *lOff, *rOff, 0);
+            tightenDifference(w, *rOff, *lOff, 0);
+          }
         }
       }
       return;
     }
 
+    auto isSingleLiveBase = [&](uint32_t rid) {
+      return !oracle || !oracle->getRegionMeta(rid) ||
+             oracle->isSingleLiveObjectRegion(rid);
+    };
     if (predicate == llvm::CmpInst::ICMP_NE) {
       if (lIsNull && rIsNull) {
         w.isBottom = true;
@@ -1565,7 +1590,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
       } else {
         auto baseL = pL.singleKnownRegionId();
         auto baseR = pR.singleKnownRegionId();
-        if (baseL && baseR && *baseL == *baseR && pL.offset.isPoint() &&
+        if (baseL && baseR && *baseL == *baseR && isSingleLiveBase(*baseL) &&
+            !pL.mayBeNull && !pR.mayBeNull && pL.offset.isPoint() &&
             pR.offset.isPoint() && *pL.offset.lo == *pR.offset.lo) {
           w.isBottom = true;
         }
@@ -1576,7 +1602,8 @@ void refineForPredicateInto(WorkingOctagon &w, const llvm::ICmpInst &cmp,
     if (llvm::CmpInst::isUnsigned(predicate)) {
       auto baseL = pL.singleKnownRegionId();
       auto baseR = pR.singleKnownRegionId();
-      if (baseL && baseR && *baseL == *baseR && pL.offset.lo.has_value() &&
+      if (baseL && baseR && *baseL == *baseR && isSingleLiveBase(*baseL) &&
+          !pL.mayBeNull && !pR.mayBeNull && pL.offset.lo.has_value() &&
           *pL.offset.lo >= 0 && pR.offset.lo.has_value() &&
           *pR.offset.lo >= 0) {
         auto lOff = ensurePtrOffsetVar(w, lhsValue);
@@ -2470,6 +2497,31 @@ OctagonState mergeReturnState(const Transition &t,
     out.zeroInitRegions.erase(regionId);
     if (callerState.zeroInitRegions().count(regionId))
       out.zeroInitRegions.insert(regionId);
+  }
+  const auto &calleeFolded = calleeSummary.foldedRecentRegions();
+  if (!calleeFolded.empty()) {
+    out.foldedRecentRegions.insert(calleeFolded.begin(), calleeFolded.end());
+    if (oracle) {
+      std::vector<std::pair<uint32_t, uint32_t>> foldPairs;
+      foldPairs.reserve(calleeFolded.size());
+      for (uint32_t recentId : calleeFolded) {
+        if (const RegionMeta *rm = oracle->getRegionMeta(recentId)) {
+          if (rm->isRecentInstance && rm->pairedSummaryRegionId != 0)
+            foldPairs.emplace_back(recentId, rm->pairedSummaryRegionId);
+        }
+      }
+      if (!foldPairs.empty()) {
+        for (auto &kv : out.pointers) {
+          for (const auto &fp : foldPairs)
+            kv.second.includeRegionId(fp.first, fp.second);
+        }
+        out.pointerRegionMemory.transformValues(
+            [&](PointerAbstractValue &pv) {
+              for (const auto &fp : foldPairs)
+                pv.includeRegionId(fp.first, fp.second);
+            });
+      }
+    }
   }
 
   const OctagonMatrix &sumClosed = calleeSummary.closedMatrix();

@@ -172,6 +172,10 @@ public:
 
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
   const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
+  std::set<uint32_t> &foldedRecentRegions() { return foldedRecentRegions_; }
+  const std::set<uint32_t> &foldedRecentRegions() const {
+    return foldedRecentRegions_;
+  }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -207,6 +211,7 @@ private:
   PointerMap pointers_;
   PointerRegionMap pointerRegionMemory_;
   std::set<uint32_t> zeroInitRegions_;
+  std::set<uint32_t> foldedRecentRegions_;
 };
 
 /// Variable-packed Octagon abstract domain implementing

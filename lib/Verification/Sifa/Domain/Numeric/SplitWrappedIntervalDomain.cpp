@@ -1295,8 +1295,11 @@ void foldSWRecencyForRegion(SplitWrappedIntervalState &state,
                             uint32_t summaryId, uint32_t recentId) {
   if (summaryId == 0 || recentId == 0 || summaryId == recentId)
     return;
+  const bool recentWasZeroInit = state.zeroInitRegions().count(recentId) != 0;
   state.regionMemory().foldRecentToSummary(recentId, summaryId);
   state.pointerRegionMemory().foldRecentToSummary(recentId, summaryId);
+  if (!recentWasZeroInit)
+    state.zeroInitRegions().erase(summaryId);
   state.zeroInitRegions().erase(recentId);
   std::vector<std::pair<const llvm::Value *, PointerAbstractValue>> ptrUpdates;
   state.pointers().forEach(

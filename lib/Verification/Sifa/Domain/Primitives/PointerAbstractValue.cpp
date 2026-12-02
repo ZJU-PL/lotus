@@ -314,6 +314,18 @@ void PointerAbstractValue::replaceRegionId(uint32_t fromId, uint32_t toId) {
   }
 }
 
+void PointerAbstractValue::includeRegionId(uint32_t fromId, uint32_t toId) {
+  if (kind != BaseKind::KnownSet || fromId == 0 || toId == 0 || fromId == toId)
+    return;
+  if (regionIds.count(fromId) != 0) {
+    regionIds.insert(toId);
+    if (regionIds.size() > kMaxTrackedBases) {
+      kind = BaseKind::Unknown;
+      regionIds.clear();
+    }
+  }
+}
+
 PointerAbstractValue addPointerOffset(const PointerAbstractValue &base,
                                       const Interval &delta, bool inBounds) {
   if (base.isBottom() || delta.isBottom())

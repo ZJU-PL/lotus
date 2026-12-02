@@ -74,6 +74,7 @@ struct PointerAbstractValue {
                       const std::vector<int64_t> &thresholds) const;
   PointerAbstractValue narrow(const PointerAbstractValue &next) const;
   void replaceRegionId(uint32_t fromId, uint32_t toId);
+  void includeRegionId(uint32_t fromId, uint32_t toId);
 
   bool operator==(const PointerAbstractValue &other) const {
     return kind == other.kind && mayBeNull == other.mayBeNull &&

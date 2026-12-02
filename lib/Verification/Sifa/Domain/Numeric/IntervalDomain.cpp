@@ -191,9 +191,13 @@ void foldRecencyForRegion(IntervalState &state, uint32_t summaryId,
                           uint32_t recentId) {
   if (summaryId == 0 || recentId == 0 || summaryId == recentId)
     return;
+  const bool recentWasZeroInit = state.zeroInitRegions().count(recentId) != 0;
   state.regionMemory().foldRecentToSummary(recentId, summaryId);
   state.pointerRegionMemory().foldRecentToSummary(recentId, summaryId);
+  if (!recentWasZeroInit)
+    state.zeroInitRegions().erase(summaryId);
   state.zeroInitRegions().erase(recentId);
+  state.foldedRecentRegions().insert(recentId);
   for (auto &kv : state.pointers())
     kv.second.replaceRegionId(recentId, summaryId);
   state.pointerRegionMemory().transformValues([&](PointerAbstractValue &pv) {
@@ -454,8 +458,22 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
       if (baseL && baseR && *baseL == *baseR) {
         const Interval off = pL.offset.intersect(pR.offset);
         const Interval sz = pL.allocBytes.intersect(pR.allocBytes);
-        if (off.isBottom() || sz.isBottom())
+        const bool bothMayBeNull = pL.mayBeNull && pR.mayBeNull;
+        if (off.isBottom() || sz.isBottom()) {
+          if (bothMayBeNull) {
+            out = setOperandPointer(std::move(out), lhsValue,
+                                    PointerAbstractValue::nullPtr());
+            out = setOperandInterval(std::move(out), lhsValue,
+                                     Interval::point(0));
+            out = setOperandPointer(std::move(out), rhsValue,
+                                    PointerAbstractValue::nullPtr());
+            return setOperandInterval(std::move(out), rhsValue,
+                                      Interval::point(0));
+          }
           return bottomState();
+        }
+        pL.mayBeNull = bothMayBeNull;
+        pR.mayBeNull = bothMayBeNull;
         pL.offset = off;
         pL.allocBytes = sz;
         pR.offset = off;
@@ -467,6 +485,10 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
       return out;
     }
 
+    auto isSingleLiveBase = [&](uint32_t rid) {
+      return !oracle || !oracle->getRegionMeta(rid) ||
+             oracle->isSingleLiveObjectRegion(rid);
+    };
     if (predicate == llvm::CmpInst::ICMP_NE) {
       if (lIsNull && rIsNull)
         return bottomState();
@@ -479,7 +501,8 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
       } else {
         auto baseL = pL.singleKnownRegionId();
         auto baseR = pR.singleKnownRegionId();
-        if (baseL && baseR && *baseL == *baseR && pL.offset.isPoint() &&
+        if (baseL && baseR && *baseL == *baseR && isSingleLiveBase(*baseL) &&
+            !pL.mayBeNull && !pR.mayBeNull && pL.offset.isPoint() &&
             pR.offset.isPoint() && *pL.offset.lo == *pR.offset.lo) {
           return bottomState();
         }
@@ -490,8 +513,8 @@ IntervalState refineForPredicate(IntervalState out, const llvm::ICmpInst &cmp,
     if (llvm::CmpInst::isUnsigned(predicate)) {
       auto baseL = pL.singleKnownRegionId();
       auto baseR = pR.singleKnownRegionId();
-      if (baseL && baseR && *baseL == *baseR &&
-          isDefinitelyNonNegative(pL.offset) &&
+      if (baseL && baseR && *baseL == *baseR && isSingleLiveBase(*baseL) &&
+          !pL.mayBeNull && !pR.mayBeNull && isDefinitelyNonNegative(pL.offset) &&
           isDefinitelyNonNegative(pR.offset)) {
         Interval offL = pL.offset;
         Interval offR = pR.offset;
@@ -1202,6 +1225,31 @@ IntervalState mergeReturnState(const Transition &t,
     for (uint32_t zid : callerState.zeroInitRegions()) {
       if (oracle->isStrictlyLocalTo(zid, *caller))
         out.zeroInitRegions().insert(zid);
+    }
+  }
+  const auto &calleeFolded = calleeSummary.foldedRecentRegions();
+  if (!calleeFolded.empty()) {
+    out.foldedRecentRegions().insert(calleeFolded.begin(), calleeFolded.end());
+    if (oracle) {
+      std::vector<std::pair<uint32_t, uint32_t>> foldPairs;
+      foldPairs.reserve(calleeFolded.size());
+      for (uint32_t recentId : calleeFolded) {
+        if (const RegionMeta *rm = oracle->getRegionMeta(recentId)) {
+          if (rm->isRecentInstance && rm->pairedSummaryRegionId != 0)
+            foldPairs.emplace_back(recentId, rm->pairedSummaryRegionId);
+        }
+      }
+      if (!foldPairs.empty()) {
+        for (auto &kv : out.pointers()) {
+          for (const auto &fp : foldPairs)
+            kv.second.includeRegionId(fp.first, fp.second);
+        }
+        out.pointerRegionMemory().transformValues(
+            [&](PointerAbstractValue &pv) {
+              for (const auto &fp : foldPairs)
+                pv.includeRegionId(fp.first, fp.second);
+            });
+      }
     }
   }
   if (t.call && !t.call->getType()->isVoidTy() && callee) {

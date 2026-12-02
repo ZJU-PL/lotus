@@ -1482,4 +1482,66 @@ TEST(SifaMemorySafetyAndRefinement,
   }
 }
 
+TEST(SifaMemorySafetyAndRefinement,
+     InterproceduralCallocWrapperFoldsCallerRecentPointers) {
+  const char *ir = R"(
+    %struct.Pair = type { i32, i32 }
+    declare noalias i8* @calloc(i64, i64)
+
+    define i8* @my_calloc(i64 %n, i64 %sz) {
+    entry:
+      %p = call noalias i8* @calloc(i64 %n, i64 %sz)
+      ret i8* %p
+    }
+
+    define i32 @main(i32 %x) {
+    entry:
+      %raw1 = call i8* @my_calloc(i64 1, i64 8)
+      %p1 = bitcast i8* %raw1 to %struct.Pair*
+      %a1 = getelementptr inbounds %struct.Pair, %struct.Pair* %p1, i32 0, i32 0
+      %b1 = getelementptr inbounds %struct.Pair, %struct.Pair* %p1, i32 0, i32 1
+      store i32 10, i32* %a1, align 4
+      store i32 20, i32* %b1, align 4
+      %raw2 = call i8* @my_calloc(i64 1, i64 8)
+      %p2 = bitcast i8* %raw2 to %struct.Pair*
+      %diff = icmp ne %struct.Pair* %p1, %p2
+      br i1 %diff, label %distinct, label %done
+
+    distinct:
+      %va = load i32, i32* %a1, align 4
+      %vb = load i32, i32* %b1, align 4
+      %lt = icmp slt i32 %va, %vb
+      br i1 %lt, label %body, label %done
+
+    body:
+      %q = sdiv i32 %x, 2
+      ret i32 %q
+
+    done:
+      ret i32 0
+    }
+  )";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModule(ctx, ir);
+  ASSERT_NE(M, nullptr);
+  const llvm::Function *mainFn = M->getFunction("main");
+  ASSERT_NE(mainFn, nullptr);
+
+  const PropertyKind props[] = {PropertyKind::DivisionByZero};
+  for (const char *domName : {"Interval", "SplitWrapped", "Octagon",
+                              "PackedOctagon", "PackedOctagonSplitWrapped"}) {
+    SifaPropertyOptions opts;
+    opts.abstractDomain = domName;
+    opts.interprocedural = true;
+    opts.engine = SifaEngineKind::Wto;
+    PropertyCheckReport rep =
+        analyzeFunctionProperties(*M, *mainFn, props, opts);
+    const auto &dc = rep.byProperty.at(PropertyKind::DivisionByZero);
+    EXPECT_EQ(dc.total(), 1u) << domName;
+    EXPECT_EQ(dc.unreachable, 0u) << domName;
+    EXPECT_EQ(dc.safe, 1u) << domName;
+  }
+}
+
 } // namespace

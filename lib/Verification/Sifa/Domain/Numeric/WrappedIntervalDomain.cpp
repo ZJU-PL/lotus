@@ -1132,7 +1132,12 @@ WrappedIntervalState refineForPredicate(WrappedIntervalState out,
     } else if (llvm::CmpInst::isUnsigned(pred)) {
       auto bL = pL.singleKnownRegionId();
       auto bR = pR.singleKnownRegionId();
-      if (bL && bR && *bL == *bR && pL.offset.lo && *pL.offset.lo >= 0 &&
+      auto isSingleLive = [&](uint32_t rid) {
+        return !oracle || !oracle->getRegionMeta(rid) ||
+               oracle->isSingleLiveObjectRegion(rid);
+      };
+      if (bL && bR && *bL == *bR && isSingleLive(*bL) && !pL.mayBeNull &&
+          !pR.mayBeNull && pL.offset.lo && *pL.offset.lo >= 0 &&
           pR.offset.lo && *pR.offset.lo >= 0) {
         Interval oL = pL.offset, oR = pR.offset;
         if (pred == llvm::CmpInst::ICMP_ULT && oR.hi &&

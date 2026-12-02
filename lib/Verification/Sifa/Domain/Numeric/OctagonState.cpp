@@ -91,6 +91,7 @@ void OctagonState::canonicalizeBottom() {
   pointers_.clear();
   pointerRegionMemory_.clear();
   zeroInitRegions_.clear();
+  foldedRecentRegions_.clear();
   closureCache_ = std::nullopt;
 }
 
@@ -213,6 +214,9 @@ OctagonState OctagonState::join(const OctagonState &other) const {
     if (other.zeroInitRegions_.count(z) != 0)
       out.zeroInitRegions_.insert(z);
   }
+  out.foldedRecentRegions_ = foldedRecentRegions_;
+  out.foldedRecentRegions_.insert(other.foldedRecentRegions_.begin(),
+                                  other.foldedRecentRegions_.end());
   return out;
 }
 
@@ -334,6 +338,9 @@ OctagonState OctagonState::widen(const OctagonState &other) const {
     if (other.zeroInitRegions_.count(z) != 0)
       out.zeroInitRegions_.insert(z);
   }
+  out.foldedRecentRegions_ = foldedRecentRegions_;
+  out.foldedRecentRegions_.insert(other.foldedRecentRegions_.begin(),
+                                  other.foldedRecentRegions_.end());
   return out;
 }
 
@@ -469,6 +476,9 @@ OctagonState OctagonState::widenWithThresholds(const OctagonState &other,
     if (other.zeroInitRegions_.count(z) != 0)
       out.zeroInitRegions_.insert(z);
   }
+  out.foldedRecentRegions_ = foldedRecentRegions_;
+  out.foldedRecentRegions_.insert(other.foldedRecentRegions_.begin(),
+                                  other.foldedRecentRegions_.end());
   return out;
 }
 
@@ -628,6 +638,9 @@ OctagonState OctagonState::narrow(const OctagonState &other) const {
   out.zeroInitRegions_ = zeroInitRegions_;
   out.zeroInitRegions_.insert(other.zeroInitRegions_.begin(),
                               other.zeroInitRegions_.end());
+  out.foldedRecentRegions_ = foldedRecentRegions_;
+  out.foldedRecentRegions_.insert(other.foldedRecentRegions_.begin(),
+                                  other.foldedRecentRegions_.end());
   return out;
 }
 
@@ -790,6 +803,9 @@ OctagonState OctagonState::narrowWithThresholds(
   out.zeroInitRegions_ = zeroInitRegions_;
   out.zeroInitRegions_.insert(other.zeroInitRegions_.begin(),
                               other.zeroInitRegions_.end());
+  out.foldedRecentRegions_ = foldedRecentRegions_;
+  out.foldedRecentRegions_.insert(other.foldedRecentRegions_.begin(),
+                                  other.foldedRecentRegions_.end());
   return out;
 }
 
@@ -951,6 +967,9 @@ OctagonState OctagonState::narrowDescending(const OctagonState &other) const {
   out.zeroInitRegions_ = zeroInitRegions_;
   out.zeroInitRegions_.insert(other.zeroInitRegions_.begin(),
                               other.zeroInitRegions_.end());
+  out.foldedRecentRegions_ = foldedRecentRegions_;
+  out.foldedRecentRegions_.insert(other.foldedRecentRegions_.begin(),
+                                  other.foldedRecentRegions_.end());
   return out;
 }
 
@@ -1078,6 +1097,10 @@ bool OctagonState::isContainedIn(const OctagonState &b) const {
   }
   for (uint32_t z : b.zeroInitRegions_) {
     if (zeroInitRegions_.count(z) == 0)
+      return false;
+  }
+  for (uint32_t f : foldedRecentRegions_) {
+    if (b.foldedRecentRegions_.count(f) == 0)
       return false;
   }
   return true;

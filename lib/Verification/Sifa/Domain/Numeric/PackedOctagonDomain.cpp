@@ -708,6 +708,7 @@ void PackedOctagonState::canonicalizeBottom() {
   pointers_ = PointerMap();
   pointerRegionMemory_.clear();
   zeroInitRegions_.clear();
+  foldedRecentRegions_.clear();
 }
 
 bool PackedOctagonState::hasAnyNegativeSelfLoop() const {
@@ -779,7 +780,8 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
       a.pointers().sameRoot(b.pointers()) &&
       a.regionMemory() == b.regionMemory() &&
       a.pointerRegionMemory() == b.pointerRegionMemory() &&
-      a.zeroInitRegions() == b.zeroInitRegions()) {
+      a.zeroInitRegions() == b.zeroInitRegions() &&
+      a.foldedRecentRegions() == b.foldedRecentRegions()) {
     return a;
   }
 
@@ -1013,6 +1015,9 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
     if (b.zeroInitRegions().count(z) != 0)
       out.zeroInitRegions().insert(z);
   }
+  out.foldedRecentRegions() = a.foldedRecentRegions();
+  out.foldedRecentRegions().insert(b.foldedRecentRegions().begin(),
+                                   b.foldedRecentRegions().end());
   return out;
 }
 
@@ -1030,7 +1035,8 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
       a.pointers().sameRoot(b.pointers()) &&
       a.regionMemory() == b.regionMemory() &&
       a.pointerRegionMemory() == b.pointerRegionMemory() &&
-      a.zeroInitRegions() == b.zeroInitRegions()) {
+      a.zeroInitRegions() == b.zeroInitRegions() &&
+      a.foldedRecentRegions() == b.foldedRecentRegions()) {
     return a;
   }
 
@@ -1350,6 +1356,9 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
   out.zeroInitRegions() = a.zeroInitRegions();
   out.zeroInitRegions().insert(b.zeroInitRegions().begin(),
                                b.zeroInitRegions().end());
+  out.foldedRecentRegions() = a.foldedRecentRegions();
+  out.foldedRecentRegions().insert(b.foldedRecentRegions().begin(),
+                                   b.foldedRecentRegions().end());
   return out;
 }
 
@@ -1407,7 +1416,8 @@ bool PackedOctagonState::isContainedIn(const PackedOctagonState &b) const {
   if (packs_.sameStructure(b.packs_) && pointers_.sameRoot(b.pointers_) &&
       regionMemory_ == b.regionMemory_ &&
       pointerRegionMemory_ == b.pointerRegionMemory_ &&
-      zeroInitRegions_ == b.zeroInitRegions_) {
+      zeroInitRegions_ == b.zeroInitRegions_ &&
+      foldedRecentRegions_ == b.foldedRecentRegions_) {
     return true;
   }
 
@@ -1528,6 +1538,10 @@ bool PackedOctagonState::isContainedIn(const PackedOctagonState &b) const {
     if (zeroInitRegions_.count(z) == 0)
       return false;
   }
+  for (uint32_t f : foldedRecentRegions_) {
+    if (b.foldedRecentRegions_.count(f) == 0)
+      return false;
+  }
   return true;
 }
 
@@ -1541,7 +1555,8 @@ bool PackedOctagonState::operator==(const PackedOctagonState &o) const {
   if (packs_.sameStructure(o.packs_) && pointers_.sameRoot(o.pointers_) &&
       regionMemory_ == o.regionMemory_ &&
       pointerRegionMemory_ == o.pointerRegionMemory_ &&
-      zeroInitRegions_ == o.zeroInitRegions_) {
+      zeroInitRegions_ == o.zeroInitRegions_ &&
+      foldedRecentRegions_ == o.foldedRecentRegions_) {
     return true;
   }
   return isContainedIn(o) && o.isContainedIn(*this);
@@ -1587,6 +1602,7 @@ struct WorkingPackedOctagon {
   PackedOctagonState::PointerRegionMap pointerRegionMemory;
   PackedOctagonState::PointerMap pointers;
   std::set<uint32_t> zeroInitRegions;
+  std::set<uint32_t> foldedRecentRegions;
 
   explicit WorkingPackedOctagon(
       const PackedOctagonState &s,
@@ -1600,7 +1616,9 @@ struct WorkingPackedOctagon {
                                      : s.pointerRegionMemory()),
         pointers(isBottom ? PackedOctagonState::PointerMap() : s.pointers()),
         zeroInitRegions(isBottom ? std::set<uint32_t>{}
-                                 : s.zeroInitRegions()) {}
+                                 : s.zeroInitRegions()),
+        foldedRecentRegions(isBottom ? std::set<uint32_t>{}
+                                     : s.foldedRecentRegions()) {}
 
   const OctagonPack *getConstPack(PackId id) const {
     auto it = dirtyPacks.find(id);
@@ -2156,9 +2174,13 @@ struct WorkingPackedOctagon {
   void foldRecencyRegion(uint32_t summaryId, uint32_t recentId) {
     if (summaryId == 0 || recentId == 0 || summaryId == recentId)
       return;
+    const bool recentWasZeroInit = zeroInitRegions.count(recentId) != 0;
     regionMemory.foldRecentToSummary(recentId, summaryId);
     pointerRegionMemory.foldRecentToSummary(recentId, summaryId);
+    if (!recentWasZeroInit)
+      zeroInitRegions.erase(summaryId);
     zeroInitRegions.erase(recentId);
+    foldedRecentRegions.insert(recentId);
     PackedOctagonState::PointerMap nextPtrs;
     pointers.forEach([&](const llvm::Value *k, const PointerAbstractValue &v) {
       PointerAbstractValue copy = v;
@@ -2208,6 +2230,7 @@ struct WorkingPackedOctagon {
     out.pointerRegionMemory() = std::move(pointerRegionMemory);
     out.pointers() = std::move(pointers);
     out.zeroInitRegions() = std::move(zeroInitRegions);
+    out.foldedRecentRegions() = std::move(foldedRecentRegions);
     return out;
   }
 };
@@ -2447,10 +2470,19 @@ void refineForPredicateInto(WorkingPackedOctagon &w, const llvm::ICmpInst &cmp,
       if (baseL && baseR && *baseL == *baseR) {
         const Interval off = pL.offset.intersect(pR.offset);
         const Interval sz = pL.allocBytes.intersect(pR.allocBytes);
+        const bool bothMayBeNull = pL.mayBeNull && pR.mayBeNull;
         if (off.isBottom() || sz.isBottom()) {
+          if (bothMayBeNull) {
+            w.setPointer(lhsValue, PointerAbstractValue::nullPtr());
+            w.tightenInterval(lhsValue, Interval::point(0));
+            w.setPointer(rhsValue, PointerAbstractValue::nullPtr());
+            w.tightenInterval(rhsValue, Interval::point(0));
+            return;
+          }
           w.isBottom = true;
           return;
         }
+        pL.mayBeNull = pR.mayBeNull = bothMayBeNull;
         pL.offset = pR.offset = off;
         pL.allocBytes = pR.allocBytes = sz;
         w.setPointer(lhsValue, pL);
@@ -2458,6 +2490,10 @@ void refineForPredicateInto(WorkingPackedOctagon &w, const llvm::ICmpInst &cmp,
       }
       return;
     }
+    auto isSingleLiveBase = [&](uint32_t rid) {
+      return !oracle || !oracle->getRegionMeta(rid) ||
+             oracle->isSingleLiveObjectRegion(rid);
+    };
     if (predicate == llvm::CmpInst::ICMP_NE) {
       if (lIsNull && rIsNull) {
         w.isBottom = true;
@@ -2472,7 +2508,8 @@ void refineForPredicateInto(WorkingPackedOctagon &w, const llvm::ICmpInst &cmp,
       } else {
         auto baseL = pL.singleKnownRegionId();
         auto baseR = pR.singleKnownRegionId();
-        if (baseL && baseR && *baseL == *baseR && pL.offset.isPoint() &&
+        if (baseL && baseR && *baseL == *baseR && isSingleLiveBase(*baseL) &&
+            !pL.mayBeNull && !pR.mayBeNull && pL.offset.isPoint() &&
             pR.offset.isPoint() && *pL.offset.lo == *pR.offset.lo) {
           w.isBottom = true;
         }
@@ -2482,8 +2519,9 @@ void refineForPredicateInto(WorkingPackedOctagon &w, const llvm::ICmpInst &cmp,
     if (llvm::CmpInst::isUnsigned(predicate)) {
       auto baseL = pL.singleKnownRegionId();
       auto baseR = pR.singleKnownRegionId();
-      if (baseL && baseR && *baseL == *baseR && pL.offset.lo &&
-          *pL.offset.lo >= 0 && pR.offset.lo && *pR.offset.lo >= 0) {
+      if (baseL && baseR && *baseL == *baseR && isSingleLiveBase(*baseL) &&
+          !pL.mayBeNull && !pR.mayBeNull && pL.offset.lo && *pL.offset.lo >= 0 &&
+          pR.offset.lo && *pR.offset.lo >= 0) {
         if (predicate == llvm::CmpInst::ICMP_ULT) {
           if (pR.offset.hi && *pR.offset.hi <= *pL.offset.lo) {
             w.isBottom = true;
@@ -4993,6 +5031,37 @@ mergeReturnState(const Transition &t, const PackedOctagonState &callerState,
     out.zeroInitRegions.erase(regionId);
     if (callerState.zeroInitRegions().count(regionId))
       out.zeroInitRegions.insert(regionId);
+  }
+  const auto &calleeFolded = calleeSummary.foldedRecentRegions();
+  if (!calleeFolded.empty()) {
+    out.foldedRecentRegions.insert(calleeFolded.begin(), calleeFolded.end());
+    if (oracle) {
+      std::vector<std::pair<uint32_t, uint32_t>> foldPairs;
+      foldPairs.reserve(calleeFolded.size());
+      for (uint32_t recentId : calleeFolded) {
+        if (const RegionMeta *rm = oracle->getRegionMeta(recentId)) {
+          if (rm->isRecentInstance && rm->pairedSummaryRegionId != 0)
+            foldPairs.emplace_back(recentId, rm->pairedSummaryRegionId);
+        }
+      }
+      if (!foldPairs.empty()) {
+        PackedOctagonState::PointerMap nextPtrs;
+        out.pointers.forEach(
+            [&](const llvm::Value *k, const PointerAbstractValue &v) {
+              PointerAbstractValue copy = v;
+              for (const auto &fp : foldPairs)
+                copy.includeRegionId(fp.first, fp.second);
+              if (!copy.isTop())
+                nextPtrs = nextPtrs.set(k, std::move(copy));
+            });
+        out.pointers = std::move(nextPtrs);
+        out.pointerRegionMemory.transformValues(
+            [&](PointerAbstractValue &pv) {
+              for (const auto &fp : foldPairs)
+                pv.includeRegionId(fp.first, fp.second);
+            });
+      }
+    }
   }
 
   if (t.call && !t.call->getType()->isVoidTy() && callee) {

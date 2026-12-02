@@ -174,6 +174,10 @@ public:
   }
   std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
   const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
+  std::set<uint32_t> &foldedRecentRegions() { return foldedRecentRegions_; }
+  const std::set<uint32_t> &foldedRecentRegions() const {
+    return foldedRecentRegions_;
+  }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -253,6 +257,7 @@ private:
   std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
   PointerRegionMap pointerRegionMemory_;
   std::set<uint32_t> zeroInitRegions_;
+  std::set<uint32_t> foldedRecentRegions_;
   /// Lazily computed strong closure cache. Mutable so hasNegativeSelfLoop() is
   /// const.
   mutable std::optional<OctagonMatrix> closureCache_;

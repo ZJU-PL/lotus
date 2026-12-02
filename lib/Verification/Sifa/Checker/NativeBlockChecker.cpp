@@ -507,18 +507,19 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
         }
       }
       if (wantUaf || wantUninit || wantAlign) {
-        const bool memorySite = llvm::isa<llvm::LoadInst>(&I) ||
-                                llvm::isa<llvm::StoreInst>(&I) ||
-                                llvm::isa<llvm::AtomicRMWInst>(&I) ||
-                                llvm::isa<llvm::AtomicCmpXchgInst>(&I) ||
-                                llvm::isa<llvm::AllocaInst>(&I) ||
-                                llvm::isa<llvm::AnyMemIntrinsic>(&I);
-        if (memorySite) {
+        const bool readSite = llvm::isa<llvm::LoadInst>(&I) ||
+                              llvm::isa<llvm::AtomicRMWInst>(&I) ||
+                              llvm::isa<llvm::AtomicCmpXchgInst>(&I) ||
+                              llvm::isa<llvm::MemTransferInst>(&I);
+        const bool writeSite = llvm::isa<llvm::StoreInst>(&I) ||
+                               llvm::isa<llvm::MemSetInst>(&I);
+        const bool uafSite = readSite || writeSite;
+        if (uafSite) {
           if (wantUaf)
             report.addFinding({PropertyKind::UseAfterFree,
                                PropertyVerdict::Unreachable, &F, bb, &I,
                                "memory access"});
-          if (wantUninit)
+          if (wantUninit && readSite)
             report.addFinding({PropertyKind::UninitializedRead,
                                PropertyVerdict::Unreachable, &F, bb, &I,
                                "memory access"});

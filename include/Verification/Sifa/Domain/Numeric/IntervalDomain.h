@@ -64,6 +64,7 @@ public:
       pointers_.clear();
       pointerRegionMemory_.clear();
       zeroInitRegions_.clear();
+      foldedRecentRegions_.clear();
     }
   }
 
@@ -180,6 +181,13 @@ public:
   const std::set<uint32_t> &zeroInitRegions() const {
     return zeroInitRegions_.read();
   }
+  std::set<uint32_t> &foldedRecentRegions() {
+    return foldedRecentRegions_.write();
+  }
+  const std::set<uint32_t> &foldedRecentRegions() const {
+    return foldedRecentRegions_.read();
+  }
+  void clearFoldedRecentRegions() { foldedRecentRegions_.clear(); }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
@@ -200,7 +208,8 @@ public:
     return intervals_ == o.intervals_ && memory_ == o.memory_ &&
            regionMemory_ == o.regionMemory_ && pointers_ == o.pointers_ &&
            pointerRegionMemory_ == o.pointerRegionMemory_ &&
-           zeroInitRegions_ == o.zeroInitRegions_;
+           zeroInitRegions_ == o.zeroInitRegions_ &&
+           foldedRecentRegions_ == o.foldedRecentRegions_;
   }
 
   /// Print the state to an output stream.
@@ -259,6 +268,7 @@ private:
   CowStorage<PointerMap> pointers_;
   CowStorage<PointerRegionMap> pointerRegionMemory_;
   CowStorage<std::set<uint32_t>> zeroInitRegions_;
+  CowStorage<std::set<uint32_t>> foldedRecentRegions_;
 };
 
 /// Interval domain implementing AbstractDomain<Transition, IntervalState>.
@@ -377,6 +387,12 @@ public:
           return false;
       }
     }
+    if (!a.foldedRecentRegions_.sameBacking(b.foldedRecentRegions_)) {
+      for (uint32_t f : a.foldedRecentRegions()) {
+        if (b.foldedRecentRegions().count(f) == 0)
+          return false;
+      }
+    }
     return true;
   }
 
@@ -390,7 +406,8 @@ public:
         a.regionMemory_.sameBacking(b.regionMemory_) &&
         a.pointers_.sameBacking(b.pointers_) &&
         a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_) &&
-        a.zeroInitRegions_.sameBacking(b.zeroInitRegions_))
+        a.zeroInitRegions_.sameBacking(b.zeroInitRegions_) &&
+        a.foldedRecentRegions_.sameBacking(b.foldedRecentRegions_))
       return a;
     State r(false);
     // Absent key denotes top ([-inf, +inf]); join with top stays top (omitted).
@@ -445,6 +462,17 @@ public:
           r.zeroInitRegions().insert(z);
       }
     }
+    if (a.foldedRecentRegions_.sameBacking(b.foldedRecentRegions_)) {
+      r.foldedRecentRegions_ = a.foldedRecentRegions_;
+    } else if (a.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = b.foldedRecentRegions_;
+    } else if (b.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = a.foldedRecentRegions_;
+    } else {
+      r.foldedRecentRegions_ = a.foldedRecentRegions_;
+      r.foldedRecentRegions().insert(b.foldedRecentRegions().begin(),
+                                     b.foldedRecentRegions().end());
+    }
     return r;
   }
 
@@ -458,7 +486,8 @@ public:
         previous.regionMemory_.sameBacking(next.regionMemory_) &&
         previous.pointers_.sameBacking(next.pointers_) &&
         previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_) &&
-        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_))
+        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_) &&
+        previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_))
       return previous;
     State r(false);
     if (previous.intervals_.sameBacking(next.intervals_)) {
@@ -518,6 +547,17 @@ public:
           r.zeroInitRegions().insert(z);
       }
     }
+    if (previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_)) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else if (previous.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = next.foldedRecentRegions_;
+    } else if (next.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+      r.foldedRecentRegions().insert(next.foldedRecentRegions().begin(),
+                                     next.foldedRecentRegions().end());
+    }
     return r;
   }
 
@@ -535,7 +575,8 @@ public:
         previous.regionMemory_.sameBacking(next.regionMemory_) &&
         previous.pointers_.sameBacking(next.pointers_) &&
         previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_) &&
-        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_))
+        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_) &&
+        previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_))
       return previous;
     State r(false);
     if (previous.intervals_.sameBacking(next.intervals_)) {
@@ -597,6 +638,17 @@ public:
           r.zeroInitRegions().insert(z);
       }
     }
+    if (previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_)) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else if (previous.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = next.foldedRecentRegions_;
+    } else if (next.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+      r.foldedRecentRegions().insert(next.foldedRecentRegions().begin(),
+                                     next.foldedRecentRegions().end());
+    }
     return r;
   }
 
@@ -608,7 +660,8 @@ public:
         previous.regionMemory_.sameBacking(next.regionMemory_) &&
         previous.pointers_.sameBacking(next.pointers_) &&
         previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_) &&
-        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_))
+        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_) &&
+        previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_))
       return previous;
     State r(false);
     if (previous.intervals_.sameBacking(next.intervals_)) {
@@ -716,6 +769,17 @@ public:
       r.zeroInitRegions_ = previous.zeroInitRegions_;
       r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
                                  next.zeroInitRegions().end());
+    }
+    if (previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_)) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else if (previous.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = next.foldedRecentRegions_;
+    } else if (next.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+      r.foldedRecentRegions().insert(next.foldedRecentRegions().begin(),
+                                     next.foldedRecentRegions().end());
     }
     return r;
   }
