@@ -36,6 +36,7 @@ struct LoopFixpointOptions {
   unsigned maxAscendingIterations = 256;
   bool enableNarrowing = true;
   unsigned narrowingIterations = 2;
+  bool usePerLoopThresholds = false;
   std::vector<int64_t> thresholds;
 };
 

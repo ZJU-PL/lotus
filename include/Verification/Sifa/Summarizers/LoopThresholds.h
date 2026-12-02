@@ -24,6 +24,88 @@
 namespace lotus {
 namespace sifa {
 
+/// Collect sorted unique integer thresholds from \p blocks (e.g., a single WTO
+/// loop component) for scoped threshold widening/narrowing without polluting
+/// inner loops with unrelated module-wide constants.
+template <typename BlockRange>
+inline std::vector<int64_t>
+collectLoopThresholdsForBlocks(const BlockRange &blocks,
+                               const llvm::DataLayout *DL,
+                               std::size_t maxCount = 16) {
+  std::vector<int64_t> raw = {-1, 0, 1};
+  auto pushWithNeighbors = [&](int64_t c, bool addNeighbors) {
+    raw.push_back(c);
+    if (addNeighbors) {
+      if (c > std::numeric_limits<int64_t>::min())
+        raw.push_back(c - 1);
+      if (c < std::numeric_limits<int64_t>::max())
+        raw.push_back(c + 1);
+    }
+  };
+  auto pushConst = [&](const llvm::Value *v, bool addNeighbors) {
+    const auto *CI = llvm::dyn_cast_or_null<llvm::ConstantInt>(v);
+    if (!CI || CI->getBitWidth() > 64 || CI->getBitWidth() == 1)
+      return;
+    pushWithNeighbors(CI->getSExtValue(), addNeighbors);
+  };
+
+  for (const llvm::BasicBlock *BB : blocks) {
+    if (!BB)
+      continue;
+    for (const llvm::Instruction &I : *BB) {
+      if (const auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+        pushConst(Cmp->getOperand(0), /*addNeighbors=*/true);
+        pushConst(Cmp->getOperand(1), /*addNeighbors=*/true);
+      } else if (const auto *SW = llvm::dyn_cast<llvm::SwitchInst>(&I)) {
+        unsigned added = 0;
+        for (const auto &c : SW->cases()) {
+          pushConst(c.getCaseValue(), /*addNeighbors=*/false);
+          if (++added >= 8)
+            break;
+        }
+      } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+        if (const auto *AT =
+                llvm::dyn_cast<llvm::ArrayType>(GEP->getSourceElementType())) {
+          if (AT->getNumElements() <=
+              static_cast<uint64_t>(std::numeric_limits<int64_t>::max())) {
+            pushWithNeighbors(static_cast<int64_t>(AT->getNumElements()), true);
+          }
+        }
+      } else if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+        if (DL && AI->getAllocatedType() && AI->getAllocatedType()->isSized()) {
+          const auto ts = DL->getTypeAllocSize(AI->getAllocatedType());
+          if (!ts.isScalable() &&
+              ts.getFixedSize() <=
+                  static_cast<uint64_t>(std::numeric_limits<int64_t>::max()) &&
+              !AI->isArrayAllocation()) {
+            pushWithNeighbors(static_cast<int64_t>(ts.getFixedSize()), true);
+          }
+        }
+      }
+    }
+  }
+
+  std::sort(raw.begin(), raw.end());
+  raw.erase(std::unique(raw.begin(), raw.end()), raw.end());
+  if (raw.size() > maxCount && maxCount >= 2) {
+    std::vector<int64_t> kept;
+    kept.reserve(maxCount);
+    const auto zeroIt = std::lower_bound(raw.begin(), raw.end(), int64_t{0});
+    const std::size_t zeroPos = static_cast<std::size_t>(zeroIt - raw.begin());
+    const std::size_t negBudget = std::min<std::size_t>(zeroPos, maxCount / 4);
+    const std::size_t startIdx = zeroPos - negBudget;
+    const std::size_t endIdx = std::min(raw.size(), startIdx + maxCount - 2);
+    kept.push_back(raw.front());
+    for (std::size_t i = startIdx; i < endIdx; ++i)
+      kept.push_back(raw[i]);
+    kept.push_back(raw.back());
+    std::sort(kept.begin(), kept.end());
+    kept.erase(std::unique(kept.begin(), kept.end()), kept.end());
+    return kept;
+  }
+  return raw;
+}
+
 /// Collect sorted unique integer thresholds from \p F for threshold widening.
 inline std::vector<int64_t> collectLoopThresholds(const llvm::Function &F,
                                                   std::size_t maxCount = 64) {

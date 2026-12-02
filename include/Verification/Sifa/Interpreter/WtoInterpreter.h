@@ -34,6 +34,7 @@
 #include "Verification/Sifa/Storage/MapBasedStorage.h"
 #include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/Summarizers/ICallSummarizer.h"
+#include "Verification/Sifa/Summarizers/LoopThresholds.h"
 #include "Verification/Sifa/Summarizers/InterpretCallSummarizer.h"
 #include "Verification/Sifa/Worklist/PriorityWorklist.h"
 
@@ -430,11 +431,42 @@ private:
     if (auto hIt = extSeeds.find(elem.head); hIt != extSeeds.end())
       headExt = hIt->second;
 
-    const unsigned effectiveDelay =
+    bool hasNestedCycle = false;
+    for (const WtoElement &child : elem.body) {
+      if (child.isCycle) {
+        hasNestedCycle = true;
+        break;
+      }
+    }
+
+    unsigned effectiveDelay =
         domain_.prefersImmediateInterpolationWidening()
             ? 0
             : loopOptions_.widenDelay;
-    const bool useThresholds = !loopOptions_.thresholds.empty();
+    if (hasNestedCycle && effectiveDelay > 1)
+      effectiveDelay = 1;
+
+    const std::vector<int64_t> *activeThresholds = nullptr;
+    if (loopOptions_.usePerLoopThresholds) {
+      auto tIt = loopThresholdsCache_.find(elem.head);
+      if (tIt == loopThresholdsCache_.end()) {
+        const llvm::Module *M =
+            (elem.head && elem.head->getParent())
+                ? elem.head->getParent()->getParent()
+                : nullptr;
+        const llvm::DataLayout *DL = M ? &M->getDataLayout() : nullptr;
+        tIt = loopThresholdsCache_
+                  .emplace(elem.head,
+                           collectLoopThresholdsForBlocks(
+                               elem.members, DL, hasNestedCycle ? 8 : 16))
+                  .first;
+      }
+      if (!tIt->second.empty())
+        activeThresholds = &tIt->second;
+    } else if (!loopOptions_.thresholds.empty()) {
+      activeThresholds = &loopOptions_.thresholds;
+    }
+    const bool useThresholds = activeThresholds != nullptr;
 
     StateT pre = headExt;
     CycleSink stabilizedSink;
@@ -504,8 +536,7 @@ private:
       if (widenIter < effectiveDelay) {
         pre = domain_.join(pre, candidate);
       } else if (useThresholds) {
-        pre =
-            domain_.widenWithThresholds(pre, candidate, loopOptions_.thresholds);
+        pre = domain_.widenWithThresholds(pre, candidate, *activeThresholds);
       } else {
         pre = domain_.widen(pre, candidate);
       }
@@ -513,11 +544,13 @@ private:
     }
 
     // Descending narrowing phase (strictly gated before flushing exit edges).
+    const unsigned effectiveNarrowIters =
+        hasNestedCycle ? std::min(loopOptions_.narrowingIterations, 1u)
+                       : loopOptions_.narrowingIterations;
     if (loopOptions_.enableNarrowing && domain_.supportsNarrowing() &&
         widenIter > 0 && !(timer_ && !timer_())) {
       bool needFinalPassForNarrowed = false;
-      for (unsigned nIter = 0; nIter < loopOptions_.narrowingIterations;
-           ++nIter) {
+      for (unsigned nIter = 0; nIter < effectiveNarrowIters; ++nIter) {
         if (timer_ && !timer_())
           break;
         StateT nextHeadAcc = domain_.bottom();
@@ -525,9 +558,8 @@ private:
         runPass(pre, nextHeadAcc, narrowSink);
         StateT withEntry = domain_.join(headExt, nextHeadAcc);
         StateT narrowed =
-            !loopOptions_.thresholds.empty()
-                ? domain_.narrowWithThresholds(pre, withEntry,
-                                               loopOptions_.thresholds)
+            useThresholds
+                ? domain_.narrowWithThresholds(pre, withEntry, *activeThresholds)
                 : domain_.narrow(pre, withEntry);
         if (domain_.equal(narrowed, pre)) {
           stabilizedSink = std::move(narrowSink);
@@ -589,6 +621,8 @@ private:
   LoopFixpointOptions loopOptions_;
   std::function<bool()> timer_;
   mutable std::unordered_map<const llvm::Function *, BourdoncleWto> wtoCache_;
+  mutable std::unordered_map<const llvm::BasicBlock *, std::vector<int64_t>>
+      loopThresholdsCache_;
 };
 
 /// Interprocedural driver powered strictly by Bourdoncle WTO (no RegexDAGs).

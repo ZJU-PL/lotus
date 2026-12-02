@@ -686,24 +686,32 @@ NativeCheckContext prepareNativeCheckContext(
         propOpts->analyzeRecursiveFunctions;
   }
 
+  LoopFixpointOptions companionLoopOpts = ctx.loopOpts;
+  companionLoopOpts.widenDelay = 0;
+  companionLoopOpts.enableNarrowing = false;
+  companionLoopOpts.usePerLoopThresholds = false;
+  companionLoopOpts.thresholds.clear();
+
   if (!interprocedural) {
     const llvm::Function &F = *entryFunctions.front();
-    if (!propOpts || propOpts->useLoopThresholds)
+    if (!propOpts || propOpts->useLoopThresholds) {
+      ctx.loopOpts.usePerLoopThresholds = true;
       ctx.loopOpts.thresholds = collectPropertyThresholds(F);
+    }
 
     if (wantLifetimeCompanion) {
       LifetimeState lifeInit = LifetimeState::top();
       LifetimeDomain::seedGlobals(lifeInit, M, oracle);
       ctx.impl->lifeComp = runCompanionDomainAnalysis<LifetimeDomain>(
           M, ctx.lois, /*interprocedural=*/false, {}, &F, lifeInit, ctx.engine,
-          ctx.loopOpts, ctx.callOpts, oracle);
+          companionLoopOpts, ctx.callOpts, oracle);
     }
     if (wantUninitCompanion) {
       UninitializedState uninitInit = UninitializedState::top();
       UninitializedDomain::seedGlobalInitializers(uninitInit, M, oracle);
       ctx.impl->uninitComp = runCompanionDomainAnalysis<UninitializedDomain>(
           M, ctx.lois, /*interprocedural=*/false, {}, &F, uninitInit,
-          ctx.engine, ctx.loopOpts, ctx.callOpts, oracle);
+          ctx.engine, companionLoopOpts, ctx.callOpts, oracle);
     }
     return ctx;
   }
@@ -712,17 +720,21 @@ NativeCheckContext prepareNativeCheckContext(
   for (const llvm::Function *indFn : reachableFns.indirectEntries)
     ctx.icfgEntries.push_back(indFn);
   if (!propOpts || propOpts->useLoopThresholds) {
+    ctx.loopOpts.usePerLoopThresholds = true;
+    // Keep a compact fallback threshold set for the Regex engine; WTO collects
+    // exact per-loop thresholds on demand to avoid O(T^d) blowup in nested
+    // loops across unrelated callees.
     std::vector<int64_t> modThresholds;
     for (const llvm::Function *tf : targetFuncs) {
       if (!tf || tf->isDeclaration() || tf->empty())
         continue;
-      auto ft = collectPropertyThresholds(*tf, 32);
+      auto ft = collectPropertyThresholds(*tf, 16);
       modThresholds.insert(modThresholds.end(), ft.begin(), ft.end());
-      if (modThresholds.size() > 256)
+      if (modThresholds.size() > 128)
         break;
     }
     ctx.loopOpts.thresholds =
-        trimThresholdsCentered(std::move(modThresholds), 64);
+        trimThresholdsCentered(std::move(modThresholds), 16);
   }
 
   if (wantLifetimeCompanion) {
@@ -730,14 +742,14 @@ NativeCheckContext prepareNativeCheckContext(
     LifetimeDomain::seedGlobals(lifeInit, M, oracle);
     ctx.impl->lifeComp = runCompanionDomainAnalysis<LifetimeDomain>(
         M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, nullptr,
-        lifeInit, ctx.engine, ctx.loopOpts, ctx.callOpts, oracle);
+        lifeInit, ctx.engine, companionLoopOpts, ctx.callOpts, oracle);
   }
   if (wantUninitCompanion) {
     UninitializedState uninitInit = UninitializedState::top();
     UninitializedDomain::seedGlobalInitializers(uninitInit, M, oracle);
     ctx.impl->uninitComp = runCompanionDomainAnalysis<UninitializedDomain>(
         M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, nullptr,
-        uninitInit, ctx.engine, ctx.loopOpts, ctx.callOpts, oracle);
+        uninitInit, ctx.engine, companionLoopOpts, ctx.callOpts, oracle);
   }
   return ctx;
 }
