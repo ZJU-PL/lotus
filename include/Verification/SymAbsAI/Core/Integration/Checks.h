@@ -66,6 +66,11 @@ enum class PropertyVerdict {
   Unreachable,
 };
 
+struct PropertyContextVerdict {
+  PropertyVerdict verdict = PropertyVerdict::Warning;
+  std::vector<std::string> callStack;
+};
+
 struct PropertyCheckFinding {
   PropertyKind kind = PropertyKind::Assertion;
   PropertyVerdict verdict = PropertyVerdict::Warning;
@@ -80,6 +85,9 @@ struct PropertyCheckFinding {
   unsigned sourceLine = 0;
   unsigned sourceColumn = 0;
   std::vector<std::string> callStack;
+  // Optional demand-driven context diagnosis verdicts (outer -> inner call stack).
+  std::vector<PropertyContextVerdict> contextVerdicts;
+  bool contextDiagnosisTruncated = false;
 };
 
 struct PropertyKindCounts {

@@ -229,6 +229,12 @@ static cl::opt<bool> AnalyzeRecursiveOpt(
     cl::desc("Compute precise recursive call summaries (default: off, CLAM-style)"),
     cl::init(false));
 
+static cl::opt<bool> ContextDiagnosisOpt(
+    "context-diagnosis",
+    cl::desc("Run demand-driven calling-context diagnosis on interprocedural "
+             "warning/error sites (default: off)"),
+    cl::init(false));
+
 static bool isAliasAnalysisOff(StringRef variant) {
   StringRef v = variant.trim();
   return v.equals_insensitive("off") || v.equals_insensitive("none") ||
@@ -718,6 +724,7 @@ int main(int argc, char **argv) {
       propOpts.useLoopThresholds = !NoThresholdsOpt.getValue();
       propOpts.enableBackwardRefinement = BackwardRefinementOpt.getValue();
       propOpts.backwardRefinementDepth = BackwardRefinementDepthOpt.getValue();
+      propOpts.enableContextDiagnosis = ContextDiagnosisOpt.getValue();
       if (MaxCallCacheOpt.getNumOccurrences() > 0)
         propOpts.maxCallCacheEntries =
             std::max<unsigned>(1u, MaxCallCacheOpt.getValue());

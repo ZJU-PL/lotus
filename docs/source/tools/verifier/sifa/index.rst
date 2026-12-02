@@ -46,6 +46,8 @@ Important options
   ``--interprocedural-recursive`` to compute recursive summaries.
 - ``--max-call-cache=<N>`` bounds the number of cached functional summaries
   per callee (unbounded by default, auto-bounded on large modules).
+- ``--context-diagnosis`` enables demand-driven post-analysis calling-context
+  diagnosis on interprocedural warning and error sites.
 - ``--check=<spec>`` runs property checks such as ``assert``, ``null``,
   ``bof``, ``uaf``, ``memsafety``, or ``all``. ``--error-locations`` checks
   module-wide error sites when interprocedural mode is enabled.

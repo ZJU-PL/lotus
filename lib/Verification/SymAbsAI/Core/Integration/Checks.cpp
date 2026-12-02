@@ -754,6 +754,32 @@ void PropertyCheckReport::print(llvm::raw_ostream &out,
       }
       out << "]";
     }
+    if (!f.contextVerdicts.empty()) {
+      out << " [contexts: ";
+      bool allSafeOrUnreach = true;
+      for (std::size_t i = 0; i < f.contextVerdicts.size(); ++i) {
+        if (i)
+          out << ", ";
+        const auto &cv = f.contextVerdicts[i];
+        if (cv.verdict != PropertyVerdict::Safe &&
+            cv.verdict != PropertyVerdict::Unreachable) {
+          allSafeOrUnreach = false;
+        }
+        out << propertyVerdictName(cv.verdict) << "@(";
+        for (std::size_t j = 0; j < cv.callStack.size(); ++j) {
+          if (j)
+            out << " -> ";
+          out << cv.callStack[j];
+        }
+        out << ")";
+      }
+      if (!f.contextDiagnosisTruncated && f.contextVerdicts.size() > 1 &&
+          allSafeOrUnreach)
+        out << "; all contexts safe separately";
+      else if (f.contextDiagnosisTruncated)
+        out << "; truncated";
+      out << "]";
+    }
     if (!f.detail.empty())
       out << " (" << f.detail << ")";
     out << "\n";

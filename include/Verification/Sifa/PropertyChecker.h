@@ -80,6 +80,10 @@ struct SifaPropertyOptions {
   bool useLoopThresholds = true;
   bool enableBackwardRefinement = false;
   unsigned backwardRefinementDepth = 4;
+  bool enableContextDiagnosis = false;
+  unsigned contextDiagnosisDepth = 2;
+  unsigned contextDiagnosisMaxContexts = 8;
+  unsigned contextDiagnosisMaxBlocks = 64;
   std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
   /// Precise recursive summaries are opt-in, matching CLAM's default.
   bool analyzeRecursiveFunctions = false;

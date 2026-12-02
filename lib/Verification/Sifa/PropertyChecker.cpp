@@ -616,6 +616,13 @@ NativeCheckContext prepareNativeCheckContext(
       propOpts && propOpts->enableBackwardRefinement;
   ctx.backwardRefinementDepth =
       propOpts ? propOpts->backwardRefinementDepth : 4;
+  ctx.enableContextDiagnosis =
+      interprocedural && propOpts && propOpts->enableContextDiagnosis;
+  ctx.contextDiagnosisDepth = propOpts ? propOpts->contextDiagnosisDepth : 2;
+  ctx.contextDiagnosisMaxContexts =
+      propOpts ? propOpts->contextDiagnosisMaxContexts : 8;
+  ctx.contextDiagnosisMaxBlocks =
+      propOpts ? propOpts->contextDiagnosisMaxBlocks : 64;
 
   // When backward warning refinement is enabled, also collect forward entry
   // states for CFG predecessor blocks up to `backwardRefinementDepth` hops
@@ -624,6 +631,44 @@ NativeCheckContext prepareNativeCheckContext(
   ctx.interpretLois = ctx.lois;
   for (const auto &loi : ctx.lois)
     ctx.analyzedBlockSet.insert(loi.second);
+  if (ctx.enableContextDiagnosis) {
+    if (filterFunction && reachableFns.all.empty()) {
+      reachableFns = gatherReachableDefinedFunctions(M, entryFunctions, oracle);
+    }
+    ctx.targetFunctions =
+        filterFunction ? reachableFns.all : targetFuncs;
+    std::unordered_set<const llvm::BasicBlock *> seenInterpretBlocks;
+    seenInterpretBlocks.reserve(ctx.interpretLois.size() * 2 + 16);
+    for (const auto &loi : ctx.interpretLois) {
+      if (loi.second)
+        seenInterpretBlocks.insert(loi.second);
+    }
+    for (const llvm::Function *caller : ctx.targetFunctions) {
+      if (!caller || caller->isDeclaration() || caller->empty())
+        continue;
+      for (const llvm::BasicBlock &BB : *caller) {
+        if (seenInterpretBlocks.count(&BB))
+          continue;
+        bool hasDirectDefinedCall = false;
+        for (const llvm::Instruction &I : BB) {
+          const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+          if (!CB || llvm::isa<llvm::InvokeInst>(CB))
+            continue;
+          const llvm::Function *callee = CB->getCalledFunction();
+          if (callee && !callee->isDeclaration() && !callee->empty() &&
+              callee->size() <= ctx.contextDiagnosisMaxBlocks) {
+            hasDirectDefinedCall = true;
+            break;
+          }
+        }
+        if (hasDirectDefinedCall) {
+          seenInterpretBlocks.insert(&BB);
+          ctx.interpretLois.emplace_back(
+              caller, const_cast<llvm::BasicBlock *>(&BB));
+        }
+      }
+    }
+  }
   if (ctx.enableBackwardRefinement && ctx.backwardRefinementDepth > 0) {
     struct PredQueueItem {
       const llvm::Function *fn;

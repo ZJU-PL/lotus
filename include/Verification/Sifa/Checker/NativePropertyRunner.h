@@ -155,8 +155,13 @@ struct NativeCheckContext {
   std::vector<CallGraph::LOI> interpretLois;
   std::unordered_set<const llvm::BasicBlock *> analyzedBlockSet;
   std::vector<const llvm::Function *> icfgEntries;
+  std::vector<const llvm::Function *> targetFunctions;
   bool enableBackwardRefinement = false;
   unsigned backwardRefinementDepth = 4;
+  bool enableContextDiagnosis = false;
+  unsigned contextDiagnosisDepth = 2;
+  unsigned contextDiagnosisMaxContexts = 8;
+  unsigned contextDiagnosisMaxBlocks = 64;
   SifaEngineKind engine = SifaEngineKind::Regex;
   LoopFixpointOptions loopOpts;
   CallSummarizerOptions callOpts;
@@ -732,6 +737,16 @@ private:
   unsigned backwardRefinementDepth_;
 };
 
+} // namespace detail
+} // namespace sifa
+} // namespace lotus
+
+#include "Verification/Sifa/Checker/ContextDiagnosis.h"
+
+namespace lotus {
+namespace sifa {
+namespace detail {
+
 template <typename BaseDomainT>
 PropertyCheckReport runNativePropertyChecks(
     const llvm::Module &M,
@@ -790,6 +805,10 @@ PropertyCheckReport runNativePropertyChecks(
                                  const_cast<llvm::BasicBlock *>(loi.second),
                                  stepper, properties, interprocedural, report,
                                  ctx, oracle);
+        }
+        if (interprocedural && ctx.enableContextDiagnosis) {
+          diagnoseWarningContexts(M, baseDom, nzDom, compoundDomain, ctx,
+                                  properties, oracle, callSum, stMap, report);
         }
       };
 

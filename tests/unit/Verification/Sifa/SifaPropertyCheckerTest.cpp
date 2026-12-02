@@ -3263,4 +3263,102 @@ TEST(SifaPropertyChecker, SparrowAAOracleModRefCallTargetsAndSafety) {
   }
 }
 
+TEST(SifaPropertyChecker,
+     DemandDrivenContextDiagnosisSeparatesSafeAndSuspectCallers) {
+  const char *ir = R"IR(
+    define i32 @div_helper(i32 %d) {
+    entry:
+      %q = sdiv i32 100, %d
+      ret i32 %q
+    }
+
+    define i32 @leaf_nonnull_div(i32 %x, i32 %y) {
+    entry:
+      %d = sub i32 %x, %y
+      %q = sdiv i32 100, %d
+      ret i32 %q
+    }
+
+    define i32 @relay_div(i32 %x, i32 %y) {
+    entry:
+      %r = call i32 @leaf_nonnull_div(i32 %x, i32 %y)
+      ret i32 %r
+    }
+
+    define i32 @main(i32 %u) {
+    entry:
+      ; Mixed contexts for div_helper: #1 is Safe (2), #2 is suspect Warning/Error (0 or %u).
+      %a = call i32 @div_helper(i32 2)
+      %b = call i32 @div_helper(i32 %u)
+      ; Merge-induced false positive for leaf_nonnull_div via 2-hop relay_div:
+      ; (1, 10) -> d=-9, (10, 1) -> d=+9; merged [1,10]-[1,10] = [-9, 9] (Warning),
+      ; yet each 2-hop calling context individually proves d != 0 (Safe)!
+      %c = call i32 @relay_div(i32 1, i32 10)
+      %d = call i32 @relay_div(i32 10, i32 1)
+      %s1 = add i32 %a, %b
+      %s2 = add i32 %c, %d
+      %s = add i32 %s1, %s2
+      ret i32 %s
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "ContextDiagnosis");
+  Function *mainFn = getFunctionChecked(*M, "main");
+  Function *divHelperFn = getFunctionChecked(*M, "div_helper");
+  Function *leafFn = getFunctionChecked(*M, "leaf_nonnull_div");
+
+  for (SifaEngineKind eng : {SifaEngineKind::Wto, SifaEngineKind::Regex}) {
+    // Default (enableContextDiagnosis = false): no contextVerdicts attached.
+    SifaPropertyOptions offOpt;
+    offOpt.interprocedural = true;
+    offOpt.engine = eng;
+    offOpt.abstractDomain = "Interval";
+    offOpt.enableContextDiagnosis = false;
+    PropertyCheckReport offRep = analyzeInterproceduralProperties(
+        *M, ArrayRef<const Function *>{mainFn}, {PropertyKind::DivisionByZero},
+        offOpt);
+    EXPECT_EQ(offRep.byProperty.at(PropertyKind::DivisionByZero).warning, 2u);
+    for (const auto &f : offRep.findings) {
+      EXPECT_TRUE(f.contextVerdicts.empty());
+    }
+
+    // Enabled (enableContextDiagnosis = true): counts stay identical, and
+    // each warning finding carries per-caller verdicts and call stacks.
+    SifaPropertyOptions onOpt = offOpt;
+    onOpt.enableContextDiagnosis = true;
+    PropertyCheckReport onRep = analyzeInterproceduralProperties(
+        *M, ArrayRef<const Function *>{mainFn}, {PropertyKind::DivisionByZero},
+        onOpt);
+    EXPECT_EQ(onRep.byProperty.at(PropertyKind::DivisionByZero).warning, 2u);
+
+    const PropertyCheckFinding *divFinding = nullptr;
+    const PropertyCheckFinding *leafFinding = nullptr;
+    for (const auto &f : onRep.findings) {
+      if (f.kind != PropertyKind::DivisionByZero)
+        continue;
+      if (f.function == divHelperFn)
+        divFinding = &f;
+      if (f.function == leafFn)
+        leafFinding = &f;
+    }
+    ASSERT_NE(divFinding, nullptr);
+    ASSERT_NE(leafFinding, nullptr);
+
+    ASSERT_EQ(divFinding->contextVerdicts.size(), 2u);
+    EXPECT_EQ(divFinding->contextVerdicts[0].verdict, PropertyVerdict::Safe);
+    EXPECT_NE(divFinding->contextVerdicts[1].verdict, PropertyVerdict::Safe);
+    ASSERT_EQ(divFinding->contextVerdicts[0].callStack.size(), 1u);
+    ASSERT_EQ(divFinding->contextVerdicts[1].callStack.size(), 1u);
+    EXPECT_NE(divFinding->contextVerdicts[0].callStack[0],
+              divFinding->contextVerdicts[1].callStack[0]);
+
+    ASSERT_EQ(leafFinding->contextVerdicts.size(), 2u);
+    EXPECT_EQ(leafFinding->contextVerdicts[0].verdict, PropertyVerdict::Safe);
+    EXPECT_EQ(leafFinding->contextVerdicts[1].verdict, PropertyVerdict::Safe);
+    ASSERT_EQ(leafFinding->contextVerdicts[0].callStack.size(), 2u);
+    ASSERT_EQ(leafFinding->contextVerdicts[1].callStack.size(), 2u);
+  }
+}
+
 } // namespace
