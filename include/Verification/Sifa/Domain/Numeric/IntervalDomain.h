@@ -44,6 +44,13 @@ namespace sifa {
 /// memory (region -> Interval for Load/Store) + first-class pointer tracking.
 class IntervalState {
 public:
+  using Map = std::unordered_map<const llvm::Value *, Interval>;
+  using PointerMap =
+      std::unordered_map<const llvm::Value *, PointerAbstractValue>;
+  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
+  using PointerRegionMap =
+      RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
+
   IntervalState() = default;
   explicit IntervalState(bool isBot) : isBottom_(isBot) {}
 
@@ -61,8 +68,9 @@ public:
   }
 
   std::optional<Interval> get(const llvm::Value *v) const {
-    auto it = intervals_.find(v);
-    if (it == intervals_.end())
+    const auto &m = intervals_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -73,19 +81,30 @@ public:
       setBottom(true);
       return;
     }
-    if (i.isTop())
-      intervals_.erase(v);
-    else
-      intervals_[v] = std::move(i);
+    if (i.isTop()) {
+      const auto &m = intervals_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        intervals_.clear();
+        return;
+      }
+      intervals_.write().erase(v);
+    } else {
+      const auto &m = intervals_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == i)
+        return;
+      intervals_.write()[v] = std::move(i);
+    }
   }
-  const std::unordered_map<const llvm::Value *, Interval> &intervals() const {
-    return intervals_;
-  }
+  const Map &intervals() const { return intervals_.read(); }
 
   /// Region memory (allocas, globals). Used when alias analysis is set.
   std::optional<Interval> getMemory(const llvm::Value *region) const {
-    auto it = memory_.find(region);
-    if (it == memory_.end())
+    const auto &m = memory_.read();
+    auto it = m.find(region);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -96,28 +115,38 @@ public:
       setBottom(true);
       return;
     }
-    if (i.isTop())
-      memory_.erase(region);
-    else
-      memory_[region] = std::move(i);
+    if (i.isTop()) {
+      const auto &m = memory_.read();
+      if (m.find(region) == m.end())
+        return;
+      if (m.size() == 1) {
+        memory_.clear();
+        return;
+      }
+      memory_.write().erase(region);
+    } else {
+      const auto &m = memory_.read();
+      auto it = m.find(region);
+      if (it != m.end() && it->second == i)
+        return;
+      memory_.write()[region] = std::move(i);
+    }
   }
-  const std::unordered_map<const llvm::Value *, Interval> &memory() const {
-    return memory_;
-  }
+  const Map &memory() const { return memory_.read(); }
   void clearMemory() { memory_.clear(); }
 
-  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
-  using PointerRegionMap =
-      RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
-  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
+  PointerRegionMap &pointerRegionMemory() {
+    return pointerRegionMemory_.write();
+  }
   const PointerRegionMap &pointerRegionMemory() const {
-    return pointerRegionMemory_;
+    return pointerRegionMemory_.read();
   }
   std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
-    auto it = pointers_.find(v);
-    if (it == pointers_.end())
+    const auto &m = pointers_.read();
+    auto it = m.find(v);
+    if (it == m.end())
       return std::nullopt;
     return it->second;
   }
@@ -128,25 +157,40 @@ public:
       setBottom(true);
       return;
     }
-    if (p.isTop())
-      pointers_.erase(v);
-    else
-      pointers_[v] = std::move(p);
+    if (p.isTop()) {
+      const auto &m = pointers_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        pointers_.clear();
+        return;
+      }
+      pointers_.write().erase(v);
+    } else {
+      const auto &m = pointers_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == p)
+        return;
+      pointers_.write()[v] = std::move(p);
+    }
   }
-  std::unordered_map<const llvm::Value *, PointerAbstractValue> &pointers() {
-    return pointers_;
+  PointerMap &pointers() { return pointers_.write(); }
+  const PointerMap &pointers() const { return pointers_.read(); }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_.write(); }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return zeroInitRegions_.read();
   }
-  const std::unordered_map<const llvm::Value *, PointerAbstractValue> &
-  pointers() const {
-    return pointers_;
-  }
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
   void clearRegionMemory() {
     regionMemory_.clear();
     pointerRegionMemory_.clear();
     zeroInitRegions_.clear();
   }
+  void shareRegionStateFrom(const IntervalState &other) {
+    regionMemory_ = other.regionMemory_;
+    pointerRegionMemory_ = other.pointerRegionMemory_;
+    zeroInitRegions_ = other.zeroInitRegions_;
+  }
+  void shareMemoryFrom(const IntervalState &other) { memory_ = other.memory_; }
 
   bool operator==(const IntervalState &o) const {
     if (isBottom_ != o.isBottom_)
@@ -163,13 +207,58 @@ public:
   void print(llvm::raw_ostream &out) const;
 
 private:
+  friend class IntervalDomain;
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> kEmpty = std::make_shared<T>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() != 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+    std::shared_ptr<T> ptr_;
+  };
+
   bool isBottom_ = false;
-  std::unordered_map<const llvm::Value *, Interval> intervals_;
-  std::unordered_map<const llvm::Value *, Interval> memory_;
-  RegionMap regionMemory_;
-  std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
-  PointerRegionMap pointerRegionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
+  CowStorage<Map> intervals_;
+  CowStorage<Map> memory_;
+  CowStorage<RegionMap> regionMemory_;
+  CowStorage<PointerMap> pointers_;
+  CowStorage<PointerRegionMap> pointerRegionMemory_;
+  CowStorage<std::set<uint32_t>> zeroInitRegions_;
 };
 
 /// Interval domain implementing AbstractDomain<Transition, IntervalState>.
@@ -255,28 +344,38 @@ public:
       return true;
     if (b.isBottom())
       return false;
-    for (const auto &kv : b.intervals()) {
-      const Interval ia = a.get(kv.first).value_or(Interval::top());
-      if (!intervalLeq(ia, kv.second))
-        return false;
+    if (!a.intervals_.sameBacking(b.intervals_)) {
+      for (const auto &kv : b.intervals()) {
+        const Interval ia = a.get(kv.first).value_or(Interval::top());
+        if (!intervalLeq(ia, kv.second))
+          return false;
+      }
     }
-    for (const auto &kv : b.memory()) {
-      const Interval ia = a.getMemory(kv.first).value_or(Interval::top());
-      if (!intervalLeq(ia, kv.second))
-        return false;
+    if (!a.memory_.sameBacking(b.memory_)) {
+      for (const auto &kv : b.memory()) {
+        const Interval ia = a.getMemory(kv.first).value_or(Interval::top());
+        if (!intervalLeq(ia, kv.second))
+          return false;
+      }
     }
-    if (!a.regionMemory().leq(b.regionMemory()))
+    if (!a.regionMemory_.sameBacking(b.regionMemory_) &&
+        !a.regionMemory().leq(b.regionMemory()))
       return false;
-    if (!a.pointerRegionMemory().leq(b.pointerRegionMemory()))
+    if (!a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_) &&
+        !a.pointerRegionMemory().leq(b.pointerRegionMemory()))
       return false;
-    for (const auto &kv : b.pointers()) {
-      auto pa = a.getPointer(kv.first).value_or(PointerAbstractValue::top());
-      if (!pa.leq(kv.second))
-        return false;
+    if (!a.pointers_.sameBacking(b.pointers_)) {
+      for (const auto &kv : b.pointers()) {
+        auto pa = a.getPointer(kv.first).value_or(PointerAbstractValue::top());
+        if (!pa.leq(kv.second))
+          return false;
+      }
     }
-    for (uint32_t z : b.zeroInitRegions()) {
-      if (a.zeroInitRegions().count(z) == 0)
-        return false;
+    if (!a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+      for (uint32_t z : b.zeroInitRegions()) {
+        if (a.zeroInitRegions().count(z) == 0)
+          return false;
+      }
     }
     return true;
   }
@@ -286,33 +385,65 @@ public:
       return b;
     if (b.isBottom())
       return a;
+    if (a.intervals_.sameBacking(b.intervals_) &&
+        a.memory_.sameBacking(b.memory_) &&
+        a.regionMemory_.sameBacking(b.regionMemory_) &&
+        a.pointers_.sameBacking(b.pointers_) &&
+        a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_) &&
+        a.zeroInitRegions_.sameBacking(b.zeroInitRegions_))
+      return a;
     State r(false);
     // Absent key denotes top ([-inf, +inf]); join with top stays top (omitted).
-    for (const auto &kv : a.intervals()) {
-      auto ob = b.get(kv.first);
-      if (!ob)
-        continue;
-      r.set(kv.first, kv.second.join(*ob));
+    if (a.intervals_.sameBacking(b.intervals_)) {
+      r.intervals_ = a.intervals_;
+    } else if (!a.intervals_.empty() && !b.intervals_.empty()) {
+      for (const auto &kv : a.intervals()) {
+        auto ob = b.get(kv.first);
+        if (!ob)
+          continue;
+        r.set(kv.first, kv.second.join(*ob));
+      }
     }
-    for (const auto &kv : a.memory()) {
-      auto ob = b.getMemory(kv.first);
-      if (!ob)
-        continue;
-      r.setMemory(kv.first, kv.second.join(*ob));
+    if (a.memory_.sameBacking(b.memory_)) {
+      r.memory_ = a.memory_;
+    } else if (!a.memory_.empty() && !b.memory_.empty()) {
+      for (const auto &kv : a.memory()) {
+        auto ob = b.getMemory(kv.first);
+        if (!ob)
+          continue;
+        r.setMemory(kv.first, kv.second.join(*ob));
+      }
     }
-    r.regionMemory() = a.regionMemory();
-    r.regionMemory().joinWith(b.regionMemory());
-    r.pointerRegionMemory() = a.pointerRegionMemory();
-    r.pointerRegionMemory().joinWith(b.pointerRegionMemory());
-    for (const auto &kv : a.pointers()) {
-      auto ob = b.getPointer(kv.first);
-      if (!ob)
-        continue;
-      r.setPointer(kv.first, kv.second.join(*ob));
+    if (a.regionMemory_.sameBacking(b.regionMemory_)) {
+      r.regionMemory_ = a.regionMemory_;
+    } else if (!a.regionMemory_.empty() && !b.regionMemory_.empty()) {
+      r.regionMemory_ = a.regionMemory_;
+      r.regionMemory().joinWith(b.regionMemory());
     }
-    for (uint32_t z : a.zeroInitRegions()) {
-      if (b.zeroInitRegions().count(z) != 0)
-        r.zeroInitRegions().insert(z);
+    if (a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_)) {
+      r.pointerRegionMemory_ = a.pointerRegionMemory_;
+    } else if (!a.pointerRegionMemory_.empty() &&
+               !b.pointerRegionMemory_.empty()) {
+      r.pointerRegionMemory_ = a.pointerRegionMemory_;
+      r.pointerRegionMemory().joinWith(b.pointerRegionMemory());
+    }
+    if (a.pointers_.sameBacking(b.pointers_)) {
+      r.pointers_ = a.pointers_;
+    } else if (!a.pointers_.empty() && !b.pointers_.empty()) {
+      for (const auto &kv : a.pointers()) {
+        auto ob = b.getPointer(kv.first);
+        if (!ob)
+          continue;
+        r.setPointer(kv.first, kv.second.join(*ob));
+      }
+    }
+    if (a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+      r.zeroInitRegions_ = a.zeroInitRegions_;
+    } else if (!a.zeroInitRegions_.empty() && !b.zeroInitRegions_.empty()) {
+      for (uint32_t z : a.zeroInitRegions()) {
+        if (b.zeroInitRegions().count(z) != 0)
+          r.zeroInitRegions().insert(z);
+      }
     }
     return r;
   }
@@ -322,37 +453,70 @@ public:
       return previous;
     if (previous.isBottom())
       return next;
+    if (previous.intervals_.sameBacking(next.intervals_) &&
+        previous.memory_.sameBacking(next.memory_) &&
+        previous.regionMemory_.sameBacking(next.regionMemory_) &&
+        previous.pointers_.sameBacking(next.pointers_) &&
+        previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_) &&
+        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_))
+      return previous;
     State r(false);
-    for (const auto &kv : next.intervals()) {
-      const llvm::Value *v = kv.first;
-      const Interval &in = kv.second;
-      auto op = previous.get(v);
-      // Absent in previous means previous[v] == top; widening top stays top.
-      if (!op)
-        continue;
-      r.set(v, op->widen(in));
+    if (previous.intervals_.sameBacking(next.intervals_)) {
+      r.intervals_ = previous.intervals_;
+    } else if (!previous.intervals_.empty() && !next.intervals_.empty()) {
+      for (const auto &kv : next.intervals()) {
+        const llvm::Value *v = kv.first;
+        const Interval &in = kv.second;
+        auto op = previous.get(v);
+        // Absent in previous means previous[v] == top; widening top stays top.
+        if (!op)
+          continue;
+        r.set(v, op->widen(in));
+      }
     }
-    for (const auto &kv : next.memory()) {
-      const llvm::Value *reg = kv.first;
-      const Interval &in = kv.second;
-      auto op = previous.getMemory(reg);
-      if (!op)
-        continue;
-      r.setMemory(reg, op->widen(in));
+    if (previous.memory_.sameBacking(next.memory_)) {
+      r.memory_ = previous.memory_;
+    } else if (!previous.memory_.empty() && !next.memory_.empty()) {
+      for (const auto &kv : next.memory()) {
+        const llvm::Value *reg = kv.first;
+        const Interval &in = kv.second;
+        auto op = previous.getMemory(reg);
+        if (!op)
+          continue;
+        r.setMemory(reg, op->widen(in));
+      }
     }
-    r.regionMemory() = previous.regionMemory();
-    r.regionMemory().widenWith(next.regionMemory());
-    r.pointerRegionMemory() = previous.pointerRegionMemory();
-    r.pointerRegionMemory().widenWith(next.pointerRegionMemory());
-    for (const auto &kv : next.pointers()) {
-      auto op = previous.getPointer(kv.first);
-      if (!op)
-        continue;
-      r.setPointer(kv.first, op->widen(kv.second));
+    if (previous.regionMemory_.sameBacking(next.regionMemory_)) {
+      r.regionMemory_ = previous.regionMemory_;
+    } else if (!previous.regionMemory_.empty() && !next.regionMemory_.empty()) {
+      r.regionMemory_ = previous.regionMemory_;
+      r.regionMemory().widenWith(next.regionMemory());
     }
-    for (uint32_t z : previous.zeroInitRegions()) {
-      if (next.zeroInitRegions().count(z) != 0)
-        r.zeroInitRegions().insert(z);
+    if (previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_)) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+    } else if (!previous.pointerRegionMemory_.empty() &&
+               !next.pointerRegionMemory_.empty()) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+      r.pointerRegionMemory().widenWith(next.pointerRegionMemory());
+    }
+    if (previous.pointers_.sameBacking(next.pointers_)) {
+      r.pointers_ = previous.pointers_;
+    } else if (!previous.pointers_.empty() && !next.pointers_.empty()) {
+      for (const auto &kv : next.pointers()) {
+        auto op = previous.getPointer(kv.first);
+        if (!op)
+          continue;
+        r.setPointer(kv.first, op->widen(kv.second));
+      }
+    }
+    if (previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_)) {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+    } else if (!previous.zeroInitRegions_.empty() &&
+               !next.zeroInitRegions_.empty()) {
+      for (uint32_t z : previous.zeroInitRegions()) {
+        if (next.zeroInitRegions().count(z) != 0)
+          r.zeroInitRegions().insert(z);
+      }
     }
     return r;
   }
@@ -366,39 +530,72 @@ public:
       return next;
     if (thresholds.empty())
       return widen(previous, next);
+    if (previous.intervals_.sameBacking(next.intervals_) &&
+        previous.memory_.sameBacking(next.memory_) &&
+        previous.regionMemory_.sameBacking(next.regionMemory_) &&
+        previous.pointers_.sameBacking(next.pointers_) &&
+        previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_) &&
+        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_))
+      return previous;
     State r(false);
-    for (const auto &kv : next.intervals()) {
-      auto op = previous.get(kv.first);
-      if (!op)
-        continue;
-      r.set(kv.first, op->widenWithThresholds(kv.second, thresholds));
+    if (previous.intervals_.sameBacking(next.intervals_)) {
+      r.intervals_ = previous.intervals_;
+    } else if (!previous.intervals_.empty() && !next.intervals_.empty()) {
+      for (const auto &kv : next.intervals()) {
+        auto op = previous.get(kv.first);
+        if (!op)
+          continue;
+        r.set(kv.first, op->widenWithThresholds(kv.second, thresholds));
+      }
     }
-    for (const auto &kv : next.memory()) {
-      auto op = previous.getMemory(kv.first);
-      if (!op)
-        continue;
-      r.setMemory(kv.first, op->widenWithThresholds(kv.second, thresholds));
+    if (previous.memory_.sameBacking(next.memory_)) {
+      r.memory_ = previous.memory_;
+    } else if (!previous.memory_.empty() && !next.memory_.empty()) {
+      for (const auto &kv : next.memory()) {
+        auto op = previous.getMemory(kv.first);
+        if (!op)
+          continue;
+        r.setMemory(kv.first, op->widenWithThresholds(kv.second, thresholds));
+      }
     }
-    r.regionMemory() = previous.regionMemory();
-    r.regionMemory().widenWithFn(next.regionMemory(),
-                                 [&](const Interval &a, const Interval &b) {
-                                   return a.widenWithThresholds(b, thresholds);
-                                 });
-    r.pointerRegionMemory() = previous.pointerRegionMemory();
-    r.pointerRegionMemory().widenWithFn(
-        next.pointerRegionMemory(),
-        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
-          return a.widenWithThresholds(b, thresholds);
-        });
-    for (const auto &kv : next.pointers()) {
-      auto op = previous.getPointer(kv.first);
-      if (!op)
-        continue;
-      r.setPointer(kv.first, op->widenWithThresholds(kv.second, thresholds));
+    if (previous.regionMemory_.sameBacking(next.regionMemory_)) {
+      r.regionMemory_ = previous.regionMemory_;
+    } else if (!previous.regionMemory_.empty() && !next.regionMemory_.empty()) {
+      r.regionMemory_ = previous.regionMemory_;
+      r.regionMemory().widenWithFn(next.regionMemory(),
+                                   [&](const Interval &a, const Interval &b) {
+                                     return a.widenWithThresholds(b, thresholds);
+                                   });
     }
-    for (uint32_t z : previous.zeroInitRegions()) {
-      if (next.zeroInitRegions().count(z) != 0)
-        r.zeroInitRegions().insert(z);
+    if (previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_)) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+    } else if (!previous.pointerRegionMemory_.empty() &&
+               !next.pointerRegionMemory_.empty()) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+      r.pointerRegionMemory().widenWithFn(
+          next.pointerRegionMemory(),
+          [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+            return a.widenWithThresholds(b, thresholds);
+          });
+    }
+    if (previous.pointers_.sameBacking(next.pointers_)) {
+      r.pointers_ = previous.pointers_;
+    } else if (!previous.pointers_.empty() && !next.pointers_.empty()) {
+      for (const auto &kv : next.pointers()) {
+        auto op = previous.getPointer(kv.first);
+        if (!op)
+          continue;
+        r.setPointer(kv.first, op->widenWithThresholds(kv.second, thresholds));
+      }
+    }
+    if (previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_)) {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+    } else if (!previous.zeroInitRegions_.empty() &&
+               !next.zeroInitRegions_.empty()) {
+      for (uint32_t z : previous.zeroInitRegions()) {
+        if (next.zeroInitRegions().count(z) != 0)
+          r.zeroInitRegions().insert(z);
+      }
     }
     return r;
   }
@@ -406,65 +603,120 @@ public:
   State narrow(const State &previous, const State &next) const override {
     if (previous.isBottom() || next.isBottom())
       return bottom();
+    if (previous.intervals_.sameBacking(next.intervals_) &&
+        previous.memory_.sameBacking(next.memory_) &&
+        previous.regionMemory_.sameBacking(next.regionMemory_) &&
+        previous.pointers_.sameBacking(next.pointers_) &&
+        previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_) &&
+        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_))
+      return previous;
     State r(false);
-    for (const auto &kv : previous.intervals()) {
-      auto on = next.get(kv.first);
-      Interval iv = on ? kv.second.narrow(*on) : kv.second;
-      if (iv.isBottom())
-        return bottom();
-      r.set(kv.first, iv);
+    if (previous.intervals_.sameBacking(next.intervals_)) {
+      r.intervals_ = previous.intervals_;
+    } else if (previous.intervals_.empty()) {
+      r.intervals_ = next.intervals_;
+    } else if (next.intervals_.empty()) {
+      r.intervals_ = previous.intervals_;
+    } else {
+      for (const auto &kv : previous.intervals()) {
+        auto on = next.get(kv.first);
+        Interval iv = on ? kv.second.narrow(*on) : kv.second;
+        if (iv.isBottom())
+          return bottom();
+        r.set(kv.first, iv);
+      }
+      for (const auto &kv : next.intervals()) {
+        if (!previous.get(kv.first).has_value())
+          r.set(kv.first, kv.second);
+      }
     }
-    for (const auto &kv : next.intervals()) {
-      if (!previous.get(kv.first).has_value())
-        r.set(kv.first, kv.second);
-    }
-    for (const auto &kv : previous.memory()) {
-      auto on = next.getMemory(kv.first);
-      Interval iv = on ? kv.second.narrow(*on) : kv.second;
-      if (iv.isBottom())
-        return bottom();
-      r.setMemory(kv.first, iv);
-    }
-    for (const auto &kv : next.memory()) {
-      if (!previous.getMemory(kv.first).has_value())
-        r.setMemory(kv.first, kv.second);
+    if (previous.memory_.sameBacking(next.memory_)) {
+      r.memory_ = previous.memory_;
+    } else if (previous.memory_.empty()) {
+      r.memory_ = next.memory_;
+    } else if (next.memory_.empty()) {
+      r.memory_ = previous.memory_;
+    } else {
+      for (const auto &kv : previous.memory()) {
+        auto on = next.getMemory(kv.first);
+        Interval iv = on ? kv.second.narrow(*on) : kv.second;
+        if (iv.isBottom())
+          return bottom();
+        r.setMemory(kv.first, iv);
+      }
+      for (const auto &kv : next.memory()) {
+        if (!previous.getMemory(kv.first).has_value())
+          r.setMemory(kv.first, kv.second);
+      }
     }
     bool hitBottom = false;
-    r.regionMemory() = previous.regionMemory();
-    r.regionMemory().narrowWithFn(next.regionMemory(),
-                                  [&](const Interval &a, const Interval &b) {
-                                    Interval n = a.narrow(b);
-                                    if (n.isBottom())
-                                      hitBottom = true;
-                                    return n;
-                                  });
-    if (hitBottom)
-      return bottom();
-    r.pointerRegionMemory() = previous.pointerRegionMemory();
-    r.pointerRegionMemory().narrowWithFn(
-        next.pointerRegionMemory(),
-        [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
-          PointerAbstractValue n = a.narrow(b);
-          if (n.isBottom())
-            hitBottom = true;
-          return n;
-        });
-    if (hitBottom)
-      return bottom();
-    for (const auto &kv : previous.pointers()) {
-      auto on = next.getPointer(kv.first);
-      PointerAbstractValue pv = on ? kv.second.narrow(*on) : kv.second;
-      if (pv.isBottom())
+    if (previous.regionMemory_.sameBacking(next.regionMemory_)) {
+      r.regionMemory_ = previous.regionMemory_;
+    } else if (previous.regionMemory_.empty()) {
+      r.regionMemory_ = next.regionMemory_;
+    } else if (next.regionMemory_.empty()) {
+      r.regionMemory_ = previous.regionMemory_;
+    } else {
+      r.regionMemory_ = previous.regionMemory_;
+      r.regionMemory().narrowWithFn(next.regionMemory(),
+                                    [&](const Interval &a, const Interval &b) {
+                                      Interval n = a.narrow(b);
+                                      if (n.isBottom())
+                                        hitBottom = true;
+                                      return n;
+                                    });
+      if (hitBottom)
         return bottom();
-      r.setPointer(kv.first, pv);
     }
-    for (const auto &kv : next.pointers()) {
-      if (!previous.getPointer(kv.first).has_value())
-        r.setPointer(kv.first, kv.second);
+    if (previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_)) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+    } else if (previous.pointerRegionMemory_.empty()) {
+      r.pointerRegionMemory_ = next.pointerRegionMemory_;
+    } else if (next.pointerRegionMemory_.empty()) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+    } else {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+      r.pointerRegionMemory().narrowWithFn(
+          next.pointerRegionMemory(),
+          [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+            PointerAbstractValue n = a.narrow(b);
+            if (n.isBottom())
+              hitBottom = true;
+            return n;
+          });
+      if (hitBottom)
+        return bottom();
     }
-    r.zeroInitRegions() = previous.zeroInitRegions();
-    r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
-                               next.zeroInitRegions().end());
+    if (previous.pointers_.sameBacking(next.pointers_)) {
+      r.pointers_ = previous.pointers_;
+    } else if (previous.pointers_.empty()) {
+      r.pointers_ = next.pointers_;
+    } else if (next.pointers_.empty()) {
+      r.pointers_ = previous.pointers_;
+    } else {
+      for (const auto &kv : previous.pointers()) {
+        auto on = next.getPointer(kv.first);
+        PointerAbstractValue pv = on ? kv.second.narrow(*on) : kv.second;
+        if (pv.isBottom())
+          return bottom();
+        r.setPointer(kv.first, pv);
+      }
+      for (const auto &kv : next.pointers()) {
+        if (!previous.getPointer(kv.first).has_value())
+          r.setPointer(kv.first, kv.second);
+      }
+    }
+    if (previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_)) {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+    } else if (previous.zeroInitRegions_.empty()) {
+      r.zeroInitRegions_ = next.zeroInitRegions_;
+    } else if (next.zeroInitRegions_.empty()) {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+    } else {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+      r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
+                                 next.zeroInitRegions().end());
+    }
     return r;
   }
 

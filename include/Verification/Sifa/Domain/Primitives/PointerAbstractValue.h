@@ -31,7 +31,7 @@ struct PointerAbstractValue {
     Unknown,
   };
 
-  static constexpr std::size_t kMaxTrackedBases = 8;
+  static constexpr std::size_t kMaxTrackedBases = 64;
 
   BaseKind kind = BaseKind::Unknown;
   bool mayBeNull = true;
@@ -60,6 +60,14 @@ struct PointerAbstractValue {
 
   bool leq(const PointerAbstractValue &other) const;
   PointerAbstractValue join(const PointerAbstractValue &other) const;
+  /// Join base sets, nullability, offset, and allocation-size bounds for
+  /// IKOS-style `MemLocToPointerSet` accumulation across writes to a memory
+  /// location.
+  PointerAbstractValue
+  mergePointerSet(const PointerAbstractValue &other) const;
+  /// Unsigned projection of `offset` at pointer bit-width \p ptrBits (default
+  /// 64), represented soundly in the signed 64-bit `Interval` carrier.
+  Interval unsignedOffsetRange(unsigned ptrBits = 64) const;
   PointerAbstractValue widen(const PointerAbstractValue &next) const;
   PointerAbstractValue
   widenWithThresholds(const PointerAbstractValue &next,

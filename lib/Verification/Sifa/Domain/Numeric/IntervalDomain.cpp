@@ -20,7 +20,6 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
 #include "Verification/Sifa/Domain/Primitives/MemoryEffects.h"
@@ -1061,11 +1060,8 @@ IntervalState projectCallState(const Transition &t,
     if (!isFunctionLocalValue(caller, kv.first))
       projected.setPointer(kv.first, kv.second);
   }
-  for (const auto &kv : callerState.memory())
-    projected.setMemory(kv.first, kv.second);
-  projected.regionMemory() = callerState.regionMemory();
-  projected.pointerRegionMemory() = callerState.pointerRegionMemory();
-  projected.zeroInitRegions() = callerState.zeroInitRegions();
+  projected.shareMemoryFrom(callerState);
+  projected.shareRegionStateFrom(callerState);
   if (oracle) {
     auto shouldDrop = [&](const RegionKey &k) {
       return (caller && oracle->isStrictlyLocalTo(k.regionId, *caller)) ||
@@ -1171,9 +1167,7 @@ IntervalState mergeReturnState(const Transition &t,
     if (!isFunctionLocalValue(callee, kv.first))
       out.setMemory(kv.first, kv.second);
   }
-  out.regionMemory() = calleeSummary.regionMemory();
-  out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
-  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
+  out.shareRegionStateFrom(calleeSummary);
   if (oracle) {
     auto privateFrame = [&](uint32_t id) {
       return (callee && oracle->isLocalAllocaOf(id, *callee)) ||
@@ -1806,15 +1800,65 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
     }
   };
 
+  auto isHandledAtomicWrite = [&](const llvm::Instruction &I) -> bool {
+    if (!O)
+      return false;
+    if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      llvm::Type *valTy = RMW->getValOperand()->getType();
+      return valTy && valTy->isSized() && !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      llvm::Type *valTy = CX->getNewValOperand()->getType();
+      return valTy && valTy->isSized() && !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    return false;
+  };
+
   for (llvm::BasicBlock::const_iterator it = segmentBegin(bb, segmentStart),
                                         end = bb->end();
        it != end; ++it) {
     const llvm::Instruction &I = *it;
     if (&I == stopBefore || I.isTerminator())
       break;
-    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+    const bool handledAtomic = isHandledAtomicWrite(I);
+    if (!handledAtomic && needsConservativeMemoryHavoc(I, O != nullptr)) {
       out.clearMemory();
       out.clearRegionMemory();
+    }
+    if (handledAtomic) {
+      out.clearMemory();
+      const llvm::Value *ptrOp = nullptr;
+      llvm::Type *valTy = nullptr;
+      if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+        ptrOp = RMW->getPointerOperand();
+        valTy = RMW->getValOperand()->getType();
+      } else {
+        const auto *CX = llvm::cast<llvm::AtomicCmpXchgInst>(&I);
+        ptrOp = CX->getPointerOperand();
+        valTy = CX->getNewValOperand()->getType();
+      }
+      const uint64_t accessBytes = dl.getTypeStoreSize(valTy).getFixedSize();
+      ResolvedAccess ra = O->resolveAccess(F, &I, ptrOp, accessBytes, valTy);
+      if (ra.kind == AccessResolutionKind::ExactTargets &&
+          !ra.targets.empty()) {
+        std::vector<RegionKey> expanded = ra.targets;
+        for (const RegionKey &rk : ra.targets) {
+          if (auto rId = O->findRecentRegion(rk.regionId))
+            expanded.push_back(RegionKey{*rId, rk.offset, rk.size, true});
+        }
+        for (const RegionKey &rk : expanded)
+          out.zeroInitRegions().erase(rk.regionId);
+        out.regionMemory().havocRegions(expanded);
+        out.pointerRegionMemory().havocRegions(expanded);
+      } else if (ra.kind != AccessResolutionKind::NullOnly) {
+        havocNonConfined();
+      }
+      if (I.getType()->isIntegerTy() || I.getType()->isPointerTy()) {
+        out.set(&I, Interval::top());
+        if (I.getType()->isPointerTy())
+          out.setPointer(&I, PointerAbstractValue::top());
+      }
+      continue;
     }
     if (I.getType()->isVoidTy()) {
       if (O && llvm::isa<llvm::StoreInst>(&I)) {
@@ -1903,6 +1947,189 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
             }
           }
         }
+      } else if (const auto *MTI = llvm::dyn_cast<llvm::MemTransferInst>(&I)) {
+        bool handled = false;
+        if (O && !MTI->isVolatile()) {
+          std::optional<uint64_t> copyLen;
+          if (const auto *CI =
+                  llvm::dyn_cast<llvm::ConstantInt>(MTI->getLength())) {
+            if (!CI->isNegative() && CI->getValue().getActiveBits() <= 63 &&
+                !CI->isZero())
+              copyLen = CI->getZExtValue();
+          } else {
+            const Interval lenIv = getInterval(out, MTI->getLength());
+            if (lenIv.isPoint() && lenIv.lo && *lenIv.lo > 0)
+              copyLen = static_cast<uint64_t>(*lenIv.lo);
+          }
+          if (copyLen && *copyLen > 0) {
+            const uint64_t N = *copyLen;
+            std::vector<RegionKey> dstTargets, srcTargets;
+            const bool dstOk =
+                resolveMemoryTargets(&I, MTI->getRawDest(), N, nullptr,
+                                     /*isWrite=*/true, dstTargets);
+            const bool srcOk =
+                resolveMemoryTargets(&I, MTI->getRawSource(), N, nullptr,
+                                     /*isWrite=*/false, srcTargets);
+            if (dstOk && srcOk && dstTargets.size() == 1 &&
+                srcTargets.size() == 1) {
+              const RegionKey &dstKey = dstTargets.front();
+              const RegionKey &srcKey = srcTargets.front();
+              if (dstKey.isValid() && srcKey.isValid() && dstKey.offset >= 0 &&
+                  srcKey.offset >= 0) {
+                const uint32_t dstRegion = dstKey.regionId;
+                const int64_t dstOff = dstKey.offset;
+                const uint32_t srcRegion = srcKey.regionId;
+                const int64_t srcOff = srcKey.offset;
+                const bool dstMustAlias = !dstKey.isSummary;
+                const __int128 srcLo = srcOff;
+                const __int128 srcHi = srcLo + static_cast<__int128>(N);
+
+                std::vector<std::pair<RegionKey, Interval>> snappedScalar;
+                for (const auto &entry : out.regionMemory().entries()) {
+                  const RegionKey &k = entry.first;
+                  if (k.regionId != srcRegion || k.isWholeObject())
+                    continue;
+                  const __int128 cLo = k.offset;
+                  const __int128 cHi = cLo + static_cast<__int128>(k.size);
+                  if (cLo >= srcLo && cHi <= srcHi) {
+                    const Interval v = out.regionMemory().lookup(k);
+                    if (!v.isTop())
+                      snappedScalar.emplace_back(k, v);
+                  }
+                }
+                std::vector<std::pair<RegionKey, PointerAbstractValue>>
+                    snappedPtr;
+                for (const auto &entry : out.pointerRegionMemory().entries()) {
+                  const RegionKey &k = entry.first;
+                  if (k.regionId != srcRegion || k.isWholeObject())
+                    continue;
+                  const __int128 cLo = k.offset;
+                  const __int128 cHi = cLo + static_cast<__int128>(k.size);
+                  if (cLo >= srcLo && cHi <= srcHi) {
+                    const PointerAbstractValue pv =
+                        out.pointerRegionMemory().lookup(k);
+                    if (!pv.isTop())
+                      snappedPtr.emplace_back(k, pv);
+                  }
+                }
+
+                const bool srcWasZeroInit =
+                    out.zeroInitRegions().count(srcRegion) != 0;
+                const bool dstWasZeroInit =
+                    out.zeroInitRegions().count(dstRegion) != 0;
+
+                std::vector<std::pair<RegionKey, Interval>> dstWeakScalar;
+                std::vector<std::pair<RegionKey, PointerAbstractValue>>
+                    dstWeakPtr;
+                if (!dstMustAlias) {
+                  for (const auto &item : snappedScalar) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, true};
+                    Interval joined =
+                        out.regionMemory().lookup(dk).join(item.second);
+                    if (!joined.isTop())
+                      dstWeakScalar.emplace_back(dk, joined);
+                  }
+                  for (const auto &item : snappedPtr) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, true};
+                    PointerAbstractValue joined =
+                        out.pointerRegionMemory().lookup(dk).join(item.second);
+                    if (!joined.isTop())
+                      dstWeakPtr.emplace_back(dk, joined);
+                  }
+                }
+
+                const RegionKey dstRange{dstRegion, dstOff, N, !dstMustAlias};
+                out.regionMemory().havocRegions({dstRange});
+                out.pointerRegionMemory().havocRegions({dstRange});
+                if (!(srcWasZeroInit && dstWasZeroInit))
+                  out.zeroInitRegions().erase(dstRegion);
+
+                if (srcWasZeroInit && dstMustAlias) {
+                  std::optional<uint64_t> dstObjBytes =
+                      O->getConstantObjectSizeBytes(dstRegion);
+                  if (!dstObjBytes) {
+                    const PointerAbstractValue dstPtr = resolvePointerValue(
+                        out, MTI->getRawDest(), O, &dl, &F);
+                    if (dstPtr.allocBytes.lo && dstPtr.allocBytes.hi &&
+                        *dstPtr.allocBytes.lo >= 0)
+                      dstObjBytes =
+                          static_cast<uint64_t>(*dstPtr.allocBytes.hi);
+                  }
+                  if (dstOff == 0 && O->isSingleLiveObjectRegion(dstRegion) &&
+                      dstObjBytes && N >= *dstObjBytes) {
+                    out.regionMemory().setSmashed(dstRegion, Interval::point(0),
+                                                  0);
+                    out.pointerRegionMemory().setSmashed(
+                        dstRegion, PointerAbstractValue::nullPtr(), 0);
+                    out.zeroInitRegions().insert(dstRegion);
+                  } else if (dstWasZeroInit) {
+                    out.regionMemory().setSmashed(dstRegion, Interval::point(0),
+                                                  0);
+                    out.pointerRegionMemory().setSmashed(
+                        dstRegion, PointerAbstractValue::nullPtr(), 0);
+                  }
+                } else if (srcWasZeroInit && dstWasZeroInit) {
+                  out.regionMemory().setSmashed(dstRegion, Interval::point(0),
+                                                0);
+                  out.pointerRegionMemory().setSmashed(
+                      dstRegion, PointerAbstractValue::nullPtr(), 0);
+                }
+
+                if (dstMustAlias) {
+                  for (const auto &item : snappedScalar) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, false};
+                    out.regionMemory().strongUpdate(dk, item.second);
+                  }
+                  for (const auto &item : snappedPtr) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, false};
+                    out.pointerRegionMemory().strongUpdate(dk, item.second);
+                  }
+                } else {
+                  for (const auto &item : dstWeakScalar)
+                    out.regionMemory().strongUpdate(item.first, item.second);
+                  for (const auto &item : dstWeakPtr)
+                    out.pointerRegionMemory().strongUpdate(item.first,
+                                                           item.second);
+                }
+                handled = true;
+              }
+            }
+          }
+        }
+        if (!handled)
+          applyCallEffect(*MTI);
       } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
         const llvm::Value *calleeOp =
             CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
@@ -2182,15 +2409,65 @@ IntervalDomain::applyBlockWiseHavoc(llvm::BasicBlock *bb,
     out.regionMemory().havocRegions(expanded);
     out.pointerRegionMemory().havocRegions(expanded);
   };
+  auto isHandledAtomicWrite = [&](const llvm::Instruction &I) -> bool {
+    if (!O)
+      return false;
+    if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      llvm::Type *valTy = RMW->getValOperand()->getType();
+      return valTy && valTy->isSized() && !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      llvm::Type *valTy = CX->getNewValOperand()->getType();
+      return valTy && valTy->isSized() && !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    return false;
+  };
+
   for (llvm::BasicBlock::const_iterator it = segmentBegin(bb, segmentStart),
                                         end = bb->end();
        it != end; ++it) {
     const llvm::Instruction &I = *it;
     if (&I == stopBefore || I.isTerminator())
       break;
-    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+    const bool handledAtomic = isHandledAtomicWrite(I);
+    if (!handledAtomic && needsConservativeMemoryHavoc(I, O != nullptr)) {
       out.clearMemory();
       out.clearRegionMemory();
+    }
+    if (handledAtomic) {
+      out.clearMemory();
+      const llvm::Value *ptrOp = nullptr;
+      llvm::Type *valTy = nullptr;
+      if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+        ptrOp = RMW->getPointerOperand();
+        valTy = RMW->getValOperand()->getType();
+      } else {
+        const auto *CX = llvm::cast<llvm::AtomicCmpXchgInst>(&I);
+        ptrOp = CX->getPointerOperand();
+        valTy = CX->getNewValOperand()->getType();
+      }
+      const uint64_t accessBytes = dl.getTypeStoreSize(valTy).getFixedSize();
+      ResolvedAccess ra = O->resolveAccess(F, &I, ptrOp, accessBytes, valTy);
+      if (ra.kind == AccessResolutionKind::ExactTargets &&
+          !ra.targets.empty()) {
+        std::vector<RegionKey> expanded = ra.targets;
+        for (const RegionKey &rk : ra.targets) {
+          if (auto rId = O->findRecentRegion(rk.regionId))
+            expanded.push_back(RegionKey{*rId, rk.offset, rk.size, true});
+        }
+        for (const RegionKey &rk : expanded)
+          out.zeroInitRegions().erase(rk.regionId);
+        out.regionMemory().havocRegions(expanded);
+        out.pointerRegionMemory().havocRegions(expanded);
+      } else if (ra.kind != AccessResolutionKind::NullOnly) {
+        havocNonConfined();
+      }
+      if (I.getType()->isIntegerTy() || I.getType()->isPointerTy()) {
+        out.set(&I, Interval::top());
+        if (I.getType()->isPointerTy())
+          out.setPointer(&I, PointerAbstractValue::top());
+      }
+      continue;
     }
     if (O) {
       if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
@@ -2340,7 +2617,7 @@ void IntervalState::print(llvm::raw_ostream &out) const {
   }
   const llvm::Module *cachedModule = nullptr;
   std::unique_ptr<llvm::ModuleSlotTracker> mst;
-  for (const auto &kv : intervals_) {
+  for (const auto &kv : intervals_.read()) {
     const std::string name =
         formatIntervalValueName(kv.first, cachedModule, mst);
     const Interval &i = kv.second;
@@ -2362,7 +2639,7 @@ void IntervalState::print(llvm::raw_ostream &out) const {
       out << "]\n";
     }
   }
-  for (const auto &kv : memory_) {
+  for (const auto &kv : memory_.read()) {
     const std::string regName =
         formatIntervalValueName(kv.first, cachedModule, mst);
     const Interval &i = kv.second;

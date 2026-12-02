@@ -273,17 +273,117 @@ SignState lotus::sifa::analyzeToWithSignDomain(const llvm::Function &F,
   return analyzeToWithSignDomain(F, target, initial, fluid, options);
 }
 
-template <typename DomainT>
-static typename DomainT::State runToReturnWithDomain(
-    const llvm::Function &F, const typename DomainT::State &initial,
-    const IFluid<typename DomainT::State> &fluid, SifaOptions options) {
-  using StateT = typename DomainT::State;
+PartitionedIntervalState lotus::sifa::analyzeToWithPartitionedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedIntervalState &initial,
+    const IFluid<PartitionedIntervalState> &fluid, SifaOptions options) {
+  IntervalDomain base(options.blockTransferPolicy.has_value()
+                          ? &*options.blockTransferPolicy
+                          : nullptr,
+                      options.aliasAnalysis, options.regionOracle);
+  PartitionedIntervalDomain domain(base);
+  return analyzeTo<PartitionedIntervalState>(F, target, initial, domain, fluid,
+                                             options);
+}
+
+PartitionedIntervalState lotus::sifa::analyzeToWithPartitionedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedIntervalState &initial, SifaOptions options) {
+  NeverFluid<PartitionedIntervalState> fluid;
+  return analyzeToWithPartitionedIntervalDomain(F, target, initial, fluid,
+                                                options);
+}
+
+PartitionedSplitWrappedState
+lotus::sifa::analyzeToWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedSplitWrappedState &initial,
+    const IFluid<PartitionedSplitWrappedState> &fluid, SifaOptions options) {
+  SplitWrappedIntervalDomain base(options.blockTransferPolicy.has_value()
+                                      ? &*options.blockTransferPolicy
+                                      : nullptr,
+                                  options.aliasAnalysis, options.regionOracle);
+  PartitionedSplitWrappedDomain domain(base);
+  return analyzeTo<PartitionedSplitWrappedState>(F, target, initial, domain,
+                                                 fluid, options);
+}
+
+PartitionedSplitWrappedState
+lotus::sifa::analyzeToWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedSplitWrappedState &initial, SifaOptions options) {
+  NeverFluid<PartitionedSplitWrappedState> fluid;
+  return analyzeToWithPartitionedSplitWrappedDomain(F, target, initial, fluid,
+                                                    options);
+}
+
+MemoryPackedOctagonState lotus::sifa::analyzeToWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedOctagonState &initial,
+    const IFluid<MemoryPackedOctagonState> &fluid, SifaOptions options) {
+  const BlockTransferPolicy *policy = options.blockTransferPolicy.has_value()
+                                          ? &*options.blockTransferPolicy
+                                          : nullptr;
+  PackedOctagonDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  MemoryPackedOctagonDomain domain(std::move(base), options.regionOracle,
+                                   options.aliasAnalysis);
+  domain.setBlockTransferPolicy(policy);
+  return analyzeTo<MemoryPackedOctagonState>(F, target, initial, domain, fluid,
+                                             options);
+}
+
+MemoryPackedOctagonState lotus::sifa::analyzeToWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedOctagonState &initial, SifaOptions options) {
+  NeverFluid<MemoryPackedOctagonState> fluid;
+  return analyzeToWithMemoryPackedOctagonDomain(F, target, initial, fluid,
+                                                options);
+}
+
+UninitializedState lotus::sifa::analyzeToWithUninitializedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const UninitializedState &initial, const IFluid<UninitializedState> &fluid,
+    SifaOptions options) {
+  UninitializedDomain domain(options.blockTransferPolicy.has_value()
+                                 ? &*options.blockTransferPolicy
+                                 : nullptr,
+                             options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<UninitializedState>(F, target, initial, domain, fluid,
+                                       options);
+}
+
+UninitializedState lotus::sifa::analyzeToWithUninitializedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const UninitializedState &initial, SifaOptions options) {
+  NeverFluid<UninitializedState> fluid;
+  return analyzeToWithUninitializedDomain(F, target, initial, fluid, options);
+}
+
+LifetimeState lotus::sifa::analyzeToWithLifetimeDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const LifetimeState &initial, const IFluid<LifetimeState> &fluid,
+    SifaOptions options) {
+  LifetimeDomain domain(options.blockTransferPolicy.has_value()
+                            ? &*options.blockTransferPolicy
+                            : nullptr,
+                        options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<LifetimeState>(F, target, initial, domain, fluid, options);
+}
+
+LifetimeState lotus::sifa::analyzeToWithLifetimeDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const LifetimeState &initial, SifaOptions options) {
+  NeverFluid<LifetimeState> fluid;
+  return analyzeToWithLifetimeDomain(F, target, initial, fluid, options);
+}
+
+template <typename StateT>
+static StateT runToReturnWithDomainInstance(
+    const llvm::Function &F, const StateT &initial,
+    const AbstractDomain<Transition, StateT> &domain,
+    const IFluid<StateT> &fluid, SifaOptions options) {
   SifaLogger::setLevel(options.logLevel);
   SifaStats stats;
-  DomainT domain(options.blockTransferPolicy.has_value()
-                     ? &*options.blockTransferPolicy
-                     : nullptr,
-                 options.aliasAnalysis, options.regionOracle);
   LoopFixpointOptions loopOpts;
   loopOpts.widenDelay = options.loopWidenDelay;
   loopOpts.enableNarrowing = options.enableNarrowing;
@@ -302,6 +402,18 @@ static typename DomainT::State runToReturnWithDomain(
   ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
   return ipr.interpretForSingleMarker(
       res.getRegexDag(), res.getDagOverlayPathToReturn(), initial);
+}
+
+template <typename DomainT>
+static typename DomainT::State runToReturnWithDomain(
+    const llvm::Function &F, const typename DomainT::State &initial,
+    const IFluid<typename DomainT::State> &fluid, SifaOptions options) {
+  DomainT domain(options.blockTransferPolicy.has_value()
+                     ? &*options.blockTransferPolicy
+                     : nullptr,
+                 options.aliasAnalysis, options.regionOracle);
+  return runToReturnWithDomainInstance<typename DomainT::State>(
+      F, initial, domain, fluid, options);
 }
 
 IntervalState lotus::sifa::analyzeToReturnWithIntervalDomain(
@@ -402,4 +514,98 @@ SignState lotus::sifa::analyzeToReturnWithSignDomain(const llvm::Function &F,
                                                      SifaOptions options) {
   NeverFluid<SignState> fluid;
   return runToReturnWithDomain<SignDomain>(F, initial, fluid, options);
+}
+
+PartitionedIntervalState
+lotus::sifa::analyzeToReturnWithPartitionedIntervalDomain(
+    const llvm::Function &F, const PartitionedIntervalState &initial,
+    const IFluid<PartitionedIntervalState> &fluid, SifaOptions options) {
+  IntervalDomain base(options.blockTransferPolicy.has_value()
+                          ? &*options.blockTransferPolicy
+                          : nullptr,
+                      options.aliasAnalysis, options.regionOracle);
+  PartitionedIntervalDomain domain(base);
+  return runToReturnWithDomainInstance<PartitionedIntervalState>(
+      F, initial, domain, fluid, options);
+}
+
+PartitionedIntervalState
+lotus::sifa::analyzeToReturnWithPartitionedIntervalDomain(
+    const llvm::Function &F, const PartitionedIntervalState &initial,
+    SifaOptions options) {
+  NeverFluid<PartitionedIntervalState> fluid;
+  return analyzeToReturnWithPartitionedIntervalDomain(F, initial, fluid,
+                                                      options);
+}
+
+PartitionedSplitWrappedState
+lotus::sifa::analyzeToReturnWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const PartitionedSplitWrappedState &initial,
+    const IFluid<PartitionedSplitWrappedState> &fluid, SifaOptions options) {
+  SplitWrappedIntervalDomain base(options.blockTransferPolicy.has_value()
+                                      ? &*options.blockTransferPolicy
+                                      : nullptr,
+                                  options.aliasAnalysis, options.regionOracle);
+  PartitionedSplitWrappedDomain domain(base);
+  return runToReturnWithDomainInstance<PartitionedSplitWrappedState>(
+      F, initial, domain, fluid, options);
+}
+
+PartitionedSplitWrappedState
+lotus::sifa::analyzeToReturnWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const PartitionedSplitWrappedState &initial,
+    SifaOptions options) {
+  NeverFluid<PartitionedSplitWrappedState> fluid;
+  return analyzeToReturnWithPartitionedSplitWrappedDomain(F, initial, fluid,
+                                                          options);
+}
+
+MemoryPackedOctagonState
+lotus::sifa::analyzeToReturnWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const MemoryPackedOctagonState &initial,
+    const IFluid<MemoryPackedOctagonState> &fluid, SifaOptions options) {
+  const BlockTransferPolicy *policy = options.blockTransferPolicy.has_value()
+                                          ? &*options.blockTransferPolicy
+                                          : nullptr;
+  PackedOctagonDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  MemoryPackedOctagonDomain domain(std::move(base), options.regionOracle,
+                                   options.aliasAnalysis);
+  domain.setBlockTransferPolicy(policy);
+  return runToReturnWithDomainInstance<MemoryPackedOctagonState>(
+      F, initial, domain, fluid, options);
+}
+
+MemoryPackedOctagonState
+lotus::sifa::analyzeToReturnWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const MemoryPackedOctagonState &initial,
+    SifaOptions options) {
+  NeverFluid<MemoryPackedOctagonState> fluid;
+  return analyzeToReturnWithMemoryPackedOctagonDomain(F, initial, fluid,
+                                                      options);
+}
+
+UninitializedState lotus::sifa::analyzeToReturnWithUninitializedDomain(
+    const llvm::Function &F, const UninitializedState &initial,
+    const IFluid<UninitializedState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<UninitializedDomain>(F, initial, fluid, options);
+}
+
+UninitializedState lotus::sifa::analyzeToReturnWithUninitializedDomain(
+    const llvm::Function &F, const UninitializedState &initial,
+    SifaOptions options) {
+  NeverFluid<UninitializedState> fluid;
+  return runToReturnWithDomain<UninitializedDomain>(F, initial, fluid, options);
+}
+
+LifetimeState lotus::sifa::analyzeToReturnWithLifetimeDomain(
+    const llvm::Function &F, const LifetimeState &initial,
+    const IFluid<LifetimeState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<LifetimeDomain>(F, initial, fluid, options);
+}
+
+LifetimeState lotus::sifa::analyzeToReturnWithLifetimeDomain(
+    const llvm::Function &F, const LifetimeState &initial,
+    SifaOptions options) {
+  NeverFluid<LifetimeState> fluid;
+  return runToReturnWithDomain<LifetimeDomain>(F, initial, fluid, options);
 }

@@ -1131,15 +1131,20 @@ bool CongruenceDomain::leq(const State &a, const State &b) const {
     return true;
   if (b.isBottom())
     return false;
-  for (const auto &kv : b.values()) {
-    if (!a.get(kv.first).leq(kv.second))
-      return false;
+  if (!a.values_.sameBacking(b.values_)) {
+    for (const auto &kv : b.values()) {
+      if (!a.get(kv.first).leq(kv.second))
+        return false;
+    }
   }
-  for (const auto &kv : b.ptrAligns()) {
-    if (!a.getPtrAlignment(kv.first).leq(kv.second))
-      return false;
+  if (!a.ptrAligns_.sameBacking(b.ptrAligns_)) {
+    for (const auto &kv : b.ptrAligns()) {
+      if (!a.getPtrAlignment(kv.first).leq(kv.second))
+        return false;
+    }
   }
-  return a.regionMemory().leq(b.regionMemory());
+  return a.regionMemory_.sameBacking(b.regionMemory_) ||
+         a.regionMemory().leq(b.regionMemory());
 }
 
 CongruenceState CongruenceDomain::join(const State &a, const State &b) const {
@@ -1147,45 +1152,85 @@ CongruenceState CongruenceDomain::join(const State &a, const State &b) const {
     return b;
   if (b.isBottom())
     return a;
+  if (a.values_.sameBacking(b.values_) &&
+      a.ptrAligns_.sameBacking(b.ptrAligns_) &&
+      a.regionMemory_.sameBacking(b.regionMemory_))
+    return a;
   State r(false);
-  for (const auto &kv : a.values()) {
-    Congruence cb = b.get(kv.first);
-    if (!cb.isTop())
-      r.set(kv.first, kv.second.join(cb));
+  if (a.values_.sameBacking(b.values_)) {
+    r.values_ = a.values_;
+  } else if (!a.values_.empty() && !b.values_.empty()) {
+    for (const auto &kv : a.values()) {
+      Congruence cb = b.get(kv.first);
+      if (!cb.isTop())
+        r.set(kv.first, kv.second.join(cb));
+    }
   }
-  for (const auto &kv : a.ptrAligns()) {
-    Congruence cb = b.getPtrAlignment(kv.first);
-    if (!cb.isTop())
-      r.setPtrAlignment(kv.first, kv.second.join(cb));
+  if (a.ptrAligns_.sameBacking(b.ptrAligns_)) {
+    r.ptrAligns_ = a.ptrAligns_;
+  } else if (!a.ptrAligns_.empty() && !b.ptrAligns_.empty()) {
+    for (const auto &kv : a.ptrAligns()) {
+      Congruence cb = b.getPtrAlignment(kv.first);
+      if (!cb.isTop())
+        r.setPtrAlignment(kv.first, kv.second.join(cb));
+    }
   }
-  r.regionMemory() = a.regionMemory();
-  r.regionMemory().joinWith(b.regionMemory());
+  if (a.regionMemory_.sameBacking(b.regionMemory_)) {
+    r.regionMemory_ = a.regionMemory_;
+  } else if (!a.regionMemory_.empty() && !b.regionMemory_.empty()) {
+    r.regionMemory_ = a.regionMemory_;
+    r.regionMemory().joinWith(b.regionMemory());
+  }
   return r;
 }
 
 CongruenceState CongruenceDomain::meet(const State &a, const State &b) const {
   if (a.isBottom() || b.isBottom())
     return bottom();
+  if (a.values_.sameBacking(b.values_) &&
+      a.ptrAligns_.sameBacking(b.ptrAligns_) &&
+      a.regionMemory_.sameBacking(b.regionMemory_))
+    return a;
   State r = a;
-  for (const auto &kv : b.values()) {
-    Congruence m = r.get(kv.first).meet(kv.second);
-    if (m.isBottom())
-      return bottom();
-    r.set(kv.first, m);
+  if (!a.values_.sameBacking(b.values_)) {
+    if (a.values_.empty()) {
+      r.values_ = b.values_;
+    } else if (!b.values_.empty()) {
+      for (const auto &kv : b.values()) {
+        Congruence m = r.get(kv.first).meet(kv.second);
+        if (m.isBottom())
+          return bottom();
+        r.set(kv.first, m);
+      }
+    }
   }
-  for (const auto &kv : b.ptrAligns()) {
-    Congruence m = r.getPtrAlignment(kv.first).meet(kv.second);
-    if (m.isBottom())
-      return bottom();
-    r.setPtrAlignment(kv.first, m);
+  if (!a.ptrAligns_.sameBacking(b.ptrAligns_)) {
+    if (a.ptrAligns_.empty()) {
+      r.ptrAligns_ = b.ptrAligns_;
+    } else if (!b.ptrAligns_.empty()) {
+      for (const auto &kv : b.ptrAligns()) {
+        Congruence m = r.getPtrAlignment(kv.first).meet(kv.second);
+        if (m.isBottom())
+          return bottom();
+        r.setPtrAlignment(kv.first, m);
+      }
+    }
   }
-  bool inconsistent = false;
-  r.regionMemory().meetWithFn(b.regionMemory(), [&](const Congruence &left, const Congruence &right) {
-    const auto value = left.meet(right);
-    inconsistent |= value.isBottom();
-    return value;
-  });
-  if (inconsistent) return bottom();
+  if (!a.regionMemory_.sameBacking(b.regionMemory_)) {
+    if (a.regionMemory_.empty()) {
+      r.regionMemory_ = b.regionMemory_;
+    } else if (!b.regionMemory_.empty()) {
+      bool inconsistent = false;
+      r.regionMemory().meetWithFn(
+          b.regionMemory(), [&](const Congruence &left, const Congruence &right) {
+            const auto value = left.meet(right);
+            inconsistent |= value.isBottom();
+            return value;
+          });
+      if (inconsistent)
+        return bottom();
+    }
+  }
   return r;
 }
 
@@ -1193,28 +1238,51 @@ CongruenceState CongruenceDomain::narrow(const State &prev,
                                          const State &next) const {
   if (prev.isBottom() || next.isBottom())
     return bottom();
+  if (prev.values_.sameBacking(next.values_) &&
+      prev.ptrAligns_.sameBacking(next.ptrAligns_) &&
+      prev.regionMemory_.sameBacking(next.regionMemory_))
+    return prev;
   State r = prev;
-  for (const auto &kv : next.values()) {
-    Congruence n = r.get(kv.first).narrowDescending(kv.second);
-    if (n.isBottom())
-      return bottom();
-    r.set(kv.first, n);
+  if (!prev.values_.sameBacking(next.values_)) {
+    if (prev.values_.empty()) {
+      r.values_ = next.values_;
+    } else if (!next.values_.empty()) {
+      for (const auto &kv : next.values()) {
+        Congruence n = r.get(kv.first).narrowDescending(kv.second);
+        if (n.isBottom())
+          return bottom();
+        r.set(kv.first, n);
+      }
+    }
   }
-  for (const auto &kv : next.ptrAligns()) {
-    Congruence n = r.getPtrAlignment(kv.first).narrowDescending(kv.second);
-    if (n.isBottom())
-      return bottom();
-    r.setPtrAlignment(kv.first, n);
+  if (!prev.ptrAligns_.sameBacking(next.ptrAligns_)) {
+    if (prev.ptrAligns_.empty()) {
+      r.ptrAligns_ = next.ptrAligns_;
+    } else if (!next.ptrAligns_.empty()) {
+      for (const auto &kv : next.ptrAligns()) {
+        Congruence n = r.getPtrAlignment(kv.first).narrowDescending(kv.second);
+        if (n.isBottom())
+          return bottom();
+        r.setPtrAlignment(kv.first, n);
+      }
+    }
   }
-  bool inconsistent = false;
-  r.regionMemory().narrowWithFn(
-      next.regionMemory(), [&](const Congruence &left, const Congruence &right) {
-        const auto value = left.narrowDescending(right);
-        inconsistent |= value.isBottom();
-        return value;
-      });
-  if (inconsistent)
-    return bottom();
+  if (!prev.regionMemory_.sameBacking(next.regionMemory_)) {
+    if (prev.regionMemory_.empty()) {
+      r.regionMemory_ = next.regionMemory_;
+    } else if (!next.regionMemory_.empty()) {
+      bool inconsistent = false;
+      r.regionMemory().narrowWithFn(
+          next.regionMemory(),
+          [&](const Congruence &left, const Congruence &right) {
+            const auto value = left.narrowDescending(right);
+            inconsistent |= value.isBottom();
+            return value;
+          });
+      if (inconsistent)
+        return bottom();
+    }
+  }
   return r;
 }
 
@@ -1232,11 +1300,37 @@ CongruenceState CongruenceDomain::post(const Transition &t,
   while (it != t.source->end() && llvm::isa<llvm::PHINode>(&*it))
     ++it;
 
+  auto havocNonConfined = [&]() {
+    if (!O) {
+      out.regionMemory().clear();
+      return;
+    }
+    out.regionMemory().eraseIf([&](const RegionKey &k) {
+      return !O->isStrictlyLocalTo(k.regionId, F);
+    });
+  };
+  auto isHandledAtomicWrite = [&](const llvm::Instruction &I) -> bool {
+    if (!O || !dl)
+      return false;
+    if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      llvm::Type *valTy = RMW->getValOperand()->getType();
+      return valTy && valTy->isSized() &&
+             !dl->getTypeStoreSize(valTy).isScalable();
+    }
+    if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      llvm::Type *valTy = CX->getNewValOperand()->getType();
+      return valTy && valTy->isSized() &&
+             !dl->getTypeStoreSize(valTy).isScalable();
+    }
+    return false;
+  };
+
   for (; it != t.source->end(); ++it) {
     const llvm::Instruction &I = *it;
     if (&I == t.stopBefore || I.isTerminator())
       break;
-    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
+    const bool handledAtomic = isHandledAtomicWrite(I);
+    if (!handledAtomic && needsConservativeMemoryHavoc(I, O != nullptr)) {
       out.regionMemory().clear();
     }
     // SSA instructions execute again on loop backedges. Forget the old result
@@ -1245,6 +1339,27 @@ CongruenceState CongruenceDomain::post(const Transition &t,
       out.set(&I, Congruence::top());
     if (I.getType()->isPointerTy())
       out.setPtrAlignment(&I, Congruence::top());
+    if (handledAtomic) {
+      const llvm::Value *ptrOp = nullptr;
+      llvm::Type *valTy = nullptr;
+      if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+        ptrOp = RMW->getPointerOperand();
+        valTy = RMW->getValOperand()->getType();
+      } else {
+        const auto *CX = llvm::cast<llvm::AtomicCmpXchgInst>(&I);
+        ptrOp = CX->getPointerOperand();
+        valTy = CX->getNewValOperand()->getType();
+      }
+      const uint64_t accessBytes = dl->getTypeStoreSize(valTy).getFixedSize();
+      ResolvedAccess ra = O->resolveAccess(F, &I, ptrOp, accessBytes, valTy);
+      if (ra.kind == AccessResolutionKind::ExactTargets &&
+          !ra.targets.empty()) {
+        out.regionMemory().havocRegions(ra.targets);
+      } else if (ra.kind != AccessResolutionKind::NullOnly) {
+        havocNonConfined();
+      }
+      continue;
+    }
     if (I.getType()->isVoidTy()) {
       if (O && dl && llvm::isa<llvm::StoreInst>(&I)) {
         const auto *SI = llvm::cast<llvm::StoreInst>(&I);
@@ -1253,6 +1368,7 @@ CongruenceState CongruenceDomain::post(const Transition &t,
         if (!ts.isScalable()) {
           ResolvedAccess ra = O->resolveAccess(F, &I, SI->getPointerOperand(),
                                                ts.getFixedSize(), valTy);
+          recoverExactAccessOffsets(ra, SI->getPointerOperand(), O, dl);
           if (ra.kind == AccessResolutionKind::ExactTargets) {
             if (!SI->isVolatile() && valTy->isIntegerTy() &&
                 valTy->getIntegerBitWidth() <= kMaxCongruenceBitWidth) {
@@ -1262,10 +1378,162 @@ CongruenceState CongruenceDomain::post(const Transition &t,
               out.regionMemory().havocRegions(ra.targets);
             }
           } else if (ra.kind == AccessResolutionKind::Unknown) {
-            out.regionMemory().eraseIf([&](const RegionKey &k) {
-              return !O->isStrictlyLocalTo(k.regionId, F);
-            });
+            havocNonConfined();
           }
+        }
+      } else if (const auto *MSI = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
+        if (O && dl && !MSI->isVolatile()) {
+          std::optional<uint64_t> setLen;
+          if (const auto *CI =
+                  llvm::dyn_cast<llvm::ConstantInt>(MSI->getLength())) {
+            if (!CI->isNegative() && CI->getValue().getActiveBits() <= 63)
+              setLen = CI->getZExtValue();
+          } else {
+            const Congruence lenC = queryScalar(out, MSI->getLength());
+            if (lenC.isConstant() && lenC.constantValue() >= 0)
+              setLen = static_cast<uint64_t>(lenC.constantValue());
+          }
+          ResolvedAccess ra = O->resolveAccess(
+              F, &I, MSI->getRawDest(), setLen.value_or(0), nullptr);
+          if (ra.kind == AccessResolutionKind::Unknown) {
+            havocNonConfined();
+          } else if (ra.kind == AccessResolutionKind::ExactTargets &&
+                     !ra.targets.empty()) {
+            for (const RegionKey &rk : ra.targets)
+              out.regionMemory().havocRegionId(rk.regionId);
+            if (ra.targets.size() == 1 && ra.targets.front().isValid() &&
+                ra.targets.front().offset == 0 && setLen) {
+              const uint32_t rid = ra.targets.front().regionId;
+              if (O->isSingleLiveObjectRegion(rid)) {
+                if (auto objSz = O->getConstantObjectSizeBytes(rid);
+                    objSz && *setLen >= *objSz) {
+                  const Congruence bc = queryScalar(out, MSI->getValue());
+                  if (bc.isConstant() && (bc.constantValue() & 0xff) == 0) {
+                    out.regionMemory().setSmashed(rid, Congruence::constant(0),
+                                                  0);
+                  }
+                }
+              }
+            }
+          }
+        } else if (O) {
+          const CallModRefEffect eff = O->resolveModRef(*MSI);
+          if (eff.modifiesUnknownMemory)
+            havocNonConfined();
+          else if (!eff.modifiedRegions.empty())
+            out.regionMemory().havocRegions(eff.modifiedRegions);
+        }
+      } else if (const auto *MTI = llvm::dyn_cast<llvm::MemTransferInst>(&I)) {
+        bool handled = false;
+        if (O && dl && !MTI->isVolatile()) {
+          std::optional<uint64_t> copyLen;
+          if (const auto *CI =
+                  llvm::dyn_cast<llvm::ConstantInt>(MTI->getLength())) {
+            if (!CI->isNegative() && CI->getValue().getActiveBits() <= 63 &&
+                !CI->isZero())
+              copyLen = CI->getZExtValue();
+          } else {
+            const Congruence lenC = queryScalar(out, MTI->getLength());
+            if (lenC.isConstant() && lenC.constantValue() > 0)
+              copyLen = static_cast<uint64_t>(lenC.constantValue());
+          }
+          if (copyLen && *copyLen > 0) {
+            const uint64_t N = *copyLen;
+            ResolvedAccess dstRA =
+                O->resolveAccess(F, &I, MTI->getRawDest(), N, nullptr);
+            ResolvedAccess srcRA =
+                O->resolveAccess(F, &I, MTI->getRawSource(), N, nullptr);
+            recoverExactAccessOffsets(dstRA, MTI->getRawDest(), O, dl);
+            recoverExactAccessOffsets(srcRA, MTI->getRawSource(), O, dl);
+            if (dstRA.kind == AccessResolutionKind::ExactTargets &&
+                srcRA.kind == AccessResolutionKind::ExactTargets &&
+                dstRA.targets.size() == 1 && srcRA.targets.size() == 1) {
+              const RegionKey &dstKey = dstRA.targets.front();
+              const RegionKey &srcKey = srcRA.targets.front();
+              if (dstKey.isValid() && srcKey.isValid() && dstKey.offset >= 0 &&
+                  srcKey.offset >= 0) {
+                const uint32_t dstRegion = dstKey.regionId;
+                const int64_t dstOff = dstKey.offset;
+                const uint32_t srcRegion = srcKey.regionId;
+                const int64_t srcOff = srcKey.offset;
+                const bool dstMustAlias = !dstKey.isSummary;
+                const __int128 srcLo = srcOff;
+                const __int128 srcHi = srcLo + static_cast<__int128>(N);
+
+                std::vector<std::pair<RegionKey, Congruence>> snapped;
+                for (const auto &entry : out.regionMemory().entries()) {
+                  const RegionKey &k = entry.first;
+                  if (k.regionId != srcRegion || k.isWholeObject())
+                    continue;
+                  const __int128 cLo = k.offset;
+                  const __int128 cHi = cLo + static_cast<__int128>(k.size);
+                  if (cLo >= srcLo && cHi <= srcHi) {
+                    const Congruence v = out.regionMemory().lookup(k);
+                    if (!v.isTop())
+                      snapped.emplace_back(k, v);
+                  }
+                }
+                const Congruence srcAnyWidth =
+                    out.regionMemory().lookupSmashed(srcRegion, 0);
+
+                std::vector<std::pair<RegionKey, Congruence>> dstWeak;
+                if (!dstMustAlias) {
+                  for (const auto &item : snapped) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, true};
+                    Congruence joined =
+                        out.regionMemory().lookup(dk).join(item.second);
+                    if (!joined.isTop())
+                      dstWeak.emplace_back(dk, joined);
+                  }
+                }
+
+                const RegionKey dstRange{dstRegion, dstOff, N, !dstMustAlias};
+                out.regionMemory().havocRegions({dstRange});
+
+                if (!srcAnyWidth.isTop() && dstMustAlias && dstOff == 0 &&
+                    O->isSingleLiveObjectRegion(dstRegion)) {
+                  if (auto objSz = O->getConstantObjectSizeBytes(dstRegion);
+                      objSz && N >= *objSz) {
+                    out.regionMemory().setSmashed(dstRegion, srcAnyWidth, 0);
+                  }
+                }
+
+                if (dstMustAlias) {
+                  for (const auto &item : snapped) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, false};
+                    out.regionMemory().strongUpdate(dk, item.second);
+                  }
+                } else {
+                  for (const auto &item : dstWeak)
+                    out.regionMemory().strongUpdate(item.first, item.second);
+                }
+                handled = true;
+              }
+            }
+          }
+        }
+        if (!handled && O) {
+          const CallModRefEffect eff = O->resolveModRef(*MTI);
+          if (eff.modifiesUnknownMemory)
+            havocNonConfined();
+          else if (!eff.modifiedRegions.empty())
+            out.regionMemory().havocRegions(eff.modifiedRegions);
         }
       } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
         const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(
@@ -1283,9 +1551,7 @@ CongruenceState CongruenceDomain::post(const Transition &t,
         } else if (O) {
           const CallModRefEffect eff = O->resolveModRef(*CB);
           if (eff.modifiesUnknownMemory)
-            out.regionMemory().eraseIf([&](const RegionKey &k) {
-              return !O->isStrictlyLocalTo(k.regionId, F);
-            });
+            havocNonConfined();
           else if (!eff.modifiedRegions.empty())
             out.regionMemory().havocRegions(eff.modifiedRegions);
         }
@@ -1567,6 +1833,7 @@ CongruenceState CongruenceDomain::post(const Transition &t,
             ResolvedAccess ra =
                 O->resolveAccess(F, &I, LI->getPointerOperand(),
                                  ts.getFixedSize(), LI->getType());
+            recoverExactAccessOffsets(ra, LI->getPointerOperand(), O, dl);
             if (ra.kind == AccessResolutionKind::ExactTargets &&
                 !ra.targets.empty()) {
               c = out.regionMemory().load(ra.targets);
@@ -1754,7 +2021,7 @@ CongruenceState CongruenceDomain::postCall(const Transition &t,
     if (!isFunctionLocalValue(caller, kv.first))
       projected.setPtrAlignment(kv.first, kv.second);
   }
-  projected.regionMemory() = callerState.regionMemory();
+  projected.regionMemory_ = callerState.regionMemory_;
   if (O) {
     projected.regionMemory().eraseIf([&](const RegionKey &k) {
       return (caller && O->isStrictlyLocalTo(k.regionId, *caller)) ||
@@ -1791,7 +2058,7 @@ CongruenceState CongruenceDomain::postReturn(const Transition &t,
       callee ? callee->getParent() : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
-  out.regionMemory() = calleeSummary.regionMemory();
+  out.regionMemory_ = calleeSummary.regionMemory_;
   if (O)
     out.regionMemory().eraseIf([&](const RegionKey &key) {
       return (callee && O->isLocalAllocaOf(key.regionId, *callee)) ||
@@ -1874,7 +2141,7 @@ void CongruenceState::print(llvm::raw_ostream &out) const {
     out << "  top\n";
     return;
   }
-  for (const auto &kv : values_) {
+  for (const auto &kv : values_.read()) {
     out << "  ";
     if (kv.first && kv.first->hasName())
       out << "%" << kv.first->getName();
@@ -1887,7 +2154,7 @@ void CongruenceState::print(llvm::raw_ostream &out) const {
       out << kv.second.mod() << "Z + " << kv.second.rem();
     out << "\n";
   }
-  for (const auto &kv : ptrAligns_) {
+  for (const auto &kv : ptrAligns_.read()) {
     out << "  align(";
     if (kv.first && kv.first->hasName())
       out << "%" << kv.first->getName();

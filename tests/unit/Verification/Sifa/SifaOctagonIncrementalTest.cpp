@@ -1,8 +1,8 @@
 #include "llvm/IR/Instructions.h"
 
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Primitives/OctagonMatrix.h"
 #include "gtest/gtest.h"
 

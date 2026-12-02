@@ -6,6 +6,8 @@
 
 #include "Verification/Sifa/Domain/Primitives/PointerAbstractValue.h"
 
+#include <limits>
+
 namespace lotus {
 namespace sifa {
 
@@ -134,6 +136,49 @@ PointerAbstractValue::join(const PointerAbstractValue &other) const {
     r.allocBytes = allocBytes.join(other.allocBytes);
   }
   return r;
+}
+
+PointerAbstractValue PointerAbstractValue::mergePointerSet(
+    const PointerAbstractValue &other) const {
+  return join(other);
+}
+
+Interval
+PointerAbstractValue::unsignedOffsetRange(unsigned ptrBits) const {
+  if (isBottom() || offset.isBottom())
+    return Interval::bottom();
+  if (ptrBits == 0 || ptrBits > 64) {
+    if (offset.lo && offset.hi && *offset.lo >= 0)
+      return offset;
+    return Interval{0, std::nullopt, false};
+  }
+  if (ptrBits == 1) {
+    if (offset.lo && offset.hi && *offset.lo >= 0 && *offset.hi <= 1)
+      return offset;
+    return Interval{0, 1, false};
+  }
+  if (ptrBits == 64) {
+    if (offset.lo && offset.hi && *offset.lo >= 0)
+      return offset;
+    if (offset.hi && *offset.hi < 0) {
+      // Every negative signed 64-bit value maps to [2^63, 2^64 - 1], which
+      // strictly exceeds INT64_MAX; INT64_MAX is the tightest sound lower bound
+      // representable in the signed int64_t Interval carrier.
+      return Interval{std::numeric_limits<int64_t>::max(), std::nullopt, false};
+    }
+    return machine_integer::unsignedRange(64);
+  }
+  const int64_t maxUnsigned =
+      static_cast<int64_t>((uint64_t{1} << ptrBits) - 1);
+  const int64_t modulus = static_cast<int64_t>(uint64_t{1} << ptrBits);
+  const int64_t minSigned = -static_cast<int64_t>(uint64_t{1} << (ptrBits - 1));
+  if (offset.lo && offset.hi) {
+    if (*offset.lo >= 0 && *offset.hi <= maxUnsigned)
+      return offset;
+    if (*offset.lo >= minSigned && *offset.hi < 0)
+      return Interval{modulus + *offset.lo, modulus + *offset.hi, false};
+  }
+  return machine_integer::unsignedRange(ptrBits);
 }
 
 PointerAbstractValue

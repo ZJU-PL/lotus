@@ -7,8 +7,8 @@
 
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Caches/TopsortCache.h"
-#include "Verification/Sifa/Domain/Primitives/OctagonMatrix.h"
 #include "Verification/Sifa/Domain/Core/ReachabilityDomain.h"
+#include "Verification/Sifa/Domain/Primitives/OctagonMatrix.h"
 #include "Verification/Sifa/Fluid/AlwaysFluid.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"

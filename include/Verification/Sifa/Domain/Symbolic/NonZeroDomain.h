@@ -63,6 +63,7 @@ struct NonZeroRegionOps {
 
 class NonZeroState {
 public:
+  using Map = std::unordered_map<const llvm::Value *, NonZeroFact>;
   using RegionMap = RegionMemoryMap<NonZeroFact, NonZeroRegionOps>;
 
   NonZeroState() = default;
@@ -77,14 +78,12 @@ public:
 
   void set(const llvm::Value *v, NonZeroFact f);
 
-  const std::unordered_map<const llvm::Value *, NonZeroFact> &facts() const {
-    return facts_;
-  }
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
+  const Map &facts() const { return facts_.read(); }
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_.write(); }
   const std::set<uint32_t> &zeroInitRegions() const {
-    return zeroInitRegions_;
+    return zeroInitRegions_.read();
   }
 
   bool operator==(const NonZeroState &rhs) const;
@@ -95,22 +94,74 @@ public:
 
   void forget(const llvm::Value *v) {
     requireVariable(v);
-    facts_.erase(v);
+    const auto &m = facts_.read();
+    if (m.find(v) == m.end())
+      return;
+    if (m.size() == 1) {
+      facts_.clear();
+      return;
+    }
+    facts_.write().erase(v);
   }
   void project(const std::set<const llvm::Value *> &keep);
   void rename(const std::map<const llvm::Value *, const llvm::Value *> &names);
   void assignCopy(const llvm::Value *destination, const llvm::Value *source);
 
 private:
+  friend class NonZeroDomain;
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> kEmpty = std::make_shared<T>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() != 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+    std::shared_ptr<T> ptr_;
+  };
+
   static void requireVariable(const llvm::Value *v) {
     if (!v || llvm::isa<llvm::Constant>(v) ||
         (!v->getType()->isIntegerTy() && !v->getType()->isPointerTy()))
       throw std::invalid_argument("Expected an integer or pointer variable");
   }
   bool isBottom_ = false;
-  std::unordered_map<const llvm::Value *, NonZeroFact> facts_;
-  RegionMap regionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
+  CowStorage<Map> facts_;
+  CowStorage<RegionMap> regionMemory_;
+  CowStorage<std::set<uint32_t>> zeroInitRegions_;
 };
 
 class NonZeroDomain final : public AbstractDomain<Transition, NonZeroState> {

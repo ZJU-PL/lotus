@@ -10,6 +10,8 @@
 #include "Verification/Sifa/BlockTransferPolicy.h"
 #include "Verification/Sifa/Cfg/Transition.h"
 #include "Verification/Sifa/Domain/Core/AbstractDomain.h"
+#include "Verification/Sifa/Domain/Core/MemoryValueDomain.h"
+#include "Verification/Sifa/Domain/Core/PartitioningDomain.h"
 #include "Verification/Sifa/Domain/Core/ReachabilityDomain.h"
 #include "Verification/Sifa/Domain/Core/ReducedProductDomain.h"
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
@@ -19,8 +21,10 @@
 #include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/SignDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/TermNumericDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/UninitializedDomain.h"
 #include "Verification/Sifa/EngineKind.h"
 #include "Verification/Sifa/Fluid/IFluid.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
@@ -70,7 +74,21 @@ enum class SifaDomainKind {
   Sign,
   SignExplicitValue,
   TermSplitWrapped,
+  PartitionedInterval,
+  PartitionedSplitWrapped,
+  MemoryPackedOctagon,
+  Uninitialized,
+  Lifetime,
 };
+
+using PartitionedIntervalDomain =
+    PartitioningDomain<Transition, IntervalDomain>;
+using PartitionedIntervalState = PartitionedIntervalDomain::State;
+using PartitionedSplitWrappedDomain =
+    PartitioningDomain<Transition, SplitWrappedIntervalDomain>;
+using PartitionedSplitWrappedState = PartitionedSplitWrappedDomain::State;
+using MemoryPackedOctagonDomain = MemoryValueDomain<PackedOctagonDomain>;
+using MemoryPackedOctagonState = MemoryPackedOctagonDomain::State;
 
 namespace detail {
 
@@ -554,6 +572,44 @@ SignState analyzeToWithSignDomain(const llvm::Function &F,
                                   const llvm::BasicBlock &target,
                                   const SignState &initial,
                                   SifaOptions options = {});
+PartitionedIntervalState analyzeToWithPartitionedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedIntervalState &initial,
+    const IFluid<PartitionedIntervalState> &fluid, SifaOptions options = {});
+PartitionedIntervalState analyzeToWithPartitionedIntervalDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedIntervalState &initial, SifaOptions options = {});
+PartitionedSplitWrappedState analyzeToWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedSplitWrappedState &initial,
+    const IFluid<PartitionedSplitWrappedState> &fluid,
+    SifaOptions options = {});
+PartitionedSplitWrappedState analyzeToWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PartitionedSplitWrappedState &initial, SifaOptions options = {});
+MemoryPackedOctagonState analyzeToWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedOctagonState &initial,
+    const IFluid<MemoryPackedOctagonState> &fluid, SifaOptions options = {});
+MemoryPackedOctagonState analyzeToWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedOctagonState &initial, SifaOptions options = {});
+UninitializedState analyzeToWithUninitializedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const UninitializedState &initial, const IFluid<UninitializedState> &fluid,
+    SifaOptions options = {});
+UninitializedState analyzeToWithUninitializedDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const UninitializedState &initial, SifaOptions options = {});
+LifetimeState analyzeToWithLifetimeDomain(const llvm::Function &F,
+                                          const llvm::BasicBlock &target,
+                                          const LifetimeState &initial,
+                                          const IFluid<LifetimeState> &fluid,
+                                          SifaOptions options = {});
+LifetimeState analyzeToWithLifetimeDomain(const llvm::Function &F,
+                                          const llvm::BasicBlock &target,
+                                          const LifetimeState &initial,
+                                          SifaOptions options = {});
 
 /// Analyze to procedure exit (join of all return paths).
 /// Instruction-by-instruction transfer, no SMT. Use these for fast default
@@ -620,6 +676,37 @@ SignState analyzeToReturnWithSignDomain(const llvm::Function &F,
 SignState analyzeToReturnWithSignDomain(const llvm::Function &F,
                                         const SignState &initial,
                                         SifaOptions options = {});
+PartitionedIntervalState analyzeToReturnWithPartitionedIntervalDomain(
+    const llvm::Function &F, const PartitionedIntervalState &initial,
+    const IFluid<PartitionedIntervalState> &fluid, SifaOptions options = {});
+PartitionedIntervalState analyzeToReturnWithPartitionedIntervalDomain(
+    const llvm::Function &F, const PartitionedIntervalState &initial,
+    SifaOptions options = {});
+PartitionedSplitWrappedState analyzeToReturnWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const PartitionedSplitWrappedState &initial,
+    const IFluid<PartitionedSplitWrappedState> &fluid,
+    SifaOptions options = {});
+PartitionedSplitWrappedState analyzeToReturnWithPartitionedSplitWrappedDomain(
+    const llvm::Function &F, const PartitionedSplitWrappedState &initial,
+    SifaOptions options = {});
+MemoryPackedOctagonState analyzeToReturnWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const MemoryPackedOctagonState &initial,
+    const IFluid<MemoryPackedOctagonState> &fluid, SifaOptions options = {});
+MemoryPackedOctagonState analyzeToReturnWithMemoryPackedOctagonDomain(
+    const llvm::Function &F, const MemoryPackedOctagonState &initial,
+    SifaOptions options = {});
+UninitializedState analyzeToReturnWithUninitializedDomain(
+    const llvm::Function &F, const UninitializedState &initial,
+    const IFluid<UninitializedState> &fluid, SifaOptions options = {});
+UninitializedState analyzeToReturnWithUninitializedDomain(
+    const llvm::Function &F, const UninitializedState &initial,
+    SifaOptions options = {});
+LifetimeState analyzeToReturnWithLifetimeDomain(
+    const llvm::Function &F, const LifetimeState &initial,
+    const IFluid<LifetimeState> &fluid, SifaOptions options = {});
+LifetimeState analyzeToReturnWithLifetimeDomain(const llvm::Function &F,
+                                                const LifetimeState &initial,
+                                                SifaOptions options = {});
 
 } // namespace sifa
 } // namespace lotus

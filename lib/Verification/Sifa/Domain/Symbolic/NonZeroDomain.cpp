@@ -6,6 +6,11 @@
 
 #include "Verification/Sifa/Domain/Symbolic/NonZeroDomain.h"
 
+#include "llvm/IR/IntrinsicInst.h"
+
+#include <limits>
+#include <optional>
+
 namespace lotus {
 namespace sifa {
 
@@ -80,23 +85,37 @@ NonZeroFact NonZeroState::literalFact(const llvm::Value *v) {
 NonZeroFact NonZeroState::get(const llvm::Value *v) const {
   if (isBottom_)
     return NonZeroFact::Top;
-  auto it = facts_.find(v);
-  return (it == facts_.end()) ? NonZeroFact::Top : it->second;
+  const auto &m = facts_.read();
+  auto it = m.find(v);
+  return (it == m.end()) ? NonZeroFact::Top : it->second;
 }
 
 void NonZeroState::set(const llvm::Value *v, NonZeroFact f) {
   if (!v || isBottom_)
     return;
-  if (f == NonZeroFact::Top)
-    facts_.erase(v);
-  else
-    facts_[v] = f;
+  if (f == NonZeroFact::Top) {
+    const auto &m = facts_.read();
+    if (m.find(v) == m.end())
+      return;
+    if (m.size() == 1) {
+      facts_.clear();
+      return;
+    }
+    facts_.write().erase(v);
+  } else {
+    const auto &m = facts_.read();
+    auto it = m.find(v);
+    if (it != m.end() && it->second == f)
+      return;
+    facts_.write()[v] = f;
+  }
 }
 
 bool NonZeroState::operator==(const NonZeroState &rhs) const {
   if (isBottom_ || rhs.isBottom_)
     return isBottom_ == rhs.isBottom_;
-  return factsEqualIgnoringTop(facts_, rhs.facts_) &&
+  return (facts_.sameBacking(rhs.facts_) ||
+          factsEqualIgnoringTop(facts_.read(), rhs.facts_.read())) &&
          regionMemory_ == rhs.regionMemory_ &&
          zeroInitRegions_ == rhs.zeroInitRegions_;
 }
@@ -104,6 +123,11 @@ bool NonZeroState::operator==(const NonZeroState &rhs) const {
 NonZeroState NonZeroState::meet(const NonZeroState &other) const {
   if (isBottom_ || other.isBottom_)
     return NonZeroState(true);
+  if (facts_.sameBacking(other.facts_) &&
+      regionMemory_.sameBacking(other.regionMemory_) &&
+      zeroInitRegions_.sameBacking(other.zeroInitRegions_) &&
+      zeroInitRegions_.empty())
+    return *this;
   bool conflict = false;
   auto intersect = [&](NonZeroFact a, NonZeroFact b) {
     if (a == NonZeroFact::Top)
@@ -114,30 +138,68 @@ NonZeroState NonZeroState::meet(const NonZeroState &other) const {
     return NonZeroFact::Top;
   };
   NonZeroState out;
-  for (const auto *state : {this, &other}) {
-    for (const auto &entry : state->facts_) {
+  if (facts_.sameBacking(other.facts_)) {
+    out.facts_ = facts_;
+  } else if (facts_.empty()) {
+    out.facts_ = other.facts_;
+  } else if (other.facts_.empty()) {
+    out.facts_ = facts_;
+  } else {
+    out.facts_ = facts_;
+    for (const auto &entry : other.facts_.read()) {
       out.set(entry.first, intersect(out.get(entry.first), entry.second));
       if (conflict || out.isBottom_)
         return NonZeroState(true);
     }
-    out.zeroInitRegions_.insert(state->zeroInitRegions_.begin(),
-                                state->zeroInitRegions_.end());
   }
-  out.regionMemory_ = regionMemory_;
-  out.regionMemory_.meetWithFn(other.regionMemory_, intersect);
-  for (const auto &entry : out.regionMemory_.entries())
-    if (out.zeroInitRegions_.count(entry.first.regionId))
-      intersect(entry.second, NonZeroFact::Zero);
-  for (const auto &entry : out.regionMemory_.smashedEntries())
-    if (out.zeroInitRegions_.count(entry.first))
-      intersect(entry.second.val, NonZeroFact::Zero);
+  if (zeroInitRegions_.sameBacking(other.zeroInitRegions_)) {
+    out.zeroInitRegions_ = zeroInitRegions_;
+  } else if (zeroInitRegions_.empty()) {
+    out.zeroInitRegions_ = other.zeroInitRegions_;
+  } else if (other.zeroInitRegions_.empty()) {
+    out.zeroInitRegions_ = zeroInitRegions_;
+  } else {
+    out.zeroInitRegions_ = zeroInitRegions_;
+    out.zeroInitRegions().insert(other.zeroInitRegions().begin(),
+                                 other.zeroInitRegions().end());
+  }
+  if (regionMemory_.sameBacking(other.regionMemory_)) {
+    out.regionMemory_ = regionMemory_;
+  } else if (regionMemory_.empty()) {
+    out.regionMemory_ = other.regionMemory_;
+  } else if (other.regionMemory_.empty()) {
+    out.regionMemory_ = regionMemory_;
+  } else {
+    out.regionMemory_ = regionMemory_;
+    out.regionMemory().meetWithFn(other.regionMemory(), intersect);
+  }
+  if (!out.zeroInitRegions_.empty()) {
+    for (const auto &entry : out.regionMemory().entries())
+      if (out.zeroInitRegions().count(entry.first.regionId))
+        intersect(entry.second, NonZeroFact::Zero);
+    for (const auto &entry : out.regionMemory().smashedEntries())
+      if (out.zeroInitRegions().count(entry.first))
+        intersect(entry.second.val, NonZeroFact::Zero);
+  }
   return conflict ? NonZeroState(true) : out;
 }
 
 void NonZeroState::project(const std::set<const llvm::Value *> &keep) {
-  for (auto it = facts_.begin(); it != facts_.end();)
+  if (facts_.empty())
+    return;
+  bool anyErase = false;
+  for (const auto &entry : facts_.read()) {
+    if (!llvm::isa<llvm::Constant>(entry.first) && !keep.count(entry.first)) {
+      anyErase = true;
+      break;
+    }
+  }
+  if (!anyErase)
+    return;
+  auto &m = facts_.write();
+  for (auto it = m.begin(); it != m.end();)
     if (!llvm::isa<llvm::Constant>(it->first) && !keep.count(it->first))
-      it = facts_.erase(it);
+      it = m.erase(it);
     else
       ++it;
 }
@@ -152,16 +214,18 @@ void NonZeroState::rename(const std::map<const llvm::Value *, const llvm::Value 
       throw std::invalid_argument(
           "Nonzero renaming must be injective and preserve types");
   }
-  if (isBottom_)
+  if (isBottom_ || names.empty())
     return;
-  const auto before = facts_;
+  const CowStorage<Map> before = facts_;
   for (const auto &entry : names) {
-    facts_.erase(entry.first);
-    facts_.erase(entry.second);
+    set(entry.first, NonZeroFact::Top);
+    set(entry.second, NonZeroFact::Top);
   }
+  const auto &beforeRaw = before.read();
   for (const auto &entry : names) {
-    const auto value = before.find(entry.first);
-    set(entry.second, value == before.end() ? NonZeroFact::Top : value->second);
+    const auto value = beforeRaw.find(entry.first);
+    set(entry.second,
+        value == beforeRaw.end() ? NonZeroFact::Top : value->second);
   }
 }
 
@@ -189,15 +253,20 @@ bool NonZeroDomain::leq(const State &a, const State &b) const {
     return true;
   if (b.isBottom())
     return false;
-  for (const auto &kv : b.facts()) {
-    if (a.get(kv.first) != kv.second)
-      return false;
+  if (!a.facts_.sameBacking(b.facts_)) {
+    for (const auto &kv : b.facts()) {
+      if (a.get(kv.first) != kv.second)
+        return false;
+    }
   }
-  if (!a.regionMemory().leq(b.regionMemory()))
+  if (!a.regionMemory_.sameBacking(b.regionMemory_) &&
+      !a.regionMemory().leq(b.regionMemory()))
     return false;
-  for (uint32_t z : b.zeroInitRegions()) {
-    if (a.zeroInitRegions().count(z) == 0)
-      return false;
+  if (!a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+    for (uint32_t z : b.zeroInitRegions()) {
+      if (a.zeroInitRegions().count(z) == 0)
+        return false;
+    }
   }
   return true;
 }
@@ -207,16 +276,32 @@ NonZeroDomain::State NonZeroDomain::join(const State &a, const State &b) const {
     return b;
   if (b.isBottom())
     return a;
+  if (a.facts_.sameBacking(b.facts_) &&
+      a.regionMemory_.sameBacking(b.regionMemory_) &&
+      a.zeroInitRegions_.sameBacking(b.zeroInitRegions_))
+    return a;
   State out(false);
-  for (const auto &kv : a.facts()) {
-    if (b.get(kv.first) == kv.second)
-      out.set(kv.first, kv.second);
+  if (a.facts_.sameBacking(b.facts_)) {
+    out.facts_ = a.facts_;
+  } else if (!a.facts_.empty() && !b.facts_.empty()) {
+    for (const auto &kv : a.facts()) {
+      if (b.get(kv.first) == kv.second)
+        out.set(kv.first, kv.second);
+    }
   }
-  out.regionMemory() = a.regionMemory();
-  out.regionMemory().joinWith(b.regionMemory());
-  for (uint32_t z : a.zeroInitRegions()) {
-    if (b.zeroInitRegions().count(z) != 0)
-      out.zeroInitRegions().insert(z);
+  if (a.regionMemory_.sameBacking(b.regionMemory_)) {
+    out.regionMemory_ = a.regionMemory_;
+  } else if (!a.regionMemory_.empty() && !b.regionMemory_.empty()) {
+    out.regionMemory_ = a.regionMemory_;
+    out.regionMemory().joinWith(b.regionMemory());
+  }
+  if (a.zeroInitRegions_.sameBacking(b.zeroInitRegions_)) {
+    out.zeroInitRegions_ = a.zeroInitRegions_;
+  } else if (!a.zeroInitRegions_.empty() && !b.zeroInitRegions_.empty()) {
+    for (uint32_t z : a.zeroInitRegions()) {
+      if (b.zeroInitRegions().count(z) != 0)
+        out.zeroInitRegions().insert(z);
+    }
   }
   return out;
 }
@@ -270,6 +355,21 @@ NonZeroDomain::State NonZeroDomain::applyBlockWiseHavoc(
         ++zit;
     }
   };
+  auto isHandledAtomicWrite = [&](const llvm::Instruction &I) -> bool {
+    if (!O)
+      return false;
+    if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      llvm::Type *valTy = RMW->getValOperand()->getType();
+      return valTy && valTy->isSized() &&
+             !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      llvm::Type *valTy = CX->getNewValOperand()->getType();
+      return valTy && valTy->isSized() &&
+             !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    return false;
+  };
   auto it = segmentStart ? segmentStart->getIterator() : bb->begin();
   while (it != bb->end() && llvm::isa<llvm::PHINode>(&*it))
     ++it;
@@ -277,12 +377,34 @@ NonZeroDomain::State NonZeroDomain::applyBlockWiseHavoc(
     const llvm::Instruction &I = *it;
     if (&I == stopBefore || I.isTerminator())
       break;
-    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
-      out.regionMemory().clear();
-      out.zeroInitRegions().clear();
+    const bool handledAtomic = isHandledAtomicWrite(I);
+    if (!handledAtomic && needsConservativeMemoryHavoc(I, O != nullptr)) {
+      out.regionMemory_.clear();
+      out.zeroInitRegions_.clear();
     }
     if (O) {
-      if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+      if (handledAtomic) {
+        const llvm::Value *ptrOp = nullptr;
+        llvm::Type *valTy = nullptr;
+        if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+          ptrOp = RMW->getPointerOperand();
+          valTy = RMW->getValOperand()->getType();
+        } else {
+          const auto *CX = llvm::cast<llvm::AtomicCmpXchgInst>(&I);
+          ptrOp = CX->getPointerOperand();
+          valTy = CX->getNewValOperand()->getType();
+        }
+        const uint64_t accessBytes = dl.getTypeStoreSize(valTy).getFixedSize();
+        ResolvedAccess ra = O->resolveAccess(F, &I, ptrOp, accessBytes, valTy);
+        if (ra.kind == AccessResolutionKind::ExactTargets &&
+            !ra.targets.empty()) {
+          for (const RegionKey &rk : ra.targets)
+            out.zeroInitRegions().erase(rk.regionId);
+          out.regionMemory().havocRegions(ra.targets);
+        } else if (ra.kind != AccessResolutionKind::NullOnly) {
+          havocNonConfined();
+        }
+      } else if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
         const auto ts = dl.getTypeStoreSize(SI->getValueOperand()->getType());
         if (ts.isScalable()) {
           havocNonConfined();
@@ -340,21 +462,44 @@ NonZeroDomain::State NonZeroDomain::post(const Transition &t, const State &in) c
   const llvm::Function &F = *t.source->getParent();
   const HeapRegionOracle *O = resolveOracle(F.getParent());
   const llvm::DataLayout &dl = F.getParent()->getDataLayout();
+  auto havocNonConfined = [&]() {
+    if (!O) {
+      out.regionMemory_.clear();
+      out.zeroInitRegions_.clear();
+      return;
+    }
+    out.regionMemory().eraseIf([&](const RegionKey &k) {
+      return !O->isStrictlyLocalTo(k.regionId, F);
+    });
+    for (auto zit = out.zeroInitRegions().begin();
+         zit != out.zeroInitRegions().end();) {
+      if (!O->isStrictlyLocalTo(*zit, F))
+        zit = out.zeroInitRegions().erase(zit);
+      else
+        ++zit;
+    }
+  };
+  auto isHandledAtomicWrite = [&](const llvm::Instruction &I) -> bool {
+    if (!O)
+      return false;
+    if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+      llvm::Type *valTy = RMW->getValOperand()->getType();
+      return valTy && valTy->isSized() &&
+             !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    if (const auto *CX = llvm::dyn_cast<llvm::AtomicCmpXchgInst>(&I)) {
+      llvm::Type *valTy = CX->getNewValOperand()->getType();
+      return valTy && valTy->isSized() &&
+             !dl.getTypeStoreSize(valTy).isScalable();
+    }
+    return false;
+  };
   auto applyCallEffect = [&](const llvm::CallBase &CB) {
     if (!O)
       return;
     const CallModRefEffect eff = O->resolveModRef(CB);
     if (eff.modifiesUnknownMemory) {
-      out.regionMemory().eraseIf([&](const RegionKey &k) {
-        return !O->isStrictlyLocalTo(k.regionId, F);
-      });
-      for (auto zit = out.zeroInitRegions().begin();
-           zit != out.zeroInitRegions().end();) {
-        if (!O->isStrictlyLocalTo(*zit, F))
-          zit = out.zeroInitRegions().erase(zit);
-        else
-          ++zit;
-      }
+      havocNonConfined();
     } else if (!eff.modifiedRegions.empty()) {
       out.regionMemory().havocRegions(eff.modifiedRegions);
       for (const RegionKey &mk : eff.modifiedRegions)
@@ -403,9 +548,35 @@ NonZeroDomain::State NonZeroDomain::post(const Transition &t, const State &in) c
     const llvm::Instruction &I = *it;
     if (&I == t.stopBefore || I.isTerminator())
       break;
-    if (needsConservativeMemoryHavoc(I, O != nullptr)) {
-      out.regionMemory().clear();
-      out.zeroInitRegions().clear();
+    const bool handledAtomic = isHandledAtomicWrite(I);
+    if (!handledAtomic && needsConservativeMemoryHavoc(I, O != nullptr)) {
+      out.regionMemory_.clear();
+      out.zeroInitRegions_.clear();
+    }
+    if (handledAtomic) {
+      const llvm::Value *ptrOp = nullptr;
+      llvm::Type *valTy = nullptr;
+      if (const auto *RMW = llvm::dyn_cast<llvm::AtomicRMWInst>(&I)) {
+        ptrOp = RMW->getPointerOperand();
+        valTy = RMW->getValOperand()->getType();
+      } else {
+        const auto *CX = llvm::cast<llvm::AtomicCmpXchgInst>(&I);
+        ptrOp = CX->getPointerOperand();
+        valTy = CX->getNewValOperand()->getType();
+      }
+      const uint64_t accessBytes = dl.getTypeStoreSize(valTy).getFixedSize();
+      ResolvedAccess ra = O->resolveAccess(F, &I, ptrOp, accessBytes, valTy);
+      if (ra.kind == AccessResolutionKind::ExactTargets &&
+          !ra.targets.empty()) {
+        for (const RegionKey &rk : ra.targets)
+          out.zeroInitRegions().erase(rk.regionId);
+        out.regionMemory().havocRegions(ra.targets);
+      } else if (ra.kind != AccessResolutionKind::NullOnly) {
+        havocNonConfined();
+      }
+      if (I.getType()->isIntegerTy() || I.getType()->isPointerTy())
+        out.set(&I, NonZeroFact::Top);
+      continue;
     }
     if (I.getType()->isVoidTy()) {
       if (const auto *SI = llvm::dyn_cast<llvm::StoreInst>(&I)) {
@@ -418,26 +589,187 @@ NonZeroDomain::State NonZeroDomain::post(const Transition &t, const State &in) c
                                        : queryFact(out, SI->getValueOperand());
             ResolvedAccess ra = O->resolveAccess(
                 F, &I, SI->getPointerOperand(), ts.getFixedSize(), valTy);
+            recoverExactAccessOffsets(ra, SI->getPointerOperand(), O, &dl);
             if (ra.kind == AccessResolutionKind::ExactTargets) {
               for (const RegionKey &rk : ra.targets)
                 out.zeroInitRegions().erase(rk.regionId);
               out.regionMemory().store(ra.targets, vf);
             } else if (ra.kind == AccessResolutionKind::Unknown) {
-              out.regionMemory().eraseIf([&](const RegionKey &k) {
-                return !O->isStrictlyLocalTo(k.regionId, F);
-              });
-              for (auto zit = out.zeroInitRegions().begin();
-                   zit != out.zeroInitRegions().end();) {
-                if (!O->isStrictlyLocalTo(*zit, F))
-                  zit = out.zeroInitRegions().erase(zit);
-                else
-                  ++zit;
-              }
+              havocNonConfined();
             }
           }
         }
         if (refineOnDereference_)
           refineDereferencedPointer(out, SI->getPointerOperand(), F);
+      } else if (const auto *MSI = llvm::dyn_cast<llvm::MemSetInst>(&I)) {
+        if (O && !MSI->isVolatile()) {
+          std::optional<uint64_t> setLen;
+          if (const auto *CI =
+                  llvm::dyn_cast<llvm::ConstantInt>(MSI->getLength())) {
+            if (!CI->isNegative() && CI->getValue().getActiveBits() <= 63)
+              setLen = CI->getZExtValue();
+          }
+          ResolvedAccess ra = O->resolveAccess(
+              F, &I, MSI->getRawDest(), setLen.value_or(0), nullptr);
+          if (ra.kind == AccessResolutionKind::Unknown) {
+            havocNonConfined();
+          } else if (ra.kind == AccessResolutionKind::ExactTargets &&
+                     !ra.targets.empty()) {
+            const bool isZeroByte =
+                (queryFact(out, MSI->getValue()) == NonZeroFact::Zero);
+            if (ra.targets.size() == 1 && ra.targets.front().isValid()) {
+              const RegionKey &dstKey = ra.targets.front();
+              const uint32_t rid = dstKey.regionId;
+              const bool wasZeroInit = out.zeroInitRegions().count(rid) != 0;
+              if (dstKey.offset >= 0 && setLen && *setLen > 0) {
+                out.regionMemory().havocRegions(
+                    {RegionKey{rid, dstKey.offset, *setLen, dstKey.isSummary}});
+                if (isZeroByte && wasZeroInit) {
+                  out.regionMemory().setSmashed(rid, NonZeroFact::Zero, 0);
+                } else {
+                  out.zeroInitRegions().erase(rid);
+                }
+              } else {
+                out.regionMemory().havocRegionId(rid);
+                out.zeroInitRegions().erase(rid);
+              }
+              if (dstKey.offset == 0 && O->isSingleLiveObjectRegion(rid) &&
+                  setLen && isZeroByte) {
+                if (auto objSz = O->getConstantObjectSizeBytes(rid);
+                    objSz && *setLen >= *objSz) {
+                  out.regionMemory().setSmashed(rid, NonZeroFact::Zero, 0);
+                  out.zeroInitRegions().insert(rid);
+                }
+              }
+            } else {
+              for (const RegionKey &rk : ra.targets) {
+                out.regionMemory().havocRegionId(rk.regionId);
+                out.zeroInitRegions().erase(rk.regionId);
+              }
+            }
+          }
+        } else {
+          applyCallEffect(*MSI);
+        }
+      } else if (const auto *MTI = llvm::dyn_cast<llvm::MemTransferInst>(&I)) {
+        bool handled = false;
+        if (O && !MTI->isVolatile()) {
+          std::optional<uint64_t> copyLen;
+          if (const auto *CI =
+                  llvm::dyn_cast<llvm::ConstantInt>(MTI->getLength())) {
+            if (!CI->isNegative() && CI->getValue().getActiveBits() <= 63 &&
+                !CI->isZero())
+              copyLen = CI->getZExtValue();
+          }
+          if (copyLen && *copyLen > 0) {
+            const uint64_t N = *copyLen;
+            ResolvedAccess dstRA =
+                O->resolveAccess(F, &I, MTI->getRawDest(), N, nullptr);
+            ResolvedAccess srcRA =
+                O->resolveAccess(F, &I, MTI->getRawSource(), N, nullptr);
+            recoverExactAccessOffsets(dstRA, MTI->getRawDest(), O, &dl);
+            recoverExactAccessOffsets(srcRA, MTI->getRawSource(), O, &dl);
+            if (dstRA.kind == AccessResolutionKind::ExactTargets &&
+                srcRA.kind == AccessResolutionKind::ExactTargets &&
+                dstRA.targets.size() == 1 && srcRA.targets.size() == 1) {
+              const RegionKey &dstKey = dstRA.targets.front();
+              const RegionKey &srcKey = srcRA.targets.front();
+              if (dstKey.isValid() && srcKey.isValid() && dstKey.offset >= 0 &&
+                  srcKey.offset >= 0) {
+                const uint32_t dstRegion = dstKey.regionId;
+                const int64_t dstOff = dstKey.offset;
+                const uint32_t srcRegion = srcKey.regionId;
+                const int64_t srcOff = srcKey.offset;
+                const bool dstMustAlias = !dstKey.isSummary;
+                const __int128 srcLo = srcOff;
+                const __int128 srcHi = srcLo + static_cast<__int128>(N);
+
+                std::vector<std::pair<RegionKey, NonZeroFact>> snapped;
+                for (const auto &entry : out.regionMemory().entries()) {
+                  const RegionKey &k = entry.first;
+                  if (k.regionId != srcRegion || k.isWholeObject())
+                    continue;
+                  const __int128 cLo = k.offset;
+                  const __int128 cHi = cLo + static_cast<__int128>(k.size);
+                  if (cLo >= srcLo && cHi <= srcHi) {
+                    const NonZeroFact f = out.regionMemory().lookup(k);
+                    if (f != NonZeroFact::Top)
+                      snapped.emplace_back(k, f);
+                  }
+                }
+                const bool srcWasZeroInit =
+                    out.zeroInitRegions().count(srcRegion) != 0;
+                const bool dstWasZeroInit =
+                    out.zeroInitRegions().count(dstRegion) != 0;
+
+                std::vector<std::pair<RegionKey, NonZeroFact>> dstWeak;
+                if (!dstMustAlias) {
+                  for (const auto &item : snapped) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, true};
+                    NonZeroFact joined =
+                        joinFacts(out.regionMemory().lookup(dk), item.second);
+                    if (joined != NonZeroFact::Top)
+                      dstWeak.emplace_back(dk, joined);
+                  }
+                }
+
+                const RegionKey dstRange{dstRegion, dstOff, N, !dstMustAlias};
+                out.regionMemory().havocRegions({dstRange});
+                if (!(srcWasZeroInit && dstWasZeroInit))
+                  out.zeroInitRegions().erase(dstRegion);
+
+                if (srcWasZeroInit && dstMustAlias) {
+                  if (dstOff == 0 && O->isSingleLiveObjectRegion(dstRegion)) {
+                    if (auto objSz = O->getConstantObjectSizeBytes(dstRegion);
+                        objSz && N >= *objSz) {
+                      out.regionMemory().setSmashed(dstRegion,
+                                                    NonZeroFact::Zero, 0);
+                      out.zeroInitRegions().insert(dstRegion);
+                    } else if (dstWasZeroInit) {
+                      out.regionMemory().setSmashed(dstRegion,
+                                                    NonZeroFact::Zero, 0);
+                    }
+                  } else if (dstWasZeroInit) {
+                    out.regionMemory().setSmashed(dstRegion, NonZeroFact::Zero,
+                                                  0);
+                  }
+                } else if (srcWasZeroInit && dstWasZeroInit) {
+                  out.regionMemory().setSmashed(dstRegion, NonZeroFact::Zero,
+                                                0);
+                }
+
+                if (dstMustAlias) {
+                  for (const auto &item : snapped) {
+                    const __int128 newOff128 =
+                        static_cast<__int128>(dstOff) +
+                        (static_cast<__int128>(item.first.offset) - srcLo);
+                    if (newOff128 < 0 ||
+                        newOff128 > static_cast<__int128>(
+                                        std::numeric_limits<int64_t>::max()))
+                      continue;
+                    RegionKey dk{dstRegion, static_cast<int64_t>(newOff128),
+                                 item.first.size, false};
+                    out.regionMemory().strongUpdate(dk, item.second);
+                  }
+                } else {
+                  for (const auto &item : dstWeak)
+                    out.regionMemory().strongUpdate(item.first, item.second);
+                }
+                handled = true;
+              }
+            }
+          }
+        }
+        if (!handled)
+          applyCallEffect(*MTI);
       } else if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
         bool isAssume = false;
         const llvm::Value *calleeOp =
@@ -482,6 +814,7 @@ NonZeroDomain::State NonZeroDomain::post(const Transition &t, const State &in) c
           ResolvedAccess ra = O->resolveAccess(
               F, &I, LI->getPointerOperand(), ts.getFixedSize(),
               LI->getType());
+          recoverExactAccessOffsets(ra, LI->getPointerOperand(), O, &dl);
           if (ra.kind == AccessResolutionKind::ExactTargets &&
               !ra.targets.empty()) {
             bool hasFirst = false;
@@ -548,8 +881,8 @@ NonZeroDomain::State NonZeroDomain::postCall(const Transition &t,
     if (!isFunctionLocalValue(caller, kv.first))
       projected.set(kv.first, kv.second);
   }
-  projected.regionMemory() = callerState.regionMemory();
-  projected.zeroInitRegions() = callerState.zeroInitRegions();
+  projected.regionMemory_ = callerState.regionMemory_;
+  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
   if (O) {
     projected.regionMemory().eraseIf([&](const RegionKey &k) {
       return (caller && O->isStrictlyLocalTo(k.regionId, *caller)) ||
@@ -594,8 +927,8 @@ NonZeroDomain::State NonZeroDomain::postReturn(const Transition &t, const State 
     if (!isFunctionLocalValue(callee, kv.first))
       out.set(kv.first, kv.second);
   }
-  out.regionMemory() = calleeSummary.regionMemory();
-  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
+  out.regionMemory_ = calleeSummary.regionMemory_;
+  out.zeroInitRegions_ = calleeSummary.zeroInitRegions_;
   if (O) {
     auto privateFrame = [&](uint32_t id) {
       return (callee && O->isLocalAllocaOf(id, *callee)) ||

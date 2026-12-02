@@ -203,12 +203,154 @@ struct ExplicitRegionOps {
 /// State: map Value* -> optional constant + optional region memory (when AA is
 /// set).
 struct ExplicitValueState {
+  using Map = std::unordered_map<const llvm::Value *, ExplicitValue>;
   using RegionMap = RegionMemoryMap<ExplicitValue, ExplicitRegionOps>;
+
+  class CowMap {
+  public:
+    using key_type = typename Map::key_type;
+    using mapped_type = typename Map::mapped_type;
+    using value_type = typename Map::value_type;
+    using size_type = typename Map::size_type;
+    using iterator = typename Map::iterator;
+    using const_iterator = typename Map::const_iterator;
+
+    CowMap() : ptr_(emptyShared()) {}
+    CowMap(const CowMap &) = default;
+    CowMap &operator=(const CowMap &) = default;
+    CowMap(CowMap &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowMap &operator=(CowMap &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const Map &raw() const { return *ptr_; }
+    Map &rawMut() {
+      ensureUnique();
+      return *ptr_;
+    }
+    operator const Map &() const { return *ptr_; }
+
+    bool sameBacking(const CowMap &other) const { return ptr_ == other.ptr_; }
+    bool empty() const { return ptr_->empty(); }
+    size_type size() const { return ptr_->size(); }
+    size_type count(const key_type &k) const { return ptr_->count(k); }
+
+    const_iterator find(const key_type &k) const { return ptr_->find(k); }
+    const_iterator begin() const { return ptr_->begin(); }
+    const_iterator end() const { return ptr_->end(); }
+    const_iterator cbegin() const { return ptr_->cbegin(); }
+    const_iterator cend() const { return ptr_->cend(); }
+
+    iterator find(const key_type &k) {
+      ensureUnique();
+      return ptr_->find(k);
+    }
+    iterator begin() {
+      ensureUnique();
+      return ptr_->begin();
+    }
+    iterator end() {
+      ensureUnique();
+      return ptr_->end();
+    }
+
+    mapped_type &operator[](const key_type &k) {
+      ensureUnique();
+      return (*ptr_)[k];
+    }
+
+    size_type erase(const key_type &k) {
+      if (ptr_->find(k) == ptr_->end())
+        return 0;
+      if (ptr_->size() == 1) {
+        ptr_ = emptyShared();
+        return 1;
+      }
+      ensureUnique();
+      return ptr_->erase(k);
+    }
+    iterator erase(const_iterator pos) {
+      ensureUnique();
+      return ptr_->erase(pos);
+    }
+    iterator erase(iterator pos) {
+      ensureUnique();
+      return ptr_->erase(pos);
+    }
+
+    void clear() { ptr_ = emptyShared(); }
+
+    bool operator==(const CowMap &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowMap &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<Map> &emptyShared() {
+      static const std::shared_ptr<Map> kEmpty = std::make_shared<Map>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() != 1)
+        ptr_ = std::make_shared<Map>(*ptr_);
+    }
+    std::shared_ptr<Map> ptr_;
+  };
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> kEmpty = std::make_shared<T>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() != 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+    std::shared_ptr<T> ptr_;
+  };
+
   bool isBottom_ = false;
-  std::unordered_map<const llvm::Value *, ExplicitValue> map_;
-  std::unordered_map<const llvm::Value *, ExplicitValue> memory_;
-  RegionMap regionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
+  CowMap map_;
+  CowMap memory_;
+  CowStorage<RegionMap> regionMemory_;
+  CowStorage<std::set<uint32_t>> zeroInitRegions_;
 
   ExplicitValueState() = default;
   explicit ExplicitValueState(bool isBottom) : isBottom_(isBottom) {}
@@ -218,14 +360,16 @@ struct ExplicitValueState {
   static ExplicitValue literalValue(const llvm::Value *v);
   std::optional<ExplicitValue> get(const llvm::Value *v) const;
   void set(const llvm::Value *v, ExplicitValue val);
+  const Map &values() const { return map_.raw(); }
   std::optional<ExplicitValue> getMemory(const llvm::Value *region) const;
   void setMemory(const llvm::Value *region, ExplicitValue val);
+  const Map &memory() const { return memory_.raw(); }
   void clearMemory() { memory_.clear(); }
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
+  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_.write(); }
   const std::set<uint32_t> &zeroInitRegions() const {
-    return zeroInitRegions_;
+    return zeroInitRegions_.read();
   }
 
   bool operator==(const ExplicitValueState &rhs) const;

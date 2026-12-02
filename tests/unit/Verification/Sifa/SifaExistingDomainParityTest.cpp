@@ -1,8 +1,8 @@
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
-#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Numeric/NumericDomain.h"
+#include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "gtest/gtest.h"
 
 using namespace llvm;

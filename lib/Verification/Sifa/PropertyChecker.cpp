@@ -9,7 +9,10 @@
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/CallGraph.h"
 #include "Verification/Sifa/Cfg/Transition.h"
+#include "Verification/Sifa/Domain/Core/BackwardTransfer.h"
 #include "Verification/Sifa/Domain/Core/CompoundDomain.h"
+#include "Verification/Sifa/Domain/Core/MemoryValueDomain.h"
+#include "Verification/Sifa/Domain/Core/PartitioningDomain.h"
 #include "Verification/Sifa/Domain/Core/ProductDomain.h"
 #include "Verification/Sifa/Domain/Core/ReducedProductDomain.h"
 #include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
@@ -22,9 +25,11 @@
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/NonZeroDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/SignDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/TermNumericDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/UninitializedDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
@@ -57,6 +62,8 @@
 
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
+#include "llvm/IR/CFG.h"
+#include "llvm/IR/ConstantRange.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Function.h"
@@ -991,6 +998,144 @@ struct NativeQueryTraits<TermNumericDomain<NumDomainT>> {
   }
 };
 
+template <typename BaseDomT>
+struct NativeQueryTraits<PartitioningDomain<Transition, BaseDomT>> {
+  using Dom = PartitioningDomain<Transition, BaseDomT>;
+  using State = typename Dom::State;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    if (s.isBottom())
+      return Interval::bottom();
+    Interval acc = Interval::bottom();
+    for (const auto &kv : s.partitions()) {
+      acc = acc.join(NativeQueryTraits<BaseDomT>::queryInterval(kv.second, v));
+      if (acc.isTop())
+        return acc;
+    }
+    return acc;
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue acc = PointerAbstractValue::bottom();
+    for (const auto &kv : s.partitions()) {
+      acc = acc.join(
+          NativeQueryTraits<BaseDomT>::queryPointer(kv.second, v, oracle));
+      if (acc.isTop())
+        return acc;
+    }
+    return acc;
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    Interval acc = Interval::bottom();
+    for (const auto &kv : s.partitions()) {
+      acc = acc.join(NativeQueryTraits<BaseDomT>::queryPtrRemainingBytes(
+          kv.second, v, oracle));
+      if (acc.isTop())
+        return acc;
+    }
+    return acc;
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom())
+      return NonZeroFact::Top;
+    bool first = true;
+    NonZeroFact acc = NonZeroFact::Top;
+    for (const auto &kv : s.partitions()) {
+      const NonZeroFact partNz = queryNativeZeroFact<BaseDomT>(kv.second, v);
+      if (partNz == NonZeroFact::Top)
+        return NonZeroFact::Top;
+      if (first) {
+        acc = partNz;
+        first = false;
+      } else if (acc != partNz) {
+        return NonZeroFact::Top;
+      }
+    }
+    return first ? NonZeroFact::Top : acc;
+  }
+};
+
+template <typename BaseDomT>
+struct NativeQueryTraits<MemoryValueDomain<BaseDomT>> {
+  using Dom = MemoryValueDomain<BaseDomT>;
+  using State = typename Dom::State;
+  static Interval queryInterval(const State &s, const llvm::Value *v) {
+    if (s.isBottom())
+      return Interval::bottom();
+    return NativeQueryTraits<BaseDomT>::queryInterval(s.base, v);
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return Dom::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    const PointerAbstractValue pv = Dom::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom())
+      return NonZeroFact::Top;
+    return queryNativeZeroFact<BaseDomT>(s.base, v);
+  }
+};
+
+template <> struct NativeQueryTraits<UninitializedDomain> {
+  using State = UninitializedState;
+  static Interval queryInterval(const State &s, const llvm::Value *) {
+    return s.isBottom() ? Interval::bottom() : Interval::top();
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *,
+               const symabs_ai::HeapRegionOracle *) {
+    return s.isBottom() ? PointerAbstractValue::bottom()
+                        : PointerAbstractValue::top();
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *,
+                         const symabs_ai::HeapRegionOracle *) {
+    return s.isBottom() ? Interval::bottom() : Interval::top();
+  }
+};
+
+template <> struct NativeQueryTraits<LifetimeDomain> {
+  using State = LifetimeState;
+  static Interval queryInterval(const State &s, const llvm::Value *) {
+    return s.isBottom() ? Interval::bottom() : Interval::top();
+  }
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle) {
+    return LifetimeDomain::queryPointer(s, v, oracle);
+  }
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle) {
+    if (s.isBottom())
+      return Interval::bottom();
+    const PointerAbstractValue pv = LifetimeDomain::queryPointer(s, v, oracle);
+    if (pv.isBottom())
+      return Interval::bottom();
+    if (pv.isDefinitelyNull())
+      return Interval::point(0);
+    return pv.allocBytes.subtract(pv.offset);
+  }
+};
+
 template <typename BaseDomainT>
 struct CombinedQuery {
   using BaseState = typename BaseDomainT::State;
@@ -1614,6 +1759,689 @@ void seedBaseEntryGlobals(
   seedBaseEntryGlobals(st.second, inits, oracle);
 }
 
+template <typename BaseState>
+void seedBaseEntryGlobals(
+    PartitioningState<BaseState> &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  for (auto &kv : st.partitions())
+    seedBaseEntryGlobals(kv.second, inits, oracle);
+}
+
+template <typename BaseState>
+void seedBaseEntryGlobals(
+    MemoryValueState<BaseState> &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  seedBaseEntryGlobals(st.base, inits, oracle);
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.intervalMemory.strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerMemory.strongUpdate(eg.key, PointerAbstractValue::nullPtr());
+        st.intervalMemory.strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        if constexpr (std::is_same_v<BaseState, PackedOctagonState>) {
+          st.pointerMemory.strongUpdate(
+              eg.key, MemoryValueDomain<PackedOctagonDomain>::queryPointer(
+                          st, eg.value.ptrTarget, oracle));
+        }
+      }
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    UninitializedState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *) {
+  for (const auto &eg : inits) {
+    if (eg.key.isValid() && eg.key.offset >= 0 && eg.key.size > 0) {
+      st.memory().writeRange(eg.key.regionId, eg.key.offset, eg.key.size,
+                             UninitializedValue::initialized(),
+                             /*mustAlias=*/true);
+    }
+  }
+}
+
+void seedBaseEntryGlobals(
+    LifetimeState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *) {
+  for (const auto &eg : inits) {
+    if (eg.key.isValid())
+      st.setRegionLifetime(eg.key.regionId, LifetimeValue::allocated());
+  }
+}
+
+template <typename D, typename = void>
+struct HasAssumeConditionMethod : std::false_type {};
+template <typename D>
+struct HasAssumeConditionMethod<
+    D, std::void_t<decltype(std::declval<const D &>().assumeCondition(
+           std::declval<const typename D::State &>(),
+           std::declval<const llvm::Value *>(), std::declval<bool>()))>>
+    : std::true_type {};
+
+template <typename DomainT>
+typename DomainT::State assumeConditionIfSupported(const DomainT &dom,
+                                                   const typename DomainT::State &s,
+                                                   const llvm::Value *cond,
+                                                   bool truthy) {
+  if constexpr (HasAssumeConditionMethod<DomainT>::value) {
+    return dom.assumeCondition(s, cond, truthy);
+  } else {
+    (void)dom;
+    (void)cond;
+    (void)truthy;
+    return s;
+  }
+}
+
+//===----------------------------------------------------------------------===//
+// Forward-Backward Warning Refinement (BackwardTransfer)
+//===----------------------------------------------------------------------===//
+
+template <typename DomainT> struct IsBackwardRefinableBase : std::false_type {};
+template <> struct IsBackwardRefinableBase<IntervalDomain> : std::true_type {};
+template <>
+struct IsBackwardRefinableBase<WrappedIntervalDomain> : std::true_type {};
+template <>
+struct IsBackwardRefinableBase<SplitWrappedIntervalDomain> : std::true_type {};
+template <> struct IsBackwardRefinableBase<KnownBitsDomain> : std::true_type {};
+template <>
+struct IsBackwardRefinableBase<CongruenceDomain> : std::true_type {};
+template <> struct IsBackwardRefinableBase<OctagonDomain> : std::true_type {};
+
+template <typename DomainT>
+void refineVarZeroForBackward(typename DomainT::State &state,
+                              const llvm::Value *v, unsigned bw) {
+  if (!v || bw == 0 || bw > 64)
+    return;
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    if (!CI->isZero())
+      state.setBottom(true);
+    return;
+  }
+  if constexpr (std::is_same_v<DomainT, IntervalDomain> ||
+                std::is_same_v<DomainT, OctagonDomain>) {
+    DomainT::refineInterval(state, v, Interval::point(0));
+  } else if constexpr (std::is_same_v<DomainT, SplitWrappedIntervalDomain>) {
+    SplitWrappedIntervalDomain::refineSplitWrapped(
+        state, v, SplitWrappedInterval::point(0, bw));
+  } else if constexpr (std::is_same_v<DomainT, WrappedIntervalDomain>) {
+    const WrappedInterval cur = WrappedIntervalDomain::queryWrapped(state, v);
+    const WrappedInterval met = cur.meet(WrappedInterval::point(0, bw));
+    if (met.isBottom())
+      state.setBottom(true);
+    else if (!llvm::isa<llvm::Constant>(v))
+      state.set(v, met);
+  } else if constexpr (std::is_same_v<DomainT, KnownBitsDomain>) {
+    KnownBitsDomain::refineKnownBits(
+        state, v, KnownBitsValue::constant(llvm::APInt(bw, 0)));
+  } else if constexpr (std::is_same_v<DomainT, CongruenceDomain>) {
+    const Congruence cur = CongruenceDomain::queryCongruence(state, v);
+    const Congruence met = cur.meet(Congruence::constant(0));
+    if (met.isBottom())
+      state.setBottom(true);
+    else if (!llvm::isa<llvm::Constant>(v))
+      state.set(v, met);
+  }
+}
+
+template <typename DomainT>
+void refineVarShiftNegForBackward(typename DomainT::State &state,
+                                  const llvm::Value *v, unsigned bw) {
+  if (!v || bw == 0 || bw > 64)
+    return;
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    const bool neg = (bw == 1) ? !CI->isZero() : (CI->getSExtValue() < 0);
+    if (!neg)
+      state.setBottom(true);
+    return;
+  }
+  if constexpr (std::is_same_v<DomainT, IntervalDomain> ||
+                std::is_same_v<DomainT, OctagonDomain>) {
+    DomainT::refineInterval(state, v, Interval{std::nullopt, int64_t{-1}, false});
+  } else if constexpr (std::is_same_v<DomainT, SplitWrappedIntervalDomain>) {
+    const SplitWrappedInterval negSW =
+        (bw == 1) ? SplitWrappedInterval::point(1, 1)
+                  : SplitWrappedInterval::fromSignedRange(
+                        SplitWrappedInterval::minSigned(bw), -1, bw);
+    SplitWrappedIntervalDomain::refineSplitWrapped(state, v, negSW);
+  } else if constexpr (std::is_same_v<DomainT, WrappedIntervalDomain>) {
+    const WrappedInterval negWI =
+        (bw == 1)
+            ? WrappedInterval::point(1, 1)
+            : WrappedInterval::makeRange(uint64_t{1} << (bw - 1),
+                                         WrappedInterval::maskForWidth(bw), bw);
+    const WrappedInterval cur = WrappedIntervalDomain::queryWrapped(state, v);
+    const WrappedInterval met = cur.meet(negWI);
+    if (met.isBottom())
+      state.setBottom(true);
+    else if (!llvm::isa<llvm::Constant>(v))
+      state.set(v, met);
+  } else if constexpr (std::is_same_v<DomainT, KnownBitsDomain>) {
+    if (bw == 1) {
+      KnownBitsDomain::refineKnownBits(
+          state, v, KnownBitsValue::constant(llvm::APInt(1, 1)));
+    } else {
+      llvm::KnownBits kb(bw);
+      kb.One.setSignBit();
+      KnownBitsDomain::refineKnownBits(
+          state, v, KnownBitsValue::fromKnownBits(std::move(kb)));
+    }
+  } else if constexpr (std::is_same_v<DomainT, CongruenceDomain>) {
+    if (bw == 1) {
+      const Congruence cur = CongruenceDomain::queryCongruence(state, v);
+      const Congruence met = cur.meet(Congruence::constant(1));
+      if (met.isBottom())
+        state.setBottom(true);
+      else if (!llvm::isa<llvm::Constant>(v))
+        state.set(v, met);
+    }
+  }
+}
+
+template <typename DomainT>
+void refineVarShiftGeBwForBackward(typename DomainT::State &state,
+                                   const llvm::Value *v, unsigned bw) {
+  if (!v || bw == 0 || bw > 64)
+    return;
+  if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(v)) {
+    const int64_t sval =
+        (bw == 1) ? static_cast<int64_t>(CI->getZExtValue()) : CI->getSExtValue();
+    if (sval < static_cast<int64_t>(bw))
+      state.setBottom(true);
+    return;
+  }
+  if constexpr (std::is_same_v<DomainT, IntervalDomain> ||
+                std::is_same_v<DomainT, OctagonDomain>) {
+    DomainT::refineInterval(
+        state, v, Interval{static_cast<int64_t>(bw), std::nullopt, false});
+  } else if constexpr (std::is_same_v<DomainT, SplitWrappedIntervalDomain>) {
+    if (bw == 1) {
+      SplitWrappedIntervalDomain::refineSplitWrapped(
+          state, v, SplitWrappedInterval::point(1, 1));
+    } else if (bw == 2) {
+      // All invalid i2 shift amounts ({2, 3}) are negative in signed i2 and
+      // already covered by the `< 0` disjunct.
+      state.setBottom(true);
+    } else {
+      const SplitWrappedInterval geSW = SplitWrappedInterval::fromSignedRange(
+          static_cast<int64_t>(bw), SplitWrappedInterval::maxSigned(bw), bw);
+      SplitWrappedIntervalDomain::refineSplitWrapped(state, v, geSW);
+    }
+  } else if constexpr (std::is_same_v<DomainT, WrappedIntervalDomain>) {
+    if (bw == 1) {
+      const WrappedInterval cur = WrappedIntervalDomain::queryWrapped(state, v);
+      const WrappedInterval met = cur.meet(WrappedInterval::point(1, 1));
+      if (met.isBottom())
+        state.setBottom(true);
+      else if (!llvm::isa<llvm::Constant>(v))
+        state.set(v, met);
+    } else if (bw == 2) {
+      state.setBottom(true);
+    } else {
+      const WrappedInterval geWI = WrappedInterval::makeRange(
+          static_cast<uint64_t>(bw), (uint64_t{1} << (bw - 1)) - 1, bw);
+      const WrappedInterval cur = WrappedIntervalDomain::queryWrapped(state, v);
+      const WrappedInterval met = cur.meet(geWI);
+      if (met.isBottom())
+        state.setBottom(true);
+      else if (!llvm::isa<llvm::Constant>(v))
+        state.set(v, met);
+    }
+  } else if constexpr (std::is_same_v<DomainT, KnownBitsDomain>) {
+    if (bw == 1) {
+      KnownBitsDomain::refineKnownBits(
+          state, v, KnownBitsValue::constant(llvm::APInt(1, 1)));
+    } else if (bw == 2) {
+      state.setBottom(true);
+    } else {
+      const llvm::ConstantRange cr(llvm::APInt(bw, bw),
+                                   llvm::APInt::getSignedMinValue(bw));
+      KnownBitsDomain::refineKnownBits(state, v,
+                                       KnownBitsValue::fromConstantRange(cr));
+    }
+  } else if constexpr (std::is_same_v<DomainT, CongruenceDomain>) {
+    if (bw == 1) {
+      const Congruence cur = CongruenceDomain::queryCongruence(state, v);
+      const Congruence met = cur.meet(Congruence::constant(1));
+      if (met.isBottom())
+        state.setBottom(true);
+      else if (!llvm::isa<llvm::Constant>(v))
+        state.set(v, met);
+    }
+  }
+}
+
+template <typename DomainT>
+std::optional<std::vector<typename DomainT::State>>
+buildViolatingPostStates(const DomainT &dom,
+                         const typename DomainT::State &preCheckState,
+                         const llvm::Instruction &checkInst,
+                         PropertyKind kind) {
+  using State = typename DomainT::State;
+  if (dom.isBottom(preCheckState))
+    return std::vector<State>{};
+
+  if (kind == PropertyKind::DivisionByZero) {
+    if (checkInst.getNumOperands() < 2)
+      return std::nullopt;
+    const llvm::Value *divisor = checkInst.getOperand(1);
+    if (!divisor || !divisor->getType()->isIntegerTy())
+      return std::nullopt;
+    const unsigned bw = divisor->getType()->getIntegerBitWidth();
+    if (bw == 0 || bw > 64)
+      return std::nullopt;
+    State bad = preCheckState;
+    refineVarZeroForBackward<DomainT>(bad, divisor, bw);
+    return std::vector<State>{std::move(bad)};
+  }
+
+  if (kind == PropertyKind::Assertion) {
+    const auto *CB = llvm::dyn_cast<llvm::CallBase>(&checkInst);
+    if (!CB || CB->arg_size() < 1)
+      return std::nullopt;
+    const llvm::Function *callee = getDirectCalledFunction(*CB);
+    if (!callee || !isPredicateAssertName(callee->getName()))
+      return std::nullopt;
+    const llvm::Value *cond = CB->getArgOperand(0);
+    if (!cond || !cond->getType()->isIntegerTy())
+      return std::nullopt;
+    const unsigned bw = cond->getType()->getIntegerBitWidth();
+    if (bw == 0 || bw > 64)
+      return std::nullopt;
+    State bad = dom.assumeCondition(preCheckState, cond, false);
+    if (!dom.isBottom(bad))
+      refineVarZeroForBackward<DomainT>(bad, cond, bw);
+    return std::vector<State>{std::move(bad)};
+  }
+
+  if (kind == PropertyKind::ShiftOutOfBounds) {
+    if (checkInst.getNumOperands() < 2)
+      return std::nullopt;
+    const llvm::Value *amt = checkInst.getOperand(1);
+    if (!amt || !amt->getType()->isIntegerTy())
+      return std::nullopt;
+    const unsigned bw = amt->getType()->getIntegerBitWidth();
+    if (bw == 0 || bw > 64)
+      return std::nullopt;
+    State badNeg = preCheckState;
+    refineVarShiftNegForBackward<DomainT>(badNeg, amt, bw);
+    State badGeBw = preCheckState;
+    refineVarShiftGeBwForBackward<DomainT>(badGeBw, amt, bw);
+    return std::vector<State>{std::move(badNeg), std::move(badGeBw)};
+  }
+
+  return std::nullopt;
+}
+
+template <typename DomainT, typename LookupPredFn>
+bool tryRefuteSingleDisjunctBackward(const llvm::Function &F,
+                                     llvm::BasicBlock *checkBB,
+                                     const llvm::Instruction &checkInst,
+                                     const DomainT &dom,
+                                     const typename DomainT::State &blockEntry,
+                                     const typename DomainT::State &badAtCheck,
+                                     const LookupPredFn &lookupPredEntry,
+                                     unsigned maxDepth) {
+  using State = typename DomainT::State;
+  if (dom.isBottom(badAtCheck) || dom.isBottom(blockEntry))
+    return true;
+
+  BackwardTransfer<DomainT> bt(dom);
+  const llvm::Instruction *firstNonPhi = &*checkBB->getFirstNonPHI();
+  const Transition segTrans =
+      Transition::makeEdge(0, checkBB, checkBB, 0, 1, firstNonPhi, &checkInst);
+  State curAtEntry = bt.backwardPost(segTrans, blockEntry, badAtCheck);
+  if (dom.isBottom(curAtEntry))
+    return true;
+
+  if (checkBB == &F.getEntryBlock() || maxDepth == 0)
+    return false;
+
+  struct WorkItem {
+    llvm::BasicBlock *bb = nullptr;
+    State postAtEntry;
+    unsigned depth = 0;
+    llvm::SmallVector<const llvm::BasicBlock *, 8> path;
+  };
+
+  std::deque<WorkItem> worklist;
+  WorkItem root;
+  root.bb = checkBB;
+  root.postAtEntry = std::move(curAtEntry);
+  root.depth = 0;
+  root.path.push_back(checkBB);
+  worklist.push_back(std::move(root));
+
+  constexpr std::size_t kMaxWorkSteps = 64;
+  std::size_t steps = 0;
+
+  while (!worklist.empty()) {
+    WorkItem item = std::move(worklist.front());
+    worklist.pop_front();
+
+    if (++steps > kMaxWorkSteps)
+      return false;
+    if (item.bb == &F.getEntryBlock() || item.depth >= maxDepth)
+      return false;
+
+    for (llvm::BasicBlock *pred : llvm::predecessors(item.bb)) {
+      if (!pred)
+        return false;
+      std::optional<State> predEntryOpt = lookupPredEntry(pred);
+      if (!predEntryOpt.has_value())
+        return false; // Unmodeled predecessor: conservatively refuse to refute.
+      if (dom.isBottom(*predEntryOpt))
+        continue; // Dead predecessor path.
+
+      // Avoid cycles unsoundly dropping loop iterations: if pred is already
+      // on the current backward path, conservatively refuse to refute.
+      if (std::find(item.path.begin(), item.path.end(), pred) !=
+          item.path.end()) {
+        return false;
+      }
+
+      const Transition edgeT = Transition::makeEdge(0, pred, item.bb, 0, 0);
+      State backAtPredEntry =
+          bt.backwardPost(edgeT, *predEntryOpt, item.postAtEntry);
+      if (dom.isBottom(backAtPredEntry))
+        continue; // Predecessor path refuted.
+
+      if (pred == &F.getEntryBlock() || item.depth + 1 >= maxDepth)
+        return false;
+
+      WorkItem nextItem;
+      nextItem.bb = pred;
+      nextItem.postAtEntry = std::move(backAtPredEntry);
+      nextItem.depth = item.depth + 1;
+      nextItem.path = item.path;
+      nextItem.path.push_back(pred);
+      worklist.push_back(std::move(nextItem));
+    }
+  }
+  return true;
+}
+
+template <typename DomainT> struct BackwardWarningRefuter {
+  template <typename LookupPredFn>
+  static bool tryRefute(const llvm::Function &F, llvm::BasicBlock *checkBB,
+                        const llvm::Instruction &checkInst, PropertyKind kind,
+                        const DomainT &dom,
+                        const typename DomainT::State &blockEntry,
+                        const typename DomainT::State &preCheckState,
+                        const LookupPredFn &lookupPredEntry,
+                        unsigned maxDepth) {
+    if constexpr (IsBackwardRefinableBase<DomainT>::value) {
+      auto disjuncts =
+          buildViolatingPostStates(dom, preCheckState, checkInst, kind);
+      if (!disjuncts.has_value())
+        return false;
+      for (const auto &bad : *disjuncts) {
+        if (!tryRefuteSingleDisjunctBackward(F, checkBB, checkInst, dom,
+                                             blockEntry, bad, lookupPredEntry,
+                                             maxDepth)) {
+          return false;
+        }
+      }
+      return true;
+    } else {
+      (void)F;
+      (void)checkBB;
+      (void)checkInst;
+      (void)kind;
+      (void)dom;
+      (void)blockEntry;
+      (void)preCheckState;
+      (void)lookupPredEntry;
+      (void)maxDepth;
+      return false;
+    }
+  }
+};
+
+template <typename D1, typename D2, typename Policy>
+struct BackwardWarningRefuter<ReducedDomainProduct<Transition, D1, D2, Policy>> {
+  using Dom = ReducedDomainProduct<Transition, D1, D2, Policy>;
+  using State = typename Dom::State;
+
+  template <typename LookupPredFn>
+  static bool tryRefute(const llvm::Function &F, llvm::BasicBlock *checkBB,
+                        const llvm::Instruction &checkInst, PropertyKind kind,
+                        const Dom &dom, const State &blockEntry,
+                        const State &preCheckState,
+                        const LookupPredFn &lookupPredEntry,
+                        unsigned maxDepth) {
+    auto lookup1 = [&](const llvm::BasicBlock *b)
+        -> std::optional<typename D1::State> {
+      if (auto st = lookupPredEntry(b))
+        return st->first;
+      return std::nullopt;
+    };
+    if (BackwardWarningRefuter<D1>::tryRefute(
+            F, checkBB, checkInst, kind, dom.firstDomain(), blockEntry.first,
+            preCheckState.first, lookup1, maxDepth)) {
+      return true;
+    }
+    auto lookup2 = [&](const llvm::BasicBlock *b)
+        -> std::optional<typename D2::State> {
+      if (auto st = lookupPredEntry(b))
+        return st->second;
+      return std::nullopt;
+    };
+    return BackwardWarningRefuter<D2>::tryRefute(
+        F, checkBB, checkInst, kind, dom.secondDomain(), blockEntry.second,
+        preCheckState.second, lookup2, maxDepth);
+  }
+};
+
+template <> struct BackwardWarningRefuter<ReducedSplitWrappedKnownBitsDomain> {
+  using State = ReducedSplitWrappedKnownBitsState;
+
+  template <typename LookupPredFn>
+  static bool tryRefute(const llvm::Function &F, llvm::BasicBlock *checkBB,
+                        const llvm::Instruction &checkInst, PropertyKind kind,
+                        const ReducedSplitWrappedKnownBitsDomain &dom,
+                        const State &blockEntry, const State &preCheckState,
+                        const LookupPredFn &lookupPredEntry,
+                        unsigned maxDepth) {
+    auto lookupSW = [&](const llvm::BasicBlock *b)
+        -> std::optional<SplitWrappedIntervalState> {
+      if (auto st = lookupPredEntry(b))
+        return st->splitWrapped;
+      return std::nullopt;
+    };
+    if (BackwardWarningRefuter<SplitWrappedIntervalDomain>::tryRefute(
+            F, checkBB, checkInst, kind, dom.splitWrappedDomain(),
+            blockEntry.splitWrapped, preCheckState.splitWrapped, lookupSW,
+            maxDepth)) {
+      return true;
+    }
+    auto lookupKB = [&](const llvm::BasicBlock *b)
+        -> std::optional<KnownBitsState> {
+      if (auto st = lookupPredEntry(b))
+        return st->knownBits;
+      return std::nullopt;
+    };
+    return BackwardWarningRefuter<KnownBitsDomain>::tryRefute(
+        F, checkBB, checkInst, kind, dom.knownBitsDomain(),
+        blockEntry.knownBits, preCheckState.knownBits, lookupKB, maxDepth);
+  }
+};
+
+template <typename BaseDomT>
+struct BackwardWarningRefuter<PartitioningDomain<Transition, BaseDomT>> {
+  using Dom = PartitioningDomain<Transition, BaseDomT>;
+  using BaseState = typename BaseDomT::State;
+  using State = PartitioningState<BaseState>;
+
+  template <typename LookupPredFn>
+  static bool tryRefute(const llvm::Function &F, llvm::BasicBlock *checkBB,
+                        const llvm::Instruction &checkInst, PropertyKind kind,
+                        const Dom &dom, const State &blockEntry,
+                        const State &preCheckState,
+                        const LookupPredFn &lookupPredEntry,
+                        unsigned maxDepth) {
+    if (dom.isBottom(preCheckState) || dom.isBottom(blockEntry))
+      return true;
+    const BaseState collapsedEntry = dom.collapse(blockEntry);
+    auto lookupCollapsed =
+        [&](const llvm::BasicBlock *b) -> std::optional<BaseState> {
+      if (auto st = lookupPredEntry(b))
+        return dom.collapse(*st);
+      return std::nullopt;
+    };
+    for (const auto &kv : preCheckState.partitions()) {
+      if (dom.baseDomain().isBottom(kv.second))
+        continue;
+      BaseState partEntry = dom.baseDomain().bottom();
+      for (const auto &ek : blockEntry.partitions()) {
+        if (!dom.baseDomain().isBottom(ek.second) &&
+            kv.first.isCompatibleWith(ek.first)) {
+          partEntry = dom.baseDomain().join(partEntry, ek.second);
+        }
+      }
+      if (dom.baseDomain().isBottom(partEntry))
+        partEntry = collapsedEntry;
+      if (!BackwardWarningRefuter<BaseDomT>::tryRefute(
+              F, checkBB, checkInst, kind, dom.baseDomain(), partEntry,
+              kv.second, lookupCollapsed, maxDepth)) {
+        return false;
+      }
+    }
+    return true;
+  }
+};
+
+template <typename DomainT, typename LookupPredFn>
+bool tryRefuteWarningBackward(const llvm::Function &F,
+                              llvm::BasicBlock *checkBB,
+                              const llvm::Instruction &checkInst,
+                              PropertyKind kind, const DomainT &dom,
+                              const typename DomainT::State &blockEntry,
+                              const typename DomainT::State &preCheckState,
+                              const LookupPredFn &lookupPredEntry,
+                              unsigned maxDepth) {
+  return BackwardWarningRefuter<DomainT>::tryRefute(
+      F, checkBB, checkInst, kind, dom, blockEntry, preCheckState,
+      lookupPredEntry, maxDepth);
+}
+
+//===----------------------------------------------------------------------===//
+// Companion Domain Runner (LifetimeDomain & UninitializedDomain)
+//===----------------------------------------------------------------------===//
+
+template <typename CompanionDomT> struct CompanionAnalysis {
+  using State = typename CompanionDomT::State;
+
+  CompanionDomT domain;
+  SifaStats stats;
+  NeverFluid<State> fluid;
+  MapBasedStorage<const llvm::BasicBlock *, State> storage;
+  std::unique_ptr<IcfgInterpreter<State>> icfg;
+  std::unique_ptr<DagInterpreter<Transition, State>> dagIpr;
+  std::unique_ptr<FixpointLoopSummarizer<Transition, State>> loopSum;
+  std::unique_ptr<WtoInterpreter<State>> wtoIpr;
+  std::unique_ptr<InterpretCallSummarizer<State>> callSum;
+
+  CompanionAnalysis(lotus::AliasAnalysisWrapper *aa,
+                    const symabs_ai::HeapRegionOracle *oracle)
+      : domain(nullptr, aa, oracle) {}
+
+  State entryStateFor(const llvm::BasicBlock *bb) const {
+    auto it = storage.getMap().find(bb);
+    return (it != storage.getMap().end()) ? it->second : domain.bottom();
+  }
+};
+
+template <typename CompanionDomT>
+std::unique_ptr<CompanionAnalysis<CompanionDomT>> runCompanionDomainAnalysis(
+    const llvm::Module &M, const std::vector<CallGraph::LOI> &lois,
+    bool interprocedural, llvm::ArrayRef<const llvm::Function *> icfgEntries,
+    const llvm::Function *singleEntryFn,
+    const typename CompanionDomT::State &initialState, SifaEngineKind engine,
+    const LoopFixpointOptions &loopOpts, const CallSummarizerOptions &callOpts,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  using State = typename CompanionDomT::State;
+  auto comp = std::make_unique<CompanionAnalysis<CompanionDomT>>(
+      oracle ? oracle->getAliasAnalysis() : nullptr, oracle);
+
+  if (!interprocedural) {
+    if (!singleEntryFn)
+      return comp;
+    std::vector<llvm::BasicBlock *> loiBlocks;
+    loiBlocks.reserve(lois.size());
+    for (const auto &loi : lois)
+      loiBlocks.push_back(const_cast<llvm::BasicBlock *>(loi.second));
+    NoOpEnterCallRegistrar<State> noop;
+    if (engine == SifaEngineKind::Wto) {
+      WtoInterpreter<State> wtoIpr(comp->stats, comp->domain, comp->fluid,
+                                   loopOpts);
+      std::unordered_set<const llvm::BasicBlock *> loiSet(loiBlocks.begin(),
+                                                          loiBlocks.end());
+      std::unordered_set<const llvm::Function *> emptyEnters;
+      wtoIpr.interpretProcedure(*singleEntryFn, initialState, loiSet,
+                                emptyEnters, comp->storage, noop, nullptr);
+    } else {
+      ProcedureResources res(comp->stats, *singleEntryFn, loiBlocks);
+      DagInterpreter<Transition, State> ipr(comp->stats, comp->domain,
+                                            comp->fluid);
+      FixpointLoopSummarizer<Transition, State> loopSum(
+          comp->stats, comp->domain, comp->fluid, ipr, nullptr, loopOpts);
+      ipr.setLoopSummarizer(loopSum);
+      ipr.interpretWithCalls(res.getRegexDag(), res.getDagOverlayPathToLois(),
+                             initialState, comp->storage, noop);
+    }
+    comp->storage.addDefaultsAndGetMap(loiBlocks, comp->domain.bottom());
+    return comp;
+  }
+
+  if (engine == SifaEngineKind::Wto) {
+    WtoIcfgInterpreter<State> wtoIcfg(M, icfgEntries, lois, comp->stats,
+                                      comp->domain, comp->fluid, initialState,
+                                      oracle, loopOpts, callOpts);
+    wtoIcfg.interpret(comp->storage);
+    comp->wtoIpr = std::make_unique<WtoInterpreter<State>>(
+        comp->stats, comp->domain, comp->fluid, loopOpts);
+    WtoInterpreter<State> *wtoPtr = comp->wtoIpr.get();
+    auto *csHolder = &comp->callSum;
+    comp->callSum = std::make_unique<InterpretCallSummarizer<State>>(
+        comp->stats, M, comp->domain,
+        [wtoPtr, csHolder](const llvm::Function &callee,
+                           const State &entryIn) -> State {
+          return wtoPtr->interpretForReturn(callee, entryIn, csHolder->get());
+        },
+        callOpts);
+  } else {
+    comp->icfg = std::make_unique<IcfgInterpreter<State>>(
+        M, icfgEntries, lois, comp->stats, comp->domain, comp->fluid,
+        initialState, oracle);
+    comp->icfg->setLoopFixpointOptions(loopOpts);
+    comp->icfg->setCallSummarizerOptions(callOpts);
+    comp->icfg->interpret(comp->storage);
+    comp->dagIpr = std::make_unique<DagInterpreter<Transition, State>>(
+        comp->stats, comp->domain, comp->fluid);
+    comp->loopSum = std::make_unique<FixpointLoopSummarizer<Transition, State>>(
+        comp->stats, comp->domain, comp->fluid, *comp->dagIpr, nullptr,
+        loopOpts);
+    comp->dagIpr->setLoopSummarizer(*comp->loopSum);
+    comp->callSum = std::make_unique<InterpretCallSummarizer<State>>(
+        comp->stats, M, comp->icfg->procedureResourceCache(), *comp->dagIpr,
+        comp->domain, callOpts);
+    comp->dagIpr->setCallSummarizer(comp->callSum.get());
+  }
+  return comp;
+}
+
 void seedNonZeroEntryGlobals(
     NonZeroState &st,
     const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits) {
@@ -1635,6 +2463,21 @@ void seedNonZeroEntryGlobals(
   }
 }
 
+template <typename BaseDomainT> struct NativeCheckExtras {
+  using ProductState = std::pair<typename BaseDomainT::State, NonZeroState>;
+  const std::unordered_map<const llvm::BasicBlock *, ProductState>
+      *allEntryStates = nullptr;
+  const std::unordered_set<const llvm::BasicBlock *> *analyzedBlocks = nullptr;
+  bool enableBackwardRefinement = false;
+  unsigned backwardRefinementDepth = 4;
+  const LifetimeDomain *lifetimeDomain = nullptr;
+  const LifetimeState *lifetimeEntryState = nullptr;
+  ICallSummarizer<LifetimeState> *lifetimeCallSum = nullptr;
+  const UninitializedDomain *uninitDomain = nullptr;
+  const UninitializedState *uninitEntryState = nullptr;
+  ICallSummarizer<UninitializedState> *uninitCallSum = nullptr;
+};
+
 template <typename BaseDomainT>
 void checkBlockNative(
     const llvm::Module &M, const llvm::Function &F, llvm::BasicBlock *bb,
@@ -1645,7 +2488,8 @@ void checkBlockNative(
     bool interprocedural, PropertyCheckReport &report,
     bool blockMustReachable = false,
     const symabs_ai::HeapRegionOracle *oracle = nullptr,
-    const symabs_ai::MemorySafetyState *memoryState = nullptr) {
+    const symabs_ai::MemorySafetyState *memoryState = nullptr,
+    const NativeCheckExtras<BaseDomainT> &extras = {}) {
   using BaseState = typename BaseDomainT::State;
   using ProductState = std::pair<BaseState, NonZeroState>;
 
@@ -1671,6 +2515,26 @@ void checkBlockNative(
       wantsProp(properties, PropertyKind::UnsignedIntOverflow);
   symabs_ai::MemorySafetyState currentMemory =
       memoryState ? *memoryState : symabs_ai::MemorySafetyState(false);
+  const bool useLifetimeDomain =
+      extras.lifetimeDomain != nullptr && extras.lifetimeEntryState != nullptr;
+  LifetimeState curLifetime = useLifetimeDomain ? *extras.lifetimeEntryState
+                                                : LifetimeState::top();
+  const bool useUninitDomain =
+      extras.uninitDomain != nullptr && extras.uninitEntryState != nullptr;
+  UninitializedState curUninit = useUninitDomain ? *extras.uninitEntryState
+                                                 : UninitializedState::top();
+
+  auto lookupBaseEntry =
+      [&](const llvm::BasicBlock *predBB) -> std::optional<BaseState> {
+    if (!predBB || !extras.allEntryStates)
+      return std::nullopt;
+    auto it = extras.allEntryStates->find(predBB);
+    if (it != extras.allEntryStates->end())
+      return it->second.first;
+    if (extras.analyzedBlocks && extras.analyzedBlocks->count(predBB) != 0)
+      return baseDom.bottom();
+    return std::nullopt;
+  };
 
   auto emitRemainingUnreachable = [&](llvm::BasicBlock::iterator startIt) {
     for (auto it = startIt, end = bb->end(); it != end; ++it) {
@@ -1845,6 +2709,10 @@ void checkBlockNative(
             report.addFinding({PropertyKind::BufferOverflow,
                                PropertyVerdict::Unreachable, &F, bb, &I,
                                "free"});
+          if (wantDoubleFree)
+            report.addFinding({PropertyKind::DoubleFree,
+                               PropertyVerdict::Unreachable, &F, bb, &I,
+                               "free"});
           break;
         case symabs_ai::LibcMemoryOpKind::Realloc:
           break;
@@ -1881,6 +2749,24 @@ void checkBlockNative(
 
   auto memoryLifetimeVerdict = [&](const llvm::Instruction &I,
                                    const llvm::Value *ptr) {
+    if (useLifetimeDomain) {
+      if (curLifetime.isBottom())
+        return PropertyVerdict::Unreachable;
+      const LifetimeValue lv =
+          LifetimeDomain::queryPointerLifetime(curLifetime, ptr, oracle);
+      if (lv.isDefinitelyDeallocated())
+        return PropertyVerdict::Error;
+      if (lv.isDefinitelyAllocated())
+        return PropertyVerdict::Safe;
+      if (memoryState) {
+        const auto life =
+            currentMemory.queryPointerLifetime(F, &I, ptr, oracle);
+        if (life == symabs_ai::RegionLifetime::Freed ||
+            life == symabs_ai::RegionLifetime::DeadStack)
+          return PropertyVerdict::Error;
+      }
+      return PropertyVerdict::Warning;
+    }
     const auto life = currentMemory.queryPointerLifetime(F, &I, ptr, oracle);
     if (life == symabs_ai::RegionLifetime::Freed ||
         life == symabs_ai::RegionLifetime::DeadStack)
@@ -1893,6 +2779,61 @@ void checkBlockNative(
   auto memoryInitVerdict = [&](const llvm::Instruction &I,
                                const llvm::Value *ptr, uint64_t bytes,
                                llvm::Type *ty) {
+    if (useUninitDomain) {
+      if (curUninit.isBottom())
+        return PropertyVerdict::Unreachable;
+      const UninitializedValue ptrVal =
+          UninitializedDomain::queryValue(curUninit, ptr);
+      if (ptrVal.isDefinitelyUninitialized())
+        return PropertyVerdict::Error;
+
+      UninitializedValue uv = UninitializedValue::top();
+      if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+        uv = UninitializedDomain::queryLoadInit(curUninit, *LI, oracle, DL);
+      } else if (oracle && ptr) {
+        const symabs_ai::ResolvedAccess ra =
+            oracle->resolveAccess(F, &I, ptr, bytes, ty);
+        if (ra.kind == symabs_ai::AccessResolutionKind::ExactTargets &&
+            !ra.targets.empty()) {
+          bool first = true;
+          for (const symabs_ai::RegionKey &rk : ra.targets) {
+            UninitializedValue rv =
+                (rk.offset >= 0 && bytes > 0)
+                    ? curUninit.memory().queryRange(rk.regionId, rk.offset,
+                                                    bytes)
+                    : curUninit.memory().queryWholeRegion(rk.regionId);
+            if (rv.isTop()) {
+              if (const symabs_ai::RegionMeta *meta =
+                      oracle->getRegionMeta(rk.regionId)) {
+                const auto *GV = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
+                    meta->canonicalAlloc);
+                if (meta->isGlobal && GV && GV->isConstant() &&
+                    GV->hasInitializer() &&
+                    !llvm::isa<llvm::UndefValue>(GV->getInitializer()) &&
+                    !llvm::isa<llvm::PoisonValue>(GV->getInitializer())) {
+                  rv = UninitializedValue::initialized();
+                }
+              }
+            }
+            uv = first ? rv : uv.join(rv);
+            first = false;
+            if (uv.isTop())
+              break;
+          }
+        }
+      }
+      if (uv.isDefinitelyUninitialized())
+        return PropertyVerdict::Error;
+      if (uv.isDefinitelyInitialized())
+        return PropertyVerdict::Safe;
+      if (memoryState) {
+        const auto init =
+            currentMemory.queryPointerInit(F, &I, ptr, bytes, ty, oracle, DL);
+        if (init == symabs_ai::InitState::MustUninit)
+          return PropertyVerdict::Error;
+      }
+      return PropertyVerdict::Warning;
+    }
     const auto init = currentMemory.queryPointerInit(
         F, &I, ptr, bytes, ty, oracle, DL);
     if (init == symabs_ai::InitState::MustUninit)
@@ -2232,6 +3173,7 @@ void checkBlockNative(
           const llvm::Value *cond = CB->getArgOperand(0);
           if (wantAssert) {
             PropertyVerdict v = PropertyVerdict::Warning;
+            std::string detail = cname.str();
             if (!cond->getType()->isIntegerTy() ||
                 cond->getType()->getIntegerBitWidth() > 64) {
               v = PropertyVerdict::Warning;
@@ -2242,13 +3184,26 @@ void checkBlockNative(
                                                                         cond)) {
               v = PropertyVerdict::Error;
             }
-            recordFinding(PropertyKind::Assertion, v, I, cname.str());
+            if (v == PropertyVerdict::Warning &&
+                extras.enableBackwardRefinement &&
+                tryRefuteWarningBackward(F, bb, I, PropertyKind::Assertion,
+                                         baseDom, entryState.first, cur.first,
+                                         lookupBaseEntry,
+                                         extras.backwardRefinementDepth)) {
+              v = PropertyVerdict::Safe;
+              detail += " (refuted by backward refinement)";
+            }
+            recordFinding(PropertyKind::Assertion, v, I, std::move(detail));
             if (v == PropertyVerdict::Error)
               forceRemainingUnreachable = true;
           }
           if (!forceRemainingUnreachable) {
-            cur.first = baseDom.assumeCondition(cur.first, cond, true);
+            cur.first = assumeConditionIfSupported(baseDom, cur.first, cond,
+                                                   true);
             cur.second = nzDom.assumeCondition(cur.second, cond, true);
+            if (useLifetimeDomain)
+              curLifetime =
+                  extras.lifetimeDomain->assumeCondition(curLifetime, cond, true);
           }
         } else if (isErrorTrapCall(*CB)) {
           if (wantAssert) {
@@ -2260,8 +3215,12 @@ void checkBlockNative(
                     cname == "__CPROVER_assume") &&
                    CB->arg_size() >= 1) {
           const llvm::Value *cond = CB->getArgOperand(0);
-          cur.first = baseDom.assumeCondition(cur.first, cond, true);
+          cur.first =
+              assumeConditionIfSupported(baseDom, cur.first, cond, true);
           cur.second = nzDom.assumeCondition(cur.second, cond, true);
+          if (useLifetimeDomain)
+            curLifetime =
+                extras.lifetimeDomain->assumeCondition(curLifetime, cond, true);
         }
       }
       if (CB->doesNotReturn())
@@ -2275,6 +3234,7 @@ void checkBlockNative(
                         I.getOpcode() == llvm::Instruction::URem)) {
       const llvm::Value *divisor = I.getOperand(1);
       PropertyVerdict v = PropertyVerdict::Warning;
+      std::string detail = I.getOpcodeName();
       if (divisor->getType()->isIntegerTy() &&
           divisor->getType()->getIntegerBitWidth() <= 64) {
         const unsigned bw = divisor->getType()->getIntegerBitWidth();
@@ -2286,7 +3246,15 @@ void checkBlockNative(
           v = PropertyVerdict::Error;
         }
       }
-      recordFinding(PropertyKind::DivisionByZero, v, I, I.getOpcodeName());
+      if (v == PropertyVerdict::Warning && extras.enableBackwardRefinement &&
+          tryRefuteWarningBackward(F, bb, I, PropertyKind::DivisionByZero,
+                                   baseDom, entryState.first, cur.first,
+                                   lookupBaseEntry,
+                                   extras.backwardRefinementDepth)) {
+        v = PropertyVerdict::Safe;
+        detail += " (refuted by backward refinement)";
+      }
+      recordFinding(PropertyKind::DivisionByZero, v, I, std::move(detail));
     }
 
     // 3. ShiftOutOfBounds
@@ -2295,6 +3263,7 @@ void checkBlockNative(
                       I.getOpcode() == llvm::Instruction::AShr)) {
       const llvm::Value *amt = I.getOperand(1);
       PropertyVerdict v = PropertyVerdict::Warning;
+      std::string detail = I.getOpcodeName();
       if (amt->getType()->isIntegerTy() &&
           amt->getType()->getIntegerBitWidth() >= 1 &&
           amt->getType()->getIntegerBitWidth() <= 64) {
@@ -2315,7 +3284,15 @@ void checkBlockNative(
           }
         }
       }
-      recordFinding(PropertyKind::ShiftOutOfBounds, v, I, I.getOpcodeName());
+      if (v == PropertyVerdict::Warning && extras.enableBackwardRefinement &&
+          tryRefuteWarningBackward(F, bb, I, PropertyKind::ShiftOutOfBounds,
+                                   baseDom, entryState.first, cur.first,
+                                   lookupBaseEntry,
+                                   extras.backwardRefinementDepth)) {
+        v = PropertyVerdict::Safe;
+        detail += " (refuted by backward refinement)";
+      }
+      recordFinding(PropertyKind::ShiftOutOfBounds, v, I, std::move(detail));
     }
 
     // 4. SignedIntOverflow
@@ -3030,17 +4007,16 @@ void checkBlockNative(
         break;
       case symabs_ai::LibcMemoryOpKind::Free:
         if (wantDoubleFree && CB->arg_size() > 0) {
-          const auto life = currentMemory.queryPointerLifetime(
-              F, &I, CB->getArgOperand(0), oracle);
-          memoryRecord(PropertyKind::DoubleFree,
-                       life == symabs_ai::RegionLifetime::Freed ||
-                               life == symabs_ai::RegionLifetime::DeadStack
-                           ? PropertyVerdict::Error
-                           : (life == symabs_ai::RegionLifetime::MayInvalid ||
-                                      life == symabs_ai::RegionLifetime::Unknown
-                                  ? PropertyVerdict::Warning
-                                  : PropertyVerdict::Safe),
-                       I, "free");
+          const llvm::Value *freePtr = CB->getArgOperand(0);
+          PropertyVerdict dfVerdict = PropertyVerdict::Warning;
+          if (llvm::isa<llvm::ConstantPointerNull>(freePtr) ||
+              CombinedQuery<BaseDomainT>::queryZeroFact(cur, freePtr) ==
+                  NonZeroFact::Zero) {
+            dfVerdict = PropertyVerdict::Safe;
+          } else {
+            dfVerdict = memoryLifetimeVerdict(I, freePtr);
+          }
+          memoryRecord(PropertyKind::DoubleFree, dfVerdict, I, "free");
         }
         break;
       case symabs_ai::LibcMemoryOpKind::Realloc:
@@ -3095,8 +4071,11 @@ void checkBlockNative(
     const llvm::Instruction *nextInst = &*std::next(it);
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
       llvm::Function *callee = CB->getCalledFunction();
-      if (interprocedural && callSum && callee && !callee->isDeclaration() &&
-          !callee->empty() && !llvm::isa<llvm::InvokeInst>(CB)) {
+      const bool hasDefinedCallee = interprocedural && callee &&
+                                    !callee->isDeclaration() &&
+                                    !callee->empty() &&
+                                    !llvm::isa<llvm::InvokeInst>(CB);
+      if (hasDefinedCallee && callSum) {
         const Transition callT = Transition::makeReturnSummary(
             0, bb, bb, 0, 1, callee, CB);
         const ProductState stateAfterCall =
@@ -3113,10 +4092,47 @@ void checkBlockNative(
           isGuaranteedNonNullValue(&I)) {
         cur.second.set(&I, NonZeroFact::NonZero);
       }
+      if (useLifetimeDomain) {
+        if (hasDefinedCallee && extras.lifetimeCallSum) {
+          const Transition callT = Transition::makeReturnSummary(
+              0, bb, bb, 0, 1, callee, CB);
+          const LifetimeState afterCall =
+              extras.lifetimeDomain->postCall(callT, curLifetime);
+          const LifetimeState summary = extras.lifetimeCallSum->summarizeCall(
+              callT, callee->getName().str(), afterCall);
+          curLifetime =
+              extras.lifetimeDomain->postReturn(callT, curLifetime, summary);
+        } else {
+          const Transition stepT =
+              Transition::makeEdge(0, bb, bb, 0, 1, &I, nextInst);
+          curLifetime = extras.lifetimeDomain->post(stepT, curLifetime);
+        }
+      }
+      if (useUninitDomain) {
+        if (hasDefinedCallee && extras.uninitCallSum) {
+          const Transition callT = Transition::makeReturnSummary(
+              0, bb, bb, 0, 1, callee, CB);
+          const UninitializedState afterCall =
+              extras.uninitDomain->postCall(callT, curUninit);
+          const UninitializedState summary =
+              extras.uninitCallSum->summarizeCall(
+                  callT, callee->getName().str(), afterCall);
+          curUninit =
+              extras.uninitDomain->postReturn(callT, curUninit, summary);
+        } else {
+          const Transition stepT =
+              Transition::makeEdge(0, bb, bb, 0, 1, &I, nextInst);
+          curUninit = extras.uninitDomain->post(stepT, curUninit);
+        }
+      }
     } else {
       const Transition stepT =
           Transition::makeEdge(0, bb, bb, 0, 1, &I, nextInst);
       cur = compoundDomain.post(stepT, cur);
+      if (useLifetimeDomain)
+        curLifetime = extras.lifetimeDomain->post(stepT, curLifetime);
+      if (useUninitDomain)
+        curUninit = extras.uninitDomain->post(stepT, curUninit);
     }
     if (oracle)
       currentMemory.applyInstruction(F, I, oracle, DL);
@@ -3221,14 +4237,55 @@ PropertyCheckReport runNativePropertyChecks(
   if (lois.empty())
     return report;
 
+  const bool enableBackwardRefinement =
+      propOpts && propOpts->enableBackwardRefinement;
+  const unsigned backwardRefinementDepth =
+      propOpts ? propOpts->backwardRefinementDepth : 4;
+
+  // When backward warning refinement is enabled, also collect forward entry
+  // states for CFG predecessor blocks up to `backwardRefinementDepth` hops
+  // from check sites so backward CFG traversal has sound predecessor invariants.
+  std::vector<CallGraph::LOI> interpretLois = lois;
+  std::unordered_set<const llvm::BasicBlock *> analyzedBlockSet;
+  for (const auto &loi : lois)
+    analyzedBlockSet.insert(loi.second);
+  if (enableBackwardRefinement && backwardRefinementDepth > 0) {
+    struct PredQueueItem {
+      const llvm::Function *fn;
+      const llvm::BasicBlock *bb;
+      unsigned depth;
+    };
+    std::deque<PredQueueItem> q;
+    for (const auto &loi : lois)
+      q.push_back({loi.first, loi.second, 0});
+    while (!q.empty()) {
+      PredQueueItem curItem = q.front();
+      q.pop_front();
+      if (curItem.depth >= backwardRefinementDepth || !curItem.bb)
+        continue;
+      for (const llvm::BasicBlock *pred : llvm::predecessors(curItem.bb)) {
+        if (!pred)
+          continue;
+        if (analyzedBlockSet.insert(pred).second) {
+          interpretLois.emplace_back(curItem.fn,
+                                     const_cast<llvm::BasicBlock *>(pred));
+          q.push_back({curItem.fn, pred, curItem.depth + 1});
+        }
+      }
+    }
+  }
+
   std::unordered_map<
       const llvm::Function *,
       std::map<const llvm::BasicBlock *, symabs_ai::MemorySafetyState>>
       memoryStatesByFunction;
-  const bool needsMemoryTracker =
+  const bool wantLifetimeCompanion =
       wantsProp(properties, PropertyKind::UseAfterFree) ||
-      wantsProp(properties, PropertyKind::DoubleFree) ||
-      wantsProp(properties, PropertyKind::UninitializedRead) ||
+      wantsProp(properties, PropertyKind::DoubleFree);
+  const bool wantUninitCompanion =
+      wantsProp(properties, PropertyKind::UninitializedRead);
+  const bool needsMemoryTracker =
+      wantLifetimeCompanion || wantUninitCompanion ||
       wantsProp(properties, PropertyKind::PointerAlignment) ||
       wantsProp(properties, PropertyKind::PointerCompare);
   if (oracle && needsMemoryTracker) {
@@ -3254,6 +4311,11 @@ PropertyCheckReport runNativePropertyChecks(
   SifaStats stats;
 
   ProductState entryInit = compoundDomain.top();
+  if constexpr (std::is_same_v<BaseDomainT, UninitializedDomain>) {
+    UninitializedDomain::seedGlobalInitializers(entryInit.first, M, oracle);
+  } else if constexpr (std::is_same_v<BaseDomainT, LifetimeDomain>) {
+    LifetimeDomain::seedGlobals(entryInit.first, M, oracle);
+  }
   if (oracle && entryFunctions.size() == 1 && entryFunctions.front() != nullptr) {
     auto inits =
         oracle->collectEntryGlobalInitializers(*entryFunctions.front());
@@ -3282,8 +4344,8 @@ PropertyCheckReport runNativePropertyChecks(
     if (!propOpts || propOpts->useLoopThresholds)
       loopOpts.thresholds = collectPropertyThresholds(F);
     std::vector<llvm::BasicBlock *> loiBlocks;
-    loiBlocks.reserve(lois.size());
-    for (const auto &loi : lois)
+    loiBlocks.reserve(interpretLois.size());
+    for (const auto &loi : interpretLois)
       loiBlocks.push_back(const_cast<llvm::BasicBlock *>(loi.second));
 
     MapBasedStorage<const llvm::BasicBlock *, ProductState> storage;
@@ -3309,6 +4371,23 @@ PropertyCheckReport runNativePropertyChecks(
     }
     storage.addDefaultsAndGetMap(loiBlocks, compoundDomain.bottom());
 
+    std::unique_ptr<CompanionAnalysis<LifetimeDomain>> lifeComp;
+    if (wantLifetimeCompanion) {
+      LifetimeState lifeInit = LifetimeState::top();
+      LifetimeDomain::seedGlobals(lifeInit, M, oracle);
+      lifeComp = runCompanionDomainAnalysis<LifetimeDomain>(
+          M, lois, /*interprocedural=*/false, {}, &F, lifeInit, engine,
+          loopOpts, callOpts, oracle);
+    }
+    std::unique_ptr<CompanionAnalysis<UninitializedDomain>> uninitComp;
+    if (wantUninitCompanion) {
+      UninitializedState uninitInit = UninitializedState::top();
+      UninitializedDomain::seedGlobalInitializers(uninitInit, M, oracle);
+      uninitComp = runCompanionDomainAnalysis<UninitializedDomain>(
+          M, lois, /*interprocedural=*/false, {}, &F, uninitInit, engine,
+          loopOpts, callOpts, oracle);
+    }
+
     for (const auto &loi : lois) {
       auto it = storage.getMap().find(loi.second);
       const ProductState st = (it != storage.getMap().end())
@@ -3321,10 +4400,27 @@ PropertyCheckReport runNativePropertyChecks(
         if (blockIt != msIt->second.end())
           memoryState = &blockIt->second;
       }
+      NativeCheckExtras<BaseDomainT> extras;
+      extras.allEntryStates = &storage.getMap();
+      extras.analyzedBlocks = &analyzedBlockSet;
+      extras.enableBackwardRefinement = enableBackwardRefinement;
+      extras.backwardRefinementDepth = backwardRefinementDepth;
+      LifetimeState lifeEntry;
+      if (lifeComp) {
+        lifeEntry = lifeComp->entryStateFor(loi.second);
+        extras.lifetimeDomain = &lifeComp->domain;
+        extras.lifetimeEntryState = &lifeEntry;
+      }
+      UninitializedState uninitEntry;
+      if (uninitComp) {
+        uninitEntry = uninitComp->entryStateFor(loi.second);
+        extras.uninitDomain = &uninitComp->domain;
+        extras.uninitEntryState = &uninitEntry;
+      }
       checkBlockNative(M, *loi.first, const_cast<llvm::BasicBlock *>(loi.second),
                        baseDom, nzDom, st, properties, /*callSum=*/nullptr,
                        false, report, mustBlocks.count(loi.second) > 0, oracle,
-                       memoryState);
+                       memoryState, extras);
     }
     return report;
   }
@@ -3346,6 +4442,23 @@ PropertyCheckReport runNativePropertyChecks(
     loopOpts.thresholds = trimThresholdsCentered(std::move(modThresholds), 64);
   }
 
+  std::unique_ptr<CompanionAnalysis<LifetimeDomain>> lifeComp;
+  if (wantLifetimeCompanion) {
+    LifetimeState lifeInit = LifetimeState::top();
+    LifetimeDomain::seedGlobals(lifeInit, M, oracle);
+    lifeComp = runCompanionDomainAnalysis<LifetimeDomain>(
+        M, lois, /*interprocedural=*/true, icfgEntries, nullptr, lifeInit,
+        engine, loopOpts, callOpts, oracle);
+  }
+  std::unique_ptr<CompanionAnalysis<UninitializedDomain>> uninitComp;
+  if (wantUninitCompanion) {
+    UninitializedState uninitInit = UninitializedState::top();
+    UninitializedDomain::seedGlobalInitializers(uninitInit, M, oracle);
+    uninitComp = runCompanionDomainAnalysis<UninitializedDomain>(
+        M, lois, /*interprocedural=*/true, icfgEntries, nullptr, uninitInit,
+        engine, loopOpts, callOpts, oracle);
+  }
+
   MapBasedStorage<const llvm::BasicBlock *, ProductState> storage;
   auto emitChecked =
       [&](ICallSummarizer<ProductState> *callSum,
@@ -3362,18 +4475,37 @@ PropertyCheckReport runNativePropertyChecks(
             if (blockIt != msIt->second.end())
               memoryState = &blockIt->second;
           }
+          NativeCheckExtras<BaseDomainT> extras;
+          extras.allEntryStates = &stMap.getMap();
+          extras.analyzedBlocks = &analyzedBlockSet;
+          extras.enableBackwardRefinement = enableBackwardRefinement;
+          extras.backwardRefinementDepth = backwardRefinementDepth;
+          LifetimeState lifeEntry;
+          if (lifeComp) {
+            lifeEntry = lifeComp->entryStateFor(loi.second);
+            extras.lifetimeDomain = &lifeComp->domain;
+            extras.lifetimeEntryState = &lifeEntry;
+            extras.lifetimeCallSum = lifeComp->callSum.get();
+          }
+          UninitializedState uninitEntry;
+          if (uninitComp) {
+            uninitEntry = uninitComp->entryStateFor(loi.second);
+            extras.uninitDomain = &uninitComp->domain;
+            extras.uninitEntryState = &uninitEntry;
+            extras.uninitCallSum = uninitComp->callSum.get();
+          }
           checkBlockNative(M, *loi.first,
                            const_cast<llvm::BasicBlock *>(loi.second), baseDom,
                            nzDom, st, properties, callSum, true, report,
                            mustBlocks.count(loi.second) > 0, oracle,
-                           memoryState);
+                           memoryState, extras);
         }
       };
 
   if (engine == SifaEngineKind::Wto) {
     WtoIcfgInterpreter<ProductState> icfg(
-        M, icfgEntries, lois, stats, compoundDomain, fluid, entryInit, oracle,
-        std::move(loopOpts), callOpts);
+        M, icfgEntries, interpretLois, stats, compoundDomain, fluid, entryInit,
+        oracle, std::move(loopOpts), callOpts);
     icfg.interpret(
         storage,
         [&](WtoInterpreter<ProductState> &,
@@ -3382,7 +4514,7 @@ PropertyCheckReport runNativePropertyChecks(
           emitChecked(callSum, stMap);
         });
   } else {
-    IcfgInterpreter<ProductState> icfg(M, icfgEntries, lois, stats,
+    IcfgInterpreter<ProductState> icfg(M, icfgEntries, interpretLois, stats,
                                        compoundDomain, fluid, entryInit, oracle);
     icfg.setLoopFixpointOptions(std::move(loopOpts));
     icfg.setCallSummarizerOptions(callOpts);
@@ -3956,6 +5088,39 @@ PropertyCheckReport dispatchNativePropertyChecks(
                                    properties, interprocedural, oracle,
                                    &options);
   }
+  if (domSpec.equals_insensitive("PartitionedInterval")) {
+    IntervalDomain iDom(nullptr, aa, oracle);
+    PartitioningDomain<Transition, IntervalDomain> dom(iDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("PartitionedSplitWrapped")) {
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    PartitioningDomain<Transition, SplitWrappedIntervalDomain> dom(swDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("MemoryPackedOctagon")) {
+    PackedOctagonDomain poDom(nullptr, aa, oracle);
+    MemoryValueDomain<PackedOctagonDomain> dom(std::move(poDom), oracle, aa);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Uninitialized")) {
+    UninitializedDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Lifetime")) {
+    LifetimeDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
   if (domSpec.equals_insensitive("Eq")) {
     EqDomain dom(nullptr, aa, oracle);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -3975,7 +5140,9 @@ PropertyCheckReport dispatchNativePropertyChecks(
       "SplitWrappedCongruence, Congruence, Gauge, GaugeCongruence, "
       "GaugeSplitWrapped, IntervalCongruence, WrappedCongruence, "
       "OctagonCongruence, OctagonSplitWrapped, OctagonSplitWrappedKnownBits, "
-      "Sign, SignExplicitValue, TermSplitWrapped, Eq, ExplicitValue.");
+      "Sign, SignExplicitValue, TermSplitWrapped, PartitionedInterval, "
+      "PartitionedSplitWrapped, MemoryPackedOctagon, Uninitialized, Lifetime, "
+      "Eq, ExplicitValue.");
 }
 
 } // namespace

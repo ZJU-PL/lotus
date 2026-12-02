@@ -162,6 +162,7 @@ struct CongruenceRegionOps {
 
 class CongruenceState {
 public:
+  using Map = std::unordered_map<const llvm::Value *, Congruence>;
   using RegionMap = RegionMemoryMap<Congruence, CongruenceRegionOps>;
 
   CongruenceState() = default;
@@ -184,8 +185,9 @@ public:
   Congruence get(const llvm::Value *v) const {
     if (isBottom_)
       return Congruence::bottom();
-    auto it = values_.find(v);
-    return (it == values_.end()) ? Congruence::top() : it->second;
+    const auto &m = values_.read();
+    auto it = m.find(v);
+    return (it == m.end()) ? Congruence::top() : it->second;
   }
   void set(const llvm::Value *v, Congruence c) {
     if (!v || isBottom_)
@@ -194,20 +196,31 @@ public:
       setBottom(true);
       return;
     }
-    if (c.isTop())
-      values_.erase(v);
-    else
-      values_[v] = std::move(c);
+    if (c.isTop()) {
+      const auto &m = values_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        values_.clear();
+        return;
+      }
+      values_.write().erase(v);
+    } else {
+      const auto &m = values_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == c)
+        return;
+      values_.write()[v] = std::move(c);
+    }
   }
-  const std::unordered_map<const llvm::Value *, Congruence> &values() const {
-    return values_;
-  }
+  const Map &values() const { return values_.read(); }
 
   Congruence getPtrAlignment(const llvm::Value *v) const {
     if (isBottom_)
       return Congruence::bottom();
-    auto it = ptrAligns_.find(v);
-    return (it == ptrAligns_.end()) ? Congruence::top() : it->second;
+    const auto &m = ptrAligns_.read();
+    auto it = m.find(v);
+    return (it == m.end()) ? Congruence::top() : it->second;
   }
   void setPtrAlignment(const llvm::Value *v, Congruence c) {
     if (!v || isBottom_)
@@ -216,17 +229,27 @@ public:
       setBottom(true);
       return;
     }
-    if (c.isTop())
-      ptrAligns_.erase(v);
-    else
-      ptrAligns_[v] = std::move(c);
+    if (c.isTop()) {
+      const auto &m = ptrAligns_.read();
+      if (m.find(v) == m.end())
+        return;
+      if (m.size() == 1) {
+        ptrAligns_.clear();
+        return;
+      }
+      ptrAligns_.write().erase(v);
+    } else {
+      const auto &m = ptrAligns_.read();
+      auto it = m.find(v);
+      if (it != m.end() && it->second == c)
+        return;
+      ptrAligns_.write()[v] = std::move(c);
+    }
   }
-  const std::unordered_map<const llvm::Value *, Congruence> &ptrAligns() const {
-    return ptrAligns_;
-  }
+  const Map &ptrAligns() const { return ptrAligns_.read(); }
 
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
+  RegionMap &regionMemory() { return regionMemory_.write(); }
+  const RegionMap &regionMemory() const { return regionMemory_.read(); }
 
   bool operator==(const CongruenceState &o) const {
     if (isBottom_ || o.isBottom_)
@@ -238,10 +261,55 @@ public:
   void print(llvm::raw_ostream &out) const;
 
 private:
+  friend class CongruenceDomain;
+
+  template <typename T> class CowStorage {
+  public:
+    CowStorage() : ptr_(emptyShared()) {}
+    CowStorage(const CowStorage &) = default;
+    CowStorage &operator=(const CowStorage &) = default;
+    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+      other.ptr_ = emptyShared();
+    }
+    CowStorage &operator=(CowStorage &&other) noexcept {
+      if (this != &other) {
+        ptr_ = std::move(other.ptr_);
+        other.ptr_ = emptyShared();
+      }
+      return *this;
+    }
+
+    const T &read() const { return *ptr_; }
+    T &write() {
+      ensureUnique();
+      return *ptr_;
+    }
+    void clear() { ptr_ = emptyShared(); }
+    bool empty() const { return ptr_->empty(); }
+    bool sameBacking(const CowStorage &other) const {
+      return ptr_ == other.ptr_;
+    }
+    bool operator==(const CowStorage &other) const {
+      return ptr_ == other.ptr_ || *ptr_ == *other.ptr_;
+    }
+    bool operator!=(const CowStorage &other) const { return !(*this == other); }
+
+  private:
+    static const std::shared_ptr<T> &emptyShared() {
+      static const std::shared_ptr<T> kEmpty = std::make_shared<T>();
+      return kEmpty;
+    }
+    void ensureUnique() {
+      if (ptr_.use_count() != 1)
+        ptr_ = std::make_shared<T>(*ptr_);
+    }
+    std::shared_ptr<T> ptr_;
+  };
+
   bool isBottom_ = false;
-  std::unordered_map<const llvm::Value *, Congruence> values_;
-  std::unordered_map<const llvm::Value *, Congruence> ptrAligns_;
-  RegionMap regionMemory_;
+  CowStorage<Map> values_;
+  CowStorage<Map> ptrAligns_;
+  CowStorage<RegionMap> regionMemory_;
 };
 
 class CongruenceDomain final

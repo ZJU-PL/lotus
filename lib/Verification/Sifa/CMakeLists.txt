@@ -44,8 +44,10 @@ set(SIFA_SOURCES
   Domain/Numeric/WrappedIntervalDomain.cpp
   Domain/Symbolic/EqDomain.cpp
   Domain/Symbolic/ExplicitValueDomain.cpp
+  Domain/Symbolic/LifetimeDomain.cpp
   Domain/Symbolic/NonZeroDomain.cpp
   Domain/Symbolic/SignDomain.cpp
+  Domain/Symbolic/UninitializedDomain.cpp
   # Fluid (explicit instantiations)
   Fluid/Instances.cpp
   # Interpreter (explicit instantiations + WTO engine)

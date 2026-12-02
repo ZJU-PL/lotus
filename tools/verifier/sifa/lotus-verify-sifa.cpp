@@ -85,7 +85,9 @@ static cl::opt<std::string>
                        "IntervalCongruence, WrappedCongruence, "
                        "OctagonCongruence, OctagonSplitWrapped, "
                        "OctagonSplitWrappedKnownBits, Sign, SignExplicitValue, "
-                       "TermSplitWrapped, Eq, ExplicitValue, both; "
+                       "TermSplitWrapped, PartitionedInterval, "
+                       "PartitionedSplitWrapped, MemoryPackedOctagon, "
+                       "Uninitialized, Lifetime, Eq, ExplicitValue, both; "
                        "or SymAbsAI domain(s) with --symabs"),
               cl::value_desc("domain"), cl::init("Interval"));
 
@@ -150,6 +152,17 @@ static cl::opt<bool> CheckVerbose(
     "check-verbose",
     cl::desc("Also print Safe and Unreachable check sites in --check output"),
     cl::init(false));
+
+static cl::opt<bool> BackwardRefinementOpt(
+    "backward-refinement",
+    cl::desc("Enable forward-backward warning refinement in --check mode"),
+    cl::init(false));
+
+static cl::opt<unsigned> BackwardRefinementDepthOpt(
+    "backward-refinement-depth",
+    cl::desc("Maximum CFG predecessor hops for backward warning refinement "
+             "(default: 4)"),
+    cl::init(4));
 
 static cl::opt<bool> NoValidateSubset("no-validate-subset",
                                       cl::desc("Disable IR subset validation"),
@@ -558,6 +571,11 @@ int main(int argc, char **argv) {
            << "  Sign\n"
            << "  SignExplicitValue\n"
            << "  TermSplitWrapped\n"
+           << "  PartitionedInterval\n"
+           << "  PartitionedSplitWrapped\n"
+           << "  MemoryPackedOctagon\n"
+           << "  Uninitialized\n"
+           << "  Lifetime\n"
            << "  Eq\n"
            << "  ExplicitValue\n"
            << "  both (Interval + Octagon)\n\n"
@@ -797,6 +815,11 @@ int main(int argc, char **argv) {
             domSpec.equals_insensitive("Sign") ||
             domSpec.equals_insensitive("SignExplicitValue") ||
             domSpec.equals_insensitive("TermSplitWrapped") ||
+            domSpec.equals_insensitive("PartitionedInterval") ||
+            domSpec.equals_insensitive("PartitionedSplitWrapped") ||
+            domSpec.equals_insensitive("MemoryPackedOctagon") ||
+            domSpec.equals_insensitive("Uninitialized") ||
+            domSpec.equals_insensitive("Lifetime") ||
             domSpec.equals_insensitive("Eq") ||
             domSpec.equals_insensitive("ExplicitValue") ||
             domSpec.equals_insensitive("both");
@@ -824,6 +847,8 @@ int main(int argc, char **argv) {
       propOpts.enableNarrowing = !NoNarrowingOpt.getValue();
       propOpts.narrowingIterations = NarrowingIterationsOpt.getValue();
       propOpts.useLoopThresholds = !NoThresholdsOpt.getValue();
+      propOpts.enableBackwardRefinement = BackwardRefinementOpt.getValue();
+      propOpts.backwardRefinementDepth = BackwardRefinementDepthOpt.getValue();
       propOpts.callStringDepth = CallStringDepthOpt.getValue();
       propOpts.maxCallCacheEntries =
           std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
@@ -1189,6 +1214,19 @@ int main(int argc, char **argv) {
       const bool isTermSW =
           !isPureReachability &&
           domSpec.equals_insensitive("TermSplitWrapped");
+      const bool isPartitionedInterval =
+          !isPureReachability &&
+          domSpec.equals_insensitive("PartitionedInterval");
+      const bool isPartitionedSW =
+          !isPureReachability &&
+          domSpec.equals_insensitive("PartitionedSplitWrapped");
+      const bool isMemoryPackedOctagon =
+          !isPureReachability &&
+          domSpec.equals_insensitive("MemoryPackedOctagon");
+      const bool isUninitialized =
+          !isPureReachability && domSpec.equals_insensitive("Uninitialized");
+      const bool isLifetime =
+          !isPureReachability && domSpec.equals_insensitive("Lifetime");
       const bool isEq = !isPureReachability && domSpec.equals_insensitive("Eq");
       const bool isExplicit =
           !isPureReachability && domSpec.equals_insensitive("ExplicitValue");
@@ -1200,7 +1238,9 @@ int main(int argc, char **argv) {
           !isSplitWrappedKB && !isSplitWrappedCong && !isCongruence &&
           !isGauge && !isGaugeCong && !isGaugeSW && !isIntervalCong &&
           !isWrappedCong && !isOctagonCong && !isOctagonSW &&
-          !isOctagonSWKB && !isSign && !isSignExplicit && !isTermSW && !isEq &&
+          !isOctagonSWKB && !isSign && !isSignExplicit && !isTermSW &&
+          !isPartitionedInterval && !isPartitionedSW &&
+          !isMemoryPackedOctagon && !isUninitialized && !isLifetime && !isEq &&
           !isExplicit && !isBoth) {
         errs() << "Error: unknown native abstract domain '" << DomainOpt.getValue()
                << "'. Use --list-domains to see supported native domains.\n";
@@ -1410,6 +1450,58 @@ int main(int argc, char **argv) {
             [&](const std::string &lbl, const S &st) {
               reportNative(lbl, dom.isBottom(st), st.second,
                            "term+split-wrapped");
+            });
+      }
+      if (isPartitionedInterval) {
+        IntervalDomain baseDom(nullptr, aa.get(), oracle.get());
+        PartitionedIntervalDomain dom(baseDom);
+        runNewNativeDomain(
+            dom, dom.top(), "partitioned-interval",
+            [&](const std::string &lbl, const PartitionedIntervalState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "partitioned-interval");
+            });
+      }
+      if (isPartitionedSW) {
+        SplitWrappedIntervalDomain baseDom(nullptr, aa.get(), oracle.get());
+        PartitionedSplitWrappedDomain dom(baseDom);
+        runNewNativeDomain(
+            dom, dom.top(), "partitioned-split-wrapped",
+            [&](const std::string &lbl,
+                const PartitionedSplitWrappedState &st) {
+              reportNative(lbl, dom.isBottom(st), st,
+                           "partitioned-split-wrapped");
+            });
+      }
+      if (isMemoryPackedOctagon) {
+        PackedOctagonDomain baseDom(nullptr, aa.get(), oracle.get());
+        MemoryPackedOctagonDomain dom(std::move(baseDom), oracle.get(),
+                                      aa.get());
+        runNewNativeDomain(
+            dom, dom.top(), "memory-packed-octagon",
+            [&](const std::string &lbl, const MemoryPackedOctagonState &st) {
+              reportNative(lbl, dom.isBottom(st), st.base,
+                           "memory-packed-octagon");
+            });
+      }
+      if (isUninitialized) {
+        UninitializedDomain dom(nullptr, aa.get(), oracle.get());
+        UninitializedState init = dom.top();
+        UninitializedDomain::seedGlobalInitializers(init, *module,
+                                                    oracle.get());
+        runNewNativeDomain(
+            dom, init, "uninitialized",
+            [&](const std::string &lbl, const UninitializedState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "uninitialized");
+            });
+      }
+      if (isLifetime) {
+        LifetimeDomain dom(nullptr, aa.get(), oracle.get());
+        LifetimeState init = dom.top();
+        LifetimeDomain::seedGlobals(init, *module, oracle.get());
+        runNewNativeDomain(
+            dom, init, "lifetime",
+            [&](const std::string &lbl, const LifetimeState &st) {
+              reportNative(lbl, dom.isBottom(st), st, "lifetime");
             });
       }
 

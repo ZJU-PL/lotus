@@ -20,8 +20,8 @@
 #include "llvm/ADT/ArrayRef.h"
 #include "llvm/ADT/StringRef.h"
 
-#include <string>
 #include <limits>
+#include <string>
 #include <vector>
 
 namespace llvm {
@@ -66,7 +66,8 @@ struct SifaPropertyOptions {
   /// "SplitWrappedCongruence", "SplitWrappedKnownBits", "OctagonCongruence",
   /// "OctagonSplitWrapped", "OctagonSplitWrappedKnownBits", "GaugeCongruence",
   /// "GaugeSplitWrapped", "Sign", "SignExplicitValue", "TermSplitWrapped",
-  /// "Eq", "ExplicitValue".
+  /// "PartitionedInterval", "PartitionedSplitWrapped", "MemoryPackedOctagon",
+  /// "Uninitialized", "Lifetime", "Eq", "ExplicitValue".
   /// With useSymAbs=true: comma-separated SymAbsAI domains (e.g. "Interval").
   std::string abstractDomain = "Interval";
   std::string aliasAnalysis = "seadsa-ci";
@@ -77,6 +78,8 @@ struct SifaPropertyOptions {
   bool enableNarrowing = true;
   unsigned narrowingIterations = 2;
   bool useLoopThresholds = true;
+  bool enableBackwardRefinement = false;
+  unsigned backwardRefinementDepth = 4;
   unsigned callStringDepth = std::numeric_limits<unsigned>::max();
   std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
   /// Precise recursive summaries are opt-in, matching CLAM's default.

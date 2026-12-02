@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <iterator>
+#include <limits>
 #include <map>
 #include <set>
 #include <tuple>
@@ -294,6 +295,556 @@ public:
     }
   }
 
+  /// Explicitly fold all exact entries of `(regionId, width)` (joined with
+  /// \p defaultUnwritten) into `smashed_` and erase those individual cells to
+  /// free map capacity (Crab `array_adaptive` style).
+  ///
+  /// Soundness invariant: if unaligned or mismatched-width exact cells remain
+  /// in \p regionId (for `width > 0`), no region-wide summary at `width` is
+  /// installed (and any stale summary at `width` is dropped), while the
+  /// matching cells are still erased to reclaim map capacity.
+  void adaptiveSmashRegion(uint32_t regionId, uint64_t width,
+                           ValT defaultUnwritten = OpsT::top()) {
+    if (!regionId)
+      return;
+    const ValT existingSummary = lookupSmashed(regionId, width);
+    ValT acc = OpsT::isTop(defaultUnwritten)
+                   ? existingSummary
+                   : (OpsT::isTop(existingSummary)
+                          ? defaultUnwritten
+                          : intersectFacts(existingSummary, defaultUnwritten));
+    bool hasConflictingCell = false;
+    for (auto it = map_.begin(); it != map_.end();) {
+      if (it->first.regionId != regionId) {
+        ++it;
+        continue;
+      }
+      const bool matchesWidth =
+          (width == 0) ||
+          (!it->first.isWholeObject() && it->first.size == width &&
+           isAlignedAccess(it->first.offset, width));
+      if (matchesWidth) {
+        acc = OpsT::join(acc, lookup(it->first));
+        it = map_.erase(it);
+      } else {
+        hasConflictingCell = true;
+        ++it;
+      }
+    }
+    if (hasConflictingCell) {
+      auto sm = findSmashed(regionId, width);
+      if (sm != smashed_.end())
+        smashed_.erase(sm);
+      return;
+    }
+    setSmashedConstraint(regionId, acc, width);
+  }
+
+  /// Sound cell-relocating `memcpy`/`memmove` over `[srcBaseOff, srcBaseOff +
+  /// numBytes)` -> `[dstBaseOff, dstBaseOff + numBytes)`.
+  ///
+  /// Snapshots source cells and summaries before mutating `dstRegion` so
+  /// overlapping `dstRegion == srcRegion` (`memmove`) transfers remain exact.
+  void copyRange(uint32_t dstRegion, int64_t dstBaseOff, uint32_t srcRegion,
+                 int64_t srcBaseOff, uint64_t numBytes, bool dstMustAlias) {
+    if (!dstRegion || !srcRegion || numBytes == 0)
+      return;
+    if (dstBaseOff < 0) {
+      const ValT dstAny = lookupSmashed(dstRegion, 0);
+      const ValT srcAny =
+          (srcRegion == dstRegion) ? dstAny : lookupSmashed(srcRegion, 0);
+      havocRegionId(dstRegion);
+      if (!OpsT::isTop(dstAny) && !OpsT::isTop(srcAny))
+        setSmashedConstraint(dstRegion, OpsT::join(dstAny, srcAny), 0);
+      return;
+    }
+
+    const __int128 dstLo = dstBaseOff;
+    const __int128 dstHi = dstLo + static_cast<__int128>(numBytes);
+
+    std::map<uint64_t, ValT> srcSmashed;
+    {
+      auto sr = smashed_.equal_range(srcRegion);
+      for (auto it = sr.first; it != sr.second; ++it)
+        srcSmashed.emplace(it->second.elemBytes, it->second.val);
+    }
+    auto lookupSrcSmashed = [&](uint64_t width) -> ValT {
+      auto exact = srcSmashed.find(width);
+      auto any = srcSmashed.find(0);
+      if (exact != srcSmashed.end()) {
+        if (any != srcSmashed.end())
+          return intersectFacts(exact->second, any->second);
+        return exact->second;
+      }
+      return any != srcSmashed.end() ? any->second : OpsT::top();
+    };
+
+    if (srcBaseOff < 0) {
+      const ValT srcAny = lookupSrcSmashed(0);
+      for (auto it = map_.begin(); it != map_.end();) {
+        if (it->first.regionId != dstRegion) {
+          ++it;
+          continue;
+        }
+        if (it->first.isWholeObject()) {
+          it = map_.erase(it);
+          continue;
+        }
+        const __int128 cLo = it->first.offset;
+        const __int128 cHi = cLo + static_cast<__int128>(it->first.size);
+        if (cLo < dstHi && dstLo < cHi) {
+          if (!OpsT::isTop(srcAny) && cLo >= dstLo && cHi <= dstHi) {
+            const ValT updated =
+                dstMustAlias ? srcAny : OpsT::join(lookup(it->first), srcAny);
+            if (OpsT::isTop(updated))
+              it = map_.erase(it);
+            else {
+              it->second = updated;
+              ++it;
+            }
+          } else {
+            it = map_.erase(it);
+          }
+        } else {
+          ++it;
+        }
+      }
+      std::map<uint64_t, ValT> surviving;
+      auto dr = smashed_.equal_range(dstRegion);
+      for (auto it = dr.first; it != dr.second; ++it) {
+        const uint64_t w = it->second.elemBytes;
+        if (OpsT::isTop(srcAny))
+          continue;
+        if (w == 0 || w == 1 ||
+            (static_cast<uint64_t>(dstBaseOff) % w == 0 && numBytes % w == 0)) {
+          auto joined = OpsT::join(it->second.val, srcAny);
+          if (!OpsT::isTop(joined))
+            surviving.emplace(w, std::move(joined));
+        }
+      }
+      smashed_.erase(dstRegion);
+      for (const auto &s : surviving)
+        smashed_.emplace(dstRegion, SmashedEntry{s.second, s.first});
+      enforceCap();
+      return;
+    }
+
+    const __int128 srcLo = srcBaseOff;
+    const __int128 srcHi = srcLo + static_cast<__int128>(numBytes);
+
+    struct RelocatedCell {
+      int64_t dstOffset = 0;
+      uint64_t size = 0;
+      ValT val;
+    };
+    std::vector<RelocatedCell> copiedCells;
+    for (const auto &entry : map_) {
+      const RegionKey &k = entry.first;
+      if (k.regionId != srcRegion || k.isWholeObject())
+        continue;
+      const __int128 cLo = k.offset;
+      const __int128 cHi = cLo + static_cast<__int128>(k.size);
+      if (cLo >= srcLo && cHi <= srcHi) {
+        const __int128 newOff = dstLo + (cLo - srcLo);
+        if (newOff >= 0 &&
+            newOff <=
+                static_cast<__int128>(std::numeric_limits<int64_t>::max())) {
+          ValT effVal = lookup(k);
+          if (!OpsT::isTop(effVal)) {
+            copiedCells.push_back(RelocatedCell{static_cast<int64_t>(newOff),
+                                                k.size, std::move(effVal)});
+          }
+        }
+      }
+    }
+
+    std::map<uint64_t, ValT> oldDstSmashed;
+    {
+      auto dr = smashed_.equal_range(dstRegion);
+      for (auto it = dr.first; it != dr.second; ++it)
+        oldDstSmashed.emplace(it->second.elemBytes, it->second.val);
+    }
+    auto lookupOldDstSmashed = [&](uint64_t width) -> ValT {
+      auto exact = oldDstSmashed.find(width);
+      auto any = oldDstSmashed.find(0);
+      if (exact != oldDstSmashed.end()) {
+        if (any != oldDstSmashed.end())
+          return intersectFacts(exact->second, any->second);
+        return exact->second;
+      }
+      return any != oldDstSmashed.end() ? any->second : OpsT::top();
+    };
+
+    auto findCopiedVal = [&](int64_t dstOff, uint64_t sz) -> ValT {
+      for (const auto &rc : copiedCells) {
+        if (rc.dstOffset == dstOff && rc.size == sz)
+          return rc.val;
+      }
+      const __int128 sOff = srcLo + (static_cast<__int128>(dstOff) - dstLo);
+      const bool srcAligned =
+          sz == 1 ||
+          (sz > 0 && sOff >= 0 && static_cast<uint64_t>(sOff) % sz == 0);
+      return lookupSrcSmashed(srcAligned ? sz : 0);
+    };
+
+    if (dstMustAlias) {
+      for (auto it = map_.begin(); it != map_.end();) {
+        if (it->first.regionId != dstRegion) {
+          ++it;
+          continue;
+        }
+        if (it->first.isWholeObject()) {
+          it = map_.erase(it);
+          continue;
+        }
+        const __int128 cLo = it->first.offset;
+        const __int128 cHi = cLo + static_cast<__int128>(it->first.size);
+        if (cLo < dstHi && dstLo < cHi)
+          it = map_.erase(it);
+        else
+          ++it;
+      }
+    } else {
+      for (auto it = map_.begin(); it != map_.end();) {
+        if (it->first.regionId != dstRegion) {
+          ++it;
+          continue;
+        }
+        if (it->first.isWholeObject()) {
+          it = map_.erase(it);
+          continue;
+        }
+        const __int128 cLo = it->first.offset;
+        const __int128 cHi = cLo + static_cast<__int128>(it->first.size);
+        if (!(cLo < dstHi && dstLo < cHi)) {
+          ++it;
+          continue;
+        }
+        if (cLo >= dstLo && cHi <= dstHi) {
+          const ValT srcVal = findCopiedVal(it->first.offset, it->first.size);
+          const ValT joined = OpsT::join(lookup(it->first), srcVal);
+          if (OpsT::isTop(joined))
+            it = map_.erase(it);
+          else {
+            it->second = joined;
+            ++it;
+          }
+        } else {
+          it = map_.erase(it);
+        }
+      }
+    }
+
+    std::map<uint64_t, ValT> newDstSmashed;
+    for (const auto &ds : oldDstSmashed) {
+      const uint64_t w = ds.first;
+      if (w == 0) {
+        ValT srcAny = lookupSrcSmashed(0);
+        if (!OpsT::isTop(srcAny)) {
+          auto joined = OpsT::join(ds.second, srcAny);
+          if (!OpsT::isTop(joined))
+            newDstSmashed.emplace(0, std::move(joined));
+        }
+      } else {
+        const bool dstAligned =
+            w == 1 ||
+            (static_cast<uint64_t>(dstBaseOff) % w == 0 && numBytes % w == 0);
+        if (!dstAligned)
+          continue;
+        const bool srcAligned =
+            w == 1 || (static_cast<uint64_t>(srcBaseOff) % w == 0);
+        ValT srcForW = lookupSrcSmashed(srcAligned ? w : 0);
+        if (!OpsT::isTop(srcForW)) {
+          auto joined = OpsT::join(ds.second, srcForW);
+          if (!OpsT::isTop(joined))
+            newDstSmashed.emplace(w, std::move(joined));
+        }
+      }
+    }
+    smashed_.erase(dstRegion);
+    for (const auto &s : newDstSmashed)
+      smashed_.emplace(dstRegion, SmashedEntry{s.second, s.first});
+
+    for (const auto &rc : copiedCells) {
+      RegionKey dstKey{dstRegion, rc.dstOffset, rc.size, false};
+      if (dstMustAlias) {
+        map_.insert_or_assign(dstKey, rc.val);
+      } else {
+        if (map_.find(dstKey) == map_.end() &&
+            map_.find(RegionKey{dstRegion, rc.dstOffset, rc.size, true}) ==
+                map_.end()) {
+          const bool aligned = isAlignedAccess(rc.dstOffset, rc.size);
+          const ValT oldDst = lookupOldDstSmashed(aligned ? rc.size : 0);
+          const ValT joined = OpsT::join(oldDst, rc.val);
+          if (!OpsT::isTop(joined))
+            map_.insert_or_assign(dstKey, joined);
+        }
+      }
+    }
+
+    if (dstMustAlias) {
+      constexpr uint64_t kMaxMaterializedCells = 16;
+      for (const auto &ss : srcSmashed) {
+        const uint64_t w = ss.first;
+        if (w == 0 || OpsT::isTop(ss.second))
+          continue;
+        if (static_cast<uint64_t>(srcBaseOff) % w != 0 ||
+            static_cast<uint64_t>(dstBaseOff) % w != 0 || numBytes % w != 0)
+          continue;
+        const uint64_t count = numBytes / w;
+        if (count == 0 || count > kMaxMaterializedCells)
+          continue;
+        for (uint64_t i = 0; i < count; ++i) {
+          const int64_t off = dstBaseOff + static_cast<int64_t>(i * w);
+          RegionKey dstKey{dstRegion, off, w, false};
+          bool overlapsExisting = false;
+          for (const auto &entry : map_) {
+            if (entry.first.regionId == dstRegion &&
+                dstKey.overlaps(entry.first)) {
+              overlapsExisting = true;
+              break;
+            }
+          }
+          if (!overlapsExisting)
+            map_.emplace(dstKey, ss.second);
+        }
+      }
+    }
+
+    enforceCap();
+  }
+
+  /// IKOS-style safe/unsafe split `memset`:
+  /// - `[unsafeOff, unsafeOff + unsafeLen)` is the may-be-written range
+  ///   (`unsafeOff < 0` denotes unknown/whole-region unsafe range).
+  /// - `[safeOff, safeOff + safeLen)` is the definitely-written range (when
+  ///   `mustAlias` is true and `safeOff >= 0 && safeLen > 0`).
+  /// - \p zeroVal is the abstract value for zero-initialized cells (or byte
+  ///   value for 1-byte cells; pass `OpsT::top()` if the fill value is
+  ///   unknown or non-zero for multi-byte widths).
+  void memsetRange(uint32_t regionId, int64_t safeOff, uint64_t safeLen,
+                   int64_t unsafeOff, uint64_t unsafeLen, const ValT &zeroVal,
+                   bool mustAlias) {
+    if (!regionId)
+      return;
+    if (unsafeOff >= 0 && unsafeLen == 0 && safeLen == 0)
+      return;
+
+    const bool hasSafe = safeOff >= 0 && safeLen > 0 && !OpsT::isTop(zeroVal);
+    const __int128 safeLo = safeOff;
+    const __int128 safeHi = safeLo + static_cast<__int128>(safeLen);
+    const bool wholeUnsafe = unsafeOff < 0;
+    const __int128 unsafeLo = unsafeOff;
+    const __int128 unsafeHi = unsafeLo + static_cast<__int128>(unsafeLen);
+
+    for (auto it = map_.begin(); it != map_.end();) {
+      if (it->first.regionId != regionId) {
+        ++it;
+        continue;
+      }
+      if (it->first.isWholeObject()) {
+        it = map_.erase(it);
+        continue;
+      }
+      const __int128 cLo = it->first.offset;
+      const __int128 cHi = cLo + static_cast<__int128>(it->first.size);
+      const bool inSafe = hasSafe && cLo >= safeLo && cHi <= safeHi;
+      const bool hitsUnsafe =
+          wholeUnsafe || (unsafeLen > 0 && cLo < unsafeHi && unsafeLo < cHi) ||
+          (hasSafe && cLo < safeHi && safeLo < cHi);
+      if (inSafe) {
+        if (mustAlias) {
+          it->second = zeroVal;
+          ++it;
+        } else {
+          const ValT joined = OpsT::join(lookup(it->first), zeroVal);
+          if (OpsT::isTop(joined))
+            it = map_.erase(it);
+          else {
+            it->second = joined;
+            ++it;
+          }
+        }
+      } else if (hitsUnsafe) {
+        if (it->first.size == 1 && !OpsT::isTop(zeroVal)) {
+          const ValT joined = OpsT::join(lookup(it->first), zeroVal);
+          if (OpsT::isTop(joined))
+            it = map_.erase(it);
+          else {
+            it->second = joined;
+            ++it;
+          }
+        } else {
+          it = map_.erase(it);
+        }
+      } else {
+        ++it;
+      }
+    }
+
+    // Update smashed summaries soundly for the written range.
+    std::map<uint64_t, ValT> surviving;
+    auto sr = smashed_.equal_range(regionId);
+    for (auto it = sr.first; it != sr.second; ++it) {
+      const uint64_t w = it->second.elemBytes;
+      if (OpsT::isTop(zeroVal))
+        continue;
+      if (w == 1) {
+        auto joined = OpsT::join(it->second.val, zeroVal);
+        if (!OpsT::isTop(joined))
+          surviving.emplace(1, std::move(joined));
+      } else if (w > 1 && !wholeUnsafe && hasSafe && safeOff == unsafeOff &&
+                 safeLen == unsafeLen &&
+                 static_cast<uint64_t>(safeOff) % w == 0 && safeLen % w == 0) {
+        auto joined = OpsT::join(it->second.val, zeroVal);
+        if (!OpsT::isTop(joined))
+          surviving.emplace(w, std::move(joined));
+      }
+    }
+    smashed_.erase(regionId);
+    for (const auto &s : surviving)
+      smashed_.emplace(regionId, SmashedEntry{s.second, s.first});
+
+    // Materialize exact zero-initialized cells for bounded definitely-zeroed
+    // ranges when no overlapping cell was already updated in place.
+    if (mustAlias && hasSafe) {
+      auto tryInsert = [&](int64_t off, uint64_t sz) {
+        RegionKey k{regionId, off, sz, false};
+        for (const auto &entry : map_) {
+          if (entry.first.regionId == regionId && k.overlaps(entry.first))
+            return;
+        }
+        map_.emplace(k, zeroVal);
+      };
+      if (safeLen == 1 || safeLen == 2 || safeLen == 4 || safeLen == 8) {
+        tryInsert(safeOff, safeLen);
+      } else if (safeLen <= 64) {
+        uint64_t chunk = 0;
+        if (static_cast<uint64_t>(safeOff) % 4 == 0 && safeLen % 4 == 0)
+          chunk = 4;
+        else if (static_cast<uint64_t>(safeOff) % 8 == 0 && safeLen % 8 == 0)
+          chunk = 8;
+        else if (safeLen <= 16)
+          chunk = 1;
+        if (chunk > 0) {
+          for (uint64_t off = 0; off < safeLen; off += chunk)
+            tryInsert(safeOff + static_cast<int64_t>(off), chunk);
+        }
+      }
+    }
+
+    enforceCap();
+  }
+
+  /// IKOS-style stride-aware range weak update (`write_realize_range_cells`):
+  /// for every existing exact cell `c` in \p regionId overlapping
+  /// `[minOff, maxOff + writeSize)`:
+  /// - If `c.size == writeSize`, `minOff <= c.offset <= maxOff`, and either
+  ///   `minOff == maxOff` or (`stride >= writeSize && (c.offset - minOff) %
+  ///   stride == 0`), performs a weak update `join(c.val, val)` instead of
+  ///   killing `c` to Top.
+  /// - If `stride >= writeSize` and `c` lies strictly in an unwritten gap
+  ///   between stride steps, leaves `c` untouched.
+  /// - Otherwise (misaligned partial overlap possible), erases `c` soundly.
+  void weakUpdateRangeWithStride(uint32_t regionId, int64_t minOff,
+                                 int64_t maxOff, uint64_t stride,
+                                 uint64_t writeSize, const ValT &val) {
+    if (!regionId)
+      return;
+    if (minOff > maxOff)
+      return;
+    if (minOff < 0 || writeSize == 0) {
+      havocRegionId(regionId);
+      return;
+    }
+
+    const __int128 rangeLo = minOff;
+    const __int128 rangeHi =
+        static_cast<__int128>(maxOff) + static_cast<__int128>(writeSize);
+    const bool singletonOffset = (minOff == maxOff);
+    const bool safeStride = (stride > 0 && stride >= writeSize);
+
+    for (auto it = map_.begin(); it != map_.end();) {
+      if (it->first.regionId != regionId) {
+        ++it;
+        continue;
+      }
+      if (it->first.isWholeObject()) {
+        it = map_.erase(it);
+        continue;
+      }
+      const __int128 cLo = it->first.offset;
+      const __int128 cHi = cLo + static_cast<__int128>(it->first.size);
+      if (!(cLo < rangeHi && rangeLo < cHi)) {
+        ++it;
+        continue;
+      }
+
+      bool exactAlignedHit = false;
+      bool strictlyInGap = false;
+      if (singletonOffset) {
+        if (it->first.offset == minOff && it->first.size == writeSize)
+          exactAlignedHit = true;
+      } else if (safeStride && it->first.offset >= minOff) {
+        const uint64_t delta = static_cast<uint64_t>(it->first.offset - minOff);
+        const uint64_t rem = delta % stride;
+        const uint64_t stepIdx = delta / stride;
+        if (rem == 0 && it->first.offset <= maxOff &&
+            it->first.size == writeSize) {
+          exactAlignedHit = true;
+        } else if (rem >= writeSize) {
+          const __int128 nextStepLo =
+              rangeLo + static_cast<__int128>(stepIdx + 1) *
+                            static_cast<__int128>(stride);
+          if (cHi <= nextStepLo)
+            strictlyInGap = true;
+        }
+      }
+
+      if (strictlyInGap) {
+        ++it;
+      } else if (exactAlignedHit) {
+        const ValT joined = OpsT::join(lookup(it->first), val);
+        if (OpsT::isTop(joined))
+          it = map_.erase(it);
+        else {
+          it->second = joined;
+          ++it;
+        }
+      } else {
+        it = map_.erase(it);
+      }
+    }
+
+    // Update smashed summaries soundly for the strided write range.
+    const bool allWritesNaturallyAligned =
+        isAlignedAccess(minOff, writeSize) &&
+        (singletonOffset || (stride > 0 && stride % writeSize == 0));
+    std::map<uint64_t, ValT> survivors;
+    auto sr = smashed_.equal_range(regionId);
+    for (auto it = sr.first; it != sr.second; ++it) {
+      if (OpsT::isTop(val) || !allWritesNaturallyAligned)
+        continue;
+      const uint64_t elemW = it->second.elemBytes;
+      if (elemW != 0 && elemW != writeSize)
+        continue;
+      auto joined = OpsT::join(it->second.val, val);
+      if (OpsT::isTop(joined))
+        continue;
+      const uint64_t targetW = elemW ? elemW : writeSize;
+      auto old = survivors.find(targetW);
+      if (old == survivors.end())
+        survivors.emplace(targetW, std::move(joined));
+      else if (OpsT::leq(joined, old->second))
+        old->second = std::move(joined);
+    }
+    smashed_.erase(regionId);
+    for (const auto &entry : survivors)
+      smashed_.emplace(regionId, SmashedEntry{entry.second, entry.first});
+
+    enforceCap();
+  }
+
   void foldRecentToSummary(uint32_t recentId, uint32_t summaryId) {
     if (!recentId || !summaryId || recentId == summaryId)
       return;
@@ -484,10 +1035,210 @@ private:
   }
   void enforceCap() {
     while (map_.size() > kDefaultMaxEntries) {
-      map_.erase(std::prev(map_.end()));
+      auto victim = std::prev(map_.end());
+      const RegionKey evKey = victim->first;
+      const ValT evVal = victim->second;
+      map_.erase(victim);
+      // Sound adaptive smashing on cap enforcement: never fabricate a new
+      // region-wide summary from a single evicted cell (untouched offsets may
+      // hold arbitrary values), but if a matching summary ALREADY exists, join
+      // the evicted value into it so the summary stays sound and retains evVal.
+      if (evKey.isValid()) {
+        auto sm = findSmashed(evKey.regionId, evKey.size);
+        if (sm != smashed_.end()) {
+          auto joined = OpsT::join(sm->second.val, evVal);
+          if (OpsT::isTop(joined))
+            smashed_.erase(sm);
+          else
+            sm->second.val = std::move(joined);
+        }
+        if (evKey.size != 0) {
+          auto smAny = findSmashed(evKey.regionId, 0);
+          if (smAny != smashed_.end()) {
+            auto joined = OpsT::join(smAny->second.val, evVal);
+            if (OpsT::isTop(joined))
+              smashed_.erase(smAny);
+            else
+              smAny->second.val = std::move(joined);
+          }
+        }
+      }
       ++regionMemoryEvictionCounter();
     }
   }
+};
+
+/// Per-region fallback summary map (IKOS `MemLocToPointerSet` style) keyed by
+/// `regionId`. Absent entries denote `OpsT::top()` (untracked / unknown).
+///
+/// Tracks the join of all values written to a region once that region is
+/// initialized (e.g., via zero-initialization, calloc, or full-object scalar
+/// store), providing a sound fallback when exact cell lookups miss (eviction,
+/// unknown-offset reads, or dynamic indexing).
+template <typename ValT, typename OpsT> class RegionSummaryFallback {
+public:
+  using MapT = std::map<uint32_t, ValT>;
+
+  bool empty() const { return map_.empty(); }
+  std::size_t size() const { return map_.size(); }
+  const MapT &entries() const { return map_; }
+  void clear() { map_.clear(); }
+
+  ValT lookup(uint32_t regionId) const {
+    if (!regionId)
+      return OpsT::top();
+    auto it = map_.find(regionId);
+    return it == map_.end() ? OpsT::top() : it->second;
+  }
+
+  /// Initialize/overwrite the fallback summary for \p regionId (sound when
+  /// every byte/slot of \p regionId starts with \p initVal).
+  void initializeRegion(uint32_t regionId, const ValT &initVal) {
+    if (!regionId)
+      return;
+    if (OpsT::isTop(initVal))
+      map_.erase(regionId);
+    else
+      map_.insert_or_assign(regionId, initVal);
+  }
+
+  /// Accumulate a write of \p writtenVal into \p regionId. If \p regionId is
+  /// currently untracked (`Top`), it remains `Top` soundly.
+  void recordWrite(uint32_t regionId, const ValT &writtenVal) {
+    if (!regionId)
+      return;
+    auto it = map_.find(regionId);
+    if (it == map_.end())
+      return;
+    auto joined = OpsT::join(it->second, writtenVal);
+    if (OpsT::isTop(joined))
+      map_.erase(it);
+    else
+      it->second = std::move(joined);
+  }
+
+  void havocRegion(uint32_t regionId) {
+    if (regionId)
+      map_.erase(regionId);
+  }
+
+  void copyRegionFrom(const RegionSummaryFallback &source, uint32_t regionId) {
+    if (!regionId || this == &source)
+      return;
+    auto it = source.map_.find(regionId);
+    if (it == source.map_.end())
+      map_.erase(regionId);
+    else
+      map_.insert_or_assign(regionId, it->second);
+  }
+
+  void foldRecentToSummary(uint32_t recentId, uint32_t summaryId) {
+    if (!recentId || !summaryId || recentId == summaryId)
+      return;
+    const ValT recentVal = lookup(recentId);
+    const ValT summaryVal = lookup(summaryId);
+    map_.erase(recentId);
+    const ValT joined = OpsT::join(summaryVal, recentVal);
+    if (OpsT::isTop(joined))
+      map_.erase(summaryId);
+    else
+      map_.insert_or_assign(summaryId, joined);
+  }
+
+  template <typename Pred> void eraseIf(Pred pred) {
+    for (auto it = map_.begin(); it != map_.end();)
+      if (pred(it->first))
+        it = map_.erase(it);
+      else
+        ++it;
+  }
+
+  template <typename Fn> void transformValues(Fn fn) {
+    for (auto it = map_.begin(); it != map_.end();) {
+      fn(it->second);
+      if (OpsT::isTop(it->second))
+        it = map_.erase(it);
+      else
+        ++it;
+    }
+  }
+
+  bool leq(const RegionSummaryFallback &other) const {
+    for (const auto &entry : other.map_)
+      if (!OpsT::leq(lookup(entry.first), entry.second))
+        return false;
+    return true;
+  }
+
+  void joinWith(const RegionSummaryFallback &other) {
+    combineWith(other,
+                [](const ValT &a, const ValT &b) { return OpsT::join(a, b); });
+  }
+
+  void widenWith(const RegionSummaryFallback &other) {
+    widenWithFn(other,
+                [](const ValT &a, const ValT &b) { return OpsT::widen(a, b); });
+  }
+
+  template <typename WidenFn>
+  void widenWithFn(const RegionSummaryFallback &other, WidenFn widen) {
+    combineWith(other, std::forward<WidenFn>(widen));
+  }
+
+  template <typename MeetFn>
+  void meetWithFn(const RegionSummaryFallback &other, MeetFn meet) {
+    MapT result;
+    for (const auto &entry : map_) {
+      auto it = other.map_.find(entry.first);
+      ValT v = (it == other.map_.end()) ? entry.second
+                                        : meet(entry.second, it->second);
+      if (!OpsT::isTop(v))
+        result.emplace(entry.first, std::move(v));
+    }
+    for (const auto &entry : other.map_) {
+      if (map_.find(entry.first) == map_.end() && !OpsT::isTop(entry.second))
+        result.emplace(entry.first, entry.second);
+    }
+    map_ = std::move(result);
+  }
+
+  template <typename NarrowFn>
+  void narrowWithFn(const RegionSummaryFallback &other, NarrowFn narrow) {
+    meetWithFn(other, std::forward<NarrowFn>(narrow));
+  }
+
+  bool operator==(const RegionSummaryFallback &other) const {
+    if (map_.size() != other.map_.size())
+      return false;
+    for (const auto &entry : map_) {
+      auto it = other.map_.find(entry.first);
+      if (it == other.map_.end() || !OpsT::equals(entry.second, it->second))
+        return false;
+    }
+    return true;
+  }
+  bool operator!=(const RegionSummaryFallback &other) const {
+    return !(*this == other);
+  }
+
+private:
+  template <typename CombineFn>
+  void combineWith(const RegionSummaryFallback &other, CombineFn combine) {
+    if (*this == other)
+      return;
+    MapT result;
+    for (const auto &entry : map_) {
+      auto it = other.map_.find(entry.first);
+      if (it == other.map_.end())
+        continue;
+      ValT v = combine(entry.second, it->second);
+      if (!OpsT::isTop(v))
+        result.emplace(entry.first, std::move(v));
+    }
+    map_ = std::move(result);
+  }
+
+  MapT map_;
 };
 
 } // namespace symabs_ai
