@@ -1606,7 +1606,6 @@ TEST(SifaMemorySafetyAndRefinement,
     opts.abstractDomain = domName;
     opts.interprocedural = true;
     opts.engine = SifaEngineKind::Wto;
-    opts.callStringDepth = 0;
     opts.maxCallCacheEntries = 1;
     PropertyCheckReport rep =
         analyzeFunctionProperties(*M, *mainFn, props, opts);

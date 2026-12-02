@@ -44,8 +44,8 @@ Important options
 - ``--interprocedural`` follows calls from the selected entry function. Use
   ``--entry=<name[,name...]>`` to select entries, and
   ``--interprocedural-recursive`` to compute recursive summaries.
-- ``--callstring-depth=<N>`` and ``--max-call-cache=<N>`` bound interprocedural
-  contexts and cached summaries; both are unbounded by default.
+- ``--max-call-cache=<N>`` bounds the number of cached functional summaries
+  per callee (unbounded by default, auto-bounded on large modules).
 - ``--check=<spec>`` runs property checks such as ``assert``, ``null``,
   ``bof``, ``uaf``, ``memsafety``, or ``all``. ``--error-locations`` checks
   module-wide error sites when interprocedural mode is enabled.

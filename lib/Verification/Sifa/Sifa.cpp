@@ -42,7 +42,6 @@ bool lotus::sifa::isReachableInterprocedural(
   std::vector<std::pair<const llvm::Function *, const llvm::BasicBlock *>>
       lois = {{&targetFunc, &targetBlock}};
   CallSummarizerOptions callOpts;
-  callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
   callOpts.widenDelay = options.loopWidenDelay;
   callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;

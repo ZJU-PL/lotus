@@ -2682,7 +2682,6 @@ TEST(SifaPropertyChecker,
       opt.engine = eng;
       opt.interprocedural = true;
       opt.abstractDomain = dom;
-      opt.callStringDepth = 2;
       opt.analyzeRecursiveFunctions = true;
       PropertyCheckReport rep = analyzeInterproceduralProperties(
           *M, ArrayRef<const Function *>{mainFn}, {PropertyKind::Assertion},
@@ -2986,13 +2985,12 @@ TEST(SifaPropertyChecker,
         << static_cast<int>(eng);
   }
 
-  // 2b. Explicit cache cap=1 + callstring-depth=0 falls back to TOP on %c9.
+  // 2b. Explicit cache cap=1 falls back to TOP on %c9.
   {
     SifaPropertyOptions cappedOpt;
     cappedOpt.useSymAbs = true;
     cappedOpt.interprocedural = true;
     cappedOpt.abstractDomain = "Interval";
-    cappedOpt.callStringDepth = 0;
     cappedOpt.maxCallCacheEntries = 1;
     PropertyCheckReport cappedRep = analyzeInterproceduralProperties(
         *M, ArrayRef<const Function *>{cacheDepthFn}, {PropertyKind::Assertion},

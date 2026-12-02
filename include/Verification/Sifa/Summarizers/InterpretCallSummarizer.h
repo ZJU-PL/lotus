@@ -29,10 +29,8 @@ namespace lotus {
 namespace sifa {
 
 struct CallSummarizerOptions {
-  // CLAM-style default: retain the full call-site context and do not impose
-  // an artificial per-callee summary budget. Callers may opt into bounded
-  // contexts explicitly for scalability.
-  unsigned callStringDepth = std::numeric_limits<unsigned>::max();
+  // Functional summary cache keyed by (callee, inputAfterCall). Callers may
+  // bound per-callee cache entries explicitly for scalability.
   std::size_t maxCacheEntriesPerCallee = std::numeric_limits<std::size_t>::max();
   std::size_t maxWidenedSummarySteps = 2;
   unsigned maxCallDepth = std::numeric_limits<unsigned>::max();
@@ -158,21 +156,7 @@ public:
   }
 
 private:
-  using CallStringKey = std::vector<const llvm::CallBase *>;
-
-  struct CallStringKeyHash {
-    std::size_t operator()(const CallStringKey &cs) const noexcept {
-      std::size_t h = 0x9e3779b97f4a7c15ULL;
-      for (const llvm::CallBase *cb : cs) {
-        h ^= std::hash<const void *>{}(cb) + 0x9e3779b97f4a7c15ULL + (h << 6) +
-             (h >> 2);
-      }
-      return h;
-    }
-  };
-
   struct CacheEntry {
-    CallStringKey callString;
     StateT input;
     StateT result;
   };
@@ -194,43 +178,19 @@ private:
 
   struct StackGuard {
     std::vector<ActiveFrame> &frames;
-    std::vector<const llvm::CallBase *> &callStack;
-    bool pushedCallSite;
-    StackGuard(std::vector<ActiveFrame> &f,
-               std::vector<const llvm::CallBase *> &cs, ActiveFrame frame,
-               const llvm::CallBase *site)
-        : frames(f), callStack(cs), pushedCallSite(site != nullptr) {
+    StackGuard(std::vector<ActiveFrame> &f, ActiveFrame frame) : frames(f) {
       frames.push_back(std::move(frame));
-      if (pushedCallSite)
-        callStack.push_back(site);
     }
     ~StackGuard() {
-      if (pushedCallSite && !callStack.empty())
-        callStack.pop_back();
       if (!frames.empty())
         frames.pop_back();
     }
   };
 
-  CallStringKey buildCallStringKey(const llvm::CallBase *callSite) const {
-    CallStringKey key;
-    if (options_.callStringDepth == 0)
-      return key;
-    const unsigned keepPrev = callSite ? (options_.callStringDepth - 1)
-                                       : options_.callStringDepth;
-    const std::size_t avail = callStack_.size();
-    const std::size_t start =
-        (avail > keepPrev) ? (avail - keepPrev) : std::size_t{0};
-    for (std::size_t i = start; i < avail; ++i)
-      key.push_back(callStack_[i]);
-    if (callSite)
-      key.push_back(callSite);
-    return key;
-  }
-
   StateT summarizeInternal(const llvm::CallBase *callSite,
                            const llvm::Function *callee,
                            const StateT &inputAfterCall) {
+    (void)callSite;
     if (!callee || callee->isDeclaration() || callee->empty()) {
       return inputAfterCall;
     }
@@ -259,11 +219,8 @@ private:
       }
     }
 
-    const CallStringKey csKey = buildCallStringKey(callSite);
-
-    // 2. Context-sensitive cache lookup keyed by (callee, call-string suffix, input).
-    auto &calleeBuckets = resultCache_[callee];
-    auto &entries = calleeBuckets[csKey];
+    // 2. Functional cache lookup keyed by (callee, inputAfterCall).
+    auto &entries = resultCache_[callee];
     for (const auto &e : entries) {
       if (statesEqual(e.input, inputAfterCall)) {
         return e.result;
@@ -292,34 +249,23 @@ private:
     if (domain_ && options_.exemptSmallWrappers && isSmallWrapperCached(callee)) {
       const std::size_t wrapperCap =
           std::max<std::size_t>(options_.maxCacheEntriesPerCallee, 32u);
-      const bool shouldStore =
-          entries.size() < wrapperCap &&
-          (!entries.empty() || calleeBuckets.size() < wrapperCap);
-      if (!shouldStore && entries.empty())
-        calleeBuckets.erase(csKey);
+      const bool shouldStore = entries.size() < wrapperCap;
       stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
       stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
       const StateT result =
-          evaluateWithRecursionFixpoint(callee, callSite, inputAfterCall);
+          evaluateWithRecursionFixpoint(callee, inputAfterCall);
       stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
       if (shouldStore && !lastFrameWasDirty_) {
-        resultCache_[callee][csKey].push_back(
-            CacheEntry{csKey, inputAfterCall, result});
+        resultCache_[callee].push_back(CacheEntry{inputAfterCall, result});
       }
       return result;
     }
 
-    // 4. Bound context-sensitive cache budget per call-string bucket (and total
-    // distinct call strings per callee): smoothly widen caller inputs up to
-    // maxWidenedSummarySteps before falling back to a top() summary.
-    if (domain_ && (entries.size() >= options_.maxCacheEntriesPerCallee ||
-                    (entries.empty() &&
-                     calleeBuckets.size() >= options_.maxCacheEntriesPerCallee))) {
-      const bool hadEmptyBucket = entries.empty();
+    // 4. Bound functional summary cache budget per callee: smoothly widen
+    // caller inputs up to maxWidenedSummarySteps before falling back to top().
+    if (domain_ && entries.size() >= options_.maxCacheEntriesPerCallee) {
       auto topIt = topSummaryCache_.find(callee);
       if (topIt != topSummaryCache_.end()) {
-        if (hadEmptyBucket)
-          calleeBuckets.erase(csKey);
         return topIt->second;
       }
 
@@ -332,16 +278,6 @@ private:
             seed = haveSeed ? domain_->join(seed, e.input) : e.input;
             haveSeed = true;
           }
-          if (!haveSeed) {
-            for (const auto &bkv : calleeBuckets) {
-              for (const auto &e : bkv.second) {
-                seed = haveSeed ? domain_->join(seed, e.input) : e.input;
-                haveSeed = true;
-              }
-            }
-          }
-          if (hadEmptyBucket)
-            calleeBuckets.erase(csKey);
           const StateT joined =
               haveSeed ? domain_->join(seed, inputAfterCall) : inputAfterCall;
           const StateT widenedIn =
@@ -349,7 +285,7 @@ private:
           stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
           stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
           const StateT summary =
-              evaluateWithRecursionFixpoint(callee, callSite, widenedIn);
+              evaluateWithRecursionFixpoint(callee, widenedIn);
           stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
           if (!lastFrameWasDirty_) {
             widenedSummaryCache_.insert_or_assign(
@@ -360,14 +296,12 @@ private:
         if (wIt->second.steps < options_.maxWidenedSummarySteps) {
           const StateT prevIn = wIt->second.input;
           const std::size_t nextSteps = wIt->second.steps + 1;
-          if (hadEmptyBucket)
-            calleeBuckets.erase(csKey);
           const StateT joined = domain_->join(prevIn, inputAfterCall);
           const StateT widenedIn = domain_->widen(prevIn, joined);
           stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
           stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
           const StateT summary =
-              evaluateWithRecursionFixpoint(callee, callSite, widenedIn);
+              evaluateWithRecursionFixpoint(callee, widenedIn);
           stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
           if (!lastFrameWasDirty_) {
             widenedSummaryCache_.insert_or_assign(
@@ -377,13 +311,11 @@ private:
         }
       }
 
-      if (hadEmptyBucket)
-        calleeBuckets.erase(csKey);
       stats_.increment(SifaStats::Key::CALL_CACHE_TRUNCATIONS);
       stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
       stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
       const StateT summary =
-          evaluateWithRecursionFixpoint(callee, callSite, domain_->top());
+          evaluateWithRecursionFixpoint(callee, domain_->top());
       stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
       if (!lastFrameWasDirty_)
         topSummaryCache_.emplace(callee, summary);
@@ -392,19 +324,16 @@ private:
 
     stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
     stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
-    const StateT result =
-        evaluateWithRecursionFixpoint(callee, callSite, inputAfterCall);
+    const StateT result = evaluateWithRecursionFixpoint(callee, inputAfterCall);
     stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
 
     if (!lastFrameWasDirty_) {
-      resultCache_[callee][csKey].push_back(
-          CacheEntry{csKey, inputAfterCall, result});
+      resultCache_[callee].push_back(CacheEntry{inputAfterCall, result});
     }
     return result;
   }
 
   StateT evaluateWithRecursionFixpoint(const llvm::Function *callee,
-                                       const llvm::CallBase *callSite,
                                        const StateT &initialIn) {
     ActiveFrame frame;
     frame.fn = callee;
@@ -413,7 +342,7 @@ private:
     frame.summaryGuess = domain_ ? domain_->bottom() : initialIn;
 
     const std::size_t frameIdx = activeFrames_.size();
-    StackGuard guard(activeFrames_, callStack_, std::move(frame), callSite);
+    StackGuard guard(activeFrames_, std::move(frame));
 
     if (!domain_) {
       lastFrameWasDirty_ = false;
@@ -490,13 +419,9 @@ private:
   CallSummarizerOptions options_;
 
   std::vector<ActiveFrame> activeFrames_;
-  std::vector<const llvm::CallBase *> callStack_;
   bool lastFrameWasDirty_ = false;
 
-  std::unordered_map<
-      const llvm::Function *,
-      std::unordered_map<CallStringKey, std::vector<CacheEntry>,
-                         CallStringKeyHash>>
+  std::unordered_map<const llvm::Function *, std::vector<CacheEntry>>
       resultCache_;
   std::unordered_map<const llvm::Function *, WidenedSummaryEntry>
       widenedSummaryCache_;

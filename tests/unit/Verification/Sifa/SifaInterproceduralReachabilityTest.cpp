@@ -1093,7 +1093,6 @@ TEST(SifaInterproceduralReachability,
        {lotus::sifa::SifaEngineKind::Regex, lotus::sifa::SifaEngineKind::Wto}) {
     lotus::sifa::SifaOptions opts;
     opts.engine = eng;
-    opts.callStringDepth = 2;
     opts.maxCallCacheEntries = 8;
     auto out = lotus::sifa::analyzeInterproceduralToReturn<
         lotus::sifa::IntervalState>(

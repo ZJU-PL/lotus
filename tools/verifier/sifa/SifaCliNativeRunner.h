@@ -95,7 +95,6 @@ inline void runInterproceduralErrorLocations(
   SifaStats stats;
   NeverFluid<StateT> fluid;
   CallSummarizerOptions callOpts;
-  callOpts.callStringDepth = sifaOpts.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = sifaOpts.maxCallCacheEntries;
   callOpts.widenDelay = sifaOpts.loopWidenDelay;
   callOpts.analyzeRecursiveFunctions = sifaOpts.analyzeRecursiveFunctions;

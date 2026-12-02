@@ -197,9 +197,8 @@ struct SifaOptions {
   unsigned narrowingIterations = 2;
   bool useLoopThresholds = true;
 
-  /// Interprocedural call-site context sensitivity. Defaults to the full
-  /// calling context; callers may bound depth/cache explicitly.
-  unsigned callStringDepth = std::numeric_limits<unsigned>::max();
+  /// Maximum number of distinct functional summary entries cached per callee
+  /// (unbounded by default).
   std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
   bool analyzeRecursiveFunctions = false;
 };
@@ -272,7 +271,6 @@ StateT analyzeInterproceduralTo(
     loopOpts.thresholds =
         lotus::sifa::detail::collectSignedAndUnsignedThresholds(targetFunc, 64);
   CallSummarizerOptions callOpts;
-  callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
   callOpts.widenDelay = options.loopWidenDelay;
   callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
@@ -361,7 +359,6 @@ StateT analyzeInterproceduralToReturn(
     loopOpts.thresholds =
         lotus::sifa::detail::collectSignedAndUnsignedThresholds(targetFunc, 64);
   CallSummarizerOptions callOpts;
-  callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
   callOpts.widenDelay = options.loopWidenDelay;
   callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;

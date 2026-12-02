@@ -679,7 +679,6 @@ NativeCheckContext prepareNativeCheckContext(
     ctx.loopOpts.widenDelay = propOpts->loopWidenDelay;
     ctx.loopOpts.enableNarrowing = propOpts->enableNarrowing;
     ctx.loopOpts.narrowingIterations = propOpts->narrowingIterations;
-    ctx.callOpts.callStringDepth = propOpts->callStringDepth;
     ctx.callOpts.maxCacheEntriesPerCallee = propOpts->maxCallCacheEntries;
     ctx.callOpts.widenDelay = propOpts->loopWidenDelay;
     ctx.callOpts.analyzeRecursiveFunctions =
@@ -690,10 +689,9 @@ NativeCheckContext prepareNativeCheckContext(
   if (largeInterprocModule &&
       ctx.callOpts.maxCacheEntriesPerCallee >=
           static_cast<std::size_t>(std::numeric_limits<unsigned>::max())) {
-    // Prevent exponential O(b^depth) callee re-evaluation across deep call
-    // graphs while preserving common caller invariants via input widening.
-    ctx.callOpts.maxCacheEntriesPerCallee =
-        (ctx.callOpts.callStringDepth == 0) ? 4 : 6;
+    // Prevent exponential callee re-evaluation across large call graphs while
+    // preserving common caller invariants via functional input caching & widening.
+    ctx.callOpts.maxCacheEntriesPerCallee = 4;
     ctx.callOpts.maxWidenedSummarySteps = 2;
     ctx.callOpts.exemptSmallWrappers = true;
   }
@@ -705,7 +703,6 @@ NativeCheckContext prepareNativeCheckContext(
   companionLoopOpts.thresholds.clear();
 
   CallSummarizerOptions companionCallOpts = ctx.callOpts;
-  companionCallOpts.callStringDepth = 0;
   companionCallOpts.widenDelay = 0;
   if (largeInterprocModule &&
       companionCallOpts.maxCacheEntriesPerCallee > 2) {

@@ -67,33 +67,14 @@ callerValueExpr(const symabs_ai::FunctionContext &callerFctx,
 
 struct SymAbsContextCallSummarizer::StackGuard {
   std::vector<ActiveFrame> &frames;
-  std::vector<const llvm::CallBase *> &callStack;
-  bool pushedCallSite;
-  StackGuard(std::vector<ActiveFrame> &f,
-             std::vector<const llvm::CallBase *> &cs, ActiveFrame frame,
-             const llvm::CallBase *site)
-      : frames(f), callStack(cs), pushedCallSite(site != nullptr) {
+  StackGuard(std::vector<ActiveFrame> &f, ActiveFrame frame) : frames(f) {
     frames.push_back(std::move(frame));
-    if (pushedCallSite)
-      callStack.push_back(site);
   }
   ~StackGuard() {
-    if (pushedCallSite && !callStack.empty())
-      callStack.pop_back();
     if (!frames.empty())
       frames.pop_back();
   }
 };
-
-std::size_t SymAbsContextCallSummarizer::CallStringKeyHash::operator()(
-    const CallStringKey &cs) const noexcept {
-  std::size_t h = 0x9e3779b97f4a7c15ULL;
-  for (const llvm::CallBase *cb : cs) {
-    h ^= std::hash<const void *>{}(cb) + 0x9e3779b97f4a7c15ULL + (h << 6) +
-         (h >> 2);
-  }
-  return h;
-}
 
 SymAbsContextCallSummarizer::SymAbsContextCallSummarizer(
     const llvm::Module &M, const SifaSymAbsDomain &symDom,
@@ -112,24 +93,6 @@ SymAbsState SymAbsContextCallSummarizer::summarizeCall(
     const Transition &t, const std::string &calleeName,
     const SymAbsState &inputAfterCall) {
   return summarizeInternal(t.call, calleeName, inputAfterCall);
-}
-
-SymAbsContextCallSummarizer::CallStringKey
-SymAbsContextCallSummarizer::buildCallStringKey(
-    const llvm::CallBase *callSite) const {
-  CallStringKey key;
-  if (options_.callStringDepth == 0)
-    return key;
-  const unsigned keepPrev = callSite ? (options_.callStringDepth - 1)
-                                     : options_.callStringDepth;
-  const std::size_t avail = callStack_.size();
-  const std::size_t start =
-      (avail > keepPrev) ? (avail - keepPrev) : std::size_t{0};
-  for (std::size_t i = start; i < avail; ++i)
-    key.push_back(callStack_[i]);
-  if (callSite)
-    key.push_back(callSite);
-  return key;
 }
 
 SymAbsState SymAbsContextCallSummarizer::makeTokenForSummary(
@@ -194,8 +157,7 @@ SymAbsContextCallSummarizer::joinExitSummaries(const llvm::Function &callee,
 }
 
 SymAbsState SymAbsContextCallSummarizer::evaluateWithRecursionFixpoint(
-    const llvm::Function *callee, const llvm::CallBase *callSite,
-    const SymAbsState &initialIn,
+    const llvm::Function *callee, const SymAbsState &initialIn,
     std::shared_ptr<const CalleeExitSummary> &outSum) {
   auto emptySum = std::make_shared<CalleeExitSummary>();
   emptySum->callee = callee;
@@ -208,7 +170,7 @@ SymAbsState SymAbsContextCallSummarizer::evaluateWithRecursionFixpoint(
   frame.summaryToken = symDom_.bottom();
 
   const std::size_t frameIdx = activeFrames_.size();
-  StackGuard guard(activeFrames_, callStack_, std::move(frame), callSite);
+  StackGuard guard(activeFrames_, std::move(frame));
 
   std::shared_ptr<const CalleeExitSummary> finalSum;
   bool converged = false;
@@ -324,11 +286,9 @@ SymAbsState SymAbsContextCallSummarizer::summarizeInternal(
     }
   }
 
-  const CallStringKey csKey = buildCallStringKey(callSite);
-
-  // 2. Context-sensitive cache lookup keyed by (callee, call-string, entry).
-  auto &calleeBuckets = resultCache_[callee];
-  auto &entries = calleeBuckets[csKey];
+  (void)callSite;
+  // 2. Functional cache lookup keyed by (callee, entry).
+  auto &entries = resultCache_[callee];
   for (const auto &entry : entries) {
     if (symDom_.equal(entry.input, inputAfterCall))
       return entry.token;
@@ -342,34 +302,30 @@ SymAbsState SymAbsContextCallSummarizer::summarizeInternal(
   }
 
   // 4. Optional per-callee summary cache budget (unbounded by default).
-  if (entries.size() >= options_.maxCacheEntriesPerCallee ||
-      (entries.empty() &&
-       calleeBuckets.size() >= options_.maxCacheEntriesPerCallee)) {
+  if (entries.size() >= options_.maxCacheEntriesPerCallee) {
     auto topIt = topSummaryCache_.find(callee);
     if (topIt != topSummaryCache_.end())
       return topIt->second.token;
-    if (entries.empty())
-      calleeBuckets.erase(csKey);
 
     SymAbsState topIn = symDom_.makeTopAt(
         &const_cast<llvm::Function *>(callee)->getEntryBlock(),
         /*after=*/false);
     std::shared_ptr<const CalleeExitSummary> summary;
     SymAbsState token =
-        evaluateWithRecursionFixpoint(callee, callSite, topIn, summary);
+        evaluateWithRecursionFixpoint(callee, topIn, summary);
     if (!lastFrameWasDirty_) {
       topSummaryCache_.emplace(
-          callee, CachedEntry{CallStringKey{}, topIn, token, std::move(summary)});
+          callee, CachedEntry{topIn, token, std::move(summary)});
     }
     return token;
   }
 
   std::shared_ptr<const CalleeExitSummary> summary;
   SymAbsState token =
-      evaluateWithRecursionFixpoint(callee, callSite, inputAfterCall, summary);
+      evaluateWithRecursionFixpoint(callee, inputAfterCall, summary);
   if (!lastFrameWasDirty_) {
-    resultCache_[callee][csKey].push_back(
-        CachedEntry{csKey, inputAfterCall, token, std::move(summary)});
+    resultCache_[callee].push_back(
+        CachedEntry{inputAfterCall, token, std::move(summary)});
   }
   return token;
 }

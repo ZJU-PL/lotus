@@ -1,12 +1,11 @@
 //===-- Verification/Sifa/SymAbs/SymAbsCallSummarizer.h -------------------===//
 //
-// CLAM-aligned context-sensitive call summarizer for Sifa + SymAbsAI.
+// CLAM-aligned functional context-sensitive call summarizer for Sifa + SymAbsAI.
 //
-// Supports full call-string contexts by default (configurable via
-// CallSummarizerOptions::callStringDepth), unbounded summary caching by default
-// (configurable via maxCacheEntriesPerCallee / maxCallDepth), and conservative
-// top handling of recursive cycles by default with opt-in recursive fixpoint
-// summaries (--interprocedural-recursive).
+// Caches summaries keyed by (callee, abstract entry state) with unbounded
+// caching by default (configurable via maxCacheEntriesPerCallee / maxCallDepth),
+// and conservative top handling of recursive cycles by default with opt-in
+// recursive fixpoint summaries (--interprocedural-recursive).
 //
 //===----------------------------------------------------------------------===//
 
@@ -71,12 +70,6 @@ public:
       const symabs_ai::AbstractValue *summaryToken) const;
 
 private:
-  using CallStringKey = std::vector<const llvm::CallBase *>;
-
-  struct CallStringKeyHash {
-    std::size_t operator()(const CallStringKey &cs) const noexcept;
-  };
-
   struct CalleeReturnBranch {
     llvm::BasicBlock *retBB = nullptr;
     const llvm::ReturnInst *retInst = nullptr;
@@ -89,7 +82,6 @@ private:
   };
 
   struct CachedEntry {
-    CallStringKey callString;
     SymAbsState input;
     SymAbsState token;
     std::shared_ptr<const CalleeExitSummary> summary;
@@ -116,14 +108,12 @@ private:
                                 const std::string &calleeName,
                                 const SymAbsState &inputAfterCall);
 
-  CallStringKey buildCallStringKey(const llvm::CallBase *callSite) const;
   const CalleeResources &getOrCreateResources(const llvm::Function &callee);
   std::shared_ptr<const CalleeExitSummary>
   computeCalleeExitSummary(const llvm::Function &callee,
                            const SymAbsState &entryState);
   SymAbsState
   evaluateWithRecursionFixpoint(const llvm::Function *callee,
-                                const llvm::CallBase *callSite,
                                 const SymAbsState &initialIn,
                                 std::shared_ptr<const CalleeExitSummary> &outSum);
   SymAbsState makeTokenForSummary(
@@ -144,12 +134,8 @@ private:
   SifaEngineKind engine_ = SifaEngineKind::Regex;
   SifaStats localStats_;
   std::vector<ActiveFrame> activeFrames_;
-  std::vector<const llvm::CallBase *> callStack_;
   bool lastFrameWasDirty_ = false;
-  std::unordered_map<
-      const llvm::Function *,
-      std::unordered_map<CallStringKey, std::vector<CachedEntry>,
-                         CallStringKeyHash>>
+  std::unordered_map<const llvm::Function *, std::vector<CachedEntry>>
       resultCache_;
   std::unordered_map<const llvm::Function *, CachedEntry> topSummaryCache_;
   std::unordered_map<const symabs_ai::AbstractValue *,

@@ -42,8 +42,7 @@ struct SifaSymAbsOptions {
   /// Explicit fixpoint engine strategy for SymAbs ICFG helpers.
   SifaEngineKind engine = SifaEngineKind::Regex;
 
-  /// Interprocedural call-site context sensitivity and CLAM-aligned defaults.
-  unsigned callStringDepth = std::numeric_limits<unsigned>::max();
+  /// Functional interprocedural summary caching and CLAM-aligned defaults.
   std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
   bool analyzeRecursiveFunctions = false;
   unsigned loopWidenDelay = 2;

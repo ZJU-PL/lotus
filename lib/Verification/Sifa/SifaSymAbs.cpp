@@ -612,7 +612,6 @@ SymAbsState runInterproceduralSymAbs(
   loopOpts.enableNarrowing = options.enableNarrowing;
   loopOpts.narrowingIterations = options.narrowingIterations;
   CallSummarizerOptions callOpts;
-  callOpts.callStringDepth = options.callStringDepth;
   callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
   callOpts.widenDelay = options.loopWidenDelay;
   callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;

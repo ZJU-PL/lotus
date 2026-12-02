@@ -218,15 +218,10 @@ static cl::opt<std::string> EngineOpt(
              "(Bourdoncle WTO)"),
     cl::value_desc("regex|wto"), cl::init("regex"));
 
-static cl::opt<unsigned> CallStringDepthOpt(
-    "callstring-depth",
-    cl::desc("Call-string context suffix length for interprocedural calls "
-             "(default: unbounded)"),
-    cl::init(std::numeric_limits<unsigned>::max()));
-
 static cl::opt<unsigned> MaxCallCacheOpt(
     "max-call-cache",
-    cl::desc("Max cached call-string entries per callee (default: unbounded)"),
+    cl::desc("Max cached functional summary entries per callee (default: "
+             "unbounded)"),
     cl::init(std::numeric_limits<unsigned>::max()));
 
 static cl::opt<bool> AnalyzeRecursiveOpt(
@@ -678,7 +673,6 @@ int main(int argc, char **argv) {
   sifaOpts.enableNarrowing = !NoNarrowingOpt.getValue();
   sifaOpts.narrowingIterations = NarrowingIterationsOpt.getValue();
   sifaOpts.useLoopThresholds = !NoThresholdsOpt.getValue();
-  sifaOpts.callStringDepth = CallStringDepthOpt.getValue();
   if (MaxCallCacheOpt.getNumOccurrences() > 0)
     sifaOpts.maxCallCacheEntries =
         std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
@@ -724,7 +718,6 @@ int main(int argc, char **argv) {
       propOpts.useLoopThresholds = !NoThresholdsOpt.getValue();
       propOpts.enableBackwardRefinement = BackwardRefinementOpt.getValue();
       propOpts.backwardRefinementDepth = BackwardRefinementDepthOpt.getValue();
-      propOpts.callStringDepth = CallStringDepthOpt.getValue();
       if (MaxCallCacheOpt.getNumOccurrences() > 0)
         propOpts.maxCallCacheEntries =
             std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
@@ -799,9 +792,9 @@ int main(int argc, char **argv) {
           !isAliasAnalysisOff(AliasAnalysisOpt.getValue()) &&
           (AliasAnalysisOpt.getNumOccurrences() > 0 ||
            specContainsToken(DomainOpt.getValue(), "RegionValues"));
-      options.callStringDepth = CallStringDepthOpt.getValue();
-      options.maxCallCacheEntries =
-          std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
+      if (MaxCallCacheOpt.getNumOccurrences() > 0)
+        options.maxCallCacheEntries =
+            std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
       options.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
       options.loopWidenDelay = LoopWidenDelayOpt.getValue();
       options.enableNarrowing = !NoNarrowingOpt.getValue();
@@ -931,7 +924,6 @@ int main(int argc, char **argv) {
         loopOpts.enableNarrowing = options.enableNarrowing;
         loopOpts.narrowingIterations = options.narrowingIterations;
         CallSummarizerOptions callOpts;
-        callOpts.callStringDepth = options.callStringDepth;
         callOpts.maxCacheEntriesPerCallee = options.maxCallCacheEntries;
         callOpts.widenDelay = options.loopWidenDelay;
         callOpts.analyzeRecursiveFunctions = options.analyzeRecursiveFunctions;
