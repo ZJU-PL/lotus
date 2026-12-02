@@ -16,11 +16,7 @@ add_lotus_collected_test_suite(verification_tests
     VerificationDriver
     MosaicVerification
     SifaAnalysis
-    SymAbsAIAnalysis
     NPADataFlow
-    CanaryAliasAnalysisWrapper
-    CanaryParallel
-    ${Z3_LIBRARIES}
   TIMEOUT 900)
 
 # Ensure static-archive DomainConstructor::Register initializers in

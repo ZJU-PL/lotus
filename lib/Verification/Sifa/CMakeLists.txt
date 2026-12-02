@@ -70,6 +70,12 @@ set(SIFA_SOURCES
   SymAbs/SifaSymAbsDomain.cpp
   # Worklist (explicit instantiations)
   Worklist/Instances.cpp
+  # Checker (type-erased block checker, SymAbs checker, split domain TUs)
+  Checker/NativeBlockChecker.cpp
+  Checker/SymAbsPropertyChecker.cpp
+  Checker/PropertyCheckerBasicDomains.cpp
+  Checker/PropertyCheckerRelationalDomains.cpp
+  Checker/PropertyCheckerProductDomains.cpp
   # Root
   PropertyChecker.cpp
   Sifa.cpp

@@ -8,10 +8,10 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Module.h"
 
-#include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
-#include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
+#include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"

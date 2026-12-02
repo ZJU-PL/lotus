@@ -2,33 +2,21 @@
 // ./build/bin/lotus-verify-sifa tmp/sifa-demo/loop.bc --log-level=progress --symabs
 //  Build bitcode without optnone so mem2reg can promote allocas to SSA
 
-#include "Verification/Sifa/Sifa.h"
+#include "SifaCliNativeRunner.h"
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
-#include "Verification/Sifa/CallGraph.h"
-#include "Verification/Sifa/Domain/Numeric/CongruenceDomain.h"
-#include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
-#include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
-#include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
-#include "Verification/Sifa/Domain/Core/ProductDomain.h"
-#include "Verification/Sifa/Domain/Core/ReachabilityDomain.h"
-#include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
-#include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/Interpreter/DagInterpreter.h"
 #include "Verification/Sifa/Interpreter/IcfgInterpreter.h"
 #include "Verification/Sifa/Interpreter/WtoInterpreter.h"
 #include "Verification/Sifa/Log/SifaLogger.h"
-#include "Verification/Sifa/Procedure/ProcedureResources.h"
 #include "Verification/Sifa/PropertyChecker.h"
 #include "Verification/Sifa/SifaSymAbs.h"
 #include "Verification/Sifa/Statistics/SifaStats.h"
 #include "Verification/Sifa/Storage/MapBasedStorage.h"
-#include "Verification/Sifa/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Sifa/Summarizers/ICallSummarizer.h"
 #include "Verification/Sifa/SymAbs/SifaSymAbsDomain.h"
 #include "Verification/Sifa/SymAbs/SymAbsCallSummarizer.h"
-#include "Verification/SymAbsAI/Domains/RegionValues.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/AbstractValue.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
@@ -40,12 +28,14 @@
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
 #include "Verification/Transform/VerificationPreprocess.h"
 
-#include <memory>
+#include <algorithm>
+#include <exception>
 #include <limits>
+#include <memory>
 #include <queue>
 #include <string>
-#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 #include <llvm/ADT/SmallVector.h>
@@ -393,128 +383,40 @@ static bool materializeAllModule(Module &M, const char *argv0) {
   return true;
 }
 
-template <typename DomainT, typename StateT>
-static StateT analyzeToReturnGeneric(const llvm::Function &F,
-                                     const StateT &initial,
-                                     const DomainT &domain,
-                                     const SifaOptions &options = {}) {
-  SifaStats stats;
-  NeverFluid<StateT> fluid;
-  LoopFixpointOptions loopOpts;
-  loopOpts.widenDelay = options.loopWidenDelay;
-  loopOpts.enableNarrowing = options.enableNarrowing;
-  loopOpts.narrowingIterations = options.narrowingIterations;
-  if (options.useLoopThresholds)
-    loopOpts.thresholds =
-        lotus::sifa::detail::collectSignedAndUnsignedThresholds(F);
-  if (options.engine == SifaEngineKind::Wto) {
-    WtoInterpreter<StateT> wto(stats, domain, fluid, std::move(loopOpts));
-    return wto.interpretForReturn(F, initial);
-  }
-  DagInterpreter<Transition, StateT> ipr(stats, domain, fluid);
-  FixpointLoopSummarizer<Transition, StateT> loopSum(stats, domain, fluid, ipr,
-                                                     nullptr, loopOpts);
-  ipr.setLoopSummarizer(loopSum);
-  ProcedureResources res(stats, F, std::vector<llvm::BasicBlock *>{});
-  return ipr.interpretForSingleMarker(res.getRegexDag(),
-                                      res.getDagOverlayPathToReturn(), initial);
-}
-
-static std::string formatLoiLabel(const CallGraph::LOI &loi) {
-  std::string fName =
-      loi.first ? loi.first->getName().str() : std::string("<unknown>");
-  std::string bbName =
-      (loi.second && loi.second->hasName()) ? loi.second->getName().str()
-                                            : std::string("(block)");
-  return fName + "::" + bbName;
-}
-
-static void reportEqState(const std::string &label, const EqDomain &dom,
-                          const EqState &state, bool reachabilityOnly) {
-  if (reachabilityOnly) {
-    outs() << label
-           << (dom.isBottom(state) ? " is not reachable\n" : " is reachable\n");
-  } else if (dom.isBottom(state)) {
-    outs() << label << ": unreachable (bottom)\n";
-  } else {
-    outs() << label << ": state (eq domain)\n"
-           << "  tracked values: " << state.keys().size();
-    if (!state.memory().empty())
-      outs() << ", memory regions: " << state.memory().size();
-    outs() << "\n";
-  }
-}
-
-static void reportExplicitState(const std::string &label,
-                                const ExplicitValueDomain &dom,
-                                const ExplicitValueState &state,
-                                bool reachabilityOnly) {
-  if (reachabilityOnly) {
-    outs() << label
-           << (dom.isBottom(state) ? " is not reachable\n" : " is reachable\n");
-  } else if (dom.isBottom(state)) {
-    outs() << label << ": unreachable (bottom)\n";
-  } else {
-    outs() << label << ": state (explicit value domain)\n"
-           << "  constants: " << state.map_.size();
-    if (!state.memory_.empty())
-      outs() << ", memory regions: " << state.memory_.size();
-    outs() << "\n";
-  }
-}
-
-template <typename DomainT, typename StateT>
-static void runInterproceduralErrorLocations(
-    const Module &M, ArrayRef<const Function *> entryFuncs,
-    const std::vector<CallGraph::LOI> &lois, const DomainT &dom,
-    const StateT &initial, const char *domName, bool reachabilityOnly,
-    const SifaOptions &sifaOpts,
-    const std::function<void(const std::string &, const StateT &)> &printer,
-    const symabs_ai::HeapRegionOracle *oracle = nullptr) {
-  SifaLogger::setLevel(sifaOpts.logLevel);
-  if (lois.empty()) {
-    outs() << "No error locations found.\n";
-    return;
-  }
-  SifaStats stats;
-  NeverFluid<StateT> fluid;
-  CallSummarizerOptions callOpts;
-  callOpts.callStringDepth = sifaOpts.callStringDepth;
-  callOpts.maxCacheEntriesPerCallee = sifaOpts.maxCallCacheEntries;
-  callOpts.widenDelay = sifaOpts.loopWidenDelay;
-  callOpts.analyzeRecursiveFunctions = sifaOpts.analyzeRecursiveFunctions;
-  MapBasedStorage<const BasicBlock *, StateT> storage;
-  if (sifaOpts.engine == SifaEngineKind::Wto) {
-    WtoIcfgInterpreter<StateT> icfg(
-        M, entryFuncs, lois, stats, dom, fluid, initial, oracle,
-        LoopFixpointOptions{}, callOpts);
-    icfg.interpret(storage);
-  } else {
-    IcfgInterpreter<StateT> icfg(M, entryFuncs, lois, stats, dom, fluid, initial,
-                                 oracle);
-    icfg.setCallSummarizerOptions(callOpts);
-    icfg.interpret(storage);
-  }
-
-  std::size_t reachableCount = 0;
-  for (const auto &loi : lois) {
-    auto it = storage.getMap().find(loi.second);
-    const StateT &st =
-        (it != storage.getMap().end()) ? it->second : dom.bottom();
-    const bool isBot = dom.isBottom(st);
-    if (!isBot)
-      ++reachableCount;
-    const std::string lbl = "Error location " + formatLoiLabel(loi);
-    if (reachabilityOnly) {
-      outs() << lbl << (isBot ? " is not reachable\n" : " is reachable\n");
-    } else if (isBot) {
-      outs() << lbl << ": unreachable (bottom)\n";
-    } else {
-      printer(lbl, st);
-    }
-  }
-  outs() << "Reachable error locations (" << domName << "): " << reachableCount
-         << " / " << lois.size() << "\n";
+static bool isKnownNativeDomain(StringRef domSpec) {
+  return domSpec.empty() || domSpec.equals_insensitive("Interval") ||
+         domSpec.equals_insensitive("Octagon") ||
+         domSpec.equals_insensitive("PackedOctagon") ||
+         domSpec.equals_insensitive("Wrapped") ||
+         domSpec.equals_insensitive("WrappedInterval") ||
+         domSpec.equals_insensitive("SplitWrapped") ||
+         domSpec.equals_insensitive("SplitWrappedInterval") ||
+         domSpec.equals_insensitive("KnownBits") ||
+         domSpec.equals_insensitive("TNum") ||
+         domSpec.equals_insensitive("SplitWrappedKnownBits") ||
+         domSpec.equals_insensitive("SplitWrappedCongruence") ||
+         domSpec.equals_insensitive("Congruence") ||
+         domSpec.equals_insensitive("Gauge") ||
+         domSpec.equals_insensitive("GaugeCongruence") ||
+         domSpec.equals_insensitive("GaugeSplitWrapped") ||
+         domSpec.equals_insensitive("IntervalCongruence") ||
+         domSpec.equals_insensitive("WrappedCongruence") ||
+         domSpec.equals_insensitive("OctagonCongruence") ||
+         domSpec.equals_insensitive("OctagonSplitWrapped") ||
+         domSpec.equals_insensitive("PackedOctagonSplitWrapped") ||
+         domSpec.equals_insensitive("OctagonSplitWrappedKnownBits") ||
+         domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits") ||
+         domSpec.equals_insensitive("Sign") ||
+         domSpec.equals_insensitive("SignExplicitValue") ||
+         domSpec.equals_insensitive("TermSplitWrapped") ||
+         domSpec.equals_insensitive("PartitionedInterval") ||
+         domSpec.equals_insensitive("PartitionedSplitWrapped") ||
+         domSpec.equals_insensitive("MemoryPackedOctagon") ||
+         domSpec.equals_insensitive("Uninitialized") ||
+         domSpec.equals_insensitive("Lifetime") ||
+         domSpec.equals_insensitive("Eq") ||
+         domSpec.equals_insensitive("ExplicitValue") ||
+         domSpec.equals_insensitive("both");
 }
 
 static bool validateSymAbsDomainSpec(const std::string &spec,
@@ -795,42 +697,7 @@ int main(int argc, char **argv) {
         }
       } else {
         StringRef domSpec = StringRef(DomainOpt.getValue()).trim();
-        const bool okNative =
-            domSpec.empty() ||
-            domSpec.equals_insensitive("Interval") ||
-            domSpec.equals_insensitive("Octagon") ||
-            domSpec.equals_insensitive("PackedOctagon") ||
-            domSpec.equals_insensitive("Wrapped") ||
-            domSpec.equals_insensitive("WrappedInterval") ||
-            domSpec.equals_insensitive("SplitWrapped") ||
-            domSpec.equals_insensitive("SplitWrappedInterval") ||
-            domSpec.equals_insensitive("KnownBits") ||
-            domSpec.equals_insensitive("TNum") ||
-            domSpec.equals_insensitive("SplitWrappedKnownBits") ||
-            domSpec.equals_insensitive("SplitWrappedCongruence") ||
-            domSpec.equals_insensitive("Congruence") ||
-            domSpec.equals_insensitive("Gauge") ||
-            domSpec.equals_insensitive("GaugeCongruence") ||
-            domSpec.equals_insensitive("GaugeSplitWrapped") ||
-            domSpec.equals_insensitive("IntervalCongruence") ||
-            domSpec.equals_insensitive("WrappedCongruence") ||
-            domSpec.equals_insensitive("OctagonCongruence") ||
-            domSpec.equals_insensitive("OctagonSplitWrapped") ||
-            domSpec.equals_insensitive("PackedOctagonSplitWrapped") ||
-            domSpec.equals_insensitive("OctagonSplitWrappedKnownBits") ||
-            domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits") ||
-            domSpec.equals_insensitive("Sign") ||
-            domSpec.equals_insensitive("SignExplicitValue") ||
-            domSpec.equals_insensitive("TermSplitWrapped") ||
-            domSpec.equals_insensitive("PartitionedInterval") ||
-            domSpec.equals_insensitive("PartitionedSplitWrapped") ||
-            domSpec.equals_insensitive("MemoryPackedOctagon") ||
-            domSpec.equals_insensitive("Uninitialized") ||
-            domSpec.equals_insensitive("Lifetime") ||
-            domSpec.equals_insensitive("Eq") ||
-            domSpec.equals_insensitive("ExplicitValue") ||
-            domSpec.equals_insensitive("both");
-        if (!okNative) {
+        if (!isKnownNativeDomain(domSpec)) {
           errs() << "Error: unknown native abstract domain '"
                  << DomainOpt.getValue()
                  << "'. Use --list-domains to see supported native domains.\n";
@@ -1164,99 +1031,9 @@ int main(int argc, char **argv) {
       StringRef domSpec = StringRef(DomainOpt.getValue()).trim();
       const bool isPureReachability =
           ReachabilityOnly && DomainOpt.getNumOccurrences() == 0;
-      const bool isInterval =
-          !isPureReachability &&
-          (domSpec.empty() || domSpec.equals_insensitive("Interval"));
-      const bool isOctagon =
-          !isPureReachability && domSpec.equals_insensitive("Octagon");
-      const bool isPackedOctagon =
-          !isPureReachability && domSpec.equals_insensitive("PackedOctagon");
-      const bool isWrapped =
-          !isPureReachability &&
-          (domSpec.equals_insensitive("Wrapped") ||
-           domSpec.equals_insensitive("WrappedInterval"));
-      const bool isSplitWrapped =
-          !isPureReachability &&
-          (domSpec.equals_insensitive("SplitWrapped") ||
-           domSpec.equals_insensitive("SplitWrappedInterval"));
-      const bool isKnownBits =
-          !isPureReachability &&
-          (domSpec.equals_insensitive("KnownBits") ||
-           domSpec.equals_insensitive("TNum"));
-      const bool isSplitWrappedKB =
-          !isPureReachability &&
-          domSpec.equals_insensitive("SplitWrappedKnownBits");
-      const bool isSplitWrappedCong =
-          !isPureReachability &&
-          domSpec.equals_insensitive("SplitWrappedCongruence");
-      const bool isCongruence =
-          !isPureReachability && domSpec.equals_insensitive("Congruence");
-      const bool isGauge =
-          !isPureReachability && domSpec.equals_insensitive("Gauge");
-      const bool isGaugeCong =
-          !isPureReachability && domSpec.equals_insensitive("GaugeCongruence");
-      const bool isGaugeSW =
-          !isPureReachability &&
-          domSpec.equals_insensitive("GaugeSplitWrapped");
-      const bool isIntervalCong =
-          !isPureReachability &&
-          domSpec.equals_insensitive("IntervalCongruence");
-      const bool isWrappedCong =
-          !isPureReachability &&
-          domSpec.equals_insensitive("WrappedCongruence");
-      const bool isOctagonCong =
-          !isPureReachability &&
-          domSpec.equals_insensitive("OctagonCongruence");
-      const bool isOctagonSW =
-          !isPureReachability &&
-          domSpec.equals_insensitive("OctagonSplitWrapped");
-      const bool isPackedOctagonSW =
-          !isPureReachability &&
-          domSpec.equals_insensitive("PackedOctagonSplitWrapped");
-      const bool isOctagonSWKB =
-          !isPureReachability &&
-          domSpec.equals_insensitive("OctagonSplitWrappedKnownBits");
-      const bool isPackedOctagonSWKB =
-          !isPureReachability &&
-          domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits");
-      const bool isSign =
-          !isPureReachability && domSpec.equals_insensitive("Sign");
-      const bool isSignExplicit =
-          !isPureReachability &&
-          domSpec.equals_insensitive("SignExplicitValue");
-      const bool isTermSW =
-          !isPureReachability &&
-          domSpec.equals_insensitive("TermSplitWrapped");
-      const bool isPartitionedInterval =
-          !isPureReachability &&
-          domSpec.equals_insensitive("PartitionedInterval");
-      const bool isPartitionedSW =
-          !isPureReachability &&
-          domSpec.equals_insensitive("PartitionedSplitWrapped");
-      const bool isMemoryPackedOctagon =
-          !isPureReachability &&
-          domSpec.equals_insensitive("MemoryPackedOctagon");
-      const bool isUninitialized =
-          !isPureReachability && domSpec.equals_insensitive("Uninitialized");
-      const bool isLifetime =
-          !isPureReachability && domSpec.equals_insensitive("Lifetime");
-      const bool isEq = !isPureReachability && domSpec.equals_insensitive("Eq");
-      const bool isExplicit =
-          !isPureReachability && domSpec.equals_insensitive("ExplicitValue");
-      const bool isBoth =
-          !isPureReachability && domSpec.equals_insensitive("both");
-
-      if (!isPureReachability && !isInterval && !isOctagon &&
-          !isPackedOctagon && !isWrapped && !isSplitWrapped && !isKnownBits &&
-          !isSplitWrappedKB && !isSplitWrappedCong && !isCongruence &&
-          !isGauge && !isGaugeCong && !isGaugeSW && !isIntervalCong &&
-          !isWrappedCong && !isOctagonCong && !isOctagonSW &&
-          !isPackedOctagonSW && !isOctagonSWKB && !isPackedOctagonSWKB &&
-          !isSign && !isSignExplicit && !isTermSW &&
-          !isPartitionedInterval && !isPartitionedSW &&
-          !isMemoryPackedOctagon && !isUninitialized && !isLifetime && !isEq &&
-          !isExplicit && !isBoth) {
-        errs() << "Error: unknown native abstract domain '" << DomainOpt.getValue()
+      if (!isPureReachability && !isKnownNativeDomain(domSpec)) {
+        errs() << "Error: unknown native abstract domain '"
+               << DomainOpt.getValue()
                << "'. Use --list-domains to see supported native domains.\n";
         return 1;
       }
@@ -1306,691 +1083,35 @@ int main(int argc, char **argv) {
 
       auto label = BlockLabel.empty() ? std::string("Return")
                                       : "Block " + BlockLabel.getValue();
-      auto reportNative = [&](const std::string &lbl, bool bottom, auto &state,
-                              const char *dom) {
-        if (ReachabilityOnly) {
-          outs() << lbl
-                 << (bottom ? " is not reachable\n" : " is reachable\n");
-          return;
-        }
-        if (bottom) {
-          outs() << lbl << ": unreachable (bottom)\n";
-          return;
-        }
-        outs() << lbl << ": state (" << dom << " domain)\n";
-        state.print(outs());
-      };
-
       std::vector<CallGraph::LOI> errorLois;
       if (Interprocedural && ErrorLocations)
         errorLois = CallGraph::gatherErrorLocations(*module);
 
-      auto runNewNativeDomain = [&](const auto &dom, const auto &initial,
-                                    const char *domName, auto &&printer) {
-        using DomT = std::decay_t<decltype(dom)>;
-        using StateT = std::decay_t<decltype(initial)>;
-        if (Interprocedural && ErrorLocations) {
-          runInterproceduralErrorLocations<DomT, StateT>(
-              *module, entryFuncs, errorLois, dom, initial, domName,
-              ReachabilityOnly, sifaOpts, printer, oracle.get());
-        } else if (Interprocedural) {
-          StateT state =
-              targetBlock
-                  ? analyzeInterproceduralTo<StateT>(*module, entryFuncs,
-                                                     *targetFunc, *targetBlock,
-                                                     initial, dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<StateT>(
-                        *module, entryFuncs, *targetFunc, initial, dom,
-                        sifaOpts);
-          printer(label, state);
-        } else {
-          StateT state =
-              targetBlock
-                  ? analyzeTo<StateT>(*targetFunc, *targetBlock, initial, dom,
-                                      sifaOpts)
-                  : analyzeToReturnGeneric(*targetFunc, initial, dom, sifaOpts);
-          printer(label, state);
-        }
-      };
+      const SifaCliNativeContext nativeCtx{
+          *module,
+          *targetFunc,
+          targetBlock,
+          entryFuncs,
+          errorLois,
+          sifaOpts,
+          aa.get(),
+          oracle.get(),
+          label,
+          Interprocedural.getValue(),
+          ErrorLocations.getValue(),
+          ReachabilityOnly.getValue(),
+          isPureReachability ? StringRef("Reachability") : domSpec};
 
-      if (isSplitWrapped) {
-        SplitWrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
-        runNewNativeDomain(
-            dom, SplitWrappedIntervalState(false), "split-wrapped",
-            [&](const std::string &lbl, const SplitWrappedIntervalState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "split-wrapped");
-            });
-      }
-      if (isKnownBits) {
-        KnownBitsDomain dom(nullptr, aa.get(), oracle.get());
-        runNewNativeDomain(
-            dom, KnownBitsState(false), "known-bits",
-            [&](const std::string &lbl, const KnownBitsState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "known-bits");
-            });
-      }
-      if (isSplitWrappedKB) {
-        ReducedSplitWrappedKnownBitsDomain dom(nullptr, aa.get(), oracle.get());
-        runNewNativeDomain(
-            dom, ReducedSplitWrappedKnownBitsState(false),
-            "split-wrapped+known-bits",
-            [&](const std::string &lbl,
-                const ReducedSplitWrappedKnownBitsState &st) {
-              reportNative(lbl, dom.isBottom(st), st,
-                           "split-wrapped+known-bits");
-            });
-      }
-      if (isSplitWrappedCong) {
-        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
-        CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-        SplitWrappedCongruenceDomain dom(swDom, cDom);
-        using S = SplitWrappedCongruenceDomain::State;
-        runNewNativeDomain(
-            dom, dom.top(), "split-wrapped+congruence",
-            [&](const std::string &lbl, const S &st) {
-              reportNative(lbl, dom.isBottom(st), st.first,
-                           "split-wrapped+congruence");
-            });
-      }
-      if (isPackedOctagon) {
-        PackedOctagonDomain dom(nullptr, aa.get(), oracle.get());
-        runNewNativeDomain(
-            dom, PackedOctagonState(false), "packed-octagon",
-            [&](const std::string &lbl, const PackedOctagonState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "packed-octagon");
-            });
-      }
-      if (isOctagonSW) {
-        OctagonDomain oDom(nullptr, aa.get(), oracle.get());
-        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
-        OctagonSplitWrappedDomain dom(oDom, swDom);
-        using S = OctagonSplitWrappedDomain::State;
-        runNewNativeDomain(
-            dom, dom.top(), "octagon+split-wrapped",
-            [&](const std::string &lbl, const S &st) {
-              reportNative(lbl, dom.isBottom(st), st.first,
-                           "octagon+split-wrapped");
-            });
-      }
-      if (isPackedOctagonSW) {
-        PackedOctagonDomain poDom(nullptr, aa.get(), oracle.get());
-        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
-        PackedOctagonSplitWrappedDomain dom(poDom, swDom);
-        using S = PackedOctagonSplitWrappedDomain::State;
-        runNewNativeDomain(
-            dom, dom.top(), "packed-octagon+split-wrapped",
-            [&](const std::string &lbl, const S &st) {
-              reportNative(lbl, dom.isBottom(st), st.first,
-                           "packed-octagon+split-wrapped");
-            });
-      }
-      if (isOctagonSWKB) {
-        OctagonDomain oDom(nullptr, aa.get(), oracle.get());
-        ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa.get(),
-                                                   oracle.get());
-        OctagonSplitWrappedKnownBitsDomain dom(oDom, swkbDom);
-        using S = OctagonSplitWrappedKnownBitsDomain::State;
-        runNewNativeDomain(
-            dom, dom.top(), "octagon+split-wrapped+known-bits",
-            [&](const std::string &lbl, const S &st) {
-              reportNative(lbl, dom.isBottom(st), st.first,
-                           "octagon+split-wrapped+known-bits");
-            });
-      }
-      if (isPackedOctagonSWKB) {
-        PackedOctagonDomain poDom(nullptr, aa.get(), oracle.get());
-        ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa.get(),
-                                                   oracle.get());
-        PackedOctagonSplitWrappedKnownBitsDomain dom(poDom, swkbDom);
-        using S = PackedOctagonSplitWrappedKnownBitsDomain::State;
-        runNewNativeDomain(
-            dom, dom.top(), "packed-octagon+split-wrapped+known-bits",
-            [&](const std::string &lbl, const S &st) {
-              reportNative(lbl, dom.isBottom(st), st.first,
-                           "packed-octagon+split-wrapped+known-bits");
-            });
-      }
-      if (isGaugeSW) {
-        GaugeDomain gDom(nullptr, aa.get(), oracle.get());
-        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
-        GaugeSplitWrappedDomain dom(gDom, swDom);
-        using S = GaugeSplitWrappedDomain::State;
-        runNewNativeDomain(
-            dom, dom.top(), "gauge+split-wrapped",
-            [&](const std::string &lbl, const S &st) {
-              reportNative(lbl, dom.isBottom(st), st.first,
-                           "gauge+split-wrapped");
-            });
-      }
-      if (isSign) {
-        SignDomain dom(nullptr, aa.get(), oracle.get());
-        runNewNativeDomain(
-            dom, SignState(false), "sign",
-            [&](const std::string &lbl, const SignState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "sign");
-            });
-      }
-      if (isSignExplicit) {
-        ReducedSignExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
-        runNewNativeDomain(
-            dom, ReducedSignExplicitValueState(false), "sign+explicit-value",
-            [&](const std::string &lbl,
-                const ReducedSignExplicitValueState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "sign+explicit-value");
-            });
-      }
-      if (isTermSW) {
-        EqDomain eqDom(nullptr, aa.get(), oracle.get());
-        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
-        TermNumericDomain<SplitWrappedIntervalDomain> dom(eqDom, swDom);
-        using S = TermNumericDomain<SplitWrappedIntervalDomain>::State;
-        runNewNativeDomain(
-            dom, dom.top(), "term+split-wrapped",
-            [&](const std::string &lbl, const S &st) {
-              reportNative(lbl, dom.isBottom(st), st.second,
-                           "term+split-wrapped");
-            });
-      }
-      if (isPartitionedInterval) {
-        IntervalDomain baseDom(nullptr, aa.get(), oracle.get());
-        PartitionedIntervalDomain dom(baseDom);
-        runNewNativeDomain(
-            dom, dom.top(), "partitioned-interval",
-            [&](const std::string &lbl, const PartitionedIntervalState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "partitioned-interval");
-            });
-      }
-      if (isPartitionedSW) {
-        SplitWrappedIntervalDomain baseDom(nullptr, aa.get(), oracle.get());
-        PartitionedSplitWrappedDomain dom(baseDom);
-        runNewNativeDomain(
-            dom, dom.top(), "partitioned-split-wrapped",
-            [&](const std::string &lbl,
-                const PartitionedSplitWrappedState &st) {
-              reportNative(lbl, dom.isBottom(st), st,
-                           "partitioned-split-wrapped");
-            });
-      }
-      if (isMemoryPackedOctagon) {
-        PackedOctagonDomain baseDom(nullptr, aa.get(), oracle.get());
-        MemoryPackedOctagonDomain dom(std::move(baseDom), oracle.get(),
-                                      aa.get());
-        runNewNativeDomain(
-            dom, dom.top(), "memory-packed-octagon",
-            [&](const std::string &lbl, const MemoryPackedOctagonState &st) {
-              reportNative(lbl, dom.isBottom(st), st.base,
-                           "memory-packed-octagon");
-            });
-      }
-      if (isUninitialized) {
-        UninitializedDomain dom(nullptr, aa.get(), oracle.get());
-        UninitializedState init = dom.top();
-        UninitializedDomain::seedGlobalInitializers(init, *module,
-                                                    oracle.get());
-        runNewNativeDomain(
-            dom, init, "uninitialized",
-            [&](const std::string &lbl, const UninitializedState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "uninitialized");
-            });
-      }
-      if (isLifetime) {
-        LifetimeDomain dom(nullptr, aa.get(), oracle.get());
-        LifetimeState init = dom.top();
-        LifetimeDomain::seedGlobals(init, *module, oracle.get());
-        runNewNativeDomain(
-            dom, init, "lifetime",
-            [&](const std::string &lbl, const LifetimeState &st) {
-              reportNative(lbl, dom.isBottom(st), st, "lifetime");
-            });
-      }
-
-      if (Interprocedural && ErrorLocations) {
-        const auto &lois = errorLois;
-        if (isPureReachability) {
-          ReachabilityDomain<Transition> dom;
-          runInterproceduralErrorLocations<ReachabilityDomain<Transition>,
-                                           bool>(
-              *module, entryFuncs, lois, dom, true, "reachability", true,
-              sifaOpts,
-              [](const std::string &lbl, const bool &r) {
-                outs() << lbl << (r ? " is reachable\n" : " is not reachable\n");
-              },
-              oracle.get());
-        }
-        if (isInterval || isBoth) {
-          IntervalDomain dom(nullptr, aa.get(), oracle.get());
-          runInterproceduralErrorLocations<IntervalDomain, IntervalState>(
-              *module, entryFuncs, lois, dom, IntervalState(false), "interval",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const IntervalState &st) {
-                reportNative(lbl, dom.isBottom(st), st, "interval");
-              },
-              oracle.get());
-        }
-        if (isOctagon || isBoth) {
-          OctagonDomain dom(nullptr, aa.get(), oracle.get());
-          runInterproceduralErrorLocations<OctagonDomain, OctagonState>(
-              *module, entryFuncs, lois, dom, OctagonState(false), "octagon",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const OctagonState &st) {
-                reportNative(lbl, dom.isBottom(st), st, "octagon");
-              },
-              oracle.get());
-        }
-        if (isEq) {
-          EqDomain dom(nullptr, aa.get(), oracle.get());
-          runInterproceduralErrorLocations<EqDomain, EqState>(
-              *module, entryFuncs, lois, dom, EqState(false), "eq",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const EqState &st) {
-                reportEqState(lbl, dom, st, ReachabilityOnly);
-              },
-              oracle.get());
-        }
-        if (isExplicit) {
-          ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
-          runInterproceduralErrorLocations<ExplicitValueDomain,
-                                           ExplicitValueState>(
-              *module, entryFuncs, lois, dom, ExplicitValueState(false),
-              "explicit value", ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const ExplicitValueState &st) {
-                reportExplicitState(lbl, dom, st, ReachabilityOnly);
-              },
-              oracle.get());
-        }
-        if (isWrapped) {
-          WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
-          runInterproceduralErrorLocations<WrappedIntervalDomain,
-                                           WrappedIntervalState>(
-              *module, entryFuncs, lois, dom, WrappedIntervalState(false),
-              "wrapped interval", ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const WrappedIntervalState &st) {
-                reportNative(lbl, dom.isBottom(st), st, "wrapped");
-              },
-              oracle.get());
-        }
-        if (isCongruence) {
-          CongruenceDomain dom(nullptr, aa.get(), oracle.get());
-          runInterproceduralErrorLocations<CongruenceDomain, CongruenceState>(
-              *module, entryFuncs, lois, dom, CongruenceState(false),
-              "congruence", ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const CongruenceState &st) {
-                reportNative(lbl, dom.isBottom(st), st, "congruence");
-              },
-              oracle.get());
-        }
-        if (isGauge) {
-          GaugeDomain dom(nullptr, aa.get(), oracle.get());
-          runInterproceduralErrorLocations<GaugeDomain, GaugeState>(
-              *module, entryFuncs, lois, dom, GaugeState(false), "gauge",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const GaugeState &st) {
-                reportNative(lbl, dom.isBottom(st), st, "gauge");
-              },
-              oracle.get());
-        }
-        if (isGaugeCong) {
-          GaugeDomain iDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
-          using S = ReducedNumericCongruenceDomain<GaugeDomain>::State;
-          runInterproceduralErrorLocations<
-              ReducedNumericCongruenceDomain<GaugeDomain>, S>(
-              *module, entryFuncs, lois, dom, dom.top(), "gauge+congruence",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const S &st) {
-                reportNative(lbl, dom.isBottom(st), st.first,
-                             "gauge+congruence");
-              },
-              oracle.get());
-        }
-        if (isIntervalCong) {
-          IntervalDomain iDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
-          using S = ReducedNumericCongruenceDomain<IntervalDomain>::State;
-          runInterproceduralErrorLocations<
-              ReducedNumericCongruenceDomain<IntervalDomain>, S>(
-              *module, entryFuncs, lois, dom, dom.top(), "interval+congruence",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const S &st) {
-                reportNative(lbl, dom.isBottom(st), st.first,
-                             "interval+congruence");
-              },
-              oracle.get());
-        }
-        if (isWrappedCong) {
-          WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
-          using S = ReducedNumericCongruenceDomain<WrappedIntervalDomain>::State;
-          runInterproceduralErrorLocations<
-              ReducedNumericCongruenceDomain<WrappedIntervalDomain>, S>(
-              *module, entryFuncs, lois, dom, dom.top(), "wrapped+congruence",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const S &st) {
-                reportNative(lbl, dom.isBottom(st), st.first,
-                             "wrapped+congruence");
-              },
-              oracle.get());
-        }
-        if (isOctagonCong) {
-          OctagonDomain oDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
-          using S = ReducedNumericCongruenceDomain<OctagonDomain>::State;
-          runInterproceduralErrorLocations<
-              ReducedNumericCongruenceDomain<OctagonDomain>, S>(
-              *module, entryFuncs, lois, dom, dom.top(), "octagon+congruence",
-              ReachabilityOnly, sifaOpts,
-              [&](const std::string &lbl, const S &st) {
-                reportNative(lbl, dom.isBottom(st), st.first,
-                             "octagon+congruence");
-              },
-              oracle.get());
-        }
-      } else if (Interprocedural) {
-        if (isPureReachability) {
-          ReachabilityDomain<Transition> dom;
-          bool reachable =
-              targetBlock
-                  ? isReachableInterprocedural(*module, entryFuncs, *targetFunc,
-                                               *targetBlock, sifaOpts)
-                  : analyzeInterproceduralToReturn<bool>(
-                        *module, entryFuncs, *targetFunc, true, dom, sifaOpts);
-          outs() << label
-                 << (reachable ? " is reachable\n" : " is not reachable\n");
-        }
-        if (isInterval || isBoth) {
-          IntervalDomain dom(nullptr, aa.get(), oracle.get());
-          IntervalState state =
-              targetBlock
-                  ? analyzeInterproceduralTo<IntervalState>(
-                        *module, entryFuncs, *targetFunc, *targetBlock,
-                        IntervalState(false), dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<IntervalState>(
-                        *module, entryFuncs, *targetFunc, IntervalState(false),
-                        dom, sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "interval");
-        }
-        if (isOctagon || isBoth) {
-          OctagonDomain dom(nullptr, aa.get(), oracle.get());
-          OctagonState state =
-              targetBlock
-                  ? analyzeInterproceduralTo<OctagonState>(
-                        *module, entryFuncs, *targetFunc, *targetBlock,
-                        OctagonState(false), dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<OctagonState>(
-                        *module, entryFuncs, *targetFunc, OctagonState(false),
-                        dom, sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "octagon");
-        }
-        if (isEq) {
-          EqDomain dom(nullptr, aa.get(), oracle.get());
-          EqState state =
-              targetBlock
-                  ? analyzeInterproceduralTo<EqState>(
-                        *module, entryFuncs, *targetFunc, *targetBlock,
-                        EqState(false), dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<EqState>(
-                        *module, entryFuncs, *targetFunc, EqState(false), dom,
-                        sifaOpts);
-          reportEqState(label, dom, state, ReachabilityOnly);
-        }
-        if (isExplicit) {
-          ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
-          ExplicitValueState state =
-              targetBlock
-                  ? analyzeInterproceduralTo<ExplicitValueState>(
-                        *module, entryFuncs, *targetFunc, *targetBlock,
-                        ExplicitValueState(false), dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<ExplicitValueState>(
-                        *module, entryFuncs, *targetFunc,
-                        ExplicitValueState(false), dom, sifaOpts);
-          reportExplicitState(label, dom, state, ReachabilityOnly);
-        }
-        if (isWrapped) {
-          WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
-          WrappedIntervalState state =
-              targetBlock
-                  ? analyzeInterproceduralTo<WrappedIntervalState>(
-                        *module, entryFuncs, *targetFunc, *targetBlock,
-                        WrappedIntervalState(false), dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<WrappedIntervalState>(
-                        *module, entryFuncs, *targetFunc,
-                        WrappedIntervalState(false), dom, sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "wrapped");
-        }
-        if (isCongruence) {
-          CongruenceDomain dom(nullptr, aa.get(), oracle.get());
-          CongruenceState state =
-              targetBlock
-                  ? analyzeInterproceduralTo<CongruenceState>(
-                        *module, entryFuncs, *targetFunc, *targetBlock,
-                        CongruenceState(false), dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<CongruenceState>(
-                        *module, entryFuncs, *targetFunc,
-                        CongruenceState(false), dom, sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "congruence");
-        }
-        if (isGauge) {
-          GaugeDomain dom(nullptr, aa.get(), oracle.get());
-          GaugeState state =
-              targetBlock
-                  ? analyzeInterproceduralTo<GaugeState>(
-                        *module, entryFuncs, *targetFunc, *targetBlock,
-                        GaugeState(false), dom, sifaOpts)
-                  : analyzeInterproceduralToReturn<GaugeState>(
-                        *module, entryFuncs, *targetFunc, GaugeState(false),
-                        dom, sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "gauge");
-        }
-        if (isGaugeCong) {
-          GaugeDomain iDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
-          using S = ReducedNumericCongruenceDomain<GaugeDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
-                                                *targetBlock, dom.top(), dom,
-                                                sifaOpts)
-                  : analyzeInterproceduralToReturn<S>(
-                        *module, entryFuncs, *targetFunc, dom.top(), dom,
-                        sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "gauge+congruence");
-        }
-        if (isIntervalCong) {
-          IntervalDomain iDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
-          using S = ReducedNumericCongruenceDomain<IntervalDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
-                                                *targetBlock, dom.top(), dom,
-                                                sifaOpts)
-                  : analyzeInterproceduralToReturn<S>(
-                        *module, entryFuncs, *targetFunc, dom.top(), dom,
-                        sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "interval+congruence");
-        }
-        if (isWrappedCong) {
-          WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
-          using S = ReducedNumericCongruenceDomain<WrappedIntervalDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
-                                                *targetBlock, dom.top(), dom,
-                                                sifaOpts)
-                  : analyzeInterproceduralToReturn<S>(
-                        *module, entryFuncs, *targetFunc, dom.top(), dom,
-                        sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "wrapped+congruence");
-        }
-        if (isOctagonCong) {
-          OctagonDomain oDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
-          using S = ReducedNumericCongruenceDomain<OctagonDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeInterproceduralTo<S>(*module, entryFuncs, *targetFunc,
-                                                *targetBlock, dom.top(), dom,
-                                                sifaOpts)
-                  : analyzeInterproceduralToReturn<S>(
-                        *module, entryFuncs, *targetFunc, dom.top(), dom,
-                        sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "octagon+congruence");
-        }
-      } else {
-        if (isPureReachability) {
-          bool reachable = false;
-          if (targetBlock) {
-            reachable = isReachable(*targetFunc, *targetBlock, sifaOpts);
-          } else {
-            ReachabilityDomain<Transition> dom;
-            reachable = analyzeToReturnGeneric(*targetFunc, true, dom, sifaOpts);
-          }
-          outs() << label
-                 << (reachable ? " is reachable\n" : " is not reachable\n");
-        }
-        if (isInterval || isBoth) {
-          IntervalState state =
-              targetBlock ? analyzeToWithIntervalDomain(
-                                *targetFunc, *targetBlock, IntervalState(false),
-                                sifaOpts)
-                          : analyzeToReturnWithIntervalDomain(
-                                *targetFunc, IntervalState(false), sifaOpts);
-          IntervalDomain dom(nullptr, aa.get(), oracle.get());
-          reportNative(label, dom.isBottom(state), state, "interval");
-        }
-        if (isOctagon || isBoth) {
-          OctagonState state =
-              targetBlock
-                  ? analyzeToWithOctagonDomain(*targetFunc, *targetBlock,
-                                               OctagonState(false), sifaOpts)
-                  : analyzeToReturnWithOctagonDomain(
-                        *targetFunc, OctagonState(false), sifaOpts);
-          OctagonDomain dom(nullptr, aa.get(), oracle.get());
-          reportNative(label, dom.isBottom(state), state, "octagon");
-        }
-        if (isEq) {
-          EqDomain dom(nullptr, aa.get(), oracle.get());
-          EqState state =
-              targetBlock ? analyzeToWithEqDomain(*targetFunc, *targetBlock,
-                                                  EqState(false), sifaOpts)
-                          : analyzeToReturnGeneric(*targetFunc, EqState(false),
-                                                   dom, sifaOpts);
-          reportEqState(label, dom, state, ReachabilityOnly);
-        }
-        if (isExplicit) {
-          ExplicitValueDomain dom(nullptr, aa.get(), oracle.get());
-          ExplicitValueState state =
-              targetBlock
-                  ? analyzeToWithExplicitValueDomain(
-                        *targetFunc, *targetBlock, ExplicitValueState(false),
-                        sifaOpts)
-                  : analyzeToReturnGeneric(*targetFunc,
-                                           ExplicitValueState(false), dom,
-                                           sifaOpts);
-          reportExplicitState(label, dom, state, ReachabilityOnly);
-        }
-        if (isWrapped) {
-          WrappedIntervalDomain dom(nullptr, aa.get(), oracle.get());
-          WrappedIntervalState state =
-              targetBlock ? analyzeTo<WrappedIntervalState>(
-                                *targetFunc, *targetBlock,
-                                WrappedIntervalState(false), dom, sifaOpts)
-                          : analyzeToReturnGeneric(*targetFunc,
-                                                   WrappedIntervalState(false),
-                                                   dom, sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "wrapped");
-        }
-        if (isCongruence) {
-          CongruenceDomain dom(nullptr, aa.get(), oracle.get());
-          CongruenceState state =
-              targetBlock
-                  ? analyzeTo<CongruenceState>(*targetFunc, *targetBlock,
-                                               CongruenceState(false), dom,
-                                               sifaOpts)
-                  : analyzeToReturnGeneric(*targetFunc, CongruenceState(false),
-                                           dom, sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "congruence");
-        }
-        if (isGauge) {
-          GaugeDomain dom(nullptr, aa.get(), oracle.get());
-          GaugeState state =
-              targetBlock ? analyzeTo<GaugeState>(*targetFunc, *targetBlock,
-                                                  GaugeState(false), dom,
-                                                  sifaOpts)
-                          : analyzeToReturnGeneric(*targetFunc,
-                                                   GaugeState(false), dom,
-                                                   sifaOpts);
-          reportNative(label, dom.isBottom(state), state, "gauge");
-        }
-        if (isGaugeCong) {
-          GaugeDomain iDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<GaugeDomain> dom(iDom, cDom);
-          using S = ReducedNumericCongruenceDomain<GaugeDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
-                                 sifaOpts)
-                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
-                                           sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "gauge+congruence");
-        }
-        if (isIntervalCong) {
-          IntervalDomain iDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<IntervalDomain> dom(iDom, cDom);
-          using S = ReducedNumericCongruenceDomain<IntervalDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
-                                 sifaOpts)
-                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
-                                           sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "interval+congruence");
-        }
-        if (isWrappedCong) {
-          WrappedIntervalDomain wDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<WrappedIntervalDomain> dom(wDom, cDom);
-          using S = ReducedNumericCongruenceDomain<WrappedIntervalDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
-                                 sifaOpts)
-                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
-                                           sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "wrapped+congruence");
-        }
-        if (isOctagonCong) {
-          OctagonDomain oDom(nullptr, aa.get(), oracle.get());
-          CongruenceDomain cDom(nullptr, aa.get(), oracle.get());
-          ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
-          using S = ReducedNumericCongruenceDomain<OctagonDomain>::State;
-          S state =
-              targetBlock
-                  ? analyzeTo<S>(*targetFunc, *targetBlock, dom.top(), dom,
-                                 sifaOpts)
-                  : analyzeToReturnGeneric(*targetFunc, dom.top(), dom,
-                                           sifaOpts);
-          reportNative(label, dom.isBottom(state), state.first,
-                       "octagon+congruence");
-        }
+      // Note: 'both' runs Interval (Basic) followed by Octagon (Relational),
+      // so do not short-circuit across the dispatchers.
+      const bool ranBasic = runSifaCliBasicDomains(nativeCtx);
+      const bool ranRelational = runSifaCliRelationalDomains(nativeCtx);
+      const bool ranProduct = runSifaCliProductDomains(nativeCtx);
+      if (!ranBasic && !ranRelational && !ranProduct) {
+        errs() << "Error: unknown native abstract domain '"
+               << DomainOpt.getValue()
+               << "'. Use --list-domains to see supported native domains.\n";
+        return 1;
       }
     }
     outs() << "Sifa analysis completed successfully.\n";
