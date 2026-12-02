@@ -50,12 +50,13 @@ narrowPointerWithThresholds(const PointerAbstractValue &a,
   if (a.isBottom() || b.isBottom())
     return PointerAbstractValue::bottom();
   PointerAbstractValue res = a.narrow(b);
-  if (res.isBottom())
+  if (res.isBottom() || res.isDefinitelyNull())
     return res;
   res.offset = a.offset.narrowWithThresholds(b.offset, thresholds);
   res.allocBytes = a.allocBytes.narrowWithThresholds(b.allocBytes, thresholds);
   if (res.offset.isBottom() || res.allocBytes.isBottom())
-    return PointerAbstractValue::bottom();
+    return res.mayBeNull ? PointerAbstractValue::nullPtr()
+                         : PointerAbstractValue::bottom();
   return res;
 }
 
@@ -64,12 +65,13 @@ PointerAbstractValue narrowDescendingPointer(const PointerAbstractValue &a,
   if (a.isBottom() || b.isBottom())
     return PointerAbstractValue::bottom();
   PointerAbstractValue res = a.narrow(b);
-  if (res.isBottom())
+  if (res.isBottom() || res.isDefinitelyNull())
     return res;
   res.offset = a.offset.narrowDescending(b.offset);
   res.allocBytes = a.allocBytes.narrowDescending(b.allocBytes);
   if (res.offset.isBottom() || res.allocBytes.isBottom())
-    return PointerAbstractValue::bottom();
+    return res.mayBeNull ? PointerAbstractValue::nullPtr()
+                         : PointerAbstractValue::bottom();
   return res;
 }
 

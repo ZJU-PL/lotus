@@ -1225,12 +1225,13 @@ public:
         next.pointerMemory,
         [&](const PointerAbstractValue &x, const PointerAbstractValue &y) {
           PointerAbstractValue n = x.narrow(y);
-          if (!n.isBottom()) {
+          if (!n.isBottom() && !n.isDefinitelyNull()) {
             n.offset = x.offset.narrowWithThresholds(y.offset, thresholds);
             n.allocBytes =
                 x.allocBytes.narrowWithThresholds(y.allocBytes, thresholds);
             if (n.offset.isBottom() || n.allocBytes.isBottom())
-              n = PointerAbstractValue::bottom();
+              n = n.mayBeNull ? PointerAbstractValue::nullPtr()
+                              : PointerAbstractValue::bottom();
           }
           if (n.isBottom())
             hitBottom = true;

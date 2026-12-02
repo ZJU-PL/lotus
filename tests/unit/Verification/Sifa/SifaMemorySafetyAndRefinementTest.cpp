@@ -1363,4 +1363,123 @@ TEST(SifaMemorySafetyAndRefinement,
   }
 }
 
+//===----------------------------------------------------------------------===//
+// Test 10: Null pointer narrowing soundness across Octagon, PackedOctagon,
+//          Gauge, and MemoryPackedOctagon (interprocedural regression)
+//===----------------------------------------------------------------------===//
+
+TEST(SifaMemorySafetyAndRefinement,
+     NullPointerNarrowingDoesNotCollapseToBottomInterprocedurally) {
+  static constexpr const char *kIR = R"IR(
+    @g_null_ptr = dso_local global i8* null, align 8
+
+    define dso_local void @touch_global(i8* %p) {
+    entry:
+      store i8* %p, i8** @g_null_ptr, align 8
+      ret void
+    }
+
+    define dso_local i32 @loop_callee(i32 %n) {
+    entry:
+      br label %for.cond
+    for.cond:
+      %i = phi i32 [ 1, %entry ], [ %inc, %for.inc ]
+      %shl = shl i32 1, %i
+      %cmp = icmp slt i32 %shl, %n
+      br i1 %cmp, label %for.inc, label %for.end
+    for.inc:
+      %inc = add nsw i32 %i, 1
+      br label %for.cond
+    for.end:
+      ret i32 %i
+    }
+
+    define dso_local i32 @main(i32 %x) {
+    entry:
+      %ok = icmp sge i32 %x, 15
+      br i1 %ok, label %body, label %early
+    early:
+      ret i32 0
+    body:
+      %w = call i32 @loop_callee(i32 %x)
+      %res = mul nsw i32 3, %w
+      ret i32 %res
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, kIR, "NullPtrNarrowingRegression");
+  ASSERT_NE(M, nullptr);
+  Function *mainFn = getFunctionChecked(*M, "main");
+  const Value *gNull = M->getNamedGlobal("g_null_ptr");
+  ASSERT_NE(gNull, nullptr);
+
+  const std::vector<int64_t> thresholds = {0, 1, 15, 31};
+  const RegionKey nullCell{1, 0, 8, false};
+
+  // 1. Direct lattice check: narrowing nullPtr() with nullPtr() must stay
+  //    non-bottom and preserve nullPtr().
+  {
+    OctagonState oct(false);
+    oct.setPointer(gNull, PointerAbstractValue::nullPtr());
+    oct.pointerRegionMemory().strongUpdate(nullCell,
+                                           PointerAbstractValue::nullPtr());
+    OctagonState n1 = oct.narrowWithThresholds(oct, thresholds);
+    OctagonState n2 = oct.narrowDescending(oct);
+    EXPECT_FALSE(n1.isBottom());
+    EXPECT_FALSE(n2.isBottom());
+    EXPECT_TRUE(n1.getPointer(gNull)->isDefinitelyNull());
+    EXPECT_TRUE(n2.getPointer(gNull)->isDefinitelyNull());
+    EXPECT_TRUE(n1.pointerRegionMemory().lookup(nullCell).isDefinitelyNull());
+  }
+  {
+    PackedOctagonState po(false);
+    po.setPointer(gNull, PointerAbstractValue::nullPtr());
+    po.pointerRegionMemory().strongUpdate(nullCell,
+                                          PointerAbstractValue::nullPtr());
+    PackedOctagonState n1 = po.narrowWithThresholds(po, thresholds);
+    PackedOctagonState n2 = po.narrowDescending(po);
+    EXPECT_FALSE(n1.isBottom());
+    EXPECT_FALSE(n2.isBottom());
+    EXPECT_TRUE(n1.getPointer(gNull)->isDefinitelyNull());
+    EXPECT_TRUE(n2.getPointer(gNull)->isDefinitelyNull());
+    EXPECT_TRUE(n1.pointerRegionMemory().lookup(nullCell).isDefinitelyNull());
+  }
+  {
+    GaugeDomain gDom;
+    GaugeState gs(false);
+    gs.setPointer(gNull, PointerAbstractValue::nullPtr());
+    GaugeState n = gDom.narrow(gs, gs);
+    EXPECT_FALSE(n.isBottom());
+    ASSERT_TRUE(n.getPointer(gNull).has_value());
+    EXPECT_TRUE(n.getPointer(gNull)->isDefinitelyNull());
+  }
+  {
+    PackedOctagonDomain poDom;
+    MemoryPackedOctagonDomain memDom(std::move(poDom));
+    MemoryPackedOctagonState ms = memDom.top();
+    ms.pointerMemory.strongUpdate(nullCell, PointerAbstractValue::nullPtr());
+    MemoryPackedOctagonState n =
+        memDom.narrowWithThresholds(ms, ms, thresholds);
+    EXPECT_FALSE(memDom.isBottom(n));
+    EXPECT_TRUE(n.pointerMemory.lookup(nullCell).isDefinitelyNull());
+  }
+
+  // 2. Interprocedural PropertyChecker check: neither loop_callee nor
+  //    main::body's post-call arithmetic may be falsely marked Unreachable.
+  const PropertyKind props[] = {PropertyKind::SignedIntOverflow};
+  for (const char *domName : {"Octagon", "PackedOctagon",
+                              "PackedOctagonSplitWrapped",
+                              "MemoryPackedOctagon"}) {
+    SifaPropertyOptions opts;
+    opts.abstractDomain = domName;
+    opts.interprocedural = true;
+    PropertyCheckReport rep =
+        analyzeFunctionProperties(*M, *mainFn, props, opts);
+    const auto &oc = rep.byProperty.at(PropertyKind::SignedIntOverflow);
+    EXPECT_EQ(oc.unreachable, 0u) << domName;
+    EXPECT_EQ(oc.total(), 2u) << domName;
+  }
+}
+
 } // namespace

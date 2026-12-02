@@ -3272,12 +3272,14 @@ GaugeState GaugeDomain::narrowDescending(const State &prev,
     }
     out.mayBeNull = out.mayBeNull && b.mayBeNull;
     if (out.kind == PointerAbstractValue::BaseKind::KnownSet &&
-        out.regionIds.empty() && !out.mayBeNull)
-      return PointerAbstractValue::bottom();
+        out.regionIds.empty())
+      return out.mayBeNull ? PointerAbstractValue::nullPtr()
+                           : PointerAbstractValue::bottom();
     out.offset = out.offset.narrowDescending(b.offset);
     out.allocBytes = out.allocBytes.narrowDescending(b.allocBytes);
     if (out.offset.isBottom() || out.allocBytes.isBottom())
-      return PointerAbstractValue::bottom();
+      return out.mayBeNull ? PointerAbstractValue::nullPtr()
+                           : PointerAbstractValue::bottom();
     return out;
   };
   for (const auto &entry : next.pointers()) {
