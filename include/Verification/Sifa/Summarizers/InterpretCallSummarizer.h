@@ -5,7 +5,9 @@
 
 #pragma once
 
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/InstrTypes.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
 
 #include "Verification/Sifa/Caches/ProcedureResourceCache.h"
@@ -32,12 +34,74 @@ struct CallSummarizerOptions {
   // contexts explicitly for scalability.
   unsigned callStringDepth = std::numeric_limits<unsigned>::max();
   std::size_t maxCacheEntriesPerCallee = std::numeric_limits<std::size_t>::max();
+  std::size_t maxWidenedSummarySteps = 2;
   unsigned maxCallDepth = std::numeric_limits<unsigned>::max();
   unsigned maxRecursionIterations = 16;
   unsigned widenDelay = 2;
   // CLAM does not compute precise recursive summaries by default.
   bool analyzeRecursiveFunctions = false;
+  // Exempt tiny acyclic leaf/allocator wrappers (e.g. ckd_calloc) from
+  // top() summary fallback so call-site allocation sizes are preserved.
+  bool exemptSmallWrappers = false;
 };
+
+/// True iff \p F is a small acyclic function (no loops, <= maxBlocks basic
+/// blocks, no indirect calls, and defined callees have depth <= maxDepth).
+/// Such functions (e.g. malloc/calloc wrappers or simple accessors) cannot
+/// cause O(b^depth) call-tree blowup and benefit from exact call-site
+/// evaluation.
+inline bool isSmallAcyclicWrapperFunction(const llvm::Function &F,
+                                          unsigned maxBlocks = 16,
+                                          unsigned maxDepth = 1) {
+  if (F.isDeclaration() || F.empty() || F.size() > maxBlocks)
+    return false;
+  // Fast DFS cycle check on small CFG.
+  std::unordered_map<const llvm::BasicBlock *, uint8_t> color;
+  color.reserve(F.size() * 2);
+  std::vector<std::pair<const llvm::BasicBlock *, llvm::const_succ_iterator>>
+      stack;
+  const llvm::BasicBlock *entry = &F.getEntryBlock();
+  color[entry] = 1;
+  stack.emplace_back(entry, llvm::succ_begin(entry));
+  while (!stack.empty()) {
+    auto &[bb, it] = stack.back();
+    if (it == llvm::succ_end(bb)) {
+      color[bb] = 2;
+      stack.pop_back();
+      continue;
+    }
+    const llvm::BasicBlock *succ = *it;
+    ++it;
+    const uint8_t c = color[succ];
+    if (c == 1)
+      return false; // back-edge => loop
+    if (c == 0) {
+      color[succ] = 1;
+      stack.emplace_back(succ, llvm::succ_begin(succ));
+    }
+  }
+
+  for (const llvm::BasicBlock &BB : F) {
+    for (const llvm::Instruction &I : BB) {
+      const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I);
+      if (!CB || llvm::isa<llvm::IntrinsicInst>(CB))
+        continue;
+      const llvm::Value *calledOp =
+          CB->getCalledOperand() ? CB->getCalledOperand()->stripPointerCasts()
+                                 : nullptr;
+      const auto *callee = llvm::dyn_cast_or_null<llvm::Function>(calledOp);
+      if (!callee)
+        return false; // indirect call
+      if (!callee->isDeclaration() && !callee->empty()) {
+        if (maxDepth == 0 || callee == &F)
+          return false;
+        if (!isSmallAcyclicWrapperFunction(*callee, maxBlocks, maxDepth - 1))
+          return false;
+      }
+    }
+  }
+  return true;
+}
 
 template <typename StateT>
 class InterpretCallSummarizer final : public ICallSummarizer<StateT> {
@@ -82,12 +146,15 @@ public:
 
   StateT summarize(const std::string &calleeName,
                    const StateT &inputAfterCall) override {
-    return summarizeInternal(nullptr, calleeName, inputAfterCall);
+    return summarizeInternal(nullptr, M_.getFunction(calleeName),
+                             inputAfterCall);
   }
 
   StateT summarizeCall(const Transition &t, const std::string &calleeName,
                        const StateT &inputAfterCall) override {
-    return summarizeInternal(t.call, calleeName, inputAfterCall);
+    const llvm::Function *callee =
+        t.callee ? t.callee : M_.getFunction(calleeName);
+    return summarizeInternal(t.call, callee, inputAfterCall);
   }
 
 private:
@@ -108,6 +175,12 @@ private:
     CallStringKey callString;
     StateT input;
     StateT result;
+  };
+
+  struct WidenedSummaryEntry {
+    StateT input;
+    StateT result;
+    std::size_t steps = 0;
   };
 
   struct ActiveFrame {
@@ -156,9 +229,8 @@ private:
   }
 
   StateT summarizeInternal(const llvm::CallBase *callSite,
-                           const std::string &calleeName,
+                           const llvm::Function *callee,
                            const StateT &inputAfterCall) {
-    const llvm::Function *callee = M_.getFunction(calleeName);
     if (!callee || callee->isDeclaration() || callee->empty()) {
       return inputAfterCall;
     }
@@ -198,24 +270,116 @@ private:
       }
     }
 
+    // 2b. Reuse a previously widened per-callee summary whenever it soundly
+    // subsumes inputAfterCall (by monotonicity: in <= wIn => f(in) <= f(wIn)).
+    if (domain_) {
+      auto wIt = widenedSummaryCache_.find(callee);
+      if (wIt != widenedSummaryCache_.end() &&
+          domain_->leq(inputAfterCall, wIt->second.input)) {
+        return wIt->second.result;
+      }
+    }
+
     // 3. Bound total call depth soundly.
     if (activeFrames_.size() >= options_.maxCallDepth) {
       stats_.increment(SifaStats::Key::CALL_DEPTH_TRUNCATIONS);
       return domain_ ? domain_->top() : inputAfterCall;
     }
 
+    // 3b. Exempt tiny acyclic wrappers (e.g. calloc/malloc wrappers) from
+    // top() truncation: cache up to 32 exact entries, and beyond that evaluate
+    // directly in O(1) without losing caller allocation sizes.
+    if (domain_ && options_.exemptSmallWrappers && isSmallWrapperCached(callee)) {
+      const std::size_t wrapperCap =
+          std::max<std::size_t>(options_.maxCacheEntriesPerCallee, 32u);
+      const bool shouldStore =
+          entries.size() < wrapperCap &&
+          (!entries.empty() || calleeBuckets.size() < wrapperCap);
+      if (!shouldStore && entries.empty())
+        calleeBuckets.erase(csKey);
+      stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
+      stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+      const StateT result =
+          evaluateWithRecursionFixpoint(callee, callSite, inputAfterCall);
+      stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+      if (shouldStore && !lastFrameWasDirty_) {
+        resultCache_[callee][csKey].push_back(
+            CacheEntry{csKey, inputAfterCall, result});
+      }
+      return result;
+    }
+
     // 4. Bound context-sensitive cache budget per call-string bucket (and total
-    // distinct call strings per callee) via sound context-insensitive top() summary.
+    // distinct call strings per callee): smoothly widen caller inputs up to
+    // maxWidenedSummarySteps before falling back to a top() summary.
     if (domain_ && (entries.size() >= options_.maxCacheEntriesPerCallee ||
                     (entries.empty() &&
                      calleeBuckets.size() >= options_.maxCacheEntriesPerCallee))) {
-      stats_.increment(SifaStats::Key::CALL_CACHE_TRUNCATIONS);
+      const bool hadEmptyBucket = entries.empty();
       auto topIt = topSummaryCache_.find(callee);
       if (topIt != topSummaryCache_.end()) {
+        if (hadEmptyBucket)
+          calleeBuckets.erase(csKey);
         return topIt->second;
       }
-      if (entries.empty())
+
+      if (options_.maxWidenedSummarySteps > 0) {
+        auto wIt = widenedSummaryCache_.find(callee);
+        if (wIt == widenedSummaryCache_.end()) {
+          StateT seed = inputAfterCall;
+          bool haveSeed = false;
+          for (const auto &e : entries) {
+            seed = haveSeed ? domain_->join(seed, e.input) : e.input;
+            haveSeed = true;
+          }
+          if (!haveSeed) {
+            for (const auto &bkv : calleeBuckets) {
+              for (const auto &e : bkv.second) {
+                seed = haveSeed ? domain_->join(seed, e.input) : e.input;
+                haveSeed = true;
+              }
+            }
+          }
+          if (hadEmptyBucket)
+            calleeBuckets.erase(csKey);
+          const StateT joined =
+              haveSeed ? domain_->join(seed, inputAfterCall) : inputAfterCall;
+          const StateT widenedIn =
+              haveSeed ? domain_->widen(seed, joined) : joined;
+          stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
+          stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+          const StateT summary =
+              evaluateWithRecursionFixpoint(callee, callSite, widenedIn);
+          stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+          if (!lastFrameWasDirty_) {
+            widenedSummaryCache_.insert_or_assign(
+                callee, WidenedSummaryEntry{widenedIn, summary, 1});
+          }
+          return summary;
+        }
+        if (wIt->second.steps < options_.maxWidenedSummarySteps) {
+          const StateT prevIn = wIt->second.input;
+          const std::size_t nextSteps = wIt->second.steps + 1;
+          if (hadEmptyBucket)
+            calleeBuckets.erase(csKey);
+          const StateT joined = domain_->join(prevIn, inputAfterCall);
+          const StateT widenedIn = domain_->widen(prevIn, joined);
+          stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
+          stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+          const StateT summary =
+              evaluateWithRecursionFixpoint(callee, callSite, widenedIn);
+          stats_.stop(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
+          if (!lastFrameWasDirty_) {
+            widenedSummaryCache_.insert_or_assign(
+                callee, WidenedSummaryEntry{widenedIn, summary, nextSteps});
+          }
+          return summary;
+        }
+      }
+
+      if (hadEmptyBucket)
         calleeBuckets.erase(csKey);
+      stats_.increment(SifaStats::Key::CALL_CACHE_TRUNCATIONS);
       stats_.increment(SifaStats::Key::CALL_SUMMARIZER_CACHE_MISSES);
       stats_.start(SifaStats::Key::CALL_SUMMARIZER_NEW_COMPUTATION_TIME);
       const StateT summary =
@@ -304,6 +468,15 @@ private:
     return result;
   }
 
+  bool isSmallWrapperCached(const llvm::Function *callee) const {
+    auto it = smallWrapperCache_.find(callee);
+    if (it != smallWrapperCache_.end())
+      return it->second;
+    const bool res = callee && isSmallAcyclicWrapperFunction(*callee);
+    smallWrapperCache_.emplace(callee, res);
+    return res;
+  }
+
   bool statesEqual(const StateT &a, const StateT &b) const {
     if (domain_)
       return domain_->equal(a, b);
@@ -325,7 +498,10 @@ private:
       std::unordered_map<CallStringKey, std::vector<CacheEntry>,
                          CallStringKeyHash>>
       resultCache_;
+  std::unordered_map<const llvm::Function *, WidenedSummaryEntry>
+      widenedSummaryCache_;
   std::unordered_map<const llvm::Function *, StateT> topSummaryCache_;
+  mutable std::unordered_map<const llvm::Function *, bool> smallWrapperCache_;
 };
 
 } // namespace sifa

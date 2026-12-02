@@ -1879,10 +1879,33 @@ HeapRegionOracle::getFallbackCandidateObjects(const Function &F) const {
 }
 
 ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
-                                               const Instruction *,
+                                               const Instruction *ctxInst,
                                                const Value *ptr,
                                                uint64_t accessBytes,
-                                               const Type *) const {
+                                               const Type *accessType) const {
+  if (!ptr || !ptr->getType()->isPointerTy())
+    return {};
+  const AccessCacheKey key{&F, ptr, accessBytes};
+  {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    auto it = resolveAccessCache_.find(key);
+    if (it != resolveAccessCache_.end())
+      return it->second;
+  }
+  ResolvedAccess out =
+      resolveAccessUncached(F, ctxInst, ptr, accessBytes, accessType);
+  {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    resolveAccessCache_.emplace(key, out);
+  }
+  return out;
+}
+
+ResolvedAccess HeapRegionOracle::resolveAccessUncached(const Function &F,
+                                                       const Instruction *,
+                                                       const Value *ptr,
+                                                       uint64_t accessBytes,
+                                                       const Type *) const {
   ResolvedAccess out;
   // Access width is independent of offset precision. Preserve it even for
   // collapsed/unknown-offset targets so typed memory summaries cannot be
@@ -2317,6 +2340,22 @@ ResolvedAccess HeapRegionOracle::resolveAccess(const Function &F,
 }
 
 CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
+  {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    auto it = resolveModRefCache_.find(&CB);
+    if (it != resolveModRefCache_.end())
+      return it->second;
+  }
+  CallModRefEffect eff = resolveModRefUncached(CB);
+  {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    resolveModRefCache_.emplace(&CB, eff);
+  }
+  return eff;
+}
+
+CallModRefEffect
+HeapRegionOracle::resolveModRefUncached(const CallBase &CB) const {
   CallModRefEffect eff;
   if (CB.isInlineAsm())
     return eff;
@@ -3281,6 +3320,26 @@ HeapRegionOracle::lookupConstantGlobalArrayRange(
 PointerObjectFacts
 HeapRegionOracle::getPointerObjectFacts(const Function &F,
                                         const Value *ptr) const {
+  if (!ptr || !ptr->getType()->isPointerTy())
+    return {};
+  const PtrFactsCacheKey key{&F, ptr};
+  {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    auto it = pointerFactsCache_.find(key);
+    if (it != pointerFactsCache_.end())
+      return it->second;
+  }
+  PointerObjectFacts facts = getPointerObjectFactsUncached(F, ptr);
+  {
+    std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+    pointerFactsCache_.emplace(key, facts);
+  }
+  return facts;
+}
+
+PointerObjectFacts
+HeapRegionOracle::getPointerObjectFactsUncached(const Function &F,
+                                                const Value *ptr) const {
   PointerObjectFacts facts;
   if (!ptr || !ptr->getType()->isPointerTy())
     return facts;
@@ -3703,6 +3762,245 @@ createVerificationAliasAnalysis(Module &M, StringRef variant) {
   if (auto aa = tryCreate(lotus::AAConfig::SeaDsa()))
     return aa;
   return tryCreate(lotus::AAConfig::SeaDsa_CI());
+}
+
+uint32_t HeapRegionOracle::canonicalizeRegionId(uint32_t regionId) const {
+  if (regionId == 0)
+    return 0;
+  std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+  auto it = regionMeta_.find(regionId);
+  if (it != regionMeta_.end() && it->second.isRecentInstance &&
+      it->second.pairedSummaryRegionId != 0)
+    return it->second.pairedSummaryRegionId;
+  return regionId;
+}
+
+void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
+  if (footprintsComputed_)
+    return;
+  footprintsComputed_ = true;
+  unknownFootprint_.readsUnknownMemory = true;
+  unknownFootprint_.modifiesUnknownMemory = true;
+
+  constexpr std::size_t kMaxFootprintRegions = 256;
+  auto addRegion = [](std::unordered_set<uint32_t> &set, bool &unknownFlag,
+                      uint32_t rid) -> bool {
+    if (unknownFlag || rid == 0)
+      return false;
+    if (set.size() >= kMaxFootprintRegions) {
+      unknownFlag = true;
+      set.clear();
+      return true;
+    }
+    return set.insert(rid).second;
+  };
+
+  std::unordered_map<const Function *, std::vector<const Function *>> callersOf;
+  std::unordered_map<const Function *, std::vector<const Function *>> calleesOf;
+  std::vector<const Function *> definedFns;
+
+  for (const Function &F : module_) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    definedFns.push_back(&F);
+    FunctionMemoryFootprint fp;
+    fp.readsUnknownMemory = false;
+    fp.modifiesUnknownMemory = false;
+
+    auto recordAccess = [&](const Instruction *ctx, const Value *ptr,
+                            uint64_t bytes, bool isRead, bool isWrite) {
+      if (!ptr || !ptr->getType()->isPointerTy())
+        return;
+      const ResolvedAccess ra = resolveAccess(F, ctx, ptr, bytes);
+      if (ra.kind == AccessResolutionKind::ExactTargets) {
+        for (const RegionKey &rk : ra.targets) {
+          const uint32_t cid = canonicalizeRegionId(rk.regionId);
+          if (isRead)
+            addRegion(fp.readRegions, fp.readsUnknownMemory, cid);
+          if (isWrite)
+            addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory, cid);
+        }
+      } else if (ra.kind == AccessResolutionKind::Unknown) {
+        if (isRead) {
+          fp.readsUnknownMemory = true;
+          fp.readRegions.clear();
+        }
+        if (isWrite) {
+          fp.modifiesUnknownMemory = true;
+          fp.modifiedRegions.clear();
+        }
+      }
+    };
+
+    std::unordered_set<const Function *> localCallees;
+    for (const BasicBlock &BB : F) {
+      for (const Instruction &I : BB) {
+        if (const auto *LI = dyn_cast<LoadInst>(&I)) {
+          const auto ts = dl_.getTypeStoreSize(LI->getType());
+          recordAccess(&I, LI->getPointerOperand(),
+                       ts.isScalable() ? 0 : ts.getFixedSize(), true, false);
+        } else if (const auto *SI = dyn_cast<StoreInst>(&I)) {
+          const auto ts =
+              dl_.getTypeStoreSize(SI->getValueOperand()->getType());
+          recordAccess(&I, SI->getPointerOperand(),
+                       ts.isScalable() ? 0 : ts.getFixedSize(), false, true);
+        } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
+          const auto ts = dl_.getTypeStoreSize(RMW->getValOperand()->getType());
+          recordAccess(&I, RMW->getPointerOperand(),
+                       ts.isScalable() ? 0 : ts.getFixedSize(), true, true);
+        } else if (const auto *CX = dyn_cast<AtomicCmpXchgInst>(&I)) {
+          const auto ts =
+              dl_.getTypeStoreSize(CX->getNewValOperand()->getType());
+          recordAccess(&I, CX->getPointerOperand(),
+                       ts.isScalable() ? 0 : ts.getFixedSize(), true, true);
+        } else if (const auto *MSI = dyn_cast<MemSetInst>(&I)) {
+          recordAccess(&I, MSI->getRawDest(), 0, false, true);
+        } else if (const auto *MTI = dyn_cast<MemTransferInst>(&I)) {
+          recordAccess(&I, MTI->getRawDest(), 0, false, true);
+          recordAccess(&I, MTI->getRawSource(), 0, true, false);
+        } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (isLifetimeOrDbgIntrinsic(CB) || CB->doesNotAccessMemory())
+            continue;
+          if (CB->isInlineAsm()) {
+            fp.readsUnknownMemory = true;
+            fp.modifiesUnknownMemory = true;
+            fp.readRegions.clear();
+            fp.modifiedRegions.clear();
+            continue;
+          }
+          const Value *calledOp =
+              CB->getCalledOperand()
+                  ? CB->getCalledOperand()->stripPointerCasts()
+                  : nullptr;
+          const Function *directCallee = dyn_cast_or_null<Function>(calledOp);
+          if (directCallee && !directCallee->isDeclaration() &&
+              !directCallee->empty()) {
+            localCallees.insert(directCallee);
+            continue;
+          }
+          const ResolvedCallTargets rct = resolveCallTargets(*CB);
+          bool allDefined = rct.isClosed && !rct.targets.empty();
+          if (allDefined) {
+            for (const Function *t : rct.targets) {
+              if (!t || t->isDeclaration() || t->empty()) {
+                allDefined = false;
+                break;
+              }
+            }
+          }
+          if (allDefined) {
+            for (const Function *t : rct.targets)
+              localCallees.insert(t);
+            continue;
+          }
+          const CallModRefEffect eff = resolveModRef(*CB);
+          if (eff.modifiesUnknownMemory) {
+            fp.modifiesUnknownMemory = true;
+            fp.readsUnknownMemory = true;
+            fp.modifiedRegions.clear();
+            fp.readRegions.clear();
+          } else {
+            for (const RegionKey &mk : eff.modifiedRegions) {
+              addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory,
+                        canonicalizeRegionId(mk.regionId));
+            }
+            if (eff.returnsFreshAllocation) {
+              if (auto allocId = getCanonicalAllocationRegionId(F, *CB)) {
+                addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory,
+                          canonicalizeRegionId(*allocId));
+              }
+              recordAccess(CB, CB, 0, false, true);
+            }
+            if (eff.updatesOptind && eff.optindRegion) {
+              const uint32_t cid =
+                  canonicalizeRegionId(eff.optindRegion->regionId);
+              addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory, cid);
+              addRegion(fp.readRegions, fp.readsUnknownMemory, cid);
+            }
+            if (!eff.returnsFreshAllocation) {
+              if (eff.modifiesEscapedOrGlobals) {
+                fp.readsUnknownMemory = true;
+                fp.readRegions.clear();
+              } else {
+                for (const Value *arg : CB->args()) {
+                  if (arg && arg->getType()->isPointerTy())
+                    recordAccess(CB, arg, 0, true, false);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    for (const Function *callee : localCallees) {
+      calleesOf[&F].push_back(callee);
+      callersOf[callee].push_back(&F);
+    }
+    transitiveFootprints_.emplace(&F, std::move(fp));
+  }
+
+  // Worklist fixpoint propagation: merge callee footprints into callers.
+  std::deque<const Function *> wl;
+  std::unordered_set<const Function *> inWl;
+  for (const Function *F : definedFns) {
+    wl.push_back(F);
+    inWl.insert(F);
+  }
+  while (!wl.empty()) {
+    const Function *callee = wl.front();
+    wl.pop_front();
+    inWl.erase(callee);
+    auto cIt = callersOf.find(callee);
+    if (cIt == callersOf.end())
+      continue;
+    const FunctionMemoryFootprint &src = transitiveFootprints_.at(callee);
+    for (const Function *caller : cIt->second) {
+      FunctionMemoryFootprint &dst = transitiveFootprints_.at(caller);
+      bool changed = false;
+      if (src.readsUnknownMemory) {
+        if (!dst.readsUnknownMemory) {
+          dst.readsUnknownMemory = true;
+          dst.readRegions.clear();
+          changed = true;
+        }
+      } else if (!dst.readsUnknownMemory) {
+        for (uint32_t rid : src.readRegions) {
+          if (addRegion(dst.readRegions, dst.readsUnknownMemory, rid))
+            changed = true;
+          if (dst.readsUnknownMemory)
+            break;
+        }
+      }
+      if (src.modifiesUnknownMemory) {
+        if (!dst.modifiesUnknownMemory) {
+          dst.modifiesUnknownMemory = true;
+          dst.modifiedRegions.clear();
+          changed = true;
+        }
+      } else if (!dst.modifiesUnknownMemory) {
+        for (uint32_t rid : src.modifiedRegions) {
+          if (addRegion(dst.modifiedRegions, dst.modifiesUnknownMemory, rid))
+            changed = true;
+          if (dst.modifiesUnknownMemory)
+            break;
+        }
+      }
+      if (changed && inWl.insert(caller).second)
+        wl.push_back(caller);
+    }
+  }
+}
+
+const FunctionMemoryFootprint &
+HeapRegionOracle::getTransitiveFunctionFootprint(const Function &F) const {
+  std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+  if (!footprintsComputed_)
+    computeTransitiveFootprintsLocked();
+  auto it = transitiveFootprints_.find(&F);
+  if (it == transitiveFootprints_.end())
+    return unknownFootprint_;
+  return it->second;
 }
 
 } // namespace symabs_ai

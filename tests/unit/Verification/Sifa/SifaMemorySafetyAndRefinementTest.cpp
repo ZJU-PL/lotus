@@ -1544,4 +1544,85 @@ TEST(SifaMemorySafetyAndRefinement,
   }
 }
 
+TEST(SifaMemorySafetyAndRefinement,
+     ModRefFramingAndWrapperExemptionPreserveUnmodifiedGlobalsAndAllocs) {
+  const char *ir = R"(
+    @g1 = global i32 0, align 4
+    @g2 = global i32 0, align 4
+    declare noalias i8* @calloc(i64, i64)
+
+    define i8* @my_calloc(i64 %n, i64 %sz) {
+    entry:
+      %p = call noalias i8* @calloc(i64 %n, i64 %sz)
+      %isNull = icmp eq i8* %p, null
+      br i1 %isNull, label %fail, label %ok
+    fail:
+      unreachable
+    ok:
+      ret i8* %p
+    }
+
+    define void @touch_g2(i32 %k) {
+    entry:
+      br label %loop
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+      store i32 %i, i32* @g2, align 4
+      %next = add i32 %i, 1
+      %cond = icmp slt i32 %next, %k
+      br i1 %cond, label %loop, label %exit
+    exit:
+      ret void
+    }
+
+    define i32 @main(i32 %x, i32 %k) {
+    entry:
+      store i32 7, i32* @g1, align 4
+      %raw = call i8* @my_calloc(i64 4, i64 4)
+      %arr = bitcast i8* %raw to i32*
+      call void @touch_g2(i32 1)
+      call void @touch_g2(i32 2)
+      call void @touch_g2(i32 3)
+      call void @touch_g2(i32 %k)
+      %v1 = load i32, i32* @g1, align 4
+      %q = sdiv i32 %x, %v1
+      %elem = getelementptr inbounds i32, i32* %arr, i64 2
+      store i32 %q, i32* %elem, align 4
+      ret i32 %q
+    }
+  )";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModule(ctx, ir);
+  ASSERT_NE(M, nullptr);
+  const llvm::Function *mainFn = M->getFunction("main");
+  ASSERT_NE(mainFn, nullptr);
+
+  const PropertyKind props[] = {PropertyKind::DivisionByZero,
+                                PropertyKind::NullDereference,
+                                PropertyKind::BufferOverflow};
+  for (const char *domName : {"Interval", "SplitWrapped", "PackedOctagon"}) {
+    SifaPropertyOptions opts;
+    opts.abstractDomain = domName;
+    opts.interprocedural = true;
+    opts.engine = SifaEngineKind::Wto;
+    opts.callStringDepth = 0;
+    opts.maxCallCacheEntries = 1;
+    PropertyCheckReport rep =
+        analyzeFunctionProperties(*M, *mainFn, props, opts);
+    const auto &dc = rep.byProperty.at(PropertyKind::DivisionByZero);
+    EXPECT_EQ(dc.total(), 1u) << domName;
+    EXPECT_EQ(dc.safe, 1u) << domName;
+    EXPECT_EQ(dc.unreachable, 0u) << domName;
+
+    const auto &nc = rep.byProperty.at(PropertyKind::NullDereference);
+    EXPECT_EQ(nc.warning, 0u) << domName;
+    EXPECT_EQ(nc.unreachable, 0u) << domName;
+
+    const auto &bc = rep.byProperty.at(PropertyKind::BufferOverflow);
+    EXPECT_EQ(bc.warning, 0u) << domName;
+    EXPECT_EQ(bc.unreachable, 0u) << domName;
+  }
+}
+
 } // namespace

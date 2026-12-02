@@ -679,8 +679,9 @@ int main(int argc, char **argv) {
   sifaOpts.narrowingIterations = NarrowingIterationsOpt.getValue();
   sifaOpts.useLoopThresholds = !NoThresholdsOpt.getValue();
   sifaOpts.callStringDepth = CallStringDepthOpt.getValue();
-  sifaOpts.maxCallCacheEntries =
-      std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
+  if (MaxCallCacheOpt.getNumOccurrences() > 0)
+    sifaOpts.maxCallCacheEntries =
+        std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
   sifaOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
   try {
     if (!requestedProps.empty()) {
@@ -724,8 +725,9 @@ int main(int argc, char **argv) {
       propOpts.enableBackwardRefinement = BackwardRefinementOpt.getValue();
       propOpts.backwardRefinementDepth = BackwardRefinementDepthOpt.getValue();
       propOpts.callStringDepth = CallStringDepthOpt.getValue();
-      propOpts.maxCallCacheEntries =
-          std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
+      if (MaxCallCacheOpt.getNumOccurrences() > 0)
+        propOpts.maxCallCacheEntries =
+            std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
       propOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
       propOpts.logLevel = logLevel;
       propOpts.symAbsOptions.abstractDomain = DomainOpt.getValue();

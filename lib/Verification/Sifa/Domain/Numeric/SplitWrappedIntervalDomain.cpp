@@ -2608,9 +2608,20 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postCall(
   projected.pointerRegionMemory() = callerState.pointerRegionMemory();
   projected.zeroInitRegions() = callerState.zeroInitRegions();
   if (O) {
+    const symabs_ai::FunctionMemoryFootprint *fp =
+        t.callee ? &O->getTransitiveFunctionFootprint(*t.callee) : nullptr;
+    const bool filterByFootprint =
+        fp && !fp->readsUnknownMemory && !fp->modifiesUnknownMemory;
     auto inaccessible = [&](uint32_t id) {
-      return (caller && O->isStrictlyLocalTo(id, *caller)) ||
-             O->isLocalAllocaOf(id, *t.callee);
+      if ((caller && O->isStrictlyLocalTo(id, *caller)) ||
+          O->isLocalAllocaOf(id, *t.callee))
+        return true;
+      if (filterByFootprint) {
+        const uint32_t canon = O->canonicalizeRegionId(id);
+        return fp->readRegions.count(canon) == 0 &&
+               fp->modifiedRegions.count(canon) == 0;
+      }
+      return false;
     };
     auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
     projected.regionMemory().eraseIf(drop);
@@ -2658,10 +2669,25 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postReturn(
   out.regionMemory() = calleeSummary.regionMemory();
   out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
   out.zeroInitRegions() = calleeSummary.zeroInitRegions();
+  const symabs_ai::FunctionMemoryFootprint *fp =
+      (O && callee) ? &O->getTransitiveFunctionFootprint(*callee) : nullptr;
+  auto isPreservedFromCaller = [&](uint32_t id) {
+    if (!O)
+      return false;
+    if (caller && O->isStrictlyLocalTo(id, *caller))
+      return true;
+    if (callee && O->isLocalAllocaOf(id, *callee))
+      return false;
+    if (fp && !fp->modifiesUnknownMemory) {
+      const uint32_t canon = O->canonicalizeRegionId(id);
+      return fp->modifiedRegions.count(canon) == 0;
+    }
+    return false;
+  };
   if (O) {
     auto inaccessible = [&](uint32_t id) {
       return (callee && O->isLocalAllocaOf(id, *callee)) ||
-             (caller && O->isStrictlyLocalTo(id, *caller));
+             isPreservedFromCaller(id);
     };
     auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
     out.regionMemory().eraseIf(drop);
@@ -2674,25 +2700,25 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postReturn(
         ++it;
     }
   }
-  if (O && caller) {
-    std::set<uint32_t> privateRegions;
+  if (O) {
+    std::set<uint32_t> preservedRegions;
     auto collect = [&](const auto &memory) {
       for (const auto &kv : memory.entries())
-        if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-          privateRegions.insert(kv.first.regionId);
+        if (isPreservedFromCaller(kv.first.regionId))
+          preservedRegions.insert(kv.first.regionId);
       for (const auto &kv : memory.smashedEntries())
-        if (O->isStrictlyLocalTo(kv.first, *caller))
-          privateRegions.insert(kv.first);
+        if (isPreservedFromCaller(kv.first))
+          preservedRegions.insert(kv.first);
     };
     collect(callerState.regionMemory());
     collect(callerState.pointerRegionMemory());
     for (uint32_t region : callerState.zeroInitRegions()) {
-      if (O->isStrictlyLocalTo(region, *caller)) {
-        privateRegions.insert(region);
+      if (isPreservedFromCaller(region)) {
+        preservedRegions.insert(region);
         out.zeroInitRegions().insert(region);
       }
     }
-    for (uint32_t region : privateRegions) {
+    for (uint32_t region : preservedRegions) {
       out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
       out.pointerRegionMemory().copyRegionFrom(
           callerState.pointerRegionMemory(), region);

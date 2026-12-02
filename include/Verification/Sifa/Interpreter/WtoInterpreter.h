@@ -405,7 +405,8 @@ private:
 
   void executeElement(RunContext &ctx, const WtoElement &elem,
                       const WtoElement *parentCycle, StateT *parentHeadNextAcc,
-                      CycleSink *parentSink) const {
+                      CycleSink *parentSink,
+                      unsigned enclosingCycleDepth = 0) const {
     if (timer_ && !timer_())
       return;
 
@@ -431,40 +432,55 @@ private:
     if (auto hIt = extSeeds.find(elem.head); hIt != extSeeds.end())
       headExt = hIt->second;
 
-    bool hasNestedCycle = false;
-    for (const WtoElement &child : elem.body) {
-      if (child.isCycle) {
-        hasNestedCycle = true;
-        break;
-      }
-    }
+    auto computeNestedCycleDepth = [](const WtoElement &root) {
+      std::function<unsigned(const WtoElement &)> depthOf =
+          [&](const WtoElement &e) -> unsigned {
+        unsigned maxChild = 0;
+        for (const WtoElement &child : e.body) {
+          if (child.isCycle) {
+            const unsigned d = 1u + depthOf(child);
+            if (d > maxChild)
+              maxChild = d;
+          }
+        }
+        return maxChild;
+      };
+      return depthOf(root);
+    };
+    const unsigned nestedDepth = computeNestedCycleDepth(elem);
+    const bool hasNestedCycle = nestedDepth > 0;
+    const bool deeplyNested = (nestedDepth >= 2 || enclosingCycleDepth >= 4);
 
     unsigned effectiveDelay =
         domain_.prefersImmediateInterpolationWidening()
             ? 0
             : loopOptions_.widenDelay;
-    if (hasNestedCycle && effectiveDelay > 1)
+    if (deeplyNested)
+      effectiveDelay = 0;
+    else if (hasNestedCycle && effectiveDelay > 1)
       effectiveDelay = 1;
 
     const std::vector<int64_t> *activeThresholds = nullptr;
-    if (loopOptions_.usePerLoopThresholds) {
-      auto tIt = loopThresholdsCache_.find(elem.head);
-      if (tIt == loopThresholdsCache_.end()) {
-        const llvm::Module *M =
-            (elem.head && elem.head->getParent())
-                ? elem.head->getParent()->getParent()
-                : nullptr;
-        const llvm::DataLayout *DL = M ? &M->getDataLayout() : nullptr;
-        tIt = loopThresholdsCache_
-                  .emplace(elem.head,
-                           collectLoopThresholdsForBlocks(
-                               elem.members, DL, hasNestedCycle ? 8 : 16))
-                  .first;
+    if (!deeplyNested) {
+      if (loopOptions_.usePerLoopThresholds) {
+        auto tIt = loopThresholdsCache_.find(elem.head);
+        if (tIt == loopThresholdsCache_.end()) {
+          const llvm::Module *M =
+              (elem.head && elem.head->getParent())
+                  ? elem.head->getParent()->getParent()
+                  : nullptr;
+          const llvm::DataLayout *DL = M ? &M->getDataLayout() : nullptr;
+          tIt = loopThresholdsCache_
+                    .emplace(elem.head,
+                             collectLoopThresholdsForBlocks(
+                                 elem.members, DL, hasNestedCycle ? 8 : 16))
+                    .first;
+        }
+        if (!tIt->second.empty())
+          activeThresholds = &tIt->second;
+      } else if (!loopOptions_.thresholds.empty()) {
+        activeThresholds = &loopOptions_.thresholds;
       }
-      if (!tIt->second.empty())
-        activeThresholds = &tIt->second;
-    } else if (!loopOptions_.thresholds.empty()) {
-      activeThresholds = &loopOptions_.thresholds;
     }
     const bool useThresholds = activeThresholds != nullptr;
 
@@ -493,7 +509,8 @@ private:
       for (const WtoElement &child : elem.body) {
         if (timer_ && !timer_())
           break;
-        executeElement(ctx, child, &elem, &nextHeadOut, &passSink);
+        executeElement(ctx, child, &elem, &nextHeadOut, &passSink,
+                       enclosingCycleDepth + 1);
       }
     };
 
@@ -545,8 +562,10 @@ private:
 
     // Descending narrowing phase (strictly gated before flushing exit edges).
     const unsigned effectiveNarrowIters =
-        hasNestedCycle ? std::min(loopOptions_.narrowingIterations, 1u)
-                       : loopOptions_.narrowingIterations;
+        deeplyNested
+            ? 0u
+            : (hasNestedCycle ? std::min(loopOptions_.narrowingIterations, 1u)
+                              : loopOptions_.narrowingIterations);
     if (loopOptions_.enableNarrowing && domain_.supportsNarrowing() &&
         widenIter > 0 && !(timer_ && !timer_())) {
       bool needFinalPassForNarrowed = false;
@@ -688,6 +707,7 @@ public:
 
     WtoIpr wtoIpr(stats_, domain_, fluid_, loopFixpointOptions_);
 
+    const auto &procs = cg_.relevantProceduresTopsorted();
     std::unique_ptr<CallSummarizer> callSum;
     if (callSummarizerFactory_) {
       callSum = callSummarizerFactory_(wtoIpr);
@@ -701,7 +721,6 @@ public:
           callSummarizerOptions_);
     }
 
-    const auto &procs = cg_.relevantProceduresTopsorted();
     std::vector<const llvm::Function *> order(procs.begin(), procs.end());
     PriorityWorklist<const llvm::Function *, StateT> worklist(
         order,

@@ -1086,16 +1086,29 @@ IntervalState projectCallState(const Transition &t,
   projected.shareMemoryFrom(callerState);
   projected.shareRegionStateFrom(callerState);
   if (oracle) {
+    const symabs_ai::FunctionMemoryFootprint *fp =
+        t.callee ? &oracle->getTransitiveFunctionFootprint(*t.callee) : nullptr;
+    const bool filterByFootprint =
+        fp && !fp->readsUnknownMemory && !fp->modifiesUnknownMemory;
+    auto shouldDropRegionId = [&](uint32_t rid) {
+      if ((caller && oracle->isStrictlyLocalTo(rid, *caller)) ||
+          oracle->isLocalAllocaOf(rid, *t.callee))
+        return true;
+      if (filterByFootprint) {
+        const uint32_t canon = oracle->canonicalizeRegionId(rid);
+        return fp->readRegions.count(canon) == 0 &&
+               fp->modifiedRegions.count(canon) == 0;
+      }
+      return false;
+    };
     auto shouldDrop = [&](const RegionKey &k) {
-      return (caller && oracle->isStrictlyLocalTo(k.regionId, *caller)) ||
-             oracle->isLocalAllocaOf(k.regionId, *t.callee);
+      return shouldDropRegionId(k.regionId);
     };
     projected.regionMemory().eraseIf(shouldDrop);
     projected.pointerRegionMemory().eraseIf(shouldDrop);
     for (auto zit = projected.zeroInitRegions().begin();
          zit != projected.zeroInitRegions().end();) {
-      if ((caller && oracle->isStrictlyLocalTo(*zit, *caller)) ||
-          oracle->isLocalAllocaOf(*zit, *t.callee))
+      if (shouldDropRegionId(*zit))
         zit = projected.zeroInitRegions().erase(zit);
       else
         ++zit;
@@ -1191,39 +1204,55 @@ IntervalState mergeReturnState(const Transition &t,
       out.setMemory(kv.first, kv.second);
   }
   out.shareRegionStateFrom(calleeSummary);
+  const symabs_ai::FunctionMemoryFootprint *fp =
+      (oracle && callee) ? &oracle->getTransitiveFunctionFootprint(*callee)
+                         : nullptr;
+  auto isPreservedFromCaller = [&](uint32_t id) {
+    if (!oracle)
+      return false;
+    if (caller && oracle->isStrictlyLocalTo(id, *caller))
+      return true;
+    if (callee && oracle->isLocalAllocaOf(id, *callee))
+      return false;
+    if (fp && !fp->modifiesUnknownMemory) {
+      const uint32_t canon = oracle->canonicalizeRegionId(id);
+      return fp->modifiedRegions.count(canon) == 0;
+    }
+    return false;
+  };
   if (oracle) {
-    auto privateFrame = [&](uint32_t id) {
+    auto dropFromCallee = [&](uint32_t id) {
       return (callee && oracle->isLocalAllocaOf(id, *callee)) ||
-             (caller && oracle->isStrictlyLocalTo(id, *caller));
+             isPreservedFromCaller(id);
     };
-    auto isPrivateFrame = [&](const RegionKey &k) {
-      return privateFrame(k.regionId);
+    auto dropKey = [&](const RegionKey &k) {
+      return dropFromCallee(k.regionId);
     };
-    out.regionMemory().eraseIf(isPrivateFrame);
-    out.pointerRegionMemory().eraseIf(isPrivateFrame);
+    out.regionMemory().eraseIf(dropKey);
+    out.pointerRegionMemory().eraseIf(dropKey);
     for (auto zit = out.zeroInitRegions().begin();
          zit != out.zeroInitRegions().end();) {
-      if (privateFrame(*zit))
+      if (dropFromCallee(*zit))
         zit = out.zeroInitRegions().erase(zit);
       else
         ++zit;
     }
   }
-  if (oracle && caller) {
-    auto restorePrivate = [&](auto &destination, const auto &source) {
+  if (oracle) {
+    auto restoreFramed = [&](auto &destination, const auto &source) {
       std::set<uint32_t> regions;
       for (const auto &entry : source.entries())
         regions.insert(entry.first.regionId);
       for (const auto &entry : source.smashedEntries())
         regions.insert(entry.first);
       for (uint32_t region : regions)
-        if (oracle->isStrictlyLocalTo(region, *caller))
+        if (isPreservedFromCaller(region))
           destination.copyRegionFrom(source, region);
     };
-    restorePrivate(out.regionMemory(), callerState.regionMemory());
-    restorePrivate(out.pointerRegionMemory(), callerState.pointerRegionMemory());
+    restoreFramed(out.regionMemory(), callerState.regionMemory());
+    restoreFramed(out.pointerRegionMemory(), callerState.pointerRegionMemory());
     for (uint32_t zid : callerState.zeroInitRegions()) {
-      if (oracle->isStrictlyLocalTo(zid, *caller))
+      if (isPreservedFromCaller(zid))
         out.zeroInitRegions().insert(zid);
     }
   }

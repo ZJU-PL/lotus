@@ -82,6 +82,15 @@ struct CallModRefEffect {
   std::vector<RegionKey> modifiedRegions;
 };
 
+/// Transitive memory footprint of a defined function across its call closure,
+/// keyed by canonical (summary) region IDs for CLAM/IKOS-style call framing.
+struct FunctionMemoryFootprint {
+  bool readsUnknownMemory = true;
+  bool modifiesUnknownMemory = true;
+  std::unordered_set<uint32_t> readRegions;
+  std::unordered_set<uint32_t> modifiedRegions;
+};
+
 struct ResolvedCallTargets {
   bool isClosed = false;
   std::vector<const llvm::Function *> targets;
@@ -141,6 +150,16 @@ public:
 
   /// Resolve which regions are modified by call \p CB inside its parent fn.
   CallModRefEffect resolveModRef(const llvm::CallBase &CB) const;
+
+  /// Canonicalize \p regionId by mapping recent-instance IDs to their paired
+  /// summary ID (returns \p regionId unchanged otherwise).
+  uint32_t canonicalizeRegionId(uint32_t regionId) const;
+
+  /// Lazily computed transitive read/modify region footprint of defined
+  /// function \p F across its call graph closure (for call-site Mod/Ref
+  /// framing).
+  const FunctionMemoryFootprint &
+  getTransitiveFunctionFootprint(const llvm::Function &F) const;
 
   /// Resolve possible indirect call targets for \p CB.
   ResolvedCallTargets resolveCallTargets(const llvm::CallBase &CB) const;
@@ -284,12 +303,59 @@ private:
     std::vector<const llvm::Value *> modifiedObjects;
   };
 
+  struct AccessCacheKey {
+    const llvm::Function *fn = nullptr;
+    const llvm::Value *ptr = nullptr;
+    uint64_t accessBytes = 0;
+    bool operator==(const AccessCacheKey &o) const noexcept {
+      return fn == o.fn && ptr == o.ptr && accessBytes == o.accessBytes;
+    }
+  };
+  struct AccessCacheKeyHash {
+    std::size_t operator()(const AccessCacheKey &k) const noexcept {
+      std::size_t h = std::hash<const void *>{}(k.fn);
+      h ^= std::hash<const void *>{}(k.ptr) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      h ^= std::hash<uint64_t>{}(k.accessBytes) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  struct PtrFactsCacheKey {
+    const llvm::Function *fn = nullptr;
+    const llvm::Value *ptr = nullptr;
+    bool operator==(const PtrFactsCacheKey &o) const noexcept {
+      return fn == o.fn && ptr == o.ptr;
+    }
+  };
+  struct PtrFactsCacheKeyHash {
+    std::size_t operator()(const PtrFactsCacheKey &k) const noexcept {
+      std::size_t h = std::hash<const void *>{}(k.fn);
+      h ^= std::hash<const void *>{}(k.ptr) + 0x9e3779b97f4a7c15ULL +
+           (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+
+  mutable std::unordered_map<AccessCacheKey, ResolvedAccess, AccessCacheKeyHash>
+      resolveAccessCache_;
+  mutable std::unordered_map<const llvm::CallBase *, CallModRefEffect>
+      resolveModRefCache_;
+  mutable std::unordered_map<PtrFactsCacheKey, PointerObjectFacts,
+                             PtrFactsCacheKeyHash>
+      pointerFactsCache_;
+  mutable bool footprintsComputed_ = false;
+  mutable std::unordered_map<const llvm::Function *, FunctionMemoryFootprint>
+      transitiveFootprints_;
+  mutable FunctionMemoryFootprint unknownFootprint_;
+
   mutable std::unordered_map<const llvm::Function *, SparrowEmptyArgState>
       sparrowEmptyArgs_;
   mutable std::unordered_map<const llvm::Function *, SparrowModSummary>
       sparrowModSummaries_;
 
   void precomputeCallGraphCycles();
+  void computeTransitiveFootprintsLocked() const;
   bool isBlockInLoop(const llvm::BasicBlock *bb) const;
   bool isFunctionRecursive(const llvm::Function *F) const;
 
@@ -310,6 +376,15 @@ private:
 
   const std::vector<const llvm::Value *> &
   getFallbackCandidateObjects(const llvm::Function &F) const;
+
+  ResolvedAccess resolveAccessUncached(const llvm::Function &F,
+                                       const llvm::Instruction *ctxInst,
+                                       const llvm::Value *ptr,
+                                       uint64_t accessBytes,
+                                       const llvm::Type *accessType) const;
+  CallModRefEffect resolveModRefUncached(const llvm::CallBase &CB) const;
+  PointerObjectFacts getPointerObjectFactsUncached(const llvm::Function &F,
+                                                   const llvm::Value *ptr) const;
 
   std::optional<ConstantScalarInit>
   extractConstantAt(const llvm::GlobalVariable *GV, int64_t byteOffset,

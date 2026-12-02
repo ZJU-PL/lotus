@@ -686,11 +686,33 @@ NativeCheckContext prepareNativeCheckContext(
         propOpts->analyzeRecursiveFunctions;
   }
 
+  const bool largeInterprocModule = interprocedural && targetFuncs.size() > 16;
+  if (largeInterprocModule &&
+      ctx.callOpts.maxCacheEntriesPerCallee >=
+          static_cast<std::size_t>(std::numeric_limits<unsigned>::max())) {
+    // Prevent exponential O(b^depth) callee re-evaluation across deep call
+    // graphs while preserving common caller invariants via input widening.
+    ctx.callOpts.maxCacheEntriesPerCallee =
+        (ctx.callOpts.callStringDepth == 0) ? 4 : 6;
+    ctx.callOpts.maxWidenedSummarySteps = 2;
+    ctx.callOpts.exemptSmallWrappers = true;
+  }
+
   LoopFixpointOptions companionLoopOpts = ctx.loopOpts;
   companionLoopOpts.widenDelay = 0;
   companionLoopOpts.enableNarrowing = false;
   companionLoopOpts.usePerLoopThresholds = false;
   companionLoopOpts.thresholds.clear();
+
+  CallSummarizerOptions companionCallOpts = ctx.callOpts;
+  companionCallOpts.callStringDepth = 0;
+  companionCallOpts.widenDelay = 0;
+  if (largeInterprocModule &&
+      companionCallOpts.maxCacheEntriesPerCallee > 2) {
+    companionCallOpts.maxCacheEntriesPerCallee = 2;
+    companionCallOpts.maxWidenedSummarySteps = 2;
+    companionCallOpts.exemptSmallWrappers = true;
+  }
 
   if (!interprocedural) {
     const llvm::Function &F = *entryFunctions.front();
@@ -742,14 +764,14 @@ NativeCheckContext prepareNativeCheckContext(
     LifetimeDomain::seedGlobals(lifeInit, M, oracle);
     ctx.impl->lifeComp = runCompanionDomainAnalysis<LifetimeDomain>(
         M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, nullptr,
-        lifeInit, ctx.engine, companionLoopOpts, ctx.callOpts, oracle);
+        lifeInit, ctx.engine, companionLoopOpts, companionCallOpts, oracle);
   }
   if (wantUninitCompanion) {
     UninitializedState uninitInit = UninitializedState::top();
     UninitializedDomain::seedGlobalInitializers(uninitInit, M, oracle);
     ctx.impl->uninitComp = runCompanionDomainAnalysis<UninitializedDomain>(
         M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, nullptr,
-        uninitInit, ctx.engine, companionLoopOpts, ctx.callOpts, oracle);
+        uninitInit, ctx.engine, companionLoopOpts, companionCallOpts, oracle);
   }
   return ctx;
 }
