@@ -1625,4 +1625,59 @@ TEST(SifaMemorySafetyAndRefinement,
   }
 }
 
+TEST(SifaMemorySafetyAndRefinement,
+     DynamicIndexIntoConstantGlobalArrayDoesNotReadElementZero) {
+  const char *ir = R"(
+    @ascii_tbl = private unnamed_addr constant [4 x i8] c"\00\08\00\08", align 1
+
+    define i32 @is_space(i32 %c) {
+    entry:
+      %oob = icmp ugt i32 %c, 3
+      br i1 %oob, label %done, label %lookup
+    lookup:
+      %idx = zext i32 %c to i64
+      %ptr = getelementptr inbounds [4 x i8], [4 x i8]* @ascii_tbl, i64 0, i64 %idx
+      %b = load i8, i8* %ptr, align 1
+      %m = and i8 %b, 8
+      %z = zext i8 %m to i32
+      br label %done
+    done:
+      %res = phi i32 [ %z, %lookup ], [ 0, %entry ]
+      ret i32 %res
+    }
+
+    define i32 @main(i32 %c, i32 %x) {
+    entry:
+      %sp = call i32 @is_space(i32 %c)
+      %nz = icmp ne i32 %sp, 0
+      br i1 %nz, label %then, label %else
+    then:
+      %q = sdiv i32 %x, 2
+      ret i32 %q
+    else:
+      ret i32 0
+    }
+  )";
+
+  llvm::LLVMContext ctx;
+  auto M = parseModule(ctx, ir);
+  ASSERT_NE(M, nullptr);
+  const llvm::Function *mainFn = M->getFunction("main");
+  ASSERT_NE(mainFn, nullptr);
+
+  const PropertyKind props[] = {PropertyKind::DivisionByZero};
+  for (const char *domName : {"Interval", "SplitWrapped", "PackedOctagon"}) {
+    SifaPropertyOptions opts;
+    opts.abstractDomain = domName;
+    opts.interprocedural = true;
+    opts.engine = SifaEngineKind::Wto;
+    PropertyCheckReport rep =
+        analyzeFunctionProperties(*M, *mainFn, props, opts);
+    const auto &dc = rep.byProperty.at(PropertyKind::DivisionByZero);
+    EXPECT_EQ(dc.total(), 1u) << domName;
+    EXPECT_EQ(dc.unreachable, 0u) << domName;
+    EXPECT_EQ(dc.safe, 1u) << domName;
+  }
+}
+
 } // namespace

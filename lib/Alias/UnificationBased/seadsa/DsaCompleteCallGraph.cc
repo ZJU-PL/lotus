@@ -554,6 +554,15 @@ bool CompleteCallGraphAnalysis::runOnModule(Module &M) {
             if (const Function *fn =
                     dyn_cast<Function>(v->stripPointerCastsAndAliases())) {
 
+	      // Guard against LLVM 14 isLegalToPromote asserting i < cb->arg_size()
+	      // when an indirect call passes fewer arguments than a vararg callee's
+	      // fixed parameter count.
+	      const unsigned numArgs = cb->arg_size();
+	      const unsigned numParams = fn->arg_size();
+	      if (numArgs < numParams ||
+	          (!fn->isVarArg() && numArgs != numParams)) {
+	      	continue;
+	      }
 	      // Check that the callbase and the callee are type-compatible
 	      if (!isLegalToPromote(*cb, const_cast<Function*>(fn))) {
 	      	continue;

@@ -1969,9 +1969,13 @@ ResolvedAccess HeapRegionOracle::resolveAccessUncached(const Function &F,
         return out; // Unknown -> conservative
       }
 
+      // For Sea-DSA array nodes (`n->isArray()`), `cell.getOffset()` is folded
+      // modulo the element stride rather than being a whole-object byte offset.
+      // Never treat a folded array-element offset as byte offset 0 of the whole
+      // object (which would misread arr[i] as arr[0] on constant globals).
       const int64_t rawOff = static_cast<int64_t>(cell.getOffset());
       const int64_t effOff =
-          (!n->isOffsetCollapsed() && validExtraOffset &&
+          (!n->isOffsetCollapsed() && !n->isArray() && validExtraOffset &&
            rawOff + extraOffset >= 0 &&
            (extraOffset == 0 ||
             static_cast<uint64_t>(rawOff + extraOffset) < n->size()))
@@ -2054,12 +2058,25 @@ ResolvedAccess HeapRegionOracle::resolveAccessUncached(const Function &F,
       int64_t objOff = effOff;
       bool validSiteOffset = true;
       if (uniqueSite) {
-        auto siteOff = getUniqueSiteOffsetInGraph(G, uniqueSite, n);
-        if (!siteOff.has_value() || effOff < *siteOff) {
-          validSiteOffset = false;
-          objOff = -1;
+        if (n->isArray()) {
+          // Recover exact constant byte offset only when the pointer peels
+          // directly to uniqueSite with a purely constant GEP offset.
+          const RootedPointer directRp = peelPointerRoot(stripped, dl_);
+          if (directRp.base == uniqueSite && directRp.hasConstOffset &&
+              directRp.offset >= 0) {
+            objOff = directRp.offset;
+          } else {
+            validSiteOffset = false;
+            objOff = -1;
+          }
         } else {
-          objOff = effOff - *siteOff;
+          auto siteOff = getUniqueSiteOffsetInGraph(G, uniqueSite, n);
+          if (!siteOff.has_value() || effOff < *siteOff) {
+            validSiteOffset = false;
+            objOff = -1;
+          } else {
+            objOff = effOff - *siteOff;
+          }
         }
       }
 
