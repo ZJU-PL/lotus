@@ -344,6 +344,9 @@ public:
   static PointerAbstractValue
   queryPointer(const PackedOctagonState &state, const llvm::Value *v,
                const HeapRegionOracle *oracle = nullptr);
+  static Interval
+  queryPtrRemainingBytes(const PackedOctagonState &state, const llvm::Value *v,
+                         const HeapRegionOracle *oracle = nullptr);
   /// Query the tightest known upper bound `c` for `v1 - v2 <= c`.
   static std::optional<int64_t>
   queryDiffBound(const PackedOctagonState &state, const llvm::Value *v1,

@@ -778,15 +778,30 @@ template <> struct NativeQueryTraits<PackedOctagonDomain> {
   static Interval
   queryPtrRemainingBytes(const State &s, const llvm::Value *v,
                          const symabs_ai::HeapRegionOracle *oracle) {
-    if (s.isBottom() || s.hasAnyNegativeSelfLoop())
-      return Interval::bottom();
-    const PointerAbstractValue pv =
-        PackedOctagonDomain::queryPointer(s, v, oracle);
-    if (pv.isBottom())
-      return Interval::bottom();
-    if (pv.isDefinitelyNull())
-      return Interval::point(0);
-    return pv.allocBytes.subtract(pv.offset);
+    return PackedOctagonDomain::queryPtrRemainingBytes(s, v, oracle);
+  }
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v) {
+    if (s.isBottom() || s.hasAnyNegativeSelfLoop() || !v)
+      return NonZeroFact::Top;
+    if (v->getType()->isPointerTy()) {
+      const PointerAbstractValue pv =
+          PackedOctagonDomain::queryPointer(s, v, nullptr);
+      if (pv.isBottom())
+        return NonZeroFact::Top;
+      if (pv.isDefinitelyNull())
+        return NonZeroFact::Zero;
+      if (pv.isDefinitelyNonNull())
+        return NonZeroFact::NonZero;
+      return NonZeroFact::Top;
+    }
+    const Interval iv = PackedOctagonDomain::queryInterval(s, v);
+    if (iv.isBottom())
+      return NonZeroFact::Top;
+    if (iv.isPoint() && iv.lo && *iv.lo == 0)
+      return NonZeroFact::Zero;
+    if (!iv.containsZero())
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
   }
 };
 
@@ -5060,10 +5075,26 @@ PropertyCheckReport dispatchNativePropertyChecks(
                                    properties, interprocedural, oracle,
                                    &options);
   }
+  if (domSpec.equals_insensitive("PackedOctagonSplitWrapped")) {
+    PackedOctagonDomain poDom(nullptr, aa, oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    PackedOctagonSplitWrappedDomain dom(poDom, swDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
   if (domSpec.equals_insensitive("OctagonSplitWrappedKnownBits")) {
     OctagonDomain oDom(nullptr, aa, oracle);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
     OctagonSplitWrappedKnownBitsDomain dom(oDom, swkbDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits")) {
+    PackedOctagonDomain poDom(nullptr, aa, oracle);
+    ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
+    PackedOctagonSplitWrappedKnownBitsDomain dom(poDom, swkbDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);
@@ -5139,7 +5170,8 @@ PropertyCheckReport dispatchNativePropertyChecks(
       "SplitWrappedInterval, KnownBits, TNum, SplitWrappedKnownBits, "
       "SplitWrappedCongruence, Congruence, Gauge, GaugeCongruence, "
       "GaugeSplitWrapped, IntervalCongruence, WrappedCongruence, "
-      "OctagonCongruence, OctagonSplitWrapped, OctagonSplitWrappedKnownBits, "
+      "OctagonCongruence, OctagonSplitWrapped, PackedOctagonSplitWrapped, "
+      "OctagonSplitWrappedKnownBits, PackedOctagonSplitWrappedKnownBits, "
       "Sign, SignExplicitValue, TermSplitWrapped, PartitionedInterval, "
       "PartitionedSplitWrapped, MemoryPackedOctagon, Uninitialized, Lifetime, "
       "Eq, ExplicitValue.");

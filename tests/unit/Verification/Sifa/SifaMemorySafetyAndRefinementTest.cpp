@@ -1236,4 +1236,131 @@ TEST(SifaMemorySafetyAndRefinement,
   }
 }
 
+//===----------------------------------------------------------------------===//
+// Test 9: PackedOctagon union/widening unary preservation, pointer delegation,
+//         and PackedOctagonSplitWrapped / PackedOctagonSplitWrappedKnownBits
+//===----------------------------------------------------------------------===//
+
+TEST(SifaMemorySafetyAndRefinement,
+     PackedOctagonWideningPointerDelegationAndSplitWrappedProduct) {
+  static constexpr const char *kIR = R"IR(
+    declare void @__assert_fail()
+
+    define i32 @loop_with_pack_and_guarded_div(i32 %n, i32* %p) {
+    entry:
+      %n_ok = icmp sge i32 %n, 15
+      br i1 %n_ok, label %check_p, label %early
+    early:
+      ret i32 0
+    check_p:
+      %p_ok = icmp ne i32* %p, null
+      br i1 %p_ok, label %loop.hdr, label %early
+    loop.hdr:
+      %i = phi i32 [ 0, %check_p ], [ %i.next, %loop.body ]
+      %cond = icmp slt i32 %i, %n
+      br i1 %cond, label %loop.body, label %after
+    loop.body:
+      %val = load i32, i32* %p, align 4
+      %sum = add i32 %val, %i
+      %i.next = add nsw i32 %i, 1
+      br label %loop.hdr
+    after:
+      %q = srem i32 100, %n
+      %after_v = load i32, i32* %p, align 4
+      %mask = and i32 %after_v, 7
+      %sh = shl i32 1, %mask
+      %res = add i32 %q, %sh
+      ret i32 %res
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, kIR, "PackedOctagonSplitWrapped");
+  ASSERT_NE(M, nullptr);
+  Function *F = getFunctionChecked(*M, "loop_with_pack_and_guarded_div");
+
+  // 1. Direct unit test of PackedOctagonState::join & widen when pack
+  //    structure differs while a unary variable changes (regression for
+  //    stale unary overwrite in packedUnionOp).
+  {
+    const Value *argN = F->getArg(0);
+    const Value *iPhi = findInstByName(*F, "i");
+    const Value *sumInst = findInstByName(*F, "sum");
+    const Value *valInst = findInstByName(*F, "val");
+    ASSERT_NE(iPhi, nullptr);
+    ASSERT_NE(sumInst, nullptr);
+    ASSERT_NE(valInst, nullptr);
+
+    PackedOctagonState a(false);
+    PackedOctagonDomain::refineInterval(a, iPhi, Interval::point(0));
+    PackedOctagonDomain::refineInterval(a, argN, Interval{15, std::nullopt, false});
+
+    // `b` introduces a relational pack between `val` and `sum` (so packsRoot
+    // differs from `a`) AND updates unary `i` from 0 to 1.
+    PackedOctagonState b(false);
+    PackedOctagonDomain::refineInterval(b, iPhi, Interval::point(1));
+    PackedOctagonDomain::refineInterval(b, argN, Interval{15, std::nullopt, false});
+    LinearExpression diffExpr;
+    diffExpr.terms[sumInst] = 1;
+    diffExpr.terms[valInst] = -1;
+    PackedOctagonDomain::addConstraints(
+        b, {LinearConstraint{diffExpr, LinearRelation::Equal}});
+    ASSERT_NE(a.packs().packCount(), b.packs().packCount());
+
+    PackedOctagonState joined = a.join(b);
+    const Interval iJoined = PackedOctagonDomain::queryInterval(joined, iPhi);
+    EXPECT_EQ(iJoined, (Interval{0, 1, false}));
+    EXPECT_EQ(PackedOctagonDomain::queryInterval(joined, argN),
+              (Interval{15, std::nullopt, false}));
+
+    PackedOctagonState widened = a.widen(b);
+    const Interval iWidened = PackedOctagonDomain::queryInterval(widened, iPhi);
+    EXPECT_TRUE(iWidened.lo.has_value() && *iWidened.lo == 0);
+    EXPECT_FALSE(iWidened.hi.has_value());
+    EXPECT_TRUE(b.isContainedIn(widened));
+  }
+
+  // 2. Pointer-interval null/non-null delegation in PackedOctagonDomain.
+  {
+    const Value *argP = F->getArg(1);
+    PackedOctagonState st(false);
+    PackedOctagonDomain::refineInterval(st, argP, Interval{1, std::nullopt, false});
+    PointerAbstractValue pv = PackedOctagonDomain::queryPointer(st, argP, nullptr);
+    EXPECT_TRUE(pv.isDefinitelyNonNull());
+
+    PackedOctagonState stNull(false);
+    PackedOctagonDomain::refineInterval(stNull, argP, Interval::point(0));
+    PointerAbstractValue pvNull =
+        PackedOctagonDomain::queryPointer(stNull, argP, nullptr);
+    EXPECT_TRUE(pvNull.isDefinitelyNull());
+    EXPECT_EQ(PackedOctagonDomain::queryPtrRemainingBytes(stNull, argP, nullptr),
+              Interval::point(0));
+  }
+
+  // 3. End-to-end PropertyChecker verification across PackedOctagon,
+  //    PackedOctagonSplitWrapped, and PackedOctagonSplitWrappedKnownBits.
+  const PropertyKind props[] = {PropertyKind::DivisionByZero,
+                                PropertyKind::NullDereference,
+                                PropertyKind::ShiftOutOfBounds};
+  for (const char *domName : {"PackedOctagon", "PackedOctagonSplitWrapped",
+                              "PackedOctagonSplitWrappedKnownBits"}) {
+    SifaPropertyOptions opts;
+    opts.abstractDomain = domName;
+    opts.enableBackwardRefinement = false;
+    PropertyCheckReport rep = analyzeFunctionProperties(*M, *F, props, opts);
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::DivisionByZero).safe, 1u)
+        << domName;
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::DivisionByZero).warning, 0u)
+        << domName;
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::NullDereference).safe, 2u)
+        << domName;
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::NullDereference).warning, 0u)
+        << domName;
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::ShiftOutOfBounds).safe, 1u)
+        << domName;
+    EXPECT_EQ(rep.byProperty.at(PropertyKind::ShiftOutOfBounds).warning, 0u)
+        << domName;
+  }
+}
+
 } // namespace

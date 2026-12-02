@@ -84,7 +84,10 @@ static cl::opt<std::string>
                        "Congruence, Gauge, GaugeCongruence, GaugeSplitWrapped, "
                        "IntervalCongruence, WrappedCongruence, "
                        "OctagonCongruence, OctagonSplitWrapped, "
-                       "OctagonSplitWrappedKnownBits, Sign, SignExplicitValue, "
+                       "PackedOctagonSplitWrapped, "
+                       "OctagonSplitWrappedKnownBits, "
+                       "PackedOctagonSplitWrappedKnownBits, "
+                       "Sign, SignExplicitValue, "
                        "TermSplitWrapped, PartitionedInterval, "
                        "PartitionedSplitWrapped, MemoryPackedOctagon, "
                        "Uninitialized, Lifetime, Eq, ExplicitValue, both; "
@@ -567,7 +570,9 @@ int main(int argc, char **argv) {
            << "  WrappedCongruence\n"
            << "  OctagonCongruence\n"
            << "  OctagonSplitWrapped\n"
+           << "  PackedOctagonSplitWrapped\n"
            << "  OctagonSplitWrappedKnownBits\n"
+           << "  PackedOctagonSplitWrappedKnownBits\n"
            << "  Sign\n"
            << "  SignExplicitValue\n"
            << "  TermSplitWrapped\n"
@@ -811,7 +816,9 @@ int main(int argc, char **argv) {
             domSpec.equals_insensitive("WrappedCongruence") ||
             domSpec.equals_insensitive("OctagonCongruence") ||
             domSpec.equals_insensitive("OctagonSplitWrapped") ||
+            domSpec.equals_insensitive("PackedOctagonSplitWrapped") ||
             domSpec.equals_insensitive("OctagonSplitWrappedKnownBits") ||
+            domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits") ||
             domSpec.equals_insensitive("Sign") ||
             domSpec.equals_insensitive("SignExplicitValue") ||
             domSpec.equals_insensitive("TermSplitWrapped") ||
@@ -1203,9 +1210,15 @@ int main(int argc, char **argv) {
       const bool isOctagonSW =
           !isPureReachability &&
           domSpec.equals_insensitive("OctagonSplitWrapped");
+      const bool isPackedOctagonSW =
+          !isPureReachability &&
+          domSpec.equals_insensitive("PackedOctagonSplitWrapped");
       const bool isOctagonSWKB =
           !isPureReachability &&
           domSpec.equals_insensitive("OctagonSplitWrappedKnownBits");
+      const bool isPackedOctagonSWKB =
+          !isPureReachability &&
+          domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits");
       const bool isSign =
           !isPureReachability && domSpec.equals_insensitive("Sign");
       const bool isSignExplicit =
@@ -1238,7 +1251,8 @@ int main(int argc, char **argv) {
           !isSplitWrappedKB && !isSplitWrappedCong && !isCongruence &&
           !isGauge && !isGaugeCong && !isGaugeSW && !isIntervalCong &&
           !isWrappedCong && !isOctagonCong && !isOctagonSW &&
-          !isOctagonSWKB && !isSign && !isSignExplicit && !isTermSW &&
+          !isPackedOctagonSW && !isOctagonSWKB && !isPackedOctagonSWKB &&
+          !isSign && !isSignExplicit && !isTermSW &&
           !isPartitionedInterval && !isPartitionedSW &&
           !isMemoryPackedOctagon && !isUninitialized && !isLifetime && !isEq &&
           !isExplicit && !isBoth) {
@@ -1398,6 +1412,18 @@ int main(int argc, char **argv) {
                            "octagon+split-wrapped");
             });
       }
+      if (isPackedOctagonSW) {
+        PackedOctagonDomain poDom(nullptr, aa.get(), oracle.get());
+        SplitWrappedIntervalDomain swDom(nullptr, aa.get(), oracle.get());
+        PackedOctagonSplitWrappedDomain dom(poDom, swDom);
+        using S = PackedOctagonSplitWrappedDomain::State;
+        runNewNativeDomain(
+            dom, dom.top(), "packed-octagon+split-wrapped",
+            [&](const std::string &lbl, const S &st) {
+              reportNative(lbl, dom.isBottom(st), st.first,
+                           "packed-octagon+split-wrapped");
+            });
+      }
       if (isOctagonSWKB) {
         OctagonDomain oDom(nullptr, aa.get(), oracle.get());
         ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa.get(),
@@ -1409,6 +1435,19 @@ int main(int argc, char **argv) {
             [&](const std::string &lbl, const S &st) {
               reportNative(lbl, dom.isBottom(st), st.first,
                            "octagon+split-wrapped+known-bits");
+            });
+      }
+      if (isPackedOctagonSWKB) {
+        PackedOctagonDomain poDom(nullptr, aa.get(), oracle.get());
+        ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa.get(),
+                                                   oracle.get());
+        PackedOctagonSplitWrappedKnownBitsDomain dom(poDom, swkbDom);
+        using S = PackedOctagonSplitWrappedKnownBitsDomain::State;
+        runNewNativeDomain(
+            dom, dom.top(), "packed-octagon+split-wrapped+known-bits",
+            [&](const std::string &lbl, const S &st) {
+              reportNative(lbl, dom.isBottom(st), st.first,
+                           "packed-octagon+split-wrapped+known-bits");
             });
       }
       if (isGaugeSW) {

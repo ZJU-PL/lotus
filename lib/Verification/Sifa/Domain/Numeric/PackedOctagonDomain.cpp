@@ -862,6 +862,7 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
     for (std::size_t j = 0; j < nB; ++j)
       comps[findRoot(nA + j)].ib.push_back(j);
 
+    std::vector<std::pair<const llvm::Value *, Interval>> allDemoted;
     for (const auto &kv : comps) {
       const Comp &c = kv.second;
       if (c.ia.empty() || c.ib.empty())
@@ -896,7 +897,7 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
       for (auto &rp : relPacks)
         out.packs().createPack(std::move(rp.first), std::move(rp.second));
       for (auto &du : demoted)
-        out.packs().setUnary(du.first, du.second);
+        allDemoted.push_back(std::move(du));
     }
 
     // 2) Unary map intersection (O(1) short-circuit on shared subtrees) +
@@ -908,11 +909,12 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
           return r.isTop() ? std::nullopt : std::optional<Interval>(r);
         });
 
-    // Preserve any demoted singletons created above.
-    out.packs().forEachUnary([&](const llvm::Value *v, const Interval &iv) {
-      if (!out.packs().containsPackedVar(v) && !iv.isTop())
-        nextUnary = nextUnary.set(v, iv);
-    });
+    // Preserve ONLY demoted singletons created from combined packs above
+    // (never copy stale unjoined/unwidened unary entries from `a`).
+    for (const auto &du : allDemoted) {
+      if (!out.packs().containsPackedVar(du.first) && !du.second.isTop())
+        nextUnary = nextUnary.set(du.first, du.second);
+    }
 
     // Cross-boundary: variable in diffA pack and b.unaryMap.
     for (auto idA : diffA) {
@@ -1096,6 +1098,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
   };
 
   PackedOctagonState out;
+  std::vector<std::pair<const llvm::Value *, Interval>> allDemoted;
 
   // 1) Packs with O(1) pointer-equality short-circuiting.
   if (a.packs().samePacksRoot(b.packs())) {
@@ -1187,7 +1190,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
           for (auto &rp : relPacks)
             out.packs().createPack(std::move(rp.first), std::move(rp.second));
           for (auto &du : demoted)
-            out.packs().setUnary(du.first, du.second);
+            allDemoted.push_back(std::move(du));
         }
         continue;
       }
@@ -1219,7 +1222,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
           for (auto &rp : relPacks)
             out.packs().createPack(std::move(rp.first), std::move(rp.second));
           for (auto &du : demoted)
-            out.packs().setUnary(du.first, du.second);
+            allDemoted.push_back(std::move(du));
         }
         continue;
       }
@@ -1262,7 +1265,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
       for (auto &rp : relPacks)
         out.packs().createPack(std::move(rp.first), std::move(rp.second));
       for (auto &du : demoted)
-        out.packs().setUnary(du.first, du.second);
+        allDemoted.push_back(std::move(du));
     }
   }
 
@@ -1287,19 +1290,19 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
         if (nextUnary.contains(v))
           nextUnary = nextUnary.erase(v);
       });
-  out.packs().forEachUnary([&](const llvm::Value *v, const Interval &iv) {
-    if (!out.packs().containsPackedVar(v) && !iv.isTop()) {
-      if (const Interval *existing = nextUnary.find(v)) {
-        Interval m = combineIv(*existing, iv);
+  for (const auto &du : allDemoted) {
+    if (!out.packs().containsPackedVar(du.first) && !du.second.isTop()) {
+      if (const Interval *existing = nextUnary.find(du.first)) {
+        Interval m = combineIv(*existing, du.second);
         if (m.isBottom())
           hitBottom = true;
         else if (!m.isTop())
-          nextUnary = nextUnary.set(v, m);
+          nextUnary = nextUnary.set(du.first, m);
       } else {
-        nextUnary = nextUnary.set(v, iv);
+        nextUnary = nextUnary.set(du.first, du.second);
       }
     }
-  });
+  }
   if (hitBottom)
     return PackedOctagonState(true);
   out.packs().unaryMap() = std::move(nextUnary);
@@ -5160,10 +5163,36 @@ PackedOctagonDomain::queryPointer(const PackedOctagonState &state,
     M = GV->getParent();
   }
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
-  return resolvePointerGeneric(
+  PointerAbstractValue pv = resolvePointerGeneric(
       v, oracle, dl, F,
       [&](const llvm::Value *k) { return state.getPointer(k); },
       [&](const llvm::Value *x) { return queryInterval(state, x); });
+  if (pv.isBottom() || !v || !v->getType()->isPointerTy())
+    return pv;
+  const Interval ptrIv = queryStateVarInterval(state, v);
+  if (ptrIv.isBottom())
+    return PointerAbstractValue::bottom();
+  if (ptrIv.isPoint() && ptrIv.lo && *ptrIv.lo == 0) {
+    if (pv.isDefinitelyNonNull())
+      return PointerAbstractValue::bottom();
+    return PointerAbstractValue::nullPtr();
+  }
+  if (!ptrIv.containsZero())
+    pv.mayBeNull = false;
+  return pv;
+}
+
+Interval PackedOctagonDomain::queryPtrRemainingBytes(
+    const PackedOctagonState &state, const llvm::Value *v,
+    const HeapRegionOracle *oracle) {
+  if (state.isBottom() || state.hasAnyNegativeSelfLoop())
+    return Interval::bottom();
+  const PointerAbstractValue pv = queryPointer(state, v, oracle);
+  if (pv.isBottom())
+    return Interval::bottom();
+  if (pv.isDefinitelyNull())
+    return Interval::point(0);
+  return pv.allocBytes.subtract(pv.offset);
 }
 
 std::optional<int64_t>
