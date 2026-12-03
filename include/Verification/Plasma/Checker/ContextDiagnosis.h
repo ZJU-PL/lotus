@@ -12,12 +12,12 @@
 
 #pragma once
 
-#include "Verification/Plasma/Cfg/Transition.h"
-#include "Verification/Plasma/Fluid/NeverFluid.h"
-#include "Verification/Plasma/Interpreter/NoOpEnterCallRegistrar.h"
-#include "Verification/Plasma/Interpreter/WtoInterpreter.h"
-#include "Verification/Plasma/Statistics/PlasmaStats.h"
-#include "Verification/Plasma/Storage/MapBasedStorage.h"
+#include "Verification/Plasma/Support/Transition.h"
+#include "Verification/Plasma/Engine/Fluid.h"
+#include "Verification/Plasma/Engine/EnterCallRegistrar.h"
+#include "Verification/Plasma/Engine/WtoInterpreter.h"
+#include "Verification/Plasma/Support/PlasmaStats.h"
+#include "Verification/Plasma/Engine/LoiStorage.h"
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/DebugInfoMetadata.h"

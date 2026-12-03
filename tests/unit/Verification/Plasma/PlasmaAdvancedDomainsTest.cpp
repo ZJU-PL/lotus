@@ -25,7 +25,7 @@
 #include "llvm/Support/KnownBits.h"
 
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
 #include "Verification/Plasma/Domain/Core/PartitioningDomain.h"
 #include "Verification/Plasma/Domain/Core/ReducedProductDomain.h"
@@ -44,11 +44,11 @@
 #include "Verification/Plasma/Domain/Symbolic/EqDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
-#include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/SignDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/TermNumericDomain.h"
-#include "Verification/Plasma/PropertyChecker.h"
+#include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
 #include "Verification/Plasma/Plasma.h"
+#include "Verification/Plasma/PropertyChecker.h"
 #include "gtest/gtest.h"
 
 #include <cstdint>

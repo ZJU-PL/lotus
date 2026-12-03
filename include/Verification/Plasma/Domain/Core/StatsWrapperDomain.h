@@ -7,7 +7,7 @@
 #pragma once
 
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
-#include "Verification/Plasma/Statistics/PlasmaStats.h"
+#include "Verification/Plasma/Support/PlasmaStats.h"
 
 namespace lotus {
 namespace plasma {
@@ -139,6 +139,58 @@ public:
                    const State &calleeSummary) const override {
     return inner_.postReturn(callerState, calleeSummary);
   }
+
+  bool supportsForget() const override { return inner_.supportsForget(); }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    return inner_.supportsForget() ? inner_.forgetVars(std::move(s), vars) : s;
+  }
+  bool supportsProject() const override { return inner_.supportsProject(); }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    return inner_.supportsProject() ? inner_.projectVars(std::move(s), keep) : s;
+  }
+  bool supportsRename() const override { return inner_.supportsRename(); }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    return inner_.supportsRename() ? inner_.renameVars(std::move(s), names) : s;
+  }
+  bool supportsExpand() const override { return inner_.supportsExpand(); }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    return inner_.supportsExpand()
+               ? inner_.expandVar(std::move(s), var, newVar)
+               : s;
+  }
+  bool supportsMinimize() const override { return inner_.supportsMinimize(); }
+  State minimizeState(State s) const override {
+    return inner_.supportsMinimize() ? inner_.minimizeState(std::move(s)) : s;
+  }
+
+  State forget(State s, const llvm::Value *v) const {
+    return inner_.supportsForget()
+               ? inner_.forgetVars(std::move(s),
+                                   std::vector<const llvm::Value *>{v})
+               : s;
+  }
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    return forgetVars(std::move(s), vars);
+  }
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    return projectVars(std::move(s), keep);
+  }
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    return renameVars(std::move(s), names);
+  }
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    return expandVar(std::move(s), var, newVar);
+  }
+  State minimize(State s) const { return minimizeState(std::move(s)); }
 
 private:
   PlasmaStats &stats_;

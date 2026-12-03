@@ -1,6 +1,6 @@
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 #include "llvm/IR/Instructions.h"
 #include "gtest/gtest.h"
 

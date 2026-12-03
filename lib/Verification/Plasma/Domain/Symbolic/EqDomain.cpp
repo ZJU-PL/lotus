@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Symbolic/EqDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
 
@@ -1087,10 +1088,94 @@ EqState EqDomain::forget(EqState s, const llvm::Value *v) const {
   return s;
 }
 
+EqState EqDomain::forget(EqState s,
+                         const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom() || vars.empty())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (v && !llvm::isa<llvm::Constant>(v))
+      s.isolate(v);
+  }
+  return s;
+}
+
 EqState EqDomain::rename(
       EqState s,
       const std::map<const llvm::Value *, const llvm::Value *> &renaming) const {
   s.rename(renaming);
+  return s;
+}
+
+EqState EqDomain::expand(EqState s, const llvm::Value *var,
+                         const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s.isolate(newVar);
+
+  const llvm::Value *varRoot = s.find(var);
+  if (const auto *ci = s.knownInteger(var)) {
+    if (ci->getType() == newVar->getType())
+      s.unite(newVar, ci);
+  } else if (llvm::isa<llvm::ConstantPointerNull>(varRoot)) {
+    if (varRoot->getType() == newVar->getType())
+      s.unite(newVar, varRoot);
+  }
+
+  if (!s.isBottom() && !s.disequalities().empty()) {
+    std::vector<const llvm::Value *> nePartners;
+    for (const auto &dq : s.disequalities()) {
+      const llvm::Value *r1 = s.find(dq.first);
+      const llvm::Value *r2 = s.find(dq.second);
+      if (r1 == varRoot && r2 && r2 != varRoot)
+        nePartners.push_back(r2);
+      else if (r2 == varRoot && r1 && r1 != varRoot)
+        nePartners.push_back(r1);
+    }
+    for (const llvm::Value *partner : nePartners)
+      s.addDisequality(newVar, partner);
+  }
+  return s;
+}
+
+EqState EqDomain::minimize(EqState s) const {
+  if (s.isBottom())
+    return s;
+  std::map<const llvm::Value *, unsigned> rootCount;
+  for (const llvm::Value *v : s.keys()) {
+    if (v)
+      ++rootCount[s.find(v)];
+  }
+  std::set<const llvm::Value *> active;
+  for (const llvm::Value *v : s.keys()) {
+    if (!v)
+      continue;
+    if (llvm::isa<llvm::Constant>(v) || rootCount[s.find(v)] > 1)
+      active.insert(v);
+  }
+  for (const auto &kv : s.memory()) {
+    if (kv.second)
+      active.insert(kv.second);
+  }
+  for (const auto &kv : s.regionMemory()) {
+    if (kv.second)
+      active.insert(kv.second);
+  }
+  for (const auto &dq : s.disequalities()) {
+    if (dq.first)
+      active.insert(dq.first);
+    if (dq.second)
+      active.insert(dq.second);
+  }
+  for (const auto &kv : s.terms()) {
+    if (kv.second)
+      active.insert(kv.second);
+    for (const llvm::Value *arg : kv.first.args) {
+      if (arg)
+        active.insert(arg);
+    }
+  }
+  s.project(active);
   return s;
 }
 

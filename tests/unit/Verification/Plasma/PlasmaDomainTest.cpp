@@ -1,6 +1,8 @@
 #include "llvm/IR/Instructions.h"
 
 #include "TestUtils/LLVMHelpers.h"
+#include "Verification/Plasma/Domain/Core/CompoundDomain.h"
+#include "Verification/Plasma/Domain/Core/MemoryValueDomain.h"
 #include "Verification/Plasma/Domain/Core/PartitioningDomain.h"
 #include "Verification/Plasma/Domain/Core/ProductDomain.h"
 #include "Verification/Plasma/Domain/Core/ReducedProductDomain.h"
@@ -21,6 +23,7 @@
 #include "Verification/Plasma/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/SignDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/TermNumericDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
 #include "gtest/gtest.h"
 
@@ -1027,6 +1030,178 @@ TEST(PlasmaDomain, NonRelationalAndSymbolicVariableTransforms) {
     EXPECT_TRUE(rnc.queryInterval(rncs, a).isTop());
     rncs = rnc.minimize(rncs);
     EXPECT_EQ(rnc.queryInterval(rncs, b), (Interval{2, 6, false}));
+  }
+}
+
+TEST(PlasmaDomain, RemainingDomainAndCombinatorTransformParity) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"IR(
+    define void @f(i32 %a, i32 %b, i32 %c, i8* %p, i8* %q) {
+    entry:
+      %cmp = icmp eq i32 %a, %b
+      ret void
+    }
+  )IR",
+                              "RemainingTransforms");
+  Function *F = M->getFunction("f");
+  Value *a = F->getArg(0), *b = F->getArg(1), *c = F->getArg(2),
+        *p = F->getArg(3), *q = F->getArg(4);
+  ConstantInt *c5 = ConstantInt::get(Type::getInt32Ty(ctx), 5);
+
+  // 1. EqDomain: batch forget, expand (constant + disequality without equating
+  //    non-constant peers), minimize.
+  {
+    EqDomain eqDom;
+    EqState s;
+    s.unite(a, c5);
+    s.unite(b, c);
+    s.addDisequality(a, b);
+    s = eqDom.expand(s, a, c);
+    // a == 5 => c == 5 and c != b, whereas non-constant expand doesn't unify.
+    EXPECT_EQ(EqDomain::queryConstant(s, c), std::optional<int64_t>(5));
+    EXPECT_TRUE(s.areDefinitelyNotEqual(c, b));
+
+    EqState s2;
+    s2.unite(a, b);
+    s2.addDisequality(a, c);
+    s2 = eqDom.expand(s2, a, c);
+    EXPECT_FALSE(s2.isBottom());
+    EXPECT_NE(s2.find(a), s2.find(c));
+
+    EqState minS;
+    minS.ensure(a);
+    minS.unite(b, c5);
+    minS = eqDom.minimize(minS);
+    EXPECT_EQ(EqDomain::queryConstant(minS, b), std::optional<int64_t>(5));
+    minS = eqDom.forget(minS, std::vector<const Value *>{a, b});
+    EXPECT_EQ(EqDomain::queryConstant(minS, b), std::nullopt);
+  }
+
+  // 2. TermNumericDomain<IntervalDomain>: transforms + polymorphic dispatch.
+  {
+    EqDomain eqDom;
+    IntervalDomain ivDom;
+    TermNumericDomain<IntervalDomain> termDom(eqDom, ivDom);
+    auto st = termDom.top();
+    st.first.unite(a, b);
+    st.second.set(a, {3, 7, false});
+    st = termDom.reduce(std::move(st));
+    EXPECT_EQ(IntervalDomain::queryInterval(st.second, b),
+              (Interval{3, 7, false}));
+
+    st = termDom.expand(st, a, c);
+    EXPECT_EQ(IntervalDomain::queryInterval(st.second, c),
+              (Interval{3, 7, false}));
+    st = termDom.project(st, {c});
+    EXPECT_TRUE(IntervalDomain::queryInterval(st.second, a).isTop());
+    st = termDom.rename(st, {{c, a}});
+    EXPECT_EQ(IntervalDomain::queryInterval(st.second, a),
+              (Interval{3, 7, false}));
+    st = termDom.minimize(st);
+    EXPECT_EQ(IntervalDomain::queryInterval(st.second, a),
+              (Interval{3, 7, false}));
+
+    const AbstractDomain<Transition, TermNumericDomain<IntervalDomain>::State>
+        &poly = termDom;
+    EXPECT_TRUE(poly.supportsForget());
+    EXPECT_TRUE(poly.supportsProject());
+    EXPECT_TRUE(poly.supportsRename());
+    EXPECT_TRUE(poly.supportsExpand());
+    EXPECT_TRUE(poly.supportsMinimize());
+    auto forgotten = poly.forgetVars(st, {a});
+    EXPECT_TRUE(IntervalDomain::queryInterval(forgotten.second, a).isTop());
+  }
+
+  // 3. GaugeDomain scalar transforms + sound expand.
+  {
+    GaugeDomain gd;
+    GaugeState gs;
+    const uintptr_t kCid = 77;
+    GaugeDomain::counterInit(gs, kCid, 0);
+    GaugeDomain::counterMark(gs, kCid);
+    gs.setCounterBound(kCid, {0, 10, false});
+    GaugeValue ga;
+    ga.lb.finite = true;
+    ga.lb.isLower = true;
+    ga.lb.coeffs[kCid] = 1;
+    ga.ub.finite = true;
+    ga.ub.isLower = false;
+    ga.ub.coeffs[kCid] = 1;
+    gs.set(a, ga);
+    gs.setPointer(p, PointerAbstractValue::singleton(3, {0, 4, false},
+                                                     Interval::point(8), false));
+
+    gs = gd.expand(gs, a, b);
+    EXPECT_EQ(GaugeDomain::queryInterval(gs, b), (Interval{0, 10, false}));
+    // Expanded b must NOT be falsely tied to counter kCid (a - b == 1 feasible).
+    LinearConstraint diffOne;
+    diffOne.expression.terms[a] = 1;
+    diffOne.expression.terms[b] = -1;
+    diffOne.expression.constant = -1;
+    diffOne.relation = LinearRelation::Equal;
+    GaugeState testSat = gs;
+    GaugeDomain::addConstraints(testSat, {diffOne});
+    EXPECT_FALSE(gd.isBottom(testSat));
+
+    gs = gd.rename(gs, {{a, c}, {p, q}});
+    EXPECT_EQ(GaugeDomain::queryInterval(gs, c), (Interval{0, 10, false}));
+    EXPECT_EQ(GaugeDomain::queryPointer(gs, q).offset, (Interval{0, 4, false}));
+    gs = gd.project(gs, {c, q});
+    EXPECT_TRUE(GaugeDomain::queryInterval(gs, b).isTop());
+    gs = gd.minimize(gs);
+    EXPECT_EQ(GaugeDomain::queryInterval(gs, c), (Interval{0, 10, false}));
+    gs = gd.forget(gs, c);
+    EXPECT_TRUE(GaugeDomain::queryInterval(gs, c).isTop());
+  }
+
+  // 4. StatsWrapperDomain, CompoundDomain, and MemoryValueDomain forwarding.
+  {
+    IntervalDomain ivDom;
+    PlasmaStats stats;
+    StatsWrapperDomain<Transition, IntervalState> wrapped(stats, ivDom);
+    auto ws = wrapped.top();
+    ws.set(a, {1, 9, false});
+    ws = wrapped.expand(ws, a, b);
+    EXPECT_EQ(IntervalDomain::queryInterval(ws, b), (Interval{1, 9, false}));
+    ws = wrapped.project(ws, {b});
+    EXPECT_TRUE(IntervalDomain::queryInterval(ws, a).isTop());
+    ws = wrapped.rename(ws, {{b, c}});
+    EXPECT_EQ(IntervalDomain::queryInterval(ws, c), (Interval{1, 9, false}));
+    ws = wrapped.minimize(ws);
+    EXPECT_EQ(IntervalDomain::queryInterval(ws, c), (Interval{1, 9, false}));
+
+    NonZeroDomain nzd;
+    CompoundDomain<Transition, IntervalState, NonZeroState> comp(ivDom, nzd);
+    CompoundDomain<Transition, IntervalState, NonZeroState>::State cs{
+        ivDom.top(), nzd.top()};
+    cs.first.set(a, {2, 4, false});
+    cs.second.set(a, NonZeroFact::NonZero);
+    cs = comp.expand(cs, a, b);
+    EXPECT_EQ(cs.second.get(b), NonZeroFact::NonZero);
+    cs = comp.project(cs, {b});
+    EXPECT_TRUE(IntervalDomain::queryInterval(cs.first, a).isTop());
+    cs = comp.forget(cs, b);
+    EXPECT_TRUE(comp.isTop(cs));
+
+    MemoryValueDomain<IntervalDomain> memDom(ivDom);
+    auto ms = memDom.top();
+    ms.base.set(a, {5, 10, false});
+    ms.setPointer(p, PointerAbstractValue::singleton(1));
+    // Synthetic cell token must survive project({b})!
+    const RegionKey rk{1, 0, 4, false};
+    const Value *cell = ms.cellPool->getOrCreate(rk, Type::getInt32Ty(ctx));
+    ASSERT_NE(cell, nullptr);
+    ms.activeCells.emplace(MemoryCellKey{rk, Type::getInt32Ty(ctx)}, cell);
+    ms.base.set(cell, Interval::point(42));
+    ms = memDom.expand(ms, a, b);
+    EXPECT_EQ(IntervalDomain::queryInterval(ms.base, b),
+              (Interval{5, 10, false}));
+    ms = memDom.project(ms, {b});
+    EXPECT_TRUE(IntervalDomain::queryInterval(ms.base, a).isTop());
+    EXPECT_FALSE(ms.getPointer(p).has_value());
+    EXPECT_EQ(IntervalDomain::queryInterval(ms.base, cell),
+              Interval::point(42));
+    EXPECT_TRUE(memDom.supportsBackwardPost());
   }
 }
 } // namespace

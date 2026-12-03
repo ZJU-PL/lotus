@@ -5,9 +5,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 
-#include "Verification/Plasma/Log/PlasmaLogger.h"
-#include "Verification/SymAbsAI/Domains/Combinators.h"
-#include "Verification/SymAbsAI/Domains/Product.h"
+#include "Verification/Plasma/Support/PlasmaLogger.h"
 #include "Verification/SymAbsAI/Core/Foundation/FloatingPointModel.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Foundation/InstructionSemantics.h"
@@ -15,6 +13,8 @@
 #include "Verification/SymAbsAI/Core/Foundation/ValueMapping.h"
 #include "Verification/SymAbsAI/Core/Integration/FunctionContext.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
+#include "Verification/SymAbsAI/Domains/Combinators.h"
+#include "Verification/SymAbsAI/Domains/Product.h"
 #include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
 
 #include <stdexcept>

@@ -11,8 +11,12 @@
 #include "Verification/Plasma/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/ZoneMatrix.h"
+#include "Verification/Plasma/Engine/Fluid.h"
+#include "Verification/Plasma/Engine/WtoInterpreter.h"
 #include "Verification/Plasma/Plasma.h"
 #include "Verification/Plasma/PropertyChecker.h"
+#include "Verification/Plasma/Engine/Summarizers/InterpretCallSummarizer.h"
+#include "Verification/Plasma/Engine/Summarizers/ReUseSupersetCallSummarizer.h"
 #include "gtest/gtest.h"
 
 #include <algorithm>
@@ -956,6 +960,280 @@ TEST(PlasmaZoneDomainTest,
     pr = prod.minimize(pr);
     EXPECT_EQ(ZoneDomain::queryInterval(std::get<0>(pr), u),
               (Interval{0, 5, false}));
+  }
+}
+
+TEST(PlasmaZoneDomainTest, UnaryAndSingleVarForgetPreserveUnrelatedPacks) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @f(i32 %x, i32 %y, i32 %z, i32 %w, i32 %unused) {
+    entry:
+      ret void
+    }
+  )",
+                              "UnaryForget");
+  auto *F = M->getFunction("f");
+  Value *x = F->getArg(0), *y = F->getArg(1), *z = F->getArg(2),
+        *w = F->getArg(3), *unused = F->getArg(4);
+
+  auto makeDiffLe = [](Value *lhs, Value *rhs, int64_t c) {
+    LinearConstraint lc;
+    lc.expression.terms[lhs] = 1;
+    lc.expression.terms[rhs] = -1;
+    lc.expression.constant = -Integer(c);
+    lc.relation = LinearRelation::LessEqual;
+    return lc;
+  };
+
+  auto checkSingleAndUnary = [&](auto &dom, const char *label) {
+    SCOPED_TRACE(label);
+    using Dom = std::decay_t<decltype(dom)>;
+    NumericDomain<Dom> api(dom);
+    auto diffHi = [&](const auto &s, Value *lhs, Value *rhs) {
+      LinearExpression e;
+      e.terms[lhs] = 1;
+      e.terms[rhs] = -1;
+      return api.query(s, e).hi;
+    };
+    auto st = dom.top();
+    Dom::addConstraints(st, {makeDiffLe(x, y, 2)});
+    Dom::refineInterval(st, x, {0, 10, false});
+    Dom::refineInterval(st, z, {1, 5, false});
+    Dom::refineInterval(st, w, {10, 20, false});
+
+    // Forgetting an untracked variable is a no-op.
+    auto untouched = dom.forget(st, unused);
+    EXPECT_EQ(Dom::queryInterval(untouched, z), (Interval{1, 5, false}));
+    EXPECT_EQ(diffHi(untouched, x, y), std::optional<int64_t>(2));
+
+    // Single-variable forget of standalone unary z preserves w and x - y <= 2.
+    auto singleUnary = dom.forget(st, z);
+    EXPECT_TRUE(Dom::queryInterval(singleUnary, z).isTop());
+    EXPECT_EQ(Dom::queryInterval(singleUnary, w), (Interval{10, 20, false}));
+    EXPECT_EQ(diffHi(singleUnary, x, y), std::optional<int64_t>(2));
+    if constexpr (std::is_same<Dom, PackedZoneDomain>::value ||
+                  std::is_same<Dom, PackedOctagonDomain>::value) {
+      EXPECT_EQ(singleUnary.packCount(), 1u);
+      EXPECT_FALSE(singleUnary.packs().containsUnary(z));
+      EXPECT_TRUE(singleUnary.packs().containsUnary(w));
+    }
+
+    // Batch forget of unary vars {z, w} preserves x - y <= 2.
+    auto batchUnary = dom.forget(st, std::vector<const Value *>{z, w});
+    EXPECT_TRUE(Dom::queryInterval(batchUnary, z).isTop());
+    EXPECT_TRUE(Dom::queryInterval(batchUnary, w).isTop());
+    EXPECT_EQ(diffHi(batchUnary, x, y), std::optional<int64_t>(2));
+    if constexpr (std::is_same<Dom, PackedZoneDomain>::value ||
+                  std::is_same<Dom, PackedOctagonDomain>::value) {
+      EXPECT_EQ(batchUnary.packCount(), 1u);
+    }
+
+    // Single-variable forget of packed/matrix variable y preserves x's interval.
+    auto singleRel = dom.forget(st, y);
+    EXPECT_TRUE(Dom::queryInterval(singleRel, y).isTop());
+    EXPECT_EQ(Dom::queryInterval(singleRel, x), (Interval{0, 10, false}));
+    EXPECT_EQ(Dom::queryInterval(singleRel, z), (Interval{1, 5, false}));
+  };
+
+  ZoneDomain zdom;
+  OctagonDomain odom;
+  PackedZoneDomain pzdom;
+  PackedOctagonDomain podom;
+  checkSingleAndUnary(zdom, "Zone");
+  checkSingleAndUnary(odom, "Octagon");
+  checkSingleAndUnary(pzdom, "PackedZone");
+  checkSingleAndUnary(podom, "PackedOctagon");
+}
+
+TEST(PlasmaZoneDomainTest,
+     UnaryPackedRenameWtoDeadVarPruningAndSummaryCanonicalization) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"IR(
+    define i32 @loop_with_dead_temps(i32 %n) {
+    entry:
+      %pre_a = add nsw i32 %n, 1
+      %pre_b = add nsw i32 %pre_a, 2
+      br label %header
+
+    header:
+      %i = phi i32 [ 0, %entry ], [ %next_i, %body ]
+      %j = phi i32 [ 0, %entry ], [ %next_j, %body ]
+      %cond = icmp slt i32 %i, 10
+      br i1 %cond, label %body, label %exit
+
+    body:
+      %dead1 = add nsw i32 %i, 100
+      %dead2 = sub nsw i32 %dead1, 50
+      %dead3 = add nsw i32 %dead2, 7
+      %next_i = add nsw i32 %i, 1
+      %next_j = add nsw i32 %j, 1
+      br label %header
+
+    exit:
+      %diff = sub nsw i32 %i, %j
+      ret i32 %diff
+    }
+
+    define i32 @callee_id(i32 %a, i32 %unused) {
+    entry:
+      ret i32 %a
+    }
+  )IR",
+                              "WtoDeadVarAndSummary");
+  Function *F = M->getFunction("loop_with_dead_temps");
+  Function *Callee = M->getFunction("callee_id");
+  Value *preA = nullptr, *preB = nullptr, *dead1 = nullptr, *dead2 = nullptr,
+        *dead3 = nullptr, *iPhi = nullptr, *jPhi = nullptr;
+  const BasicBlock *headerBB = nullptr, *exitBB = nullptr;
+  for (const auto &BB : *F) {
+    if (BB.getName() == "header")
+      headerBB = &BB;
+    else if (BB.getName() == "exit")
+      exitBB = &BB;
+    for (const auto &I : BB) {
+      if (I.getName() == "pre_a")
+        preA = const_cast<Instruction *>(&I);
+      else if (I.getName() == "pre_b")
+        preB = const_cast<Instruction *>(&I);
+      else if (I.getName() == "i")
+        iPhi = const_cast<Instruction *>(&I);
+      else if (I.getName() == "j")
+        jPhi = const_cast<Instruction *>(&I);
+      else if (I.getName() == "dead1")
+        dead1 = const_cast<Instruction *>(&I);
+      else if (I.getName() == "dead2")
+        dead2 = const_cast<Instruction *>(&I);
+      else if (I.getName() == "dead3")
+        dead3 = const_cast<Instruction *>(&I);
+    }
+  }
+  ASSERT_NE(headerBB, nullptr);
+  ASSERT_NE(exitBB, nullptr);
+  ASSERT_NE(preA, nullptr);
+  ASSERT_NE(preB, nullptr);
+  ASSERT_NE(dead1, nullptr);
+  ASSERT_NE(dead2, nullptr);
+  ASSERT_NE(dead3, nullptr);
+  ASSERT_NE(iPhi, nullptr);
+  ASSERT_NE(jPhi, nullptr);
+
+  // 1. Unary-only rename fast path on PackedZone & PackedOctagon + shared rename
+  //    on Zone/Octagon preserves packs and swaps unary entries cleanly.
+  {
+    auto checkRename = [&](auto &dom, const char *label) {
+      SCOPED_TRACE(label);
+      using Dom = std::decay_t<decltype(dom)>;
+      auto st = dom.top();
+      LinearExpression eIJ;
+      eIJ.terms[iPhi] = 1;
+      eIJ.terms[jPhi] = -1;
+      eIJ.constant = 0;
+      Dom::addConstraints(st, {{eIJ, LinearRelation::Equal}});
+      Dom::refineInterval(st, dead1, {1, 5, false});
+      Dom::refineInterval(st, dead2, {10, 20, false});
+
+      // Keep a shared copy alive (`refcount > 1`) during rename & minimize.
+      auto snapshot = st;
+      auto renamed = dom.rename(st, {{dead1, dead3}});
+      EXPECT_TRUE(Dom::queryInterval(renamed, dead1).isTop());
+      EXPECT_EQ(Dom::queryInterval(renamed, dead3), (Interval{1, 5, false}));
+      EXPECT_EQ(Dom::queryInterval(renamed, dead2), (Interval{10, 20, false}));
+      EXPECT_EQ(Dom::queryInterval(snapshot, dead1), (Interval{1, 5, false}));
+      if constexpr (std::is_same<Dom, PackedZoneDomain>::value ||
+                    std::is_same<Dom, PackedOctagonDomain>::value) {
+        EXPECT_EQ(renamed.packCount(), 1u);
+      }
+      auto minSt = dom.minimize(renamed);
+      EXPECT_EQ(Dom::queryInterval(minSt, dead3), (Interval{1, 5, false}));
+    };
+    ZoneDomain zd;
+    OctagonDomain od;
+    PackedZoneDomain pzd;
+    PackedOctagonDomain pod;
+    checkRename(zd, "Zone");
+    checkRename(od, "Octagon");
+    checkRename(pzd, "PackedZone");
+    checkRename(pod, "PackedOctagon");
+  }
+
+  // 2. WtoInterpreter SSA dead-variable pruning forgets dead pre-loop and
+  //    in-loop temporaries while preserving live i == j and i == 10.
+  {
+    OctagonDomain octDom;
+    NeverFluid<OctagonState> fluid;
+    PlasmaStats stats;
+    LoopFixpointOptions loopOpts;
+    loopOpts.widenDelay = 1;
+    loopOpts.enableNarrowing = true;
+    loopOpts.narrowingIterations = 2;
+    loopOpts.pruneDeadVariables = true;
+    WtoInterpreter<OctagonState> wto(stats, octDom, fluid, loopOpts);
+    MapBasedStorage<const BasicBlock *, OctagonState> storage;
+    NoOpEnterCallRegistrar<OctagonState> noop;
+    std::unordered_set<const BasicBlock *> lois = {headerBB, exitBB};
+    std::unordered_set<const Function *> emptyEnters;
+    wto.interpretProcedure(*F, octDom.top(), lois, emptyEnters, storage, noop,
+                           nullptr);
+
+    const OctagonState &hdr = storage.getMap().at(headerBB);
+    EXPECT_EQ(hdr.varToIndex().count(preA), 0u);
+    EXPECT_EQ(hdr.varToIndex().count(preB), 0u);
+    EXPECT_EQ(hdr.varToIndex().count(dead1), 0u);
+    EXPECT_EQ(hdr.varToIndex().count(dead2), 0u);
+    EXPECT_EQ(hdr.varToIndex().count(dead3), 0u);
+
+    const OctagonState &ex = storage.getMap().at(exitBB);
+    EXPECT_EQ(OctagonDomain::queryInterval(ex, iPhi), Interval::point(10));
+    EXPECT_EQ(OctagonDomain::queryInterval(ex, jPhi), Interval::point(10));
+    EXPECT_EQ(ex.varToIndex().count(preA), 0u);
+    EXPECT_EQ(ex.varToIndex().count(preB), 0u);
+
+    // Contrast with pruneDeadVariables = false: dead pre-loop relation stays.
+    LoopFixpointOptions noPruneOpts = loopOpts;
+    noPruneOpts.pruneDeadVariables = false;
+    WtoInterpreter<OctagonState> wtoNoPrune(stats, octDom, fluid, noPruneOpts);
+    MapBasedStorage<const BasicBlock *, OctagonState> noPruneStorage;
+    wtoNoPrune.interpretProcedure(*F, octDom.top(), lois, emptyEnters,
+                                  noPruneStorage, noop, nullptr);
+    const OctagonState &noPruneHdr = noPruneStorage.getMap().at(headerBB);
+    EXPECT_GT(noPruneHdr.varToIndex().count(preA), 0u);
+    EXPECT_GT(noPruneHdr.varToIndex().count(preB), 0u);
+  }
+
+  // 3. InterpretCallSummarizer & ReUseSupersetCallSummarizer canonicalize inputs
+  //    via minimizeState(), preventing spurious cache misses from explicit Top
+  //    entries.
+  {
+    PackedZoneDomain pzDom;
+    PlasmaStats stats;
+    unsigned evalCount = 0;
+    InterpretCallSummarizer<PackedZoneState> sum(
+        stats, *M, pzDom,
+        [&](const Function &, const PackedZoneState &in) {
+          ++evalCount;
+          return in;
+        });
+
+    Value *arg0 = Callee->getArg(0);
+    Value *arg1 = Callee->getArg(1);
+    PackedZoneState sCanonical = pzDom.top();
+    PackedZoneDomain::refineInterval(sCanonical, arg0, {1, 5, false});
+
+    PackedZoneState sExplicitTop = sCanonical;
+    sExplicitTop.packs().setUnary(arg1, Interval::top());
+    EXPECT_TRUE(sExplicitTop.packs().containsUnary(arg1));
+
+    (void)sum.summarize("callee_id", sCanonical);
+    (void)sum.summarize("callee_id", sExplicitTop);
+    EXPECT_EQ(evalCount, 1u);
+    EXPECT_EQ(stats.counter(PlasmaStats::Key::CALL_SUMMARIZER_CACHE_MISSES),
+              1u);
+
+    evalCount = 0;
+    ReUseSupersetCallSummarizer<Transition, PackedZoneState> reuse(pzDom, sum);
+    (void)reuse.summarize("callee_id", sExplicitTop);
+    (void)reuse.summarize("callee_id", sCanonical);
+    EXPECT_EQ(evalCount, 0u);
   }
 }
 

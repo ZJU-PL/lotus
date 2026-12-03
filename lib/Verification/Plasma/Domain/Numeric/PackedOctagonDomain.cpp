@@ -20,8 +20,8 @@
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
-#include "Verification/Plasma/RegionMemory.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/RegionMemory.h"
 
 #include <algorithm>
 #include <limits>
@@ -5541,8 +5541,14 @@ void PackedOctagonDomain::forgetScalar(PackedOctagonState &state,
                                        const llvm::Value *v) {
   if (!v || state.isBottom())
     return;
-  if (!state.packs().containsUnary(v) && !state.packs().containsPackedVar(v))
+  if (state.hasAnyNegativeSelfLoop()) {
+    state = PackedOctagonState(true);
     return;
+  }
+  if (!state.packs().containsPackedVar(v)) {
+    state.packs().eraseUnary(v);
+    return;
+  }
   WorkingPackedOctagon work(state);
   if (work.isBottom) {
     state = PackedOctagonState(true);
@@ -5559,6 +5565,42 @@ void PackedOctagonDomain::renameScalars(
     return;
   if (state.hasAnyNegativeSelfLoop()) {
     state = PackedOctagonState(true);
+    return;
+  }
+  bool touchesPacked = false;
+  bool touchesUnary = false;
+  for (const auto &entry : renaming) {
+    if (state.packs().containsPackedVar(entry.first))
+      touchesPacked = true;
+    else if (state.packs().containsUnary(entry.first))
+      touchesUnary = true;
+    if (!renaming.count(entry.second)) {
+      if (state.packs().containsPackedVar(entry.second))
+        touchesPacked = true;
+      else if (state.packs().containsUnary(entry.second))
+        touchesUnary = true;
+    }
+    if (touchesPacked)
+      break;
+  }
+  if (!touchesPacked) {
+    if (!touchesUnary)
+      return;
+    std::vector<std::pair<const llvm::Value *, Interval>> saved;
+    saved.reserve(renaming.size());
+    for (const auto &entry : renaming) {
+      if (const Interval *iv = state.packs().findUnary(entry.first)) {
+        if (!iv->isTop())
+          saved.emplace_back(entry.second, *iv);
+      }
+    }
+    for (const auto &entry : renaming) {
+      if (!renaming.count(entry.second))
+        state.packs().eraseUnary(entry.second);
+      state.packs().eraseUnary(entry.first);
+    }
+    for (const auto &item : saved)
+      state.packs().setUnary(item.first, item.second);
     return;
   }
   WorkingPackedOctagon work(state);
@@ -5952,8 +5994,10 @@ PackedOctagonDomain::forget(State s, const llvm::Value *v) const {
   if (!v)
     return s;
   s.setPointer(v, PointerAbstractValue::top());
-  if (!s.packs().containsUnary(v) && !s.packs().containsPackedVar(v))
+  if (!s.packs().containsPackedVar(v)) {
+    s.packs().eraseUnary(v);
     return s;
+  }
   WorkingPackedOctagon work(s, maxPackSize_);
   if (work.isBottom)
     return PackedOctagonState(true);
@@ -5967,16 +6011,26 @@ PackedOctagonState PackedOctagonDomain::forget(
     return PackedOctagonState(true);
   if (vars.empty())
     return s;
-  bool touchesPacks = false;
+  bool touchesPacked = false;
+  bool touchesUnary = false;
   for (const llvm::Value *v : vars) {
     if (!v)
       continue;
     s.setPointer(v, PointerAbstractValue::top());
-    if (s.packs().containsUnary(v) || s.packs().containsPackedVar(v))
-      touchesPacks = true;
+    if (s.packs().containsPackedVar(v))
+      touchesPacked = true;
+    else if (s.packs().containsUnary(v))
+      touchesUnary = true;
   }
-  if (!touchesPacks)
+  if (!touchesPacked) {
+    if (touchesUnary) {
+      for (const llvm::Value *v : vars) {
+        if (v)
+          s.packs().eraseUnary(v);
+      }
+    }
     return s;
+  }
   WorkingPackedOctagon work(s, maxPackSize_);
   if (work.isBottom)
     return PackedOctagonState(true);

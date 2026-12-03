@@ -8,7 +8,7 @@
 
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Domain/Core/IDomain.h"
-#include "Verification/Plasma/SymbolicTools.h"
+#include "Verification/Plasma/Domain/Core/SymbolicTools.h"
 
 namespace lotus {
 namespace plasma {

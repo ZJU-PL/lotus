@@ -32,7 +32,7 @@
 #include "llvm/IR/Module.h"
 
 #include "TestUtils/LLVMHelpers.h"
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/MemoryValueDomain.h"
 #include "Verification/Plasma/Domain/Core/PartitioningDomain.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
@@ -46,7 +46,7 @@
 #include "Verification/Plasma/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 #include "Verification/Plasma/Plasma.h"
 #include "Verification/Plasma/PropertyChecker.h"
 #include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"

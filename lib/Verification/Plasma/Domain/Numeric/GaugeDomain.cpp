@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
 
@@ -20,7 +21,7 @@
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -5510,4 +5511,164 @@ GaugeState GaugeDomain::backwardPost(const Transition &t,
                                      const State &postState) const {
   return BackwardTransfer<GaugeDomain>(*this).backwardPost(
       t, preInvariant, postState);
+}
+
+GaugeState GaugeDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || !v || llvm::isa<llvm::Constant>(v))
+    return s;
+  s.set(v, GaugeValue::top());
+  s.setPointer(v, PointerAbstractValue::top());
+  s.setPointerGaugeOffset(v, GaugeValue::top());
+  return s;
+}
+
+GaugeState GaugeDomain::forget(State s,
+                               const std::vector<const llvm::Value *> &vars)
+    const {
+  if (s.isBottom() || vars.empty())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (!v || llvm::isa<llvm::Constant>(v))
+      continue;
+    s.set(v, GaugeValue::top());
+    s.setPointer(v, PointerAbstractValue::top());
+    s.setPointerGaugeOffset(v, GaugeValue::top());
+  }
+  return s;
+}
+
+GaugeState
+GaugeDomain::project(State s, const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  std::vector<const llvm::Value *> drop;
+  for (const auto &kv : s.values()) {
+    if (kv.first && !llvm::isa<llvm::Constant>(kv.first) &&
+        keep.count(kv.first) == 0)
+      drop.push_back(kv.first);
+  }
+  for (const auto &kv : s.pointers()) {
+    if (kv.first && !llvm::isa<llvm::Constant>(kv.first) &&
+        keep.count(kv.first) == 0)
+      drop.push_back(kv.first);
+  }
+  for (const auto &kv : s.pointerGaugeOffsetsRead()) {
+    if (kv.first && !llvm::isa<llvm::Constant>(kv.first) &&
+        keep.count(kv.first) == 0)
+      drop.push_back(kv.first);
+  }
+  return forget(std::move(s), drop);
+}
+
+GaugeState GaugeDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+
+  struct SavedEntry {
+    const llvm::Value *dst = nullptr;
+    GaugeValue val = GaugeValue::top();
+    bool hasVal = false;
+    PointerAbstractValue ptr = PointerAbstractValue::top();
+    bool hasPtr = false;
+    GaugeValue ptrOff = GaugeValue::top();
+    bool hasPtrOff = false;
+  };
+  std::vector<SavedEntry> saved;
+  saved.reserve(names.size());
+  for (const auto &entry : names) {
+    const llvm::Value *src = entry.first;
+    SavedEntry item;
+    item.dst = entry.second;
+    GaugeValue gv = s.get(src);
+    if (!gv.isTop()) {
+      item.val = std::move(gv);
+      item.hasVal = true;
+    }
+    if (auto pv = s.getPointer(src); pv && !pv->isTop()) {
+      item.ptr = *pv;
+      item.hasPtr = true;
+    }
+    auto offIt = s.pointerGaugeOffsetsRead().find(src);
+    if (offIt != s.pointerGaugeOffsetsRead().end() && !offIt->second.isTop()) {
+      item.ptrOff = offIt->second;
+      item.hasPtrOff = true;
+    }
+    if (item.hasVal || item.hasPtr || item.hasPtrOff)
+      saved.push_back(std::move(item));
+  }
+
+  for (const auto &entry : names) {
+    if (!names.count(entry.second)) {
+      s.set(entry.second, GaugeValue::top());
+      s.setPointer(entry.second, PointerAbstractValue::top());
+      s.setPointerGaugeOffset(entry.second, GaugeValue::top());
+    }
+    s.set(entry.first, GaugeValue::top());
+    s.setPointer(entry.first, PointerAbstractValue::top());
+    s.setPointerGaugeOffset(entry.first, GaugeValue::top());
+  }
+
+  for (auto &item : saved) {
+    if (item.hasVal)
+      s.set(item.dst, std::move(item.val));
+    if (item.hasPtr)
+      s.setPointer(item.dst, std::move(item.ptr));
+    if (item.hasPtrOff)
+      s.setPointerGaugeOffset(item.dst, std::move(item.ptrOff));
+  }
+  return s;
+}
+
+GaugeState GaugeDomain::expand(State s, const llvm::Value *var,
+                               const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s = forget(std::move(s), newVar);
+
+  // Preserve unary constant bounds without tying newVar to var's loop counters.
+  const Interval iv = queryInterval(s, var);
+  if (iv.isBottom())
+    return GaugeState(true);
+  if (!iv.isTop())
+    s.set(newVar, GaugeValue::fromInterval(iv));
+  if (auto pv = s.getPointer(var); pv && !pv->isTop())
+    s.setPointer(newVar, *pv);
+  return s;
+}
+
+GaugeState GaugeDomain::minimize(State s) const {
+  if (s.isBottom())
+    return s;
+  if (!s.values().empty()) {
+    std::vector<const llvm::Value *> topVals;
+    for (const auto &kv : s.values()) {
+      if (kv.second.isTop())
+        topVals.push_back(kv.first);
+    }
+    for (const llvm::Value *v : topVals)
+      s.set(v, GaugeValue::top());
+  }
+  if (!s.pointers().empty()) {
+    std::vector<const llvm::Value *> topPtrs;
+    for (const auto &kv : s.pointers()) {
+      if (kv.second.isTop())
+        topPtrs.push_back(kv.first);
+    }
+    for (const llvm::Value *v : topPtrs)
+      s.setPointer(v, PointerAbstractValue::top());
+  }
+  if (!s.pointerGaugeOffsetsRead().empty()) {
+    std::vector<const llvm::Value *> topOffs;
+    for (const auto &kv : s.pointerGaugeOffsetsRead()) {
+      if (kv.second.isTop())
+        topOffs.push_back(kv.first);
+    }
+    for (const llvm::Value *v : topOffs)
+      s.setPointerGaugeOffset(v, GaugeValue::top());
+  }
+  return s;
 }

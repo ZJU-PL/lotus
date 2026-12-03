@@ -35,9 +35,9 @@
 #include "Verification/Plasma/Domain/Symbolic/EqDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 #include "Verification/Plasma/Plasma.h"
-#include "Verification/Plasma/Statistics/PlasmaStats.h"
+#include "Verification/Plasma/Support/PlasmaStats.h"
 #include "gtest/gtest.h"
 
 #include <cstdint>

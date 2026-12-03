@@ -1,7 +1,7 @@
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 #include "gtest/gtest.h"
 
 using namespace llvm;

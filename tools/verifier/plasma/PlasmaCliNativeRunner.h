@@ -3,8 +3,8 @@
 
 #pragma once
 
-#include "Verification/Plasma/CallGraph.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Graphs/CallGraph.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 #include "Verification/Plasma/Plasma.h"
 
 #include <llvm/ADT/ArrayRef.h>

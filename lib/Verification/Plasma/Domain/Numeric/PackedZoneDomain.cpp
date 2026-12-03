@@ -2690,8 +2690,14 @@ void PackedZoneDomain::forgetScalar(PackedZoneState &state,
                                     const llvm::Value *v) {
   if (!v || state.isBottom())
     return;
-  if (!state.packs().containsUnary(v) && !state.packs().containsPackedVar(v))
+  if (state.hasAnyInfeasiblePack()) {
+    state = PackedZoneState(true);
     return;
+  }
+  if (!state.packs().containsPackedVar(v)) {
+    state.packs().eraseUnary(v);
+    return;
+  }
   WorkingPackedZone work(state);
   if (work.isBottom) {
     state = PackedZoneState(true);
@@ -2708,6 +2714,42 @@ void PackedZoneDomain::renameScalars(
     return;
   if (state.hasAnyInfeasiblePack()) {
     state = PackedZoneState(true);
+    return;
+  }
+  bool touchesPacked = false;
+  bool touchesUnary = false;
+  for (const auto &entry : renaming) {
+    if (state.packs().containsPackedVar(entry.first))
+      touchesPacked = true;
+    else if (state.packs().containsUnary(entry.first))
+      touchesUnary = true;
+    if (!renaming.count(entry.second)) {
+      if (state.packs().containsPackedVar(entry.second))
+        touchesPacked = true;
+      else if (state.packs().containsUnary(entry.second))
+        touchesUnary = true;
+    }
+    if (touchesPacked)
+      break;
+  }
+  if (!touchesPacked) {
+    if (!touchesUnary)
+      return;
+    std::vector<std::pair<const llvm::Value *, Interval>> saved;
+    saved.reserve(renaming.size());
+    for (const auto &entry : renaming) {
+      if (const Interval *iv = state.packs().findUnary(entry.first)) {
+        if (!iv->isTop())
+          saved.emplace_back(entry.second, *iv);
+      }
+    }
+    for (const auto &entry : renaming) {
+      if (!renaming.count(entry.second))
+        state.packs().eraseUnary(entry.second);
+      state.packs().eraseUnary(entry.first);
+    }
+    for (const auto &item : saved)
+      state.packs().setUnary(item.first, item.second);
     return;
   }
   WorkingPackedZone work(state);
@@ -2985,8 +3027,10 @@ PackedZoneState PackedZoneDomain::forget(State s, const llvm::Value *v) const {
   if (!v)
     return s;
   s.setPointer(v, PointerAbstractValue::top());
-  if (!s.packs().containsUnary(v) && !s.packs().containsPackedVar(v))
+  if (!s.packs().containsPackedVar(v)) {
+    s.packs().eraseUnary(v);
     return s;
+  }
   WorkingPackedZone work(s, maxPackSize_);
   if (work.isBottom)
     return PackedZoneState(true);
@@ -3000,16 +3044,26 @@ PackedZoneState PackedZoneDomain::forget(
     return PackedZoneState(true);
   if (vars.empty())
     return s;
-  bool touchesPacks = false;
+  bool touchesPacked = false;
+  bool touchesUnary = false;
   for (const llvm::Value *v : vars) {
     if (!v)
       continue;
     s.setPointer(v, PointerAbstractValue::top());
-    if (s.packs().containsUnary(v) || s.packs().containsPackedVar(v))
-      touchesPacks = true;
+    if (s.packs().containsPackedVar(v))
+      touchesPacked = true;
+    else if (s.packs().containsUnary(v))
+      touchesUnary = true;
   }
-  if (!touchesPacks)
+  if (!touchesPacked) {
+    if (touchesUnary) {
+      for (const llvm::Value *v : vars) {
+        if (v)
+          s.packs().eraseUnary(v);
+      }
+    }
     return s;
+  }
   WorkingPackedZone work(s, maxPackSize_);
   if (work.isBottom)
     return PackedZoneState(true);

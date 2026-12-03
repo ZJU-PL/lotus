@@ -20,13 +20,13 @@
 #include "llvm/IR/Value.h"
 #include "llvm/Support/Casting.h"
 
-#include "Verification/Plasma/BlockTransferPolicy.h"
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/BlockTransferPolicy.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
-#include "Verification/Plasma/RegionMemoryMap.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/RegionMemoryMap.h"
 
 #include <cstdint>
 #include <map>
@@ -262,6 +262,30 @@ public:
     s.minimize();
     return s;
   }
+  bool supportsForget() const override { return true; }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    return forget(std::move(s), vars);
+  }
+  bool supportsProject() const override { return true; }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    return project(std::move(s), keep);
+  }
+  bool supportsRename() const override { return true; }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    return rename(std::move(s), names);
+  }
+  bool supportsExpand() const override { return true; }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    return expand(std::move(s), var, newVar);
+  }
+  bool supportsMinimize() const override { return true; }
+  State minimizeState(State s) const override { return minimize(std::move(s)); }
   State assignCopy(State s, const llvm::Value *destination,
                    const llvm::Value *source) const {
     s.assignCopy(destination, source);

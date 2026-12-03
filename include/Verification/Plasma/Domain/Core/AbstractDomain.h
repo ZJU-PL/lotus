@@ -7,8 +7,14 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
+#include <set>
 #include <utility>
 #include <vector>
+
+namespace llvm {
+class Value;
+} // namespace llvm
 
 namespace lotus {
 namespace plasma {
@@ -153,6 +159,42 @@ public:
                            const State &calleeSummary) const {
     return join(callerState, calleeSummary);
   }
+
+  /// Optional polymorphic variable-management & state-compaction hooks for
+  /// generic engines (WTO dead-variable pruning, call-summary canonicalization,
+  /// and wrappers like StatsWrapperDomain / CompoundDomain).
+  virtual bool supportsForget() const { return false; }
+  virtual State forgetVars(State s,
+                           const std::vector<const llvm::Value *> &vars) const {
+    (void)vars;
+    return s;
+  }
+
+  virtual bool supportsProject() const { return false; }
+  virtual State projectVars(State s,
+                            const std::set<const llvm::Value *> &keep) const {
+    (void)keep;
+    return s;
+  }
+
+  virtual bool supportsRename() const { return false; }
+  virtual State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    (void)names;
+    return s;
+  }
+
+  virtual bool supportsExpand() const { return false; }
+  virtual State expandVar(State s, const llvm::Value *var,
+                          const llvm::Value *newVar) const {
+    (void)var;
+    (void)newVar;
+    return s;
+  }
+
+  virtual bool supportsMinimize() const { return false; }
+  virtual State minimizeState(State s) const { return s; }
 };
 
 } // namespace plasma

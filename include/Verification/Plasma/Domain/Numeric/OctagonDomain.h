@@ -12,16 +12,16 @@
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Value.h"
 
-#include "Verification/Plasma/BlockTransferPolicy.h"
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/BlockTransferPolicy.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/OctagonMatrix.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
-#include "Verification/Plasma/RegionMemoryMap.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/RegionMemoryMap.h"
 
 #include <atomic>
 #include <map>
@@ -475,6 +475,30 @@ public:
   State expand(State s, const llvm::Value *var,
                const llvm::Value *newVar) const;
   State minimize(State s) const;
+  bool supportsForget() const override { return true; }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    return forget(std::move(s), vars);
+  }
+  bool supportsProject() const override { return true; }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    return project(std::move(s), keep);
+  }
+  bool supportsRename() const override { return true; }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    return rename(std::move(s), names);
+  }
+  bool supportsExpand() const override { return true; }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    return expand(std::move(s), var, newVar);
+  }
+  bool supportsMinimize() const override { return true; }
+  State minimizeState(State s) const override { return minimize(std::move(s)); }
 
   static void forgetScalar(State &state, const llvm::Value *v);
   static void renameScalars(
@@ -540,6 +564,9 @@ public:
                                bool truthy = true) const;
 
 private:
+  static State forgetVarsImpl(State s, const llvm::Value *const *vars,
+                              std::size_t count);
+
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;
   lotus::AliasAnalysisWrapper *aliasAnalysis_ = nullptr;
   const HeapRegionOracle *oracle_ = nullptr;

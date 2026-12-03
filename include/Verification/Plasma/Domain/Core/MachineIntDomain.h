@@ -15,8 +15,8 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Value.h"
 
-#include "Verification/Plasma/BlockTransferPolicy.h"
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/BlockTransferPolicy.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInt.h"
 

@@ -14,7 +14,7 @@
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Value.h"
 
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
@@ -1360,6 +1360,86 @@ public:
       return bottom();
     State r{d1_->minimize(std::move(s.first)),
             d2_->minimize(std::move(s.second))};
+    return isBottom(r) ? bottom() : r;
+  }
+
+  bool supportsForget() const override {
+    return d1_->supportsForget() || d2_->supportsForget();
+  }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->supportsForget() ? d1_->forgetVars(std::move(s.first), vars)
+                                  : std::move(s.first),
+            d2_->supportsForget() ? d2_->forgetVars(std::move(s.second), vars)
+                                  : std::move(s.second)};
+    reduce(r);
+    return r;
+  }
+
+  bool supportsProject() const override {
+    return d1_->supportsProject() || d2_->supportsProject();
+  }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->supportsProject() ? d1_->projectVars(std::move(s.first), keep)
+                                   : std::move(s.first),
+            d2_->supportsProject() ? d2_->projectVars(std::move(s.second), keep)
+                                   : std::move(s.second)};
+    reduce(r);
+    return r;
+  }
+
+  bool supportsRename() const override {
+    return d1_->supportsRename() || d2_->supportsRename();
+  }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->supportsRename() ? d1_->renameVars(std::move(s.first), names)
+                                  : std::move(s.first),
+            d2_->supportsRename() ? d2_->renameVars(std::move(s.second), names)
+                                  : std::move(s.second)};
+    reduce(r);
+    return r;
+  }
+
+  bool supportsExpand() const override {
+    return d1_->supportsExpand() || d2_->supportsExpand();
+  }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->supportsExpand()
+                ? d1_->expandVar(std::move(s.first), var, newVar)
+                : std::move(s.first),
+            d2_->supportsExpand()
+                ? d2_->expandVar(std::move(s.second), var, newVar)
+                : std::move(s.second)};
+    reduce(r);
+    return r;
+  }
+
+  bool supportsMinimize() const override {
+    return d1_->supportsMinimize() || d2_->supportsMinimize();
+  }
+  State minimizeState(State s) const override {
+    if (isBottom(s))
+      return bottom();
+    reduce(s);
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->supportsMinimize() ? d1_->minimizeState(std::move(s.first))
+                                    : std::move(s.first),
+            d2_->supportsMinimize() ? d2_->minimizeState(std::move(s.second))
+                                    : std::move(s.second)};
     return isBottom(r) ? bottom() : r;
   }
 

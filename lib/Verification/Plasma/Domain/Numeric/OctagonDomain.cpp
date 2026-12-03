@@ -25,8 +25,8 @@
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
-#include "Verification/Plasma/RegionMemory.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/RegionMemory.h"
 
 #include <algorithm>
 #include <limits>
@@ -5585,21 +5585,27 @@ void OctagonDomain::forgetScalar(State &state, const llvm::Value *v) {
     return;
   }
   if (state.varToIndex().count(v) != 0) {
-    OctagonMatrix closed = state.closedMatrix();
-    if (closed.hasNegativeSelfLoop()) {
-      state = State(true);
-      return;
-    }
     {
       OctagonState::Storage &st = state.ensureMutable();
-      st.matrix = std::move(closed);
-      st.isMatrixClosed = true;
-      st.closureCache.reset();
+      if (!st.isMatrixClosed) {
+        if (st.closureCache) {
+          st.matrix = *st.closureCache;
+          st.closureCache.reset();
+        } else {
+          st.matrix.strongClosureInPlace();
+        }
+        st.isMatrixClosed = true;
+      }
+      if (st.matrix.hasNegativeSelfLoop()) {
+        state = State(true);
+        return;
+      }
       st.overflowIntervals.erase(v);
       if (auto it = st.varToIndex.find(v); it != st.varToIndex.end()) {
         st.matrix.relaxVarInPlace(it->second);
         st.varToIndex.erase(it);
       }
+      st.closureCache.reset();
       st.negLoopCache.store(0, std::memory_order_relaxed);
     }
     state.compactUnconstrainedVars();
@@ -5617,66 +5623,103 @@ void OctagonDomain::renameScalars(
     state = State(true);
     return;
   }
-  OctagonMatrix closed = state.closedMatrix();
-  if (closed.hasNegativeSelfLoop()) {
-    state = State(true);
-    return;
+  struct SavedScalarSrc {
+    const llvm::Value *dst = nullptr;
+    std::optional<std::size_t> varIdx;
+    std::optional<Interval> overflow;
+  };
+  std::vector<SavedScalarSrc> saved;
+  saved.reserve(renaming.size());
+  bool touchesMatrix = false;
+  bool touchesAny = false;
+  {
+    const OctagonState::Storage &cur = *state.storage_;
+    for (const auto &entry : renaming) {
+      SavedScalarSrc item;
+      item.dst = entry.second;
+      if (auto it = cur.varToIndex.find(entry.first);
+          it != cur.varToIndex.end()) {
+        item.varIdx = it->second;
+        touchesMatrix = true;
+        touchesAny = true;
+      } else if (auto oit = cur.overflowIntervals.find(entry.first);
+                 oit != cur.overflowIntervals.end()) {
+        item.overflow = oit->second;
+        touchesAny = true;
+      }
+      if (!renaming.count(entry.second)) {
+        if (cur.varToIndex.count(entry.second) != 0) {
+          touchesMatrix = true;
+          touchesAny = true;
+        } else if (cur.overflowIntervals.count(entry.second) != 0) {
+          touchesAny = true;
+        }
+      }
+      if (item.varIdx || item.overflow)
+        saved.push_back(std::move(item));
+    }
   }
-  const OctagonState::Storage orig = *state.storage_;
+  if (!touchesAny)
+    return;
+
   {
     OctagonState::Storage &st = state.ensureMutable();
-    st.matrix = std::move(closed);
-    st.isMatrixClosed = true;
-    st.closureCache.reset();
-    st.negLoopCache.store(0, std::memory_order_relaxed);
+    if (touchesMatrix) {
+      if (!st.isMatrixClosed) {
+        if (st.closureCache) {
+          st.matrix = *st.closureCache;
+          st.closureCache.reset();
+        } else {
+          st.matrix.strongClosureInPlace();
+        }
+        st.isMatrixClosed = true;
+      }
+      if (st.matrix.hasNegativeSelfLoop()) {
+        state = State(true);
+        return;
+      }
+      st.closureCache.reset();
+      st.negLoopCache.store(0, std::memory_order_relaxed);
+    }
     for (const auto &entry : renaming) {
       if (!renaming.count(entry.second)) {
-        if (auto it = st.varToIndex.find(entry.second);
-            it != st.varToIndex.end()) {
-          st.matrix.relaxVarInPlace(it->second);
-          st.varToIndex.erase(it);
+        if (touchesMatrix) {
+          if (auto it = st.varToIndex.find(entry.second);
+              it != st.varToIndex.end()) {
+            st.matrix.relaxVarInPlace(it->second);
+            st.varToIndex.erase(it);
+          }
         }
         st.overflowIntervals.erase(entry.second);
       }
-      st.varToIndex.erase(entry.first);
+      if (touchesMatrix)
+        st.varToIndex.erase(entry.first);
       st.overflowIntervals.erase(entry.first);
     }
-    for (const auto &entry : renaming) {
-      if (auto it = orig.varToIndex.find(entry.first);
-          it != orig.varToIndex.end()) {
-        st.varToIndex[entry.second] = it->second;
-        st.overflowIntervals.erase(entry.second);
-      } else if (auto oit = orig.overflowIntervals.find(entry.first);
-                 oit != orig.overflowIntervals.end()) {
-        st.overflowIntervals[entry.second] = oit->second;
+    for (const auto &item : saved) {
+      if (item.varIdx) {
+        st.varToIndex[item.dst] = *item.varIdx;
+        st.overflowIntervals.erase(item.dst);
+      } else if (item.overflow) {
+        st.overflowIntervals[item.dst] = *item.overflow;
       }
     }
   }
-  state.compactUnconstrainedVars();
+  if (touchesMatrix)
+    state.compactUnconstrainedVars();
 }
 
-OctagonState OctagonDomain::forget(State s, const llvm::Value *v) const {
+OctagonState OctagonDomain::forgetVarsImpl(State s, const llvm::Value *const *vars,
+                                           std::size_t count) {
   if (s.isBottom() || s.hasNegativeSelfLoop())
     return OctagonState(true);
-  if (!v || (s.varToIndex().count(v) == 0 &&
-             s.ptrOffsetToIndex().count(v) == 0 &&
-             s.allocSizeToIndex().count(v) == 0 &&
-             s.overflowIntervals().count(v) == 0 && s.pointers().count(v) == 0))
-    return s;
-  return forget(std::move(s), std::vector<const llvm::Value *>{v});
-}
-
-OctagonState
-OctagonDomain::forget(State s,
-                      const std::vector<const llvm::Value *> &vars) const {
-  if (s.isBottom() || s.hasNegativeSelfLoop())
-    return OctagonState(true);
-  if (vars.empty())
+  if (count == 0)
     return s;
 
   bool touchesMatrix = false;
   bool touchesAny = false;
-  for (const llvm::Value *v : vars) {
+  for (std::size_t i = 0; i < count; ++i) {
+    const llvm::Value *v = vars[i];
     if (!v)
       continue;
     if (s.varToIndex().count(v) != 0 || s.ptrOffsetToIndex().count(v) != 0 ||
@@ -5691,16 +5734,22 @@ OctagonDomain::forget(State s,
   if (!touchesAny)
     return s;
 
-  if (touchesMatrix) {
-    OctagonMatrix closed = s.closedMatrix();
-    if (closed.hasNegativeSelfLoop())
-      return OctagonState(true);
-    {
-      OctagonState::Storage &st = s.ensureMutable();
-      st.matrix = std::move(closed);
-      st.isMatrixClosed = true;
-      st.closureCache.reset();
-      for (const llvm::Value *v : vars) {
+  {
+    OctagonState::Storage &st = s.ensureMutable();
+    if (touchesMatrix) {
+      if (!st.isMatrixClosed) {
+        if (st.closureCache) {
+          st.matrix = *st.closureCache;
+          st.closureCache.reset();
+        } else {
+          st.matrix.strongClosureInPlace();
+        }
+        st.isMatrixClosed = true;
+      }
+      if (st.matrix.hasNegativeSelfLoop())
+        return OctagonState(true);
+      for (std::size_t i = 0; i < count; ++i) {
+        const llvm::Value *v = vars[i];
         if (!v)
           continue;
         st.overflowIntervals.erase(v);
@@ -5720,19 +5769,31 @@ OctagonDomain::forget(State s,
           st.allocSizeToIndex.erase(it);
         }
       }
+      st.closureCache.reset();
       st.negLoopCache.store(0, std::memory_order_relaxed);
-    }
-    s.compactUnconstrainedVars();
-  } else {
-    OctagonState::Storage &st = s.ensureMutable();
-    for (const llvm::Value *v : vars) {
-      if (!v)
-        continue;
-      st.overflowIntervals.erase(v);
-      st.pointers.erase(v);
+    } else {
+      for (std::size_t i = 0; i < count; ++i) {
+        const llvm::Value *v = vars[i];
+        if (!v)
+          continue;
+        st.overflowIntervals.erase(v);
+        st.pointers.erase(v);
+      }
     }
   }
+  if (touchesMatrix)
+    s.compactUnconstrainedVars();
   return s;
+}
+
+OctagonState OctagonDomain::forget(State s, const llvm::Value *v) const {
+  return forgetVarsImpl(std::move(s), &v, v ? 1 : 0);
+}
+
+OctagonState
+OctagonDomain::forget(State s,
+                      const std::vector<const llvm::Value *> &vars) const {
+  return forgetVarsImpl(std::move(s), vars.data(), vars.size());
 }
 
 OctagonState OctagonDomain::project(
@@ -5764,65 +5825,138 @@ OctagonState OctagonDomain::rename(
   if (names.empty())
     return s;
 
-  OctagonMatrix closed = s.closedMatrix();
-  if (closed.hasNegativeSelfLoop())
-    return OctagonState(true);
+  struct SavedRenameSrc {
+    const llvm::Value *dst = nullptr;
+    std::optional<std::size_t> varIdx;
+    std::optional<Interval> overflow;
+    std::optional<std::size_t> ptrOffIdx;
+    std::optional<std::size_t> allocIdx;
+    std::optional<PointerAbstractValue> ptrVal;
+  };
+  std::vector<SavedRenameSrc> saved;
+  saved.reserve(names.size());
+  bool touchesMatrix = false;
+  bool touchesAny = false;
+  {
+    const OctagonState::Storage &cur = *s.storage_;
+    for (const auto &entry : names) {
+      const llvm::Value *src = entry.first;
+      const llvm::Value *dst = entry.second;
+      SavedRenameSrc item;
+      item.dst = dst;
+      bool hasSrc = false;
+      if (auto it = cur.varToIndex.find(src); it != cur.varToIndex.end()) {
+        item.varIdx = it->second;
+        touchesMatrix = true;
+        hasSrc = true;
+      } else if (auto oit = cur.overflowIntervals.find(src);
+                 oit != cur.overflowIntervals.end()) {
+        item.overflow = oit->second;
+        hasSrc = true;
+      }
+      if (auto it = cur.ptrOffsetToIndex.find(src);
+          it != cur.ptrOffsetToIndex.end()) {
+        item.ptrOffIdx = it->second;
+        touchesMatrix = true;
+        hasSrc = true;
+      }
+      if (auto it = cur.allocSizeToIndex.find(src);
+          it != cur.allocSizeToIndex.end()) {
+        item.allocIdx = it->second;
+        touchesMatrix = true;
+        hasSrc = true;
+      }
+      if (auto it = cur.pointers.find(src); it != cur.pointers.end()) {
+        item.ptrVal = it->second;
+        hasSrc = true;
+      }
+      if (hasSrc) {
+        touchesAny = true;
+        saved.push_back(std::move(item));
+      }
+      if (!names.count(dst)) {
+        if (cur.varToIndex.count(dst) != 0 ||
+            cur.ptrOffsetToIndex.count(dst) != 0 ||
+            cur.allocSizeToIndex.count(dst) != 0) {
+          touchesMatrix = true;
+          touchesAny = true;
+        } else if (cur.overflowIntervals.count(dst) != 0 ||
+                   cur.pointers.count(dst) != 0) {
+          touchesAny = true;
+        }
+      }
+    }
+  }
+  if (!touchesAny)
+    return s;
 
-  const OctagonState::Storage orig = *s.storage_;
   {
     OctagonState::Storage &st = s.ensureMutable();
-    st.matrix = std::move(closed);
-    st.isMatrixClosed = true;
-    st.closureCache.reset();
-    st.negLoopCache.store(0, std::memory_order_relaxed);
-    for (const auto &entry : names) {
-      if (!names.count(entry.second)) {
-        if (auto it = st.varToIndex.find(entry.second);
-            it != st.varToIndex.end()) {
-          st.matrix.relaxVarInPlace(it->second);
-          st.varToIndex.erase(it);
+    if (touchesMatrix) {
+      if (!st.isMatrixClosed) {
+        if (st.closureCache) {
+          st.matrix = *st.closureCache;
+          st.closureCache.reset();
+        } else {
+          st.matrix.strongClosureInPlace();
         }
-        if (auto it = st.ptrOffsetToIndex.find(entry.second);
-            it != st.ptrOffsetToIndex.end()) {
-          st.matrix.relaxVarInPlace(it->second);
-          st.ptrOffsetToIndex.erase(it);
-        }
-        if (auto it = st.allocSizeToIndex.find(entry.second);
-            it != st.allocSizeToIndex.end()) {
-          st.matrix.relaxVarInPlace(it->second);
-          st.allocSizeToIndex.erase(it);
-        }
-        st.overflowIntervals.erase(entry.second);
-        st.pointers.erase(entry.second);
+        st.isMatrixClosed = true;
       }
-      st.varToIndex.erase(entry.first);
-      st.ptrOffsetToIndex.erase(entry.first);
-      st.allocSizeToIndex.erase(entry.first);
-      st.overflowIntervals.erase(entry.first);
-      st.pointers.erase(entry.first);
+      if (st.matrix.hasNegativeSelfLoop())
+        return OctagonState(true);
+      st.closureCache.reset();
+      st.negLoopCache.store(0, std::memory_order_relaxed);
     }
 
     for (const auto &entry : names) {
       const llvm::Value *src = entry.first;
       const llvm::Value *dst = entry.second;
-      if (auto it = orig.varToIndex.find(src); it != orig.varToIndex.end()) {
-        st.varToIndex[dst] = it->second;
+      if (!names.count(dst)) {
+        if (touchesMatrix) {
+          if (auto it = st.varToIndex.find(dst); it != st.varToIndex.end()) {
+            st.matrix.relaxVarInPlace(it->second);
+            st.varToIndex.erase(it);
+          }
+          if (auto it = st.ptrOffsetToIndex.find(dst);
+              it != st.ptrOffsetToIndex.end()) {
+            st.matrix.relaxVarInPlace(it->second);
+            st.ptrOffsetToIndex.erase(it);
+          }
+          if (auto it = st.allocSizeToIndex.find(dst);
+              it != st.allocSizeToIndex.end()) {
+            st.matrix.relaxVarInPlace(it->second);
+            st.allocSizeToIndex.erase(it);
+          }
+        }
         st.overflowIntervals.erase(dst);
-      } else if (auto oit = orig.overflowIntervals.find(src);
-                 oit != orig.overflowIntervals.end()) {
-        st.overflowIntervals[dst] = oit->second;
+        st.pointers.erase(dst);
       }
-      if (auto it = orig.ptrOffsetToIndex.find(src);
-          it != orig.ptrOffsetToIndex.end())
-        st.ptrOffsetToIndex[dst] = it->second;
-      if (auto it = orig.allocSizeToIndex.find(src);
-          it != orig.allocSizeToIndex.end())
-        st.allocSizeToIndex[dst] = it->second;
-      if (auto it = orig.pointers.find(src); it != orig.pointers.end())
-        st.pointers[dst] = it->second;
+      if (touchesMatrix) {
+        st.varToIndex.erase(src);
+        st.ptrOffsetToIndex.erase(src);
+        st.allocSizeToIndex.erase(src);
+      }
+      st.overflowIntervals.erase(src);
+      st.pointers.erase(src);
+    }
+
+    for (const auto &item : saved) {
+      if (item.varIdx) {
+        st.varToIndex[item.dst] = *item.varIdx;
+        st.overflowIntervals.erase(item.dst);
+      } else if (item.overflow) {
+        st.overflowIntervals[item.dst] = *item.overflow;
+      }
+      if (item.ptrOffIdx)
+        st.ptrOffsetToIndex[item.dst] = *item.ptrOffIdx;
+      if (item.allocIdx)
+        st.allocSizeToIndex[item.dst] = *item.allocIdx;
+      if (item.ptrVal)
+        st.pointers[item.dst] = *item.ptrVal;
     }
   }
-  s.compactUnconstrainedVars();
+  if (touchesMatrix)
+    s.compactUnconstrainedVars();
   return s;
 }
 
@@ -5899,13 +6033,19 @@ OctagonState OctagonDomain::expand(State s, const llvm::Value *var,
 OctagonState OctagonDomain::minimize(State s) const {
   if (s.isBottom() || s.hasNegativeSelfLoop())
     return OctagonState(true);
-  OctagonMatrix closed = s.closedMatrix();
-  if (closed.hasNegativeSelfLoop())
-    return OctagonState(true);
   {
     OctagonState::Storage &st = s.ensureMutable();
-    st.matrix = std::move(closed);
-    st.isMatrixClosed = true;
+    if (!st.isMatrixClosed) {
+      if (st.closureCache) {
+        st.matrix = *st.closureCache;
+        st.closureCache.reset();
+      } else {
+        st.matrix.strongClosureInPlace();
+      }
+      st.isMatrixClosed = true;
+    }
+    if (st.matrix.hasNegativeSelfLoop())
+      return OctagonState(true);
     st.closureCache.reset();
     st.negLoopCache.store(0, std::memory_order_relaxed);
     domain_transform::pruneExplicitTop(

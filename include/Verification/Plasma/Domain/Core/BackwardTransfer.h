@@ -21,7 +21,7 @@
 #include "llvm/Support/KnownBits.h"
 #include "llvm/Support/MathExtras.h"
 
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"

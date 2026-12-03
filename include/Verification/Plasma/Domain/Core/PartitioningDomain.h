@@ -24,12 +24,12 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 
 #include <algorithm>
 #include <cstddef>
@@ -186,8 +186,8 @@ struct PartitionKey {
       return out;
     }
     if (out.bindings.size() >= maxVars) {
-      auto victim = out.bindings.end();
-      for (auto b = out.bindings.begin(); b != out.bindings.end(); ++b) {
+      auto *victim = out.bindings.end();
+      for (auto *b = out.bindings.begin(); b != out.bindings.end(); ++b) {
         if (preferredVars.count(b->first) == 0) {
           victim = b;
           break;
@@ -1020,6 +1020,141 @@ public:
       if (base_.isBottom(kv.second))
         continue;
       BaseState minBase = base_.minimize(kv.second);
+      if (base_.isBottom(minBase))
+        continue;
+      insertOrJoin(out, kv.first, std::move(minBase));
+    }
+    coalesceToCapInPlace(out);
+    return out;
+  }
+
+  bool supportsForget() const override { return base_.supportsForget(); }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    if (!base_.supportsForget())
+      return s;
+    if (isBottom(s))
+      return bottom();
+    std::set<const llvm::Value *> dropSet;
+    for (const llvm::Value *v : vars) {
+      if (v)
+        dropSet.insert(v);
+    }
+    if (dropSet.empty())
+      return normalize(s);
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.forgetVars(kv.second, vars);
+      if (base_.isBottom(nextBase))
+        continue;
+      PartitionKey nextKey = kv.first.eraseIf([&](const llvm::Value *v) {
+        return dropSet.count(v) != 0;
+      });
+      insertOrJoin(out, std::move(nextKey), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  bool supportsProject() const override { return base_.supportsProject(); }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    if (!base_.supportsProject())
+      return s;
+    if (isBottom(s))
+      return bottom();
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.projectVars(kv.second, keep);
+      if (base_.isBottom(nextBase))
+        continue;
+      PartitionKey nextKey = kv.first.eraseIf([&](const llvm::Value *v) {
+        return keep.count(v) == 0;
+      });
+      insertOrJoin(out, std::move(nextKey), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  bool supportsRename() const override { return base_.supportsRename(); }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    if (!base_.supportsRename())
+      return s;
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s))
+      return bottom();
+    if (names.empty())
+      return normalize(s);
+    std::set<const llvm::Value *> overwrittenTargets;
+    for (const auto &entry : names) {
+      if (!names.count(entry.second))
+        overwrittenTargets.insert(entry.second);
+    }
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.renameVars(kv.second, names);
+      if (base_.isBottom(nextBase))
+        continue;
+      llvm::SmallVector<PartitionKey::Entry, 8> nextBindings;
+      nextBindings.reserve(kv.first.bindings.size());
+      for (const auto &b : kv.first.bindings) {
+        auto it = names.find(b.first);
+        if (it != names.end())
+          nextBindings.emplace_back(it->second, b.second);
+        else if (overwrittenTargets.count(b.first) == 0)
+          nextBindings.push_back(b);
+      }
+      insertOrJoin(out, PartitionKey(nextBindings), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  bool supportsExpand() const override { return base_.supportsExpand(); }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    if (!base_.supportsExpand())
+      return s;
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s))
+      return bottom();
+    if (var == newVar)
+      return normalize(s);
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.expandVar(kv.second, var, newVar);
+      if (base_.isBottom(nextBase))
+        continue;
+      insertOrJoin(out, kv.first.withoutVar(newVar), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  bool supportsMinimize() const override { return base_.supportsMinimize(); }
+  State minimizeState(State s) const override {
+    if (!base_.supportsMinimize())
+      return s;
+    if (isBottom(s))
+      return bottom();
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState minBase = base_.minimizeState(kv.second);
       if (base_.isBottom(minBase))
         continue;
       insertOrJoin(out, kv.first, std::move(minBase));

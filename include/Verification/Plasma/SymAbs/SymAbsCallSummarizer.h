@@ -11,13 +11,13 @@
 
 #pragma once
 
-#include "Verification/Plasma/EngineKind.h"
-#include "Verification/Plasma/Fluid/IFluid.h"
-#include "Verification/Plasma/Procedure/ProcedureResources.h"
-#include "Verification/Plasma/Statistics/PlasmaStats.h"
-#include "Verification/Plasma/Summarizers/FixpointLoopSummarizer.h"
-#include "Verification/Plasma/Summarizers/ICallSummarizer.h"
-#include "Verification/Plasma/Summarizers/InterpretCallSummarizer.h"
+#include "Verification/Plasma/Support/EngineKind.h"
+#include "Verification/Plasma/Engine/Fluid.h"
+#include "Verification/Plasma/Engine/Summarizers/FixpointLoopSummarizer.h"
+#include "Verification/Plasma/Engine/Summarizers/ICallSummarizer.h"
+#include "Verification/Plasma/Engine/Summarizers/InterpretCallSummarizer.h"
+#include "Verification/Plasma/Graphs/ProcedureResources.h"
+#include "Verification/Plasma/Support/PlasmaStats.h"
 #include "Verification/Plasma/SymAbs/PlasmaSymAbsDomain.h"
 
 #include "llvm/ADT/DenseMap.h"

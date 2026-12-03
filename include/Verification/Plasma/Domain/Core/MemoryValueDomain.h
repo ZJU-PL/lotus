@@ -33,16 +33,17 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Value.h"
 
-#include "Verification/Plasma/BlockTransferPolicy.h"
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/BlockTransferPolicy.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
-#include "Verification/Plasma/RegionMemoryMap.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/RegionMemoryMap.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1691,6 +1692,226 @@ public:
     }
 
     return out;
+  }
+
+  bool supportsBackwardPost() const override {
+    return base_->supportsBackwardPost();
+  }
+
+  State backwardPost(const Transition &t, const State &preInvariant,
+                     const State &postState) const override {
+    if (isBottom(preInvariant) || isBottom(postState))
+      return bottom();
+    if (!base_->supportsBackwardPost() || t.kind != TransitionKind::Edge ||
+        !t.source) {
+      return preInvariant;
+    }
+    const llvm::BasicBlock *bb = t.source;
+    if (blockTransferPolicy_ && blockTransferPolicy_->useBlockWise(bb))
+      return preInvariant;
+    for (auto it = memory_value_detail::segmentBegin(bb, t.segmentStart),
+              end = bb->end();
+         it != end && &*it != t.stopBefore && !it->isTerminator(); ++it) {
+      if (isInterceptedMemoryInst(*it))
+        return preInvariant;
+    }
+    State out = preInvariant;
+    out.base = base_->backwardPost(t, preInvariant.base, postState.base);
+    if (base_->isBottom(out.base))
+      return bottom();
+    return out;
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasForgetVar<B>::value, int> = 0>
+  State forget(State s, const llvm::Value *v) const {
+    if (isBottom(s) || !v || llvm::isa<llvm::Constant>(v))
+      return s;
+    s.pointers.erase(v);
+    s.base = base_->forget(std::move(s.base), v);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasForgetVars<B>::value, int> = 0>
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    if (isBottom(s) || vars.empty())
+      return s;
+    for (const llvm::Value *v : vars) {
+      if (v && !llvm::isa<llvm::Constant>(v))
+        s.pointers.erase(v);
+    }
+    s.base = base_->forget(std::move(s.base), vars);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasProject<B>::value, int> = 0>
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    if (isBottom(s))
+      return bottom();
+    for (auto it = s.pointers.begin(); it != s.pointers.end();) {
+      if (it->first && !llvm::isa<llvm::Constant>(it->first) &&
+          keep.count(it->first) == 0)
+        it = s.pointers.erase(it);
+      else
+        ++it;
+    }
+    std::set<const llvm::Value *> baseKeep = keep;
+    for (const auto &kv : s.activeCells) {
+      if (kv.second)
+        baseKeep.insert(kv.second);
+    }
+    s.base = base_->project(std::move(s.base), baseKeep);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasRename<B>::value, int> = 0>
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s) || names.empty())
+      return s;
+    std::vector<std::pair<const llvm::Value *, PointerAbstractValue>> saved;
+    saved.reserve(names.size());
+    for (const auto &entry : names) {
+      auto it = s.pointers.find(entry.first);
+      if (it != s.pointers.end() && !it->second.isTop())
+        saved.emplace_back(entry.second, it->second);
+    }
+    for (const auto &entry : names) {
+      if (!names.count(entry.second))
+        s.pointers.erase(entry.second);
+      s.pointers.erase(entry.first);
+    }
+    for (auto &item : saved)
+      s.pointers.emplace(item.first, std::move(item.second));
+    s.base = base_->rename(std::move(s.base), names);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasExpand<B>::value, int> = 0>
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s) || var == newVar)
+      return s;
+    s.pointers.erase(newVar);
+    if (auto it = s.pointers.find(var);
+        it != s.pointers.end() && !it->second.isTop()) {
+      s.pointers.emplace(newVar, it->second);
+    }
+    s.base = base_->expand(std::move(s.base), var, newVar);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasMinimize<B>::value, int> = 0>
+  State minimize(State s) const {
+    if (isBottom(s))
+      return bottom();
+    domain_transform::pruneExplicitTop(
+        s.pointers, [](const PointerAbstractValue &pv) { return pv.isTop(); });
+    s.base = base_->minimize(std::move(s.base));
+    return isBottom(s) ? bottom() : s;
+  }
+
+  bool supportsForget() const override { return base_->supportsForget(); }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    if (!base_->supportsForget())
+      return s;
+    if (isBottom(s) || vars.empty())
+      return s;
+    for (const llvm::Value *v : vars) {
+      if (v && !llvm::isa<llvm::Constant>(v))
+        s.pointers.erase(v);
+    }
+    s.base = base_->forgetVars(std::move(s.base), vars);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  bool supportsProject() const override { return base_->supportsProject(); }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    if (!base_->supportsProject())
+      return s;
+    if (isBottom(s))
+      return bottom();
+    for (auto it = s.pointers.begin(); it != s.pointers.end();) {
+      if (it->first && !llvm::isa<llvm::Constant>(it->first) &&
+          keep.count(it->first) == 0)
+        it = s.pointers.erase(it);
+      else
+        ++it;
+    }
+    std::set<const llvm::Value *> baseKeep = keep;
+    for (const auto &kv : s.activeCells) {
+      if (kv.second)
+        baseKeep.insert(kv.second);
+    }
+    s.base = base_->projectVars(std::move(s.base), baseKeep);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  bool supportsRename() const override { return base_->supportsRename(); }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    if (!base_->supportsRename())
+      return s;
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s) || names.empty())
+      return s;
+    std::vector<std::pair<const llvm::Value *, PointerAbstractValue>> saved;
+    saved.reserve(names.size());
+    for (const auto &entry : names) {
+      auto it = s.pointers.find(entry.first);
+      if (it != s.pointers.end() && !it->second.isTop())
+        saved.emplace_back(entry.second, it->second);
+    }
+    for (const auto &entry : names) {
+      if (!names.count(entry.second))
+        s.pointers.erase(entry.second);
+      s.pointers.erase(entry.first);
+    }
+    for (auto &item : saved)
+      s.pointers.emplace(item.first, std::move(item.second));
+    s.base = base_->renameVars(std::move(s.base), names);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  bool supportsExpand() const override { return base_->supportsExpand(); }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    if (!base_->supportsExpand())
+      return s;
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s) || var == newVar)
+      return s;
+    s.pointers.erase(newVar);
+    if (auto it = s.pointers.find(var);
+        it != s.pointers.end() && !it->second.isTop()) {
+      s.pointers.emplace(newVar, it->second);
+    }
+    s.base = base_->expandVar(std::move(s.base), var, newVar);
+    return isBottom(s) ? bottom() : s;
+  }
+
+  bool supportsMinimize() const override { return base_->supportsMinimize(); }
+  State minimizeState(State s) const override {
+    if (!base_->supportsMinimize())
+      return s;
+    if (isBottom(s))
+      return bottom();
+    domain_transform::pruneExplicitTop(
+        s.pointers, [](const PointerAbstractValue &pv) { return pv.isTop(); });
+    s.base = base_->minimizeState(std::move(s.base));
+    return isBottom(s) ? bottom() : s;
   }
 
   //===--------------------------------------------------------------------===//

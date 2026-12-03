@@ -13,7 +13,7 @@
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Plasma/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
-#include "Verification/Plasma/Summarizers/LoopThresholds.h"
+#include "Verification/Plasma/Engine/Summarizers/LoopThresholds.h"
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
 #include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
 

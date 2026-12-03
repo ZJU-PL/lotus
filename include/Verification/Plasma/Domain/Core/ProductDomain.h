@@ -227,6 +227,73 @@ public:
     return isBottom(r) ? bottom() : r;
   }
 
+  bool supportsForget() const override {
+    return std::apply(
+        [](const auto &...d) { return (d.supportsForget() || ...); },
+        domains_);
+  }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    if (isBottom(s))
+      return bottom();
+    State r = forgetVarsPolyImpl(std::move(s), vars,
+                                 std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  bool supportsProject() const override {
+    return std::apply(
+        [](const auto &...d) { return (d.supportsProject() || ...); },
+        domains_);
+  }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    if (isBottom(s))
+      return bottom();
+    State r = projectPolyImpl(std::move(s), keep,
+                              std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  bool supportsRename() const override {
+    return std::apply(
+        [](const auto &...d) { return (d.supportsRename() || ...); },
+        domains_);
+  }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    if (isBottom(s))
+      return bottom();
+    State r = renamePolyImpl(std::move(s), names,
+                             std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  bool supportsExpand() const override {
+    return std::apply(
+        [](const auto &...d) { return (d.supportsExpand() || ...); },
+        domains_);
+  }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    if (isBottom(s))
+      return bottom();
+    State r = expandPolyImpl(std::move(s), var, newVar,
+                             std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  bool supportsMinimize() const override {
+    return std::apply(
+        [](const auto &...d) { return (d.supportsMinimize() || ...); },
+        domains_);
+  }
+  State minimizeState(State s) const override {
+    if (isBottom(s))
+      return bottom();
+    State r = minimizePolyImpl(std::move(s),
+                               std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+
 private:
   template <std::size_t... Is>
   State meetImpl(const State &a, const State &b,
@@ -405,6 +472,53 @@ private:
   State minimizeImpl(State s, std::index_sequence<Is...>) const {
     return std::make_tuple(
         std::get<Is>(domains_).minimize(std::move(std::get<Is>(s)))...);
+  }
+  template <std::size_t... Is>
+  State forgetVarsPolyImpl(State s,
+                           const std::vector<const llvm::Value *> &vars,
+                           std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        (std::get<Is>(domains_).supportsForget()
+             ? std::get<Is>(domains_).forgetVars(std::move(std::get<Is>(s)),
+                                                  vars)
+             : std::move(std::get<Is>(s)))...);
+  }
+  template <std::size_t... Is>
+  State projectPolyImpl(State s, const std::set<const llvm::Value *> &keep,
+                        std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        (std::get<Is>(domains_).supportsProject()
+             ? std::get<Is>(domains_).projectVars(std::move(std::get<Is>(s)),
+                                                   keep)
+             : std::move(std::get<Is>(s)))...);
+  }
+  template <std::size_t... Is>
+  State renamePolyImpl(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names,
+      std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        (std::get<Is>(domains_).supportsRename()
+             ? std::get<Is>(domains_).renameVars(std::move(std::get<Is>(s)),
+                                                  names)
+             : std::move(std::get<Is>(s)))...);
+  }
+  template <std::size_t... Is>
+  State expandPolyImpl(State s, const llvm::Value *var,
+                       const llvm::Value *newVar,
+                       std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        (std::get<Is>(domains_).supportsExpand()
+             ? std::get<Is>(domains_).expandVar(std::move(std::get<Is>(s)), var,
+                                                 newVar)
+             : std::move(std::get<Is>(s)))...);
+  }
+  template <std::size_t... Is>
+  State minimizePolyImpl(State s, std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        (std::get<Is>(domains_).supportsMinimize()
+             ? std::get<Is>(domains_).minimizeState(std::move(std::get<Is>(s)))
+             : std::move(std::get<Is>(s)))...);
   }
 
   std::tuple<const DomainTs &...> domains_;
@@ -615,6 +729,86 @@ public:
       return bottom();
     State r{numDom_.minimize(std::move(s.first)),
             congDom_.minimize(std::move(s.second))};
+    return isBottom(r) ? bottom() : r;
+  }
+
+  bool supportsForget() const override {
+    return numDom_.supportsForget() || congDom_.supportsForget();
+  }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.supportsForget()
+                ? numDom_.forgetVars(std::move(s.first), vars)
+                : std::move(s.first),
+            congDom_.supportsForget()
+                ? congDom_.forgetVars(std::move(s.second), vars)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsProject() const override {
+    return numDom_.supportsProject() || congDom_.supportsProject();
+  }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.supportsProject()
+                ? numDom_.projectVars(std::move(s.first), keep)
+                : std::move(s.first),
+            congDom_.supportsProject()
+                ? congDom_.projectVars(std::move(s.second), keep)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsRename() const override {
+    return numDom_.supportsRename() || congDom_.supportsRename();
+  }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.supportsRename()
+                ? numDom_.renameVars(std::move(s.first), names)
+                : std::move(s.first),
+            congDom_.supportsRename()
+                ? congDom_.renameVars(std::move(s.second), names)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsExpand() const override {
+    return numDom_.supportsExpand() || congDom_.supportsExpand();
+  }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.supportsExpand()
+                ? numDom_.expandVar(std::move(s.first), var, newVar)
+                : std::move(s.first),
+            congDom_.supportsExpand()
+                ? congDom_.expandVar(std::move(s.second), var, newVar)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsMinimize() const override {
+    return numDom_.supportsMinimize() || congDom_.supportsMinimize();
+  }
+  State minimizeState(State s) const override {
+    if (isBottom(s))
+      return bottom();
+    s = reduce(std::move(s));
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.supportsMinimize()
+                ? numDom_.minimizeState(std::move(s.first))
+                : std::move(s.first),
+            congDom_.supportsMinimize()
+                ? congDom_.minimizeState(std::move(s.second))
+                : std::move(s.second)};
     return isBottom(r) ? bottom() : r;
   }
 

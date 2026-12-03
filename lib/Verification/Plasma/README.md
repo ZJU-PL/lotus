@@ -30,7 +30,7 @@ PLASMA combines algebraic path-expression / weak-topological-ordering fixpoint e
 PLASMA separates abstract domain semantics from CFG/ICFG iteration and exposes two explicit fixpoint engines (`PlasmaEngineKind`):
 
 1. **`Regex` (Default — `RegexDAG` / `DagInterpreter`)**
-   - Inspired by algebraic program analysis and logical interpretation (cf. *Ultimate Taipan*, Dietsch et al., TACAS 2020).
+   - Inspired by algebraic program analysis and logical interpretation.
    - `ProcedureResources` builds a `ProcedureGraph`, compresses regular path expressions to Locations of Interest (LOIs) via Tarjan's path-expression algorithm into a `RegexDAG`, and evaluates transitions in topological order.
    - Loops (`Kleene star`) are solved by `FixpointLoopSummarizer`; pluggable `IFluid` policies (`NeverFluid`, `SizeLimitFluid`, `LogSizeWrapperFluid`, etc.) control abstraction frequency.
 2. **`WTO` (`WtoInterpreter` / `WtoIcfgInterpreter`)**

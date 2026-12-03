@@ -15,12 +15,13 @@
 #include "llvm/IR/Value.h"
 #include "llvm/Support/Casting.h"
 
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Plasma/Domain/Symbolic/EqDomain.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -274,6 +275,132 @@ public:
     if (isBottom(res))
       return bottom();
     return reduce(std::move(res));
+  }
+
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasForgetVar<D>::value, int> = 0>
+  State forget(State s, const llvm::Value *v) const {
+    if (isBottom(s))
+      return bottom();
+    EqState eqOut = (v && !llvm::isa<llvm::Constant>(v))
+                        ? eqDom_.forget(std::move(s.first), v)
+                        : std::move(s.first);
+    State r{std::move(eqOut), numDom_.forget(std::move(s.second), v)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasForgetVars<D>::value, int> = 0>
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.forget(std::move(s.first), vars),
+            numDom_.forget(std::move(s.second), vars)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasProject<D>::value, int> = 0>
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.project(std::move(s.first), keep),
+            numDom_.project(std::move(s.second), keep)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasRename<D>::value, int> = 0>
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.rename(std::move(s.first), names),
+            numDom_.rename(std::move(s.second), names)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasExpand<D>::value, int> = 0>
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.expand(std::move(s.first), var, newVar),
+            numDom_.expand(std::move(s.second), var, newVar)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasMinimize<D>::value, int> = 0>
+  State minimize(State s) const {
+    if (isBottom(s))
+      return bottom();
+    s = reduce(std::move(s));
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.minimize(std::move(s.first)),
+            numDom_.minimize(std::move(s.second))};
+    return isBottom(r) ? bottom() : r;
+  }
+
+  bool supportsForget() const override { return true; }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.forget(std::move(s.first), vars),
+            numDom_.supportsForget()
+                ? numDom_.forgetVars(std::move(s.second), vars)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsProject() const override { return true; }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.project(std::move(s.first), keep),
+            numDom_.supportsProject()
+                ? numDom_.projectVars(std::move(s.second), keep)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsRename() const override { return true; }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.rename(std::move(s.first), names),
+            numDom_.supportsRename()
+                ? numDom_.renameVars(std::move(s.second), names)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsExpand() const override { return true; }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.expand(std::move(s.first), var, newVar),
+            numDom_.supportsExpand()
+                ? numDom_.expandVar(std::move(s.second), var, newVar)
+                : std::move(s.second)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  bool supportsMinimize() const override { return true; }
+  State minimizeState(State s) const override {
+    if (isBottom(s))
+      return bottom();
+    s = reduce(std::move(s));
+    if (isBottom(s))
+      return bottom();
+    State r{eqDom_.minimize(std::move(s.first)),
+            numDom_.supportsMinimize() ? numDom_.minimizeState(std::move(s.second))
+                                       : std::move(s.second)};
+    return isBottom(r) ? bottom() : r;
   }
 
   State reduce(State s) const {

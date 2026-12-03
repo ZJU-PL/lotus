@@ -1,4 +1,3 @@
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 #include "gtest/gtest.h"

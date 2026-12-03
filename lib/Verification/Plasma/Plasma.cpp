@@ -11,14 +11,14 @@
 #include "Verification/Plasma/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/EqDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
-#include "Verification/Plasma/Fluid/NeverFluid.h"
-#include "Verification/Plasma/Interpreter/DagInterpreter.h"
-#include "Verification/Plasma/Interpreter/IcfgInterpreter.h"
-#include "Verification/Plasma/Log/PlasmaLogger.h"
-#include "Verification/Plasma/Procedure/ProcedureResources.h"
-#include "Verification/Plasma/Statistics/PlasmaStats.h"
-#include "Verification/Plasma/Storage/MapBasedStorage.h"
-#include "Verification/Plasma/Summarizers/FixpointLoopSummarizer.h"
+#include "Verification/Plasma/Engine/DagInterpreter.h"
+#include "Verification/Plasma/Engine/Fluid.h"
+#include "Verification/Plasma/Engine/IcfgInterpreter.h"
+#include "Verification/Plasma/Engine/LoiStorage.h"
+#include "Verification/Plasma/Engine/Summarizers/FixpointLoopSummarizer.h"
+#include "Verification/Plasma/Graphs/ProcedureResources.h"
+#include "Verification/Plasma/Support/PlasmaLogger.h"
+#include "Verification/Plasma/Support/PlasmaStats.h"
 
 using namespace lotus::plasma;
 

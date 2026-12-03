@@ -19,7 +19,7 @@
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
-#include "Verification/Plasma/RegionMemory.h"
+#include "Verification/Plasma/Memory/RegionMemory.h"
 
 #include <algorithm>
 #include <limits>

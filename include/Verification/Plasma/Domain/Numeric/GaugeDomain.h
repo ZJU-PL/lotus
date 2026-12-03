@@ -15,14 +15,14 @@
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Value.h"
 
-#include "Verification/Plasma/BlockTransferPolicy.h"
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/BlockTransferPolicy.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
-#include "Verification/Plasma/HeapRegionOracle.h"
-#include "Verification/Plasma/RegionMemoryMap.h"
+#include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/RegionMemoryMap.h"
 
 #include <cstdint>
 #include <map>
@@ -699,6 +699,41 @@ public:
 
   State assumeCondition(const State &in, const llvm::Value *condition,
                         bool truthy = true) const;
+
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
+
+  bool supportsForget() const override { return true; }
+  State forgetVars(State s,
+                   const std::vector<const llvm::Value *> &vars) const override {
+    return forget(std::move(s), vars);
+  }
+  bool supportsProject() const override { return true; }
+  State projectVars(State s,
+                    const std::set<const llvm::Value *> &keep) const override {
+    return project(std::move(s), keep);
+  }
+  bool supportsRename() const override { return true; }
+  State renameVars(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names)
+      const override {
+    return rename(std::move(s), names);
+  }
+  bool supportsExpand() const override { return true; }
+  State expandVar(State s, const llvm::Value *var,
+                  const llvm::Value *newVar) const override {
+    return expand(std::move(s), var, newVar);
+  }
+  bool supportsMinimize() const override { return true; }
+  State minimizeState(State s) const override { return minimize(std::move(s)); }
 
 private:
   const BlockTransferPolicy *blockTransferPolicy_ = nullptr;

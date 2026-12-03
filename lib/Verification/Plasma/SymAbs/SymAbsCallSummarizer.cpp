@@ -6,10 +6,10 @@
 
 #include "Verification/Plasma/SymAbs/SymAbsCallSummarizer.h"
 
-#include "Verification/Plasma/Cfg/Transition.h"
-#include "Verification/Plasma/Interpreter/DagInterpreter.h"
-#include "Verification/Plasma/Interpreter/NoOpEnterCallRegistrar.h"
-#include "Verification/Plasma/Interpreter/WtoInterpreter.h"
+#include "Verification/Plasma/Engine/DagInterpreter.h"
+#include "Verification/Plasma/Engine/EnterCallRegistrar.h"
+#include "Verification/Plasma/Engine/WtoInterpreter.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/SymAbsAI/Core/Foundation/ConcreteState.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Foundation/MemoryModel.h"

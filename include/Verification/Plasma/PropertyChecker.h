@@ -12,8 +12,8 @@
 
 #pragma once
 
-#include "Verification/Plasma/EngineKind.h"
-#include "Verification/Plasma/Log/PlasmaLogger.h"
+#include "Verification/Plasma/Support/EngineKind.h"
+#include "Verification/Plasma/Support/PlasmaLogger.h"
 #include "Verification/Plasma/SymAbs/PlasmaSymAbsOptions.h"
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
 

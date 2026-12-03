@@ -13,9 +13,9 @@
 
 #pragma once
 
-#include "Verification/Plasma/Cfg/Transition.h"
+#include "Verification/Plasma/Support/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
-#include "Verification/Plasma/Log/PlasmaLogger.h"
+#include "Verification/Plasma/Support/PlasmaLogger.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
 #include "Verification/SymAbsAI/Core/Foundation/Fragment.h"
