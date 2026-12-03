@@ -16,6 +16,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/HeapRegionOracle.h"
 #include "Verification/Plasma/RegionMemory.h"
@@ -405,8 +406,14 @@ struct ExplicitValueState {
     requireVariable(v);
     map_.erase(v);
   }
+  void forget(const std::vector<const llvm::Value *> &vars) {
+    for (const llvm::Value *v : vars)
+      forget(v);
+  }
   void project(const std::set<const llvm::Value *> &keep);
   void rename(const std::map<const llvm::Value *, const llvm::Value *> &names);
+  void expand(const llvm::Value *var, const llvm::Value *newVar);
+  void minimize();
   void assignCopy(const llvm::Value *destination, const llvm::Value *source);
 
 private:
@@ -477,6 +484,10 @@ public:
     s.forget(v);
     return s;
   }
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    s.forget(vars);
+    return s;
+  }
   State project(State s, const std::set<const llvm::Value *> &keep) const {
     s.project(keep);
     return s;
@@ -484,6 +495,15 @@ public:
   State rename(
       State s,
       const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    s.expand(var, newVar);
+    return s;
+  }
+  State minimize(State s) const {
+    s.minimize();
+    return s;
+  }
   State assignCopy(State s, const llvm::Value *destination,
                    const llvm::Value *source) const {
     s.assignCopy(destination, source);

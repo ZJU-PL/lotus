@@ -10,6 +10,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -2639,6 +2641,13 @@ IntervalState IntervalDomain::post(const Transition &t,
   return applyIncomingPhis(t, std::move(out), O, dl);
 }
 
+IntervalState IntervalDomain::backwardPost(const Transition &t,
+                                           const IntervalState &preInvariant,
+                                           const IntervalState &postState) const {
+  return BackwardTransfer<IntervalDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
 IntervalState IntervalDomain::postCall(const Transition &t,
                                        const IntervalState &callerState) const {
   const llvm::Module *M = t.callee ? t.callee->getParent()
@@ -2776,4 +2785,114 @@ IntervalState IntervalDomain::assumeCondition(const IntervalState &in,
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
   return refineForCondition(in, condition, truthy, O, dl);
+}
+
+IntervalState IntervalDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || !v)
+    return s;
+  s.set(v, Interval::top());
+  s.setPointer(v, PointerAbstractValue::top());
+  return s;
+}
+
+IntervalState
+IntervalDomain::forget(State s,
+                       const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (!v)
+      continue;
+    s.set(v, Interval::top());
+    s.setPointer(v, PointerAbstractValue::top());
+  }
+  return s;
+}
+
+IntervalState
+IntervalDomain::project(State s,
+                        const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  if (!s.intervals().empty()) {
+    std::vector<const llvm::Value *> drop;
+    for (const auto &kv : s.intervals()) {
+      if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+    for (const llvm::Value *v : drop)
+      s.set(v, Interval::top());
+  }
+  if (!s.pointers().empty()) {
+    std::vector<const llvm::Value *> drop;
+    for (const auto &kv : s.pointers()) {
+      if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+    for (const llvm::Value *v : drop)
+      s.setPointer(v, PointerAbstractValue::top());
+  }
+  return s;
+}
+
+IntervalState IntervalDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+  const State before = s;
+  for (const auto &entry : names) {
+    s.set(entry.first, Interval::top());
+    s.set(entry.second, Interval::top());
+    s.setPointer(entry.first, PointerAbstractValue::top());
+    s.setPointer(entry.second, PointerAbstractValue::top());
+  }
+  for (const auto &entry : names) {
+    if (auto iv = before.get(entry.first))
+      s.set(entry.second, *iv);
+    if (auto pv = before.getPointer(entry.first))
+      s.setPointer(entry.second, *pv);
+  }
+  return s;
+}
+
+IntervalState IntervalDomain::expand(State s, const llvm::Value *var,
+                                     const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s = forget(std::move(s), newVar);
+  if (auto iv = s.get(var))
+    s.set(newVar, *iv);
+  if (auto pv = s.getPointer(var))
+    s.setPointer(newVar, *pv);
+  return s;
+}
+
+IntervalState IntervalDomain::minimize(State s) const {
+  if (s.isBottom())
+    return bottom();
+  if (!s.intervals_.empty()) {
+    auto &m = s.intervals_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const Interval &iv) { return iv.isTop(); });
+    if (m.empty())
+      s.intervals_.clear();
+  }
+  if (!s.memory_.empty()) {
+    auto &m = s.memory_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const Interval &iv) { return iv.isTop(); });
+    if (m.empty())
+      s.memory_.clear();
+  }
+  if (!s.pointers_.empty()) {
+    auto &m = s.pointers_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const PointerAbstractValue &pv) { return pv.isTop(); });
+    if (m.empty())
+      s.pointers_.clear();
+  }
+  return s;
 }

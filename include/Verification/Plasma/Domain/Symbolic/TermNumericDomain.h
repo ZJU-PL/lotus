@@ -229,6 +229,21 @@ public:
     return reduce(std::move(res));
   }
 
+  bool supportsBackwardPost() const override {
+    return eqDom_.supportsBackwardPost() || numDom_.supportsBackwardPost();
+  }
+
+  State backwardPost(const Transition &t, const State &preInvariant,
+                     const State &postState) const override {
+    if (isBottom(preInvariant) || isBottom(postState))
+      return bottom();
+    State res{eqDom_.backwardPost(t, preInvariant.first, postState.first),
+              numDom_.backwardPost(t, preInvariant.second, postState.second)};
+    if (isBottom(res))
+      return bottom();
+    return reduce(std::move(res));
+  }
+
   State postCall(const Transition &t, const State &callerState) const override {
     if (isBottom(callerState))
       return bottom();

@@ -21,14 +21,17 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/PersistentMap.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Plasma/HeapRegionOracle.h"
 #include "Verification/Plasma/RegionMemoryMap.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <vector>
 
 namespace llvm {
@@ -253,6 +256,17 @@ public:
     return prev.narrow(next);
   }
   bool supportsNarrowing() const override { return true; }
+
+  static std::vector<const llvm::Value *> trackedVariables(const State &s);
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
 
   /// Seed global variables as Allocated in \p state.
   static void seedGlobals(State &state, const llvm::Module &M,

@@ -1431,5 +1431,94 @@ UninitializedDomain::postReturn(const Transition &t, const State &callerState,
   return out;
 }
 
+std::vector<const llvm::Value *>
+UninitializedDomain::trackedVariables(const State &s) {
+  std::vector<const llvm::Value *> vars;
+  if (s.isBottom())
+    return vars;
+  s.scalars().forEach([&](const llvm::Value *v, UninitializedValue val) {
+    if (v && !llvm::isa<llvm::Constant>(v) && !val.isTop())
+      vars.push_back(v);
+  });
+  return vars;
+}
+
+UninitializedDomain::State
+UninitializedDomain::forget(State s, const llvm::Value *v) const {
+  if (!s.isBottom() && v)
+    s.forgetScalar(v);
+  return s;
+}
+
+UninitializedDomain::State
+UninitializedDomain::forget(State s,
+                            const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (v)
+      s.forgetScalar(v);
+  }
+  return s;
+}
+
+UninitializedDomain::State
+UninitializedDomain::project(State s,
+                             const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  State::ScalarMap next;
+  s.scalars().forEach([&](const llvm::Value *v, UninitializedValue val) {
+    if (!val.isTop() &&
+        (llvm::isa<llvm::Constant>(v) || keep.count(v) != 0))
+      next = next.set(v, val);
+  });
+  s.scalars() = std::move(next);
+  return s;
+}
+
+UninitializedDomain::State UninitializedDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+  const State::ScalarMap before = s.scalars();
+  for (const auto &entry : names) {
+    s.forgetScalar(entry.first);
+    s.forgetScalar(entry.second);
+  }
+  for (const auto &entry : names) {
+    if (const auto *val = before.find(entry.first))
+      s.setScalar(entry.second, *val);
+  }
+  return s;
+}
+
+UninitializedDomain::State
+UninitializedDomain::expand(State s, const llvm::Value *var,
+                            const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s.forgetScalar(newVar);
+  const UninitializedValue val = s.getScalar(var);
+  if (!val.isTop())
+    s.setScalar(newVar, val);
+  return s;
+}
+
+UninitializedDomain::State UninitializedDomain::minimize(State s) const {
+  if (s.isBottom())
+    return bottom();
+  State::ScalarMap compact;
+  s.scalars().forEach([&](const llvm::Value *v, UninitializedValue val) {
+    if (v && !val.isTop())
+      compact = compact.set(v, val);
+  });
+  s.scalars() = std::move(compact);
+  return s;
+}
+
 } // namespace plasma
 } // namespace lotus

@@ -229,6 +229,41 @@ void NonZeroState::rename(const std::map<const llvm::Value *, const llvm::Value 
   }
 }
 
+void NonZeroState::expand(const llvm::Value *var, const llvm::Value *newVar) {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (isBottom_ || var == newVar)
+    return;
+  forget(newVar);
+  const NonZeroFact f = get(var);
+  if (f != NonZeroFact::Top)
+    set(newVar, f);
+}
+
+void NonZeroState::minimize() {
+  if (isBottom_) {
+    facts_.clear();
+    regionMemory_.clear();
+    zeroInitRegions_.clear();
+    return;
+  }
+  if (!facts_.empty()) {
+    bool hasTop = false;
+    for (const auto &entry : facts_.read()) {
+      if (entry.second == NonZeroFact::Top) {
+        hasTop = true;
+        break;
+      }
+    }
+    if (hasTop) {
+      domain_transform::pruneExplicitTop(
+          facts_.write(),
+          [](NonZeroFact f) { return f == NonZeroFact::Top; });
+      if (facts_.empty())
+        facts_.clear();
+    }
+  }
+}
+
 void NonZeroState::assignCopy(const llvm::Value *destination, const llvm::Value *source) {
   requireVariable(destination);
   if (!source || destination->getType() != source->getType())

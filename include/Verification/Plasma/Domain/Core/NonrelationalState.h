@@ -9,10 +9,15 @@
 
 #include "llvm/IR/Value.h"
 
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
+
+#include <map>
 #include <optional>
+#include <set>
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
+#include <vector>
 
 namespace lotus {
 namespace plasma {
@@ -167,6 +172,73 @@ public:
       return;
     }
     map_.erase(v);
+  }
+
+  void forget(const std::vector<const llvm::Value *> &vars) {
+    if (isBottom_) {
+      return;
+    }
+    for (const llvm::Value *v : vars) {
+      if (v) {
+        map_.erase(v);
+      }
+    }
+  }
+
+  void project(const std::set<const llvm::Value *> &keep) {
+    if (isBottom_) {
+      return;
+    }
+    for (auto it = map_.begin(); it != map_.end();) {
+      if (!llvm::isa<llvm::Constant>(it->first) && keep.count(it->first) == 0) {
+        it = map_.erase(it);
+      } else {
+        ++it;
+      }
+    }
+  }
+
+  void rename(const std::map<const llvm::Value *, const llvm::Value *> &names) {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom_ || names.empty()) {
+      return;
+    }
+    Map snapshot;
+    for (const auto &entry : names) {
+      auto it = map_.find(entry.first);
+      if (it != map_.end() && !it->second.isTop()) {
+        snapshot.emplace(entry.first, it->second);
+      }
+      map_.erase(entry.first);
+      map_.erase(entry.second);
+    }
+    for (const auto &entry : names) {
+      auto it = snapshot.find(entry.first);
+      if (it != snapshot.end()) {
+        set(entry.second, it->second);
+      }
+    }
+  }
+
+  void expand(const llvm::Value *var, const llvm::Value *newVar) {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom_ || var == newVar) {
+      return;
+    }
+    map_.erase(newVar);
+    auto it = map_.find(var);
+    if (it != map_.end() && !it->second.isTop()) {
+      set(newVar, it->second);
+    }
+  }
+
+  void minimize() {
+    if (isBottom_) {
+      map_.clear();
+      return;
+    }
+    domain_transform::pruneExplicitTop(
+        map_, [](const V &v) { return v.isTop(); });
   }
 
   NonrelationalState join(const NonrelationalState &other) const {

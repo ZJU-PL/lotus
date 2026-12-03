@@ -278,6 +278,30 @@ void ExplicitValueState::rename(const std::map<const llvm::Value *, const llvm::
   }
 }
 
+void ExplicitValueState::expand(const llvm::Value *var,
+                                const llvm::Value *newVar) {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (isBottom_ || var == newVar)
+    return;
+  forget(newVar);
+  if (auto val = get(var))
+    set(newVar, *val);
+}
+
+void ExplicitValueState::minimize() {
+  if (isBottom_) {
+    map_.clear();
+    memory_.clear();
+    regionMemory_.clear();
+    zeroInitRegions_.clear();
+    return;
+  }
+  domain_transform::pruneExplicitTop(
+      map_.rawMut(), [](const ExplicitValue &v) { return v.isTop(); });
+  domain_transform::pruneExplicitTop(
+      memory_.rawMut(), [](const ExplicitValue &v) { return v.isTop(); });
+}
+
 void ExplicitValueState::assignCopy(const llvm::Value *destination, const llvm::Value *source) {
   requireVariable(destination);
   if (!source || destination->getType() != source->getType())

@@ -1,14 +1,27 @@
 #include "llvm/IR/Instructions.h"
 
 #include "TestUtils/LLVMHelpers.h"
+#include "Verification/Plasma/Domain/Core/PartitioningDomain.h"
 #include "Verification/Plasma/Domain/Core/ProductDomain.h"
+#include "Verification/Plasma/Domain/Core/ReducedProductDomain.h"
+#include "Verification/Plasma/Domain/Core/StatsWrapperDomain.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
+#include "Verification/Plasma/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Plasma/Domain/Numeric/NumericDomain.h"
 #include "Verification/Plasma/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Plasma/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Plasma/Domain/Numeric/PackedZoneDomain.h"
+#include "Verification/Plasma/Domain/Numeric/SplitWrappedIntervalDomain.h"
+#include "Verification/Plasma/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Plasma/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/TermToInterval.h"
 #include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/LifetimeDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/SignDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
 #include "gtest/gtest.h"
 
 using namespace lotus::plasma;
@@ -657,5 +670,363 @@ TEST(PlasmaDomain, GaugeMeetSymmetricCounterAlignmentAndContradiction) {
   gxBPlusOne.ub.constant = 1;
   cb.set(y, gxBPlusOne);
   EXPECT_TRUE(domain.isBottom(domain.meet(ca, cb)));
+}
+
+TEST(PlasmaDomain, WrappedIntervalMeetAndIntervalNarrowWithThresholds) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i32 %x, i32 %y, i32 %z, i8* %p) {
+      %c = add nsw i32 %x, 1
+      ret void
+    })IR",
+                                   "WrappedMeetAndThresholds");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0);
+  auto *y = f->getArg(1);
+  auto *z = f->getArg(2);
+  auto *p = f->getArg(3);
+
+  WrappedIntervalDomain wdom;
+  EXPECT_TRUE(wdom.supportsMeet());
+  auto wa = wdom.top();
+  auto wb = wdom.top();
+  wa.set(x, WrappedInterval::makeRange(0, 10, 32));
+  wb.set(x, WrappedInterval::makeRange(4, 20, 32));
+  wa.setOrigin(y, {x, 2, 1});
+  wb.setOrigin(y, {x, 2, 1});
+  wb.setOrigin(z, {x, 5, 1});
+  RegionKey rk{1, 0, 4, false};
+  wa.wrappedRegionMemory()[rk] = WrappedInterval::makeRange(0, 10, 32);
+  wb.zeroInitRegions().insert(1);
+  wa.setPointer(p, PointerAbstractValue::singleton(1, {0, 8, false},
+                                                   Interval::point(16), true));
+  wb.setPointer(p, PointerAbstractValue::singleton(1, {4, 12, false},
+                                                   Interval::point(16), false));
+
+  const auto met = wdom.meet(wa, wb);
+  ASSERT_FALSE(wdom.isBottom(met));
+  EXPECT_TRUE(wdom.leq(met, wa));
+  EXPECT_TRUE(wdom.leq(met, wb));
+  EXPECT_EQ(wdom.queryInterval(met, x), (Interval{4, 10, false}));
+  ASSERT_TRUE(met.getOrigin(y).has_value());
+  ASSERT_TRUE(met.getOrigin(z).has_value());
+  EXPECT_TRUE(met.zeroInitRegions().count(1) != 0);
+  EXPECT_EQ(met.wrappedRegionMemory().at(rk),
+            WrappedInterval::point(0, 32));
+  ASSERT_TRUE(met.getPointer(p).has_value());
+  EXPECT_FALSE(met.getPointer(p)->mayBeNull);
+  EXPECT_EQ(met.getPointer(p)->offset, (Interval{4, 8, false}));
+
+  auto bad = wdom.top();
+  bad.set(x, WrappedInterval::makeRange(50, 60, 32));
+  EXPECT_TRUE(wdom.isBottom(wdom.meet(wa, bad)));
+
+  IntervalDomain idom;
+  auto ia = idom.top();
+  auto ib = idom.top();
+  ia.set(x, {16, 64, false});
+  ia.set(y, {0, std::nullopt, false});
+  ia.set(z, {0, 77, false});
+  ib.set(x, {20, 50, false});
+  ib.set(y, {5, 32, false});
+  ib.set(z, {10, 50, false});
+  const auto narrowed = idom.narrowWithThresholds(ia, ib, {16, 32, 64});
+  EXPECT_EQ(idom.queryInterval(narrowed, x), (Interval{20, 50, false}));
+  EXPECT_EQ(idom.queryInterval(narrowed, y), (Interval{0, 32, false}));
+  EXPECT_EQ(idom.queryInterval(narrowed, z), (Interval{0, 77, false}));
+}
+
+TEST(PlasmaDomain, PolymorphicBackwardPostThroughAbstractDomainAndProducts) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i32 %x) {
+    entry:
+      %y = add nsw i32 %x, 1
+      br label %exit
+    exit:
+      ret void
+    })IR",
+                                   "PolymorphicBackward");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0);
+  auto *entry = &f->getEntryBlock();
+  auto *exitBB = entry->getNextNode();
+  auto *y = &entry->front();
+  Transition edge = Transition::makeEdge(1, entry, exitBB);
+
+  auto checkBackward = [&](auto &dom, auto makeState) {
+    AbstractDomain<Transition, typename std::decay_t<decltype(dom)>::State> *abs =
+        &dom;
+    EXPECT_TRUE(abs->supportsBackwardPost());
+    auto preInv = dom.top();
+    auto postSt = makeState(y, {5, 10, false});
+    auto back = abs->backwardPost(edge, preInv, postSt);
+    EXPECT_FALSE(abs->isBottom(back));
+    EXPECT_EQ(dom.queryInterval(back, x), (Interval{4, 9, false}));
+  };
+
+  IntervalDomain idom;
+  checkBackward(idom, [&](const Value *v, Interval iv) {
+    auto s = idom.top();
+    s.set(v, iv);
+    return s;
+  });
+  WrappedIntervalDomain wdom;
+  checkBackward(wdom, [&](const Value *v, Interval iv) {
+    auto s = wdom.top();
+    s.set(v, WrappedInterval::makeRange(static_cast<uint64_t>(*iv.lo),
+                                        static_cast<uint64_t>(*iv.hi), 32));
+    return s;
+  });
+  SplitWrappedIntervalDomain swdom;
+  checkBackward(swdom, [&](const Value *v, Interval iv) {
+    auto s = swdom.top();
+    s.set(v, SplitWrappedInterval::fromSignedRange(*iv.lo, *iv.hi, 32));
+    return s;
+  });
+  ZoneDomain zdom;
+  checkBackward(zdom, [&](const Value *v, Interval iv) {
+    auto s = zdom.top();
+    ZoneDomain::refineInterval(s, v, iv);
+    return s;
+  });
+  OctagonDomain odom;
+  checkBackward(odom, [&](const Value *v, Interval iv) {
+    auto s = odom.top();
+    OctagonDomain::refineInterval(s, v, iv);
+    return s;
+  });
+  PackedZoneDomain pzdom;
+  checkBackward(pzdom, [&](const Value *v, Interval iv) {
+    auto s = pzdom.top();
+    PackedZoneDomain::refineInterval(s, v, iv);
+    return s;
+  });
+  PackedOctagonDomain podom;
+  checkBackward(podom, [&](const Value *v, Interval iv) {
+    auto s = podom.top();
+    PackedOctagonDomain::refineInterval(s, v, iv);
+    return s;
+  });
+
+  KnownBitsDomain kbdom;
+  AbstractDomain<Transition, KnownBitsState> *kbAbs = &kbdom;
+  EXPECT_TRUE(kbAbs->supportsBackwardPost());
+  GaugeDomain gdom;
+  AbstractDomain<Transition, GaugeState> *gAbs = &gdom;
+  EXPECT_TRUE(gAbs->supportsBackwardPost());
+
+  ReducedSplitWrappedKnownBitsDomain swkb;
+  AbstractDomain<Transition, ReducedSplitWrappedKnownBitsState> *swkbAbs = &swkb;
+  EXPECT_TRUE(swkbAbs->supportsBackwardPost());
+  auto swkbPost = swkb.top();
+  swkbPost.splitWrapped.set(y, SplitWrappedInterval::fromSignedRange(5, 10, 32));
+  swkb.reduce(swkbPost);
+  auto swkbBack = swkbAbs->backwardPost(edge, swkb.top(), swkbPost);
+  EXPECT_EQ(swkb.queryInterval(swkbBack, x), (Interval{4, 9, false}));
+
+  ZoneSplitWrappedDomain redDom;
+  AbstractDomain<Transition, ZoneSplitWrappedDomain::State> *redAbs = &redDom;
+  EXPECT_TRUE(redAbs->supportsBackwardPost());
+  auto redPost = redDom.top();
+  ZoneDomain::refineInterval(redPost.first, y, {5, 10, false});
+  redDom.reduce(redPost);
+  auto redBack = redAbs->backwardPost(edge, redDom.top(), redPost);
+  EXPECT_EQ(redDom.queryInterval(redBack, x), (Interval{4, 9, false}));
+
+  CongruenceDomain congDom;
+  ReducedNumericCongruenceDomain<IntervalDomain> congProd(idom, congDom);
+  AbstractDomain<Transition, decltype(congProd)::State> *congAbs = &congProd;
+  EXPECT_TRUE(congAbs->supportsBackwardPost());
+  auto cpPost = congProd.top();
+  cpPost.first.set(y, Interval::point(6));
+  cpPost.second.set(y, Congruence::constant(6));
+  auto cpBack = congAbs->backwardPost(edge, congProd.top(), cpPost);
+  EXPECT_EQ(congProd.queryInterval(cpBack, x), Interval::point(5));
+
+  PartitioningDomain<Transition, IntervalDomain> partDom(idom);
+  PlasmaStats stats;
+  StatsWrapperDomain<Transition,
+                     PartitioningDomain<Transition, IntervalDomain>::State>
+      wrappedPart(stats, partDom);
+  EXPECT_TRUE(wrappedPart.supportsBackwardPost());
+  auto wpBack = wrappedPart.backwardPost(edge, partDom.top(),
+                                         partDom.lift([&] {
+                                           auto s = idom.top();
+                                           s.set(y, Interval::point(7));
+                                           return s;
+                                         }()));
+  EXPECT_EQ(partDom.queryInterval(wpBack, x), Interval::point(6));
+}
+
+TEST(PlasmaDomain, NonRelationalAndSymbolicVariableTransforms) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i32 %a, i32 %b, i32 %c, i8* %p, i8* %q) {
+      ret void
+    })IR",
+                                   "NonRelTransforms");
+  auto *f = module->getFunction("f");
+  auto *a = f->getArg(0);
+  auto *b = f->getArg(1);
+  auto *c = f->getArg(2);
+  auto *p = f->getArg(3);
+  auto *q = f->getArg(4);
+
+  // IntervalDomain + minimize
+  {
+    IntervalDomain id;
+    auto s = id.top();
+    s.set(a, {1, 5, false});
+    s.set(b, {10, 20, false});
+    s.setPointer(p, PointerAbstractValue::nullPtr());
+    auto ex = id.expand(s, a, c);
+    EXPECT_EQ(id.queryInterval(ex, c), (Interval{1, 5, false}));
+    ex = id.forget(ex, std::vector<const Value *>{a, p});
+    EXPECT_TRUE(id.queryInterval(ex, a).isTop());
+    EXPECT_TRUE(id.queryPointer(ex, p).isTop());
+    auto pr = id.project(ex, {b});
+    EXPECT_TRUE(id.queryInterval(pr, c).isTop());
+    EXPECT_EQ(id.queryInterval(pr, b), (Interval{10, 20, false}));
+    auto rn = id.rename(pr, {{b, a}});
+    EXPECT_TRUE(id.queryInterval(rn, b).isTop());
+    EXPECT_EQ(id.queryInterval(rn, a), (Interval{10, 20, false}));
+    auto minS = id.minimize(rn);
+    EXPECT_EQ(minS, rn);
+    EXPECT_TRUE(id.isBottom(id.minimize(id.bottom())));
+    EXPECT_THROW(id.rename(s, {{a, b}, {c, b}}), std::invalid_argument);
+    EXPECT_THROW(id.expand(s, a, p), std::invalid_argument);
+  }
+
+  // Congruence, WrappedInterval, SplitWrappedInterval, KnownBits
+  {
+    CongruenceDomain cd;
+    auto cs = cd.top();
+    cs.set(a, Congruence::create(4, 2));
+    cs = cd.expand(cs, a, b);
+    EXPECT_EQ(cs.get(b), Congruence::create(4, 2));
+    cs = cd.rename(cs, {{a, b}, {b, c}});
+    EXPECT_TRUE(cs.get(a).isTop());
+    EXPECT_EQ(cs.get(b), Congruence::create(4, 2));
+    EXPECT_EQ(cs.get(c), Congruence::create(4, 2));
+    cs = cd.project(cs, {b});
+    EXPECT_TRUE(cs.get(c).isTop());
+    EXPECT_EQ(cd.minimize(cs).get(b), Congruence::create(4, 2));
+
+    WrappedIntervalDomain wd;
+    auto ws = wd.top();
+    ws.set(a, WrappedInterval::makeRange(2, 6, 32));
+    ws.setOrigin(b, {a, 1, 1});
+    ws = wd.expand(ws, a, c);
+    EXPECT_EQ(wd.queryInterval(ws, c), (Interval{2, 6, false}));
+    ws = wd.forget(ws, a);
+    EXPECT_FALSE(ws.getOrigin(b).has_value());
+
+    SplitWrappedIntervalDomain swd;
+    auto sws = swd.top();
+    sws.set(a, SplitWrappedInterval::fromSignedRange(3, 9, 32));
+    sws = swd.expand(sws, a, b);
+    EXPECT_EQ(swd.queryInterval(sws, b), (Interval{3, 9, false}));
+    sws = swd.project(sws, {b});
+    EXPECT_TRUE(swd.queryInterval(sws, a).isTop());
+
+    KnownBitsDomain kbd;
+    auto kbs = kbd.top();
+    kbs.set(a, KnownBitsValue::constant(llvm::APInt(32, 12)));
+    kbs = kbd.expand(kbs, a, b);
+    EXPECT_EQ(kbd.queryInterval(kbs, b), Interval::point(12));
+    kbs = kbd.rename(kbs, {{b, c}});
+    EXPECT_FALSE(kbs.get(b).has_value());
+    EXPECT_EQ(kbd.queryInterval(kbs, b), machine_integer::range(32));
+    EXPECT_EQ(kbd.queryInterval(kbs, c), Interval::point(12));
+  }
+
+  // Symbolic domains + Non-relational reduced products
+  {
+    SignDomain sd;
+    auto ss = sd.top();
+    ss.set(a, SignValue(SignValue::Kind::GTZ));
+    ss = sd.expand(ss, a, b);
+    EXPECT_EQ(ss.get(b), SignValue(SignValue::Kind::GTZ));
+    ss = sd.rename(ss, {{a, c}, {b, a}});
+    EXPECT_EQ(ss.get(c), SignValue(SignValue::Kind::GTZ));
+    EXPECT_EQ(ss.get(a), SignValue(SignValue::Kind::GTZ));
+    ss = sd.project(ss, {c});
+    EXPECT_TRUE(ss.get(a).isTop());
+
+    ExplicitValueDomain ed;
+    auto es = ed.top();
+    es.set(a, ExplicitValue::constant(llvm::APInt(32, 7)));
+    es = ed.expand(es, a, b);
+    EXPECT_EQ(ExplicitValueDomain::queryConstant(es, b),
+              std::optional<int64_t>(7));
+    es = ed.forget(es, std::vector<const Value *>{a, b});
+    EXPECT_EQ(ExplicitValueDomain::queryConstant(es, a), std::nullopt);
+    EXPECT_EQ(ExplicitValueDomain::queryConstant(es, b), std::nullopt);
+
+    NonZeroDomain nzd;
+    auto nzs = nzd.top();
+    nzs.set(p, NonZeroFact::NonZero);
+    nzs = nzd.expand(nzs, p, q);
+    EXPECT_EQ(nzs.get(q), NonZeroFact::NonZero);
+    nzs = nzd.project(nzs, {q});
+    EXPECT_TRUE(nzs.get(p) == NonZeroFact::Top);
+
+    UninitializedDomain ud;
+    auto us = ud.top();
+    us.setScalar(a, UninitializedValue::initialized());
+    us = ud.expand(us, a, b);
+    EXPECT_EQ(us.getScalar(b), UninitializedValue::initialized());
+
+    LifetimeDomain ld;
+    auto ls = ld.top();
+    ls.setPointer(p, PointerAbstractValue::singleton(1));
+    ls = ld.rename(ls, {{p, q}});
+    ASSERT_TRUE(ls.getPointer(q).has_value());
+    EXPECT_EQ(ls.getPointer(q)->singleKnownRegionId(),
+              std::optional<uint32_t>(1));
+    EXPECT_TRUE(ld.isTop(ld.forget(ls, q)));
+
+    ReducedSplitWrappedKnownBitsDomain swkb;
+    auto rp = swkb.top();
+    rp.splitWrapped.set(a, SplitWrappedInterval::fromSignedRange(4, 7, 32));
+    rp.knownBits.set(a, KnownBitsValue::fromConstantRange(
+                            llvm::ConstantRange(llvm::APInt(32, 6),
+                                                llvm::APInt(32, 8))));
+    swkb.reduce(rp);
+    rp = swkb.expand(rp, a, b);
+    EXPECT_EQ(swkb.queryInterval(rp, b), (Interval{6, 7, false}));
+    rp = swkb.project(rp, {b});
+    EXPECT_FALSE(rp.splitWrapped.get(a).has_value());
+    EXPECT_FALSE(rp.knownBits.get(a).has_value());
+    EXPECT_EQ(swkb.queryInterval(rp, a), machine_integer::range(32));
+    rp = swkb.minimize(rp);
+    EXPECT_EQ(swkb.queryInterval(rp, b), (Interval{6, 7, false}));
+
+    ReducedSignExplicitValueDomain rse;
+    auto rses = rse.top();
+    rses.sign.set(a, SignValue(SignValue::Kind::LTZ));
+    rses.explicitVal.set(a, ExplicitValue::constant(llvm::APInt(32, -5)));
+    rses = rse.expand(rses, a, b);
+    EXPECT_EQ(rse.queryInterval(rses, b), Interval::point(-5));
+    rses = rse.forget(rses, a);
+    EXPECT_TRUE(rses.sign.get(a).isTop());
+    EXPECT_EQ(ExplicitValueDomain::queryConstant(rses.explicitVal, a),
+              std::nullopt);
+    EXPECT_EQ(rse.queryInterval(rses, a), machine_integer::range(32));
+
+    IntervalDomain id;
+    CongruenceDomain cd;
+    ReducedNumericCongruenceDomain<IntervalDomain> rnc(id, cd);
+    auto rncs = rnc.top();
+    rncs.first.set(a, {1, 8, false});
+    rncs.second.set(a, Congruence::create(4, 2)); // [2, 6]
+    rncs = rnc.expand(rncs, a, b);
+    EXPECT_EQ(rnc.queryInterval(rncs, b), (Interval{2, 6, false}));
+    rncs = rnc.project(rncs, {b});
+    EXPECT_TRUE(rnc.queryInterval(rncs, a).isTop());
+    rncs = rnc.minimize(rncs);
+    EXPECT_EQ(rnc.queryInterval(rncs, b), (Interval{2, 6, false}));
+  }
 }
 } // namespace

@@ -8,6 +8,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/WrappedIntervalDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
@@ -1930,6 +1932,182 @@ WrappedIntervalState WrappedIntervalDomain::join(const State &a,
   return r;
 }
 
+WrappedIntervalState WrappedIntervalDomain::meet(const State &a,
+                                                 const State &b) const {
+  if (a.isBottom() || b.isBottom())
+    return bottom();
+  if (&a == &b)
+    return a;
+  State r(false);
+  if (a.values_.sameBacking(b.values_)) {
+    r.values_ = a.values_;
+  } else if (b.values().empty()) {
+    r.values_ = a.values_;
+  } else if (a.values().empty()) {
+    r.values_ = b.values_;
+  } else {
+    auto &rv = r.values_.write();
+    rv.reserve(a.values().size() + b.values().size());
+    for (const auto &kv : a.values()) {
+      auto ob = b.get(kv.first);
+      WrappedInterval wv = ob ? kv.second.meet(*ob) : kv.second;
+      if (wv.isBottom())
+        return bottom();
+      if (!wv.isTop())
+        rv.try_emplace(kv.first, std::move(wv));
+    }
+    for (const auto &kv : b.values()) {
+      if (!a.get(kv.first).has_value() && !kv.second.isTop())
+        rv.try_emplace(kv.first, kv.second);
+    }
+    if (rv.empty())
+      r.values_.clear();
+  }
+  if (a.origins_.sameBacking(b.origins_)) {
+    r.origins_ = a.origins_;
+    r.originUsers_ = a.originUsers_;
+  } else if (b.origins().empty()) {
+    r.origins_ = a.origins_;
+    r.originUsers_ = a.originUsers_;
+  } else if (a.origins().empty()) {
+    r.origins_ = b.origins_;
+    r.originUsers_ = b.originUsers_;
+  } else {
+    r.origins_ = a.origins_;
+    r.originUsers_ = a.originUsers_;
+    for (const auto &kv : b.origins()) {
+      auto old = a.getOrigin(kv.first);
+      if (!old)
+        r.setOrigin(kv.first, kv.second);
+      else if (old->sameRelation(kv.second) && !old->fromInstruction &&
+               kv.second.fromInstruction) {
+        old->fromInstruction = true;
+        r.origins_.write()[kv.first] = *old;
+      }
+    }
+  }
+  bool hitBottom = false;
+  if (a.regionMemory_.sameBacking(b.regionMemory_) || b.regionMemory().empty()) {
+    r.regionMemory_ = a.regionMemory_;
+  } else if (a.regionMemory().empty()) {
+    r.regionMemory_ = b.regionMemory_;
+  } else {
+    r.regionMemory() = a.regionMemory();
+    r.regionMemory().meetWithFn(b.regionMemory(),
+                                [&](const Interval &lhs, const Interval &rhs) {
+                                  Interval m = lhs.intersect(rhs);
+                                  if (m.isBottom())
+                                    hitBottom = true;
+                                  return m;
+                                });
+    if (hitBottom)
+      return bottom();
+  }
+  const auto &az = a.zeroInitRegions();
+  const auto &bz = b.zeroInitRegions();
+  if (a.wrappedRegionMemory_.sameBacking(b.wrappedRegionMemory_)) {
+    r.wrappedRegionMemory_ = a.wrappedRegionMemory_;
+  } else {
+    const auto &awm = a.wrappedRegionMemory();
+    const auto &bwm = b.wrappedRegionMemory();
+    if (!awm.empty() || !bwm.empty()) {
+      State::WrappedRegionMap *rwm = nullptr;
+      auto putWrapped = [&](const RegionKey &k, WrappedInterval wv) {
+        if (!rwm)
+          rwm = &r.wrappedRegionMemory();
+        rwm->emplace(k, std::move(wv));
+      };
+      for (const auto &kv : awm) {
+        auto it = bwm.find(kv.first);
+        WrappedInterval wv = kv.second;
+        if (it != bwm.end()) {
+          if (it->second.width() == kv.second.width())
+            wv = kv.second.meet(it->second);
+        } else if (bz.count(kv.first.regionId) != 0) {
+          wv = kv.second.meet(
+              WrappedInterval::point(0, kv.second.width()));
+        }
+        if (wv.isBottom())
+          return bottom();
+        if (!wv.isTop())
+          putWrapped(kv.first, std::move(wv));
+      }
+      for (const auto &kv : bwm) {
+        if (awm.count(kv.first) == 0) {
+          WrappedInterval wv = kv.second;
+          if (az.count(kv.first.regionId) != 0) {
+            wv = WrappedInterval::point(0, kv.second.width()).meet(kv.second);
+          }
+          if (wv.isBottom())
+            return bottom();
+          if (!wv.isTop())
+            putWrapped(kv.first, std::move(wv));
+        }
+      }
+    }
+  }
+  if (a.pointerRegionMemory_.sameBacking(b.pointerRegionMemory_) ||
+      b.pointerRegionMemory().empty()) {
+    r.pointerRegionMemory_ = a.pointerRegionMemory_;
+  } else if (a.pointerRegionMemory().empty()) {
+    r.pointerRegionMemory_ = b.pointerRegionMemory_;
+  } else {
+    r.pointerRegionMemory() = a.pointerRegionMemory();
+    r.pointerRegionMemory().meetWithFn(
+        b.pointerRegionMemory(),
+        [&](const PointerAbstractValue &lhs, const PointerAbstractValue &rhs) {
+          PointerAbstractValue m = lhs.narrow(rhs);
+          if (m.isBottom())
+            hitBottom = true;
+          return m;
+        });
+    if (hitBottom)
+      return bottom();
+  }
+  if (a.pointers_.sameBacking(b.pointers_) || b.pointers().empty()) {
+    r.pointers_ = a.pointers_;
+  } else if (a.pointers().empty()) {
+    r.pointers_ = b.pointers_;
+  } else {
+    auto &rp = r.pointers_.write();
+    rp.reserve(a.pointers().size() + b.pointers().size());
+    for (const auto &kv : a.pointers()) {
+      auto ob = b.getPointer(kv.first);
+      PointerAbstractValue pv = ob ? kv.second.narrow(*ob) : kv.second;
+      if (pv.isBottom())
+        return bottom();
+      if (!pv.isTop())
+        rp.try_emplace(kv.first, std::move(pv));
+    }
+    for (const auto &kv : b.pointers()) {
+      if (!a.getPointer(kv.first).has_value() && !kv.second.isTop())
+        rp.try_emplace(kv.first, kv.second);
+    }
+    if (rp.empty())
+      r.pointers_.clear();
+  }
+  if (a.zeroInitRegions_.sameBacking(b.zeroInitRegions_) || bz.empty()) {
+    r.zeroInitRegions_ = a.zeroInitRegions_;
+  } else if (az.empty()) {
+    r.zeroInitRegions_ = b.zeroInitRegions_;
+  } else {
+    r.zeroInitRegions() = az;
+    r.zeroInitRegions().insert(bz.begin(), bz.end());
+  }
+  if (!r.origins().empty()) {
+    llvm::SmallVector<const llvm::Value *, 16> originKeys;
+    originKeys.reserve(r.origins().size());
+    for (const auto &kv : r.origins())
+      originKeys.push_back(kv.first);
+    for (const llvm::Value *v : originKeys) {
+      tightenWrappedOperand(r, v, getWrappedValue(r, v));
+      if (r.isBottom())
+        return bottom();
+    }
+  }
+  return r;
+}
+
 WrappedIntervalState WrappedIntervalDomain::widen(const State &previous,
                                                   const State &next) const {
   return widenWithThresholds(previous, next, {});
@@ -3668,4 +3846,157 @@ void WrappedIntervalDomain::refineInterval(State &state, const llvm::Value *v,
       state, v,
       WrappedInterval::makeRange(static_cast<uint64_t>(*bounded.lo),
                                  static_cast<uint64_t>(*bounded.hi), w));
+}
+
+WrappedIntervalState WrappedIntervalDomain::backwardPost(
+    const Transition &t, const State &preInvariant,
+    const State &postState) const {
+  return BackwardTransfer<WrappedIntervalDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
+WrappedIntervalState WrappedIntervalDomain::forget(State s,
+                                                   const llvm::Value *v) const {
+  if (s.isBottom() || !v)
+    return s;
+  s.set(v, WrappedInterval::top());
+  s.forgetOriginRelations(v);
+  s.setPointer(v, PointerAbstractValue::top());
+  return s;
+}
+
+WrappedIntervalState WrappedIntervalDomain::forget(
+    State s, const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (!v)
+      continue;
+    s.set(v, WrappedInterval::top());
+    s.forgetOriginRelations(v);
+    s.setPointer(v, PointerAbstractValue::top());
+  }
+  return s;
+}
+
+WrappedIntervalState WrappedIntervalDomain::project(
+    State s, const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  std::set<const llvm::Value *> dropVars;
+  for (const auto &kv : s.values()) {
+    if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+      dropVars.insert(kv.first);
+  }
+  for (const auto &kv : s.origins()) {
+    if ((!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0) ||
+        (kv.second.base && !llvm::isa<llvm::Constant>(kv.second.base) &&
+         keep.count(kv.second.base) == 0) ||
+        (kv.second.other && !llvm::isa<llvm::Constant>(kv.second.other) &&
+         keep.count(kv.second.other) == 0)) {
+      dropVars.insert(kv.first);
+    }
+  }
+  for (const auto &kv : s.pointers()) {
+    if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+      dropVars.insert(kv.first);
+  }
+  for (const llvm::Value *v : dropVars) {
+    s.set(v, WrappedInterval::top());
+    s.forgetOriginRelations(v);
+    s.setPointer(v, PointerAbstractValue::top());
+  }
+  return s;
+}
+
+WrappedIntervalState WrappedIntervalDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+  const State before = s;
+  for (const auto &entry : names) {
+    s.set(entry.first, WrappedInterval::top());
+    s.set(entry.second, WrappedInterval::top());
+    s.forgetOriginRelations(entry.first);
+    s.forgetOriginRelations(entry.second);
+    s.setPointer(entry.first, PointerAbstractValue::top());
+    s.setPointer(entry.second, PointerAbstractValue::top());
+  }
+  for (const auto &entry : names) {
+    if (auto wv = before.get(entry.first))
+      s.set(entry.second, *wv);
+    if (auto pv = before.getPointer(entry.first))
+      s.setPointer(entry.second, *pv);
+  }
+  for (const auto &entry : before.origins()) {
+    auto key = names.find(entry.first);
+    auto base = names.find(entry.second.base);
+    if (key == names.end()) {
+      bool overwritten = false;
+      for (const auto &r : names)
+        overwritten |= (r.second == entry.first);
+      if (overwritten)
+        continue;
+    }
+    auto origin = entry.second;
+    if (base != names.end()) {
+      origin.base = base->second;
+    } else {
+      bool overwritten = false;
+      for (const auto &r : names)
+        overwritten |= (r.second == origin.base);
+      if (overwritten)
+        continue;
+    }
+    if (origin.other) {
+      auto other = names.find(origin.other);
+      if (other != names.end()) {
+        origin.other = other->second;
+      } else {
+        bool overwritten = false;
+        for (const auto &r : names)
+          overwritten |= (r.second == origin.other);
+        if (overwritten)
+          continue;
+      }
+    }
+    origin.fromInstruction = false;
+    s.setOrigin(key == names.end() ? entry.first : key->second, origin);
+  }
+  return s;
+}
+
+WrappedIntervalState WrappedIntervalDomain::expand(
+    State s, const llvm::Value *var, const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s = forget(std::move(s), newVar);
+  if (auto wv = s.get(var))
+    s.set(newVar, *wv);
+  if (auto pv = s.getPointer(var))
+    s.setPointer(newVar, *pv);
+  return s;
+}
+
+WrappedIntervalState WrappedIntervalDomain::minimize(State s) const {
+  if (s.isBottom())
+    return bottom();
+  if (!s.values_.empty()) {
+    auto &m = s.values_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const WrappedInterval &wv) { return wv.isTop(); });
+    if (m.empty())
+      s.values_.clear();
+  }
+  if (!s.pointers_.empty()) {
+    auto &m = s.pointers_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const PointerAbstractValue &pv) { return pv.isTop(); });
+    if (m.empty())
+      s.pointers_.clear();
+  }
+  return s;
 }

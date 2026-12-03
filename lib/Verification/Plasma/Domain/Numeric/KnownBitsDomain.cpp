@@ -6,6 +6,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/KnownBitsDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -2205,6 +2207,91 @@ KnownBitsState KnownBitsDomain::assumeCondition(const State &in,
                                                 const llvm::Value *condition,
                                                 bool truthy) const {
   return refineForCondition(in, condition, truthy);
+}
+
+KnownBitsState KnownBitsDomain::backwardPost(const Transition &t,
+                                             const State &preInvariant,
+                                             const State &postState) const {
+  return BackwardTransfer<KnownBitsDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
+KnownBitsState KnownBitsDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || !v)
+    return s;
+  s.set(v, KnownBitsValue::top(kbBitWidth(v)));
+  return s;
+}
+
+KnownBitsState
+KnownBitsDomain::forget(State s,
+                        const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (v)
+      s.set(v, KnownBitsValue::top(kbBitWidth(v)));
+  }
+  return s;
+}
+
+KnownBitsState
+KnownBitsDomain::project(State s,
+                         const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  if (!s.values().empty()) {
+    std::vector<const llvm::Value *> drop;
+    for (const auto &kv : s.values()) {
+      if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+    for (const llvm::Value *v : drop)
+      s.set(v, KnownBitsValue::top(kbBitWidth(v)));
+  }
+  return s;
+}
+
+KnownBitsState KnownBitsDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+  const State before = s;
+  for (const auto &entry : names) {
+    s.set(entry.first, KnownBitsValue::top(kbBitWidth(entry.first)));
+    s.set(entry.second, KnownBitsValue::top(kbBitWidth(entry.second)));
+  }
+  for (const auto &entry : names) {
+    if (auto kb = before.get(entry.first))
+      s.set(entry.second, *kb);
+  }
+  return s;
+}
+
+KnownBitsState KnownBitsDomain::expand(State s, const llvm::Value *var,
+                                       const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s = forget(std::move(s), newVar);
+  if (auto kb = s.get(var))
+    s.set(newVar, *kb);
+  return s;
+}
+
+KnownBitsState KnownBitsDomain::minimize(State s) const {
+  if (s.isBottom())
+    return bottom();
+  if (!s.values_.empty()) {
+    auto &m = s.values_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const KnownBitsValue &kb) { return kb.isTop(); });
+    if (m.empty())
+      s.values_.clear();
+  }
+  return s;
 }
 
 void KnownBitsState::print(llvm::raw_ostream &out) const {

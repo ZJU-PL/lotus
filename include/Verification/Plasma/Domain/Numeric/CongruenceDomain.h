@@ -17,6 +17,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/Integer.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
@@ -26,9 +27,12 @@
 #include "Verification/Plasma/RegionMemoryMap.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <unordered_map>
+#include <vector>
 
 namespace llvm {
 class Module;
@@ -399,6 +403,16 @@ public:
     return narrow(prev, next);
   }
   bool supportsNarrowing() const override { return true; }
+
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
 
   State post(const Transition &t, const State &in) const override;
   bool supportsBackwardPost() const override { return true; }

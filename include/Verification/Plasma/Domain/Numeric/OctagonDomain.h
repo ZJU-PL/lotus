@@ -15,6 +15,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/OctagonMatrix.h"
@@ -464,6 +465,21 @@ public:
     return a.narrow(b);
   }
   bool supportsMeet() const override { return true; }
+
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
+
+  static void forgetScalar(State &state, const llvm::Value *v);
+  static void renameScalars(
+      State &state,
+      const std::map<const llvm::Value *, const llvm::Value *> &renaming);
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
   static void assignLinear(State &state, const llvm::Value *destination,
@@ -492,6 +508,9 @@ public:
                                    const llvm::Instruction *segmentStart,
                                    const llvm::Instruction *stopBefore) const;
   OctagonState post(const Transition &t, const OctagonState &in) const override;
+  bool supportsBackwardPost() const override { return true; }
+  OctagonState backwardPost(const Transition &t, const OctagonState &preInvariant,
+                            const OctagonState &postState) const override;
   OctagonState postCall(const Transition &t,
                         const OctagonState &callerState) const override;
   OctagonState postReturn(const Transition &t, const OctagonState &callerState,

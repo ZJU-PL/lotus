@@ -1,8 +1,10 @@
 #include "llvm/IR/Instructions.h"
 
 #include "TestUtils/LLVMHelpers.h"
+#include "Verification/Plasma/Domain/Core/PartitioningDomain.h"
 #include "Verification/Plasma/Domain/Core/ProductDomain.h"
 #include "Verification/Plasma/Domain/Core/ReducedProductDomain.h"
+#include "Verification/Plasma/Domain/Numeric/NumericDomain.h"
 #include "Verification/Plasma/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Plasma/Domain/Numeric/PackedOctagonDomain.h"
 #include "Verification/Plasma/Domain/Numeric/PackedZoneDomain.h"
@@ -743,6 +745,218 @@ TEST(PlasmaZoneDomainTest, ConfigurableCapacityCapsAndUnaryFallbacks) {
   m2.setMaxEntries(5);
   m1.joinWith(m2);
   EXPECT_EQ(m1.maxEntries(), 5u);
+}
+
+TEST(PlasmaZoneDomainTest, NumericDomainRelationalAPIForZoneAndPackedDomains) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @f(i32 %x, i32 %y, i32 %z) {
+    entry:
+      ret void
+    }
+  )",
+                              "NumericRelationalZones");
+  auto *F = M->getFunction("f");
+  Value *x = F->getArg(0), *y = F->getArg(1), *z = F->getArg(2);
+
+  auto runChecks = [&](auto &dom) {
+    using Dom = std::decay_t<decltype(dom)>;
+    NumericDomain<Dom> api(dom);
+    auto st = dom.top();
+    // x - y <= 3, y - z <= 2 => transitive x - z <= 5
+    LinearExpression eXY;
+    eXY.terms[x] = 1;
+    eXY.terms[y] = -1;
+    eXY.constant = -3;
+    LinearExpression eYZ;
+    eYZ.terms[y] = 1;
+    eYZ.terms[z] = -1;
+    eYZ.constant = -2;
+    st = api.add(st, {{eXY, LinearRelation::LessEqual},
+                      {eYZ, LinearRelation::LessEqual}});
+
+    LinearExpression qXZ;
+    qXZ.terms[x] = 1;
+    qXZ.terms[z] = -1;
+    EXPECT_EQ(api.query(st, qXZ).hi, std::optional<int64_t>(5));
+    LinearExpression eXZ;
+    eXZ.terms[x] = 1;
+    eXZ.terms[z] = -1;
+    eXZ.constant = -5;
+    EXPECT_TRUE(api.entails(st, {eXZ, LinearRelation::LessEqual}));
+
+    const auto csts = api.toConstraints(st);
+    EXPECT_FALSE(csts.empty());
+
+    // Batch forget y still preserves x - z <= 5
+    auto forgotten = api.forget(st, std::vector<const Value *>{y});
+    EXPECT_EQ(api.query(forgotten, qXZ).hi, std::optional<int64_t>(5));
+
+    // Backward assignment: z = y + 1 with post z <= 10 and pre-bound
+    auto preInv = api.refine(dom.top(), y, {0, 20, false});
+    auto post = api.refine(dom.top(), z, {std::nullopt, 10, false});
+    LinearExpression rhs;
+    rhs.terms[y] = 1;
+    rhs.constant = 1;
+    auto pre = api.backwardAssign(preInv, post, z, rhs);
+    EXPECT_EQ(api.query(pre, y), (Interval{0, 9, false}));
+  };
+
+  ZoneDomain zdom;
+  PackedZoneDomain pzdom;
+  PackedOctagonDomain podom;
+  runChecks(zdom);
+  runChecks(pzdom);
+  runChecks(podom);
+}
+
+TEST(PlasmaZoneDomainTest,
+     RelationalTransformsForgetProjectRenameExpandMinimize) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @f(i32 %x, i32 %y, i32 %z, i32 %w, i32 %u, i8* %p, i8* %q) {
+    entry:
+      ret void
+    }
+  )",
+                              "RelationalTransforms");
+  auto *F = M->getFunction("f");
+  Value *x = F->getArg(0), *y = F->getArg(1), *z = F->getArg(2),
+        *w = F->getArg(3), *u = F->getArg(4), *p = F->getArg(5),
+        *q = F->getArg(6);
+
+  auto makeDiffLe = [](Value *lhs, Value *rhs, int64_t c) {
+    LinearConstraint lc;
+    lc.expression.terms[lhs] = 1;
+    lc.expression.terms[rhs] = -1;
+    lc.expression.constant = -Integer(c);
+    lc.relation = LinearRelation::LessEqual;
+    return lc;
+  };
+
+  auto checkRelationalDomain = [&](auto &dom, const char *label) {
+    SCOPED_TRACE(label);
+    using Dom = std::decay_t<decltype(dom)>;
+    NumericDomain<Dom> api(dom);
+    auto diffHi = [&](const auto &s, Value *lhs, Value *rhs) {
+      LinearExpression e;
+      e.terms[lhs] = 1;
+      e.terms[rhs] = -1;
+      return api.query(s, e).hi;
+    };
+    auto st = dom.top();
+    Dom::refineInterval(st, x, {0, 10, false});
+    Dom::refineInterval(st, w, {0, 10, false});
+    // x - y <= 1, y - z <= 2 => x - z <= 3, and z - w <= 4 => x - w <= 7
+    Dom::addConstraints(
+        st, {makeDiffLe(x, y, 1), makeDiffLe(y, z, 2), makeDiffLe(z, w, 4)});
+    st.setPointer(p, PointerAbstractValue::singleton(1, {0, 4, false},
+                                                     Interval::point(8), false));
+
+    // expand(x, u): copies unary & binary constraints without equating x == u.
+    auto ex = dom.expand(st, x, u);
+    EXPECT_EQ(Dom::queryInterval(ex, u), (Interval{0, 10, false}));
+    EXPECT_EQ(diffHi(ex, u, z), std::optional<int64_t>(3));
+    EXPECT_EQ(diffHi(ex, x, u), std::optional<int64_t>(10));
+    EXPECT_EQ(diffHi(ex, u, x), std::optional<int64_t>(10));
+    // Expanding pointer p -> q duplicates pointer info too.
+    auto exPtr = dom.expand(ex, p, q);
+    EXPECT_EQ(Dom::queryPointer(exPtr, q).offset, (Interval{0, 4, false}));
+
+    // project(ex, {x, w}): preserves transitive x - w <= 7!
+    auto proj = dom.project(ex, {x, w});
+    EXPECT_TRUE(Dom::queryInterval(proj, y).isTop());
+    EXPECT_TRUE(Dom::queryInterval(proj, z).isTop());
+    EXPECT_TRUE(Dom::queryInterval(proj, u).isTop());
+    EXPECT_EQ(diffHi(proj, x, w), std::optional<int64_t>(7));
+
+    // forget batch preserves remaining transitive edge.
+    auto batchForgot = dom.forget(st, std::vector<const Value *>{y, z});
+    EXPECT_TRUE(Dom::queryInterval(batchForgot, y).isTop());
+    EXPECT_EQ(diffHi(batchForgot, x, w), std::optional<int64_t>(7));
+
+    // rename swap + overwrite target
+    auto swapped = dom.rename(st, {{x, z}, {z, x}});
+    EXPECT_EQ(diffHi(swapped, z, y), std::optional<int64_t>(1));
+    EXPECT_EQ(diffHi(swapped, y, x), std::optional<int64_t>(2));
+    EXPECT_EQ(Dom::queryInterval(swapped, z), (Interval{0, 10, false}));
+    EXPECT_THROW(dom.rename(st, {{x, u}, {y, u}}), std::invalid_argument);
+    EXPECT_THROW(dom.expand(st, x, p), std::invalid_argument);
+
+    // minimize preserves meaning while canonicalizing/splitting isolated packs.
+    auto singleProj = dom.project(st, {x});
+    auto minimized = dom.minimize(singleProj);
+    EXPECT_EQ(Dom::queryInterval(minimized, x), (Interval{0, 10, false}));
+    if constexpr (std::is_same<Dom, PackedZoneDomain>::value ||
+                  std::is_same<Dom, PackedOctagonDomain>::value) {
+      EXPECT_EQ(minimized.packCount(), 0u);
+    }
+  };
+
+  ZoneDomain zdom;
+  OctagonDomain odom;
+  PackedZoneDomain pzdom;
+  PackedOctagonDomain podom;
+  checkRelationalDomain(zdom, "Zone");
+  checkRelationalDomain(odom, "Octagon");
+  checkRelationalDomain(pzdom, "PackedZone");
+  checkRelationalDomain(podom, "PackedOctagon");
+
+  // Capacity fallback on PackedOctagonDomain & ZoneDomain expand.
+  {
+    PackedOctagonDomain capPo;
+    capPo.setMaxPackSize(2);
+    auto st = capPo.top();
+    PackedOctagonDomain::refineInterval(st, x, {1, 5, false});
+    PackedOctagonDomain::addConstraints(st, {makeDiffLe(x, y, 2)}, 2);
+    auto ex = capPo.expand(st, x, u);
+    EXPECT_EQ(PackedOctagonDomain::queryInterval(ex, u), (Interval{1, 5, false}));
+  }
+
+  // Combinators over relational domains: PartitioningDomain, ReducedDomainProduct,
+  // ProductDomain
+  {
+    PartitioningDomain<Transition, ZoneDomain> partZ(zdom);
+    auto s1 = zdom.top();
+    ZoneDomain::refineInterval(s1, x, {1, 3, false});
+    auto s2 = zdom.top();
+    ZoneDomain::refineInterval(s2, x, {10, 12, false});
+    auto ps = partZ.join(partZ.lift(s1, PartitionKey::singleton(y, 0)),
+                         partZ.lift(s2, PartitionKey::singleton(y, 1)));
+    EXPECT_EQ(ps.size(), 2u);
+    auto pRenamed = partZ.rename(ps, {{y, w}});
+    EXPECT_EQ(pRenamed.size(), 2u);
+    EXPECT_EQ(pRenamed.partitions().begin()->first.get(w),
+              std::optional<int64_t>(0));
+    auto pForgot = partZ.forget(pRenamed, w);
+    EXPECT_EQ(pForgot.size(), 1u);
+    EXPECT_EQ(partZ.queryInterval(pForgot, x), (Interval{1, 12, false}));
+
+    ZoneSplitWrappedDomain zsw;
+    auto zs = zsw.top();
+    ZoneDomain::refineInterval(zs.first, x, {2, 8, false});
+    ZoneDomain::addConstraints(zs.first, {makeDiffLe(y, x, 1)});
+    zsw.reduce(zs);
+    zs = zsw.expand(zs, x, u);
+    EXPECT_EQ(zsw.queryInterval(zs, u), (Interval{2, 8, false}));
+    zs = zsw.project(zs, {y, u});
+    EXPECT_TRUE(zsw.queryInterval(zs, x).isTop());
+    EXPECT_EQ(ZoneDomain::queryDiffBound(zs.first, y, u),
+              std::optional<int64_t>(1));
+
+    ProductDomain<Transition, ZoneDomain, OctagonDomain> prod(zdom, odom);
+    auto pr = prod.top();
+    ZoneDomain::refineInterval(std::get<0>(pr), x, {0, 5, false});
+    OctagonDomain::refineInterval(std::get<1>(pr), x, {2, 9, false});
+    pr = prod.expand(pr, x, u);
+    EXPECT_EQ(ZoneDomain::queryInterval(std::get<0>(pr), u),
+              (Interval{0, 5, false}));
+    EXPECT_EQ(OctagonDomain::queryInterval(std::get<1>(pr), u),
+              (Interval{2, 9, false}));
+    pr = prod.minimize(pr);
+    EXPECT_EQ(ZoneDomain::queryInterval(std::get<0>(pr), u),
+              (Interval{0, 5, false}));
+  }
 }
 
 } // namespace

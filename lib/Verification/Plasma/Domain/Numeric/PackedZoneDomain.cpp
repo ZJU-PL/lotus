@@ -6,6 +6,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/PackedZoneDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "Verification/Plasma/Domain/Numeric/ZoneTransfer.h"
 
 #include "llvm/Support/raw_ostream.h"
@@ -2479,6 +2481,13 @@ PackedZoneState PackedZoneDomain::post(const Transition &t,
   return std::move(out).toState(/*closeAndCheck=*/true);
 }
 
+PackedZoneState PackedZoneDomain::backwardPost(
+    const Transition &t, const PackedZoneState &preInvariant,
+    const PackedZoneState &postState) const {
+  return BackwardTransfer<PackedZoneDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
 PackedZoneState
 PackedZoneDomain::postCall(const Transition &t,
                            const PackedZoneState &callerState) const {
@@ -2677,9 +2686,92 @@ void PackedZoneDomain::refineInterval(PackedZoneState &state,
     state.packs().setUnary(v, next);
 }
 
-void PackedZoneDomain::addConstraints(
-    PackedZoneState &state, const std::vector<LinearConstraint> &constraints) {
+void PackedZoneDomain::forgetScalar(PackedZoneState &state,
+                                    const llvm::Value *v) {
+  if (!v || state.isBottom())
+    return;
+  if (!state.packs().containsUnary(v) && !state.packs().containsPackedVar(v))
+    return;
   WorkingPackedZone work(state);
+  if (work.isBottom) {
+    state = PackedZoneState(true);
+    return;
+  }
+  work.forgetVar(v);
+  state = std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+void PackedZoneDomain::renameScalars(
+    PackedZoneState &state,
+    const std::map<const llvm::Value *, const llvm::Value *> &renaming) {
+  if (renaming.empty() || state.isBottom())
+    return;
+  if (state.hasAnyInfeasiblePack()) {
+    state = PackedZoneState(true);
+    return;
+  }
+  WorkingPackedZone work(state);
+  if (work.isBottom) {
+    state = PackedZoneState(true);
+    return;
+  }
+  for (const auto &entry : renaming) {
+    if (!renaming.count(entry.second))
+      work.forgetVar(entry.second);
+  }
+  PackedZoneState cleaned = std::move(work).toState(/*closeAndCheck=*/true);
+  if (cleaned.isBottom()) {
+    state = PackedZoneState(true);
+    return;
+  }
+
+  auto mapVar = [&](const llvm::Value *v) -> const llvm::Value * {
+    auto it = renaming.find(v);
+    return it != renaming.end() ? it->second : v;
+  };
+
+  PackedZoneState::PackMap nextPacks;
+  cleaned.packs().forEachUnary([&](const llvm::Value *v, const Interval &iv) {
+    if (!iv.isTop())
+      nextPacks.setUnary(mapVar(v), iv);
+  });
+  cleaned.packs().forEachPack([&](PackedZoneState::PackId,
+                                  const PackedZoneState::PackMap::PackEntry &e) {
+    if (!e.domain || !e.vars || e.vars->empty())
+      return;
+    bool touchesPack = false;
+    for (const llvm::Value *v : *e.vars) {
+      if (renaming.count(v) != 0) {
+        touchesPack = true;
+        break;
+      }
+    }
+    if (!touchesPack) {
+      nextPacks.createPack(*e.vars, e.domain);
+      return;
+    }
+    ZonePack renamedPack(*e.domain);
+    std::vector<const llvm::Value *> newVars;
+    newVars.reserve(renamedPack.indexToVar.size());
+    renamedPack.varToIndex.clear();
+    for (std::size_t i = 0; i < renamedPack.indexToVar.size(); ++i) {
+      if (!renamedPack.indexToVar[i])
+        continue;
+      const llvm::Value *nv = mapVar(renamedPack.indexToVar[i]);
+      renamedPack.indexToVar[i] = nv;
+      renamedPack.varToIndex[nv] = i;
+      newVars.push_back(nv);
+    }
+    if (!newVars.empty())
+      nextPacks.createPack(std::move(newVars), std::move(renamedPack));
+  });
+  state.packs() = std::move(nextPacks);
+}
+
+void PackedZoneDomain::addConstraints(
+    PackedZoneState &state, const std::vector<LinearConstraint> &constraints,
+    std::size_t maxPackSize) {
+  WorkingPackedZone work(state, std::max<std::size_t>(2, maxPackSize));
   if (work.isBottom) {
     state = PackedZoneState(true);
     return;
@@ -2690,14 +2782,165 @@ void PackedZoneDomain::addConstraints(
 
 void PackedZoneDomain::assignLinear(PackedZoneState &state,
                                     const llvm::Value *destination,
-                                    const LinearExpression &inputExpression) {
-  WorkingPackedZone work(state);
+                                    const LinearExpression &inputExpression,
+                                    std::size_t maxPackSize) {
+  WorkingPackedZone work(state, std::max<std::size_t>(2, maxPackSize));
   if (work.isBottom) {
     state = PackedZoneState(true);
     return;
   }
   zone_detail::assignLinearInto(work, destination, inputExpression);
   state = std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+void PackedZoneDomain::preimageAffine(PackedZoneState &post,
+                                      const llvm::Value *destination,
+                                      const llvm::Value *source, int sign,
+                                      int64_t offset, std::size_t maxPackSize) {
+  if (!destination || !source || (sign != 1 && sign != -1))
+    return;
+  WorkingPackedZone work(post, std::max<std::size_t>(2, maxPackSize));
+  if (work.isBottom) {
+    post = PackedZoneState(true);
+    return;
+  }
+  auto projectUnary = [&](std::optional<int64_t> lo,
+                          std::optional<int64_t> hi) -> Interval {
+    std::optional<int64_t> pLo, pHi;
+    if (sign == 1) {
+      if (lo) {
+        const __int128 v = static_cast<__int128>(*lo) - offset;
+        if (v >= std::numeric_limits<int64_t>::min() &&
+            v <= std::numeric_limits<int64_t>::max())
+          pLo = static_cast<int64_t>(v);
+      }
+      if (hi) {
+        const __int128 v = static_cast<__int128>(*hi) - offset;
+        if (v >= std::numeric_limits<int64_t>::min() &&
+            v <= std::numeric_limits<int64_t>::max())
+          pHi = static_cast<int64_t>(v);
+      }
+    } else {
+      if (hi) {
+        const __int128 v = static_cast<__int128>(offset) - *hi;
+        if (v >= std::numeric_limits<int64_t>::min() &&
+            v <= std::numeric_limits<int64_t>::max())
+          pLo = static_cast<int64_t>(v);
+      }
+      if (lo) {
+        const __int128 v = static_cast<__int128>(offset) - *lo;
+        if (v >= std::numeric_limits<int64_t>::min() &&
+            v <= std::numeric_limits<int64_t>::max())
+          pHi = static_cast<int64_t>(v);
+      }
+    }
+    return Interval{pLo, pHi, false};
+  };
+
+  auto dstPackId = work.packMap.findPackId(destination);
+  if (!dstPackId) {
+    const Interval *u = work.packMap.findUnary(destination);
+    if (!u)
+      return;
+    const Interval projIv = projectUnary(u->lo, u->hi);
+    work.forgetVar(destination);
+    work.tightenInterval(source, projIv);
+    post = std::move(work).toState(/*closeAndCheck=*/true);
+    return;
+  }
+
+  work.ensurePackClosed(*dstPackId);
+  if (work.isBottom) {
+    post = PackedZoneState(true);
+    return;
+  }
+
+  if (destination == source) {
+    ZonePack *p = work.getMutablePack(*dstPackId);
+    const std::size_t idx = p->varToIndex.lookup(destination);
+    const ZoneMatrix before = p->matrix;
+    const Interval projIv = projectUnary(before.getLo(idx), before.getHi(idx));
+    p->matrix.relaxVarInPlace(idx);
+    p->matrix.tightenUnaryRaw(idx, projIv.lo, projIv.hi);
+    if (sign == 1) {
+      before.forEachRowEdge(idx, [&](std::size_t col, int64_t c) {
+        if (col == idx)
+          return;
+        const __int128 val = static_cast<__int128>(c) + offset;
+        if (val <= std::numeric_limits<int64_t>::max()) {
+          p->matrix.setMinDiff(idx, col,
+                               val < std::numeric_limits<int64_t>::min()
+                                   ? std::numeric_limits<int64_t>::min()
+                                   : static_cast<int64_t>(val));
+        }
+      });
+      for (std::size_t pred : before.preds(idx)) {
+        if (pred == idx)
+          continue;
+        if (auto c = before.getExplicitDiff(pred, idx)) {
+          const __int128 val = static_cast<__int128>(*c) - offset;
+          if (val <= std::numeric_limits<int64_t>::max()) {
+            p->matrix.setMinDiff(pred, idx,
+                                 val < std::numeric_limits<int64_t>::min()
+                                     ? std::numeric_limits<int64_t>::min()
+                                     : static_cast<int64_t>(val));
+          }
+        }
+      }
+    }
+    p->invalidateClosureCache();
+    post = std::move(work).toState(/*closeAndCheck=*/true);
+    return;
+  }
+
+  if (sign == 1) {
+    if (auto pair = work.ensureSamePack(destination, source)) {
+      work.ensurePackClosed(pair->id);
+      if (work.isBottom) {
+        post = PackedZoneState(true);
+        return;
+      }
+      ZonePack *p = work.getMutablePack(pair->id);
+      const ZoneMatrix before = p->matrix;
+      const Interval projIv =
+          projectUnary(before.getLo(pair->idxA), before.getHi(pair->idxA));
+      p->matrix.tightenUnaryRaw(pair->idxB, projIv.lo, projIv.hi);
+      before.forEachRowEdge(pair->idxA, [&](std::size_t col, int64_t c) {
+        if (col == pair->idxA || col == pair->idxB)
+          return;
+        const __int128 val = static_cast<__int128>(c) + offset;
+        if (val <= std::numeric_limits<int64_t>::max()) {
+          p->matrix.setMinDiff(pair->idxB, col,
+                               val < std::numeric_limits<int64_t>::min()
+                                   ? std::numeric_limits<int64_t>::min()
+                                   : static_cast<int64_t>(val));
+        }
+      });
+      for (std::size_t pred : before.preds(pair->idxA)) {
+        if (pred == pair->idxA || pred == pair->idxB)
+          continue;
+        if (auto c = before.getExplicitDiff(pred, pair->idxA)) {
+          const __int128 val = static_cast<__int128>(*c) - offset;
+          if (val <= std::numeric_limits<int64_t>::max()) {
+            p->matrix.setMinDiff(pred, pair->idxB,
+                                 val < std::numeric_limits<int64_t>::min()
+                                     ? std::numeric_limits<int64_t>::min()
+                                     : static_cast<int64_t>(val));
+          }
+        }
+      }
+      p->invalidateClosureCache();
+      work.forgetVar(destination);
+      post = std::move(work).toState(/*closeAndCheck=*/true);
+      return;
+    }
+  }
+
+  const Interval dstIv = work.queryInterval(destination);
+  const Interval projIv = projectUnary(dstIv.lo, dstIv.hi);
+  work.forgetVar(destination);
+  work.tightenInterval(source, projIv);
+  post = std::move(work).toState(/*closeAndCheck=*/true);
 }
 
 std::vector<RegionKey>
@@ -2734,6 +2977,206 @@ void PackedZoneDomain::refineRegionMemory(PackedZoneState &state,
   state.regionMemory().refineCellWithFn(
       key, refined,
       [](const Interval &a, const Interval &b) { return a.intersect(b); });
+}
+
+PackedZoneState PackedZoneDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || s.hasAnyInfeasiblePack())
+    return PackedZoneState(true);
+  if (!v)
+    return s;
+  s.setPointer(v, PointerAbstractValue::top());
+  if (!s.packs().containsUnary(v) && !s.packs().containsPackedVar(v))
+    return s;
+  WorkingPackedZone work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedZoneState(true);
+  work.forgetVar(v);
+  return std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+PackedZoneState PackedZoneDomain::forget(
+    State s, const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom() || s.hasAnyInfeasiblePack())
+    return PackedZoneState(true);
+  if (vars.empty())
+    return s;
+  bool touchesPacks = false;
+  for (const llvm::Value *v : vars) {
+    if (!v)
+      continue;
+    s.setPointer(v, PointerAbstractValue::top());
+    if (s.packs().containsUnary(v) || s.packs().containsPackedVar(v))
+      touchesPacks = true;
+  }
+  if (!touchesPacks)
+    return s;
+  WorkingPackedZone work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedZoneState(true);
+  for (const llvm::Value *v : vars) {
+    if (v)
+      work.forgetVar(v);
+  }
+  return std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+PackedZoneState PackedZoneDomain::project(
+    State s, const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom() || s.hasAnyInfeasiblePack())
+    return PackedZoneState(true);
+  std::vector<const llvm::Value *> drop;
+  for (const llvm::Value *v : trackedVariables(s)) {
+    if (v && !llvm::isa<llvm::Constant>(v) && keep.count(v) == 0)
+      drop.push_back(v);
+  }
+  s.pointers().forEach([&](const llvm::Value *v, const PointerAbstractValue &) {
+    if (v && !llvm::isa<llvm::Constant>(v) && keep.count(v) == 0)
+      drop.push_back(v);
+  });
+  return forget(std::move(s), drop);
+}
+
+PackedZoneState PackedZoneDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || s.hasAnyInfeasiblePack())
+    return PackedZoneState(true);
+  if (names.empty())
+    return s;
+
+  renameScalars(s, names);
+  if (s.isBottom())
+    return PackedZoneState(true);
+
+  if (!s.pointers().empty()) {
+    const auto origPtrs = s.pointers();
+    auto nextPtrs = origPtrs;
+    for (const auto &entry : names) {
+      if (!names.count(entry.second))
+        nextPtrs = nextPtrs.erase(entry.second);
+      nextPtrs = nextPtrs.erase(entry.first);
+    }
+    for (const auto &entry : names) {
+      if (const auto *pv = origPtrs.find(entry.first)) {
+        if (!pv->isTop())
+          nextPtrs = nextPtrs.set(entry.second, *pv);
+      }
+    }
+    s.pointers() = std::move(nextPtrs);
+  }
+  return s;
+}
+
+PackedZoneState PackedZoneDomain::expand(State s, const llvm::Value *var,
+                                         const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || s.hasAnyInfeasiblePack())
+    return PackedZoneState(true);
+  if (var == newVar)
+    return s;
+
+  s = forget(std::move(s), newVar);
+  if (auto pv = s.getPointer(var))
+    s.setPointer(newVar, *pv);
+
+  if (const Interval *u = s.packs().findUnary(var)) {
+    if (u->isBottom())
+      return PackedZoneState(true);
+    if (!u->isTop())
+      s.packs().setUnary(newVar, *u);
+    return s;
+  }
+
+  auto idOpt = s.packs().findPackId(var);
+  if (!idOpt)
+    return s;
+
+  WorkingPackedZone work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedZoneState(true);
+  work.ensurePackClosed(*idOpt);
+  if (work.isBottom)
+    return PackedZoneState(true);
+
+  const ZonePack *cp = work.getConstPack(*idOpt);
+  if (!cp)
+    return std::move(work).toState(/*closeAndCheck=*/true);
+  if (cp->varToIndex.size() + 1 > maxPackSize_) {
+    const Interval iv = cp->queryInterval(var);
+    if (iv.isBottom())
+      return PackedZoneState(true);
+    work.tightenInterval(newVar, iv);
+    return std::move(work).toState(/*closeAndCheck=*/true);
+  }
+
+  const auto srcIt = cp->varToIndex.find(var);
+  if (srcIt == cp->varToIndex.end())
+    return std::move(work).toState(/*closeAndCheck=*/true);
+  const std::size_t srcIdx = srcIt->second;
+  const std::size_t dstIdx = work.appendVarToPackInternal(*idOpt, newVar);
+  work.ensurePackClosed(*idOpt);
+  if (work.isBottom)
+    return PackedZoneState(true);
+
+  ZonePack *p = work.getMutablePack(*idOpt);
+  const ZoneMatrix before = p->matrix;
+  p->matrix.tightenUnaryRaw(dstIdx, before.getLo(srcIdx), before.getHi(srcIdx));
+  before.forEachRowEdge(srcIdx, [&](std::size_t col, int64_t c) {
+    if (col != srcIdx && col != dstIdx)
+      p->matrix.setMinDiff(dstIdx, col, c);
+  });
+  for (std::size_t pred : before.preds(srcIdx)) {
+    if (pred == srcIdx || pred == dstIdx)
+      continue;
+    if (auto c = before.getExplicitDiff(pred, srcIdx))
+      p->matrix.setMinDiff(pred, dstIdx, *c);
+  }
+  p->invalidateClosureCache();
+  return std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+PackedZoneState PackedZoneDomain::minimize(State s) const {
+  if (s.isBottom() || s.hasAnyInfeasiblePack())
+    return PackedZoneState(true);
+
+  std::vector<const llvm::Value *> topUnary;
+  s.packs().forEachUnary([&](const llvm::Value *v, const Interval &iv) {
+    if (iv.isTop())
+      topUnary.push_back(v);
+  });
+  for (const llvm::Value *v : topUnary)
+    s.packs().eraseUnary(v);
+
+  std::vector<const llvm::Value *> topPtrs;
+  s.pointers().forEach([&](const llvm::Value *v, const PointerAbstractValue &pv) {
+    if (pv.isTop())
+      topPtrs.push_back(v);
+  });
+  for (const llvm::Value *v : topPtrs)
+    s.setPointer(v, PointerAbstractValue::top());
+
+  std::vector<PackedZoneState::PackId> dirtyIds;
+  s.packs().forEachPack([&](PackedZoneState::PackId id,
+                            const PackedZoneState::PackMap::PackEntry &e) {
+    if (!e.domain || !e.domain->isClosed ||
+        e.domain->matrix.numVars() > e.domain->varToIndex.size() ||
+        e.domain->matrix.connectedComponents().size() != 1 ||
+        e.domain->varToIndex.size() <= 1) {
+      dirtyIds.push_back(id);
+    }
+  });
+  if (dirtyIds.empty())
+    return s;
+
+  WorkingPackedZone work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedZoneState(true);
+  for (PackedZoneState::PackId id : dirtyIds) {
+    if (ZonePack *p = work.getMutablePack(id))
+      p->matrix.shrinkToFit();
+  }
+  return std::move(work).toState(/*closeAndCheck=*/true);
 }
 
 } // namespace plasma

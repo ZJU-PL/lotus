@@ -7,6 +7,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/SplitWrappedIntervalDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
@@ -3301,6 +3303,115 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
   return out;
 }
 
+SplitWrappedIntervalState SplitWrappedIntervalDomain::backwardPost(
+    const Transition &t, const State &preInvariant,
+    const State &postState) const {
+  return BackwardTransfer<SplitWrappedIntervalDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
+SplitWrappedIntervalState
+SplitWrappedIntervalDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || !v)
+    return s;
+  s.set(v, SplitWrappedInterval::top());
+  s.setPointer(v, PointerAbstractValue::top());
+  return s;
+}
+
+SplitWrappedIntervalState SplitWrappedIntervalDomain::forget(
+    State s, const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (!v)
+      continue;
+    s.set(v, SplitWrappedInterval::top());
+    s.setPointer(v, PointerAbstractValue::top());
+  }
+  return s;
+}
+
+SplitWrappedIntervalState SplitWrappedIntervalDomain::project(
+    State s, const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  if (!s.values().empty()) {
+    std::vector<const llvm::Value *> drop;
+    for (const auto &kv : s.values()) {
+      if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+    for (const llvm::Value *v : drop)
+      s.set(v, SplitWrappedInterval::top());
+  }
+  if (!s.pointers().empty()) {
+    std::vector<const llvm::Value *> drop;
+    for (const auto &kv : s.pointers()) {
+      if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+    for (const llvm::Value *v : drop)
+      s.setPointer(v, PointerAbstractValue::top());
+  }
+  return s;
+}
+
+SplitWrappedIntervalState SplitWrappedIntervalDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+  const State before = s;
+  for (const auto &entry : names) {
+    s.set(entry.first, SplitWrappedInterval::top());
+    s.set(entry.second, SplitWrappedInterval::top());
+    s.setPointer(entry.first, PointerAbstractValue::top());
+    s.setPointer(entry.second, PointerAbstractValue::top());
+  }
+  for (const auto &entry : names) {
+    if (auto sw = before.get(entry.first))
+      s.set(entry.second, *sw);
+    if (auto pv = before.getPointer(entry.first))
+      s.setPointer(entry.second, *pv);
+  }
+  return s;
+}
+
+SplitWrappedIntervalState SplitWrappedIntervalDomain::expand(
+    State s, const llvm::Value *var, const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s = forget(std::move(s), newVar);
+  if (auto sw = s.get(var))
+    s.set(newVar, *sw);
+  if (auto pv = s.getPointer(var))
+    s.setPointer(newVar, *pv);
+  return s;
+}
+
+SplitWrappedIntervalState SplitWrappedIntervalDomain::minimize(State s) const {
+  if (s.isBottom())
+    return bottom();
+  if (!s.values_.empty()) {
+    auto &m = s.values_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const SplitWrappedInterval &sw) { return sw.isTop(); });
+    if (m.empty())
+      s.values_.clear();
+  }
+  if (!s.pointers_.empty()) {
+    auto &m = s.pointers_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const PointerAbstractValue &pv) { return pv.isTop(); });
+    if (m.empty())
+      s.pointers_.clear();
+  }
+  return s;
+}
+
 SplitWrappedIntervalState SplitWrappedIntervalDomain::postCall(
     const Transition &t, const State &callerState) const {
   if (callerState.isBottom() || !t.call || !t.callee)
@@ -4154,4 +4265,93 @@ ReducedSplitWrappedKnownBitsDomain::assumeCondition(
   }
   reduce(res);
   return res;
+}
+
+ReducedSplitWrappedKnownBitsState
+ReducedSplitWrappedKnownBitsDomain::backwardPost(const Transition &t,
+                                                 const State &preInvariant,
+                                                 const State &postState) const {
+  if (isBottom(preInvariant) || isBottom(postState))
+    return bottom();
+  State res(swDomain_.backwardPost(t, preInvariant.splitWrapped,
+                                   postState.splitWrapped),
+            kbDomain_.backwardPost(t, preInvariant.knownBits,
+                                   postState.knownBits),
+            false);
+  reduce(res);
+  return res;
+}
+
+std::vector<const llvm::Value *>
+ReducedSplitWrappedKnownBitsDomain::trackedVariables(const State &state) {
+  std::set<const llvm::Value *, std::less<const llvm::Value *>> seen;
+  for (const llvm::Value *v :
+       SplitWrappedIntervalDomain::trackedVariables(state.splitWrapped))
+    seen.insert(v);
+  for (const llvm::Value *v : KnownBitsDomain::trackedVariables(state.knownBits))
+    seen.insert(v);
+  return {seen.begin(), seen.end()};
+}
+
+ReducedSplitWrappedKnownBitsState
+ReducedSplitWrappedKnownBitsDomain::forget(State s, const llvm::Value *v) const {
+  if (isBottom(s))
+    return bottom();
+  s.splitWrapped = swDomain_.forget(std::move(s.splitWrapped), v);
+  s.knownBits = kbDomain_.forget(std::move(s.knownBits), v);
+  return s;
+}
+
+ReducedSplitWrappedKnownBitsState
+ReducedSplitWrappedKnownBitsDomain::forget(
+    State s, const std::vector<const llvm::Value *> &vars) const {
+  if (isBottom(s))
+    return bottom();
+  s.splitWrapped = swDomain_.forget(std::move(s.splitWrapped), vars);
+  s.knownBits = kbDomain_.forget(std::move(s.knownBits), vars);
+  return s;
+}
+
+ReducedSplitWrappedKnownBitsState
+ReducedSplitWrappedKnownBitsDomain::project(
+    State s, const std::set<const llvm::Value *> &keep) const {
+  if (isBottom(s))
+    return bottom();
+  s.splitWrapped = swDomain_.project(std::move(s.splitWrapped), keep);
+  s.knownBits = kbDomain_.project(std::move(s.knownBits), keep);
+  return s;
+}
+
+ReducedSplitWrappedKnownBitsState
+ReducedSplitWrappedKnownBitsDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (isBottom(s) || names.empty())
+    return s;
+  s.splitWrapped = swDomain_.rename(std::move(s.splitWrapped), names);
+  s.knownBits = kbDomain_.rename(std::move(s.knownBits), names);
+  return s;
+}
+
+ReducedSplitWrappedKnownBitsState
+ReducedSplitWrappedKnownBitsDomain::expand(State s, const llvm::Value *var,
+                                           const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (isBottom(s) || var == newVar)
+    return s;
+  s.splitWrapped = swDomain_.expand(std::move(s.splitWrapped), var, newVar);
+  s.knownBits = kbDomain_.expand(std::move(s.knownBits), var, newVar);
+  reduceVariable(s, newVar);
+  return s;
+}
+
+ReducedSplitWrappedKnownBitsState
+ReducedSplitWrappedKnownBitsDomain::minimize(State s) const {
+  if (isBottom(s))
+    return bottom();
+  s.splitWrapped = swDomain_.minimize(std::move(s.splitWrapped));
+  s.knownBits = kbDomain_.minimize(std::move(s.knownBits));
+  reduce(s);
+  return s;
 }

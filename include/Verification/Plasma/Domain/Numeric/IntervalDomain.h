@@ -14,6 +14,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Plasma/HeapRegionOracle.h"
@@ -33,9 +34,11 @@ class AliasAnalysisWrapper;
 
 #include <algorithm>
 #include <limits>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <vector>
 
 namespace lotus {
 namespace plasma {
@@ -889,11 +892,159 @@ public:
     return r;
   }
 
+  State
+  narrowWithThresholds(const State &previous, const State &next,
+                       const std::vector<int64_t> &thresholds) const override {
+    if (thresholds.empty())
+      return narrow(previous, next);
+    if (previous.isBottom() || next.isBottom())
+      return bottom();
+    if (previous.intervals_.sameBacking(next.intervals_) &&
+        previous.memory_.sameBacking(next.memory_) &&
+        previous.regionMemory_.sameBacking(next.regionMemory_) &&
+        previous.pointers_.sameBacking(next.pointers_) &&
+        previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_) &&
+        previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_) &&
+        previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_))
+      return previous;
+    State r(false);
+    if (previous.intervals_.sameBacking(next.intervals_)) {
+      r.intervals_ = previous.intervals_;
+    } else if (previous.intervals_.empty()) {
+      r.intervals_ = next.intervals_;
+    } else if (next.intervals_.empty()) {
+      r.intervals_ = previous.intervals_;
+    } else {
+      for (const auto &kv : previous.intervals()) {
+        auto on = next.get(kv.first);
+        Interval iv =
+            on ? kv.second.narrowWithThresholds(*on, thresholds) : kv.second;
+        if (iv.isBottom())
+          return bottom();
+        r.set(kv.first, iv);
+      }
+      for (const auto &kv : next.intervals()) {
+        if (!previous.get(kv.first).has_value())
+          r.set(kv.first, kv.second);
+      }
+    }
+    if (previous.memory_.sameBacking(next.memory_)) {
+      r.memory_ = previous.memory_;
+    } else if (previous.memory_.empty()) {
+      r.memory_ = next.memory_;
+    } else if (next.memory_.empty()) {
+      r.memory_ = previous.memory_;
+    } else {
+      for (const auto &kv : previous.memory()) {
+        auto on = next.getMemory(kv.first);
+        Interval iv =
+            on ? kv.second.narrowWithThresholds(*on, thresholds) : kv.second;
+        if (iv.isBottom())
+          return bottom();
+        r.setMemory(kv.first, iv);
+      }
+      for (const auto &kv : next.memory()) {
+        if (!previous.getMemory(kv.first).has_value())
+          r.setMemory(kv.first, kv.second);
+      }
+    }
+    bool hitBottom = false;
+    if (previous.regionMemory_.sameBacking(next.regionMemory_)) {
+      r.regionMemory_ = previous.regionMemory_;
+    } else if (previous.regionMemory_.empty()) {
+      r.regionMemory_ = next.regionMemory_;
+    } else if (next.regionMemory_.empty()) {
+      r.regionMemory_ = previous.regionMemory_;
+    } else {
+      r.regionMemory_ = previous.regionMemory_;
+      r.regionMemory().narrowWithFn(
+          next.regionMemory(), [&](const Interval &a, const Interval &b) {
+            Interval n = a.narrowWithThresholds(b, thresholds);
+            if (n.isBottom())
+              hitBottom = true;
+            return n;
+          });
+      if (hitBottom)
+        return bottom();
+    }
+    if (previous.pointerRegionMemory_.sameBacking(next.pointerRegionMemory_)) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+    } else if (previous.pointerRegionMemory_.empty()) {
+      r.pointerRegionMemory_ = next.pointerRegionMemory_;
+    } else if (next.pointerRegionMemory_.empty()) {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+    } else {
+      r.pointerRegionMemory_ = previous.pointerRegionMemory_;
+      r.pointerRegionMemory().narrowWithFn(
+          next.pointerRegionMemory(),
+          [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
+            PointerAbstractValue n = a.narrow(b);
+            if (n.isBottom())
+              hitBottom = true;
+            return n;
+          });
+      if (hitBottom)
+        return bottom();
+    }
+    if (previous.pointers_.sameBacking(next.pointers_)) {
+      r.pointers_ = previous.pointers_;
+    } else if (previous.pointers_.empty()) {
+      r.pointers_ = next.pointers_;
+    } else if (next.pointers_.empty()) {
+      r.pointers_ = previous.pointers_;
+    } else {
+      for (const auto &kv : previous.pointers()) {
+        auto on = next.getPointer(kv.first);
+        PointerAbstractValue pv = on ? kv.second.narrow(*on) : kv.second;
+        if (pv.isBottom())
+          return bottom();
+        r.setPointer(kv.first, pv);
+      }
+      for (const auto &kv : next.pointers()) {
+        if (!previous.getPointer(kv.first).has_value())
+          r.setPointer(kv.first, kv.second);
+      }
+    }
+    if (previous.zeroInitRegions_.sameBacking(next.zeroInitRegions_)) {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+    } else if (previous.zeroInitRegions_.empty()) {
+      r.zeroInitRegions_ = next.zeroInitRegions_;
+    } else if (next.zeroInitRegions_.empty()) {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+    } else {
+      r.zeroInitRegions_ = previous.zeroInitRegions_;
+      r.zeroInitRegions().insert(next.zeroInitRegions().begin(),
+                                 next.zeroInitRegions().end());
+    }
+    if (previous.foldedRecentRegions_.sameBacking(next.foldedRecentRegions_)) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else if (previous.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = next.foldedRecentRegions_;
+    } else if (next.foldedRecentRegions_.empty()) {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+    } else {
+      r.foldedRecentRegions_ = previous.foldedRecentRegions_;
+      r.foldedRecentRegions().insert(next.foldedRecentRegions().begin(),
+                                     next.foldedRecentRegions().end());
+    }
+    return r;
+  }
+
   bool supportsNarrowing() const override { return true; }
   State meet(const State &a, const State &b) const override {
     return narrow(a, b);
   }
   bool supportsMeet() const override { return true; }
+
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv) {
     Interval refined = queryInterval(state, v).intersect(iv);
@@ -904,6 +1055,9 @@ public:
   }
 
   State post(const Transition &t, const State &in) const override;
+  bool supportsBackwardPost() const override { return true; }
+  State backwardPost(const Transition &t, const State &preInvariant,
+                     const State &postState) const override;
   State postCall(const Transition &t, const State &callerState) const override;
   State postReturn(const Transition &t, const State &callerState,
                    const State &calleeSummary) const override;

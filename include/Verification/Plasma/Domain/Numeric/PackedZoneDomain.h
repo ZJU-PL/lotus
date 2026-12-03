@@ -19,6 +19,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Core/VarPackingDomain.h"
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
@@ -31,6 +32,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <set>
@@ -331,6 +333,16 @@ public:
   }
   bool supportsNarrowing() const override { return true; }
 
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
+
   PackedZoneState applyBlockTransfer(llvm::BasicBlock *bb,
                                      const PackedZoneState &in) const;
   PackedZoneState applyBlockTransfer(llvm::BasicBlock *bb,
@@ -346,6 +358,10 @@ public:
 
   PackedZoneState post(const Transition &t,
                        const PackedZoneState &in) const override;
+  bool supportsBackwardPost() const override { return true; }
+  PackedZoneState backwardPost(const Transition &t,
+                               const PackedZoneState &preInvariant,
+                               const PackedZoneState &postState) const override;
   PackedZoneState postCall(const Transition &t,
                            const PackedZoneState &callerState) const override;
   PackedZoneState
@@ -373,10 +389,20 @@ public:
 
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
+  static void forgetScalar(State &state, const llvm::Value *v);
+  static void renameScalars(
+      State &state,
+      const std::map<const llvm::Value *, const llvm::Value *> &renaming);
   static void addConstraints(State &state,
-                             const std::vector<LinearConstraint> &constraints);
+                             const std::vector<LinearConstraint> &constraints,
+                             std::size_t maxPackSize = kDefaultMaxPackSize);
   static void assignLinear(State &state, const llvm::Value *destination,
-                           const LinearExpression &expression);
+                           const LinearExpression &expression,
+                           std::size_t maxPackSize = kDefaultMaxPackSize);
+  static void preimageAffine(State &post, const llvm::Value *destination,
+                             const llvm::Value *source, int sign,
+                             int64_t offset,
+                             std::size_t maxPackSize = kDefaultMaxPackSize);
   static std::vector<RegionKey> trackedRegionMemory(const State &state);
   static Interval queryRegionMemory(const State &state, const RegionKey &key);
   static void refineRegionMemory(State &state, const RegionKey &key,

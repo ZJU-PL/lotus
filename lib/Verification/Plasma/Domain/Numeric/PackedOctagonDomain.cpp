@@ -6,6 +6,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/PackedOctagonDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalValue.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -5338,6 +5340,13 @@ PackedOctagonDomain::post(const Transition &t,
   return std::move(out).toState(/*closeAndCheck=*/true);
 }
 
+PackedOctagonState PackedOctagonDomain::backwardPost(
+    const Transition &t, const PackedOctagonState &preInvariant,
+    const PackedOctagonState &postState) const {
+  return BackwardTransfer<PackedOctagonDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
 PackedOctagonState
 PackedOctagonDomain::postCall(const Transition &t,
                               const PackedOctagonState &callerState) const {
@@ -5528,10 +5537,94 @@ void PackedOctagonDomain::refineInterval(PackedOctagonState &state,
     state.packs().setUnary(v, next);
 }
 
+void PackedOctagonDomain::forgetScalar(PackedOctagonState &state,
+                                       const llvm::Value *v) {
+  if (!v || state.isBottom())
+    return;
+  if (!state.packs().containsUnary(v) && !state.packs().containsPackedVar(v))
+    return;
+  WorkingPackedOctagon work(state);
+  if (work.isBottom) {
+    state = PackedOctagonState(true);
+    return;
+  }
+  work.forgetVar(v);
+  state = std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+void PackedOctagonDomain::renameScalars(
+    PackedOctagonState &state,
+    const std::map<const llvm::Value *, const llvm::Value *> &renaming) {
+  if (renaming.empty() || state.isBottom())
+    return;
+  if (state.hasAnyNegativeSelfLoop()) {
+    state = PackedOctagonState(true);
+    return;
+  }
+  WorkingPackedOctagon work(state);
+  if (work.isBottom) {
+    state = PackedOctagonState(true);
+    return;
+  }
+  for (const auto &entry : renaming) {
+    if (!renaming.count(entry.second))
+      work.forgetVar(entry.second);
+  }
+  PackedOctagonState cleaned = std::move(work).toState(/*closeAndCheck=*/true);
+  if (cleaned.isBottom()) {
+    state = PackedOctagonState(true);
+    return;
+  }
+
+  auto mapVar = [&](const llvm::Value *v) -> const llvm::Value * {
+    auto it = renaming.find(v);
+    return it != renaming.end() ? it->second : v;
+  };
+
+  PackedOctagonState::PackMap nextPacks;
+  cleaned.packs().forEachUnary([&](const llvm::Value *v, const Interval &iv) {
+    if (!iv.isTop())
+      nextPacks.setUnary(mapVar(v), iv);
+  });
+  cleaned.packs().forEachPack(
+      [&](PackedOctagonState::PackId,
+          const PackedOctagonState::PackMap::PackEntry &e) {
+        if (!e.domain || !e.vars || e.vars->empty())
+          return;
+        bool touchesPack = false;
+        for (const llvm::Value *v : *e.vars) {
+          if (renaming.count(v) != 0) {
+            touchesPack = true;
+            break;
+          }
+        }
+        if (!touchesPack) {
+          nextPacks.createPack(*e.vars, e.domain);
+          return;
+        }
+        OctagonPack renamedPack(*e.domain);
+        std::vector<const llvm::Value *> newVars;
+        newVars.reserve(renamedPack.indexToVar.size());
+        renamedPack.varToIndex.clear();
+        for (std::size_t i = 0; i < renamedPack.indexToVar.size(); ++i) {
+          if (!renamedPack.indexToVar[i])
+            continue;
+          const llvm::Value *nv = mapVar(renamedPack.indexToVar[i]);
+          renamedPack.indexToVar[i] = nv;
+          renamedPack.varToIndex[nv] = i;
+          newVars.push_back(nv);
+        }
+        if (!newVars.empty())
+          nextPacks.createPack(std::move(newVars), std::move(renamedPack));
+      });
+  state.packs() = std::move(nextPacks);
+}
+
 void PackedOctagonDomain::addConstraints(
     PackedOctagonState &state,
-    const std::vector<LinearConstraint> &constraints) {
-  WorkingPackedOctagon work(state);
+    const std::vector<LinearConstraint> &constraints,
+    std::size_t maxPackSize) {
+  WorkingPackedOctagon work(state, std::max<std::size_t>(2, maxPackSize));
   if (work.isBottom) {
     state = PackedOctagonState(true);
     return;
@@ -5606,8 +5699,8 @@ void PackedOctagonDomain::addConstraints(
 
 void PackedOctagonDomain::assignLinear(
     PackedOctagonState &state, const llvm::Value *destination,
-    const LinearExpression &inputExpression) {
-  WorkingPackedOctagon work(state);
+    const LinearExpression &inputExpression, std::size_t maxPackSize) {
+  WorkingPackedOctagon work(state, std::max<std::size_t>(2, maxPackSize));
   if (work.isBottom) {
     state = PackedOctagonState(true);
     return;
@@ -5718,6 +5811,103 @@ void PackedOctagonDomain::assignLinear(
   state = std::move(work).toState(/*closeAndCheck=*/true);
 }
 
+void PackedOctagonDomain::preimageAffine(PackedOctagonState &post,
+                                         const llvm::Value *destination,
+                                         const llvm::Value *source, int sign,
+                                         int64_t offset,
+                                         std::size_t maxPackSize) {
+  if (!destination || !source || (sign != 1 && sign != -1))
+    return;
+  WorkingPackedOctagon work(post, std::max<std::size_t>(2, maxPackSize));
+  if (work.isBottom) {
+    post = PackedOctagonState(true);
+    return;
+  }
+  auto substitutePackMatrix = [&](OctagonPack &pack, std::size_t dstIdx,
+                                  std::size_t srcIdx) {
+    const OctagonMatrix before = pack.matrix;
+    pack.matrix.relaxVarInPlace(dstIdx);
+    for (std::size_t i = 0; i < before.dim(); ++i) {
+      for (std::size_t j = 0; j < before.dim(); ++j) {
+        const bool substituteI = i / 2 == dstIdx;
+        const bool substituteJ = j / 2 == dstIdx;
+        if (!substituteI && !substituteJ)
+          continue;
+        auto bound = before.get(i, j);
+        if (!bound)
+          continue;
+        const std::size_t mappedI =
+            substituteI ? 2 * srcIdx + ((i & 1) ^ (sign < 0)) : i;
+        const std::size_t mappedJ =
+            substituteJ ? 2 * srcIdx + ((j & 1) ^ (sign < 0)) : j;
+        const __int128 deltaI =
+            substituteI ? ((i & 1) ? -static_cast<__int128>(offset) : offset)
+                        : 0;
+        const __int128 deltaJ =
+            substituteJ ? ((j & 1) ? -static_cast<__int128>(offset) : offset)
+                        : 0;
+        const __int128 value = static_cast<__int128>(*bound) + deltaI - deltaJ;
+        if (value > INT64_MAX)
+          continue;
+        pack.matrix.setMin(mappedI, mappedJ,
+                           value < INT64_MIN ? INT64_MIN
+                                             : static_cast<int64_t>(value));
+      }
+    }
+    pack.invalidateClosureCache();
+  };
+
+  auto dstPackId = work.packMap.findPackId(destination);
+  if (!dstPackId) {
+    const Interval *u = work.packMap.findUnary(destination);
+    if (!u)
+      return;
+    const Interval dstIv = *u;
+    work.forgetVar(destination);
+    const Interval projIv =
+        (sign == 1) ? dstIv.subtract(Interval::point(offset))
+                    : Interval::point(offset).subtract(dstIv);
+    work.tightenInterval(source, projIv);
+    post = std::move(work).toState(/*closeAndCheck=*/true);
+    return;
+  }
+
+  work.ensurePackClosed(*dstPackId);
+  if (work.isBottom) {
+    post = PackedOctagonState(true);
+    return;
+  }
+
+  if (destination == source) {
+    OctagonPack *p = work.getMutablePack(*dstPackId);
+    const std::size_t idx = p->varToIndex.lookup(destination);
+    substitutePackMatrix(*p, idx, idx);
+    post = std::move(work).toState(/*closeAndCheck=*/true);
+    return;
+  }
+
+  if (auto pair = work.ensureSamePack(destination, source)) {
+    work.ensurePackClosed(pair->id);
+    if (work.isBottom) {
+      post = PackedOctagonState(true);
+      return;
+    }
+    OctagonPack *p = work.getMutablePack(pair->id);
+    substitutePackMatrix(*p, pair->idxA, pair->idxB);
+    work.forgetVar(destination);
+    post = std::move(work).toState(/*closeAndCheck=*/true);
+    return;
+  }
+
+  const Interval dstIv = work.queryInterval(destination);
+  work.forgetVar(destination);
+  const Interval projIv = (sign == 1)
+                              ? dstIv.subtract(Interval::point(offset))
+                              : Interval::point(offset).subtract(dstIv);
+  work.tightenInterval(source, projIv);
+  post = std::move(work).toState(/*closeAndCheck=*/true);
+}
+
 std::vector<RegionKey>
 PackedOctagonDomain::trackedRegionMemory(const PackedOctagonState &state) {
   std::set<RegionKey> keys;
@@ -5753,6 +5943,221 @@ void PackedOctagonDomain::refineRegionMemory(PackedOctagonState &state,
   state.regionMemory().refineCellWithFn(
       key, refined,
       [](const Interval &a, const Interval &b) { return a.intersect(b); });
+}
+
+PackedOctagonState
+PackedOctagonDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || s.hasAnyNegativeSelfLoop())
+    return PackedOctagonState(true);
+  if (!v)
+    return s;
+  s.setPointer(v, PointerAbstractValue::top());
+  if (!s.packs().containsUnary(v) && !s.packs().containsPackedVar(v))
+    return s;
+  WorkingPackedOctagon work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedOctagonState(true);
+  work.forgetVar(v);
+  return std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+PackedOctagonState PackedOctagonDomain::forget(
+    State s, const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom() || s.hasAnyNegativeSelfLoop())
+    return PackedOctagonState(true);
+  if (vars.empty())
+    return s;
+  bool touchesPacks = false;
+  for (const llvm::Value *v : vars) {
+    if (!v)
+      continue;
+    s.setPointer(v, PointerAbstractValue::top());
+    if (s.packs().containsUnary(v) || s.packs().containsPackedVar(v))
+      touchesPacks = true;
+  }
+  if (!touchesPacks)
+    return s;
+  WorkingPackedOctagon work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedOctagonState(true);
+  for (const llvm::Value *v : vars) {
+    if (v)
+      work.forgetVar(v);
+  }
+  return std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+PackedOctagonState PackedOctagonDomain::project(
+    State s, const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom() || s.hasAnyNegativeSelfLoop())
+    return PackedOctagonState(true);
+  std::vector<const llvm::Value *> drop;
+  for (const llvm::Value *v : trackedVariables(s)) {
+    if (v && !llvm::isa<llvm::Constant>(v) && keep.count(v) == 0)
+      drop.push_back(v);
+  }
+  s.pointers().forEach([&](const llvm::Value *v, const PointerAbstractValue &) {
+    if (v && !llvm::isa<llvm::Constant>(v) && keep.count(v) == 0)
+      drop.push_back(v);
+  });
+  return forget(std::move(s), drop);
+}
+
+PackedOctagonState PackedOctagonDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || s.hasAnyNegativeSelfLoop())
+    return PackedOctagonState(true);
+  if (names.empty())
+    return s;
+
+  renameScalars(s, names);
+  if (s.isBottom())
+    return PackedOctagonState(true);
+
+  if (!s.pointers().empty()) {
+    const auto origPtrs = s.pointers();
+    auto nextPtrs = origPtrs;
+    for (const auto &entry : names) {
+      if (!names.count(entry.second))
+        nextPtrs = nextPtrs.erase(entry.second);
+      nextPtrs = nextPtrs.erase(entry.first);
+    }
+    for (const auto &entry : names) {
+      if (const auto *pv = origPtrs.find(entry.first)) {
+        if (!pv->isTop())
+          nextPtrs = nextPtrs.set(entry.second, *pv);
+      }
+    }
+    s.pointers() = std::move(nextPtrs);
+  }
+  return s;
+}
+
+PackedOctagonState PackedOctagonDomain::expand(State s,
+                                               const llvm::Value *var,
+                                               const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || s.hasAnyNegativeSelfLoop())
+    return PackedOctagonState(true);
+  if (var == newVar)
+    return s;
+
+  s = forget(std::move(s), newVar);
+  if (auto pv = s.getPointer(var))
+    s.setPointer(newVar, *pv);
+
+  if (const Interval *u = s.packs().findUnary(var)) {
+    if (u->isBottom())
+      return PackedOctagonState(true);
+    if (!u->isTop())
+      s.packs().setUnary(newVar, *u);
+    return s;
+  }
+
+  auto idOpt = s.packs().findPackId(var);
+  if (!idOpt)
+    return s;
+
+  WorkingPackedOctagon work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedOctagonState(true);
+  work.ensurePackClosed(*idOpt);
+  if (work.isBottom)
+    return PackedOctagonState(true);
+
+  const OctagonPack *cp = work.getConstPack(*idOpt);
+  if (!cp)
+    return std::move(work).toState(/*closeAndCheck=*/true);
+  if (cp->varToIndex.size() + 1 > maxPackSize_) {
+    const Interval iv = cp->queryInterval(var);
+    if (iv.isBottom())
+      return PackedOctagonState(true);
+    work.tightenInterval(newVar, iv);
+    return std::move(work).toState(/*closeAndCheck=*/true);
+  }
+
+  const auto srcIt = cp->varToIndex.find(var);
+  if (srcIt == cp->varToIndex.end())
+    return std::move(work).toState(/*closeAndCheck=*/true);
+  const std::size_t srcIdx = srcIt->second;
+  const std::size_t dstIdx = work.appendVarToPackInternal(*idOpt, newVar);
+  work.ensurePackClosed(*idOpt);
+  if (work.isBottom)
+    return PackedOctagonState(true);
+
+  OctagonPack *p = work.getMutablePack(*idOpt);
+  const OctagonMatrix before = p->matrix;
+  if (auto l0 = before.get(2 * srcIdx, 2 * srcIdx + 1))
+    p->matrix.setMin(2 * dstIdx, 2 * dstIdx + 1, *l0);
+  if (auto h0 = before.get(2 * srcIdx + 1, 2 * srcIdx))
+    p->matrix.setMin(2 * dstIdx + 1, 2 * dstIdx, *h0);
+  for (std::size_t rOff = 0; rOff < 2; ++rOff) {
+    const std::size_t srcNode = 2 * srcIdx + rOff;
+    const std::size_t dstNode = 2 * dstIdx + rOff;
+    before.forEachRowEntry(srcNode, [&](std::size_t col, int64_t val) {
+      if (col / 2 != srcIdx && col / 2 != dstIdx) {
+        p->matrix.setMin(dstNode, col, val);
+        p->matrix.setMin(col ^ 1, dstNode ^ 1, val);
+      }
+    });
+    before.forEachPred(srcNode, [&](std::size_t row) {
+      if (row / 2 == srcIdx || row / 2 == dstIdx)
+        return;
+      if (auto val = before.getExplicit(row, srcNode)) {
+        p->matrix.setMin(row, dstNode, *val);
+        p->matrix.setMin(dstNode ^ 1, row ^ 1, *val);
+      }
+    });
+  }
+  p->invalidateClosureCache();
+  return std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+PackedOctagonState PackedOctagonDomain::minimize(State s) const {
+  if (s.isBottom() || s.hasAnyNegativeSelfLoop())
+    return PackedOctagonState(true);
+
+  std::vector<const llvm::Value *> topUnary;
+  s.packs().forEachUnary([&](const llvm::Value *v, const Interval &iv) {
+    if (iv.isTop())
+      topUnary.push_back(v);
+  });
+  for (const llvm::Value *v : topUnary)
+    s.packs().eraseUnary(v);
+
+  std::vector<const llvm::Value *> topPtrs;
+  s.pointers().forEach(
+      [&](const llvm::Value *v, const PointerAbstractValue &pv) {
+        if (pv.isTop())
+          topPtrs.push_back(v);
+      });
+  for (const llvm::Value *v : topPtrs)
+    s.setPointer(v, PointerAbstractValue::top());
+
+  std::vector<PackedOctagonState::PackId> dirtyIds;
+  s.packs().forEachPack(
+      [&](PackedOctagonState::PackId id,
+          const PackedOctagonState::PackMap::PackEntry &e) {
+        if (!e.domain || !e.domain->isClosed ||
+            e.domain->matrix.numVars() > e.domain->varToIndex.size() ||
+            e.domain->matrix.connectedComponents().size() != 1 ||
+            e.domain->varToIndex.size() <= 1) {
+          dirtyIds.push_back(id);
+        }
+      });
+  if (dirtyIds.empty())
+    return s;
+
+  WorkingPackedOctagon work(s, maxPackSize_);
+  if (work.isBottom)
+    return PackedOctagonState(true);
+  for (PackedOctagonState::PackId id : dirtyIds) {
+    if (OctagonPack *p = work.getMutablePack(id))
+      p->matrix.shrinkToFit();
+  }
+  return std::move(work).toState(/*closeAndCheck=*/true);
 }
 
 } // namespace plasma

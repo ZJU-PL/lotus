@@ -17,6 +17,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInt.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
@@ -671,6 +672,8 @@ public:
 
   bool leq(const State &a, const State &b) const override;
   State join(const State &a, const State &b) const override;
+  State meet(const State &a, const State &b) const override;
+  bool supportsMeet() const override { return true; }
   State widen(const State &previous, const State &next) const override;
   State
   widenWithThresholds(const State &previous, const State &next,
@@ -683,10 +686,23 @@ public:
   narrowWithThresholds(const State &previous, const State &next,
                        const std::vector<int64_t> &thresholds) const override;
   bool supportsNarrowing() const override { return true; }
+
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
 
   State post(const Transition &t, const State &in) const override;
+  bool supportsBackwardPost() const override { return true; }
+  State backwardPost(const Transition &t, const State &preInvariant,
+                     const State &postState) const override;
   State postCall(const Transition &t, const State &callerState) const override;
   State postReturn(const Transition &t, const State &callerState,
                    const State &calleeSummary) const override;

@@ -10,6 +10,7 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
@@ -128,6 +129,18 @@ public:
       return bottom();
     return postImpl(t, in, std::index_sequence_for<DomainTs...>{});
   }
+  bool supportsBackwardPost() const override {
+    return std::apply(
+        [](const auto &...d) { return (d.supportsBackwardPost() || ...); },
+        domains_);
+  }
+  State backwardPost(const Label &t, const State &preInvariant,
+                     const State &postState) const override {
+    if (isBottom(preInvariant) || isBottom(postState))
+      return bottom();
+    return backwardPostImpl(t, preInvariant, postState,
+                            std::index_sequence_for<DomainTs...>{});
+  }
   State postCall(const Label &t, const State &callerState) const override {
     if (isBottom(callerState))
       return bottom();
@@ -152,6 +165,66 @@ public:
       return bottom();
     return postReturnNoLabelImpl(callerState, calleeSummary,
                                  std::index_sequence_for<DomainTs...>{});
+  }
+
+  template <bool Enable = (domain_transform::HasForgetVar<DomainTs>::value && ...),
+            std::enable_if_t<Enable, int> = 0>
+  State forget(State s, const llvm::Value *v) const {
+    if (isBottom(s))
+      return bottom();
+    State r = forgetVarImpl(std::move(s), v,
+                            std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  template <bool Enable = (domain_transform::HasForgetVars<DomainTs>::value && ...),
+            std::enable_if_t<Enable, int> = 0>
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    if (isBottom(s))
+      return bottom();
+    State r = forgetVarsImpl(std::move(s), vars,
+                             std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  template <bool Enable = (domain_transform::HasProject<DomainTs>::value && ...),
+            std::enable_if_t<Enable, int> = 0>
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    if (isBottom(s))
+      return bottom();
+    State r = projectImpl(std::move(s), keep,
+                          std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  template <bool Enable = (domain_transform::HasRename<DomainTs>::value && ...),
+            std::enable_if_t<Enable, int> = 0>
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s))
+      return bottom();
+    State r = renameImpl(std::move(s), names,
+                         std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  template <bool Enable = (domain_transform::HasExpand<DomainTs>::value && ...),
+            std::enable_if_t<Enable, int> = 0>
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s))
+      return bottom();
+    State r = expandImpl(std::move(s), var, newVar,
+                         std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
+  }
+  template <bool Enable = (domain_transform::HasMinimize<DomainTs>::value && ...),
+            std::enable_if_t<Enable, int> = 0>
+  State minimize(State s) const {
+    if (isBottom(s))
+      return bottom();
+    State r = minimizeImpl(std::move(s),
+                           std::index_sequence_for<DomainTs...>{});
+    return isBottom(r) ? bottom() : r;
   }
 
 private:
@@ -257,6 +330,13 @@ private:
     return std::make_tuple(std::get<Is>(domains_).post(t, std::get<Is>(in))...);
   }
   template <std::size_t... Is>
+  State backwardPostImpl(const Label &t, const State &preInvariant,
+                         const State &postState,
+                         std::index_sequence<Is...>) const {
+    return std::make_tuple(std::get<Is>(domains_).backwardPost(
+        t, std::get<Is>(preInvariant), std::get<Is>(postState))...);
+  }
+  template <std::size_t... Is>
   State postCallImpl(const Label &t, const State &callerState,
                      std::index_sequence<Is...>) const {
     return std::make_tuple(
@@ -288,6 +368,43 @@ private:
             std::get<Is>(domains_))
             .postReturn(std::get<Is>(callerState),
                         std::get<Is>(calleeSummary))...);
+  }
+  template <std::size_t... Is>
+  State forgetVarImpl(State s, const llvm::Value *v,
+                      std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        std::get<Is>(domains_).forget(std::move(std::get<Is>(s)), v)...);
+  }
+  template <std::size_t... Is>
+  State forgetVarsImpl(State s, const std::vector<const llvm::Value *> &vars,
+                       std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        std::get<Is>(domains_).forget(std::move(std::get<Is>(s)), vars)...);
+  }
+  template <std::size_t... Is>
+  State projectImpl(State s, const std::set<const llvm::Value *> &keep,
+                    std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        std::get<Is>(domains_).project(std::move(std::get<Is>(s)), keep)...);
+  }
+  template <std::size_t... Is>
+  State renameImpl(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names,
+      std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        std::get<Is>(domains_).rename(std::move(std::get<Is>(s)), names)...);
+  }
+  template <std::size_t... Is>
+  State expandImpl(State s, const llvm::Value *var, const llvm::Value *newVar,
+                   std::index_sequence<Is...>) const {
+    return std::make_tuple(std::get<Is>(domains_).expand(
+        std::move(std::get<Is>(s)), var, newVar)...);
+  }
+  template <std::size_t... Is>
+  State minimizeImpl(State s, std::index_sequence<Is...>) const {
+    return std::make_tuple(
+        std::get<Is>(domains_).minimize(std::move(std::get<Is>(s)))...);
   }
 
   std::tuple<const DomainTs &...> domains_;
@@ -403,6 +520,17 @@ public:
   }
 
   State post(const Transition &t, const State &in) const override;
+  bool supportsBackwardPost() const override {
+    return numDom_.supportsBackwardPost() || congDom_.supportsBackwardPost();
+  }
+  State backwardPost(const Transition &t, const State &preInvariant,
+                     const State &postState) const override {
+    if (isBottom(preInvariant) || isBottom(postState))
+      return bottom();
+    return reduce(
+        {numDom_.backwardPost(t, preInvariant.first, postState.first),
+         congDom_.backwardPost(t, preInvariant.second, postState.second)});
+  }
 
   State postCall(const Transition &t, const State &caller) const override {
     if (isBottom(caller))
@@ -425,6 +553,69 @@ public:
       return bottom();
     return reduce({numDom_.assumeCondition(in.first, condition, truthy),
                    congDom_.assumeCondition(in.second, condition, truthy)});
+  }
+
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasForgetVar<D>::value, int> = 0>
+  State forget(State s, const llvm::Value *v) const {
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.forget(std::move(s.first), v),
+            congDom_.forget(std::move(s.second), v)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasForgetVars<D>::value, int> = 0>
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.forget(std::move(s.first), vars),
+            congDom_.forget(std::move(s.second), vars)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasProject<D>::value, int> = 0>
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.project(std::move(s.first), keep),
+            congDom_.project(std::move(s.second), keep)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasRename<D>::value, int> = 0>
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.rename(std::move(s.first), names),
+            congDom_.rename(std::move(s.second), names)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasExpand<D>::value, int> = 0>
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.expand(std::move(s.first), var, newVar),
+            congDom_.expand(std::move(s.second), var, newVar)};
+    return isBottom(r) ? bottom() : reduce(std::move(r));
+  }
+  template <typename D = NumDomainT,
+            std::enable_if_t<domain_transform::HasMinimize<D>::value, int> = 0>
+  State minimize(State s) const {
+    if (isBottom(s))
+      return bottom();
+    s = reduce(std::move(s));
+    if (isBottom(s))
+      return bottom();
+    State r{numDom_.minimize(std::move(s.first)),
+            congDom_.minimize(std::move(s.second))};
+    return isBottom(r) ? bottom() : r;
   }
 
   static Interval queryInterval(const State &state, const llvm::Value *v) {

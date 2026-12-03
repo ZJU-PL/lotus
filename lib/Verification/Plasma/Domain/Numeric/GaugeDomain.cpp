@@ -6,6 +6,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
@@ -5501,4 +5503,11 @@ void GaugeDomain::counterMark(State &state, uintptr_t counter) {
 void GaugeDomain::counterIncrement(State &state, uintptr_t counter,
                                    int64_t delta) {
   state.counterIncrement(counter, delta);
+}
+
+GaugeState GaugeDomain::backwardPost(const Transition &t,
+                                     const State &preInvariant,
+                                     const State &postState) const {
+  return BackwardTransfer<GaugeDomain>(*this).backwardPost(
+      t, preInvariant, postState);
 }

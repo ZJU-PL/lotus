@@ -113,6 +113,16 @@ public:
       return bottom();
     return {d1_.post(t, in.first), d2_.post(t, in.second)};
   }
+  bool supportsBackwardPost() const override {
+    return d1_.supportsBackwardPost() || d2_.supportsBackwardPost();
+  }
+  State backwardPost(const Label &t, const State &preInvariant,
+                     const State &postState) const override {
+    if (isBottom(preInvariant) || isBottom(postState))
+      return bottom();
+    return {d1_.backwardPost(t, preInvariant.first, postState.first),
+            d2_.backwardPost(t, preInvariant.second, postState.second)};
+  }
   State postCall(const Label &t, const State &callerState) const override {
     if (isBottom(callerState))
       return bottom();

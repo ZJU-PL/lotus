@@ -1365,5 +1365,91 @@ LifetimeDomain::postReturn(const Transition &t, const State &callerState,
   return out;
 }
 
+std::vector<const llvm::Value *>
+LifetimeDomain::trackedVariables(const State &s) {
+  std::vector<const llvm::Value *> vars;
+  if (s.isBottom())
+    return vars;
+  s.pointers().forEach([&](const llvm::Value *v, const PointerAbstractValue &pv) {
+    if (v && !llvm::isa<llvm::Constant>(v) && !pv.isTop())
+      vars.push_back(v);
+  });
+  return vars;
+}
+
+LifetimeDomain::State LifetimeDomain::forget(State s, const llvm::Value *v) const {
+  if (!s.isBottom() && v)
+    s.forgetPointer(v);
+  return s;
+}
+
+LifetimeDomain::State
+LifetimeDomain::forget(State s,
+                       const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (v)
+      s.forgetPointer(v);
+  }
+  return s;
+}
+
+LifetimeDomain::State
+LifetimeDomain::project(State s,
+                        const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  State::PointerMap next;
+  s.pointers().forEach([&](const llvm::Value *v, const PointerAbstractValue &pv) {
+    if (!pv.isTop() &&
+        (llvm::isa<llvm::Constant>(v) || keep.count(v) != 0))
+      next = next.set(v, pv);
+  });
+  s.pointers() = std::move(next);
+  return s;
+}
+
+LifetimeDomain::State LifetimeDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+  const State::PointerMap before = s.pointers();
+  for (const auto &entry : names) {
+    s.forgetPointer(entry.first);
+    s.forgetPointer(entry.second);
+  }
+  for (const auto &entry : names) {
+    if (const auto *pv = before.find(entry.first))
+      s.setPointer(entry.second, *pv);
+  }
+  return s;
+}
+
+LifetimeDomain::State LifetimeDomain::expand(State s, const llvm::Value *var,
+                                             const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s.forgetPointer(newVar);
+  if (auto pv = s.getPointer(var))
+    s.setPointer(newVar, *pv);
+  return s;
+}
+
+LifetimeDomain::State LifetimeDomain::minimize(State s) const {
+  if (s.isBottom())
+    return bottom();
+  State::PointerMap compact;
+  s.pointers().forEach([&](const llvm::Value *v, const PointerAbstractValue &pv) {
+    if (v && !pv.isTop())
+      compact = compact.set(v, pv);
+  });
+  s.pointers() = std::move(compact);
+  return s;
+}
+
 } // namespace plasma
 } // namespace lotus

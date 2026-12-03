@@ -23,6 +23,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/MachineInt.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
@@ -310,8 +311,11 @@ public:
   SignState narrow(const SignState &other) const { return meet(other); }
 
   void forget(const llvm::Value *v);
+  void forget(const std::vector<const llvm::Value *> &vars);
   void project(const std::set<const llvm::Value *> &keep);
   void rename(const std::map<const llvm::Value *, const llvm::Value *> &names);
+  void expand(const llvm::Value *var, const llvm::Value *newVar);
+  void minimize();
   void assignCopy(const llvm::Value *destination, const llvm::Value *source);
 
   void print(llvm::raw_ostream &out) const;
@@ -386,6 +390,10 @@ public:
     s.forget(v);
     return s;
   }
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    s.forget(vars);
+    return s;
+  }
   State project(State s, const std::set<const llvm::Value *> &keep) const {
     s.project(keep);
     return s;
@@ -394,6 +402,15 @@ public:
       State s,
       const std::map<const llvm::Value *, const llvm::Value *> &names) const {
     s.rename(names);
+    return s;
+  }
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    s.expand(var, newVar);
+    return s;
+  }
+  State minimize(State s) const {
+    s.minimize();
     return s;
   }
   State assignCopy(State s, const llvm::Value *destination,
@@ -547,6 +564,17 @@ public:
     return meet(previous, next);
   }
   bool supportsNarrowing() const override { return true; }
+
+  static std::vector<const llvm::Value *> trackedVariables(const State &state);
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
 
   State post(const Transition &t, const State &in) const override;
   State postCall(const Transition &t, const State &callerState) const override;

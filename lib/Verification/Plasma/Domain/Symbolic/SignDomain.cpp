@@ -756,6 +756,17 @@ void SignState::forget(const llvm::Value *v) {
     values_ = values_.erase(v);
 }
 
+void SignState::forget(const std::vector<const llvm::Value *> &vars) {
+  if (isBottom_)
+    return;
+  for (const llvm::Value *v : vars) {
+    if (v) {
+      requireVariable(v);
+      values_ = values_.erase(v);
+    }
+  }
+}
+
 void SignState::project(const std::set<const llvm::Value *> &keep) {
   if (isBottom_)
     return;
@@ -789,6 +800,31 @@ void SignState::rename(
     const SignValue *old = before.find(entry.first);
     set(entry.second, old ? *old : SignValue::top());
   }
+}
+
+void SignState::expand(const llvm::Value *var, const llvm::Value *newVar) {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (isBottom_ || var == newVar)
+    return;
+  forget(newVar);
+  const SignValue sv = get(var);
+  if (!sv.isTop())
+    set(newVar, sv);
+}
+
+void SignState::minimize() {
+  if (isBottom_) {
+    values_ = ValueMap();
+    regionMemory_.clear();
+    zeroInitRegions_.clear();
+    return;
+  }
+  ValueMap compact;
+  values_.forEach([&](const llvm::Value *v, const SignValue &sv) {
+    if (v && !sv.isTop())
+      compact = compact.set(v, sv);
+  });
+  values_ = std::move(compact);
 }
 
 void SignState::assignCopy(const llvm::Value *destination,
@@ -2161,6 +2197,80 @@ ReducedSignExplicitValueDomain::assumeCondition(const State &in,
             explicitDomain_.assumeCondition(in.explicitVal, condition, truthy));
   reduce(res);
   return res;
+}
+
+std::vector<const llvm::Value *>
+ReducedSignExplicitValueDomain::trackedVariables(const State &state) {
+  std::set<const llvm::Value *, std::less<const llvm::Value *>> seen;
+  for (const llvm::Value *v : SignDomain::trackedVariables(state.sign))
+    seen.insert(v);
+  for (const llvm::Value *v :
+       ExplicitValueDomain::trackedVariables(state.explicitVal))
+    seen.insert(v);
+  return {seen.begin(), seen.end()};
+}
+
+ReducedSignExplicitValueDomain::State
+ReducedSignExplicitValueDomain::forget(State s, const llvm::Value *v) const {
+  if (isBottom(s))
+    return bottom();
+  s.sign = signDomain_.forget(std::move(s.sign), v);
+  s.explicitVal = explicitDomain_.forget(std::move(s.explicitVal), v);
+  return s;
+}
+
+ReducedSignExplicitValueDomain::State
+ReducedSignExplicitValueDomain::forget(
+    State s, const std::vector<const llvm::Value *> &vars) const {
+  if (isBottom(s))
+    return bottom();
+  s.sign = signDomain_.forget(std::move(s.sign), vars);
+  s.explicitVal = explicitDomain_.forget(std::move(s.explicitVal), vars);
+  return s;
+}
+
+ReducedSignExplicitValueDomain::State
+ReducedSignExplicitValueDomain::project(
+    State s, const std::set<const llvm::Value *> &keep) const {
+  if (isBottom(s))
+    return bottom();
+  s.sign = signDomain_.project(std::move(s.sign), keep);
+  s.explicitVal = explicitDomain_.project(std::move(s.explicitVal), keep);
+  return s;
+}
+
+ReducedSignExplicitValueDomain::State
+ReducedSignExplicitValueDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (isBottom(s) || names.empty())
+    return s;
+  s.sign = signDomain_.rename(std::move(s.sign), names);
+  s.explicitVal = explicitDomain_.rename(std::move(s.explicitVal), names);
+  return s;
+}
+
+ReducedSignExplicitValueDomain::State
+ReducedSignExplicitValueDomain::expand(State s, const llvm::Value *var,
+                                       const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (isBottom(s) || var == newVar)
+    return s;
+  s.sign = signDomain_.expand(std::move(s.sign), var, newVar);
+  s.explicitVal = explicitDomain_.expand(std::move(s.explicitVal), var, newVar);
+  reduceVariable(s, newVar);
+  return s;
+}
+
+ReducedSignExplicitValueDomain::State
+ReducedSignExplicitValueDomain::minimize(State s) const {
+  if (isBottom(s))
+    return bottom();
+  s.sign = signDomain_.minimize(std::move(s.sign));
+  s.explicitVal = explicitDomain_.minimize(std::move(s.explicitVal));
+  reduce(s);
+  return s;
 }
 
 } // namespace plasma

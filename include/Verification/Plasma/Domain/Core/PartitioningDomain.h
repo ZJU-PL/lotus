@@ -26,6 +26,7 @@
 
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Plasma/HeapRegionOracle.h"
@@ -878,6 +879,153 @@ public:
       insertOrJoin(out, nextKey, std::move(next));
     }
     return coalesceToCap(std::move(out));
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasForgetVar<B>::value, int> = 0>
+  State forget(State s, const llvm::Value *v) const {
+    if (isBottom(s))
+      return bottom();
+    if (!v)
+      return normalize(s);
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.forget(kv.second, v);
+      if (base_.isBottom(nextBase))
+        continue;
+      insertOrJoin(out, kv.first.withoutVar(v), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasForgetVars<B>::value, int> = 0>
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    if (isBottom(s))
+      return bottom();
+    std::set<const llvm::Value *> dropSet;
+    for (const llvm::Value *v : vars) {
+      if (v)
+        dropSet.insert(v);
+    }
+    if (dropSet.empty())
+      return normalize(s);
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.forget(kv.second, vars);
+      if (base_.isBottom(nextBase))
+        continue;
+      PartitionKey nextKey = kv.first.eraseIf([&](const llvm::Value *v) {
+        return dropSet.count(v) != 0;
+      });
+      insertOrJoin(out, std::move(nextKey), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasProject<B>::value, int> = 0>
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    if (isBottom(s))
+      return bottom();
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.project(kv.second, keep);
+      if (base_.isBottom(nextBase))
+        continue;
+      PartitionKey nextKey = kv.first.eraseIf([&](const llvm::Value *v) {
+        return keep.count(v) == 0;
+      });
+      insertOrJoin(out, std::move(nextKey), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasRename<B>::value, int> = 0>
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s))
+      return bottom();
+    if (names.empty())
+      return normalize(s);
+    std::set<const llvm::Value *> overwrittenTargets;
+    for (const auto &entry : names) {
+      if (!names.count(entry.second))
+        overwrittenTargets.insert(entry.second);
+    }
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.rename(kv.second, names);
+      if (base_.isBottom(nextBase))
+        continue;
+      llvm::SmallVector<PartitionKey::Entry, 8> nextBindings;
+      nextBindings.reserve(kv.first.bindings.size());
+      for (const auto &b : kv.first.bindings) {
+        auto it = names.find(b.first);
+        if (it != names.end())
+          nextBindings.emplace_back(it->second, b.second);
+        else if (overwrittenTargets.count(b.first) == 0)
+          nextBindings.push_back(b);
+      }
+      insertOrJoin(out, PartitionKey(nextBindings), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasExpand<B>::value, int> = 0>
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s))
+      return bottom();
+    if (var == newVar)
+      return normalize(s);
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState nextBase = base_.expand(kv.second, var, newVar);
+      if (base_.isBottom(nextBase))
+        continue;
+      insertOrJoin(out, kv.first.withoutVar(newVar), std::move(nextBase));
+    }
+    return coalesceToCap(std::move(out));
+  }
+
+  template <typename B = BaseDomainT,
+            std::enable_if_t<domain_transform::HasMinimize<B>::value, int> = 0>
+  State minimize(State s) const {
+    if (isBottom(s))
+      return bottom();
+    State out;
+    out.setWidenedCollapsed(s.isWidenedCollapsed());
+    for (const auto &kv : s.partitions()) {
+      if (base_.isBottom(kv.second))
+        continue;
+      BaseState minBase = base_.minimize(kv.second);
+      if (base_.isBottom(minBase))
+        continue;
+      insertOrJoin(out, kv.first, std::move(minBase));
+    }
+    coalesceToCapInPlace(out);
+    return out;
   }
 
   //===--- Static query helpers (joining across all live partitions) ------===//

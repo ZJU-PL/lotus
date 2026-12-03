@@ -14,6 +14,7 @@
 #include "Verification/Plasma/BlockTransferPolicy.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
@@ -259,6 +260,8 @@ public:
   bool isInfeasible() const;
   void compactUnconstrainedVars();
   void forgetScalar(const llvm::Value *v);
+  void renameScalars(
+      const std::map<const llvm::Value *, const llvm::Value *> &renaming);
   void clearAllMemory();
   bool tightenDiffEdge(std::size_t fromIdx, std::size_t toIdx, int64_t bound);
 
@@ -393,10 +396,22 @@ public:
   }
   bool supportsMeet() const override { return true; }
 
+  State forget(State s, const llvm::Value *v) const;
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const;
+  State project(State s, const std::set<const llvm::Value *> &keep) const;
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const;
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const;
+  State minimize(State s) const;
+
   static void refineInterval(State &state, const llvm::Value *v,
                              const Interval &iv);
-  static void assignLinear(State &state, const llvm::Value *destination,
-                           const LinearExpression &expression);
+  static void
+  assignLinear(State &state, const llvm::Value *destination,
+               const LinearExpression &expression,
+               std::size_t maxRelationalVars = kDefaultMaxRelationalVars);
   static void addConstraints(
       State &state, const std::vector<LinearConstraint> &constraints,
       std::size_t maxRelationalVars = kDefaultMaxRelationalVars);
@@ -415,6 +430,9 @@ public:
                                 const llvm::Instruction *stopBefore) const;
 
   ZoneState post(const Transition &t, const ZoneState &in) const override;
+  bool supportsBackwardPost() const override { return true; }
+  ZoneState backwardPost(const Transition &t, const ZoneState &preInvariant,
+                         const ZoneState &postState) const override;
   ZoneState postCall(const Transition &t,
                      const ZoneState &callerState) const override;
   ZoneState postReturn(const Transition &t, const ZoneState &callerState,

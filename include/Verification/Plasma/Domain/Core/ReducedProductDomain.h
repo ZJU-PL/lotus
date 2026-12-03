@@ -16,6 +16,7 @@
 
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Plasma/Domain/Numeric/KnownBitsDomain.h"
@@ -99,8 +100,15 @@ template <typename D, typename LabelT>
 struct HasBackwardPost<
     D, LabelT,
     std::void_t<decltype(std::declval<const D &>().backwardPost(
-        std::declval<const LabelT &>(),
+        std::declval<const LabelT &>(), std::declval<const typename D::State &>(),
         std::declval<const typename D::State &>()))>> : std::true_type {};
+
+template <typename D, typename = void>
+struct HasSupportsBackwardPost : std::false_type {};
+template <typename D>
+struct HasSupportsBackwardPost<
+    D, std::void_t<decltype(std::declval<const D &>().supportsBackwardPost())>>
+    : std::true_type {};
 
 template <typename P, typename S1, typename S2, typename = void>
 struct HasReduceSubset : std::false_type {};
@@ -1242,24 +1250,117 @@ public:
     return r;
   }
 
-  template <
-      typename D1 = Domain1T, typename D2 = Domain2T,
-      std::enable_if_t<
-          reduced_product_detail::HasBackwardPost<D1, LabelT>::value ||
-              reduced_product_detail::HasBackwardPost<D2, LabelT>::value,
-          int> = 0>
-  State backwardPost(const Label &t, const State &postState) const {
-    if (isBottom(postState))
+  bool supportsBackwardPost() const override {
+    bool res = false;
+    if constexpr (reduced_product_detail::HasSupportsBackwardPost<
+                      Domain1T>::value)
+      res = res || d1_->supportsBackwardPost();
+    if constexpr (reduced_product_detail::HasSupportsBackwardPost<
+                      Domain2T>::value)
+      res = res || d2_->supportsBackwardPost();
+    return res;
+  }
+
+  State backwardPost(const Label &t, const State &preInvariant,
+                     const State &postState) const override {
+    if (isBottom(preInvariant) || isBottom(postState))
       return bottom();
-    State1 s1 = d1_->top();
-    State2 s2 = d2_->top();
-    if constexpr (reduced_product_detail::HasBackwardPost<D1, LabelT>::value)
-      s1 = d1_->backwardPost(t, postState.first);
-    if constexpr (reduced_product_detail::HasBackwardPost<D2, LabelT>::value)
-      s2 = d2_->backwardPost(t, postState.second);
+    State1 s1 = preInvariant.first;
+    State2 s2 = preInvariant.second;
+    if constexpr (reduced_product_detail::HasBackwardPost<Domain1T,
+                                                          LabelT>::value)
+      s1 = d1_->backwardPost(t, preInvariant.first, postState.first);
+    if constexpr (reduced_product_detail::HasBackwardPost<Domain2T,
+                                                          LabelT>::value)
+      s2 = d2_->backwardPost(t, preInvariant.second, postState.second);
     State r{std::move(s1), std::move(s2)};
     reduce(r);
     return r;
+  }
+
+  template <typename D1 = Domain1T, typename D2 = Domain2T,
+            std::enable_if_t<domain_transform::HasForgetVar<D1>::value &&
+                                 domain_transform::HasForgetVar<D2>::value,
+                             int> = 0>
+  State forget(State s, const llvm::Value *v) const {
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->forget(std::move(s.first), v),
+            d2_->forget(std::move(s.second), v)};
+    reduce(r);
+    return r;
+  }
+
+  template <typename D1 = Domain1T, typename D2 = Domain2T,
+            std::enable_if_t<domain_transform::HasForgetVars<D1>::value &&
+                                 domain_transform::HasForgetVars<D2>::value,
+                             int> = 0>
+  State forget(State s, const std::vector<const llvm::Value *> &vars) const {
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->forget(std::move(s.first), vars),
+            d2_->forget(std::move(s.second), vars)};
+    reduce(r);
+    return r;
+  }
+
+  template <typename D1 = Domain1T, typename D2 = Domain2T,
+            std::enable_if_t<domain_transform::HasProject<D1>::value &&
+                                 domain_transform::HasProject<D2>::value,
+                             int> = 0>
+  State project(State s, const std::set<const llvm::Value *> &keep) const {
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->project(std::move(s.first), keep),
+            d2_->project(std::move(s.second), keep)};
+    reduce(r);
+    return r;
+  }
+
+  template <typename D1 = Domain1T, typename D2 = Domain2T,
+            std::enable_if_t<domain_transform::HasRename<D1>::value &&
+                                 domain_transform::HasRename<D2>::value,
+                             int> = 0>
+  State rename(
+      State s,
+      const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+    domain_transform::validateVariableRenaming(names, true);
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->rename(std::move(s.first), names),
+            d2_->rename(std::move(s.second), names)};
+    reduce(r);
+    return r;
+  }
+
+  template <typename D1 = Domain1T, typename D2 = Domain2T,
+            std::enable_if_t<domain_transform::HasExpand<D1>::value &&
+                                 domain_transform::HasExpand<D2>::value,
+                             int> = 0>
+  State expand(State s, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    domain_transform::validateExpandPair(var, newVar, true);
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->expand(std::move(s.first), var, newVar),
+            d2_->expand(std::move(s.second), var, newVar)};
+    reduce(r);
+    return r;
+  }
+
+  template <typename D1 = Domain1T, typename D2 = Domain2T,
+            std::enable_if_t<domain_transform::HasMinimize<D1>::value &&
+                                 domain_transform::HasMinimize<D2>::value,
+                             int> = 0>
+  State minimize(State s) const {
+    if (isBottom(s))
+      return bottom();
+    reduce(s);
+    if (isBottom(s))
+      return bottom();
+    State r{d1_->minimize(std::move(s.first)),
+            d2_->minimize(std::move(s.second))};
+    return isBottom(r) ? bottom() : r;
   }
 
   //--- Static query helpers --------------------------------------------------

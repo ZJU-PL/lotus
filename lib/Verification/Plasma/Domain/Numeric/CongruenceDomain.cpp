@@ -2694,3 +2694,110 @@ void CongruenceDomain::addConstraints(
       break;
   }
 }
+
+CongruenceState CongruenceDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || !v)
+    return s;
+  s.set(v, Congruence::top());
+  s.setPtrAlignment(v, Congruence::top());
+  return s;
+}
+
+CongruenceState
+CongruenceDomain::forget(State s,
+                         const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom())
+    return s;
+  for (const llvm::Value *v : vars) {
+    if (!v)
+      continue;
+    s.set(v, Congruence::top());
+    s.setPtrAlignment(v, Congruence::top());
+  }
+  return s;
+}
+
+CongruenceState
+CongruenceDomain::project(State s,
+                          const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom())
+    return s;
+  if (!s.values().empty()) {
+    std::vector<const llvm::Value *> drop;
+    for (const auto &kv : s.values()) {
+      if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+    for (const llvm::Value *v : drop)
+      s.set(v, Congruence::top());
+  }
+  if (!s.ptrAligns().empty()) {
+    std::vector<const llvm::Value *> drop;
+    for (const auto &kv : s.ptrAligns()) {
+      if (!llvm::isa<llvm::Constant>(kv.first) && keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+    for (const llvm::Value *v : drop)
+      s.setPtrAlignment(v, Congruence::top());
+  }
+  return s;
+}
+
+CongruenceState CongruenceDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || names.empty())
+    return s;
+  const State before = s;
+  for (const auto &entry : names) {
+    s.set(entry.first, Congruence::top());
+    s.set(entry.second, Congruence::top());
+    s.setPtrAlignment(entry.first, Congruence::top());
+    s.setPtrAlignment(entry.second, Congruence::top());
+  }
+  for (const auto &entry : names) {
+    const Congruence c = before.get(entry.first);
+    if (!c.isTop())
+      s.set(entry.second, c);
+    const Congruence p = before.getPtrAlignment(entry.first);
+    if (!p.isTop())
+      s.setPtrAlignment(entry.second, p);
+  }
+  return s;
+}
+
+CongruenceState CongruenceDomain::expand(State s, const llvm::Value *var,
+                                         const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || var == newVar)
+    return s;
+  s = forget(std::move(s), newVar);
+  const Congruence c = s.get(var);
+  if (!c.isTop())
+    s.set(newVar, c);
+  const Congruence p = s.getPtrAlignment(var);
+  if (!p.isTop())
+    s.setPtrAlignment(newVar, p);
+  return s;
+}
+
+CongruenceState CongruenceDomain::minimize(State s) const {
+  if (s.isBottom())
+    return bottom();
+  if (!s.values_.empty()) {
+    auto &m = s.values_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const Congruence &c) { return c.isTop(); });
+    if (m.empty())
+      s.values_.clear();
+  }
+  if (!s.ptrAligns_.empty()) {
+    auto &m = s.ptrAligns_.write();
+    domain_transform::pruneExplicitTop(
+        m, [](const Congruence &c) { return c.isTop(); });
+    if (m.empty())
+      s.ptrAligns_.clear();
+  }
+  return s;
+}

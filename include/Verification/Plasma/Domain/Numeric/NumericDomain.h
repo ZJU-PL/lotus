@@ -1,12 +1,16 @@
 #pragma once
 
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+#include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Plasma/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Plasma/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Plasma/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Plasma/Domain/Numeric/PackedZoneDomain.h"
 #include "Verification/Plasma/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Plasma/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Plasma/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 
 #include <set>
@@ -109,6 +113,26 @@ inline void forgetScalar(OctagonState &state, const llvm::Value *v) {
                              std::move(matrix));
   result.compactUnconstrainedVars();
   state = copyOctagonMetadata(std::move(result), state);
+}
+inline void forgetScalar(ZoneState &state, const llvm::Value *v) {
+  state.forgetScalar(v);
+}
+inline void renameScalars(ZoneState &state, const VariableRenaming &renaming) {
+  state.renameScalars(renaming);
+}
+inline void forgetScalar(PackedZoneState &state, const llvm::Value *v) {
+  PackedZoneDomain::forgetScalar(state, v);
+}
+inline void renameScalars(PackedZoneState &state,
+                          const VariableRenaming &renaming) {
+  PackedZoneDomain::renameScalars(state, renaming);
+}
+inline void forgetScalar(PackedOctagonState &state, const llvm::Value *v) {
+  PackedOctagonDomain::forgetScalar(state, v);
+}
+inline void renameScalars(PackedOctagonState &state,
+                          const VariableRenaming &renaming) {
+  PackedOctagonDomain::renameScalars(state, renaming);
 }
 inline Interval scalarValue(const IntervalState &s, const llvm::Value *v) {
   return IntervalDomain::queryInterval(s, v);
@@ -237,7 +261,10 @@ public:
       if (term.first && term.first->getType()->isIntegerTy())
         width = std::max(width,
                          term.first->getType()->getIntegerBitWidth());
-    if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+    if constexpr (std::is_same<Domain, OctagonDomain>::value ||
+                  std::is_same<Domain, PackedOctagonDomain>::value ||
+                  std::is_same<Domain, ZoneDomain>::value ||
+                  std::is_same<Domain, PackedZoneDomain>::value) {
       std::vector<std::pair<const llvm::Value *, int>> unitTerms;
       bool allUnit = true;
       for (const auto &term : expression.terms) {
@@ -253,34 +280,68 @@ public:
         }
       }
       if (allUnit && unitTerms.size() == 2 && expression.constant.fitsInt64()) {
-        auto it0 = state.varToIndex().find(unitTerms[0].first);
-        auto it1 = state.varToIndex().find(unitTerms[1].first);
-        if (it0 != state.varToIndex().end() && it1 != state.varToIndex().end() &&
-            it0->second != it1->second) {
-          const auto &m = state.closedMatrix();
-          const std::size_t idx0 = it0->second;
-          const std::size_t idx1 = it1->second;
-          const int s0 = unitTerms[0].second;
-          const int s1 = unitTerms[1].second;
-          // Matrix entry get(src, dst) stores: sign(dst)*v_dst - sign(src)*v_src <= c
-          // where sign(2*k)=+1, sign(2*k+1)=-1.
-          // So s0*v0 + s1*v1 <= c corresponds to dst=(v0, s0), src=(v1, -s1).
-          const std::size_t dstPos = 2 * idx0 + (s0 > 0 ? 0 : 1);
-          const std::size_t srcPos = 2 * idx1 + (s1 > 0 ? 1 : 0);
-          const std::size_t dstNeg = 2 * idx0 + (s0 > 0 ? 1 : 0);
-          const std::size_t srcNeg = 2 * idx1 + (s1 > 0 ? 0 : 1);
-          if (auto hiEdge = m.get(srcPos, dstPos)) {
-            Integer hi = Integer(*hiEdge) + expression.constant;
-            if (!bounds.upper || hi < *bounds.upper)
-              bounds.upper = hi;
+        if constexpr (std::is_same<Domain, ZoneDomain>::value ||
+                      std::is_same<Domain, PackedZoneDomain>::value) {
+          if (unitTerms[0].second != unitTerms[1].second &&
+              unitTerms[0].first != unitTerms[1].first) {
+            const llvm::Value *pos =
+                unitTerms[0].second > 0 ? unitTerms[0].first : unitTerms[1].first;
+            const llvm::Value *neg =
+                unitTerms[0].second > 0 ? unitTerms[1].first : unitTerms[0].first;
+            if (auto hiEdge = Domain::queryDiffBound(state, pos, neg)) {
+              Integer hi = Integer(*hiEdge) + expression.constant;
+              if (!bounds.upper || hi < *bounds.upper)
+                bounds.upper = hi;
+            }
+            if (auto loEdge = Domain::queryDiffBound(state, neg, pos)) {
+              Integer lo = -Integer(*loEdge) + expression.constant;
+              if (!bounds.lower || lo > *bounds.lower)
+                bounds.lower = lo;
+            }
+            if (bounds.lower && bounds.upper && *bounds.lower > *bounds.upper)
+              bounds.bottom = true;
           }
-          if (auto loEdge = m.get(srcNeg, dstNeg)) {
-            Integer lo = -Integer(*loEdge) + expression.constant;
-            if (!bounds.lower || lo > *bounds.lower)
-              bounds.lower = lo;
+        } else {
+          auto applyOctMatrix = [&](const OctagonMatrix &m, std::size_t idx0,
+                                    std::size_t idx1) {
+            const int s0 = unitTerms[0].second;
+            const int s1 = unitTerms[1].second;
+            const std::size_t dstPos = 2 * idx0 + (s0 > 0 ? 0 : 1);
+            const std::size_t srcPos = 2 * idx1 + (s1 > 0 ? 1 : 0);
+            const std::size_t dstNeg = 2 * idx0 + (s0 > 0 ? 1 : 0);
+            const std::size_t srcNeg = 2 * idx1 + (s1 > 0 ? 0 : 1);
+            if (auto hiEdge = m.get(srcPos, dstPos)) {
+              Integer hi = Integer(*hiEdge) + expression.constant;
+              if (!bounds.upper || hi < *bounds.upper)
+                bounds.upper = hi;
+            }
+            if (auto loEdge = m.get(srcNeg, dstNeg)) {
+              Integer lo = -Integer(*loEdge) + expression.constant;
+              if (!bounds.lower || lo > *bounds.lower)
+                bounds.lower = lo;
+            }
+            if (bounds.lower && bounds.upper && *bounds.lower > *bounds.upper)
+              bounds.bottom = true;
+          };
+          if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+            auto it0 = state.varToIndex().find(unitTerms[0].first);
+            auto it1 = state.varToIndex().find(unitTerms[1].first);
+            if (it0 != state.varToIndex().end() &&
+                it1 != state.varToIndex().end() && it0->second != it1->second) {
+              applyOctMatrix(state.closedMatrix(), it0->second, it1->second);
+            }
+          } else {
+            auto id0 = state.packs().findPackId(unitTerms[0].first);
+            auto id1 = state.packs().findPackId(unitTerms[1].first);
+            if (id0 && id1 && *id0 == *id1) {
+              if (auto pack = state.packs().getPack(*id0)) {
+                auto i0 = pack->findIndex(unitTerms[0].first);
+                auto i1 = pack->findIndex(unitTerms[1].first);
+                if (i0 && i1 && *i0 != *i1)
+                  applyOctMatrix(pack->closedMatrix(), *i0, *i1);
+              }
+            }
           }
-          if (bounds.lower && bounds.upper && *bounds.lower > *bounds.upper)
-            bounds.bottom = true;
         }
       }
     }
@@ -454,11 +515,65 @@ public:
     forgetScalar(state, v);
     return state;
   }
-  State project(State state, const std::set<const llvm::Value *> &keep) const {
-    for (auto *v : Domain::trackedVariables(state))
-      if (!keep.count(v))
-        forgetScalar(state, v);
+  State forget(State state,
+               const std::vector<const llvm::Value *> &vars) const {
+    if constexpr (domain_transform::HasForgetVars<Domain>::value) {
+      bool allIntOrNull = true;
+      for (const llvm::Value *v : vars) {
+        if (v && !v->getType()->isIntegerTy()) {
+          allIntOrNull = false;
+          break;
+        }
+      }
+      if (allIntOrNull)
+        return domain_.forget(std::move(state), vars);
+    }
+    for (const llvm::Value *v : vars)
+      forgetScalar(state, v);
     return state;
+  }
+  State project(State state, const std::set<const llvm::Value *> &keep) const {
+    std::vector<const llvm::Value *> drop;
+    for (auto *v : Domain::trackedVariables(state)) {
+      if (!keep.count(v))
+        drop.push_back(v);
+    }
+    return forget(std::move(state), drop);
+  }
+  State expand(State state, const llvm::Value *var,
+               const llvm::Value *newVar) const {
+    requireInteger(var, false);
+    requireInteger(newVar, true);
+    if (domain_.isBottom(state) || var == newVar)
+      return state;
+    if (llvm::isa<llvm::Constant>(var)) {
+      const Interval iv = query(state, var);
+      state = forget(std::move(state), newVar);
+      if (!iv.isTop())
+        Domain::refineInterval(state, newVar, iv);
+      return state;
+    }
+    if constexpr (domain_transform::HasExpand<Domain>::value) {
+      return domain_.expand(std::move(state), var, newVar);
+    } else {
+      state = forget(std::move(state), newVar);
+      if constexpr (std::is_same<Domain, GaugeDomain>::value) {
+        const GaugeValue gv = state.get(var);
+        if (!gv.isTop())
+          state.set(newVar, gv);
+      } else {
+        const Interval iv = query(state, var);
+        if (!iv.isTop())
+          Domain::refineInterval(state, newVar, iv);
+      }
+      return state;
+    }
+  }
+  State minimize(State state) const {
+    if constexpr (domain_transform::HasMinimize<Domain>::value)
+      return domain_.minimize(std::move(state));
+    else
+      return state;
   }
   State rename(State state, const VariableRenaming &renaming) const {
     std::set<const llvm::Value *> targets;
@@ -478,8 +593,14 @@ public:
             const std::vector<LinearConstraint> &constraints) const {
     for (const auto &constraint : constraints)
       validateExpression(constraint.expression);
-    if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+    if constexpr (std::is_same<Domain, OctagonDomain>::value ||
+                  std::is_same<Domain, ZoneDomain>::value) {
       Domain::addConstraints(state, constraints, domain_.getMaxRelationalVars());
+      return state;
+    }
+    if constexpr (std::is_same<Domain, PackedOctagonDomain>::value ||
+                  std::is_same<Domain, PackedZoneDomain>::value) {
+      Domain::addConstraints(state, constraints, domain_.getMaxPackSize());
       return state;
     }
     if constexpr (std::is_same<Domain, CongruenceDomain>::value ||
@@ -524,6 +645,15 @@ public:
     const auto expression = normalizeMachineExpression(inputExpression, width);
     if constexpr (std::is_same<Domain, OctagonDomain>::value) {
       Domain::assignLinear(state, v, expression);
+      return state;
+    }
+    if constexpr (std::is_same<Domain, ZoneDomain>::value) {
+      Domain::assignLinear(state, v, expression, domain_.getMaxRelationalVars());
+      return state;
+    }
+    if constexpr (std::is_same<Domain, PackedOctagonDomain>::value ||
+                  std::is_same<Domain, PackedZoneDomain>::value) {
+      Domain::assignLinear(state, v, expression, domain_.getMaxPackSize());
       return state;
     }
     const auto bounds = evaluateLinearBounds(
@@ -796,15 +926,26 @@ public:
       return invariant;
     auto effectiveExpression = expression;
     effectiveExpression.constant = effectiveExpression.constant + *adjustment;
-    if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+    if constexpr (std::is_same<Domain, OctagonDomain>::value ||
+                  std::is_same<Domain, ZoneDomain>::value ||
+                  std::is_same<Domain, PackedOctagonDomain>::value ||
+                  std::is_same<Domain, PackedZoneDomain>::value) {
       if (effectiveExpression.terms.size() == 1 &&
           effectiveExpression.constant.fitsInt64()) {
         const auto &term = *effectiveExpression.terms.begin();
         if (abs(term.second) == 1 && !llvm::isa<llvm::Constant>(term.first)) {
           State preimage = post;
-          Domain::preimageAffine(preimage, v, term.first,
-                                 term.second < 0 ? -1 : 1,
-                                 effectiveExpression.constant.int64());
+          if constexpr (std::is_same<Domain, PackedOctagonDomain>::value ||
+                        std::is_same<Domain, PackedZoneDomain>::value) {
+            Domain::preimageAffine(preimage, v, term.first,
+                                   term.second < 0 ? -1 : 1,
+                                   effectiveExpression.constant.int64(),
+                                   domain_.getMaxPackSize());
+          } else {
+            Domain::preimageAffine(preimage, v, term.first,
+                                   term.second < 0 ? -1 : 1,
+                                   effectiveExpression.constant.int64());
+          }
           return domain_.meet(invariant, preimage);
         }
       }
@@ -848,6 +989,81 @@ public:
               result.push_back({e, LinearRelation::LessEqual});
             }
         }
+    } else if constexpr (std::is_same<Domain, ZoneDomain>::value) {
+      const auto &matrix = state.closedMatrix();
+      std::vector<const llvm::Value *> idxToVar(matrix.numVars(), nullptr);
+      for (const auto &kv : state.varToIndex()) {
+        if (kv.second < idxToVar.size())
+          idxToVar[kv.second] = kv.first;
+      }
+      matrix.forEachExplicitEdge(
+          [&](std::size_t row, std::size_t col, int64_t bound) {
+            if (row == col || row >= idxToVar.size() || col >= idxToVar.size())
+              return;
+            const llvm::Value *vRow = idxToVar[row];
+            const llvm::Value *vCol = idxToVar[col];
+            if (!vRow || !vCol)
+              return;
+            LinearExpression e;
+            e.constant = -Integer(bound);
+            e.terms[vCol] = 1;
+            e.terms[vRow] = -1;
+            result.push_back({e, LinearRelation::LessEqual});
+          });
+    } else if constexpr (std::is_same<Domain, PackedZoneDomain>::value) {
+      state.packs().forEachPack(
+          [&](PackedZoneState::PackId,
+              const PackedZoneState::PackMap::PackEntry &entry) {
+            if (!entry.domain)
+              return;
+            const ZonePack &pack = *entry.domain;
+            const ZoneMatrix &matrix = pack.closedMatrix();
+            matrix.forEachExplicitEdge(
+                [&](std::size_t row, std::size_t col, int64_t bound) {
+                  if (row == col || row >= pack.indexToVar.size() ||
+                      col >= pack.indexToVar.size())
+                    return;
+                  const llvm::Value *vRow = pack.indexToVar[row];
+                  const llvm::Value *vCol = pack.indexToVar[col];
+                  if (!vRow || !vCol)
+                    return;
+                  LinearExpression e;
+                  e.constant = -Integer(bound);
+                  e.terms[vCol] = 1;
+                  e.terms[vRow] = -1;
+                  result.push_back({e, LinearRelation::LessEqual});
+                });
+          });
+    } else if constexpr (std::is_same<Domain, PackedOctagonDomain>::value) {
+      state.packs().forEachPack(
+          [&](PackedOctagonState::PackId,
+              const PackedOctagonState::PackMap::PackEntry &entry) {
+            if (!entry.domain)
+              return;
+            const OctagonPack &pack = *entry.domain;
+            const OctagonMatrix &matrix = pack.closedMatrix();
+            matrix.forEachExplicitEntry(
+                [&](std::size_t row, std::size_t col, int64_t bound) {
+                  if (row >= (col ^ 1))
+                    return;
+                  const std::size_t varA = row / 2;
+                  const std::size_t varB = col / 2;
+                  if (varA == varB || varA >= pack.indexToVar.size() ||
+                      varB >= pack.indexToVar.size())
+                    return;
+                  const llvm::Value *vA = pack.indexToVar[varA];
+                  const llvm::Value *vB = pack.indexToVar[varB];
+                  if (!vA || !vB)
+                    return;
+                  const unsigned sa = static_cast<unsigned>(row & 1);
+                  const unsigned sb = static_cast<unsigned>(col & 1);
+                  LinearExpression e;
+                  e.constant = -Integer(bound);
+                  e.terms[vA] = sa == 0 ? -1 : 1;
+                  e.terms[vB] = sb == 0 ? 1 : -1;
+                  result.push_back({e, LinearRelation::LessEqual});
+                });
+          });
     }
     for (auto *v : Domain::trackedVariables(state)) {
       auto iv = query(state, v);

@@ -651,6 +651,9 @@ public:
   bool prefersImmediateInterpolationWidening() const override { return true; }
 
   State post(const Transition &t, const State &in) const override;
+  bool supportsBackwardPost() const override { return true; }
+  State backwardPost(const Transition &t, const State &preInvariant,
+                     const State &postState) const override;
   State postCall(const Transition &t, const State &callerState) const override;
   State postReturn(const Transition &t, const State &callerState,
                    const State &calleeSummary) const override;

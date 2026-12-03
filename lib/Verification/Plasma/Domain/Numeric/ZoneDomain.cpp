@@ -6,6 +6,8 @@
 
 #include "Verification/Plasma/Domain/Numeric/ZoneDomain.h"
 
+#include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+
 #include "Verification/Plasma/Domain/Numeric/ZoneTransfer.h"
 
 #include "llvm/Support/raw_ostream.h"
@@ -174,6 +176,48 @@ void ZoneState::forgetScalar(const llvm::Value *v) {
     s.infeasibleCache.store(0, std::memory_order_relaxed);
     compactUnconstrainedVars();
   }
+}
+
+void ZoneState::renameScalars(
+    const std::map<const llvm::Value *, const llvm::Value *> &renaming) {
+  if (renaming.empty() || isBottom() || isInfeasible())
+    return;
+  ZoneMatrix closed = closedMatrix();
+  if (closed.isInfeasible()) {
+    canonicalizeBottom();
+    return;
+  }
+  auto s = std::make_shared<Storage>(*storage_);
+  s->matrix = std::move(closed);
+  s->isMatrixClosed = true;
+  s->closureCache.reset();
+  s->infeasibleCache.store(0, std::memory_order_relaxed);
+  for (const auto &entry : renaming) {
+    if (!renaming.count(entry.second)) {
+      auto target = s->varToIndex.find(entry.second);
+      if (target != s->varToIndex.end()) {
+        s->matrix.relaxVarInPlace(target->second);
+        s->varToIndex.erase(target);
+      }
+      s->overflowIntervals.erase(entry.second);
+    }
+    s->varToIndex.erase(entry.first);
+    s->overflowIntervals.erase(entry.first);
+  }
+  for (const auto &entry : renaming) {
+    auto source = storage_->varToIndex.find(entry.first);
+    if (source != storage_->varToIndex.end()) {
+      s->varToIndex[entry.second] = source->second;
+      s->overflowIntervals.erase(entry.second);
+    } else {
+      auto ovIt = storage_->overflowIntervals.find(entry.first);
+      if (ovIt != storage_->overflowIntervals.end())
+        s->overflowIntervals[entry.second] = ovIt->second;
+    }
+  }
+  ZoneState next = ZoneState::fromStorage(std::move(s));
+  next.compactUnconstrainedVars();
+  *this = std::move(next);
 }
 
 void ZoneState::clearAllMemory() {
@@ -2664,6 +2708,13 @@ ZoneState ZoneDomain::post(const Transition &t, const ZoneState &in) const {
   return std::move(out).toState(/*closeAndCheck=*/true);
 }
 
+ZoneState ZoneDomain::backwardPost(const Transition &t,
+                                   const ZoneState &preInvariant,
+                                   const ZoneState &postState) const {
+  return BackwardTransfer<ZoneDomain>(*this).backwardPost(
+      t, preInvariant, postState);
+}
+
 ZoneState ZoneDomain::postCall(const Transition &t,
                                const ZoneState &callerState) const {
   const llvm::Module *M = t.callee ? t.callee->getParent()
@@ -2951,8 +3002,9 @@ void ZoneDomain::addConstraints(
 }
 
 void ZoneDomain::assignLinear(State &state, const llvm::Value *destination,
-                              const LinearExpression &inputExpression) {
-  WorkingZone work(state);
+                              const LinearExpression &inputExpression,
+                              std::size_t maxRelationalVars) {
+  WorkingZone work(state, std::max<std::size_t>(1, maxRelationalVars));
   if (work.isBottom) {
     state = State(true);
     return;
@@ -2971,8 +3023,19 @@ void ZoneDomain::preimageAffine(State &post, const llvm::Value *destination,
     return;
   }
   const auto destinationIndex = work.getVarIndex(destination);
-  if (!destinationIndex)
+  if (!destinationIndex) {
+    auto oit = work.overflowIntervals.find(destination);
+    if (oit == work.overflowIntervals.end())
+      return;
+    const Interval dstIv = oit->second;
+    work.overflowIntervals.erase(oit);
+    const Interval projIv = (sign == 1)
+                                ? dstIv.subtract(Interval::point(offset))
+                                : Interval::point(offset).subtract(dstIv);
+    work.tightenInterval(source, projIv);
+    post = std::move(work).toState();
     return;
+  }
   const auto sourceIndex = work.ensureVar(source);
   if (!sourceIndex) {
     work.forgetVar(destination);
@@ -3103,6 +3166,296 @@ void ZoneDomain::refineRegionMemory(State &state, const RegionKey &key,
   if (auto index = work.ensureRegionVar(key))
     work.tightenMatrixIndexInterval(*index, refined);
   state = std::move(work).toState();
+}
+
+namespace {
+
+void copyZoneMatrixVarWithoutEquating(ZoneMatrix &mat, std::size_t dstIdx,
+                                      std::size_t srcIdx) {
+  const ZoneMatrix before = mat;
+  mat.tightenUnaryRaw(dstIdx, before.getLo(srcIdx), before.getHi(srcIdx));
+  before.forEachRowEdge(srcIdx, [&](std::size_t col, int64_t c) {
+    if (col != srcIdx && col != dstIdx)
+      mat.setMinDiff(dstIdx, col, c);
+  });
+  for (std::size_t pred : before.preds(srcIdx)) {
+    if (pred == srcIdx || pred == dstIdx)
+      continue;
+    if (auto c = before.getExplicitDiff(pred, srcIdx))
+      mat.setMinDiff(pred, dstIdx, *c);
+  }
+}
+
+} // namespace
+
+ZoneState ZoneDomain::forget(State s, const llvm::Value *v) const {
+  if (s.isBottom() || s.isInfeasible())
+    return ZoneState(true);
+  if (!v || (s.varToIndex().count(v) == 0 &&
+             s.ptrOffsetToIndex().count(v) == 0 &&
+             s.allocSizeToIndex().count(v) == 0 &&
+             s.overflowIntervals().count(v) == 0 && s.pointers().count(v) == 0))
+    return s;
+  return forget(std::move(s), std::vector<const llvm::Value *>{v});
+}
+
+ZoneState
+ZoneDomain::forget(State s,
+                   const std::vector<const llvm::Value *> &vars) const {
+  if (s.isBottom() || s.isInfeasible())
+    return ZoneState(true);
+  if (vars.empty())
+    return s;
+
+  bool touchesMatrix = false;
+  bool touchesAny = false;
+  for (const llvm::Value *v : vars) {
+    if (!v)
+      continue;
+    if (s.varToIndex().count(v) != 0 || s.ptrOffsetToIndex().count(v) != 0 ||
+        s.allocSizeToIndex().count(v) != 0) {
+      touchesMatrix = true;
+      touchesAny = true;
+    } else if (s.overflowIntervals().count(v) != 0 ||
+               s.pointers().count(v) != 0) {
+      touchesAny = true;
+    }
+  }
+  if (!touchesAny)
+    return s;
+
+  {
+    ZoneState::Storage &st = s.ensureMutable();
+    if (touchesMatrix) {
+      if (!st.isMatrixClosed) {
+        if (st.closureCache) {
+          st.matrix = *st.closureCache;
+          st.closureCache.reset();
+        } else {
+          st.matrix.strongClosureInPlace();
+        }
+        st.isMatrixClosed = true;
+      }
+      if (st.matrix.isInfeasible())
+        return ZoneState(true);
+      for (const llvm::Value *v : vars) {
+        if (!v)
+          continue;
+        st.overflowIntervals.erase(v);
+        st.pointers.erase(v);
+        if (auto it = st.varToIndex.find(v); it != st.varToIndex.end()) {
+          st.matrix.relaxVarInPlace(it->second);
+          st.varToIndex.erase(it);
+        }
+        if (auto it = st.ptrOffsetToIndex.find(v);
+            it != st.ptrOffsetToIndex.end()) {
+          st.matrix.relaxVarInPlace(it->second);
+          st.ptrOffsetToIndex.erase(it);
+        }
+        if (auto it = st.allocSizeToIndex.find(v);
+            it != st.allocSizeToIndex.end()) {
+          st.matrix.relaxVarInPlace(it->second);
+          st.allocSizeToIndex.erase(it);
+        }
+      }
+      st.closureCache.reset();
+      st.infeasibleCache.store(0, std::memory_order_relaxed);
+    } else {
+      for (const llvm::Value *v : vars) {
+        if (!v)
+          continue;
+        st.overflowIntervals.erase(v);
+        st.pointers.erase(v);
+      }
+    }
+  }
+  if (touchesMatrix)
+    s.compactUnconstrainedVars();
+  return s;
+}
+
+ZoneState
+ZoneDomain::project(State s, const std::set<const llvm::Value *> &keep) const {
+  if (s.isBottom() || s.isInfeasible())
+    return ZoneState(true);
+  std::vector<const llvm::Value *> drop;
+  auto collect = [&](const auto &m) {
+    for (const auto &kv : m) {
+      if (kv.first && !llvm::isa<llvm::Constant>(kv.first) &&
+          keep.count(kv.first) == 0)
+        drop.push_back(kv.first);
+    }
+  };
+  collect(s.varToIndex());
+  collect(s.overflowIntervals());
+  collect(s.ptrOffsetToIndex());
+  collect(s.allocSizeToIndex());
+  collect(s.pointers());
+  return forget(std::move(s), drop);
+}
+
+ZoneState ZoneDomain::rename(
+    State s,
+    const std::map<const llvm::Value *, const llvm::Value *> &names) const {
+  domain_transform::validateVariableRenaming(names, true);
+  if (s.isBottom() || s.isInfeasible())
+    return ZoneState(true);
+  if (names.empty())
+    return s;
+
+  ZoneMatrix closed = s.closedMatrix();
+  if (closed.isInfeasible())
+    return ZoneState(true);
+
+  const ZoneState::Storage orig = *s.storage_;
+  ZoneState::Storage &st = s.ensureMutable();
+  st.matrix = std::move(closed);
+  st.isMatrixClosed = true;
+  st.closureCache.reset();
+  st.infeasibleCache.store(0, std::memory_order_relaxed);
+
+  for (const auto &entry : names) {
+    if (!names.count(entry.second)) {
+      if (auto it = st.varToIndex.find(entry.second);
+          it != st.varToIndex.end()) {
+        st.matrix.relaxVarInPlace(it->second);
+        st.varToIndex.erase(it);
+      }
+      if (auto it = st.ptrOffsetToIndex.find(entry.second);
+          it != st.ptrOffsetToIndex.end()) {
+        st.matrix.relaxVarInPlace(it->second);
+        st.ptrOffsetToIndex.erase(it);
+      }
+      if (auto it = st.allocSizeToIndex.find(entry.second);
+          it != st.allocSizeToIndex.end()) {
+        st.matrix.relaxVarInPlace(it->second);
+        st.allocSizeToIndex.erase(it);
+      }
+      st.overflowIntervals.erase(entry.second);
+      st.pointers.erase(entry.second);
+    }
+    st.varToIndex.erase(entry.first);
+    st.ptrOffsetToIndex.erase(entry.first);
+    st.allocSizeToIndex.erase(entry.first);
+    st.overflowIntervals.erase(entry.first);
+    st.pointers.erase(entry.first);
+  }
+
+  for (const auto &entry : names) {
+    const llvm::Value *src = entry.first;
+    const llvm::Value *dst = entry.second;
+    if (auto it = orig.varToIndex.find(src); it != orig.varToIndex.end()) {
+      st.varToIndex[dst] = it->second;
+      st.overflowIntervals.erase(dst);
+    } else if (auto oit = orig.overflowIntervals.find(src);
+               oit != orig.overflowIntervals.end()) {
+      st.overflowIntervals[dst] = oit->second;
+    }
+    if (auto it = orig.ptrOffsetToIndex.find(src);
+        it != orig.ptrOffsetToIndex.end())
+      st.ptrOffsetToIndex[dst] = it->second;
+    if (auto it = orig.allocSizeToIndex.find(src);
+        it != orig.allocSizeToIndex.end())
+      st.allocSizeToIndex[dst] = it->second;
+    if (auto it = orig.pointers.find(src); it != orig.pointers.end())
+      st.pointers[dst] = it->second;
+  }
+
+  s.compactUnconstrainedVars();
+  return s;
+}
+
+ZoneState ZoneDomain::expand(State s, const llvm::Value *var,
+                             const llvm::Value *newVar) const {
+  domain_transform::validateExpandPair(var, newVar, true);
+  if (s.isBottom() || s.isInfeasible())
+    return ZoneState(true);
+  if (var == newVar)
+    return s;
+
+  s = forget(std::move(s), newVar);
+  if (auto pv = s.getPointer(var))
+    s.setPointer(newVar, *pv);
+
+  const bool hasScalar =
+      s.varToIndex().count(var) != 0 || s.overflowIntervals().count(var) != 0;
+  const bool hasPtrOff = s.ptrOffsetToIndex().count(var) != 0;
+  const bool hasAlloc = s.allocSizeToIndex().count(var) != 0;
+  if (!hasScalar && !hasPtrOff && !hasAlloc)
+    return s;
+
+  WorkingZone work(s, maxRelationalVars_);
+  if (work.isBottom)
+    return ZoneState(true);
+  work.compactIfNearCapacity(2);
+  if (work.isBottom)
+    return ZoneState(true);
+
+  if (hasScalar) {
+    if (auto srcIdx = work.getVarIndex(var)) {
+      if (auto dstIdx = work.ensureVar(newVar)) {
+        work.ensureClosed();
+        if (!work.isBottom) {
+          copyZoneMatrixVarWithoutEquating(work.matrix, *dstIdx, *srcIdx);
+          work.isClosed = false;
+        }
+      } else {
+        work.tightenInterval(newVar,
+                             intervalForZoneMatrixVar(work.matrix, *srcIdx));
+      }
+    } else if (auto oit = work.overflowIntervals.find(var);
+               oit != work.overflowIntervals.end()) {
+      work.tightenInterval(newVar, oit->second);
+    }
+  }
+  if (!work.isBottom && hasPtrOff) {
+    if (auto srcIdx = work.getPtrOffsetIndex(var)) {
+      if (auto dstIdx = work.ensurePtrOffsetVar(newVar)) {
+        work.ensureClosed();
+        if (!work.isBottom) {
+          copyZoneMatrixVarWithoutEquating(work.matrix, *dstIdx, *srcIdx);
+          work.isClosed = false;
+        }
+      }
+    }
+  }
+  if (!work.isBottom && hasAlloc) {
+    if (auto srcIdx = work.getAllocSizeIndex(var)) {
+      if (auto dstIdx = work.ensureAllocSizeVar(newVar)) {
+        work.ensureClosed();
+        if (!work.isBottom) {
+          copyZoneMatrixVarWithoutEquating(work.matrix, *dstIdx, *srcIdx);
+          work.isClosed = false;
+        }
+      }
+    }
+  }
+  return std::move(work).toState(/*closeAndCheck=*/true);
+}
+
+ZoneState ZoneDomain::minimize(State s) const {
+  if (s.isBottom() || s.isInfeasible())
+    return ZoneState(true);
+  ZoneMatrix closed = s.closedMatrix();
+  if (closed.isInfeasible())
+    return ZoneState(true);
+  {
+    ZoneState::Storage &st = s.ensureMutable();
+    st.matrix = std::move(closed);
+    st.isMatrixClosed = true;
+    st.closureCache.reset();
+    st.infeasibleCache.store(0, std::memory_order_relaxed);
+    domain_transform::pruneExplicitTop(
+        st.overflowIntervals, [](const Interval &iv) { return iv.isTop(); });
+    domain_transform::pruneExplicitTop(
+        st.memory, [](const Interval &iv) { return iv.isTop(); });
+    domain_transform::pruneExplicitTop(
+        st.pointers, [](const PointerAbstractValue &pv) { return pv.isTop(); });
+  }
+  s.compactUnconstrainedVars();
+  if (!s.isBottom())
+    s.ensureMutable().matrix.shrinkToFit();
+  return s;
 }
 
 } // namespace plasma
