@@ -15,6 +15,7 @@
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -537,6 +538,8 @@ private:
 
   static std::optional<std::size_t>
   octagonVarIndex(const OctagonState &state, const ReductionItem &item);
+  static std::optional<std::size_t>
+  zoneVarIndex(const ZoneState &state, const ReductionItem &item);
 
   static Congruence itemCongruence(const CongruenceState &congState,
                                    const ReductionItem &item);
@@ -553,6 +556,13 @@ private:
                                         bool &numericalChanged,
                                         bool &congruenceChanged,
                                         std::vector<ReductionItem> &extraQueue);
+
+  /// Bidirectional propagation between Zone difference relations and modular
+  /// congruences (`v - u == k` and `v - u <= c`).
+  static void propagateZoneRelations(State &s, const ReductionItem &item,
+                                     bool &numericalChanged,
+                                     bool &congruenceChanged,
+                                     std::vector<ReductionItem> &extraQueue);
 
   template <typename ValueT>
   static Interval memoryInterval(const NumState &state, const ValueT &value) {
@@ -593,6 +603,7 @@ private:
 extern template class ReducedNumericCongruenceDomain<IntervalDomain>;
 extern template class ReducedNumericCongruenceDomain<WrappedIntervalDomain>;
 extern template class ReducedNumericCongruenceDomain<OctagonDomain>;
+extern template class ReducedNumericCongruenceDomain<ZoneDomain>;
 extern template class ReducedNumericCongruenceDomain<GaugeDomain>;
 
 } // namespace sifa

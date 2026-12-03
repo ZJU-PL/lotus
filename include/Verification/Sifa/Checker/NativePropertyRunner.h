@@ -60,6 +60,10 @@ class OctagonState;
 class OctagonDomain;
 class PackedOctagonState;
 class PackedOctagonDomain;
+class ZoneState;
+class ZoneDomain;
+class PackedZoneState;
+class PackedZoneDomain;
 class WrappedIntervalState;
 class WrappedIntervalDomain;
 class SplitWrappedIntervalState;
@@ -229,6 +233,29 @@ template <> struct NativeQueryTraits<OctagonDomain> {
 
 template <> struct NativeQueryTraits<PackedOctagonDomain> {
   using State = PackedOctagonState;
+  static Interval queryInterval(const State &s, const llvm::Value *v);
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle);
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle);
+  static NonZeroFact queryZeroFact(const State &s, const llvm::Value *v);
+};
+
+template <> struct NativeQueryTraits<ZoneDomain> {
+  using State = ZoneState;
+  static Interval queryInterval(const State &s, const llvm::Value *v);
+  static PointerAbstractValue
+  queryPointer(const State &s, const llvm::Value *v,
+               const symabs_ai::HeapRegionOracle *oracle);
+  static Interval
+  queryPtrRemainingBytes(const State &s, const llvm::Value *v,
+                         const symabs_ai::HeapRegionOracle *oracle);
+};
+
+template <> struct NativeQueryTraits<PackedZoneDomain> {
+  using State = PackedZoneState;
   static Interval queryInterval(const State &s, const llvm::Value *v);
   static PointerAbstractValue
   queryPointer(const State &s, const llvm::Value *v,
@@ -530,6 +557,8 @@ struct NativeEntryGlobalSeeder<std::pair<S1, S2>> {
 LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(IntervalState)
 LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(OctagonState)
 LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(PackedOctagonState)
+LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(ZoneState)
+LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(PackedZoneState)
 LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(WrappedIntervalState)
 LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(SplitWrappedIntervalState)
 LOTUS_SIFA_DECLARE_ENTRY_GLOBAL_SEEDER(KnownBitsState)
@@ -608,6 +637,7 @@ LOTUS_SIFA_DECLARE_BACKWARD_REFUTER(CongruenceDomain, CongruenceState)
 LOTUS_SIFA_DECLARE_BACKWARD_REFUTER(ReducedSplitWrappedKnownBitsDomain,
                                     ReducedSplitWrappedKnownBitsState)
 LOTUS_SIFA_DECLARE_BACKWARD_REFUTER(OctagonDomain, OctagonState)
+LOTUS_SIFA_DECLARE_BACKWARD_REFUTER(ZoneDomain, ZoneState)
 
 #undef LOTUS_SIFA_DECLARE_BACKWARD_REFUTER
 

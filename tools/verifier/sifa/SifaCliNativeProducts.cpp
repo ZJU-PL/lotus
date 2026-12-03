@@ -11,8 +11,10 @@
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedZoneDomain.h"
 #include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/SignDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/TermNumericDomain.h"
@@ -156,6 +158,76 @@ bool runSifaCliProductDomains(const SifaCliNativeContext &ctx) {
         [&](const std::string &lbl, const S &st) {
           reportNative(lbl, dom.isBottom(st), st.first,
                        "packed-octagon+split-wrapped+known-bits",
+                       ctx.reachabilityOnly);
+        });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("ZoneCongruence")) {
+    ZoneDomain zDom(nullptr, ctx.aa, ctx.oracle);
+    CongruenceDomain cDom(nullptr, ctx.aa, ctx.oracle);
+    ReducedNumericCongruenceDomain<ZoneDomain> dom(zDom, cDom);
+    using S = ReducedNumericCongruenceDomain<ZoneDomain>::State;
+    runCliNativeDomain(ctx, dom, dom.top(), "zone+congruence",
+                       [&](const std::string &lbl, const S &st) {
+                         reportNative(lbl, dom.isBottom(st), st.first,
+                                      "zone+congruence", ctx.reachabilityOnly);
+                       });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("ZoneSplitWrapped")) {
+    ZoneDomain zDom(nullptr, ctx.aa, ctx.oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, ctx.aa, ctx.oracle);
+    ZoneSplitWrappedDomain dom(zDom, swDom);
+    using S = ZoneSplitWrappedDomain::State;
+    runCliNativeDomain(ctx, dom, dom.top(), "zone+split-wrapped",
+                       [&](const std::string &lbl, const S &st) {
+                         reportNative(lbl, dom.isBottom(st), st.first,
+                                      "zone+split-wrapped",
+                                      ctx.reachabilityOnly);
+                       });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("PackedZoneSplitWrapped")) {
+    PackedZoneDomain pzDom(nullptr, ctx.aa, ctx.oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, ctx.aa, ctx.oracle);
+    PackedZoneSplitWrappedDomain dom(pzDom, swDom);
+    using S = PackedZoneSplitWrappedDomain::State;
+    runCliNativeDomain(ctx, dom, dom.top(), "packed-zone+split-wrapped",
+                       [&](const std::string &lbl, const S &st) {
+                         reportNative(lbl, dom.isBottom(st), st.first,
+                                      "packed-zone+split-wrapped",
+                                      ctx.reachabilityOnly);
+                       });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("ZoneSplitWrappedKnownBits")) {
+    ZoneDomain zDom(nullptr, ctx.aa, ctx.oracle);
+    ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, ctx.aa, ctx.oracle);
+    ZoneSplitWrappedKnownBitsDomain dom(zDom, swkbDom);
+    using S = ZoneSplitWrappedKnownBitsDomain::State;
+    runCliNativeDomain(ctx, dom, dom.top(), "zone+split-wrapped+known-bits",
+                       [&](const std::string &lbl, const S &st) {
+                         reportNative(lbl, dom.isBottom(st), st.first,
+                                      "zone+split-wrapped+known-bits",
+                                      ctx.reachabilityOnly);
+                       });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("PackedZoneSplitWrappedKnownBits")) {
+    PackedZoneDomain pzDom(nullptr, ctx.aa, ctx.oracle);
+    ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, ctx.aa, ctx.oracle);
+    PackedZoneSplitWrappedKnownBitsDomain dom(pzDom, swkbDom);
+    using S = PackedZoneSplitWrappedKnownBitsDomain::State;
+    runCliNativeDomain(
+        ctx, dom, dom.top(), "packed-zone+split-wrapped+known-bits",
+        [&](const std::string &lbl, const S &st) {
+          reportNative(lbl, dom.isBottom(st), st.first,
+                       "packed-zone+split-wrapped+known-bits",
                        ctx.reachabilityOnly);
         });
     return true;

@@ -21,7 +21,9 @@
 #include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedZoneDomain.h"
 #include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Sifa/Domain/Primitives/IntervalValue.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
 #include "Verification/Sifa/Domain/Primitives/PointerAbstractValue.h"
@@ -142,6 +144,14 @@ inline bool isPackedOctagonBottom(const PackedOctagonState &s) {
   return s.isBottom() || s.hasAnyNegativeSelfLoop();
 }
 
+inline bool isZoneBottom(const ZoneState &s) {
+  return s.isBottom() || s.isInfeasible();
+}
+
+inline bool isPackedZoneBottom(const PackedZoneState &s) {
+  return s.isBottom() || s.hasAnyInfeasiblePack();
+}
+
 /// Deterministic bounded worklist over tracked integer variables.
 struct VarWorklist {
   llvm::SmallVector<const llvm::Value *, 32> queue;
@@ -223,6 +233,31 @@ inline void enqueueChangedPackedOctagonVars(const PackedOctagonState &po,
   }
 }
 
+/// Re-enqueue only variables in `v`'s relational pack whose interval tightened
+/// after refining `v` in `PackedZoneState` (O(|pack|) instead of O(N)).
+template <typename MapT>
+inline void enqueueChangedPackedZoneVars(const PackedZoneState &pz,
+                                         const llvm::Value *v,
+                                         MapT &cachedIv,
+                                         VarWorklist &worklist) {
+  auto packId = pz.packs().findPackId(v);
+  if (!packId)
+    return;
+  auto pack = pz.packs().getPack(*packId);
+  if (!pack)
+    return;
+  for (const llvm::Value *u : pack->indexToVar) {
+    if (!isTrackedIntVar(u))
+      continue;
+    const Interval cur = pack->queryInterval(u);
+    auto it = cachedIv.find(u);
+    if (it == cachedIv.end() || !(it->second == cur)) {
+      cachedIv[u] = cur;
+      worklist.push(u);
+    }
+  }
+}
+
 /// Re-enqueue every Gauge-tracked variable referencing any counter whose bound
 /// changed between \p beforeCounters and `gauge.counterBounds()`.
 inline void enqueueChangedGaugeCounterVars(
@@ -281,6 +316,20 @@ extractStateToken<OctagonState>(const OctagonState &s) noexcept {
 template <>
 inline StateToken
 extractStateToken<PackedOctagonState>(const PackedOctagonState &s) noexcept {
+  if (s.isBottom())
+    return {};
+  return {s.packs().packTable().rootId(), s.packs().unaryMap().rootId(), true};
+}
+template <>
+inline StateToken
+extractStateToken<ZoneState>(const ZoneState &s) noexcept {
+  if (s.isBottom())
+    return {};
+  return {s.storageId(), 0, true};
+}
+template <>
+inline StateToken
+extractStateToken<PackedZoneState>(const PackedZoneState &s) noexcept {
   if (s.isBottom())
     return {};
   return {s.packs().packTable().rootId(), s.packs().unaryMap().rootId(), true};
@@ -575,6 +624,204 @@ inline void collectJoinDeltaVarsFromState1<PackedOctagonState>(
         [&](PackedOctagonState::PackId,
             const PackedOctagonState::PackMap::PackEntry &er,
             const PackedOctagonState::PackMap::PackEntry &ea) {
+          if (!er.sameIdentity(ea) && er.vars)
+            seeds.append(er.vars->begin(), er.vars->end());
+        });
+  }
+  if (!a.packs().unaryMap().sameRoot(r.packs().unaryMap())) {
+    r.packs().unaryMap().forEachDiff(
+        a.packs().unaryMap(),
+        [&](const llvm::Value *v, const Interval &) { seeds.push_back(v); },
+        [&](const llvm::Value *, const Interval &) {},
+        [&](const llvm::Value *v, const Interval &vr, const Interval &va) {
+          if (!(vr == va))
+            seeds.push_back(v);
+        });
+  }
+}
+
+inline Interval zoneVarIntervalFast(const ZoneState &s,
+                                    const ZoneMatrix &closed,
+                                    const llvm::Value *v) {
+  auto it = s.varToIndex().find(v);
+  if (it != s.varToIndex().end()) {
+    const std::size_t idx = it->second;
+    if (idx >= closed.numVars())
+      return Interval::top();
+    const auto lo = closed.getLo(idx);
+    const auto hi = closed.getHi(idx);
+    if (lo && hi && *lo > *hi)
+      return Interval::bottom();
+    return Interval{lo, hi, false};
+  }
+  if (auto ov = s.getOverflowInterval(v))
+    return *ov;
+  return Interval::top();
+}
+
+template <>
+inline void collectDeltaVarsFromState1<ZoneState>(
+    const ZoneState &prev, const ZoneState &next,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (prev.storageId() == next.storageId())
+    return;
+  const ZoneMatrix &cPrev = prev.closedMatrix();
+  const ZoneMatrix &cNext = next.closedMatrix();
+  const bool prevRaw = cPrev.isSparseClosed();
+  const bool nextRaw = cNext.isSparseClosed();
+  std::size_t matchedPrevVars = 0;
+  std::size_t matchedPrevOv = 0;
+  const auto &prevVMap = prev.varToIndex();
+  const auto &nextVMap = next.varToIndex();
+  const auto &prevOvMap = prev.overflowIntervals();
+  const auto &nextOvMap = next.overflowIntervals();
+
+  for (const auto &kv : nextVMap) {
+    const llvm::Value *v = kv.first;
+    auto pit = prevVMap.find(v);
+    if (pit != prevVMap.end()) {
+      ++matchedPrevVars;
+      if (!isTrackedIntVar(v))
+        continue;
+      if (prevRaw && nextRaw && kv.second < cNext.numVars() &&
+          pit->second < cPrev.numVars()) {
+        if (cNext.rawLo(kv.second) == cPrev.rawLo(pit->second) &&
+            cNext.rawHi(kv.second) == cPrev.rawHi(pit->second))
+          continue;
+      }
+      if (!(zoneVarIntervalFast(next, cNext, v) ==
+            zoneVarIntervalFast(prev, cPrev, v)))
+        seeds.push_back(v);
+      continue;
+    }
+    if (!isTrackedIntVar(v))
+      continue;
+    auto oit = prevOvMap.find(v);
+    if (oit != prevOvMap.end()) {
+      ++matchedPrevOv;
+      if (!(zoneVarIntervalFast(next, cNext, v) == oit->second))
+        seeds.push_back(v);
+    } else if (!zoneVarIntervalFast(next, cNext, v).isTop()) {
+      seeds.push_back(v);
+    }
+  }
+  for (const auto &kv : nextOvMap) {
+    const llvm::Value *v = kv.first;
+    if (nextVMap.count(v) != 0)
+      continue;
+    auto oit = prevOvMap.find(v);
+    if (oit != prevOvMap.end()) {
+      ++matchedPrevOv;
+      if (!isTrackedIntVar(v))
+        continue;
+      if (prevVMap.count(v) == 0) {
+        if (!(kv.second == oit->second))
+          seeds.push_back(v);
+        continue;
+      }
+    }
+    if (!isTrackedIntVar(v))
+      continue;
+    auto pit = prevVMap.find(v);
+    if (pit != prevVMap.end()) {
+      ++matchedPrevVars;
+      if (!(kv.second == zoneVarIntervalFast(prev, cPrev, v)))
+        seeds.push_back(v);
+    } else if (!kv.second.isTop()) {
+      seeds.push_back(v);
+    }
+  }
+  if (matchedPrevVars < prevVMap.size()) {
+    for (const auto &kv : prevVMap) {
+      const llvm::Value *v = kv.first;
+      if (!isTrackedIntVar(v) || nextVMap.count(v) != 0 ||
+          nextOvMap.count(v) != 0)
+        continue;
+      if (!zoneVarIntervalFast(prev, cPrev, v).isTop())
+        seeds.push_back(v);
+    }
+  }
+  if (matchedPrevOv < prevOvMap.size()) {
+    for (const auto &kv : prevOvMap) {
+      const llvm::Value *v = kv.first;
+      if (!isTrackedIntVar(v) || prevVMap.count(v) != 0 ||
+          nextVMap.count(v) != 0 || nextOvMap.count(v) != 0)
+        continue;
+      if (!kv.second.isTop())
+        seeds.push_back(v);
+    }
+  }
+}
+
+template <>
+inline void collectDeltaVarsFromState1<PackedZoneState>(
+    const PackedZoneState &prev, const PackedZoneState &next,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (!prev.packs().samePacksRoot(next.packs())) {
+    std::vector<PackedZoneState::PackId> diffPrev, diffNext;
+    prev.packs().findDifferingPacks(next.packs(), diffPrev, diffNext);
+    for (auto id : diffNext) {
+      if (auto vars = next.packs().packVars(id))
+        seeds.append(vars->begin(), vars->end());
+    }
+    for (auto id : diffPrev) {
+      if (auto vars = prev.packs().packVars(id))
+        seeds.append(vars->begin(), vars->end());
+    }
+  }
+  if (!prev.packs().unaryMap().sameRoot(next.packs().unaryMap())) {
+    prev.packs().unaryMap().forEachDiff(
+        next.packs().unaryMap(),
+        [&](const llvm::Value *v, const Interval &) { seeds.push_back(v); },
+        [&](const llvm::Value *v, const Interval &) { seeds.push_back(v); },
+        [&](const llvm::Value *v, const Interval &a, const Interval &b) {
+          if (!(a == b))
+            seeds.push_back(v);
+        });
+  }
+}
+
+template <>
+inline void collectJoinDeltaVarsFromState1<ZoneState>(
+    const ZoneState &a, const ZoneState &r,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (a.storageId() == r.storageId())
+    return;
+  const ZoneMatrix &cA = a.closedMatrix();
+  const ZoneMatrix &cR = r.closedMatrix();
+  for (const auto &kv : r.varToIndex()) {
+    const llvm::Value *v = kv.first;
+    if (!isTrackedIntVar(v))
+      continue;
+    if (!(zoneVarIntervalFast(r, cR, v) == zoneVarIntervalFast(a, cA, v)))
+      seeds.push_back(v);
+  }
+  for (const auto &kv : r.overflowIntervals()) {
+    const llvm::Value *v = kv.first;
+    if (!isTrackedIntVar(v) || r.varToIndex().count(v) != 0)
+      continue;
+    if (!(kv.second == zoneVarIntervalFast(a, cA, v)))
+      seeds.push_back(v);
+  }
+}
+
+template <>
+inline void collectJoinDeltaVarsFromState1<PackedZoneState>(
+    const PackedZoneState &a, const PackedZoneState &r,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (!a.packs().samePacksRoot(r.packs())) {
+    r.packs().packTable().forEachDiff(
+        a.packs().packTable(),
+        [&](PackedZoneState::PackId,
+            const PackedZoneState::PackMap::PackEntry &er) {
+          if (er.vars)
+            seeds.append(er.vars->begin(), er.vars->end());
+        },
+        [&](PackedZoneState::PackId,
+            const PackedZoneState::PackMap::PackEntry &) {},
+        [&](PackedZoneState::PackId,
+            const PackedZoneState::PackMap::PackEntry &er,
+            const PackedZoneState::PackMap::PackEntry &ea) {
           if (!er.sameIdentity(ea) && er.vars)
             seeds.append(er.vars->begin(), er.vars->end());
         });
@@ -2549,6 +2796,1005 @@ using PackedOctagonSplitWrappedKnownBitsDomain =
     ReducedDomainProduct<Transition, PackedOctagonDomain,
                          ReducedSplitWrappedKnownBitsDomain,
                          PackedOctagonReducedSWKBReduction>;
+
+/// Bidirectional reduction between ZoneState and SplitWrappedIntervalState.
+struct ZoneSplitWrappedReduction {
+  ReducedProductReductionResult reduce(ZoneState &zone,
+                                       SplitWrappedIntervalState &sw,
+                                       std::size_t maxSteps) const {
+    return reduceImpl(zone, sw, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(ZoneState &zone, SplitWrappedIntervalState &sw,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(zone, sw, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(ZoneState &zone, SplitWrappedIntervalState &sw,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
+    using namespace reduced_product_detail;
+    auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
+      zone.setBottom(true);
+      sw.setBottom(true);
+      return {ReducedProductStatus::Bottom, steps};
+    };
+    if (isZoneBottom(zone) || sw.isBottom())
+      return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
+
+    VarWorklist worklist;
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> zoneIvCache;
+    std::vector<const llvm::Value *> idxToVar;
+    std::size_t idxToVarMatrixVars = 0;
+    auto ensureIdxToVar = [&]() {
+      const std::size_t nVars = zone.matrix().numVars();
+      if (idxToVar.size() == nVars && idxToVarMatrixVars == nVars)
+        return;
+      idxToVar.assign(nVars, nullptr);
+      for (const auto &kv : zone.varToIndex()) {
+        if (kv.second < nVars)
+          idxToVar[kv.second] = kv.first;
+      }
+      idxToVarMatrixVars = nVars;
+    };
+    llvm::SmallVector<const llvm::Value *, 16> compOtherVars;
+    auto prepareComponentSnapshot = [&](const llvm::Value *v) -> bool {
+      compOtherVars.clear();
+      auto vIt = zone.varToIndex().find(v);
+      if (vIt == zone.varToIndex().end() ||
+          !zone.matrix().hasBinaryConstraintOnVar(vIt->second))
+        return false;
+      ensureIdxToVar();
+      const ZoneMatrix &closed = zone.closedMatrix();
+      const std::size_t nVars = closed.numVars();
+      llvm::SmallVector<std::size_t, 16> queue;
+      llvm::SmallDenseSet<std::size_t, 16> visited;
+      visited.insert(vIt->second);
+      queue.push_back(vIt->second);
+      for (std::size_t head = 0; head < queue.size(); ++head) {
+        const std::size_t cur = queue[head];
+        closed.forEachRowEdge(cur, [&](std::size_t col, int64_t) {
+          if (col < nVars && visited.insert(col).second)
+            queue.push_back(col);
+        });
+        for (std::size_t r : closed.preds(cur)) {
+          if (r < nVars && visited.insert(r).second)
+            queue.push_back(r);
+        }
+      }
+      for (std::size_t k = 1; k < queue.size(); ++k) {
+        const std::size_t uIdx = queue[k];
+        const llvm::Value *u = (uIdx < idxToVar.size()) ? idxToVar[uIdx] : nullptr;
+        if (!u || !isTrackedIntVar(u))
+          continue;
+        compOtherVars.push_back(u);
+        if (zoneIvCache.find(u) == zoneIvCache.end())
+          zoneIvCache.try_emplace(u, zoneVarIntervalFast(zone, closed, u));
+      }
+      return !compOtherVars.empty();
+    };
+    auto enqueueChangedComponent = [&]() {
+      if (compOtherVars.empty())
+        return;
+      const ZoneMatrix &closed = zone.closedMatrix();
+      for (const llvm::Value *u : compOtherVars) {
+        const Interval cur = zoneVarIntervalFast(zone, closed, u);
+        auto it = zoneIvCache.find(u);
+        if (it == zoneIvCache.end() || !(it->second == cur)) {
+          zoneIvCache[u] = cur;
+          worklist.push(u);
+        }
+      }
+      idxToVar.clear();
+    };
+
+    std::size_t steps = 0;
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar = [&](const llvm::Value *v,
+                          const SplitWrappedInterval &swVal) -> StepStatus {
+      if (steps >= maxSteps)
+        return StepStatus::BudgetExhausted;
+      ++steps;
+
+      if (swVal.isBottom())
+        return StepStatus::Bottom;
+      Interval zoneIv = ZoneDomain::queryIntervalUnchecked(zone, v);
+      if (zoneIv.isBottom())
+        return StepStatus::Bottom;
+
+      bool zoneChanged = false;
+      bool hasCompPeers = false;
+      const Interval swSignedIv = swVal.toSignedInterval();
+      if (swSignedIv.isBottom())
+        return StepStatus::Bottom;
+      if (!swSignedIv.isTop()) {
+        const Interval combined = zoneIv.intersect(swSignedIv);
+        if (combined.isBottom())
+          return StepStatus::Bottom;
+        if (!(combined == zoneIv)) {
+          hasCompPeers = prepareComponentSnapshot(v);
+          ZoneDomain::refineInterval(zone, v, combined);
+          if (zone.isBottom())
+            return StepStatus::Bottom;
+          zoneIv = ZoneDomain::queryIntervalUnchecked(zone, v);
+          if (zoneIv.isBottom())
+            return StepStatus::Bottom;
+          idxToVar.clear();
+          zoneChanged = true;
+        }
+      }
+      zoneIvCache[v] = zoneIv;
+
+      bool swChanged = false;
+      if (!zoneIv.isTop() &&
+          (v->getType()->getIntegerBitWidth() == 1 || !(swSignedIv == zoneIv))) {
+        SplitWrappedIntervalDomain::refineInterval(sw, v, zoneIv);
+        if (sw.isBottom())
+          return StepStatus::Bottom;
+        const SplitWrappedInterval swAfter =
+            SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
+        if (swAfter.isBottom())
+          return StepStatus::Bottom;
+        swChanged = (swAfter != swVal);
+      }
+
+      if (zoneChanged && hasCompPeers)
+        enqueueChangedComponent();
+      if (swChanged)
+        worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = sw;
+      const ZoneState zoneSnap = zone;
+      const auto &swVals = swSnap.values();
+
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swVal =
+            (kv.second.width() == w)
+                ? kv.second
+                : SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
+        const StepStatus st = processVar(v, swVal);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : zoneSnap.varToIndex()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+          continue;
+        const StepStatus st = processVar(
+            v, SplitWrappedInterval::top(v->getType()->getIntegerBitWidth()));
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : zoneSnap.overflowIntervals()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+          continue;
+        const StepStatus st = processVar(
+            v, SplitWrappedInterval::top(v->getType()->getIntegerBitWidth()));
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st =
+          processVar(v, SplitWrappedIntervalDomain::querySplitWrapped(sw, v));
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+    return {ReducedProductStatus::FixedPoint, steps};
+  }
+};
+
+/// 3-way reduction policy between ZoneState and
+/// ReducedSplitWrappedKnownBitsState (Zone x SplitWrapped x KnownBits).
+struct ZoneReducedSWKBReduction {
+  ReducedProductReductionResult reduce(ZoneState &zone,
+                                       ReducedSplitWrappedKnownBitsState &swkb,
+                                       std::size_t maxSteps) const {
+    return reduceImpl(zone, swkb, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(ZoneState &zone, ReducedSplitWrappedKnownBitsState &swkb,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(zone, swkb, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(ZoneState &zone, ReducedSplitWrappedKnownBitsState &swkb,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
+    using namespace reduced_product_detail;
+    auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
+      zone.setBottom(true);
+      swkb.setBottom(true);
+      return {ReducedProductStatus::Bottom, steps};
+    };
+    if (isZoneBottom(zone) || swkb.isBottom())
+      return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
+
+    VarWorklist worklist;
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> zoneIvCache;
+    std::vector<const llvm::Value *> idxToVar;
+    std::size_t idxToVarMatrixVars = 0;
+    auto ensureIdxToVar = [&]() {
+      const std::size_t nVars = zone.matrix().numVars();
+      if (idxToVar.size() == nVars && idxToVarMatrixVars == nVars)
+        return;
+      idxToVar.assign(nVars, nullptr);
+      for (const auto &kv : zone.varToIndex()) {
+        if (kv.second < nVars)
+          idxToVar[kv.second] = kv.first;
+      }
+      idxToVarMatrixVars = nVars;
+    };
+    llvm::SmallVector<const llvm::Value *, 16> compOtherVars;
+    auto prepareComponentSnapshot = [&](const llvm::Value *v) -> bool {
+      compOtherVars.clear();
+      auto vIt = zone.varToIndex().find(v);
+      if (vIt == zone.varToIndex().end() ||
+          !zone.matrix().hasBinaryConstraintOnVar(vIt->second))
+        return false;
+      ensureIdxToVar();
+      const ZoneMatrix &closed = zone.closedMatrix();
+      const std::size_t nVars = closed.numVars();
+      llvm::SmallVector<std::size_t, 16> queue;
+      llvm::SmallDenseSet<std::size_t, 16> visited;
+      visited.insert(vIt->second);
+      queue.push_back(vIt->second);
+      for (std::size_t head = 0; head < queue.size(); ++head) {
+        const std::size_t cur = queue[head];
+        closed.forEachRowEdge(cur, [&](std::size_t col, int64_t) {
+          if (col < nVars && visited.insert(col).second)
+            queue.push_back(col);
+        });
+        for (std::size_t r : closed.preds(cur)) {
+          if (r < nVars && visited.insert(r).second)
+            queue.push_back(r);
+        }
+      }
+      for (std::size_t k = 1; k < queue.size(); ++k) {
+        const std::size_t uIdx = queue[k];
+        const llvm::Value *u = (uIdx < idxToVar.size()) ? idxToVar[uIdx] : nullptr;
+        if (!u || !isTrackedIntVar(u))
+          continue;
+        compOtherVars.push_back(u);
+        if (zoneIvCache.find(u) == zoneIvCache.end())
+          zoneIvCache.try_emplace(u, zoneVarIntervalFast(zone, closed, u));
+      }
+      return !compOtherVars.empty();
+    };
+    auto enqueueChangedComponent = [&]() {
+      if (compOtherVars.empty())
+        return;
+      const ZoneMatrix &closed = zone.closedMatrix();
+      for (const llvm::Value *u : compOtherVars) {
+        const Interval cur = zoneVarIntervalFast(zone, closed, u);
+        auto it = zoneIvCache.find(u);
+        if (it == zoneIvCache.end() || !(it->second == cur)) {
+          zoneIvCache[u] = cur;
+          worklist.push(u);
+        }
+      }
+      idxToVar.clear();
+    };
+
+    std::size_t steps = 0;
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar = [&](const llvm::Value *v,
+                          const SplitWrappedInterval *preSw,
+                          const KnownBitsValue *preKb) -> StepStatus {
+      if (steps >= maxSteps)
+        return StepStatus::BudgetExhausted;
+      ++steps;
+
+      const unsigned width = v->getType()->getIntegerBitWidth();
+
+      SplitWrappedInterval swVal =
+          preSw ? *preSw
+                : SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped,
+                                                                v);
+      KnownBitsValue kbVal =
+          preKb ? *preKb
+                : KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
+      if (swVal.isBottom() || kbVal.isBottom())
+        return StepStatus::Bottom;
+      if (SplitWrappedInterval::reduceWithKnownBits(swVal, kbVal)) {
+        if (swVal.isBottom() || kbVal.isBottom())
+          return StepStatus::Bottom;
+        swkb.splitWrapped.set(v, swVal);
+        swkb.knownBits.set(v, kbVal);
+        if (swkb.isBottom())
+          return StepStatus::Bottom;
+      }
+
+      Interval zoneIv = ZoneDomain::queryIntervalUnchecked(zone, v);
+      if (zoneIv.isBottom())
+        return StepStatus::Bottom;
+      const Interval swkbIv =
+          swVal.toSignedInterval().intersect(kbVal.toSignedInterval());
+      if (swkbIv.isBottom())
+        return StepStatus::Bottom;
+
+      bool zoneChanged = false;
+      bool hasCompPeers = false;
+      if (!swkbIv.isTop()) {
+        const Interval combined = zoneIv.intersect(swkbIv);
+        if (combined.isBottom())
+          return StepStatus::Bottom;
+        if (!(combined == zoneIv)) {
+          hasCompPeers = prepareComponentSnapshot(v);
+          ZoneDomain::refineInterval(zone, v, combined);
+          if (zone.isBottom())
+            return StepStatus::Bottom;
+          zoneIv = ZoneDomain::queryIntervalUnchecked(zone, v);
+          if (zoneIv.isBottom())
+            return StepStatus::Bottom;
+          idxToVar.clear();
+          zoneChanged = true;
+        }
+      }
+      zoneIvCache[v] = zoneIv;
+
+      bool swkbChanged = false;
+      if (!zoneIv.isTop()) {
+        const SplitWrappedInterval swBefore = swVal;
+        const KnownBitsValue kbBefore = kbVal;
+        if (width == 1 || !(swVal.toSignedInterval() == zoneIv)) {
+          SplitWrappedIntervalDomain::refineInterval(swkb.splitWrapped, v,
+                                                     zoneIv);
+          if (swkb.splitWrapped.isBottom())
+            return StepStatus::Bottom;
+        }
+        const llvm::ConstantRange cr = machine_integer::toRange(zoneIv, width);
+        if (cr.isEmptySet())
+          return StepStatus::Bottom;
+        const KnownBitsValue fromZone = KnownBitsValue::fromConstantRange(cr);
+        const KnownBitsValue kbMet = kbVal.meet(fromZone);
+        if (kbMet.isBottom())
+          return StepStatus::Bottom;
+        if (kbMet != kbVal) {
+          KnownBitsDomain::refineKnownBits(swkb.knownBits, v, kbMet);
+          if (swkb.knownBits.isBottom())
+            return StepStatus::Bottom;
+        }
+        SplitWrappedInterval swAfter =
+            SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped, v);
+        KnownBitsValue kbAfter =
+            KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
+        if (swAfter.isBottom() || kbAfter.isBottom())
+          return StepStatus::Bottom;
+        if (SplitWrappedInterval::reduceWithKnownBits(swAfter, kbAfter)) {
+          if (swAfter.isBottom() || kbAfter.isBottom())
+            return StepStatus::Bottom;
+          swkb.splitWrapped.set(v, swAfter);
+          swkb.knownBits.set(v, kbAfter);
+          if (swkb.isBottom())
+            return StepStatus::Bottom;
+        }
+        swkbChanged = (swAfter != swBefore) || (kbAfter != kbBefore);
+      }
+
+      if (zoneChanged && hasCompPeers)
+        enqueueChangedComponent();
+      if (swkbChanged)
+        worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = swkb.splitWrapped;
+      const KnownBitsState kbSnap = swkb.knownBits;
+      const ZoneState zoneSnap = zone;
+      const auto &swVals = swSnap.values();
+      const auto &kbVals = kbSnap.values();
+
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval *preSw =
+            (kv.second.width() == w) ? &kv.second : nullptr;
+        auto kbit = kbVals.find(v);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const KnownBitsValue *preKb =
+            (kbit != kbVals.end())
+                ? (kbit->second.bitWidth() == w ? &kbit->second : nullptr)
+                : &kbTop;
+        const StepStatus st = processVar(v, preSw, preKb);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : kbVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+        const KnownBitsValue *preKb =
+            (kv.second.bitWidth() == w ? &kv.second : nullptr);
+        const StepStatus st = processVar(v, &swTop, preKb);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      auto inSwOrKb = [&](const llvm::Value *v) {
+        return swVals.find(v) != swVals.end() || kbVals.find(v) != kbVals.end();
+      };
+      for (const auto &kv : zoneSnap.varToIndex()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || inSwOrKb(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const StepStatus st = processVar(v, &swTop, &kbTop);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : zoneSnap.overflowIntervals()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || inSwOrKb(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const StepStatus st = processVar(v, &swTop, &kbTop);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st = processVar(v, nullptr, nullptr);
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+    return {ReducedProductStatus::FixedPoint, steps};
+  }
+};
+
+/// Bidirectional reduction between PackedZoneState and
+/// SplitWrappedIntervalState with O(|pack|) pack-local closure propagation.
+struct PackedZoneSplitWrappedReduction {
+  ReducedProductReductionResult reduce(PackedZoneState &pz,
+                                       SplitWrappedIntervalState &sw,
+                                       std::size_t maxSteps) const {
+    return reduceImpl(pz, sw, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(PackedZoneState &pz, SplitWrappedIntervalState &sw,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(pz, sw, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(PackedZoneState &pz, SplitWrappedIntervalState &sw,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
+    using namespace reduced_product_detail;
+    auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
+      pz.setBottom(true);
+      sw.setBottom(true);
+      return {ReducedProductStatus::Bottom, steps};
+    };
+    if (isPackedZoneBottom(pz) || sw.isBottom())
+      return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
+
+    VarWorklist worklist;
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> pzIvCache;
+    auto snapshotPackIfNeeded = [&](PackedZoneState::PackId packId,
+                                    const llvm::Value *excludeVar) {
+      auto pack = pz.packs().getPack(packId);
+      if (!pack)
+        return;
+      for (const llvm::Value *u : pack->indexToVar) {
+        if (u != excludeVar && isTrackedIntVar(u) &&
+            pzIvCache.find(u) == pzIvCache.end()) {
+          pzIvCache.try_emplace(u, pack->queryInterval(u));
+        }
+      }
+    };
+
+    std::size_t steps = 0;
+    const bool hasPacks = !pz.packs().packsEmpty();
+    std::size_t matchedPzPacked = 0;
+    std::size_t matchedPzUnary = 0;
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar =
+        [&](const llvm::Value *v, const SplitWrappedInterval &swVal,
+            const std::optional<PackedZoneState::PackId> *knownPackId,
+            const Interval *knownUnary, bool countInitialMatch) -> StepStatus {
+      if (steps >= maxSteps)
+        return StepStatus::BudgetExhausted;
+      ++steps;
+
+      if (swVal.isBottom())
+        return StepStatus::Bottom;
+      std::optional<PackedZoneState::PackId> packId;
+      Interval pzIv = Interval::top();
+      if (knownUnary != nullptr) {
+        pzIv = *knownUnary;
+      } else {
+        if (knownPackId)
+          packId = *knownPackId;
+        else if (hasPacks)
+          packId = pz.packs().findPackId(v);
+        if (packId) {
+          if (countInitialMatch)
+            ++matchedPzPacked;
+          if (auto pack = pz.packs().getPack(*packId))
+            pzIv = pack->queryInterval(v);
+        } else if (const Interval *u = pz.packs().findUnary(v)) {
+          if (countInitialMatch)
+            ++matchedPzUnary;
+          pzIv = *u;
+        }
+      }
+      if (pzIv.isBottom())
+        return StepStatus::Bottom;
+
+      bool pzChanged = false;
+      const Interval swSignedIv = swVal.toSignedInterval();
+      if (swSignedIv.isBottom())
+        return StepStatus::Bottom;
+      if (!swSignedIv.isTop()) {
+        const Interval combined = pzIv.intersect(swSignedIv);
+        if (combined.isBottom())
+          return StepStatus::Bottom;
+        if (!(combined == pzIv)) {
+          if (packId) {
+            snapshotPackIfNeeded(*packId, v);
+            PackedZoneDomain::refineInterval(pz, v, combined);
+            if (pz.isBottom())
+              return StepStatus::Bottom;
+            pzIv = PackedZoneDomain::queryIntervalUnchecked(pz, v);
+            if (pzIv.isBottom())
+              return StepStatus::Bottom;
+          } else {
+            pz.packs().setUnary(v, combined);
+            pzIv = combined;
+          }
+          pzChanged = true;
+        }
+      }
+
+      if (packId)
+        pzIvCache[v] = pzIv;
+
+      bool swChanged = false;
+      if (!pzIv.isTop() &&
+          (v->getType()->getIntegerBitWidth() == 1 || !(swSignedIv == pzIv))) {
+        SplitWrappedIntervalDomain::refineInterval(sw, v, pzIv);
+        if (sw.isBottom())
+          return StepStatus::Bottom;
+        const SplitWrappedInterval swAfter =
+            SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
+        if (swAfter.isBottom())
+          return StepStatus::Bottom;
+        swChanged = (swAfter != swVal);
+      }
+
+      if (pzChanged && packId)
+        enqueueChangedPackedZoneVars(pz, v, pzIvCache, worklist);
+      if (swChanged)
+        worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = sw;
+      const PackedZoneState pzSnap = pz;
+      const auto &swVals = swSnap.values();
+
+      StepStatus exitSt = StepStatus::Continue;
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swVal =
+            (kv.second.width() == w)
+                ? kv.second
+                : SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
+        exitSt = processVar(v, swVal, nullptr, nullptr, true);
+        if (exitSt != StepStatus::Continue)
+          break;
+      }
+      if (exitSt == StepStatus::Continue && hasPacks &&
+          matchedPzPacked < pzSnap.packs().packedVarCount()) {
+        pzSnap.packs().forEachPackWhile(
+            [&](PackedZoneState::PackId id,
+                const PackedZoneState::PackMap::PackEntry &entry) {
+              const std::optional<PackedZoneState::PackId> pid(id);
+              for (const llvm::Value *v : *entry.vars) {
+                if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+                  continue;
+                exitSt = processVar(
+                    v,
+                    SplitWrappedInterval::top(
+                        v->getType()->getIntegerBitWidth()),
+                    &pid, nullptr, false);
+                if (exitSt != StepStatus::Continue)
+                  return false;
+              }
+              return true;
+            });
+      }
+      if (exitSt == StepStatus::Continue &&
+          matchedPzUnary < pzSnap.packs().unaryVarCount()) {
+        pzSnap.packs().forEachUnaryWhile(
+            [&](const llvm::Value *v, const Interval &u) {
+              if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+                return true;
+              exitSt = processVar(
+                  v,
+                  SplitWrappedInterval::top(v->getType()->getIntegerBitWidth()),
+                  nullptr, &u, false);
+              return exitSt == StepStatus::Continue;
+            });
+      }
+      if (exitSt == StepStatus::Bottom)
+        return failBottom(steps);
+      if (exitSt == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st =
+          processVar(v, SplitWrappedIntervalDomain::querySplitWrapped(sw, v),
+                     nullptr, nullptr, false);
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+    return {ReducedProductStatus::FixedPoint, steps};
+  }
+};
+
+/// 3-way reduction policy between PackedZoneState and
+/// ReducedSplitWrappedKnownBitsState (PackedZone x SplitWrapped x KnownBits).
+struct PackedZoneReducedSWKBReduction {
+  ReducedProductReductionResult reduce(PackedZoneState &pz,
+                                       ReducedSplitWrappedKnownBitsState &swkb,
+                                       std::size_t maxSteps) const {
+    return reduceImpl(pz, swkb, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(PackedZoneState &pz, ReducedSplitWrappedKnownBitsState &swkb,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(pz, swkb, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(PackedZoneState &pz, ReducedSplitWrappedKnownBitsState &swkb,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
+    using namespace reduced_product_detail;
+    auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
+      pz.setBottom(true);
+      swkb.setBottom(true);
+      return {ReducedProductStatus::Bottom, steps};
+    };
+    if (isPackedZoneBottom(pz) || swkb.isBottom())
+      return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
+
+    VarWorklist worklist;
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> pzIvCache;
+    auto snapshotPackIfNeeded = [&](PackedZoneState::PackId packId,
+                                    const llvm::Value *excludeVar) {
+      auto pack = pz.packs().getPack(packId);
+      if (!pack)
+        return;
+      for (const llvm::Value *u : pack->indexToVar) {
+        if (u != excludeVar && isTrackedIntVar(u) &&
+            pzIvCache.find(u) == pzIvCache.end()) {
+          pzIvCache.try_emplace(u, pack->queryInterval(u));
+        }
+      }
+    };
+
+    std::size_t steps = 0;
+    const bool hasPacks = !pz.packs().packsEmpty();
+    std::size_t matchedPzPacked = 0;
+    std::size_t matchedPzUnary = 0;
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar =
+        [&](const llvm::Value *v, const SplitWrappedInterval *preSw,
+            const KnownBitsValue *preKb,
+            const std::optional<PackedZoneState::PackId> *knownPackId,
+            const Interval *knownUnary, bool countInitialMatch) -> StepStatus {
+      if (steps >= maxSteps)
+        return StepStatus::BudgetExhausted;
+      ++steps;
+
+      const unsigned width = v->getType()->getIntegerBitWidth();
+
+      SplitWrappedInterval swVal =
+          preSw ? *preSw
+                : SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped,
+                                                                v);
+      KnownBitsValue kbVal =
+          preKb ? *preKb
+                : KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
+      if (swVal.isBottom() || kbVal.isBottom())
+        return StepStatus::Bottom;
+      if (SplitWrappedInterval::reduceWithKnownBits(swVal, kbVal)) {
+        if (swVal.isBottom() || kbVal.isBottom())
+          return StepStatus::Bottom;
+        swkb.splitWrapped.set(v, swVal);
+        swkb.knownBits.set(v, kbVal);
+        if (swkb.isBottom())
+          return StepStatus::Bottom;
+      }
+
+      std::optional<PackedZoneState::PackId> packId;
+      Interval pzIv = Interval::top();
+      if (knownUnary != nullptr) {
+        pzIv = *knownUnary;
+      } else {
+        if (knownPackId)
+          packId = *knownPackId;
+        else if (hasPacks)
+          packId = pz.packs().findPackId(v);
+        if (packId) {
+          if (countInitialMatch)
+            ++matchedPzPacked;
+          if (auto pack = pz.packs().getPack(*packId))
+            pzIv = pack->queryInterval(v);
+        } else if (const Interval *u = pz.packs().findUnary(v)) {
+          if (countInitialMatch)
+            ++matchedPzUnary;
+          pzIv = *u;
+        }
+      }
+      if (pzIv.isBottom())
+        return StepStatus::Bottom;
+      const Interval swkbIv =
+          swVal.toSignedInterval().intersect(kbVal.toSignedInterval());
+      if (swkbIv.isBottom())
+        return StepStatus::Bottom;
+
+      bool pzChanged = false;
+      if (!swkbIv.isTop()) {
+        const Interval combined = pzIv.intersect(swkbIv);
+        if (combined.isBottom())
+          return StepStatus::Bottom;
+        if (!(combined == pzIv)) {
+          if (packId) {
+            snapshotPackIfNeeded(*packId, v);
+            PackedZoneDomain::refineInterval(pz, v, combined);
+            if (pz.isBottom())
+              return StepStatus::Bottom;
+            pzIv = PackedZoneDomain::queryIntervalUnchecked(pz, v);
+            if (pzIv.isBottom())
+              return StepStatus::Bottom;
+          } else {
+            pz.packs().setUnary(v, combined);
+            pzIv = combined;
+          }
+          pzChanged = true;
+        }
+      }
+
+      if (packId)
+        pzIvCache[v] = pzIv;
+
+      bool swkbChanged = false;
+      if (!pzIv.isTop()) {
+        const SplitWrappedInterval swBefore = swVal;
+        const KnownBitsValue kbBefore = kbVal;
+        if (width == 1 || !(swVal.toSignedInterval() == pzIv)) {
+          SplitWrappedIntervalDomain::refineInterval(swkb.splitWrapped, v,
+                                                     pzIv);
+          if (swkb.splitWrapped.isBottom())
+            return StepStatus::Bottom;
+        }
+        const llvm::ConstantRange cr = machine_integer::toRange(pzIv, width);
+        if (cr.isEmptySet())
+          return StepStatus::Bottom;
+        const KnownBitsValue fromPz = KnownBitsValue::fromConstantRange(cr);
+        const KnownBitsValue kbMet = kbVal.meet(fromPz);
+        if (kbMet.isBottom())
+          return StepStatus::Bottom;
+        if (kbMet != kbVal) {
+          swkb.knownBits.set(v, kbMet);
+          if (swkb.knownBits.isBottom())
+            return StepStatus::Bottom;
+        }
+        SplitWrappedInterval swAfter =
+            SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped, v);
+        KnownBitsValue kbAfter =
+            KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
+        if (swAfter.isBottom() || kbAfter.isBottom())
+          return StepStatus::Bottom;
+        if (SplitWrappedInterval::reduceWithKnownBits(swAfter, kbAfter)) {
+          if (swAfter.isBottom() || kbAfter.isBottom())
+            return StepStatus::Bottom;
+          swkb.splitWrapped.set(v, swAfter);
+          swkb.knownBits.set(v, kbAfter);
+          if (swkb.isBottom())
+            return StepStatus::Bottom;
+        }
+        swkbChanged = (swAfter != swBefore) || (kbAfter != kbBefore);
+      }
+
+      if (pzChanged && packId)
+        enqueueChangedPackedZoneVars(pz, v, pzIvCache, worklist);
+      if (swkbChanged)
+        worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = swkb.splitWrapped;
+      const KnownBitsState kbSnap = swkb.knownBits;
+      const PackedZoneState pzSnap = pz;
+      const auto &swVals = swSnap.values();
+      const auto &kbVals = kbSnap.values();
+
+      StepStatus exitSt = StepStatus::Continue;
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval *preSw =
+            (kv.second.width() == w) ? &kv.second : nullptr;
+        auto kbit = kbVals.find(v);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const KnownBitsValue *preKb =
+            (kbit != kbVals.end())
+                ? (kbit->second.bitWidth() == w ? &kbit->second : nullptr)
+                : &kbTop;
+        exitSt = processVar(v, preSw, preKb, nullptr, nullptr, true);
+        if (exitSt != StepStatus::Continue)
+          break;
+      }
+      if (exitSt == StepStatus::Continue) {
+        for (const auto &kv : kbVals) {
+          const llvm::Value *v = kv.first;
+          if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+            continue;
+          const unsigned w = v->getType()->getIntegerBitWidth();
+          const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+          const KnownBitsValue *preKb =
+              (kv.second.bitWidth() == w) ? &kv.second : nullptr;
+          exitSt = processVar(v, &swTop, preKb, nullptr, nullptr, true);
+          if (exitSt != StepStatus::Continue)
+            break;
+        }
+      }
+      auto inSwOrKb = [&](const llvm::Value *v) {
+        return swVals.find(v) != swVals.end() || kbVals.find(v) != kbVals.end();
+      };
+      if (exitSt == StepStatus::Continue && hasPacks &&
+          matchedPzPacked < pzSnap.packs().packedVarCount()) {
+        pzSnap.packs().forEachPackWhile(
+            [&](PackedZoneState::PackId id,
+                const PackedZoneState::PackMap::PackEntry &entry) {
+              const std::optional<PackedZoneState::PackId> pid(id);
+              for (const llvm::Value *v : *entry.vars) {
+                if (!isTrackedIntVar(v) || inSwOrKb(v))
+                  continue;
+                const unsigned w = v->getType()->getIntegerBitWidth();
+                const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+                const KnownBitsValue kbTop = KnownBitsValue::top(w);
+                exitSt = processVar(v, &swTop, &kbTop, &pid, nullptr, false);
+                if (exitSt != StepStatus::Continue)
+                  return false;
+              }
+              return true;
+            });
+      }
+      if (exitSt == StepStatus::Continue &&
+          matchedPzUnary < pzSnap.packs().unaryVarCount()) {
+        pzSnap.packs().forEachUnaryWhile(
+            [&](const llvm::Value *v, const Interval &u) {
+              if (!isTrackedIntVar(v) || inSwOrKb(v))
+                return true;
+              const unsigned w = v->getType()->getIntegerBitWidth();
+              const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+              const KnownBitsValue kbTop = KnownBitsValue::top(w);
+              exitSt = processVar(v, &swTop, &kbTop, nullptr, &u, false);
+              return exitSt == StepStatus::Continue;
+            });
+      }
+      if (exitSt == StepStatus::Bottom)
+        return failBottom(steps);
+      if (exitSt == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st =
+          processVar(v, nullptr, nullptr, nullptr, nullptr, false);
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+    return {ReducedProductStatus::FixedPoint, steps};
+  }
+};
+
+using ZoneSplitWrappedDomain =
+    ReducedDomainProduct<Transition, ZoneDomain, SplitWrappedIntervalDomain,
+                         ZoneSplitWrappedReduction>;
+
+using PackedZoneSplitWrappedDomain =
+    ReducedDomainProduct<Transition, PackedZoneDomain,
+                         SplitWrappedIntervalDomain,
+                         PackedZoneSplitWrappedReduction>;
+
+using ZoneSplitWrappedKnownBitsDomain =
+    ReducedDomainProduct<Transition, ZoneDomain,
+                         ReducedSplitWrappedKnownBitsDomain,
+                         ZoneReducedSWKBReduction>;
+
+using PackedZoneSplitWrappedKnownBitsDomain =
+    ReducedDomainProduct<Transition, PackedZoneDomain,
+                         ReducedSplitWrappedKnownBitsDomain,
+                         PackedZoneReducedSWKBReduction>;
 
 } // namespace sifa
 } // namespace lotus

@@ -16,8 +16,10 @@
 #include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedZoneDomain.h"
 #include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/SignDomain.h"
@@ -492,6 +494,46 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
     PackedOctagonDomain poDom(nullptr, aa, oracle);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
     PackedOctagonSplitWrappedKnownBitsDomain dom(poDom, swkbDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("ZoneCongruence")) {
+    ZoneDomain zDom(nullptr, aa, oracle);
+    CongruenceDomain cDom(nullptr, aa, oracle);
+    ReducedNumericCongruenceDomain<ZoneDomain> dom(zDom, cDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("ZoneSplitWrapped")) {
+    ZoneDomain zDom(nullptr, aa, oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    ZoneSplitWrappedDomain dom(zDom, swDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("PackedZoneSplitWrapped")) {
+    PackedZoneDomain pzDom(nullptr, aa, oracle);
+    SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
+    PackedZoneSplitWrappedDomain dom(pzDom, swDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("ZoneSplitWrappedKnownBits")) {
+    ZoneDomain zDom(nullptr, aa, oracle);
+    ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
+    ZoneSplitWrappedKnownBitsDomain dom(zDom, swkbDom);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("PackedZoneSplitWrappedKnownBits")) {
+    PackedZoneDomain pzDom(nullptr, aa, oracle);
+    ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
+    PackedZoneSplitWrappedKnownBitsDomain dom(pzDom, swkbDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);

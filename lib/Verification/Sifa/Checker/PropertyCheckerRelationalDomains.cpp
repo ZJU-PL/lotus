@@ -12,6 +12,8 @@
 #include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedZoneDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 
 #include <type_traits>
 #include <utility>
@@ -74,6 +76,65 @@ NonZeroFact NativeQueryTraits<PackedOctagonDomain>::queryZeroFact(
     return NonZeroFact::Top;
   }
   const Interval iv = PackedOctagonDomain::queryInterval(s, v);
+  if (iv.isBottom())
+    return NonZeroFact::Top;
+  if (iv.isPoint() && iv.lo && *iv.lo == 0)
+    return NonZeroFact::Zero;
+  if (!iv.containsZero())
+    return NonZeroFact::NonZero;
+  return NonZeroFact::Top;
+}
+
+Interval NativeQueryTraits<ZoneDomain>::queryInterval(const State &s,
+                                                      const llvm::Value *v) {
+  return ZoneDomain::queryInterval(s, v);
+}
+
+PointerAbstractValue NativeQueryTraits<ZoneDomain>::queryPointer(
+    const State &s, const llvm::Value *v,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  return ZoneDomain::queryPointer(s, v, oracle);
+}
+
+Interval NativeQueryTraits<ZoneDomain>::queryPtrRemainingBytes(
+    const State &s, const llvm::Value *v,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  return ZoneDomain::queryPtrRemainingBytes(s, v, oracle);
+}
+
+Interval NativeQueryTraits<PackedZoneDomain>::queryInterval(
+    const State &s, const llvm::Value *v) {
+  return PackedZoneDomain::queryInterval(s, v);
+}
+
+PointerAbstractValue NativeQueryTraits<PackedZoneDomain>::queryPointer(
+    const State &s, const llvm::Value *v,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  return PackedZoneDomain::queryPointer(s, v, oracle);
+}
+
+Interval NativeQueryTraits<PackedZoneDomain>::queryPtrRemainingBytes(
+    const State &s, const llvm::Value *v,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  return PackedZoneDomain::queryPtrRemainingBytes(s, v, oracle);
+}
+
+NonZeroFact NativeQueryTraits<PackedZoneDomain>::queryZeroFact(
+    const State &s, const llvm::Value *v) {
+  if (s.isBottom() || s.hasAnyInfeasiblePack() || !v)
+    return NonZeroFact::Top;
+  if (v->getType()->isPointerTy()) {
+    const PointerAbstractValue pv =
+        PackedZoneDomain::queryPointer(s, v, nullptr);
+    if (pv.isBottom())
+      return NonZeroFact::Top;
+    if (pv.isDefinitelyNull())
+      return NonZeroFact::Zero;
+    if (pv.isDefinitelyNonNull())
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+  const Interval iv = PackedZoneDomain::queryInterval(s, v);
   if (iv.isBottom())
     return NonZeroFact::Top;
   if (iv.isPoint() && iv.lo && *iv.lo == 0)
@@ -195,6 +256,57 @@ void NativeEntryGlobalSeeder<PackedOctagonState>::seed(
   }
 }
 
+void NativeEntryGlobalSeeder<ZoneState>::seed(
+    ZoneState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key, ZoneDomain::queryPointer(st, eg.value.ptrTarget, oracle));
+      }
+    }
+  }
+}
+
+void NativeEntryGlobalSeeder<PackedZoneState>::seed(
+    PackedZoneState &st,
+    const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
+    const symabs_ai::HeapRegionOracle *oracle) {
+  for (const auto &eg : inits) {
+    if (!eg.isPointer &&
+        eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
+        eg.intBits >= 1 && eg.intBits <= 64) {
+      st.regionMemory().strongUpdate(
+          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+    } else if (eg.isPointer) {
+      if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
+        st.pointerRegionMemory().strongUpdate(eg.key,
+                                              PointerAbstractValue::nullPtr());
+        st.regionMemory().strongUpdate(eg.key, Interval::point(0));
+      } else if (eg.value.kind ==
+                     symabs_ai::ConstantScalarInit::Kind::Pointer &&
+                 eg.value.ptrTarget && oracle) {
+        st.pointerRegionMemory().strongUpdate(
+            eg.key,
+            PackedZoneDomain::queryPointer(st, eg.value.ptrTarget, oracle));
+      }
+    }
+  }
+}
+
 void NativeEntryGlobalSeeder<GaugeState>::seed(
     GaugeState &st,
     const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &inits,
@@ -246,6 +358,10 @@ struct NativeEntryGlobalSeeder<MemoryValueState<BaseState>> {
             st.pointerMemory.strongUpdate(
                 eg.key, MemoryValueDomain<PackedOctagonDomain>::queryPointer(
                             st, eg.value.ptrTarget, oracle));
+          } else if constexpr (std::is_same_v<BaseState, PackedZoneState>) {
+            st.pointerMemory.strongUpdate(
+                eg.key, MemoryValueDomain<PackedZoneDomain>::queryPointer(
+                            st, eg.value.ptrTarget, oracle));
           }
         }
       }
@@ -263,6 +379,19 @@ bool BackwardWarningRefuter<OctagonDomain>::tryRefute(
     const OctagonDomain &dom, const OctagonState &blockEntry,
     const OctagonState &preCheckState,
     llvm::function_ref<bool(const llvm::BasicBlock *, OctagonState &)>
+        lookupPredEntry,
+    unsigned maxDepth) {
+  return tryRefuteBaseDomainBackward(F, checkBB, checkInst, kind, dom,
+                                     blockEntry, preCheckState, lookupPredEntry,
+                                     maxDepth);
+}
+
+bool BackwardWarningRefuter<ZoneDomain>::tryRefute(
+    const llvm::Function &F, llvm::BasicBlock *checkBB,
+    const llvm::Instruction &checkInst, PropertyKind kind,
+    const ZoneDomain &dom, const ZoneState &blockEntry,
+    const ZoneState &preCheckState,
+    llvm::function_ref<bool(const llvm::BasicBlock *, ZoneState &)>
         lookupPredEntry,
     unsigned maxDepth) {
   return tryRefuteBaseDomainBackward(F, checkBB, checkInst, kind, dom,
@@ -314,6 +443,25 @@ std::optional<PropertyCheckReport> dispatchRelationalNativePropertyChecks(
   if (domSpec.equals_insensitive("MemoryPackedOctagon")) {
     PackedOctagonDomain poDom(nullptr, aa, oracle);
     MemoryValueDomain<PackedOctagonDomain> dom(std::move(poDom), oracle, aa);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("Zone")) {
+    ZoneDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("PackedZone")) {
+    PackedZoneDomain dom(nullptr, aa, oracle);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("MemoryPackedZone")) {
+    PackedZoneDomain pzDom(nullptr, aa, oracle);
+    MemoryValueDomain<PackedZoneDomain> dom(std::move(pzDom), oracle, aa);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);

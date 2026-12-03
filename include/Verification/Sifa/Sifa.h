@@ -18,7 +18,9 @@
 #include "Verification/Sifa/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedZoneDomain.h"
 #include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/LifetimeDomain.h"
@@ -68,10 +70,16 @@ enum class SifaDomainKind {
   SplitWrappedKnownBits,
   SplitWrappedCongruence,
   PackedOctagon,
+  Zone,
+  PackedZone,
   OctagonSplitWrapped,
   PackedOctagonSplitWrapped,
   OctagonSplitWrappedKnownBits,
   PackedOctagonSplitWrappedKnownBits,
+  ZoneSplitWrapped,
+  PackedZoneSplitWrapped,
+  ZoneSplitWrappedKnownBits,
+  PackedZoneSplitWrappedKnownBits,
   GaugeSplitWrapped,
   Sign,
   SignExplicitValue,
@@ -79,6 +87,7 @@ enum class SifaDomainKind {
   PartitionedInterval,
   PartitionedSplitWrapped,
   MemoryPackedOctagon,
+  MemoryPackedZone,
   Uninitialized,
   Lifetime,
 };
@@ -91,6 +100,8 @@ using PartitionedSplitWrappedDomain =
 using PartitionedSplitWrappedState = PartitionedSplitWrappedDomain::State;
 using MemoryPackedOctagonDomain = MemoryValueDomain<PackedOctagonDomain>;
 using MemoryPackedOctagonState = MemoryPackedOctagonDomain::State;
+using MemoryPackedZoneDomain = MemoryValueDomain<PackedZoneDomain>;
+using MemoryPackedZoneState = MemoryPackedZoneDomain::State;
 
 namespace detail {
 
@@ -562,6 +573,22 @@ PackedOctagonState analyzeToWithPackedOctagonDomain(
 PackedOctagonState analyzeToWithPackedOctagonDomain(
     const llvm::Function &F, const llvm::BasicBlock &target,
     const PackedOctagonState &initial, SifaOptions options = {});
+ZoneState analyzeToWithZoneDomain(const llvm::Function &F,
+                                  const llvm::BasicBlock &target,
+                                  const ZoneState &initial,
+                                  const IFluid<ZoneState> &fluid,
+                                  SifaOptions options = {});
+ZoneState analyzeToWithZoneDomain(const llvm::Function &F,
+                                  const llvm::BasicBlock &target,
+                                  const ZoneState &initial,
+                                  SifaOptions options = {});
+PackedZoneState analyzeToWithPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedZoneState &initial, const IFluid<PackedZoneState> &fluid,
+    SifaOptions options = {});
+PackedZoneState analyzeToWithPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedZoneState &initial, SifaOptions options = {});
 SignState analyzeToWithSignDomain(const llvm::Function &F,
                                   const llvm::BasicBlock &target,
                                   const SignState &initial,
@@ -593,6 +620,13 @@ MemoryPackedOctagonState analyzeToWithMemoryPackedOctagonDomain(
 MemoryPackedOctagonState analyzeToWithMemoryPackedOctagonDomain(
     const llvm::Function &F, const llvm::BasicBlock &target,
     const MemoryPackedOctagonState &initial, SifaOptions options = {});
+MemoryPackedZoneState analyzeToWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedZoneState &initial,
+    const IFluid<MemoryPackedZoneState> &fluid, SifaOptions options = {});
+MemoryPackedZoneState analyzeToWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedZoneState &initial, SifaOptions options = {});
 UninitializedState analyzeToWithUninitializedDomain(
     const llvm::Function &F, const llvm::BasicBlock &target,
     const UninitializedState &initial, const IFluid<UninitializedState> &fluid,
@@ -668,6 +702,19 @@ PackedOctagonState analyzeToReturnWithPackedOctagonDomain(
 PackedOctagonState analyzeToReturnWithPackedOctagonDomain(
     const llvm::Function &F, const PackedOctagonState &initial,
     SifaOptions options = {});
+ZoneState analyzeToReturnWithZoneDomain(const llvm::Function &F,
+                                        const ZoneState &initial,
+                                        const IFluid<ZoneState> &fluid,
+                                        SifaOptions options = {});
+ZoneState analyzeToReturnWithZoneDomain(const llvm::Function &F,
+                                        const ZoneState &initial,
+                                        SifaOptions options = {});
+PackedZoneState analyzeToReturnWithPackedZoneDomain(
+    const llvm::Function &F, const PackedZoneState &initial,
+    const IFluid<PackedZoneState> &fluid, SifaOptions options = {});
+PackedZoneState analyzeToReturnWithPackedZoneDomain(
+    const llvm::Function &F, const PackedZoneState &initial,
+    SifaOptions options = {});
 SignState analyzeToReturnWithSignDomain(const llvm::Function &F,
                                         const SignState &initial,
                                         const IFluid<SignState> &fluid,
@@ -693,6 +740,12 @@ MemoryPackedOctagonState analyzeToReturnWithMemoryPackedOctagonDomain(
     const IFluid<MemoryPackedOctagonState> &fluid, SifaOptions options = {});
 MemoryPackedOctagonState analyzeToReturnWithMemoryPackedOctagonDomain(
     const llvm::Function &F, const MemoryPackedOctagonState &initial,
+    SifaOptions options = {});
+MemoryPackedZoneState analyzeToReturnWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const MemoryPackedZoneState &initial,
+    const IFluid<MemoryPackedZoneState> &fluid, SifaOptions options = {});
+MemoryPackedZoneState analyzeToReturnWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const MemoryPackedZoneState &initial,
     SifaOptions options = {});
 UninitializedState analyzeToReturnWithUninitializedDomain(
     const llvm::Function &F, const UninitializedState &initial,

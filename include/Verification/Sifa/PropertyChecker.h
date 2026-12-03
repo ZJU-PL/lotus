@@ -63,14 +63,18 @@ inline SifaSymAbsOptions defaultPropertySymAbsOptions() {
 }
 
 struct SifaPropertyOptions {
-  /// Native: "Interval", "Octagon", "PackedOctagon", "Wrapped",
-  /// "SplitWrapped" / "SplitWrappedInterval", "KnownBits" / "TNum",
+  /// Native: "Interval", "Octagon", "PackedOctagon", "Zone", "PackedZone",
+  /// "Wrapped", "SplitWrapped" / "SplitWrappedInterval", "KnownBits" / "TNum",
   /// "Congruence", "Gauge", "IntervalCongruence", "WrappedCongruence",
   /// "SplitWrappedCongruence", "SplitWrappedKnownBits", "OctagonCongruence",
-  /// "OctagonSplitWrapped", "OctagonSplitWrappedKnownBits", "GaugeCongruence",
-  /// "GaugeSplitWrapped", "Sign", "SignExplicitValue", "TermSplitWrapped",
-  /// "PartitionedInterval", "PartitionedSplitWrapped", "MemoryPackedOctagon",
-  /// "Uninitialized", "Lifetime", "Eq", "ExplicitValue".
+  /// "OctagonSplitWrapped", "OctagonSplitWrappedKnownBits",
+  /// "PackedOctagonSplitWrapped", "PackedOctagonSplitWrappedKnownBits",
+  /// "ZoneCongruence", "ZoneSplitWrapped", "ZoneSplitWrappedKnownBits",
+  /// "PackedZoneSplitWrapped", "PackedZoneSplitWrappedKnownBits",
+  /// "GaugeCongruence", "GaugeSplitWrapped", "Sign", "SignExplicitValue",
+  /// "TermSplitWrapped", "PartitionedInterval", "PartitionedSplitWrapped",
+  /// "MemoryPackedOctagon", "MemoryPackedZone", "Uninitialized", "Lifetime",
+  /// "Eq", "ExplicitValue".
   /// With useSymAbs=true: comma-separated SymAbsAI domains (e.g. "Interval").
   std::string abstractDomain = "Interval";
   std::string aliasAnalysis = "seadsa-ci";

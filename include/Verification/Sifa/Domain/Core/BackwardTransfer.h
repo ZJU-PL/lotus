@@ -28,6 +28,7 @@
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Sifa/Domain/Primitives/Integer.h"
 #include "Verification/Sifa/Domain/Primitives/IntervalValue.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
@@ -750,6 +751,8 @@ void forgetVar(typename DomainT::State &state, const llvm::Value *v) {
     state.set(v, KnownBitsValue::top());
   } else if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
     forgetVarOctagon(state, v);
+  } else if constexpr (std::is_same_v<DomainT, ZoneDomain>) {
+    state.forgetScalar(v);
   } else {
     state.set(v, Interval::top());
     if constexpr (HasSetPointer<typename DomainT::State>::value) {
@@ -762,6 +765,8 @@ void forgetVar(typename DomainT::State &state, const llvm::Value *v) {
 template <typename DomainT> void clearMemory(typename DomainT::State &state) {
   if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
     clearMemoryOctagon(state);
+  } else if constexpr (std::is_same_v<DomainT, ZoneDomain>) {
+    state.clearAllMemory();
   } else if constexpr (std::is_same_v<DomainT, CongruenceDomain>) {
     state.regionMemory().clear();
   } else {
@@ -889,8 +894,9 @@ public:
         return domain_.bottom();
       return backwardApplyCongruence(opc, dstPost, lhs, rhs, w, noWrapFlags,
                                      sameOp, std::move(pre));
-    } else if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
-      const Interval dstPost = OctagonDomain::queryInterval(post, dst);
+    } else if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                         std::is_same_v<DomainT, ZoneDomain>) {
+      const Interval dstPost = DomainT::queryInterval(post, dst);
       State postCopy = post;
       pre = meetUnchanged(std::move(pre), post, dst);
       if (domain_.isBottom(pre) || w == 0 || w > 64)
@@ -975,8 +981,9 @@ public:
         return domain_.bottom();
       return backwardCastCongruence(opc, dstPost, src, srcW, dstW,
                                     std::move(pre));
-    } else if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
-      const Interval dstPost = OctagonDomain::queryInterval(post, dst);
+    } else if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                         std::is_same_v<DomainT, ZoneDomain>) {
+      const Interval dstPost = DomainT::queryInterval(post, dst);
       State postCopy = post;
       pre = meetUnchanged(std::move(pre), post, dst);
       if (domain_.isBottom(pre) || srcW == 0 || srcW > 64 || dstW == 0 ||
@@ -1279,18 +1286,19 @@ private:
       if (!llvm::isa<llvm::Constant>(targetVar))
         state.set(targetVar, met);
       return state;
-    } else if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
-      const Interval desired = OctagonDomain::queryInterval(post, postVal);
+    } else if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                         std::is_same_v<DomainT, ZoneDomain>) {
+      const Interval desired = DomainT::queryInterval(post, postVal);
       if (desired.isBottom())
         return domain_.bottom();
       if (!llvm::isa<llvm::Constant>(targetVar) && targetVar != postVal) {
         State preimage = post;
-        OctagonDomain::preimageAffine(preimage, postVal, targetVar, 1, 0);
+        DomainT::preimageAffine(preimage, postVal, targetVar, 1, 0);
         state = domain_.meet(state, preimage);
         if (domain_.isBottom(state))
           return domain_.bottom();
       }
-      OctagonDomain::refineInterval(state, targetVar, desired);
+      DomainT::refineInterval(state, targetVar, desired);
       return state;
     } else {
       const Interval desired = DomainT::queryInterval(post, postVal);
@@ -2496,17 +2504,18 @@ private:
           (!sum.isBottom() && sum.lo && sum.hi &&
            IntervalDomain::intervalLeq(sum, rangeW));
       if (noWrap) {
-        if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
+        if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                      std::is_same_v<DomainT, ZoneDomain>) {
           if (postForOctagon && !sameOp) {
             if (rhsPre.isPoint() && !llvm::isa<llvm::Constant>(lhs)) {
               State preimage = *postForOctagon;
-              OctagonDomain::preimageAffine(preimage, dst, lhs, 1, *rhsPre.lo);
+              DomainT::preimageAffine(preimage, dst, lhs, 1, *rhsPre.lo);
               pre = domain_.meet(pre, preimage);
               if (domain_.isBottom(pre))
                 return domain_.bottom();
             } else if (lhsPre.isPoint() && !llvm::isa<llvm::Constant>(rhs)) {
               State preimage = *postForOctagon;
-              OctagonDomain::preimageAffine(preimage, dst, rhs, 1, *lhsPre.lo);
+              DomainT::preimageAffine(preimage, dst, rhs, 1, *lhsPre.lo);
               pre = domain_.meet(pre, preimage);
               if (domain_.isBottom(pre))
                 return domain_.bottom();
@@ -2526,7 +2535,7 @@ private:
                 e.constant = Integer(*dstBounded.lo);
                 cs.push_back({e, LinearRelation::LessEqual});
               }
-              OctagonDomain::addConstraints(pre, cs);
+              DomainT::addConstraints(pre, cs);
               if (domain_.isBottom(pre))
                 return domain_.bottom();
             }
@@ -2580,18 +2589,19 @@ private:
           (!diff.isBottom() && diff.lo && diff.hi &&
            IntervalDomain::intervalLeq(diff, rangeW));
       if (noWrap) {
-        if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
+        if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                      std::is_same_v<DomainT, ZoneDomain>) {
           if (postForOctagon) {
             if (rhsPre.isPoint() && *rhsPre.lo != std::numeric_limits<int64_t>::min() &&
                 !llvm::isa<llvm::Constant>(lhs)) {
               State preimage = *postForOctagon;
-              OctagonDomain::preimageAffine(preimage, dst, lhs, 1, -*rhsPre.lo);
+              DomainT::preimageAffine(preimage, dst, lhs, 1, -*rhsPre.lo);
               pre = domain_.meet(pre, preimage);
               if (domain_.isBottom(pre))
                 return domain_.bottom();
             } else if (lhsPre.isPoint() && !llvm::isa<llvm::Constant>(rhs)) {
               State preimage = *postForOctagon;
-              OctagonDomain::preimageAffine(preimage, dst, rhs, -1, *lhsPre.lo);
+              DomainT::preimageAffine(preimage, dst, rhs, -1, *lhsPre.lo);
               pre = domain_.meet(pre, preimage);
               if (domain_.isBottom(pre))
                 return domain_.bottom();
@@ -2611,7 +2621,7 @@ private:
                 e.constant = Integer(*dstBounded.lo);
                 cs.push_back({e, LinearRelation::LessEqual});
               }
-              OctagonDomain::addConstraints(pre, cs);
+              DomainT::addConstraints(pre, cs);
               if (domain_.isBottom(pre))
                 return domain_.bottom();
             }
@@ -2769,10 +2779,11 @@ private:
     if (opc == llvm::Instruction::BitCast) {
       if (srcW != dstW)
         return pre;
-      if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
+      if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                    std::is_same_v<DomainT, ZoneDomain>) {
         if (postForOctagon && !llvm::isa<llvm::Constant>(src)) {
           State preimage = *postForOctagon;
-          OctagonDomain::preimageAffine(preimage, dst, src, 1, 0);
+          DomainT::preimageAffine(preimage, dst, src, 1, 0);
           pre = domain_.meet(pre, preimage);
           if (domain_.isBottom(pre))
             return domain_.bottom();
@@ -2789,12 +2800,13 @@ private:
               0, SplitWrappedInterval::maskForWidth(srcW), dstW));
       if (validDst.isBottom())
         return domain_.bottom();
-      if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
+      if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                    std::is_same_v<DomainT, ZoneDomain>) {
         if (postForOctagon && srcW > 1 && validDst.hasH0() && !validDst.hasH1() &&
             validDst.hi0() <= SplitWrappedInterval::maxH0(srcW) &&
             !llvm::isa<llvm::Constant>(src)) {
           State preimage = *postForOctagon;
-          OctagonDomain::preimageAffine(preimage, dst, src, 1, 0);
+          DomainT::preimageAffine(preimage, dst, src, 1, 0);
           pre = domain_.meet(pre, preimage);
           if (domain_.isBottom(pre))
             return domain_.bottom();
@@ -2819,10 +2831,11 @@ private:
           dstBounded.intersect(machine_integer::range(srcW));
       if (validDst.isBottom())
         return domain_.bottom();
-      if constexpr (std::is_same_v<DomainT, OctagonDomain>) {
+      if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                    std::is_same_v<DomainT, ZoneDomain>) {
         if (postForOctagon && !llvm::isa<llvm::Constant>(src)) {
           State preimage = *postForOctagon;
-          OctagonDomain::preimageAffine(preimage, dst, src, 1, 0);
+          DomainT::preimageAffine(preimage, dst, src, 1, 0);
           pre = domain_.meet(pre, preimage);
           if (domain_.isBottom(pre))
             return domain_.bottom();

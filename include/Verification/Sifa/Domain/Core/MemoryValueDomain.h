@@ -280,7 +280,7 @@ struct HasOctagonStateLayout<
                    decltype(std::declval<const S &>().regionToIndex()),
                    decltype(std::declval<const S &>().ptrOffsetToIndex()),
                    decltype(std::declval<const S &>().allocSizeToIndex()),
-                   decltype(std::declval<const S &>().closedMatrix()),
+                   decltype(std::declval<const S &>().closedMatrix().hasNegativeSelfLoop()),
                    decltype(std::declval<const S &>().overflowIntervals()),
                    decltype(std::declval<S &>().setOverflowInterval(
                        std::declval<const llvm::Value *>(),
@@ -296,7 +296,31 @@ struct HasPackedOctagonLayout<
                    decltype(std::declval<S &>().packs().eraseUnary(
                        std::declval<const llvm::Value *>())),
                    decltype(std::declval<S &>().packs().erasePack(
-                       std::declval<typename S::PackId>()))>>
+                       std::declval<typename S::PackId>())),
+                   decltype(std::declval<const S &>().hasAnyNegativeSelfLoop())>>
+    : std::true_type {};
+
+template <typename S, typename = void>
+struct HasZoneStateLayout : std::false_type {};
+template <typename S>
+struct HasZoneStateLayout<
+    S, std::void_t<decltype(std::declval<S &>().forgetScalar(
+                       std::declval<const llvm::Value *>())),
+                   decltype(std::declval<const S &>().closedMatrix().isInfeasible())>>
+    : std::true_type {};
+
+template <typename S, typename = void>
+struct HasPackedZoneLayout : std::false_type {};
+template <typename S>
+struct HasPackedZoneLayout<
+    S, std::void_t<decltype(std::declval<S &>().packs()),
+                   decltype(std::declval<S &>().packs().findPackId(
+                       std::declval<const llvm::Value *>())),
+                   decltype(std::declval<S &>().packs().eraseUnary(
+                       std::declval<const llvm::Value *>())),
+                   decltype(std::declval<S &>().packs().erasePack(
+                       std::declval<typename S::PackId>())),
+                   decltype(std::declval<const S &>().hasAnyInfeasiblePack())>>
     : std::true_type {};
 
 template <typename S, typename = void>
@@ -514,6 +538,64 @@ void forgetScalarInState(StateT &state, const llvm::Value *v) {
           packId,
           {{std::move(varList), std::make_shared<const PackT>(std::move(sub))}});
     }
+  } else if constexpr (HasPackedZoneLayout<StateT>::value) {
+    if (state.isBottom())
+      return;
+    state.packs().eraseUnary(v);
+    auto packIdOpt = state.packs().findPackId(v);
+    if (!packIdOpt)
+      return;
+    const auto packId = *packIdOpt;
+    const auto *entry = state.packs().getPackEntry(packId);
+    if (!entry || !entry->domain)
+      return;
+    const auto &dom = *entry->domain;
+    const auto &closed = dom.closedMatrix();
+    if (closed.isInfeasible()) {
+      state.setBottom(true);
+      return;
+    }
+    std::vector<std::pair<const llvm::Value *, std::size_t>> rem;
+    rem.reserve(dom.indexToVar.size());
+    for (std::size_t i = 0; i < dom.indexToVar.size(); ++i) {
+      if (dom.indexToVar[i] != nullptr && dom.indexToVar[i] != v)
+        rem.emplace_back(dom.indexToVar[i], i);
+    }
+    if (rem.empty()) {
+      state.packs().erasePack(packId);
+    } else if (rem.size() == 1) {
+      const std::size_t idx = rem[0].second;
+      const auto lo = closed.getLo(idx);
+      const auto hi = closed.getHi(idx);
+      Interval iv =
+          (lo && hi && *lo > *hi) ? Interval::bottom() : Interval{lo, hi, false};
+      state.packs().erasePack(packId);
+      if (iv.isBottom())
+        state.setBottom(true);
+      else if (!iv.isTop())
+        state.packs().setUnary(rem[0].first, iv);
+    } else {
+      using PackT = typename std::remove_const<
+          typename StateT::PackPtr::element_type>::type;
+      PackT sub(rem.size());
+      std::vector<std::size_t> copy(rem.size(), closed.numVars());
+      std::vector<const llvm::Value *> varList;
+      varList.reserve(rem.size());
+      for (std::size_t k = 0; k < rem.size(); ++k) {
+        sub.varToIndex[rem[k].first] = k;
+        sub.indexToVar[k] = rem[k].first;
+        varList.push_back(rem[k].first);
+        copy[k] = rem[k].second;
+      }
+      sub.matrix = closed.rearrange(copy);
+      sub.isClosed = sub.matrix.isSparseClosed();
+      sub.matrix.shrinkToFit();
+      state.packs().replacePackWithComponents(
+          packId,
+          {{std::move(varList), std::make_shared<const PackT>(std::move(sub))}});
+    }
+  } else if constexpr (HasZoneStateLayout<StateT>::value) {
+    state.forgetScalar(v);
   } else if constexpr (HasOctagonStateLayout<StateT>::value) {
     if (state.isBottom())
       return;

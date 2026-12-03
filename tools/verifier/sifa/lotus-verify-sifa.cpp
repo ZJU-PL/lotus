@@ -68,8 +68,9 @@ static cl::opt<std::string>
 
 static cl::opt<std::string>
     DomainOpt("abstract-domain",
-              cl::desc("Native: Interval, Octagon, PackedOctagon, Wrapped, "
-                       "SplitWrapped, SplitWrappedInterval, KnownBits, TNum, "
+              cl::desc("Native: Interval, Octagon, PackedOctagon, Zone, "
+                       "PackedZone, Wrapped, SplitWrapped, "
+                       "SplitWrappedInterval, KnownBits, TNum, "
                        "SplitWrappedKnownBits, SplitWrappedCongruence, "
                        "Congruence, Gauge, GaugeCongruence, GaugeSplitWrapped, "
                        "IntervalCongruence, WrappedCongruence, "
@@ -77,9 +78,12 @@ static cl::opt<std::string>
                        "PackedOctagonSplitWrapped, "
                        "OctagonSplitWrappedKnownBits, "
                        "PackedOctagonSplitWrappedKnownBits, "
-                       "Sign, SignExplicitValue, "
-                       "TermSplitWrapped, PartitionedInterval, "
-                       "PartitionedSplitWrapped, MemoryPackedOctagon, "
+                       "ZoneCongruence, ZoneSplitWrapped, "
+                       "PackedZoneSplitWrapped, ZoneSplitWrappedKnownBits, "
+                       "PackedZoneSplitWrappedKnownBits, "
+                       "Sign, SignExplicitValue, TermSplitWrapped, "
+                       "PartitionedInterval, PartitionedSplitWrapped, "
+                       "MemoryPackedOctagon, MemoryPackedZone, "
                        "Uninitialized, Lifetime, Eq, ExplicitValue, both; "
                        "or SymAbsAI domain(s) with --symabs"),
               cl::value_desc("domain"), cl::init("Interval"));
@@ -388,6 +392,8 @@ static bool isKnownNativeDomain(StringRef domSpec) {
   return domSpec.empty() || domSpec.equals_insensitive("Interval") ||
          domSpec.equals_insensitive("Octagon") ||
          domSpec.equals_insensitive("PackedOctagon") ||
+         domSpec.equals_insensitive("Zone") ||
+         domSpec.equals_insensitive("PackedZone") ||
          domSpec.equals_insensitive("Wrapped") ||
          domSpec.equals_insensitive("WrappedInterval") ||
          domSpec.equals_insensitive("SplitWrapped") ||
@@ -407,12 +413,18 @@ static bool isKnownNativeDomain(StringRef domSpec) {
          domSpec.equals_insensitive("PackedOctagonSplitWrapped") ||
          domSpec.equals_insensitive("OctagonSplitWrappedKnownBits") ||
          domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits") ||
+         domSpec.equals_insensitive("ZoneCongruence") ||
+         domSpec.equals_insensitive("ZoneSplitWrapped") ||
+         domSpec.equals_insensitive("PackedZoneSplitWrapped") ||
+         domSpec.equals_insensitive("ZoneSplitWrappedKnownBits") ||
+         domSpec.equals_insensitive("PackedZoneSplitWrappedKnownBits") ||
          domSpec.equals_insensitive("Sign") ||
          domSpec.equals_insensitive("SignExplicitValue") ||
          domSpec.equals_insensitive("TermSplitWrapped") ||
          domSpec.equals_insensitive("PartitionedInterval") ||
          domSpec.equals_insensitive("PartitionedSplitWrapped") ||
          domSpec.equals_insensitive("MemoryPackedOctagon") ||
+         domSpec.equals_insensitive("MemoryPackedZone") ||
          domSpec.equals_insensitive("Uninitialized") ||
          domSpec.equals_insensitive("Lifetime") ||
          domSpec.equals_insensitive("Eq") ||
@@ -460,6 +472,8 @@ int main(int argc, char **argv) {
            << "  Interval\n"
            << "  Octagon\n"
            << "  PackedOctagon\n"
+           << "  Zone\n"
+           << "  PackedZone\n"
            << "  Wrapped\n"
            << "  SplitWrapped (alias: SplitWrappedInterval)\n"
            << "  KnownBits (alias: TNum)\n"
@@ -476,12 +490,18 @@ int main(int argc, char **argv) {
            << "  PackedOctagonSplitWrapped\n"
            << "  OctagonSplitWrappedKnownBits\n"
            << "  PackedOctagonSplitWrappedKnownBits\n"
+           << "  ZoneCongruence\n"
+           << "  ZoneSplitWrapped\n"
+           << "  PackedZoneSplitWrapped\n"
+           << "  ZoneSplitWrappedKnownBits\n"
+           << "  PackedZoneSplitWrappedKnownBits\n"
            << "  Sign\n"
            << "  SignExplicitValue\n"
            << "  TermSplitWrapped\n"
            << "  PartitionedInterval\n"
            << "  PartitionedSplitWrapped\n"
            << "  MemoryPackedOctagon\n"
+           << "  MemoryPackedZone\n"
            << "  Uninitialized\n"
            << "  Lifetime\n"
            << "  Eq\n"

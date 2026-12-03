@@ -350,15 +350,18 @@ PropertyCheckReport dispatchNativePropertyChecks(
   }
   throw std::invalid_argument(
       "Unsupported native domain for property checking: '" + domSpec.str() +
-      "'. Supported: Interval, Octagon, PackedOctagon, Wrapped, SplitWrapped, "
-      "SplitWrappedInterval, KnownBits, TNum, SplitWrappedKnownBits, "
-      "SplitWrappedCongruence, Congruence, Gauge, GaugeCongruence, "
-      "GaugeSplitWrapped, IntervalCongruence, WrappedCongruence, "
-      "OctagonCongruence, OctagonSplitWrapped, PackedOctagonSplitWrapped, "
-      "OctagonSplitWrappedKnownBits, PackedOctagonSplitWrappedKnownBits, "
-      "Sign, SignExplicitValue, TermSplitWrapped, PartitionedInterval, "
-      "PartitionedSplitWrapped, MemoryPackedOctagon, Uninitialized, Lifetime, "
-      "Eq, ExplicitValue.");
+      "'. Supported: Interval, Octagon, PackedOctagon, Zone, PackedZone, "
+      "Wrapped, SplitWrapped, SplitWrappedInterval, KnownBits, TNum, "
+      "SplitWrappedKnownBits, SplitWrappedCongruence, Congruence, Gauge, "
+      "GaugeCongruence, GaugeSplitWrapped, IntervalCongruence, "
+      "WrappedCongruence, OctagonCongruence, OctagonSplitWrapped, "
+      "PackedOctagonSplitWrapped, OctagonSplitWrappedKnownBits, "
+      "PackedOctagonSplitWrappedKnownBits, ZoneCongruence, ZoneSplitWrapped, "
+      "PackedZoneSplitWrapped, ZoneSplitWrappedKnownBits, "
+      "PackedZoneSplitWrappedKnownBits, Sign, SignExplicitValue, "
+      "TermSplitWrapped, PartitionedInterval, PartitionedSplitWrapped, "
+      "MemoryPackedOctagon, MemoryPackedZone, Uninitialized, Lifetime, Eq, "
+      "ExplicitValue.");
 }
 
 } // namespace

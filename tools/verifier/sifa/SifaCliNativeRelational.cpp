@@ -7,6 +7,8 @@
 #include "Verification/Sifa/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedZoneDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 
 #include <utility>
 
@@ -78,6 +80,38 @@ bool runSifaCliRelationalDomains(const SifaCliNativeContext &ctx) {
         ctx, dom, dom.top(), "memory-packed-octagon",
         [&](const std::string &lbl, const MemoryPackedOctagonState &st) {
           reportNative(lbl, dom.isBottom(st), st.base, "memory-packed-octagon",
+                       ctx.reachabilityOnly);
+        });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("Zone")) {
+    ZoneDomain dom(nullptr, ctx.aa, ctx.oracle);
+    runCliNativeDomain(ctx, dom, ZoneState(false), "zone",
+                       [&](const std::string &lbl, const ZoneState &st) {
+                         reportNative(lbl, dom.isBottom(st), st, "zone",
+                                      ctx.reachabilityOnly);
+                       });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("PackedZone")) {
+    PackedZoneDomain dom(nullptr, ctx.aa, ctx.oracle);
+    runCliNativeDomain(ctx, dom, PackedZoneState(false), "packed-zone",
+                       [&](const std::string &lbl, const PackedZoneState &st) {
+                         reportNative(lbl, dom.isBottom(st), st, "packed-zone",
+                                      ctx.reachabilityOnly);
+                       });
+    return true;
+  }
+
+  if (ctx.domSpec.equals_insensitive("MemoryPackedZone")) {
+    PackedZoneDomain baseDom(nullptr, ctx.aa, ctx.oracle);
+    MemoryPackedZoneDomain dom(std::move(baseDom), ctx.oracle, ctx.aa);
+    runCliNativeDomain(
+        ctx, dom, dom.top(), "memory-packed-zone",
+        [&](const std::string &lbl, const MemoryPackedZoneState &st) {
+          reportNative(lbl, dom.isBottom(st), st.base, "memory-packed-zone",
                        ctx.reachabilityOnly);
         });
     return true;

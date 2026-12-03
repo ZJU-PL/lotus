@@ -33,6 +33,7 @@ set(SIFA_SOURCES
   Domain/Primitives/IntervalValue.cpp
   Domain/Primitives/OctagonMatrix.cpp
   Domain/Primitives/PointerAbstractValue.cpp
+  Domain/Primitives/ZoneMatrix.cpp
   Domain/Numeric/CongruenceDomain.cpp
   Domain/Numeric/GaugeDomain.cpp
   Domain/Numeric/IntervalDomain.cpp
@@ -40,8 +41,11 @@ set(SIFA_SOURCES
   Domain/Numeric/OctagonDomain.cpp
   Domain/Numeric/OctagonState.cpp
   Domain/Numeric/PackedOctagonDomain.cpp
+  Domain/Numeric/PackedZoneDomain.cpp
   Domain/Numeric/SplitWrappedIntervalDomain.cpp
   Domain/Numeric/WrappedIntervalDomain.cpp
+  Domain/Numeric/ZoneDomain.cpp
+  Domain/Numeric/ZoneTransfer.cpp
   Domain/Symbolic/EqDomain.cpp
   Domain/Symbolic/ExplicitValueDomain.cpp
   Domain/Symbolic/LifetimeDomain.cpp

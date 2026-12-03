@@ -43,7 +43,8 @@ void refineVarZeroForBackward(typename DomainT::State &state,
     return;
   }
   if constexpr (std::is_same_v<DomainT, IntervalDomain> ||
-                std::is_same_v<DomainT, OctagonDomain>) {
+                std::is_same_v<DomainT, OctagonDomain> ||
+                std::is_same_v<DomainT, ZoneDomain>) {
     DomainT::refineInterval(state, v, Interval::point(0));
   } else if constexpr (std::is_same_v<DomainT, SplitWrappedIntervalDomain>) {
     SplitWrappedIntervalDomain::refineSplitWrapped(
@@ -80,7 +81,8 @@ void refineVarShiftNegForBackward(typename DomainT::State &state,
     return;
   }
   if constexpr (std::is_same_v<DomainT, IntervalDomain> ||
-                std::is_same_v<DomainT, OctagonDomain>) {
+                std::is_same_v<DomainT, OctagonDomain> ||
+                std::is_same_v<DomainT, ZoneDomain>) {
     DomainT::refineInterval(state, v,
                             Interval{std::nullopt, int64_t{-1}, false});
   } else if constexpr (std::is_same_v<DomainT, SplitWrappedIntervalDomain>) {
@@ -136,7 +138,8 @@ void refineVarShiftGeBwForBackward(typename DomainT::State &state,
     return;
   }
   if constexpr (std::is_same_v<DomainT, IntervalDomain> ||
-                std::is_same_v<DomainT, OctagonDomain>) {
+                std::is_same_v<DomainT, OctagonDomain> ||
+                std::is_same_v<DomainT, ZoneDomain>) {
     DomainT::refineInterval(
         state, v, Interval{static_cast<int64_t>(bw), std::nullopt, false});
   } else if constexpr (std::is_same_v<DomainT, SplitWrappedIntervalDomain>) {

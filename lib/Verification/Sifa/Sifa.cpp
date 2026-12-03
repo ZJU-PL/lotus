@@ -10,6 +10,8 @@
 
 #include "Verification/Sifa/Domain/Numeric/IntervalDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedZoneDomain.h"
+#include "Verification/Sifa/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/EqDomain.h"
 #include "Verification/Sifa/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Sifa/Fluid/NeverFluid.h"
@@ -252,6 +254,43 @@ PackedOctagonState lotus::sifa::analyzeToWithPackedOctagonDomain(
   return analyzeToWithPackedOctagonDomain(F, target, initial, fluid, options);
 }
 
+ZoneState lotus::sifa::analyzeToWithZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const ZoneState &initial, const IFluid<ZoneState> &fluid,
+    SifaOptions options) {
+  ZoneDomain domain(options.blockTransferPolicy.has_value()
+                        ? &*options.blockTransferPolicy
+                        : nullptr,
+                    options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<ZoneState>(F, target, initial, domain, fluid, options);
+}
+
+ZoneState lotus::sifa::analyzeToWithZoneDomain(const llvm::Function &F,
+                                               const llvm::BasicBlock &target,
+                                               const ZoneState &initial,
+                                               SifaOptions options) {
+  NeverFluid<ZoneState> fluid;
+  return analyzeToWithZoneDomain(F, target, initial, fluid, options);
+}
+
+PackedZoneState lotus::sifa::analyzeToWithPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedZoneState &initial, const IFluid<PackedZoneState> &fluid,
+    SifaOptions options) {
+  PackedZoneDomain domain(options.blockTransferPolicy.has_value()
+                              ? &*options.blockTransferPolicy
+                              : nullptr,
+                          options.aliasAnalysis, options.regionOracle);
+  return analyzeTo<PackedZoneState>(F, target, initial, domain, fluid, options);
+}
+
+PackedZoneState lotus::sifa::analyzeToWithPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const PackedZoneState &initial, SifaOptions options) {
+  NeverFluid<PackedZoneState> fluid;
+  return analyzeToWithPackedZoneDomain(F, target, initial, fluid, options);
+}
+
 SignState lotus::sifa::analyzeToWithSignDomain(const llvm::Function &F,
                                                const llvm::BasicBlock &target,
                                                const SignState &initial,
@@ -337,6 +376,29 @@ MemoryPackedOctagonState lotus::sifa::analyzeToWithMemoryPackedOctagonDomain(
   NeverFluid<MemoryPackedOctagonState> fluid;
   return analyzeToWithMemoryPackedOctagonDomain(F, target, initial, fluid,
                                                 options);
+}
+
+MemoryPackedZoneState lotus::sifa::analyzeToWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedZoneState &initial,
+    const IFluid<MemoryPackedZoneState> &fluid, SifaOptions options) {
+  const BlockTransferPolicy *policy = options.blockTransferPolicy.has_value()
+                                          ? &*options.blockTransferPolicy
+                                          : nullptr;
+  PackedZoneDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  MemoryPackedZoneDomain domain(std::move(base), options.regionOracle,
+                                options.aliasAnalysis);
+  domain.setBlockTransferPolicy(policy);
+  return analyzeTo<MemoryPackedZoneState>(F, target, initial, domain, fluid,
+                                          options);
+}
+
+MemoryPackedZoneState lotus::sifa::analyzeToWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const llvm::BasicBlock &target,
+    const MemoryPackedZoneState &initial, SifaOptions options) {
+  NeverFluid<MemoryPackedZoneState> fluid;
+  return analyzeToWithMemoryPackedZoneDomain(F, target, initial, fluid,
+                                             options);
 }
 
 UninitializedState lotus::sifa::analyzeToWithUninitializedDomain(
@@ -502,6 +564,32 @@ PackedOctagonState lotus::sifa::analyzeToReturnWithPackedOctagonDomain(
   return runToReturnWithDomain<PackedOctagonDomain>(F, initial, fluid, options);
 }
 
+ZoneState lotus::sifa::analyzeToReturnWithZoneDomain(
+    const llvm::Function &F, const ZoneState &initial,
+    const IFluid<ZoneState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<ZoneDomain>(F, initial, fluid, options);
+}
+
+ZoneState lotus::sifa::analyzeToReturnWithZoneDomain(const llvm::Function &F,
+                                                     const ZoneState &initial,
+                                                     SifaOptions options) {
+  NeverFluid<ZoneState> fluid;
+  return runToReturnWithDomain<ZoneDomain>(F, initial, fluid, options);
+}
+
+PackedZoneState lotus::sifa::analyzeToReturnWithPackedZoneDomain(
+    const llvm::Function &F, const PackedZoneState &initial,
+    const IFluid<PackedZoneState> &fluid, SifaOptions options) {
+  return runToReturnWithDomain<PackedZoneDomain>(F, initial, fluid, options);
+}
+
+PackedZoneState lotus::sifa::analyzeToReturnWithPackedZoneDomain(
+    const llvm::Function &F, const PackedZoneState &initial,
+    SifaOptions options) {
+  NeverFluid<PackedZoneState> fluid;
+  return runToReturnWithDomain<PackedZoneDomain>(F, initial, fluid, options);
+}
+
 SignState lotus::sifa::analyzeToReturnWithSignDomain(
     const llvm::Function &F, const SignState &initial,
     const IFluid<SignState> &fluid, SifaOptions options) {
@@ -581,6 +669,29 @@ lotus::sifa::analyzeToReturnWithMemoryPackedOctagonDomain(
   NeverFluid<MemoryPackedOctagonState> fluid;
   return analyzeToReturnWithMemoryPackedOctagonDomain(F, initial, fluid,
                                                       options);
+}
+
+MemoryPackedZoneState
+lotus::sifa::analyzeToReturnWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const MemoryPackedZoneState &initial,
+    const IFluid<MemoryPackedZoneState> &fluid, SifaOptions options) {
+  const BlockTransferPolicy *policy = options.blockTransferPolicy.has_value()
+                                          ? &*options.blockTransferPolicy
+                                          : nullptr;
+  PackedZoneDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  MemoryPackedZoneDomain domain(std::move(base), options.regionOracle,
+                                options.aliasAnalysis);
+  domain.setBlockTransferPolicy(policy);
+  return runToReturnWithDomainInstance<MemoryPackedZoneState>(
+      F, initial, domain, fluid, options);
+}
+
+MemoryPackedZoneState
+lotus::sifa::analyzeToReturnWithMemoryPackedZoneDomain(
+    const llvm::Function &F, const MemoryPackedZoneState &initial,
+    SifaOptions options) {
+  NeverFluid<MemoryPackedZoneState> fluid;
+  return analyzeToReturnWithMemoryPackedZoneDomain(F, initial, fluid, options);
 }
 
 UninitializedState lotus::sifa::analyzeToReturnWithUninitializedDomain(

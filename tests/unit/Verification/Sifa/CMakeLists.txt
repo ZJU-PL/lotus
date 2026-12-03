@@ -12,6 +12,7 @@ lotus_collect_test_sources(verification_tests
   SifaMemoryAccessWidthTest.cpp
   SifaMemoryCallParityTest.cpp
   SifaOctagonIncrementalTest.cpp
+  SifaZoneDomainTest.cpp
   SifaProductReductionParityTest.cpp
   SifaRegionMemoryParityTest.cpp
   SifaDomainSoundnessTest.cpp
