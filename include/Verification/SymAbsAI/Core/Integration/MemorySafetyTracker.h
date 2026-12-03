@@ -2,7 +2,7 @@
 //
 // RegionLifetime (Alive/Freed/DeadStack/MayInvalid) and
 // InitState (MustInit/MustUninit/MayUninit + StructLayout field padding
-// exclusion) abstract state & instruction transfer shared across Sifa native
+// exclusion) abstract state & instruction transfer shared across Plasma native
 // domains, PropertyChecker, and SymAbsAI Checks.
 //
 //===----------------------------------------------------------------------===//

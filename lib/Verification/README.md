@@ -9,7 +9,7 @@ symbolic reasoning.
 | **Analysis** | Pre-verification module analyses such as module checking, instruction and loop classification, instruction counting, and test-target extraction. |
 | **Driver** | Common verification-driver interface and runner logic for invoking verification engines and normalizing results. |
 | **Frontend** | Frontend implementations for verification-oriented input languages; currently contains the Boolean/predicate-program frontend. |
-| **Sifa** | Symbolic Interpretation with Fluid Abstractions: interprocedural symbolic interpretation over ICFG-style procedure graphs and regex-DAG summaries. See `Sifa/README.md`. |
+| **Plasma** | Path-expression LLVM Abstract Static Machine: interprocedural symbolic interpretation over ICFG-style procedure graphs and regex-DAG summaries. See `Plasma/README.md`. |
 | **SymAbsAI** | SMT-backed abstract interpretation framework with reusable transfer semantics, fixpoint engines, and abstract domains. See `SymAbsAI/README.md`. |
 | **Transform** | IR transformations for verification, including CFG normalization, loop/control-flow rewriting, memory instrumentation, and nondeterminism injection. |
 | **Backends** | Lotus-owned build adapters for optional vendored verification backends. |
@@ -33,7 +33,7 @@ Pre-verification analysis passes:
 ## Verification Backends
 
 - **CLAM**: abstract interpretation with numerical domains and SeaDsa-based heap abstraction.
-- **Sifa**: symbolic interpretation with fluid abstractions, using SymAbsAI-style transfer functions.
+- **Plasma**: path-expression LLVM abstract static machine, using SymAbsAI-style transfer functions.
 - **SymAbsAI**: reusable abstract interpretation framework with SMT-based symbolic abstraction.
 - **Mosaic**: bit-precise CHC satisfiability through coordinated bit-vector and integer Spacer instances. The vendored implementation lives under [`third-party/Mosaic/`](../../third-party/Mosaic/).
 - **Seahorn**: Horn-clause-based verification.

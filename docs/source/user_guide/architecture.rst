@@ -66,7 +66,7 @@ The ``lib/`` directory is divided into 16 CMake subdirectories, each of which co
      - ``Automata``, ``Datalog``, ``EGraph``, ``SMT`` (LIBSMT, TUNA, STAUB, SymAbs, SMTStabilizer, SMTSampler, QuantSimp)
      - Constraint and reachability solvers
    * - ``lib/Verification/``
-     - ``SymAbsAI``, ``Sifa``, backend adapters (IKOS)
+     - ``SymAbsAI``, ``Plasma``, backend adapters (IKOS)
      - Formal verification backends
    * - ``lib/CFL/``
      - ``Classical``, ``DynamicDyck``, ``InterleavedDyck``, and ``CSIndex`` (CSR/FLARE indexing) engines
@@ -116,7 +116,7 @@ Each subdirectory under ``tools/`` contains the ``main()`` entry points that lin
    * - ``tools/optimization/``
      - ``lotus-opt-ipo``, ``lotus-opt-prefetch``, ``lotus-opt-purity``
    * - ``tools/verifier/``
-     - ``lotus-verify-symabs-ai``, ``lotus-verify-sifa``, ``lotus-verify-mosaic``, ``clam`` (``clam``, ``clam-pp``, ``clam-diff``), ``seahorn`` (``seahorn``, ``seapp``, ``seainspect``), ``llvm2bpl`` and ``extern-statics`` (SMACK); optional ``lotus-bool-parse`` and ``lotus-bool-normalize``
+     - ``lotus-verify-symabs-ai``, ``lotus-verify-plasma``, ``lotus-verify-mosaic``, ``clam`` (``clam``, ``clam-pp``, ``clam-diff``), ``seahorn`` (``seahorn``, ``seapp``, ``seainspect``), ``llvm2bpl`` and ``extern-statics`` (SMACK); optional ``lotus-bool-parse`` and ``lotus-bool-normalize``
    * - ``tools/ir/``
      - ``lotus-ir-pdg-query``, ``lotus-ir-control-dependence``, ``lotus-ir-usetracessa``, ``lotus-ir-ufg``
    * - ``tools/solver/``

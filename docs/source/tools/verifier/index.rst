@@ -54,24 +54,24 @@ compositional way.
 
 For detailed documentation, see :doc:`symabs-ai/index`.
 
-Sifa – Symbolic Interpretation with Fluid Abstractions
+Plasma – Path-expression LLVM Abstract Static Machine
 ------------------------------------------------------
 
-Sifa is a symbolic-interpretation verifier with configurable abstract domains
+Plasma is a symbolic-interpretation verifier with configurable abstract domains
 and optional SymAbs-backed reasoning.
 
-**Binary**: ``lotus-verify-sifa``
-**Source**: ``tools/verifier/sifa/lotus-verify-sifa.cpp``
+**Binary**: ``lotus-verify-plasma``
+**Source**: ``tools/verifier/plasma/lotus-verify-plasma.cpp``
 
 **Quick Start**:
 
 .. code-block:: bash
 
-   ./build/bin/lotus-verify-sifa program.bc
-   ./build/bin/lotus-verify-sifa program.bc --function=foo --block=loop.header
-   ./build/bin/lotus-verify-sifa program.bc --symabs --abstract-domain=Octagon
+   ./build/bin/lotus-verify-plasma program.bc
+   ./build/bin/lotus-verify-plasma program.bc --function=foo --block=loop.header
+   ./build/bin/lotus-verify-plasma program.bc --symabs --abstract-domain=Octagon
 
-For detailed documentation, see :doc:`sifa/index`.
+For detailed documentation, see :doc:`plasma/index`.
 
 SeaHorn – Verification Framework
 ---------------------------------
@@ -157,7 +157,7 @@ For detailed documentation, see :doc:`horn-ice/index`.
    :maxdepth: 1
 
    clam/index
-   sifa/index
+   plasma/index
    symabs-ai/index
    seahorn/index
    horn-ice/index

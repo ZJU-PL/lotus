@@ -109,9 +109,9 @@ public:
   }
 };
 
-class SifaBackend final : public IDriver {
+class PlasmaBackend final : public IDriver {
 public:
-  const char *name() const override { return "sifa"; }
+  const char *name() const override { return "plasma"; }
 
   bool supports(PropertyClass property) const override {
     return property == PropertyClass::Reachability ||
@@ -122,7 +122,7 @@ public:
 
   std::vector<std::string>
   buildCommand(const VerificationTask &task) const override {
-    std::vector<std::string> cmd = {"lotus-verify-sifa", task.inputBitcode};
+    std::vector<std::string> cmd = {"lotus-verify-plasma", task.inputBitcode};
     if (task.property == PropertyClass::MemSafety) {
       cmd.push_back("--interprocedural");
       cmd.push_back("--check=memsafety");
@@ -154,7 +154,7 @@ public:
       if (exitCode != 0) {
         info.result = VerificationResult::Error;
         info.message =
-            "Sifa error (exit code " + std::to_string(exitCode) + ")";
+            "Plasma error (exit code " + std::to_string(exitCode) + ")";
       } else if (errCnt > 0) {
         info.result = VerificationResult::False;
         info.message = "Property violated (" + std::to_string(errCnt) +
@@ -179,7 +179,7 @@ public:
       info.message = "Target is not reachable";
     } else if (exitCode != 0) {
       info.result = VerificationResult::Error;
-      info.message = "Sifa error (exit code " + std::to_string(exitCode) + ")";
+      info.message = "Plasma error (exit code " + std::to_string(exitCode) + ")";
     } else {
       info.result = VerificationResult::Unknown;
       info.message = "Could not determine result";
@@ -324,14 +324,14 @@ DriverRegistry &DriverRegistry::instance() {
 }
 
 std::vector<std::string> DriverRegistry::availableDrivers() const {
-  return {"seahorn", "sifa", "symabs_ai", "clam"};
+  return {"seahorn", "plasma", "symabs_ai", "clam"};
 }
 
 std::unique_ptr<IDriver> DriverRegistry::create(const std::string &name) const {
   if (eqLower(name, "seahorn"))
     return std::unique_ptr<IDriver>(new SeahornBackend());
-  if (eqLower(name, "sifa"))
-    return std::unique_ptr<IDriver>(new SifaBackend());
+  if (eqLower(name, "plasma"))
+    return std::unique_ptr<IDriver>(new PlasmaBackend());
   if (eqLower(name, "symabs_ai") || eqLower(name, "symbolic_abstraction") ||
       eqLower(name, "symabs"))
     return std::unique_ptr<IDriver>(new SymAbsAIBackend());

@@ -12,8 +12,8 @@ through one API.
 - ``IDriver`` is the driver interface (namespace ``lotus::verification::driver``).
 - ``DriverRegistry`` manages available implementations.
 
-The built-in registry covers SeaHorn, Sifa, SymAbsAI, and Clam:
-``DriverRegistry::availableDrivers()`` returns ``{"seahorn", "sifa",
+The built-in registry covers SeaHorn, Plasma, SymAbsAI, and Clam:
+``DriverRegistry::availableDrivers()`` returns ``{"seahorn", "plasma",
 "symabs_ai", "clam"}``.
 
 Backend lifecycle

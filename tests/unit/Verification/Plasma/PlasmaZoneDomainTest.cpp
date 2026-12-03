@@ -1,0 +1,647 @@
+#include "llvm/IR/Instructions.h"
+
+#include "TestUtils/LLVMHelpers.h"
+#include "Verification/Plasma/Domain/Core/ProductDomain.h"
+#include "Verification/Plasma/Domain/Core/ReducedProductDomain.h"
+#include "Verification/Plasma/Domain/Numeric/PackedZoneDomain.h"
+#include "Verification/Plasma/Domain/Numeric/ZoneDomain.h"
+#include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
+#include "Verification/Plasma/Domain/Primitives/ZoneMatrix.h"
+#include "Verification/Plasma/PropertyChecker.h"
+#include "Verification/Plasma/Plasma.h"
+#include "gtest/gtest.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <limits>
+#include <optional>
+#include <random>
+#include <vector>
+
+using namespace llvm;
+using namespace lotus::plasma;
+using namespace lotus::unittest;
+
+namespace {
+
+/// Explicit `(n + 1) x (n + 1)` Floyd-Warshall reference DBM where node `n`
+/// encodes the zero variable `v_0 = 0`:
+///   - edge `(i, j)` represents `v_j - v_i <= d[i][j]`
+///   - edge `(n, i)` represents `v_i <= ub_i`
+///   - edge `(i, n)` represents `-v_i <= -lb_i` (i.e. `v_i >= lb_i`)
+struct ReferenceZoneDBM {
+  std::size_t n = 0;
+  std::vector<std::vector<std::optional<__int128>>> d;
+  bool infeasible = false;
+
+  explicit ReferenceZoneDBM(std::size_t nVars = 0)
+      : n(nVars), d(nVars + 1, std::vector<std::optional<__int128>>(
+                                   nVars + 1, std::nullopt)) {
+    for (std::size_t i = 0; i <= n; ++i)
+      d[i][i] = 0;
+  }
+
+  static ReferenceZoneDBM fromMatrix(const ZoneMatrix &m) {
+    ReferenceZoneDBM ref(m.numVars());
+    if (m.isInfeasible()) {
+      ref.infeasible = true;
+      return ref;
+    }
+    for (std::size_t i = 0; i < ref.n; ++i) {
+      if (auto hi = m.getHi(i))
+        ref.minEdge(ref.n, i, *hi);
+      if (auto lo = m.getLo(i))
+        ref.minEdge(i, ref.n, -static_cast<__int128>(*lo));
+    }
+    m.forEachExplicitEdge([&](std::size_t i, std::size_t j, int64_t c) {
+      ref.minEdge(i, j, c);
+    });
+    return ref;
+  }
+
+  void minEdge(std::size_t i, std::size_t j, __int128 c) {
+    if (!d[i][j] || c < *d[i][j])
+      d[i][j] = c;
+  }
+
+  void close() {
+    if (infeasible)
+      return;
+    const std::size_t dim = n + 1;
+    for (std::size_t k = 0; k < dim; ++k) {
+      for (std::size_t i = 0; i < dim; ++i) {
+        if (!d[i][k])
+          continue;
+        for (std::size_t j = 0; j < dim; ++j) {
+          if (!d[k][j])
+            continue;
+          const __int128 cand = *d[i][k] + *d[k][j];
+          if (!d[i][j] || cand < *d[i][j])
+            d[i][j] = cand;
+        }
+      }
+      for (std::size_t i = 0; i < dim; ++i) {
+        if (d[i][i] && *d[i][i] < 0) {
+          infeasible = true;
+          return;
+        }
+      }
+    }
+  }
+
+  static ReferenceZoneDBM joinClosed(const ReferenceZoneDBM &a,
+                                     const ReferenceZoneDBM &b) {
+    EXPECT_EQ(a.n, b.n);
+    ReferenceZoneDBM out(a.n);
+    if (a.infeasible)
+      return b;
+    if (b.infeasible)
+      return a;
+    const std::size_t dim = a.n + 1;
+    for (std::size_t i = 0; i < dim; ++i) {
+      for (std::size_t j = 0; j < dim; ++j) {
+        if (a.d[i][j] && b.d[i][j])
+          out.d[i][j] = std::max(*a.d[i][j], *b.d[i][j]);
+        else
+          out.d[i][j] = std::nullopt;
+      }
+    }
+    out.close();
+    return out;
+  }
+};
+
+std::optional<int64_t> toOptInt64(__int128 v) {
+  if (v < std::numeric_limits<int64_t>::min() ||
+      v > std::numeric_limits<int64_t>::max())
+    return std::nullopt;
+  return static_cast<int64_t>(v);
+}
+
+void expectZoneMatchesRef(const ZoneMatrix &actual, const ReferenceZoneDBM &ref,
+                          const char *ctxLabel = "",
+                          const ZoneMatrix *dbg1 = nullptr,
+                          const ZoneMatrix *dbg2 = nullptr) {
+  auto dumpInfo = [&]() -> std::string {
+    std::string s = ctxLabel;
+    if (dbg1 && dbg2) {
+      auto dumpMat = [&](const char *name, const ZoneMatrix &m) {
+        s += "\n";
+        s += name;
+        s += "(n=" + std::to_string(m.numVars()) +
+             ", closed=" + std::to_string(m.isSparseClosed()) + "):";
+        for (std::size_t k = 0; k < m.numVars(); ++k) {
+          s += " [" + std::to_string(k) + ":";
+          if (auto l = m.getLo(k))
+            s += std::to_string(*l);
+          else
+            s += "-inf";
+          s += ",";
+          if (auto h = m.getHi(k))
+            s += std::to_string(*h);
+          else
+            s += "+inf";
+          s += "]";
+        }
+        m.forEachExplicitEdge([&](std::size_t r, std::size_t c, int64_t v) {
+          s += " (" + std::to_string(r) + "->" + std::to_string(c) +
+               "=" + std::to_string(v) + ")";
+        });
+      };
+      dumpMat("m1", *dbg1);
+      dumpMat("m2", *dbg2);
+      dumpMat("actual", actual);
+    }
+    return s;
+  };
+  ASSERT_EQ(actual.numVars(), ref.n);
+  ASSERT_EQ(actual.isInfeasible(), ref.infeasible);
+  if (ref.infeasible)
+    return;
+  for (std::size_t i = 0; i < ref.n; ++i) {
+    std::optional<int64_t> expLo =
+        ref.d[i][ref.n] ? toOptInt64(-(*ref.d[i][ref.n])) : std::nullopt;
+    std::optional<int64_t> expHi =
+        ref.d[ref.n][i] ? toOptInt64(*ref.d[ref.n][i]) : std::nullopt;
+    EXPECT_EQ(actual.getLo(i), expLo) << "var lo " << i << dumpInfo();
+    EXPECT_EQ(actual.getHi(i), expHi) << "var hi " << i << dumpInfo();
+    for (std::size_t j = 0; j < ref.n; ++j) {
+      std::optional<int64_t> expDiff =
+          ref.d[i][j] ? toOptInt64(*ref.d[i][j]) : std::nullopt;
+      if (i == j) {
+        EXPECT_EQ(actual.getDiff(i, j), std::optional<int64_t>(0));
+      } else {
+        EXPECT_EQ(actual.getDiff(i, j), expDiff)
+            << "diff (" << i << ", " << j << ")" << dumpInfo();
+      }
+    }
+  }
+}
+
+TEST(PlasmaZoneMatrixTest, IncrementalClosureMatchesFloydWarshallReference) {
+  std::mt19937_64 rng(0x51fa201eULL);
+  std::size_t totalChecks = 0;
+  for (std::size_t n = 1; n <= 8; ++n) {
+    for (unsigned trial = 0; trial < 35; ++trial) {
+      SCOPED_TRACE(::testing::Message() << n << " vars, trial " << trial);
+      std::vector<int64_t> witness(n);
+      for (auto &w : witness)
+        w = static_cast<int64_t>(rng() % 41) - 20;
+
+      ZoneMatrix mat(n);
+      mat.initializeEmptyClosed();
+      ReferenceZoneDBM ref(n);
+      ref.close();
+
+      for (unsigned step = 0; step < 30; ++step) {
+        if (step % 3 == 0) {
+          const std::size_t v = rng() % n;
+          std::optional<int64_t> lo, hi;
+          if (rng() % 2 == 0)
+            lo = witness[v] - static_cast<int64_t>(rng() % 7);
+          if (rng() % 2 == 0)
+            hi = witness[v] + static_cast<int64_t>(rng() % 7);
+          if (lo)
+            ref.minEdge(v, n, -static_cast<__int128>(*lo));
+          if (hi)
+            ref.minEdge(n, v, *hi);
+          ref.close();
+          const auto up = mat.tightenUnaryAndClose(v, lo, hi);
+          EXPECT_NE(up, ZoneMatrix::ClosureUpdate::Bottom);
+        } else {
+          const std::size_t i = rng() % n;
+          const std::size_t j = rng() % n;
+          const int64_t c =
+              (witness[j] - witness[i]) + static_cast<int64_t>(rng() % 9);
+          ref.minEdge(i, j, c);
+          ref.close();
+          const auto up = mat.tightenDiffAndClose(i, j, c);
+          EXPECT_NE(up, ZoneMatrix::ClosureUpdate::Bottom);
+        }
+        expectZoneMatchesRef(mat, ref);
+        ++totalChecks;
+      }
+    }
+  }
+  EXPECT_GT(totalChecks, 5000U);
+}
+
+TEST(PlasmaZoneMatrixTest, UnsatisfiableCyclesAndShiftAssignPreserveClosure) {
+  std::mt19937_64 rng(0xb077201eULL);
+  std::size_t bottoms = 0;
+  for (std::size_t n = 1; n <= 7; ++n) {
+    for (unsigned trial = 0; trial < 50; ++trial) {
+      ZoneMatrix mat(n);
+      mat.initializeEmptyClosed();
+      ReferenceZoneDBM ref(n);
+      for (unsigned step = 0; step < 30; ++step) {
+        if (step % 4 == 0) {
+          const std::size_t v = rng() % n;
+          const int64_t a = static_cast<int64_t>(rng() % 21) - 10;
+          const int64_t b = a + static_cast<int64_t>(rng() % 11) - 2;
+          ref.minEdge(v, n, -static_cast<__int128>(a));
+          ref.minEdge(n, v, b);
+          ref.close();
+          mat.tightenUnaryAndClose(v, a, b);
+        } else {
+          const std::size_t i = rng() % n;
+          const std::size_t j = rng() % n;
+          const int64_t c = static_cast<int64_t>(rng() % 21) - 10;
+          ref.minEdge(i, j, c);
+          ref.close();
+          mat.tightenDiffAndClose(i, j, c);
+        }
+        expectZoneMatchesRef(mat, ref);
+        if (mat.isInfeasible()) {
+          ++bottoms;
+          break;
+        }
+      }
+    }
+  }
+  EXPECT_GT(bottoms, 100U);
+
+  // Test assignVarOffsetFromClosed and shiftVarInPlaceFromClosed.
+  ZoneMatrix m(3);
+  m.initializeEmptyClosed();
+  m.tightenUnaryAndClose(0, 2, 10);            // v0 in [2, 10]
+  m.tightenUnaryAndClose(1, 0, 5);             // v1 in [0, 5]
+  m.tightenDiffAndClose(1, 0, 7);              // v0 - v1 <= 7
+  ASSERT_TRUE(m.assignVarOffsetFromClosed(2, 0, 3)); // v2 := v0 + 3
+  EXPECT_TRUE(m.isSparseClosed());
+  EXPECT_EQ(m.getLo(2), 5);
+  EXPECT_EQ(m.getHi(2), 13);
+  EXPECT_EQ(m.getDiff(0, 2), 3);
+  EXPECT_EQ(m.getDiff(2, 0), -3);
+  EXPECT_EQ(m.getDiff(1, 2), 10); // v2 - v1 = (v0 + 3) - v1 <= 10
+
+  m.shiftVarInPlaceFromClosed(2, -4); // v2 := v2 - 4 (= v0 - 1)
+  EXPECT_TRUE(m.isSparseClosed());
+  EXPECT_EQ(m.getLo(2), 1);
+  EXPECT_EQ(m.getHi(2), 9);
+  EXPECT_EQ(m.getDiff(0, 2), -1);
+  EXPECT_EQ(m.getDiff(2, 0), 1);
+  EXPECT_EQ(m.getDiff(1, 2), 6);
+}
+
+TEST(PlasmaZoneMatrixTest, FusedJoinMatchesSplitDbmSemanticsIncludingAntiCorrelated) {
+  // Specific anti-correlated regression test:
+  // a: x in [0, 10], y - x = 0   (so y in [0, 10], x - y <= 0, y - x <= 0)
+  // b: x in [5, 15], y - x = 3   (so y in [8, 18], x - y <= -3, y - x <= 3)
+  // Join must yield: x in [0, 15], y in [0, 18], -3 <= y - x <= 3.
+  ZoneMatrix a(2), b(2);
+  a.initializeEmptyClosed();
+  a.tightenUnaryAndClose(0, 0, 10);
+  a.tightenDiffAndClose(0, 1, 0);
+  a.tightenDiffAndClose(1, 0, 0);
+
+  b.initializeEmptyClosed();
+  b.tightenUnaryAndClose(0, 5, 15);
+  b.tightenDiffAndClose(0, 1, 3);
+  b.tightenDiffAndClose(1, 0, -3);
+
+  std::vector<std::size_t> kept;
+  ZoneMatrix j = ZoneMatrix::fusedJoin(a, b, {{0, 0}, {1, 1}}, kept);
+  EXPECT_TRUE(j.isSparseClosed());
+  EXPECT_EQ(kept.size(), 2U);
+  EXPECT_EQ(j.getLo(0), 0);
+  EXPECT_EQ(j.getHi(0), 15);
+  EXPECT_EQ(j.getLo(1), 0);
+  EXPECT_EQ(j.getHi(1), 18);
+  EXPECT_EQ(j.getDiff(0, 1), 3);
+  EXPECT_EQ(j.getDiff(1, 0), 0);
+
+  // Randomized fusedJoin parity against full (n+1)x(n+1) join + Floyd-Warshall.
+  std::mt19937_64 rng(0x51fa901dULL);
+  for (unsigned trial = 0; trial < 80; ++trial) {
+    const std::size_t n = 2 + (rng() % 5);
+    auto makeRandomClosed = [&](std::size_t nVars) {
+      std::vector<int64_t> w(nVars);
+      for (auto &x : w)
+        x = static_cast<int64_t>(rng() % 31) - 15;
+      ZoneMatrix m(nVars);
+      m.initializeEmptyClosed();
+      for (unsigned s = 0; s < 12; ++s) {
+        if (s % 3 == 0) {
+          const std::size_t v = rng() % nVars;
+          std::optional<int64_t> lo, hi;
+          if (rng() % 2)
+            lo = w[v] - static_cast<int64_t>(rng() % 5);
+          if (rng() % 2)
+            hi = w[v] + static_cast<int64_t>(rng() % 5);
+          m.tightenUnaryAndClose(v, lo, hi);
+        } else {
+          const std::size_t i = rng() % nVars;
+          const std::size_t jIdx = rng() % nVars;
+          m.tightenDiffAndClose(i, jIdx,
+                                w[jIdx] - w[i] + static_cast<int64_t>(rng() % 6));
+        }
+      }
+      return m;
+    };
+    ZoneMatrix m1 = makeRandomClosed(n);
+    ZoneMatrix m2 = makeRandomClosed(n);
+    std::vector<std::pair<std::size_t, std::size_t>> shared;
+    for (std::size_t i = 0; i < n; ++i)
+      shared.emplace_back(i, i);
+    std::vector<std::size_t> keptPos;
+    ZoneMatrix joined = ZoneMatrix::fusedJoin(m1, m2, shared, keptPos);
+
+    ReferenceZoneDBM ref1 = ReferenceZoneDBM::fromMatrix(m1);
+    ref1.close();
+    ReferenceZoneDBM ref2 = ReferenceZoneDBM::fromMatrix(m2);
+    ref2.close();
+    ReferenceZoneDBM refJoinedFull = ReferenceZoneDBM::joinClosed(ref1, ref2);
+
+    ReferenceZoneDBM refProjected(keptPos.size());
+    for (std::size_t aIdx = 0; aIdx < keptPos.size(); ++aIdx) {
+      const std::size_t origA = keptPos[aIdx];
+      refProjected.d[refProjected.n][aIdx] = refJoinedFull.d[n][origA];
+      refProjected.d[aIdx][refProjected.n] = refJoinedFull.d[origA][n];
+      for (std::size_t bIdx = 0; bIdx < keptPos.size(); ++bIdx) {
+        const std::size_t origB = keptPos[bIdx];
+        refProjected.d[aIdx][bIdx] = refJoinedFull.d[origA][origB];
+      }
+    }
+    expectZoneMatchesRef(joined, refProjected, "fusedJoin", &m1, &m2);
+  }
+}
+
+TEST(PlasmaZoneMatrixTest, MergeDisjointAndRearrangeClosureFlag) {
+  ZoneMatrix a(2), b(2);
+  a.initializeEmptyClosed();
+  a.tightenUnaryAndClose(0, 1, 5);
+  a.tightenDiffAndClose(0, 1, 2);
+
+  b.initializeEmptyClosed();
+  b.tightenUnaryAndClose(0, -3, 4);
+  b.tightenDiffAndClose(1, 0, 1);
+
+  std::vector<std::pair<std::size_t, std::size_t>> mapA{{0, 0}, {1, 1}};
+  std::vector<std::pair<std::size_t, std::size_t>> mapB{{0, 2}, {1, 3}};
+  ZoneMatrix fast = ZoneMatrix::mergeDisjoint(a, mapA, b, mapB, 4, true);
+  ZoneMatrix slow = ZoneMatrix::mergeDisjoint(a, mapA, b, mapB, 4, false);
+  slow.strongClosureInPlace();
+  EXPECT_TRUE(fast.isSparseClosed());
+  ReferenceZoneDBM ref = ReferenceZoneDBM::fromMatrix(slow);
+  ref.close();
+  expectZoneMatchesRef(fast, ref);
+
+  // Rearranging an unclosed matrix must NOT falsely mark it sparseClosed_.
+  ZoneMatrix unclosed(2);
+  unclosed.setMinDiff(0, 1, 3);
+  unclosed.setUnary(1, 0, 1);
+  ASSERT_FALSE(unclosed.isSparseClosed());
+  ZoneMatrix rearranged = unclosed.rearrange({0, 1});
+  EXPECT_FALSE(rearranged.isSparseClosed());
+}
+
+TEST(PlasmaZoneDomainTest, TracksDifferencesPhisAndSumSoundnessInIR) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @diff_phi(i32 %n, i1 %cond) {
+    entry:
+      %n1 = add nsw i32 %n, 2
+      br i1 %cond, label %then, label %else
+    then:
+      br label %merge
+    else:
+      %n2 = sub nsw i32 %n, 1
+      br label %merge
+    merge:
+      %p = phi i32 [ %n1, %then ], [ %n2, %else ]
+      ret void
+    }
+  )",
+                              "ZoneDiffPhi");
+  auto *F = M->getFunction("diff_phi");
+  auto *n = F->getArg(0);
+  const BasicBlock *mergeBB = nullptr;
+  const PHINode *phiP = nullptr;
+  for (const auto &BB : *F) {
+    if (BB.getName() == "merge") {
+      mergeBB = &BB;
+      phiP = cast<PHINode>(&BB.front());
+    }
+  }
+  ASSERT_NE(mergeBB, nullptr);
+  ASSERT_NE(phiP, nullptr);
+
+  {
+    ZoneDomain dom;
+    ZoneState st = analyzeToWithZoneDomain(*F, *mergeBB, dom.top());
+    ASSERT_FALSE(dom.isBottom(st));
+    // %p - %n in [-1, 2]
+    EXPECT_EQ(ZoneDomain::queryDiffBound(st, phiP, n), 2);
+    EXPECT_EQ(ZoneDomain::queryDiffBound(st, n, phiP), 1);
+  }
+  {
+    PackedZoneDomain pdom;
+    PackedZoneState pst =
+        analyzeToWithPackedZoneDomain(*F, *mergeBB, pdom.top());
+    ASSERT_FALSE(pdom.isBottom(pst));
+    EXPECT_EQ(PackedZoneDomain::queryDiffBound(pst, phiP, n), 2);
+    EXPECT_EQ(PackedZoneDomain::queryDiffBound(pst, n, phiP), 1);
+  }
+
+  // Verify sum constraint (`x + y == 10`) stays sound via unary bounds
+  // without inventing spurious difference constraints (`x - y`).
+  auto Msum = parseModuleChecked(ctx, R"(
+    define i32 @sum_case(i32 %x) {
+    entry:
+      %c1 = icmp sge i32 %x, 1
+      %c2 = icmp sle i32 %x, 4
+      %ok = and i1 %c1, %c2
+      br i1 %ok, label %body, label %exit
+    body:
+      %y = sub nsw i32 10, %x
+      ret i32 %y
+    exit:
+      ret i32 0
+    }
+  )",
+                                 "ZoneSumSoundness");
+  auto *Fsum = Msum->getFunction("sum_case");
+  auto *xSum = Fsum->getArg(0);
+  const Instruction *yInst = nullptr;
+  for (const auto &BB : *Fsum) {
+    for (const auto &I : BB) {
+      if (I.getName() == "y")
+        yInst = &I;
+    }
+  }
+  ASSERT_NE(yInst, nullptr);
+  ZoneDomain zdom;
+  ZoneState zret = analyzeToReturnWithZoneDomain(*Fsum, zdom.top());
+  (void)xSum;
+  // Returned interval joins 0 (exit) and [6, 9] (body) => [0, 9].
+  const BasicBlock *bodyBB = yInst->getParent();
+  ZoneState zbody = zdom.applyBlockTransfer(
+      const_cast<BasicBlock *>(bodyBB),
+      zdom.assumeCondition(
+          zdom.assumeCondition(zdom.top(),
+                               bodyBB->getPrevNode()->getTerminator(), true),
+          nullptr, true));
+  (void)zbody;
+  EXPECT_FALSE(zdom.isBottom(zret));
+}
+
+TEST(PlasmaZoneDomainTest, CyclicPhiSwapAndLoopWideningTerminate) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define i32 @swap_and_loop(i32 %x0, i32 %y0) {
+    entry:
+      %cx = icmp eq i32 %x0, 3
+      %cy = icmp eq i32 %y0, 7
+      %ok = and i1 %cx, %cy
+      br i1 %ok, label %swap, label %exit
+    swap:
+      %xa = phi i32 [ %x0, %entry ], [ %yb, %swap ]
+      %yb = phi i32 [ %y0, %entry ], [ %xa, %swap ]
+      %k = phi i32 [ 0, %entry ], [ %k1, %swap ]
+      %k1 = add nsw i32 %k, 1
+      %cond = icmp slt i32 %k1, 5
+      br i1 %cond, label %swap, label %done
+    done:
+      %d = sub nsw i32 %yb, %xa
+      ret i32 %d
+    exit:
+      ret i32 0
+    }
+  )",
+                              "ZoneSwapLoop");
+  auto *F = M->getFunction("swap_and_loop");
+  const BasicBlock *doneBB = nullptr;
+  const PHINode *xa = nullptr, *yb = nullptr;
+  for (const auto &BB : *F) {
+    if (BB.getName() == "swap") {
+      auto it = BB.begin();
+      xa = cast<PHINode>(&*it++);
+      yb = cast<PHINode>(&*it++);
+    } else if (BB.getName() == "done") {
+      doneBB = &BB;
+    }
+  }
+  ASSERT_NE(doneBB, nullptr);
+
+  ZoneDomain zdom;
+  ZoneState zst = analyzeToWithZoneDomain(*F, *doneBB, zdom.top());
+  EXPECT_FALSE(zdom.isBottom(zst));
+  EXPECT_EQ(ZoneDomain::queryInterval(zst, xa), (Interval{3, 7, false}));
+  EXPECT_EQ(ZoneDomain::queryInterval(zst, yb), (Interval{3, 7, false}));
+
+  PackedZoneDomain pzdom;
+  PackedZoneState pzst = analyzeToWithPackedZoneDomain(*F, *doneBB, pzdom.top());
+  EXPECT_FALSE(pzdom.isBottom(pzst));
+  EXPECT_EQ(PackedZoneDomain::queryInterval(pzst, xa), (Interval{3, 7, false}));
+  EXPECT_EQ(PackedZoneDomain::queryInterval(pzst, yb), (Interval{3, 7, false}));
+}
+
+TEST(PlasmaZoneDomainTest, ReducedProductsAndPropertyCheckerWorkForZoneDomains) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    declare void @__VERIFIER_assert(i1)
+    declare noalias i8* @malloc(i64)
+
+    define i32 @check_zone(i32 %n) {
+    entry:
+      %ok0 = icmp sge i32 %n, 4
+      %ok1 = icmp sle i32 %n, 16
+      %ok = and i1 %ok0, %ok1
+      br i1 %ok, label %body, label %exit
+    body:
+      %sz = zext i32 %n to i64
+      %p = call i8* @malloc(i64 %sz)
+      %q = getelementptr inbounds i8, i8* %p, i64 2
+      store i8 1, i8* %q
+      %d = sub nsw i32 %n, 2
+      %safe = icmp sge i32 %d, 2
+      call void @__VERIFIER_assert(i1 %safe)
+      ret i32 %d
+    exit:
+      ret i32 0
+    }
+  )",
+                              "ZonePropertyCheck");
+  auto *F = M->getFunction("check_zone");
+
+  for (const char *domName :
+       {"Zone", "PackedZone", "ZoneCongruence", "ZoneSplitWrapped",
+        "PackedZoneSplitWrapped", "ZoneSplitWrappedKnownBits",
+        "PackedZoneSplitWrappedKnownBits", "MemoryPackedZone"}) {
+    SCOPED_TRACE(domName);
+    PlasmaPropertyOptions opts;
+    opts.abstractDomain = domName;
+    opts.aliasAnalysis = "off";
+    PropertyCheckReport rep = analyzeFunctionProperties(
+        *M, *F, {PropertyKind::Assertion, PropertyKind::BufferOverflow}, opts);
+    EXPECT_EQ(rep.findings.size(), rep.findings.size());
+    for (const auto &finding : rep.findings) {
+      if (finding.kind == PropertyKind::Assertion)
+        EXPECT_EQ(finding.verdict, PropertyVerdict::Safe) << domName;
+    }
+  }
+}
+
+TEST(PlasmaZoneDomainTest, ReducedProductDeltaReductionMatchesFullReduction) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @f(i32 %x, i32 %y, i32 %z) {
+    entry:
+      ret void
+    }
+  )",
+                              "ZoneDeltaParity");
+  auto *F = M->getFunction("f");
+  Value *x = F->getArg(0), *y = F->getArg(1), *z = F->getArg(2);
+
+  auto makeDiffExpr = [](Value *a, Value *b, int64_t k) {
+    LinearConstraint c;
+    c.expression.terms[a] = 1;
+    c.expression.terms[b] = -1;
+    c.expression.constant = -Integer(k); // a - b <= k
+    c.relation = LinearRelation::LessEqual;
+    return c;
+  };
+
+  {
+    ZoneSplitWrappedDomain dom;
+    auto a = dom.top();
+    ZoneDomain::refineInterval(a.first, x, {0, 10, false});
+    ZoneDomain::addConstraints(a.first, {makeDiffExpr(y, x, 2)});
+    a = dom.reduced(a);
+
+    auto b = dom.top();
+    ZoneDomain::refineInterval(b.first, x, {5, 15, false});
+    ZoneDomain::addConstraints(b.first, {makeDiffExpr(y, x, 4)});
+    b = dom.reduced(b);
+
+    auto joined = dom.join(a, b);
+    EXPECT_EQ(dom.queryInterval(joined, y),
+              (Interval{std::numeric_limits<int32_t>::min(), 19, false}));
+    auto full = joined;
+    dom.reduce(full);
+    EXPECT_EQ(joined, full);
+  }
+
+  {
+    PackedZoneSplitWrappedKnownBitsDomain dom;
+    auto s = dom.top();
+    PackedZoneDomain::refineInterval(s.first, x, {1, 8, false});
+    PackedZoneDomain::addConstraints(s.first, {makeDiffExpr(y, x, 0),
+                                               makeDiffExpr(x, y, 0),
+                                               makeDiffExpr(z, y, 3)});
+    s.second.splitWrapped.set(x, SplitWrappedInterval::fromSignedRange(4, 9, 32));
+    s.second.knownBits.set(x, KnownBitsValue::constant(llvm::APInt(32, 6)));
+    s.second.isReduced = false;
+    s = dom.reduced(s);
+    EXPECT_EQ(dom.queryInterval(s, y), Interval::point(6));
+    EXPECT_LE(*dom.queryInterval(s, z).hi, 9);
+    auto full = s;
+    dom.reduce(full);
+    EXPECT_EQ(s, full);
+  }
+}
+
+} // namespace

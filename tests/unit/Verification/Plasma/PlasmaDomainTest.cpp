@@ -1,0 +1,586 @@
+#include "llvm/IR/Instructions.h"
+
+#include "TestUtils/LLVMHelpers.h"
+#include "Verification/Plasma/Domain/Core/ProductDomain.h"
+#include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
+#include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
+#include "Verification/Plasma/Domain/Numeric/NumericDomain.h"
+#include "Verification/Plasma/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
+#include "Verification/Plasma/Domain/Primitives/TermToInterval.h"
+#include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
+#include "gtest/gtest.h"
+
+using namespace lotus::plasma;
+using namespace lotus::unittest;
+using namespace llvm;
+
+namespace {
+TEST(PlasmaDomain, MachineIntegerRegressions) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f() {
+      %z = zext i8 -1 to i32
+      %s = sext i1 true to i32
+      %r = urem i8 -1, 7
+      %a = add i8 127, 1
+      %o = add i64 9223372036854775807, 1
+      %d = sdiv i8 -12, 3
+      %b = or i8 2, 4
+      ret void
+    })IR",
+                                   "MachineIntegerRegressions");
+  auto *bb = &module->getFunction("f")->getEntryBlock();
+  Transition t;
+  t.source = bb;
+  t.stopBefore = bb->getTerminator();
+  IntervalDomain id;
+  CongruenceDomain cd;
+  GaugeDomain gd;
+  WrappedIntervalDomain wd;
+  auto is = id.post(t, id.top());
+  auto cs = cd.post(t, cd.top());
+  auto gs = gd.post(t, gd.top());
+  auto ws = wd.post(t, wd.top());
+  int64_t expected[] = {255, -1, 3, -128, INT64_MIN, -4, 6};
+  unsigned n = 0;
+  for (auto &inst : *bb) {
+    if (inst.isTerminator())
+      break;
+    SCOPED_TRACE(inst.getName().str());
+    EXPECT_EQ(id.queryInterval(is, &inst), Interval::point(expected[n]));
+    EXPECT_EQ(cd.queryInterval(cs, &inst), Interval::point(expected[n]));
+    EXPECT_EQ(gd.queryInterval(gs, &inst), Interval::point(expected[n]));
+    EXPECT_EQ(wd.queryInterval(ws, &inst), Interval::point(expected[n]));
+    ++n;
+  }
+}
+
+TEST(PlasmaDomain, ExplicitValuesUseMachineWidthForWrappingAndShifts) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f() {
+      %wrapped = add i64 9223372036854775807, 1
+      %shifted = shl i8 3, 2
+      %logical = lshr i8 -1, 1
+      ret void
+    })IR",
+                                   "ExplicitMachineArithmetic");
+  auto *bb = &module->getFunction("f")->getEntryBlock();
+  Transition t;
+  t.source = bb;
+  t.stopBefore = bb->getTerminator();
+  ExplicitValueDomain domain;
+  auto state = domain.post(t, domain.top());
+  EXPECT_EQ(ExplicitValueDomain::queryConstant(
+                state, &*std::next(bb->begin(), 0)),
+            std::optional<int64_t>(std::numeric_limits<int64_t>::min()));
+  EXPECT_EQ(ExplicitValueDomain::queryConstant(
+                state, &*std::next(bb->begin(), 1)),
+            std::optional<int64_t>(12));
+  EXPECT_EQ(ExplicitValueDomain::queryConstant(
+                state, &*std::next(bb->begin(), 2)),
+            std::optional<int64_t>(127));
+}
+
+TEST(PlasmaDomain, GaugeExposesRepresentableMeet) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, "define void @f(i32 %x) { ret void }",
+                                   "GaugeMeet");
+  auto *x = module->getFunction("f")->getArg(0);
+  GaugeDomain domain;
+  EXPECT_TRUE(domain.supportsMeet());
+  auto a = domain.top();
+  auto b = domain.top();
+  a.set(x, GaugeValue::fromInterval({0, 10, false}));
+  b.set(x, GaugeValue::fromInterval({5, 15, false}));
+  auto m = domain.meet(a, b);
+  EXPECT_TRUE(domain.leq(m, a));
+  EXPECT_TRUE(domain.leq(m, b));
+  EXPECT_EQ(domain.queryInterval(m, x), (Interval{5, 10, false}));
+}
+
+TEST(PlasmaDomain, CongruenceLatticeAndLargeCRT) {
+  std::vector<Congruence> values{Congruence::top(), Congruence::bottom()};
+  for (int r = -8; r <= 8; ++r) {
+    values.push_back(Congruence::constant(r));
+    for (unsigned m = 2; m <= 8; ++m)
+      values.push_back(Congruence::create(m, r));
+  }
+  for (const auto &a : values)
+    for (const auto &b : values) {
+      auto j = a.join(b), m = a.meet(b);
+      ASSERT_TRUE(a.leq(j));
+      ASSERT_TRUE(b.leq(j));
+      ASSERT_EQ(j, b.join(a));
+      ASSERT_EQ(m, b.meet(a));
+      ASSERT_TRUE(m.leq(a));
+      ASSERT_TRUE(m.leq(b));
+      for (int x = -16; x <= 16; ++x)
+        ASSERT_EQ(m.contains(x), a.contains(x) && b.contains(x));
+    }
+  auto a = Congruence::create(4294967291ULL, -1);
+  auto b = Congruence::create(4294967279ULL, -1);
+  auto m = a.meet(b);
+  EXPECT_TRUE(m.leq(a));
+  EXPECT_TRUE(m.leq(b));
+  EXPECT_TRUE(m.contains(-1));
+  EXPECT_GT(m.mod(), Integer(INT64_MAX));
+  EXPECT_EQ(Congruence::create(3, 0).wrapToBitWidth(32, true),
+            Congruence::create(3, 0));
+  EXPECT_EQ(Congruence::create(6, 0).divide(Congruence::constant(3)),
+            Congruence::create(2, 0));
+}
+
+TEST(PlasmaDomain, OctagonTightClosure) {
+  OctagonMatrix matrix(2);
+  matrix.set(1, 0, 2);  // x <= 1
+  matrix.set(2, 3, -4); // y >= 2
+  auto closed = matrix.strongClosure();
+  EXPECT_EQ(closed.get(2, 0), std::optional<int64_t>(-1));
+  OctagonMatrix impossible(1);
+  impossible.set(1, 0, 1);
+  impossible.set(0, 1, -1);
+  EXPECT_TRUE(impossible.strongClosure().hasNegativeSelfLoop());
+  auto again = closed.strongClosure();
+  for (unsigned i = 0; i < 4; ++i)
+    for (unsigned j = 0; j < 4; ++j)
+      EXPECT_EQ(closed.get(i, j), again.get(i, j));
+}
+
+TEST(PlasmaDomain, ReducedProductWritesBackAndReducesWithinBlock) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i8 %x, i8 %k) {
+      %even = mul i8 %k, 2
+      %sum = add i8 %x, %even
+      ret void
+    })IR",
+                                   "ProductReduction");
+  auto *f = module->getFunction("f");
+  IntervalDomain id;
+  CongruenceDomain cd;
+  ReducedNumericCongruenceDomain<IntervalDomain> product(id, cd);
+  auto state = product.top();
+  auto *x = f->getArg(0);
+  state.first.set(x, {1, 8, false});
+  state.second.set(x, Congruence::create(2, 0));
+  state = product.assumeCondition(state, ConstantInt::getTrue(ctx));
+  EXPECT_EQ(id.queryInterval(state.first, x), (Interval{2, 8, false}));
+  state.first.set(x, Interval::point(4));
+  state.second.set(x, Congruence::top());
+  state = product.assumeCondition(state, ConstantInt::getTrue(ctx));
+  EXPECT_EQ(cd.queryCongruence(state.second, x), Congruence::constant(4));
+  EXPECT_TRUE(id.supportsMeet());
+  EXPECT_TRUE(OctagonDomain().supportsMeet());
+  EXPECT_TRUE(product.supportsMeet());
+}
+
+TEST(PlasmaDomain, LinearAssumptionsPropagateIntoOperands) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i32 %x, i32 %y) {
+      %sum = add nsw i32 %x, %y
+      %limit = icmp sle i32 %sum, 10
+      %twice = mul nsw i32 %y, 2
+      %affine = add nsw i32 %x, %twice
+      %equal = icmp eq i32 %affine, 1
+      ret void
+    })IR",
+                                   "LinearAssumptions");
+  auto *f = module->getFunction("f");
+  auto it = f->getEntryBlock().begin();
+  const Value *limit = &*++it;
+  ++it;
+  ++it;
+  const Value *equal = &*++it;
+  IntervalDomain id;
+  auto state = id.top();
+  state.set(f->getArg(1), {4, 8, false});
+  state = id.assumeCondition(state, limit);
+  EXPECT_EQ(id.queryInterval(state, f->getArg(0)).hi,
+            std::optional<int64_t>(6));
+  CongruenceDomain cd;
+  auto cs = cd.assumeCondition(cd.top(), equal);
+  EXPECT_EQ(cd.queryCongruence(cs, f->getArg(0)), Congruence::create(2, 1));
+}
+
+TEST(PlasmaDomain, ScalarTransfersMatchConcreteBitvectors) {
+  // Exhaust all 4-bit pairs, plus boundary values at larger widths. The oracle
+  // uses concrete APInt operations, independently of ConstantRange transfer.
+  const char *ops[] = {"add", "sub",  "mul",  "sdiv", "udiv", "srem", "urem",
+                       "shl", "lshr", "ashr", "and",  "or",   "xor"};
+  for (unsigned bits : {1u, 4u, 8u, 32u, 64u})
+    for (const char *op : ops) {
+      LLVMContext ctx;
+      std::string type = "i" + std::to_string(bits);
+      std::string ir = "define " + type + " @f(" + type + " %x, " + type +
+                       " %y) { %r = " + op + " " + type + " %x, %y ret " +
+                       type + " %r }";
+      auto module = parseModuleChecked(ctx, ir.c_str(), "ScalarTransfers");
+      auto *f = module->getFunction("f");
+      auto *inst = &f->getEntryBlock().front();
+      Transition t;
+      t.source = &f->getEntryBlock();
+      t.stopBefore = t.source->getTerminator();
+      IntervalDomain id;
+      CongruenceDomain cd;
+      GaugeDomain gd;
+      WrappedIntervalDomain wd;
+      OctagonDomain od;
+      std::vector<uint64_t> inputs;
+      if (bits <= 4)
+        for (uint64_t n = 0; n < (uint64_t{1} << bits); ++n)
+          inputs.push_back(n);
+      else
+        inputs = {0,
+                  1,
+                  2,
+                  3,
+                  APInt::getSignedMaxValue(bits).getZExtValue(),
+                  APInt::getSignedMinValue(bits).getZExtValue(),
+                  APInt::getMaxValue(bits).getZExtValue()};
+      for (auto av : inputs)
+        for (auto bv : inputs) {
+          APInt a(bits, av), b(bits, bv), expected(bits, 0);
+          switch (inst->getOpcode()) {
+          case Instruction::Add:
+            expected = a + b;
+            break;
+          case Instruction::Sub:
+            expected = a - b;
+            break;
+          case Instruction::Mul:
+            expected = a * b;
+            break;
+          case Instruction::SDiv:
+            if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes()))
+              continue;
+            expected = a.sdiv(b);
+            break;
+          case Instruction::UDiv:
+            if (b.isZero())
+              continue;
+            expected = a.udiv(b);
+            break;
+          case Instruction::SRem:
+            if (b.isZero() || (a.isMinSignedValue() && b.isAllOnes()))
+              continue;
+            expected = a.srem(b);
+            break;
+          case Instruction::URem:
+            if (b.isZero())
+              continue;
+            expected = a.urem(b);
+            break;
+          case Instruction::Shl:
+            if (bv >= bits)
+              continue;
+            expected = a.shl(bv);
+            break;
+          case Instruction::LShr:
+            if (bv >= bits)
+              continue;
+            expected = a.lshr(bv);
+            break;
+          case Instruction::AShr:
+            if (bv >= bits)
+              continue;
+            expected = a.ashr(bv);
+            break;
+          case Instruction::And:
+            expected = a & b;
+            break;
+          case Instruction::Or:
+            expected = a | b;
+            break;
+          case Instruction::Xor:
+            expected = a ^ b;
+            break;
+          default:
+            FAIL();
+          }
+          auto signedValue = [bits](const APInt &n) {
+            return bits == 1 ? static_cast<int64_t>(n.getZExtValue())
+                             : n.getSExtValue();
+          };
+          auto is = id.top();
+          auto cs = cd.top();
+          auto gs = gd.top();
+          auto ws = wd.top();
+          auto os = od.top();
+          for (unsigned n = 0; n < 2; ++n) {
+            auto *arg = f->getArg(n);
+            auto value = signedValue(n == 0 ? a : b);
+            is.set(arg, Interval::point(value));
+            cs.set(arg, Congruence::constant(value));
+            gs.set(arg, GaugeValue::point(value));
+            ws.set(arg, WrappedInterval::point(n == 0 ? av : bv, bits));
+            od.refineInterval(os, arg, Interval::point(value));
+          }
+          const auto want = Interval::point(signedValue(expected));
+          SCOPED_TRACE(std::string(op) + " i" + std::to_string(bits) + " " +
+                       std::to_string(av) + "," + std::to_string(bv));
+          ASSERT_EQ(id.queryInterval(id.post(t, is), inst), want);
+          ASSERT_EQ(cd.queryInterval(cd.post(t, cs), inst), want);
+          ASSERT_EQ(gd.queryInterval(gd.post(t, gs), inst), want);
+          ASSERT_EQ(wd.queryInterval(wd.post(t, ws), inst), want);
+          auto oct = od.queryInterval(od.post(t, os), inst);
+          ASSERT_TRUE(IntervalDomain::intervalLeq(want, oct));
+        }
+    }
+}
+
+TEST(PlasmaDomain, NumericalAPIProjectionRenamingAndBackwardAssignment) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(
+      ctx, "define void @f(i32 %x, i32 %y, i32 %z, i32 %w) { ret void }",
+      "NumericAPI");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0), *y = f->getArg(1);
+  auto *z = f->getArg(2), *w = f->getArg(3);
+  IntervalDomain domain;
+  NumericDomain<IntervalDomain> api(domain);
+  auto state = domain.top();
+  state.set(x, {0, 10, false});
+  state.set(y, Interval::point(7));
+  LinearExpression projected;
+  projected.terms[x] = 1;
+  projected.terms[y] = 1;
+  EXPECT_EQ(api.query(state, projected), (Interval{7, 17, false}));
+  state.set(x, {-2, -1, false});
+  EXPECT_EQ(api.queryUnsigned(state, x),
+            (Interval{4294967294LL, 4294967295LL, false}));
+  state.set(x, {0, 10, false});
+  auto renamed = api.rename(state, {{x, y}, {y, x}});
+  EXPECT_EQ(api.query(renamed, x), Interval::point(7));
+  EXPECT_EQ(api.query(renamed, y), (Interval{0, 10, false}));
+  EXPECT_TRUE(api.query(api.project(state, {x}), y).isTop());
+  LinearExpression expression;
+  expression.constant = 1;
+  expression.terms[x] = 1;
+  auto post = domain.top();
+  post.set(x, Interval::point(5));
+  EXPECT_EQ(api.query(api.backwardAssign(state, post, x, expression), x),
+            Interval::point(4));
+  EXPECT_FALSE(api.toConstraints(state).empty());
+  CongruenceDomain cd;
+  NumericDomain<CongruenceDomain> ca(cd);
+  auto cs = cd.top();
+  cs.set(x, Congruence::create(3, 1));
+  cs = ca.rename(cs, {{x, y}});
+  EXPECT_EQ(cs.get(y), Congruence::create(3, 1));
+  LinearExpression parity;
+  parity.terms[x] = 1;
+  parity.terms[y] = 2;
+  parity.constant = -1;
+  auto constrained = ca.add(cd.top(), {{parity, LinearRelation::Equal}});
+  EXPECT_EQ(constrained.get(x), Congruence::create(2, 1));
+  OctagonDomain od;
+  NumericDomain<OctagonDomain> oa(od);
+  LinearExpression relation;
+  relation.terms[x] = 1;
+  relation.terms[y] = -1;
+  relation.constant = -3;
+  auto relational = oa.add(od.top(), {{relation, LinearRelation::LessEqual}});
+  EXPECT_TRUE(oa.entails(relational, {relation, LinearRelation::LessEqual}));
+  OctagonMatrix matrix(2);
+  matrix.set(0, 2, 0);
+  matrix.set(2, 0, 0);
+  matrix.set(1, 0, 8);
+  matrix.set(0, 1, -8);
+  OctagonState os({{x, 0}, {y, 1}}, matrix);
+  os = oa.rename(os, {{x, z}, {y, w}});
+  EXPECT_EQ(oa.query(os, z), Interval::point(4));
+  EXPECT_EQ(oa.query(os, w), Interval::point(4));
+  os = oa.forget(os, z);
+  EXPECT_EQ(oa.query(os, w), Interval::point(4));
+  EXPECT_THROW(api.rename(state, {{x, z}, {y, z}}), std::invalid_argument);
+}
+
+TEST(PlasmaDomain, TermToIntervalCoversMachineArithmeticAndCasts) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i8 %x) {
+      %mul = mul i8 %x, 3
+      %shift = shl i8 %mul, 1
+      %wide = zext i8 %shift to i32
+      ret void
+    })IR",
+                                   "TermIntervalArithmetic");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0);
+  std::unordered_map<const llvm::Value *, Interval> values;
+  values[x] = Interval{1, 2, false};
+  auto &mul = *std::next(f->getEntryBlock().begin(), 0);
+  auto &shift = *std::next(f->getEntryBlock().begin(), 1);
+  auto &wide = *std::next(f->getEntryBlock().begin(), 2);
+  EXPECT_EQ(TermToInterval::evaluate(&mul, values), (Interval{3, 6, false}));
+  EXPECT_EQ(TermToInterval::evaluate(&shift, values), (Interval{6, 12, false}));
+  EXPECT_EQ(TermToInterval::evaluate(&wide, values), (Interval{6, 12, false}));
+}
+
+TEST(PlasmaDomain, GaugeCounterLifecycleAndSymbolicMemory) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, "define void @f(i32 %x) { ret void }",
+                                   "GaugeCounters");
+  auto *x = module->getFunction("f")->getArg(0);
+  GaugeDomain domain;
+  auto state = domain.top();
+  GaugeDomain::counterInit(state, 1, 2);
+  GaugeValue value = GaugeValue::point(3);
+  value.lb.coeffs[1] = 4;
+  value.ub.coeffs[1] = 4;
+  state.set(x, value);
+  RegionKey key{1, 0, 4, false};
+  state.regionMemory().strongUpdate(key, value);
+  EXPECT_EQ(domain.queryInterval(state, x), Interval::point(11));
+  GaugeDomain::counterIncrement(state, 1, 3);
+  EXPECT_EQ(domain.queryInterval(state, x), Interval::point(11));
+  EXPECT_EQ(state.regionMemory().lookup(key).toInterval(state.counterBounds()),
+            Interval::point(11));
+  GaugeDomain::counterForget(state, 1);
+  EXPECT_EQ(domain.queryInterval(state, x), Interval::point(11));
+  EXPECT_TRUE(state.get(x).lb.coeffs.empty());
+  EXPECT_TRUE(state.regionMemory().lookup(key).lb.coeffs.empty());
+  GaugeValue divisible = GaugeValue::point(4);
+  divisible.lb.coeffs[1] = 2;
+  divisible.ub.coeffs[1] = 2;
+  auto divided = divisible.divideExact(2);
+  ASSERT_TRUE(divided.has_value());
+  EXPECT_EQ(divided->toInterval({{1, Interval{0, 3, false}}}),
+            (Interval{2, 5, false}));
+  state.setCounterBound(1, {0, 10, false});
+  state.setCounterBound(2, {3, 4, false});
+  value = GaugeValue::point(0);
+  value.lb.coeffs = {{1, 1}, {2, 1}};
+  value.ub.coeffs = value.lb.coeffs;
+  state.set(x, value);
+  GaugeDomain::refineInterval(state, x, {std::nullopt, 8, false});
+  EXPECT_EQ(state.getCounterBound(1).hi, std::optional<int64_t>(5));
+}
+
+TEST(PlasmaDomain, CongruenceNonSingletonBitwiseAndUnsignedRemainder) {
+  for (unsigned width : {4u, 8u})
+    for (unsigned m : {2u, 3u, 4u, 6u})
+      for (int r = 0; r < 4; ++r) {
+        auto c = Congruence::create(m, r);
+        for (unsigned mask : {0u, 1u, 3u, 7u})
+          for (unsigned op :
+               {Instruction::And, Instruction::Or, Instruction::Xor}) {
+            auto result = c.bitwise(op, Congruence::constant(mask), width);
+            for (int x = -(1 << (width - 1)); x < (1 << (width - 1)); ++x)
+              if (c.contains(x)) {
+                APInt a(width, x), b(width, mask);
+                APInt answer = op == Instruction::And  ? (a & b)
+                               : op == Instruction::Or ? (a | b)
+                                                       : (a ^ b);
+                EXPECT_TRUE(result.contains(answer.getSExtValue()));
+              }
+          }
+      }
+}
+
+TEST(PlasmaDomain, BooleanSignedComparisonsPoisonAndWideFallback) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i128 %wide, i8 %x) {
+      %cmp = icmp slt i1 true, false
+      %poison = add nsw i8 127, 1
+      %shift = shl i8 %x, 8
+      ret void
+    })IR",
+                                   "IntegerBoundaries");
+  auto *f = module->getFunction("f");
+  auto *cmp = &f->getEntryBlock().front();
+  auto *poison = cmp->getNextNode();
+  auto *shift = poison->getNextNode();
+  Transition edge;
+  edge.source = &f->getEntryBlock();
+  edge.stopBefore = edge.source->getTerminator();
+  GaugeDomain gd;
+  CongruenceDomain cd;
+  WrappedIntervalDomain wd;
+  auto gs = gd.post(edge, gd.top());
+  auto cs = cd.post(edge, cd.top());
+  EXPECT_EQ(gd.queryInterval(gs, cmp), Interval::point(1));
+  EXPECT_EQ(cd.queryInterval(cs, cmp), Interval::point(1));
+  EXPECT_TRUE(IntervalDomain::intervalLeq(Interval{-128, 127, false},
+                                          gd.queryInterval(gs, poison)));
+  EXPECT_TRUE(cd.queryCongruence(cs, shift).isTop());
+  EXPECT_TRUE(wd.queryInterval(wd.top(), f->getArg(0)).isTop());
+}
+
+TEST(PlasmaDomain, PointerMeetPreservesSharedNullAlternative) {
+  const auto a = PointerAbstractValue::singleton(1, Interval::point(0),
+                                                 Interval::point(8), true);
+  const auto b = PointerAbstractValue::singleton(1, Interval::point(4),
+                                                 Interval::point(8), true);
+  const auto common = a.narrow(b);
+  EXPECT_TRUE(common.isDefinitelyNull());
+  EXPECT_TRUE(PointerAbstractValue::nullPtr().leq(common));
+  auto unknown = PointerAbstractValue::top();
+  unknown.offset = Interval::point(2);
+  unknown.allocBytes = Interval::point(8);
+  EXPECT_TRUE(a.narrow(unknown).isDefinitelyNull());
+  EXPECT_EQ(a.narrow(unknown), unknown.narrow(a));
+  EXPECT_TRUE(PointerAbstractValue::nullPtr().leq(unknown));
+}
+
+TEST(PlasmaDomain, GaugeInclusionShiftsAllCountersTogether) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, "define void @f(i32 %x) { ret void }",
+                                   "GaugeInclusion");
+  auto *x = module->getFunction("f")->getArg(0);
+  GaugeDomain domain;
+  auto a = domain.top(), b = domain.top();
+  GaugeValue zero = GaugeValue::point(0);
+  zero.lb.coeffs = {{1, 1}, {2, 1}};
+  zero.ub.coeffs = zero.lb.coeffs;
+  a.set(x, zero);
+  a.setCounterBound(1, Interval::point(0));
+  a.setCounterBound(2, Interval::point(0));
+  auto one = zero;
+  one.lb.constant = -1;
+  one.ub.constant = -1;
+  b.set(x, one);
+  b.setCounterBound(1, Interval::point(1));
+  b.setCounterBound(2, Interval::point(1));
+  ASSERT_EQ(domain.queryInterval(a, x), Interval::point(0));
+  ASSERT_EQ(domain.queryInterval(b, x), Interval::point(1));
+  EXPECT_FALSE(domain.leq(a, b));
+  one.lb.constant = -2;
+  one.ub.constant = -2;
+  b.set(x, one);
+  EXPECT_TRUE(domain.leq(a, b));
+}
+
+TEST(PlasmaDomain, CongruenceReexecutionHavocsUnknownResults) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    declare i32 @nondet()
+    declare i8* @unknown_pointer()
+    define void @f(float %arg) {
+      %call = call i32 @nondet()
+      %pointer = call i8* @unknown_pointer()
+      %bits = bitcast float %arg to i32
+      ret void
+    })IR",
+                                   "CongruenceReexecution");
+  auto *f = module->getFunction("f");
+  auto *call = &f->getEntryBlock().front(), *pointer = call->getNextNode(),
+       *bits = pointer->getNextNode();
+  CongruenceDomain domain;
+  auto state = domain.top();
+  state.set(call, Congruence::constant(7));
+  state.set(bits, Congruence::constant(42));
+  state.setPtrAlignment(pointer, Congruence::create(16, 0));
+  Transition edge;
+  edge.source = &f->getEntryBlock();
+  edge.stopBefore = edge.source->getTerminator();
+  auto result = domain.post(edge, state);
+  EXPECT_TRUE(result.get(call).isTop());
+  EXPECT_TRUE(result.get(bits).isTop());
+  EXPECT_TRUE(result.getPtrAlignment(pointer).isTop());
+}
+} // namespace

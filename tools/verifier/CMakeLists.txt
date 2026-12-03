@@ -13,8 +13,8 @@
 # SymAbsAI
 add_subdirectory(symabs-ai)
 
-# Sifa (Symbolic Interpretation with Fluid Abstractions)
-add_subdirectory(sifa)
+# Plasma (Path-expression LLVM Abstract Static Machine)
+add_subdirectory(plasma)
 
 # Mosaic theory-modular CHC solver
 add_subdirectory(mosaic)

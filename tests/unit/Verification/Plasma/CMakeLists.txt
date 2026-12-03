@@ -1,0 +1,26 @@
+lotus_collect_test_sources(verification_tests
+  PlasmaDomainTest.cpp
+  PlasmaMachineIntDomainTest.cpp
+  PlasmaAdvancedDomainsTest.cpp
+  PlasmaMemorySafetyAndRefinementTest.cpp
+  PlasmaExistingDomainParityTest.cpp
+  PlasmaEqDomainParityTest.cpp
+  PlasmaFiniteDomainParityTest.cpp
+  PlasmaGaugeCallParityTest.cpp
+  PlasmaGaugeLatticeParityTest.cpp
+  PlasmaGaugeMemsetParityTest.cpp
+  PlasmaMemoryAccessWidthTest.cpp
+  PlasmaMemoryCallParityTest.cpp
+  PlasmaOctagonIncrementalTest.cpp
+  PlasmaZoneDomainTest.cpp
+  PlasmaProductReductionParityTest.cpp
+  PlasmaRegionMemoryParityTest.cpp
+  PlasmaDomainSoundnessTest.cpp
+  PlasmaReachabilityTest.cpp
+  PlasmaInterproceduralReachabilityTest.cpp
+  PlasmaPropertyCheckerTest.cpp
+  PlasmaSymAbsSmokeTest.cpp
+  PlasmaSymAbsLlvmSubsetTest.cpp
+  PlasmaDagInterpreterTest.cpp
+  PlasmaVerificationTest.cpp
+  VerificationPreprocessTest.cpp)

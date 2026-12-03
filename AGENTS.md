@@ -28,7 +28,7 @@ lotus/
 │   ├── SymbolicExecution/ # Symbolic execution engine
 │   ├── Transform/     # Bitcode transformations
 │   ├── Utils/         # LLVM utilities, ThreadPool, formats, etc.
-│   └── Verification/  # SIFA, CLAM, SMACK, Seahorn, etc.
+│   └── Verification/  # PLASMA, CLAM, SMACK, Seahorn, etc.
 ├── lib/               # Implementations (mirrors include)
 ├── tools/             # Command-line tools (alias, checker, verifier, ir, etc.)
 ├── tests/             # GTest-based tests (tests/unit/ mirrors subsystems)

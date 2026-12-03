@@ -1,7 +1,7 @@
 //===-- RegionMemoryMap.h - Sparse partitioned region memory map ----------===//
 //
 // Sparse, field- and offset-aware memory map keyed by disjoint RegionKey
-// partitions. Shared by Sifa native abstract domains and SymAbsAI region
+// partitions. Shared by Plasma native abstract domains and SymAbsAI region
 // tracking.
 //
 //===----------------------------------------------------------------------===//

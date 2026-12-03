@@ -3,7 +3,7 @@
 // Bridges Lotus pointer analyses (preferring SeaDsa + AliasSpecManager, with
 // sound fallbacks for SparrowAA / DyckAA / TPA / AA-off) to a uniform
 // partition-based region memory, ModRef, global initializer, bounds, and
-// indirect-call oracle for both Sifa native domains and SymAbsAI.
+// indirect-call oracle for both Plasma native domains and SymAbsAI.
 //
 //===----------------------------------------------------------------------===//
 

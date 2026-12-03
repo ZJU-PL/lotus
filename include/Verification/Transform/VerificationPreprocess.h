@@ -1,6 +1,6 @@
 //===-- Verification/Transform/VerificationPreprocess.h -------------------===//
 //
-// Canonical LLVM IR preprocessing pipeline for Sifa and SymAbsAI verification.
+// Canonical LLVM IR preprocessing pipeline for Plasma and SymAbsAI verification.
 //
 // Runs enabled-by-default IR normalization (optnone stripping, mem2reg,
 // llvm.global_ctors/dtors lowering, ConstantExpr lowering, GEP merging,

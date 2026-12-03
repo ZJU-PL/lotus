@@ -18,7 +18,7 @@ Supported Drivers
 ------------------
 
 * **seahorn**: SeaHorn CHC-based verification (supports all properties)
-* **sifa**: Sifa symbolic abstraction (reachability)
+* **plasma**: Plasma symbolic abstraction (reachability)
 * **symabs_ai**: SymAbsAI framework (reachability, memsafety, overflow)
 * **clam**: CLAM abstract interpretation (memsafety, overflow, reachability)
 
@@ -41,8 +41,8 @@ separate executables:
    # SymAbsAI
    ./build/bin/lotus-verify-symabs-ai input.bc --check-assertions
 
-   # Sifa
-   ./build/bin/lotus-verify-sifa input.bc --function main
+   # Plasma
+   ./build/bin/lotus-verify-plasma input.bc --function main
 
    # CLAM (requires -DLOTUS_ENABLE_CLAM=ON)
    ./build/bin/clam input.bc --crab-check

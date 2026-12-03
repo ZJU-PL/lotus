@@ -12,7 +12,7 @@ cmake --build build -j
 
 Several verifier families are optional:
 
-- `lotus-verify-sifa`, `lotus-verify-symabs-ai`, and `lotus-verify-mosaic` are configured by default.
+- `lotus-verify-plasma`, `lotus-verify-symabs-ai`, and `lotus-verify-mosaic` are configured by default.
 - CLAM tools are built only when `LOTUS_ENABLE_CLAM=ON`.
 - SeaHorn tools are built only when `LOTUS_ENABLE_SEAHORN=ON`.
 - SMACK frontend (`llvm2bpl`) is built only when `LOTUS_ENABLE_SMACK=ON`.
@@ -23,7 +23,7 @@ Several verifier families are optional:
 
 | Tool / family | Availability | Purpose |
 | --- | --- | --- |
-| `lotus-verify-sifa` | default | Symbolic Interpretation with Fluid Abstractions for reachability and invariant inference. |
+| `lotus-verify-plasma` | default | Path-expression LLVM Abstract Static Machine for reachability and invariant inference. |
 | `lotus-verify-symabs-ai` | default | Abstract-interpretation driver with configurable domains, fragmentation, and memory models. |
 | `lotus-verify-mosaic` | default | Parses Horn SMT-LIB2 files and solves them with Mosaic or Z3's bit-vector engine. |
 | `clam`, `clam-diff`, `clam-pp` | `LOTUS_ENABLE_CLAM=ON` | CLAM-based abstract interpretation, preprocessing, and JSON differencing. |
@@ -34,20 +34,20 @@ Several verifier families are optional:
 
 ## Default tools
 
-### `lotus-verify-sifa`
+### `lotus-verify-plasma`
 
-`lotus-verify-sifa` analyzes a selected function in LLVM bitcode and can run either the fast
+`lotus-verify-plasma` analyzes a selected function in LLVM bitcode and can run either the fast
 instruction-level transfer semantics or the SMT-backed SymbolicAbstraction
 backend.
 
-Implementation: `tools/verifier/sifa/lotus-verify-sifa.cpp`
+Implementation: `tools/verifier/plasma/lotus-verify-plasma.cpp`
 
 ```bash
-build/bin/lotus-verify-sifa input.bc --function main --abstract-domain Interval
-build/bin/lotus-verify-sifa input.bc --symabs --abstract-domain Octagon --reachability
+build/bin/lotus-verify-plasma input.bc --function main --abstract-domain Interval
+build/bin/lotus-verify-plasma input.bc --symabs --abstract-domain Octagon --reachability
 ```
 
-See `tools/verifier/sifa/README.md` for detailed options.
+See `tools/verifier/plasma/README.md` for detailed options.
 
 ### `lotus-verify-symabs-ai`
 

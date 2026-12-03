@@ -1,6 +1,6 @@
 //===-- VerificationPreprocess.cpp - Verification IR preprocessing ----------===//
 //
-// Canonicalizes LLVM IR before Sifa and SymAbsAI analysis while preserving
+// Canonicalizes LLVM IR before Plasma and SymAbsAI analysis while preserving
 // program semantics (with opt-out via --no-preprocess).
 //
 //===----------------------------------------------------------------------===//

@@ -12,7 +12,7 @@ This section documents the verification tools and frameworks used throughout Lot
    clam
    mosaic
    smack
-   sifa
+   plasma
    seal
    symabs-ai
    seahorn

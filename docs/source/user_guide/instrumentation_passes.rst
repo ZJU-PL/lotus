@@ -91,7 +91,7 @@ Integration with Verification
 These passes are designed to prepare IR for Lotus's verification backends:
 
 * **InitializeUninitialized**: Prepares programs for abstract interpretation (CLAM)
-* **MakeNondet**: Normalizes external inputs for symbolic execution (SeaHorn, Sifa)
+* **MakeNondet**: Normalizes external inputs for symbolic execution (SeaHorn, Plasma)
 * **PrepareOverflows**: Exposes explicit overflow assertions for verification
 
 See :doc:`verification_backends` for verification driver usage.
