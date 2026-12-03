@@ -104,6 +104,10 @@ public:
           sparse = (key_t *)adapt_sgraph_impl::realloc_fail(
               static_cast<void *>(sparse), sizeof(key_t) * sparse_ub);
         }
+      } else if (sparse) {
+        free(sparse);
+        sparse = nullptr;
+        sparse_ub = 10;
       }
 
       if (sparse) {

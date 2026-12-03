@@ -155,7 +155,7 @@ public:
   using edge_wrapper = E;
   using type = fwd_edge_iterator<G, It, E>;
 
-  fwd_edge_iterator(void) : g(nullptr) {}
+  fwd_edge_iterator(void) : g(nullptr), s(0), it() {}
   fwd_edge_iterator(G &_g, vert_id _s, It _it) : g(&_g), s(_s), it(_it) {}
 
   // XXX: to make sure that we always return the same address
@@ -187,7 +187,7 @@ public:
   using edge_wrapper = E;
   using type = const_fwd_edge_iterator<G, It, E>;
 
-  const_fwd_edge_iterator(void) : g(nullptr) {}
+  const_fwd_edge_iterator(void) : g(nullptr), s(0), it() {}
   const_fwd_edge_iterator(const G &_g, vert_id _s, It _it)
       : g(&_g), s(_s), it(_it) {}
   static type empty_iterator() {
@@ -216,7 +216,7 @@ public:
   using edge_wrapper = E;
   using type = rev_edge_iterator<G, It, E>;
 
-  rev_edge_iterator(void) : g(nullptr) {}
+  rev_edge_iterator(void) : g(nullptr), d(0), it() {}
   rev_edge_iterator(G &_g, vert_id _d, It _it) : g(&_g), d(_d), it(_it) {}
 
   static type empty_iterator() {
@@ -246,7 +246,7 @@ public:
   using edge_wrapper = E;
   using type = const_rev_edge_iterator<G, It, E>;
 
-  const_rev_edge_iterator(void) : g(nullptr) {}
+  const_rev_edge_iterator(void) : g(nullptr), d(0), it() {}
   const_rev_edge_iterator(const G &_g, vert_id _d, It _it)
       : g(&_g), d(_d), it(_it) {}
 

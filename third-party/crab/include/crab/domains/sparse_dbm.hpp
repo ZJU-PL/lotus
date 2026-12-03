@@ -2086,6 +2086,9 @@ public:
             CRAB_ERROR(domain_name() + "::rename assumes that ", new_v,
                        " does not exist");
           }
+          g.forget(dim);
+          rev_map[dim] = std::nullopt;
+          vert_map.erase(it);
         }
       }
 

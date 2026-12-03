@@ -68,13 +68,13 @@ public:
 
   // Check whether an edge is live
   bool elem(vert_id x, vert_id y) const {
-    if (perm[x] > g.size() || perm[y] > g.size())
+    if (perm[x] >= g.size() || perm[y] >= g.size())
       return false;
     return g.elem(perm[x], perm[y]);
   }
 
   bool lookup(vert_id x, vert_id y, wt_ref_t &w) const {
-    if (perm[x] > g.size() || perm[y] > g.size())
+    if (perm[x] >= g.size() || perm[y] >= g.size())
       return false;
     return g.lookup(perm[x], perm[y], w);
   }
@@ -178,7 +178,7 @@ public:
     }
 
     bool mem(unsigned int v) const {
-      if (!adj || perm[v] == (-1))
+      if (!adj || perm[v] == (vert_id)(-1))
         return false;
       return (*adj).mem(perm[v]);
     }
