@@ -18,7 +18,7 @@ Supported Drivers
 ------------------
 
 * **seahorn**: SeaHorn CHC-based verification (supports all properties)
-* **plasma**: Plasma symbolic abstraction (reachability)
+* **plasma**: PLASMA native statement-wise abstract interpretation and ``--symabs`` SMT mode (reachability, memsafety, overflow)
 * **symabs_ai**: SymAbsAI framework (reachability, memsafety, overflow)
 * **clam**: CLAM abstract interpretation (memsafety, overflow, reachability)
 

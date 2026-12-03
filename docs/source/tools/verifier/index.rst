@@ -57,8 +57,9 @@ For detailed documentation, see :doc:`symabs-ai/index`.
 Plasma – Path-expression LLVM Abstract Static Machine
 ------------------------------------------------------
 
-Plasma is a symbolic-interpretation verifier with configurable abstract domains
-and optional SymAbs-backed reasoning.
+PLASMA is a multi-mode abstract interpretation and property-checking framework
+supporting both fast native statement-wise domains (no SMT) and ``--symabs``
+SMT-backed symbolic abstraction.
 
 **Binary**: ``lotus-verify-plasma``
 **Source**: ``tools/verifier/plasma/lotus-verify-plasma.cpp``
@@ -67,9 +68,9 @@ and optional SymAbs-backed reasoning.
 
 .. code-block:: bash
 
-   ./build/bin/lotus-verify-plasma program.bc
-   ./build/bin/lotus-verify-plasma program.bc --function=foo --block=loop.header
-   ./build/bin/lotus-verify-plasma program.bc --symabs --abstract-domain=Octagon
+   ./build/bin/lotus-verify-plasma program.bc --abstract-domain=Zone
+   ./build/bin/lotus-verify-plasma program.bc --function=foo --block=loop.header --check=memsafety
+   ./build/bin/lotus-verify-plasma program.bc --symabs --abstract-domain="Interval, Zones"
 
 For detailed documentation, see :doc:`plasma/index`.
 

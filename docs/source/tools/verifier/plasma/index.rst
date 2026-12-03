@@ -1,4 +1,4 @@
-Plasma Tool
+PLASMA Tool
 ===========
 
 This page documents the ``lotus-verify-plasma`` verifier front-end in ``tools/verifier/plasma/``.
@@ -7,54 +7,81 @@ This page documents the ``lotus-verify-plasma`` verifier front-end in ``tools/ve
 
 **Source**: ``tools/verifier/plasma/lotus-verify-plasma.cpp``
 
-Overview
---------
+Analysis Modes
+--------------
 
-``lotus-verify-plasma`` analyzes a target function or block using the Plasma framework. It can
-run in a lightweight reachability mode, a native abstract-domain mode, or a
-SymAbs-backed SMT mode.
+``lotus-verify-plasma`` supports two main analysis modes (plus pure reachability via ``--reachability``):
 
-Basic usage
+1. **Native statement/instruction-wise mode (default)**: Executes instruction-level transfers directly over C++ abstract domains (``Interval``, ``Zone``, ``PackedZone``, ``Octagon``, ``PackedOctagon``, ``SplitWrapped``, ``KnownBits``, ``Congruence``, ``Gauge``, reduced products, ``MemoryPackedZone``, ``MemoryPackedOctagon``, etc.) with **no SMT solver**. Fast and scalable across large interprocedural modules.
+2. **SymAbsAI SMT mode (``--symabs``)**: Delegates whole-block / acyclic-fragment abstraction to ``Verification/SymAbsAI`` backed by Z3 (domains such as ``Interval``, ``Zones``, ``NumRels``, ``Congruence``, ``Equality``, ``BitMask/Single``, ``RegionValues``, ``MemRange``, ``ValidRegion``). More expensive per query, often tighter inside complex bitvector fragments.
+
+Basic Usage
 -----------
 
 .. code-block:: bash
 
-   ./build/bin/lotus-verify-plasma input.bc
-   ./build/bin/lotus-verify-plasma input.bc --function=foo
-   ./build/bin/lotus-verify-plasma input.bc --function=foo --block=loop.header
-   ./build/bin/lotus-verify-plasma input.bc --symabs --abstract-domain=Octagon
+   # List every available Native and SymAbsAI domain
+   ./build/bin/lotus-verify-plasma --list-domains
 
-Important options
+   # Mode 1 (Native statement-wise, default)
+   ./build/bin/lotus-verify-plasma input.bc --function=foo --abstract-domain=Zone
+   ./build/bin/lotus-verify-plasma input.bc --function=foo --block=loop.header --abstract-domain=PackedOctagon
+
+   # Mode 1 (Native): interprocedural property checking with SeaDSA + backward refinement
+   ./build/bin/lotus-verify-plasma input.bc --interprocedural --abstract-domain=PackedZone --alias-analysis=seadsa-ci --check=memsafety --backward-refinement
+
+   # Switch fixpoint engine to Bourdoncle WTO
+   ./build/bin/lotus-verify-plasma input.bc --engine=wto --abstract-domain=ZoneSplitWrapped
+
+   # Mode 2 (SymAbsAI / Z3 SMT)
+   ./build/bin/lotus-verify-plasma input.bc --symabs --abstract-domain="Interval, Zones" --widening-delay=20 --symabs-timeout=1000
+
+Important Options
 -----------------
 
-- ``--function=<name>`` selects the function to analyze. The default is
-  ``main`` when available, otherwise the first defined function.
-- ``--block=<label>`` analyzes to a named block instead of the function return.
-- ``--abstract-domain=<name>`` selects a native domain (for example ``Interval``,
-  ``Octagon``, ``Wrapped``, ``Congruence``, ``Gauge``, ``GaugeCongruence``, ``Eq``, or
-  ``ExplicitValue``), or a SymAbsAI domain when ``--symabs`` is enabled.
-- ``--symabs`` enables SMT-backed symbolic abstraction.
-- ``--represent-all`` includes unnamed SSA values in the printed invariant.
-- ``--widening-delay`` and ``--widening-frequency`` tune widening in SymAbs
-  mode.
-- ``--reachability`` only reports whether the target is reachable.
-- ``--list-functions`` and ``--list-blocks`` inspect available analysis targets.
-- ``--log-level=none|error|warning|info|progress|debug|trace`` controls
-  diagnostic output.
-- ``--interprocedural`` follows calls from the selected entry function. Use
-  ``--entry=<name[,name...]>`` to select entries, and
-  ``--interprocedural-recursive`` to compute recursive summaries.
-- ``--max-call-cache=<N>`` bounds the number of cached functional summaries
-  per callee (unbounded by default, auto-bounded on large modules).
-- ``--context-diagnosis`` enables demand-driven post-analysis calling-context
-  diagnosis on interprocedural warning and error sites.
-- ``--check=<spec>`` runs property checks such as ``assert``, ``null``,
-  ``bof``, ``uaf``, ``memsafety``, or ``all``. ``--error-locations`` checks
-  module-wide error sites when interprocedural mode is enabled.
-- ``--alias-analysis=<name>`` selects the region-memory backend; ``seadsa-ci``
-  is the default.
+Target & Inspection
+^^^^^^^^^^^^^^^^^^^
 
-See also
+- ``--function=<name>`` selects the target function (default: ``main`` when present, otherwise the first defined function).
+- ``--block=<label>`` analyzes paths to a named block (or ``[idx]`` / ``#idx``) instead of function exit.
+- ``--interprocedural`` traverses calls from ``--entry`` (default: ``--function`` / ``main``); use ``--entry=<name[,name...]>`` for multiple entries.
+- ``--error-locations`` (with ``--interprocedural``) checks all module error sites (``__VERIFIER_error``, ``abort``, ``__assert_fail``, ``llvm.trap``, etc.).
+- ``--list-functions``, ``--list-blocks``, and ``--list-domains`` inspect available functions, blocks, and registered domains.
+
+Mode, Domain & Engine
+^^^^^^^^^^^^^^^^^^^^^
+
+- ``--symabs`` enables SMT-backed ``SymAbsAI`` mode (omit for Native statement-wise mode).
+- ``--abstract-domain=<spec>`` chooses a Native domain (default ``Interval``; e.g. ``Zone``, ``PackedZone``, ``Octagon``, ``PackedOctagon``, ``SplitWrapped``, ``KnownBits``, ``Congruence``, ``Gauge``, ``MemoryPackedZone``, ``MemoryPackedOctagon``, ``both``) or comma-separated ``SymAbsAI`` domains when ``--symabs`` is passed.
+- ``--reachability`` reports reachability only.
+- ``--engine=regex|wto`` chooses between the ``RegexDAG`` path-expression engine (default) and Bourdoncle WTO iteration.
+- ``--loop-widen-delay=<N>``, ``--no-narrowing``, ``--narrowing-iterations=<N>``, and ``--no-thresholds`` configure native loop fixpoint iteration.
+- ``--max-call-cache=<N>`` bounds functional call summaries cached per callee; ``--interprocedural-recursive`` enables precise recursive SCC summarization.
+
+Preprocessing, Memory & Checking
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+- ``--preprocess`` / ``--no-preprocess`` controls ``VerificationPreprocess`` passes before analysis (default: on), alongside ``--devirt``, ``--peel-loops``, and ``--lower-unsigned-icmp``.
+- ``--alias-analysis=<variant>`` selects the alias backend for region memory: ``seadsa-ci`` (default), ``seadsa``, ``sparrow``, ``sparrow-1cfa``, ``sparrow-2cfa``, ``dyck``, or ``off``.
+- ``--check=<spec>`` checks ``assert``, ``divzero``, ``shift``, ``overflow``, ``uoverflow``, ``null``, ``bof``, ``uaf``, ``double-free``, ``uninitialized-read``, ``alignment``, ``ptrcompare``, ``memsafety``, ``memory-all``, ``runtime``, or ``all``; ``--check-verbose`` prints ``Safe`` and ``Unreachable`` sites too.
+- ``--backward-refinement`` (with ``--backward-refinement-depth=<N>``) refines candidate warnings backwards along CFG predecessors.
+- ``--context-diagnosis`` performs demand-driven calling-context diagnosis on interprocedural warning/error sites.
+
+SymAbs-Specific Options
+^^^^^^^^^^^^^^^^^^^^^^^
+
+- ``--represent-all`` includes unnamed SSA instructions in the tracked state (enabled by default under ``--check --symabs``).
+- ``--widening-delay=<N>`` (default ``20`` in CLI ``--symabs``) and ``--widening-frequency=<N>`` tune SMT widening.
+- ``--symabs-timeout=<ms>`` sets the per-query Z3 timeout in milliseconds (default ``1000``, ``0`` = unlimited).
+- ``--no-validate-subset`` disables strict LLVM subset checking in ``--symabs`` mode.
+
+Diagnostics
+^^^^^^^^^^^
+
+- ``--log-level=none|error|warning|info|progress|debug|trace`` and ``--verbose`` control logging and pretty-printed invariant output.
+
+See Also
 --------
 
-- See :doc:`../../../verification/plasma` for the framework-level overview.
+- :doc:`../../../verification/plasma` for the framework architecture, domain families, and C++ APIs.
+- :doc:`../symabs-ai/index` for ``lotus-verify-symabs-ai``.

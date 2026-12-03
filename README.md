@@ -18,7 +18,7 @@
 - **Dataflow Analysis** — Distributive (IFDS/IDE), Monotone, Elimination-based (APA), Weighted Pushdown Systems (WPDS), etc.
 - **Intermediate Representations** — Extends LLVM with specialized IRs like ICFG, PDG, SVFG (with sparse MemorySSA), SSI, and GSA.
 - **Bug Detection** — Detects memory safety issues, concurrency bugs, integer overflows, taint-style issues, and typestate violations using engines like Kint, AE, Pulse, and Saber.
-- **Formal Verification** — Abstract interpretation using CLAM, SeaHorn, and custom symbolic execution backends.
+- **Formal Verification** — Abstract interpretation using Plasma, CLAM, SeaHorn, and custom symbolic execution backends.
 - **Program Optimization** — Partial evaluation, prefetching, etc.
 
 ## Quick Start

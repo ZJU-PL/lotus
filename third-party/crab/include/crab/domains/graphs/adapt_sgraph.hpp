@@ -36,16 +36,14 @@ private:
     edge_iter(const smap_t::elt_iter_t &_it, vec<Wt> &_ws)
         : it(_it), ws(&_ws) {}
     edge_iter(const edge_iter &o) : it(o.it), ws(o.ws) {}
-    edge_iter(void) : ws(nullptr) {}
+    edge_iter(void) : it(nullptr), ws(nullptr) {}
 
     // XXX: to make sure that we always return the same address
     // for the "empty" iterator, otherwise we can trigger
     // undefined behavior.
     static edge_iter empty_iterator() {
-      static std::unique_ptr<edge_iter> it = nullptr;
-      if (!it)
-        it = std::unique_ptr<edge_iter>(new edge_iter());
-      return *it;
+      static edge_iter it;
+      return it;
     }
 
     edge_wrapper operator*(void) const {
@@ -67,13 +65,11 @@ private:
     const_edge_iter(const smap_t::elt_iter_t &_it, const vec<Wt> &_ws)
         : it(_it), ws(&_ws) {}
     const_edge_iter(const edge_iter &o) : it(o.it), ws(o.ws) {}
-    const_edge_iter(void) : ws(nullptr) {}
+    const_edge_iter(void) : it(nullptr), ws(nullptr) {}
 
     static const_edge_iter empty_iterator() {
-      static std::unique_ptr<const_edge_iter> it = nullptr;
-      if (!it)
-        it = std::unique_ptr<const_edge_iter>(new const_edge_iter());
-      return *it;
+      static const_edge_iter it;
+      return it;
     }
 
     edge_wrapper operator*(void) const {

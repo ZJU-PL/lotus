@@ -1,7 +1,4 @@
 // Plasma: Path-expression LLVM Abstract Static Machine.
-// Algorithm from TACAS 2020 "Ultimate Taipan with Symbolic Interpretation and
-// Fluid Abstractions" (Dietsch et al.) — ICFG/DAG interpreters, RegexDAG,
-// post operator, call/loop summarization, fluid abstraction policies.
 #include "Verification/Plasma/Plasma.h"
 
 #include "llvm/IR/BasicBlock.h"

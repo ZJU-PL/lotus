@@ -1,38 +1,99 @@
-# Plasma verifier tool
+# `lotus-verify-plasma` — PLASMA CLI Verifier
 
-Command-line entrance for **Plasma** (Path-expression LLVM Abstract Static Machine) from `lib/Verification/Plasma`.
+Command-line frontend for **PLASMA** (*Path-expression LLVM Abstract Static Machine*, `lib/Verification/Plasma/`).
 
-- **Default:** Instruction-by-instruction transfer (Interval or Octagon domain), **no SMT solver** — fast.
-- **--symabs:** SymbolicAbstraction-backed domain (SMT solver) — more precise but slower.
+PLASMA supports **two execution modes**:
+
+1. **Native statement/instruction-wise abstract interpretation (Default)** — Pure C++ abstract domains (`Interval`, `Zone`, `PackedZone`, `Octagon`, `PackedOctagon`, `SplitWrapped`, `KnownBits`, `Congruence`, `Gauge`, reduced products, `MemoryPackedZone`, `MemoryPackedOctagon`, `Eq`, `ExplicitValue`, etc.) with **no SMT solver**. Fast and scalable for whole-module interprocedural analysis and property checking.
+2. **SymAbsAI SMT-backed mode (`--symabs`)** — Delegates whole-block / acyclic-fragment transfer to `Verification/SymAbsAI` using Z3 (`Interval`, `Zones`, `NumRels`, `Congruence`, `Equality`, `BitMask/Single`, `RegionValues`, `MemRange`, `ValidRegion`, etc.). Slower due to SMT queries, often tighter within complex bitvector fragments.
+
+---
 
 ## Build
 
-From the repo root:
-
 ```bash
-cmake --build build --target lotus-verify-plasma
+cmake --build build --target lotus-verify-plasma -j8
 ```
 
-## Usage
+---
+
+## Quick Start
 
 ```bash
-lotus-verify-plasma <bitcode.bc> [options]
+# 1. Inspect available native and SymAbsAI domains
+./build/bin/lotus-verify-plasma --list-domains
+
+# 2. Mode 1 (Native, default): fast intraprocedural analysis
+./build/bin/lotus-verify-plasma program.bc --function=foo --abstract-domain=Zone
+
+# 3. Mode 1 (Native): interprocedural property checking with SeaDSA region memory
+./build/bin/lotus-verify-plasma program.bc --interprocedural \
+  --abstract-domain=PackedZone --alias-analysis=seadsa-ci \
+  --check=memsafety --backward-refinement
+
+# 4. Switch fixpoint engine from RegexDAG (default) to Bourdoncle WTO
+./build/bin/lotus-verify-plasma program.bc --engine=wto --abstract-domain=PackedOctagon
+
+# 5. Mode 2 (SymAbsAI / Z3 SMT): precise bitvector/numeric invariants
+./build/bin/lotus-verify-plasma program.bc --symabs \
+  --abstract-domain="Interval, Zones" --widening-delay=20 --symabs-timeout=1000
+
+# 6. Interprocedural reachability / error-location scan
+./build/bin/lotus-verify-plasma program.bc --interprocedural --error-locations --reachability
 ```
 
-- **&lt;bitcode.bc&gt;** – LLVM bitcode file (e.g. from `clang -c -emit-llvm` then `opt -mem2reg -instnamer`).
-- **--function &lt;name&gt;** – Function to analyze (default: `main` or first defined).
-- **--block &lt;label&gt;** – Basic block label to analyze to (default: analyze to return).
-- **--interprocedural** – Enable interprocedural analysis across direct calls (ICFG interpreter).
-- **--entry &lt;names&gt;** – Entry function(s) for `--interprocedural`, comma-separated.
-- **--error-locations** – With `--interprocedural`, check reachability/states at all error calls (`__VERIFIER_error`, `abort`, `__assert_fail`, `llvm.trap`, etc.).
-- **--check &lt;spec&gt;** – property checker (`assert`, `divzero`, `shift`, `overflow`, `null`, `bof`, `memsafety`, `runtime`, `all`; comma-separated).
-- **--check-verbose** – Print `[SAFE]` and `[UNREACHABLE]` sites in addition to warnings/errors and summary counts.
-- **--abstract-domain &lt;domain&gt;** – Native: `Interval` (default), `Octagon`, `Eq`, `ExplicitValue`, or `both`. With **--symabs**: comma-separated SymAbsAI domains (e.g. `Interval`, `Zones`, `Interval, Zones`).
-- **--symabs** – Use SymbolicAbstraction backend (SMT solver). Omit for instruction-by-instruction transfer (no SMT).
-- **--represent-all** – Represent unnamed SSA instructions in `--symabs` mode (default `true` for `--check --symabs` to preserve precision/recall on stripped IR; pass `--represent-all=false` for named values only).
-- **--reachability** – Only report reachability (no abstract state).
-- **--log-level &lt;level&gt;** – Logging verbosity (`none|error|warning|info|progress|debug|trace`).
-- **--no-validate-subset** – Disable strict IR subset checks (may crash on unsupported IR).
-- **--list-functions** – List functions in the module.
-- **--list-blocks** – List basic blocks in the selected function.
-- **--verbose** – Print abstract state (with PrettyPrinter).
+---
+
+## CLI Options Reference
+
+### Targets & Inspection
+- `<bitcode.bc>` — Input LLVM bitcode file.
+- `--function=<name>` — Target function to analyze (default: `main`, or first defined function).
+- `--block=<label>` — Target basic block label or `[idx]`/`#idx` (default: analyze to function return).
+- `--interprocedural` — Enable interprocedural analysis from `--entry` (or `--function`).
+- `--entry=<name1,name2,...>` — Comma-separated entry functions (requires `--interprocedural`).
+- `--error-locations` — Check all error traps (`__VERIFIER_error`, `abort`, `__assert_fail`, `llvm.trap`, etc.) across the module (requires `--interprocedural`).
+- `--list-functions` — Print defined functions in the bitcode module and exit.
+- `--list-blocks` — Print basic blocks of the selected function and exit.
+- `--list-domains` — Print all supported Native and `--symabs` abstract domains and exit.
+
+### Mode & Abstract Domain Selection
+- `--symabs` — Enable SMT-backed `SymAbsAI` mode (omit for default Native statement-wise mode).
+- `--abstract-domain=<spec>` — Select domain(s):
+  - **Native mode (default `Interval`)**: `Interval`, `Zone`, `PackedZone`, `Octagon`, `PackedOctagon`, `Wrapped`, `SplitWrapped` (`SplitWrappedInterval`), `KnownBits` (`TNum`), `Congruence`, `Gauge`, `IntervalCongruence`, `WrappedCongruence`, `SplitWrappedCongruence`, `SplitWrappedKnownBits`, `GaugeCongruence`, `GaugeSplitWrapped`, `ZoneCongruence`, `ZoneSplitWrapped`, `PackedZoneSplitWrapped`, `ZoneSplitWrappedKnownBits`, `PackedZoneSplitWrappedKnownBits`, `OctagonCongruence`, `OctagonSplitWrapped`, `PackedOctagonSplitWrapped`, `OctagonSplitWrappedKnownBits`, `PackedOctagonSplitWrappedKnownBits`, `Sign`, `SignExplicitValue`, `TermSplitWrapped`, `PartitionedInterval`, `PartitionedSplitWrapped`, `MemoryPackedZone`, `MemoryPackedOctagon`, `Uninitialized`, `Lifetime`, `Eq`, `ExplicitValue`, or `both` (`Interval` + `Octagon`).
+  - **SymAbs mode (`--symabs`)**: Comma-separated `SymAbsAI` registrations (e.g., `Interval`, `Zones`, `"Interval, Zones"`, `NumRels`, `Congruence`, `Equality`, `BitMask/Single`, `RegionValues`, `MemRange`, `ValidRegion`, `ConstRegion`, `VarRegion`, `MemRegion`, `NoAlias`).
+- `--reachability` — Only check reachability (no invariant output).
+
+### Fixpoint Engine, Loops & Interprocedural Calls
+- `--engine=<regex|wto>` — Fixpoint engine: `regex` (`RegexDAG`, default) or `wto` (Bourdoncle WTO).
+- `--loop-widen-delay=<N>` — Loop iterations/unrollings before first widening (default: `2`).
+- `--no-narrowing` — Disable descending narrowing after widening.
+- `--narrowing-iterations=<N>` — Max narrowing steps per loop (default: `2`).
+- `--no-thresholds` — Disable static threshold widening extracted from IR comparisons/switches.
+- `--max-call-cache=<N>` — Bound functional summary cache entries per callee (default: unbounded).
+- `--interprocedural-recursive` — Compute precise summaries for recursive SCCs (default: off, CLAM-style conservative top).
+
+### IR Preprocessing & Memory / Alias Analysis
+- `--preprocess` / `--no-preprocess` — Run `VerificationPreprocess` passes before analysis (default: on).
+- `--devirt` — Devirtualize closed indirect calls during preprocessing (default: on).
+- `--peel-loops` — Peel first iteration of small loops during preprocessing (default: off).
+- `--lower-unsigned-icmp` — Lower unsigned range-check comparisons during preprocessing (default: off).
+- `--alias-analysis=<variant>` — Alias backend for region memory: `seadsa-ci` (default), `seadsa`, `sparrow`, `sparrow-1cfa`, `sparrow-2cfa`, `dyck`, `off`.
+
+### Property Checking & Warning Refinement
+- `--check=<spec>` — Comma-separated checks: `assert`, `divzero`, `shift`, `overflow`, `uoverflow`, `null`, `bof`, `uaf`, `double-free`, `uninitialized-read`, `alignment`, `ptrcompare`, `memsafety`, `memory-all`, `runtime`, `all`.
+- `--check-verbose` — Include `[SAFE]` and `[UNREACHABLE]` sites in output.
+- `--backward-refinement` — Enable forward-backward warning refinement over candidate warning sites.
+- `--backward-refinement-depth=<N>` — Predecessor CFG hops for backward refinement (default: `4`).
+- `--context-diagnosis` — Run demand-driven calling-context diagnosis on interprocedural warnings/errors.
+
+### SymAbsAI-Only Options (`--symabs`)
+- `--represent-all` — Track unnamed SSA values in addition to named symbols (enabled by default in `--check --symabs`).
+- `--widening-delay=<N>` — Delay in the SMT strongest-consequence loop before widening (default: `20` in CLI `--symabs`).
+- `--widening-frequency=<N>` — Widening cadence after delay (must be `>= 1`).
+- `--symabs-timeout=<ms>` — Per-query Z3 timeout in ms (default: `1000`, `0` = unlimited).
+- `--no-validate-subset` — Skip strict IR subset validation in `--symabs` mode.
+
+### Diagnostics
+- `--log-level=<level>` — `none|error|warning|info|progress|debug|trace`.
+- `--verbose` — Print detailed abstract states / HTML-capable `PrettyPrinter` output.

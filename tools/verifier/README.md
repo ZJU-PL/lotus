@@ -36,15 +36,16 @@ Several verifier families are optional:
 
 ### `lotus-verify-plasma`
 
-`lotus-verify-plasma` analyzes a selected function in LLVM bitcode and can run either the fast
-instruction-level transfer semantics or the SMT-backed SymbolicAbstraction
-backend.
+`lotus-verify-plasma` analyzes LLVM bitcode in two modes: fast native
+statement-wise abstract interpretation (no SMT) or SMT-backed `SymAbsAI`
+symbolic abstraction (`--symabs`).
 
 Implementation: `tools/verifier/plasma/lotus-verify-plasma.cpp`
 
 ```bash
-build/bin/lotus-verify-plasma input.bc --function main --abstract-domain Interval
-build/bin/lotus-verify-plasma input.bc --symabs --abstract-domain Octagon --reachability
+build/bin/lotus-verify-plasma input.bc --function main --abstract-domain Zone
+build/bin/lotus-verify-plasma input.bc --interprocedural --check memsafety
+build/bin/lotus-verify-plasma input.bc --symabs --abstract-domain "Interval, Zones" --reachability
 ```
 
 See `tools/verifier/plasma/README.md` for detailed options.
