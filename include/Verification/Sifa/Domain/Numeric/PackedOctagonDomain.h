@@ -19,6 +19,8 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Value.h"
 
@@ -34,6 +36,7 @@
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <memory>
@@ -55,15 +58,51 @@ namespace sifa {
 /// variables. Stored behind std::shared_ptr<const OctagonPack> inside
 /// VarPackMap for O(1) sharing and pointer-equality short-circuiting.
 struct OctagonPack {
-  std::unordered_map<const llvm::Value *, std::size_t> varToIndex;
-  std::vector<const llvm::Value *> indexToVar;
+  llvm::SmallDenseMap<const llvm::Value *, std::size_t, 8> varToIndex;
+  llvm::SmallVector<const llvm::Value *, 8> indexToVar;
   OctagonMatrix matrix;
   bool isClosed = false;
-  mutable std::optional<OctagonMatrix> closureCache;
+  mutable std::shared_ptr<const OctagonMatrix> closureCache;
+  mutable std::atomic<int8_t> negLoopCache_{-1}; // -1=unknown, 0=false, 1=true
 
   OctagonPack() = default;
   explicit OctagonPack(std::size_t nVars)
       : indexToVar(nVars, nullptr), matrix(nVars) {}
+  OctagonPack(const OctagonPack &other)
+      : varToIndex(other.varToIndex), indexToVar(other.indexToVar),
+        matrix(other.matrix), isClosed(other.isClosed),
+        closureCache(other.closureCache),
+        negLoopCache_(other.negLoopCache_.load(std::memory_order_relaxed)) {}
+  OctagonPack(OctagonPack &&other) noexcept
+      : varToIndex(std::move(other.varToIndex)),
+        indexToVar(std::move(other.indexToVar)),
+        matrix(std::move(other.matrix)), isClosed(other.isClosed),
+        closureCache(std::move(other.closureCache)),
+        negLoopCache_(other.negLoopCache_.load(std::memory_order_relaxed)) {}
+  OctagonPack &operator=(const OctagonPack &other) {
+    if (this != &other) {
+      varToIndex = other.varToIndex;
+      indexToVar = other.indexToVar;
+      matrix = other.matrix;
+      isClosed = other.isClosed;
+      closureCache = other.closureCache;
+      negLoopCache_.store(other.negLoopCache_.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+    }
+    return *this;
+  }
+  OctagonPack &operator=(OctagonPack &&other) noexcept {
+    if (this != &other) {
+      varToIndex = std::move(other.varToIndex);
+      indexToVar = std::move(other.indexToVar);
+      matrix = std::move(other.matrix);
+      isClosed = other.isClosed;
+      closureCache = std::move(other.closureCache);
+      negLoopCache_.store(other.negLoopCache_.load(std::memory_order_relaxed),
+                          std::memory_order_relaxed);
+    }
+    return *this;
+  }
 
   std::size_t numVars() const { return varToIndex.size(); }
   bool empty() const { return varToIndex.empty(); }
@@ -75,9 +114,14 @@ struct OctagonPack {
     return it->second;
   }
 
+  void clearClosureCache() {
+    closureCache.reset();
+    negLoopCache_.store(-1, std::memory_order_relaxed);
+  }
+
   void invalidateClosureCache() {
     isClosed = false;
-    closureCache = std::nullopt;
+    clearClosureCache();
   }
 
   const OctagonMatrix &closedMatrix() const;
@@ -90,8 +134,9 @@ struct OctagonPack {
                                         const llvm::Value *v2) const;
 
   /// Combine two variable-disjoint packs into a single block-diagonal pack
-  /// without forcing closure (preserves unclosed LHS for widening termination).
-  static OctagonPack mergeDisjoint(const OctagonPack &a, const OctagonPack &b);
+  /// (optionally preserving closure when both inputs are closed).
+  static OctagonPack mergeDisjoint(const OctagonPack &a, const OctagonPack &b,
+                                   bool preserveClosureIfBothClosed = false);
   static OctagonPack join(const OctagonPack &a, const OctagonPack &b);
   static OctagonPack widen(const OctagonPack &prev, const OctagonPack &next);
   static OctagonPack
@@ -346,6 +391,10 @@ public:
 
   static Interval queryInterval(const PackedOctagonState &state,
                                 const llvm::Value *v);
+  /// Fast interval query when caller has already verified `!state.isBottom()
+  /// && !state.hasAnyNegativeSelfLoop()` (avoids O(P) global pack scans).
+  static Interval queryIntervalUnchecked(const PackedOctagonState &state,
+                                         const llvm::Value *v);
   static PointerAbstractValue
   queryPointer(const PackedOctagonState &state, const llvm::Value *v,
                const HeapRegionOracle *oracle = nullptr);

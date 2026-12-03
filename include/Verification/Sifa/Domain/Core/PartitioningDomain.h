@@ -135,7 +135,7 @@ struct PartitionKey {
   std::optional<int64_t> get(const llvm::Value *v) const {
     if (!v)
       return std::nullopt;
-    auto it = std::lower_bound(
+    const auto *it = std::lower_bound(
         bindings.begin(), bindings.end(), v,
         [](const Entry &e, const llvm::Value *k) { return e.first < k; });
     if (it != bindings.end() && it->first == v)
@@ -150,7 +150,7 @@ struct PartitionKey {
     if (!v || maxVars == 0)
       return *this;
     PartitionKey out = *this;
-    auto it = std::lower_bound(
+    auto *it = std::lower_bound(
         out.bindings.begin(), out.bindings.end(), v,
         [](const Entry &e, const llvm::Value *k) { return e.first < k; });
     if (it != out.bindings.end() && it->first == v) {
@@ -171,7 +171,7 @@ struct PartitionKey {
   PartitionKey withoutVar(const llvm::Value *v) const {
     if (!v || bindings.empty())
       return *this;
-    auto it = std::lower_bound(
+    const auto *it = std::lower_bound(
         bindings.begin(), bindings.end(), v,
         [](const Entry &e, const llvm::Value *k) { return e.first < k; });
     if (it == bindings.end() || it->first != v)

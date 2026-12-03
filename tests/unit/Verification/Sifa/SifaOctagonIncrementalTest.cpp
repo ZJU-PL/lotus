@@ -673,4 +673,120 @@ TEST(SifaOctagonIncremental, MemoryProjectionRefinesRelationalCellsAndScalars) {
   EXPECT_TRUE(domain.isBottom(state));
 }
 
+TEST(SifaOctagonIncremental, FusedJoinMatchesReferenceMaxStrongClosure) {
+  std::mt19937_64 rng(0x51fa4017ULL);
+  for (unsigned trial = 0; trial < 150; ++trial) {
+    const std::size_t n1 = 2 + (rng() % 7);
+    const std::size_t n2 = 2 + (rng() % 7);
+    auto makeConsistent = [&](std::size_t nVars) {
+      std::vector<int64_t> witness(nVars);
+      for (auto &w : witness)
+        w = static_cast<int64_t>(rng() % 41) - 20;
+      auto term = [&](std::size_t node) {
+        return (node & 1) ? -witness[node / 2] : witness[node / 2];
+      };
+      OctagonMatrix m(nVars);
+      m.initializeEmptyClosed();
+      const unsigned steps = 3 + (rng() % 18);
+      for (unsigned s = 0; s < steps; ++s) {
+        const std::size_t i = rng() % m.dim();
+        const std::size_t j = (s % 3 == 0) ? (i ^ 1) : (rng() % m.dim());
+        const int64_t c = term(j) - term(i) + static_cast<int64_t>(rng() % 9);
+        const auto up = m.tightenAndClose(i, j, c);
+        EXPECT_NE(up, Update::Bottom);
+      }
+      EXPECT_FALSE(m.hasNegativeSelfLoop());
+      return m;
+    };
+
+    OctagonMatrix c1 = makeConsistent(n1);
+    OctagonMatrix c2 = makeConsistent(n2);
+    const std::size_t sharedCount = 1 + (rng() % std::min(n1, n2));
+    std::vector<std::pair<std::size_t, std::size_t>> sharedPairs;
+    for (std::size_t u = 0; u < sharedCount; ++u)
+      sharedPairs.emplace_back((u * 3 + trial) % n1, (u * 5 + 1) % n2);
+    // Deduplicate indices so each matrix variable maps at most once.
+    std::vector<bool> used1(n1, false), used2(n2, false);
+    std::vector<std::pair<std::size_t, std::size_t>> uniqueShared;
+    for (const auto &p : sharedPairs) {
+      if (!used1[p.first] && !used2[p.second]) {
+        used1[p.first] = true;
+        used2[p.second] = true;
+        uniqueShared.push_back(p);
+      }
+    }
+    ASSERT_FALSE(uniqueShared.empty());
+
+    std::vector<std::size_t> keptPositions;
+    OctagonMatrix fast =
+        OctagonMatrix::fusedJoin(c1, c2, uniqueShared, keptPositions);
+    EXPECT_TRUE(fast.isSparseClosed());
+    EXPECT_FALSE(fast.hasNegativeSelfLoop());
+
+    // Reference: rearrange both onto keptPositions, materialize, max, close.
+    const std::size_t k = keptPositions.size();
+    std::vector<std::size_t> copy1(2 * k), copy2(2 * k);
+    for (std::size_t a = 0; a < k; ++a) {
+      const auto &sp = uniqueShared[keptPositions[a]];
+      copy1[2 * a] = 2 * sp.first;
+      copy1[2 * a + 1] = 2 * sp.first + 1;
+      copy2[2 * a] = 2 * sp.second;
+      copy2[2 * a + 1] = 2 * sp.second + 1;
+    }
+    OctagonMatrix r1 = c1.rearrange(copy1);
+    OctagonMatrix r2 = c2.rearrange(copy2);
+    OctagonMatrix ref = r1.max(r2);
+    ref.strongClosureInPlace();
+    expectSameClosure(fast, ref);
+  }
+}
+
+TEST(SifaOctagonIncremental, MergeDisjointPreservesClosureAndNegLoopScanMatches) {
+  std::mt19937_64 rng(0x51fad150ULL);
+  for (unsigned trial = 0; trial < 100; ++trial) {
+    const std::size_t na = 1 + (rng() % 5);
+    const std::size_t nb = 1 + (rng() % 5);
+    auto makeMat = [&](std::size_t nVars) {
+      OctagonMatrix m(nVars);
+      m.initializeEmptyClosed();
+      std::vector<int64_t> w(nVars);
+      for (auto &x : w)
+        x = static_cast<int64_t>(rng() % 31) - 15;
+      auto term = [&](std::size_t node) {
+        return (node & 1) ? -w[node / 2] : w[node / 2];
+      };
+      for (unsigned s = 0; s < 10; ++s) {
+        const std::size_t i = rng() % m.dim();
+        const std::size_t j = rng() % m.dim();
+        m.tightenAndClose(i, j, term(j) - term(i) + 3);
+      }
+      return m;
+    };
+    OctagonMatrix a = makeMat(na);
+    OctagonMatrix b = makeMat(nb);
+    std::vector<std::pair<std::size_t, std::size_t>> mapA, mapB;
+    for (std::size_t i = 0; i < na; ++i)
+      mapA.emplace_back(i, i);
+    for (std::size_t j = 0; j < nb; ++j)
+      mapB.emplace_back(j, na + j);
+
+    OctagonMatrix fast =
+        OctagonMatrix::mergeDisjoint(a, mapA, b, mapB, na + nb, true);
+    OctagonMatrix ref =
+        OctagonMatrix::mergeDisjoint(a, mapA, b, mapB, na + nb, false);
+    ref.strongClosureInPlace();
+    EXPECT_TRUE(fast.isSparseClosed());
+    expectSameClosure(fast, ref);
+
+    // Check maybeNegSelfLoop_ / hasNegativeSelfLoop() parity with explicit scan.
+    EXPECT_FALSE(fast.hasNegativeSelfLoop());
+    if (fast.dim() >= 2) {
+      fast.set(0, 0, -2);
+      EXPECT_TRUE(fast.hasNegativeSelfLoop());
+      fast.relaxVarInPlace(0);
+      EXPECT_FALSE(fast.hasNegativeSelfLoop());
+    }
+  }
+}
+
 } // namespace

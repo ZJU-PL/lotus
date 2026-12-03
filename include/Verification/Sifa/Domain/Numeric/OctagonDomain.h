@@ -22,6 +22,7 @@
 #include "Verification/Sifa/HeapRegionOracle.h"
 #include "Verification/Sifa/RegionMemoryMap.h"
 
+#include <atomic>
 #include <map>
 #include <memory>
 #include <optional>
@@ -41,28 +42,94 @@ namespace sifa {
 /// Octagon state: varToIndex (Value* -> block index), matrix
 class OctagonState {
 public:
-  OctagonState() = default;
-  explicit OctagonState(bool isBottom) : isBottom_(isBottom) {}
+  friend class OctagonDomain;
+  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
+  using PointerRegionMap =
+      RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
+
+  struct Storage {
+    static std::uint64_t nextStorageId() noexcept {
+      static std::atomic<std::uint64_t> counter{1};
+      return counter.fetch_add(1, std::memory_order_relaxed);
+    }
+
+    std::uint64_t storageId = nextStorageId();
+    bool isBottom = false;
+    bool isMatrixClosed = false;
+    std::unordered_map<const llvm::Value *, std::size_t> varToIndex;
+    std::map<RegionKey, std::size_t> regionToIndex;
+    std::unordered_map<const llvm::Value *, std::size_t> ptrOffsetToIndex;
+    std::unordered_map<const llvm::Value *, std::size_t> allocSizeToIndex;
+    OctagonMatrix matrix;
+    std::unordered_map<const llvm::Value *, Interval> overflowIntervals;
+    std::unordered_map<const llvm::Value *, Interval> memory;
+    RegionMap regionMemory;
+    std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers;
+    PointerRegionMap pointerRegionMemory;
+    std::set<uint32_t> zeroInitRegions;
+    std::set<uint32_t> foldedRecentRegions;
+    mutable std::shared_ptr<const OctagonMatrix> closureCache;
+    mutable std::atomic<int8_t> negLoopCache{-1};
+
+    Storage() = default;
+    Storage(bool bottom, bool closed)
+        : isBottom(bottom), isMatrixClosed(closed) {
+      if (bottom)
+        negLoopCache.store(1, std::memory_order_relaxed);
+    }
+    Storage(const Storage &o)
+        : isBottom(o.isBottom), isMatrixClosed(o.isMatrixClosed),
+          varToIndex(o.varToIndex), regionToIndex(o.regionToIndex),
+          ptrOffsetToIndex(o.ptrOffsetToIndex),
+          allocSizeToIndex(o.allocSizeToIndex), matrix(o.matrix),
+          overflowIntervals(o.overflowIntervals), memory(o.memory),
+          regionMemory(o.regionMemory), pointers(o.pointers),
+          pointerRegionMemory(o.pointerRegionMemory),
+          zeroInitRegions(o.zeroInitRegions),
+          foldedRecentRegions(o.foldedRecentRegions),
+          closureCache(o.closureCache),
+          negLoopCache(o.negLoopCache.load(std::memory_order_relaxed)) {}
+  };
+
+  OctagonState() : storage_(sharedTopStorage()) {}
+  explicit OctagonState(bool isBottom)
+      : storage_(isBottom ? sharedBottomStorage() : sharedTopStorage()) {}
+
+  /// Construct directly from a populated COW storage block (for internal
+  /// transfer/join builders).
+  static OctagonState fromStorage(std::shared_ptr<Storage> s) {
+    if (!s || s->isBottom)
+      return OctagonState(true);
+    return OctagonState(std::shared_ptr<const Storage>(std::move(s)));
+  }
 
   /// Build state from explicit varToIndex and matrix (for block transfer).
   OctagonState(std::unordered_map<const llvm::Value *, std::size_t> varToIndex,
                OctagonMatrix matrix, bool isBottom = false,
-               bool isClosed = false)
-      : isBottom_(isBottom), isMatrixClosed_(isClosed),
-        varToIndex_(std::move(varToIndex)), matrix_(std::move(matrix)) {
-    if (isBottom_)
-      canonicalizeBottom();
+               bool isClosed = false) {
+    if (isBottom) {
+      storage_ = sharedBottomStorage();
+      return;
+    }
+    auto s = std::make_shared<Storage>(false, isClosed);
+    s->varToIndex = std::move(varToIndex);
+    s->matrix = std::move(matrix);
+    storage_ = std::move(s);
   }
 
   OctagonState(std::unordered_map<const llvm::Value *, std::size_t> varToIndex,
                std::map<RegionKey, std::size_t> regionToIndex,
                OctagonMatrix matrix, bool isBottom = false,
-               bool isClosed = false)
-      : isBottom_(isBottom), isMatrixClosed_(isClosed),
-        varToIndex_(std::move(varToIndex)),
-        regionToIndex_(std::move(regionToIndex)), matrix_(std::move(matrix)) {
-    if (isBottom_)
-      canonicalizeBottom();
+               bool isClosed = false) {
+    if (isBottom) {
+      storage_ = sharedBottomStorage();
+      return;
+    }
+    auto s = std::make_shared<Storage>(false, isClosed);
+    s->varToIndex = std::move(varToIndex);
+    s->regionToIndex = std::move(regionToIndex);
+    s->matrix = std::move(matrix);
+    storage_ = std::move(s);
   }
 
   OctagonState(
@@ -70,36 +137,42 @@ public:
       std::map<RegionKey, std::size_t> regionToIndex,
       std::unordered_map<const llvm::Value *, std::size_t> ptrOffsetToIndex,
       std::unordered_map<const llvm::Value *, std::size_t> allocSizeToIndex,
-      OctagonMatrix matrix, bool isBottom = false, bool isClosed = false)
-      : isBottom_(isBottom), isMatrixClosed_(isClosed),
-        varToIndex_(std::move(varToIndex)),
-        regionToIndex_(std::move(regionToIndex)),
-        ptrOffsetToIndex_(std::move(ptrOffsetToIndex)),
-        allocSizeToIndex_(std::move(allocSizeToIndex)),
-        matrix_(std::move(matrix)) {
-    if (isBottom_)
-      canonicalizeBottom();
+      OctagonMatrix matrix, bool isBottom = false, bool isClosed = false) {
+    if (isBottom) {
+      storage_ = sharedBottomStorage();
+      return;
+    }
+    auto s = std::make_shared<Storage>(false, isClosed);
+    s->varToIndex = std::move(varToIndex);
+    s->regionToIndex = std::move(regionToIndex);
+    s->ptrOffsetToIndex = std::move(ptrOffsetToIndex);
+    s->allocSizeToIndex = std::move(allocSizeToIndex);
+    s->matrix = std::move(matrix);
+    storage_ = std::move(s);
   }
 
-  bool isBottom() const { return isBottom_; }
+  bool isBottom() const { return storage_->isBottom; }
+  std::uint64_t storageId() const noexcept { return storage_->storageId; }
+  bool isMatrixClosed() const noexcept { return storage_->isMatrixClosed; }
   void setBottom(bool b) {
-    if (b)
-      canonicalizeBottom();
-    else
-      isBottom_ = false;
+    if (b) {
+      storage_ = sharedBottomStorage();
+    } else if (storage_->isBottom) {
+      storage_ = sharedTopStorage();
+    }
   }
 
   const std::unordered_map<const llvm::Value *, std::size_t> &
   varToIndex() const {
-    return varToIndex_;
+    return storage_->varToIndex;
   }
   const std::unordered_map<const llvm::Value *, Interval> &
   overflowIntervals() const {
-    return overflowIntervals_;
+    return storage_->overflowIntervals;
   }
   std::optional<Interval> getOverflowInterval(const llvm::Value *v) const {
-    auto it = overflowIntervals_.find(v);
-    if (it == overflowIntervals_.end())
+    auto it = storage_->overflowIntervals.find(v);
+    if (it == storage_->overflowIntervals.end())
       return std::nullopt;
     return it->second;
   }
@@ -110,78 +183,98 @@ public:
       canonicalizeBottom();
       return;
     }
-    if (iv.isTop())
-      overflowIntervals_.erase(v);
-    else
-      overflowIntervals_[v] = std::move(iv);
+    if (iv.isTop()) {
+      if (storage_->overflowIntervals.find(v) ==
+          storage_->overflowIntervals.end())
+        return;
+      ensureMutable().overflowIntervals.erase(v);
+    } else {
+      ensureMutable().overflowIntervals[v] = std::move(iv);
+    }
   }
   const std::map<RegionKey, std::size_t> &regionToIndex() const {
-    return regionToIndex_;
+    return storage_->regionToIndex;
   }
   const std::unordered_map<const llvm::Value *, std::size_t> &
   ptrOffsetToIndex() const {
-    return ptrOffsetToIndex_;
+    return storage_->ptrOffsetToIndex;
   }
   const std::unordered_map<const llvm::Value *, std::size_t> &
   allocSizeToIndex() const {
-    return allocSizeToIndex_;
+    return storage_->allocSizeToIndex;
   }
-  const OctagonMatrix &matrix() const { return matrix_; }
+  const OctagonMatrix &matrix() const { return storage_->matrix; }
 
   std::optional<Interval> getMemory(const llvm::Value *region) const {
-    auto it = memory_.find(region);
-    if (it == memory_.end())
+    auto it = storage_->memory.find(region);
+    if (it == storage_->memory.end())
       return std::nullopt;
     return it->second;
   }
   void setMemory(const llvm::Value *region, Interval i) {
-    if (i.isTop())
-      memory_.erase(region);
-    else
-      memory_[region] = std::move(i);
+    if (i.isTop()) {
+      if (storage_->memory.find(region) == storage_->memory.end())
+        return;
+      ensureMutable().memory.erase(region);
+    } else {
+      ensureMutable().memory[region] = std::move(i);
+    }
   }
   const std::unordered_map<const llvm::Value *, Interval> &memory() const {
-    return memory_;
+    return storage_->memory;
   }
 
-  using RegionMap = RegionMemoryMap<Interval, IntervalRegionOps>;
-  RegionMap &regionMemory() { return regionMemory_; }
-  const RegionMap &regionMemory() const { return regionMemory_; }
-  using PointerRegionMap =
-      RegionMemoryMap<PointerAbstractValue, PointerRegionOps>;
-  PointerRegionMap &pointerRegionMemory() { return pointerRegionMemory_; }
+  RegionMap &regionMemory() { return ensureMutable().regionMemory; }
+  const RegionMap &regionMemory() const { return storage_->regionMemory; }
+  PointerRegionMap &pointerRegionMemory() {
+    return ensureMutable().pointerRegionMemory;
+  }
   const PointerRegionMap &pointerRegionMemory() const {
-    return pointerRegionMemory_;
+    return storage_->pointerRegionMemory;
   }
   std::optional<PointerAbstractValue> getPointer(const llvm::Value *v) const {
-    auto it = pointers_.find(v);
-    if (it == pointers_.end())
+    auto it = storage_->pointers.find(v);
+    if (it == storage_->pointers.end())
       return std::nullopt;
     return it->second;
   }
   void setPointer(const llvm::Value *v, PointerAbstractValue p) {
-    if (p.isTop())
-      pointers_.erase(v);
-    else
-      pointers_[v] = std::move(p);
+    if (p.isTop()) {
+      if (storage_->pointers.find(v) == storage_->pointers.end())
+        return;
+      ensureMutable().pointers.erase(v);
+    } else {
+      ensureMutable().pointers[v] = std::move(p);
+    }
   }
   std::unordered_map<const llvm::Value *, PointerAbstractValue> &pointers() {
-    return pointers_;
+    return ensureMutable().pointers;
   }
   const std::unordered_map<const llvm::Value *, PointerAbstractValue> &
   pointers() const {
-    return pointers_;
+    return storage_->pointers;
   }
-  std::set<uint32_t> &zeroInitRegions() { return zeroInitRegions_; }
-  const std::set<uint32_t> &zeroInitRegions() const { return zeroInitRegions_; }
-  std::set<uint32_t> &foldedRecentRegions() { return foldedRecentRegions_; }
+  std::set<uint32_t> &zeroInitRegions() {
+    return ensureMutable().zeroInitRegions;
+  }
+  const std::set<uint32_t> &zeroInitRegions() const {
+    return storage_->zeroInitRegions;
+  }
+  std::set<uint32_t> &foldedRecentRegions() {
+    return ensureMutable().foldedRecentRegions;
+  }
   const std::set<uint32_t> &foldedRecentRegions() const {
-    return foldedRecentRegions_;
+    return storage_->foldedRecentRegions;
   }
   void clearRegionMemory() {
-    regionMemory_.clear();
-    pointerRegionMemory_.clear();
-    zeroInitRegions_.clear();
+    if (storage_->regionMemory.empty() &&
+        storage_->pointerRegionMemory.empty() &&
+        storage_->zeroInitRegions.empty())
+      return;
+    Storage &s = ensureMutable();
+    s.regionMemory.clear();
+    s.pointerRegionMemory.clear();
+    s.zeroInitRegions.clear();
   }
 
   OctagonState join(const OctagonState &other) const;
@@ -209,7 +302,9 @@ public:
 
   /// Connected relational variable packs (connected components of matrix_).
   std::vector<std::vector<const llvm::Value *>> connectedVariablePacks() const;
-  std::size_t packCount() const { return matrix_.connectedComponents().size(); }
+  std::size_t packCount() const {
+    return storage_->matrix.connectedComponents().size();
+  }
 
   /// Print the state summary to an output stream.
   void print(llvm::raw_ostream &out) const;
@@ -232,35 +327,44 @@ public:
 
   /// Invalidate the cached strong closure (call after mutating matrix_).
   void invalidateClosureCache() {
-    isMatrixClosed_ = false;
-    closureCache_ = std::nullopt;
+    Storage &s = ensureMutable();
+    s.isMatrixClosed = false;
+    s.closureCache.reset();
+    s.negLoopCache.store(-1, std::memory_order_relaxed);
   }
 
 private:
+  explicit OctagonState(std::shared_ptr<const Storage> storage)
+      : storage_(std::move(storage)) {}
+
+  static const std::shared_ptr<const Storage> &sharedTopStorage() {
+    static const std::shared_ptr<const Storage> kTop =
+        std::make_shared<const Storage>(false, true);
+    return kTop;
+  }
+  static const std::shared_ptr<const Storage> &sharedBottomStorage() {
+    static const std::shared_ptr<const Storage> kBottom =
+        std::make_shared<const Storage>(true, false);
+    return kBottom;
+  }
+
+  Storage &ensureMutable() {
+    if (storage_.use_count() != 1 || storage_ == sharedTopStorage() ||
+        storage_ == sharedBottomStorage()) {
+      storage_ = std::make_shared<Storage>(*storage_);
+    } else {
+      const_cast<Storage *>(storage_.get())->storageId =
+          Storage::nextStorageId();
+    }
+    return *const_cast<Storage *>(storage_.get());
+  }
+
   void canonicalizeBottom();
   static OctagonMatrix expandAndRearrange(const OctagonMatrix &m,
                                           const std::vector<std::size_t> &copy,
                                           std::size_t n);
 
-  bool isBottom_ = false;
-  bool isMatrixClosed_ = false;
-  std::unordered_map<const llvm::Value *, std::size_t> varToIndex_;
-  std::map<RegionKey, std::size_t> regionToIndex_;
-  std::unordered_map<const llvm::Value *, std::size_t> ptrOffsetToIndex_;
-  std::unordered_map<const llvm::Value *, std::size_t> allocSizeToIndex_;
-  OctagonMatrix matrix_;
-  /// Unary interval fallback for scalar variables beyond the relational budget.
-  /// Disjoint from varToIndex_; never loses unary precision on large functions.
-  std::unordered_map<const llvm::Value *, Interval> overflowIntervals_;
-  std::unordered_map<const llvm::Value *, Interval> memory_;
-  RegionMap regionMemory_;
-  std::unordered_map<const llvm::Value *, PointerAbstractValue> pointers_;
-  PointerRegionMap pointerRegionMemory_;
-  std::set<uint32_t> zeroInitRegions_;
-  std::set<uint32_t> foldedRecentRegions_;
-  /// Lazily computed strong closure cache. Mutable so hasNegativeSelfLoop() is
-  /// const.
-  mutable std::optional<OctagonMatrix> closureCache_;
+  std::shared_ptr<const Storage> storage_;
 };
 
 /// Octagon domain implementing AbstractDomain<Transition, OctagonState>.
@@ -395,6 +499,10 @@ public:
   /// Query the sound interval for \p v in \p state via octagon closure.
   static Interval queryInterval(const OctagonState &state,
                                 const llvm::Value *v);
+  /// Fast interval query when caller has already verified `!state.isBottom()
+  /// && !state.hasNegativeSelfLoop()`.
+  static Interval queryIntervalUnchecked(const OctagonState &state,
+                                         const llvm::Value *v);
 
   /// Query abstract pointer (bases, nullability, offset, allocBytes) for \p v.
   static PointerAbstractValue

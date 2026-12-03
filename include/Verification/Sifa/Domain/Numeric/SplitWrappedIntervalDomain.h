@@ -377,6 +377,7 @@ public:
       const auto &m = values_.read();
       if (m.find(v) == m.end())
         return;
+      reduced_product_detail::recordTouchedVar(v);
       if (m.size() == 1) {
         values_.clear();
         return;
@@ -387,12 +388,16 @@ public:
       auto it = m.find(v);
       if (it != m.end() && it->second == sw)
         return;
+      reduced_product_detail::recordTouchedVar(v);
       values_.write()[v] = std::move(sw);
     }
   }
 
   const ValueMap &values() const { return values_.read(); }
   ValueMap &values() { return values_.write(); }
+  std::uint64_t valuesVersion() const noexcept {
+    return isBottom_ ? 0 : values_.version();
+  }
   bool sameValuesBacking(const SplitWrappedIntervalState &o) const {
     return values_.sameBacking(o.values_);
   }
@@ -514,13 +519,17 @@ private:
     CowStorage() : ptr_(emptyShared()) {}
     CowStorage(const CowStorage &) = default;
     CowStorage &operator=(const CowStorage &) = default;
-    CowStorage(CowStorage &&other) noexcept : ptr_(std::move(other.ptr_)) {
+    CowStorage(CowStorage &&other) noexcept
+        : ptr_(std::move(other.ptr_)), version_(other.version_) {
       other.ptr_ = emptyShared();
+      other.version_ = 1;
     }
     CowStorage &operator=(CowStorage &&other) noexcept {
       if (this != &other) {
         ptr_ = std::move(other.ptr_);
+        version_ = other.version_;
         other.ptr_ = emptyShared();
+        other.version_ = 1;
       }
       return *this;
     }
@@ -528,9 +537,14 @@ private:
     const T &read() const { return *ptr_; }
     T &write() {
       ensureUnique();
+      version_ = reduced_product_detail::nextCowStateVersion();
       return *ptr_;
     }
-    void clear() { ptr_ = emptyShared(); }
+    void clear() {
+      ptr_ = emptyShared();
+      version_ = 1;
+    }
+    std::uint64_t version() const noexcept { return version_; }
     bool empty() const { return ptr_->empty(); }
     bool sameBacking(const CowStorage &other) const {
       return ptr_ == other.ptr_;
@@ -551,6 +565,7 @@ private:
     }
 
     std::shared_ptr<T> ptr_;
+    std::uint64_t version_ = 1;
   };
 
   bool isBottom_ = false;

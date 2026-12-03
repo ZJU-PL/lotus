@@ -10,7 +10,9 @@
 #pragma once
 
 #include <algorithm>
+#include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -24,6 +26,11 @@ namespace persistent_map_detail {
 template <typename T> struct IsStdOptional : std::false_type {};
 template <typename T>
 struct IsStdOptional<std::optional<T>> : std::true_type {};
+
+inline std::uint64_t allocateNodeId() noexcept {
+  static std::atomic<std::uint64_t> nextId{1};
+  return nextId.fetch_add(1, std::memory_order_relaxed);
+}
 } // namespace persistent_map_detail
 
 /// Immutable, persistent ordered map with structural sharing.
@@ -42,11 +49,13 @@ private:
     std::shared_ptr<const Node> right;
     std::size_t size;
     int height;
+    std::uint64_t id;
 
     Node(Key k, Value v, std::shared_ptr<const Node> l,
          std::shared_ptr<const Node> r, std::size_t sz, int h)
         : key(std::move(k)), value(std::move(v)), left(std::move(l)),
-          right(std::move(r)), size(sz), height(h) {}
+          right(std::move(r)), size(sz), height(h),
+          id(persistent_map_detail::allocateNodeId()) {}
   };
 
   using NodePtr = std::shared_ptr<const Node>;
@@ -75,6 +84,34 @@ public:
     return root_ == other.root_;
   }
 
+  /// Monotonically unique identifier of the current root (0 if empty).
+  /// Identical `rootId()` implies `sameRoot()` without ABA collision risk.
+  std::uint64_t rootId() const noexcept { return root_ ? root_->id : 0; }
+
+  /// Traverse ONLY keys whose entries differ between `*this` and `other`,
+  /// skipping any pointer-identical shared subtrees in O(1).
+  /// Calls `onOnlyA(k, valA)`, `onOnlyB(k, valB)`, `onBothDiff(k, valA, valB)`
+  /// when nodes at key `k` aren't identical (or `onBothSameOrDiff` via pointer).
+  template <typename FnOnlyA, typename FnOnlyB, typename FnBoth>
+  void forEachDiff(const PersistentMap &other, FnOnlyA &&onOnlyA,
+                   FnOnlyB &&onOnlyB, FnBoth &&onBoth) const {
+    if (root_ == other.root_)
+      return;
+    forEachDiffNodes(root_, other.root_, onOnlyA, onOnlyB, onBoth);
+  }
+
+  /// Early-exit traversal over keys in `*this` that are either missing in
+  /// `other` (`onOnlySelf(k, valSelf)`) or differ from `other` by subtree
+  /// identity (`onBoth(k, valSelf, valOther)`), skipping pointer-identical
+  /// shared subtrees in O(1).
+  template <typename FnOnlySelf, typename FnBoth>
+  bool forEachLeftDiffWhile(const PersistentMap &other,
+                            FnOnlySelf &&onOnlySelf, FnBoth &&onBoth) const {
+    if (root_ == other.root_ || !root_)
+      return true;
+    return forEachLeftDiffWhileNodes(root_, other.root_, onOnlySelf, onBoth);
+  }
+
   /// Look up \p k in O(log N); returns nullptr if absent.
   const Value *find(const Key &k) const { return findNode(root_, k); }
 
@@ -97,6 +134,11 @@ public:
   /// In-order traversal calling fn(const Key &, const Value &) for every entry.
   template <typename Fn> void forEach(Fn &&fn) const {
     forEachNode(root_, fn);
+  }
+
+  /// Early-exit in-order traversal; stops immediately when fn returns false.
+  template <typename Fn> bool forEachWhile(Fn &&fn) const {
+    return forEachWhileNode(root_, fn);
   }
 
   /// Structural equality with O(1) pointer-identity and size short-circuiting.
@@ -345,6 +387,20 @@ private:
     forEachNode(n->right, fn);
   }
 
+  template <typename Fn>
+  static bool forEachWhileNode(const NodePtr &n, Fn &fn) {
+    if (!n) {
+      return true;
+    }
+    if (!forEachWhileNode(n->left, fn)) {
+      return false;
+    }
+    if (!fn(n->key, n->value)) {
+      return false;
+    }
+    return forEachWhileNode(n->right, fn);
+  }
+
   template <typename ValLeq>
   bool leqNodes(const NodePtr &a, const NodePtr &b, ValLeq &valLeq) const {
     if (a == b || !b) {
@@ -449,6 +505,143 @@ private:
       return joinTwo(std::move(left), std::move(right));
     }
     return joinTree(std::move(left), b->key, b->value, std::move(right));
+  }
+
+  template <typename FnOnlyA, typename FnOnlyB, typename FnBoth>
+  void forEachDiffNodes(const NodePtr &a, const NodePtr &b, FnOnlyA &onOnlyA,
+                        FnOnlyB &onOnlyB, FnBoth &onBoth) const {
+    if (a == b)
+      return;
+    if (!a) {
+      forEachNode(b, onOnlyB);
+      return;
+    }
+    if (!b) {
+      forEachNode(a, onOnlyA);
+      return;
+    }
+    if (!comp_(a->key, b->key) && !comp_(b->key, a->key)) {
+      forEachDiffNodes(a->left, b->left, onOnlyA, onOnlyB, onBoth);
+      onBoth(a->key, a->value, b->value);
+      forEachDiffNodes(a->right, b->right, onOnlyA, onOnlyB, onBoth);
+      return;
+    }
+
+    // Zero-allocation two-cursor sorted diff for rotated/misaligned AVL
+    // subtrees; shares raw Node* skip whenever both cursors reach an
+    // identical Node*.
+    struct Cursor {
+      const Node *stack[128];
+      int top = 0;
+      void pushLeft(const Node *n) noexcept {
+        while (n) {
+          stack[top++] = n;
+          n = n->left.get();
+        }
+      }
+      const Node *peek() const noexcept { return top > 0 ? stack[top - 1] : nullptr; }
+      void advance() noexcept {
+        const Node *n = stack[--top];
+        pushLeft(n->right.get());
+      }
+    };
+    Cursor ca, cb;
+    ca.pushLeft(a.get());
+    cb.pushLeft(b.get());
+    while (ca.top > 0 && cb.top > 0) {
+      const Node *pa = ca.peek();
+      const Node *pb = cb.peek();
+      if (pa == pb) {
+        --ca.top;
+        --cb.top;
+        continue;
+      }
+      if (comp_(pa->key, pb->key)) {
+        onOnlyA(pa->key, pa->value);
+        ca.advance();
+      } else if (comp_(pb->key, pa->key)) {
+        onOnlyB(pb->key, pb->value);
+        cb.advance();
+      } else {
+        onBoth(pa->key, pa->value, pb->value);
+        ca.advance();
+        cb.advance();
+      }
+    }
+    while (ca.top > 0) {
+      const Node *pa = ca.peek();
+      onOnlyA(pa->key, pa->value);
+      ca.advance();
+    }
+    while (cb.top > 0) {
+      const Node *pb = cb.peek();
+      onOnlyB(pb->key, pb->value);
+      cb.advance();
+    }
+  }
+
+  template <typename FnOnlySelf, typename FnBoth>
+  bool forEachLeftDiffWhileNodes(const NodePtr &a, const NodePtr &b,
+                                 FnOnlySelf &onOnlySelf,
+                                 FnBoth &onBoth) const {
+    if (a == b || !a)
+      return true;
+    if (!b)
+      return forEachWhileNode(a, onOnlySelf);
+    if (!comp_(a->key, b->key) && !comp_(b->key, a->key)) {
+      return forEachLeftDiffWhileNodes(a->left, b->left, onOnlySelf, onBoth) &&
+             onBoth(a->key, a->value, b->value) &&
+             forEachLeftDiffWhileNodes(a->right, b->right, onOnlySelf, onBoth);
+    }
+
+    struct Cursor {
+      const Node *stack[128];
+      int top = 0;
+      void pushLeft(const Node *n) noexcept {
+        while (n) {
+          stack[top++] = n;
+          n = n->left.get();
+        }
+      }
+      const Node *peek() const noexcept {
+        return top > 0 ? stack[top - 1] : nullptr;
+      }
+      void advance() noexcept {
+        const Node *n = stack[--top];
+        pushLeft(n->right.get());
+      }
+    };
+    Cursor ca, cb;
+    ca.pushLeft(a.get());
+    cb.pushLeft(b.get());
+    while (ca.top > 0 && cb.top > 0) {
+      const Node *pa = ca.peek();
+      const Node *pb = cb.peek();
+      if (pa == pb) {
+        --ca.top;
+        --cb.top;
+        continue;
+      }
+      if (comp_(pa->key, pb->key)) {
+        if (!onOnlySelf(pa->key, pa->value))
+          return false;
+        ca.advance();
+      } else if (comp_(pb->key, pa->key)) {
+        cb.advance();
+      } else {
+        if (!onBoth(pa->key, pa->value, pb->value))
+          return false;
+        ca.advance();
+        cb.advance();
+      }
+    }
+    while (ca.top > 0) {
+      const Node *pa = ca.peek();
+      if (!onOnlySelf(pa->key, pa->value))
+        return false;
+      ca.advance();
+    }
+    return true;
   }
 
   NodePtr root_;

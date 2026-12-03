@@ -15,7 +15,6 @@
 #include "llvm/Support/Casting.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Sifa/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Sifa/Domain/Primitives/MachineInteger.h"
 #include "Verification/Sifa/Domain/Primitives/MemoryEffects.h"
@@ -194,6 +193,20 @@ void tightenMatrixVarInterval(OctagonMatrix &m, bool &isClosed, std::size_t idx,
   }
   if (iv.isTop())
     return;
+  std::optional<int64_t> upper;
+  std::optional<int64_t> lower;
+  if (iv.hi)
+    upper = outwardOctagonBound(2 * static_cast<__int128>(*iv.hi));
+  if (iv.lo)
+    lower = outwardOctagonBound(-2 * static_cast<__int128>(*iv.lo));
+  if (!upper && !lower)
+    return;
+  if (isClosed && m.isSparseClosed() && m.isImplicitUnaryStrengthened() &&
+      !m.hasBinaryConstraintOnVar(idx)) {
+    if (!m.setIsolatedUnaryClosed(idx, lower, upper))
+      isBottom = true;
+    return;
+  }
   auto applyEdge = [&](std::size_t r, std::size_t c, int64_t bound) {
     if (isBottom)
       return;
@@ -206,20 +219,16 @@ void tightenMatrixVarInterval(OctagonMatrix &m, bool &isClosed, std::size_t idx,
       m.setMin(c ^ 1, r ^ 1, bound);
     }
   };
-  if (iv.hi) {
-    if (auto upper = outwardOctagonBound(2 * static_cast<__int128>(*iv.hi)))
-      applyEdge(2 * idx + 1, 2 * idx, *upper);
-  }
-  if (iv.lo) {
-    if (auto lower = outwardOctagonBound(-2 * static_cast<__int128>(*iv.lo)))
-      applyEdge(2 * idx, 2 * idx + 1, *lower);
-  }
+  if (upper)
+    applyEdge(2 * idx + 1, 2 * idx, *upper);
+  if (lower)
+    applyEdge(2 * idx, 2 * idx + 1, *lower);
 }
 
 /// Split an OctagonPack into >=2-variable connected relational packs and
 /// demoted 1-variable unary intervals. Returns false iff bottom is detected.
 bool splitPackIntoComponents(
-    const OctagonPack &pack, bool checkNegativeLoops,
+    OctagonPack &&pack, bool checkNegativeLoops,
     std::vector<std::pair<std::vector<const llvm::Value *>,
                           PackedOctagonState::PackPtr>> &relPacksOut,
     std::vector<std::pair<const llvm::Value *, Interval>> &demotedUnaryOut) {
@@ -229,18 +238,69 @@ bool splitPackIntoComponents(
   if (total == 0)
     return true;
 
-  auto comps = pack.matrix.connectedComponents();
-  for (const auto &comp : comps) {
-    std::vector<std::size_t> liveIndices;
-    liveIndices.reserve(comp.size());
-    for (std::size_t idx : comp) {
-      if (idx < pack.indexToVar.size() && pack.indexToVar[idx] != nullptr &&
-          pack.matrix.hasAnyConstraintOnVar(idx)) {
-        liveIndices.push_back(idx);
-      }
+  llvm::SmallVector<std::size_t, 64> parent(total);
+  for (std::size_t v = 0; v < total; ++v)
+    parent[v] = v;
+  auto findRoot = [&](std::size_t x) {
+    while (parent[x] != x) {
+      parent[x] = parent[parent[x]];
+      x = parent[x];
     }
-    if (liveIndices.empty())
-      continue;
+    return x;
+  };
+  pack.matrix.forEachExplicitEntry(
+      [&](std::size_t r, std::size_t c, int64_t) {
+        const std::size_t u = r / 2;
+        const std::size_t v = c / 2;
+        if (u != v) {
+          std::size_t ru = findRoot(u);
+          std::size_t rv = findRoot(v);
+          if (ru != rv) {
+            if (ru < rv)
+              parent[rv] = ru;
+            else
+              parent[ru] = rv;
+          }
+        }
+      });
+
+  llvm::SmallVector<std::uint8_t, 64> isLive(total, 0);
+  llvm::SmallVector<std::size_t, 64> compHead(total, total);
+  llvm::SmallVector<std::size_t, 64> nextVar(total, total);
+  llvm::SmallVector<std::size_t, 64> liveRoots;
+  std::size_t liveCount = 0;
+  for (std::size_t idx = total; idx-- > 0;) {
+    if (idx < pack.indexToVar.size() && pack.indexToVar[idx] != nullptr &&
+        pack.matrix.hasAnyConstraintOnVar(idx)) {
+      isLive[idx] = 1;
+      ++liveCount;
+      const std::size_t r = findRoot(idx);
+      if (compHead[r] == total)
+        liveRoots.push_back(r);
+      nextVar[idx] = compHead[r];
+      compHead[r] = idx;
+    }
+  }
+  if (liveCount == 0)
+    return true;
+
+  // Zero-copy fast path: single connected pack with all indices live.
+  if (liveRoots.size() == 1 && liveCount == total && liveCount >= 2 &&
+      pack.indexToVar.size() == total) {
+    std::vector<const llvm::Value *> vars(pack.indexToVar.begin(),
+                                          pack.indexToVar.end());
+    relPacksOut.emplace_back(
+        std::move(vars), std::make_shared<const OctagonPack>(std::move(pack)));
+    return true;
+  }
+
+  // Deterministic ascending root order matching connectedComponents().
+  std::sort(liveRoots.begin(), liveRoots.end());
+  llvm::SmallVector<std::size_t, 32> liveIndices;
+  for (std::size_t r : liveRoots) {
+    liveIndices.clear();
+    for (std::size_t idx = compHead[r]; idx != total; idx = nextVar[idx])
+      liveIndices.push_back(idx);
     if (liveIndices.size() == 1) {
       const std::size_t idx = liveIndices[0];
       const llvm::Value *v = pack.indexToVar[idx];
@@ -266,7 +326,6 @@ bool splitPackIntoComponents(
     }
     sub.matrix = pack.matrix.rearrange(copy);
     sub.isClosed = pack.isClosed;
-    sub.matrix.shrinkToFit();
     relPacksOut.emplace_back(
         std::move(vars), std::make_shared<const OctagonPack>(std::move(sub)));
   }
@@ -381,18 +440,27 @@ const OctagonMatrix &OctagonPack::closedMatrix() const {
   if (isClosed)
     return matrix;
   if (!closureCache)
-    closureCache = matrix.strongClosure();
+    closureCache =
+        std::make_shared<const OctagonMatrix>(matrix.strongClosure());
   return *closureCache;
 }
 
 bool OctagonPack::hasNegativeSelfLoop() const {
-  if (matrix.dim() == 0)
-    return false;
-  if (isClosed)
-    return matrix.hasNegativeSelfLoop();
-  if (!closureCache && !matrix.hasAnyNegativeEntry())
-    return false;
-  return closedMatrix().hasNegativeSelfLoop();
+  const int8_t cached = negLoopCache_.load(std::memory_order_relaxed);
+  if (cached >= 0)
+    return cached != 0;
+  bool neg = false;
+  if (matrix.dim() == 0) {
+    neg = false;
+  } else if (isClosed) {
+    neg = matrix.hasNegativeSelfLoop();
+  } else if (!closureCache && !matrix.hasAnyNegativeEntry()) {
+    neg = false;
+  } else {
+    neg = closedMatrix().hasNegativeSelfLoop();
+  }
+  negLoopCache_.store(neg ? 1 : 0, std::memory_order_relaxed);
+  return neg;
 }
 
 bool OctagonPack::isTop() const {
@@ -431,19 +499,20 @@ OctagonPack::queryDiffBound(const llvm::Value *v1,
 }
 
 OctagonPack OctagonPack::mergeDisjoint(const OctagonPack &a,
-                                       const OctagonPack &b) {
+                                       const OctagonPack &b,
+                                       bool preserveClosureIfBothClosed) {
   if (a.empty())
     return b;
   if (b.empty())
     return a;
-  std::vector<const llvm::Value *> mergedVars;
+  llvm::SmallVector<const llvm::Value *, 8> mergedVars;
   mergedVars.reserve(a.varToIndex.size() + b.varToIndex.size());
   std::vector<std::pair<std::size_t, std::size_t>> mapA;
   std::vector<std::pair<std::size_t, std::size_t>> mapB;
   mapA.reserve(a.varToIndex.size());
   mapB.reserve(b.varToIndex.size());
 
-  std::unordered_map<const llvm::Value *, std::size_t> outMap;
+  llvm::SmallDenseMap<const llvm::Value *, std::size_t, 8> outMap;
   outMap.reserve(a.varToIndex.size() + b.varToIndex.size());
 
   for (std::size_t i = 0; i < a.indexToVar.size(); ++i) {
@@ -468,32 +537,15 @@ OctagonPack OctagonPack::mergeDisjoint(const OctagonPack &a,
     }
   }
 
-  OctagonPack out(mergedVars.size());
+  OctagonPack out;
   out.varToIndex = std::move(outMap);
   out.indexToVar = std::move(mergedVars);
-
-  auto copyBlock = [&](const OctagonMatrix &src,
-                       const std::vector<std::pair<std::size_t, std::size_t>>
-                           &mapping) {
-    constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
-    std::vector<std::size_t> oldToNew(src.dim(), kNone);
-    for (const auto &p : mapping) {
-      if (2 * p.first + 1 < src.dim()) {
-        oldToNew[2 * p.first] = 2 * p.second;
-        oldToNew[2 * p.first + 1] = 2 * p.second + 1;
-      }
-    }
-    src.forEachExplicitEntry([&](std::size_t r, std::size_t c, int64_t val) {
-      const std::size_t nr = oldToNew[r];
-      const std::size_t nc = oldToNew[c];
-      if (nr != kNone && nc != kNone)
-        out.matrix.setMin(nr, nc, val);
-    });
-  };
-  copyBlock(a.matrix, mapA);
-  copyBlock(b.matrix, mapB);
-  // Keep unclosed so widening LHS never closes prematurely.
-  out.isClosed = false;
+  const bool canPreserve = preserveClosureIfBothClosed && a.isClosed && b.isClosed;
+  out.matrix = OctagonMatrix::mergeDisjoint(a.matrix, mapA, b.matrix, mapB,
+                                            out.indexToVar.size(), canPreserve);
+  out.isClosed = canPreserve && out.matrix.isSparseClosed();
+  if (out.isClosed)
+    out.negLoopCache_.store(0, std::memory_order_relaxed);
   return out;
 }
 
@@ -572,7 +624,11 @@ OctagonPack OctagonPack::join(const OctagonPack &a, const OctagonPack &b) {
   std::vector<std::size_t> kept;
   OctagonMatrix mat = OctagonMatrix::fusedJoin(
       a.closedMatrix(), b.closedMatrix(), sharedPairs, kept);
-  return buildPackFromPairs(sharedVars, kept, std::move(mat), false);
+  const bool closed = mat.isSparseClosed();
+  OctagonPack out = buildPackFromPairs(sharedVars, kept, std::move(mat), closed);
+  if (closed)
+    out.negLoopCache_.store(0, std::memory_order_relaxed);
+  return out;
 }
 
 OctagonPack OctagonPack::widen(const OctagonPack &prev,
@@ -657,32 +713,26 @@ bool OctagonPack::isContainedIn(const OctagonPack &other) const {
     return false;
   const OctagonMatrix &aClosed = closedMatrix();
   const OctagonMatrix &bClosed = other.closedMatrix();
-  bool contained = true;
-  bClosed.forEachExplicitEntry([&](std::size_t rB, std::size_t cB, int64_t cb) {
-    if (!contained)
-      return;
-    if (rB == cB && cb >= 0)
-      return;
-    const std::size_t v1 = rB / 2;
-    const std::size_t v2 = cB / 2;
-    if (v1 >= other.indexToVar.size() || v2 >= other.indexToVar.size())
-      return;
-    const llvm::Value *val1 = other.indexToVar[v1];
-    const llvm::Value *val2 = other.indexToVar[v2];
-    if (!val1 || !val2)
-      return;
-    auto it1 = varToIndex.find(val1);
-    auto it2 = varToIndex.find(val2);
-    if (it1 == varToIndex.end() || it2 == varToIndex.end()) {
-      contained = false;
-      return;
-    }
-    auto ca =
-        aClosed.get(2 * it1->second + (rB & 1), 2 * it2->second + (cB & 1));
-    if (!ca || *ca > cb)
-      contained = false;
-  });
-  return contained;
+  return bClosed.forEachExplicitEntryWhile(
+      [&](std::size_t rB, std::size_t cB, int64_t cb) {
+        if (rB == cB && cb >= 0)
+          return true;
+        const std::size_t v1 = rB / 2;
+        const std::size_t v2 = cB / 2;
+        if (v1 >= other.indexToVar.size() || v2 >= other.indexToVar.size())
+          return true;
+        const llvm::Value *val1 = other.indexToVar[v1];
+        const llvm::Value *val2 = other.indexToVar[v2];
+        if (!val1 || !val2)
+          return true;
+        auto it1 = varToIndex.find(val1);
+        auto it2 = varToIndex.find(val2);
+        if (it1 == varToIndex.end() || it2 == varToIndex.end())
+          return false;
+        auto ca =
+            aClosed.get(2 * it1->second + (rB & 1), 2 * it2->second + (cB & 1));
+        return ca && *ca <= cb;
+      });
 }
 
 bool OctagonPack::operator==(const OctagonPack &other) const {
@@ -714,12 +764,11 @@ void PackedOctagonState::canonicalizeBottom() {
 bool PackedOctagonState::hasAnyNegativeSelfLoop() const {
   if (isBottom_)
     return true;
-  bool neg = false;
-  packs_.forEachPack([&](PackId, const PackMap::PackEntry &entry) {
-    if (!neg && entry.domain && entry.domain->hasNegativeSelfLoop())
-      neg = true;
+  if (packs_.packsEmpty())
+    return false;
+  return !packs_.forEachPackWhile([](PackId, const PackMap::PackEntry &entry) {
+    return !(entry.domain && entry.domain->hasNegativeSelfLoop());
   });
-  return neg;
 }
 
 std::vector<std::vector<const llvm::Value *>>
@@ -840,7 +889,7 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
       }
     };
 
-    std::unordered_map<const llvm::Value *, std::size_t> varToDiffA;
+    llvm::SmallDenseMap<const llvm::Value *, std::size_t, 16> varToDiffA;
     for (std::size_t i = 0; i < nA; ++i) {
       if (auto vars = a.packs().packVars(diffA[i])) {
         for (const llvm::Value *v : *vars)
@@ -858,9 +907,9 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
     }
 
     struct Comp {
-      std::vector<std::size_t> ia, ib;
+      llvm::SmallVector<std::size_t, 4> ia, ib;
     };
-    std::unordered_map<std::size_t, Comp> comps;
+    llvm::SmallDenseMap<std::size_t, Comp, 8> comps;
     for (std::size_t i = 0; i < nA; ++i)
       comps[findRoot(i)].ia.push_back(i);
     for (std::size_t j = 0; j < nB; ++j)
@@ -881,23 +930,30 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
           continue;
         }
       }
-      OctagonPack mergedA = *a.packs().getPack(diffA[c.ia[0]]);
-      for (std::size_t k = 1; k < c.ia.size(); ++k)
-        mergedA = OctagonPack::mergeDisjoint(
-            mergedA, *a.packs().getPack(diffA[c.ia[k]]));
+      OctagonPack res;
+      if (c.ia.size() == 1 && c.ib.size() == 1) {
+        res = combinePack(*a.packs().getPack(diffA[c.ia[0]]),
+                          *b.packs().getPack(diffB[c.ib[0]]));
+      } else {
+        const bool preserve = (kind == UnionKind::Join);
+        OctagonPack mergedA = *a.packs().getPack(diffA[c.ia[0]]);
+        for (std::size_t k = 1; k < c.ia.size(); ++k)
+          mergedA = OctagonPack::mergeDisjoint(
+              mergedA, *a.packs().getPack(diffA[c.ia[k]]), preserve);
 
-      OctagonPack mergedB = *b.packs().getPack(diffB[c.ib[0]]);
-      for (std::size_t k = 1; k < c.ib.size(); ++k)
-        mergedB = OctagonPack::mergeDisjoint(
-            mergedB, *b.packs().getPack(diffB[c.ib[k]]));
+        OctagonPack mergedB = *b.packs().getPack(diffB[c.ib[0]]);
+        for (std::size_t k = 1; k < c.ib.size(); ++k)
+          mergedB = OctagonPack::mergeDisjoint(
+              mergedB, *b.packs().getPack(diffB[c.ib[k]]), preserve);
 
-      OctagonPack res = combinePack(mergedA, mergedB);
+        res = combinePack(mergedA, mergedB);
+      }
       std::vector<std::pair<std::vector<const llvm::Value *>,
                             PackedOctagonState::PackPtr>>
           relPacks;
       std::vector<std::pair<const llvm::Value *, Interval>> demoted;
-      splitPackIntoComponents(res, /*checkNegativeLoops=*/false, relPacks,
-                              demoted);
+      splitPackIntoComponents(std::move(res), /*checkNegativeLoops=*/false,
+                              relPacks, demoted);
       for (auto &rp : relPacks)
         out.packs().createPack(std::move(rp.first), std::move(rp.second));
       for (auto &du : demoted)
@@ -1142,7 +1198,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
       }
     };
 
-    std::unordered_map<const llvm::Value *, std::size_t> varToDiffA;
+    llvm::SmallDenseMap<const llvm::Value *, std::size_t, 16> varToDiffA;
     for (std::size_t i = 0; i < nA; ++i) {
       if (auto vars = a.packs().packVars(diffA[i])) {
         for (const llvm::Value *v : *vars)
@@ -1160,9 +1216,9 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
     }
 
     struct Comp {
-      std::vector<std::size_t> ia, ib;
+      llvm::SmallVector<std::size_t, 4> ia, ib;
     };
-    std::unordered_map<std::size_t, Comp> comps;
+    llvm::SmallDenseMap<std::size_t, Comp, 8> comps;
     for (std::size_t i = 0; i < nA; ++i)
       comps[findRoot(i)].ia.push_back(i);
     for (std::size_t j = 0; j < nB; ++j)
@@ -1193,7 +1249,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
                                 PackedOctagonState::PackPtr>>
               relPacks;
           std::vector<std::pair<const llvm::Value *, Interval>> demoted;
-          if (!splitPackIntoComponents(copy, true, relPacks, demoted))
+          if (!splitPackIntoComponents(std::move(copy), true, relPacks, demoted))
             return PackedOctagonState(true);
           for (auto &rp : relPacks)
             out.packs().createPack(std::move(rp.first), std::move(rp.second));
@@ -1225,7 +1281,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
                                 PackedOctagonState::PackPtr>>
               relPacks;
           std::vector<std::pair<const llvm::Value *, Interval>> demoted;
-          if (!splitPackIntoComponents(copy, true, relPacks, demoted))
+          if (!splitPackIntoComponents(std::move(copy), true, relPacks, demoted))
             return PackedOctagonState(true);
           for (auto &rp : relPacks)
             out.packs().createPack(std::move(rp.first), std::move(rp.second));
@@ -1246,17 +1302,23 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
         }
       }
 
-      OctagonPack mergedA = *a.packs().getPack(diffA[c.ia[0]]);
-      for (std::size_t k = 1; k < c.ia.size(); ++k)
-        mergedA = OctagonPack::mergeDisjoint(
-            mergedA, *a.packs().getPack(diffA[c.ia[k]]));
+      OctagonPack res;
+      if (c.ia.size() == 1 && c.ib.size() == 1) {
+        res = combinePack(*a.packs().getPack(diffA[c.ia[0]]),
+                          *b.packs().getPack(diffB[c.ib[0]]));
+      } else {
+        OctagonPack mergedA = *a.packs().getPack(diffA[c.ia[0]]);
+        for (std::size_t k = 1; k < c.ia.size(); ++k)
+          mergedA = OctagonPack::mergeDisjoint(
+              mergedA, *a.packs().getPack(diffA[c.ia[k]]), true);
 
-      OctagonPack mergedB = *b.packs().getPack(diffB[c.ib[0]]);
-      for (std::size_t k = 1; k < c.ib.size(); ++k)
-        mergedB = OctagonPack::mergeDisjoint(
-            mergedB, *b.packs().getPack(diffB[c.ib[k]]));
+        OctagonPack mergedB = *b.packs().getPack(diffB[c.ib[0]]);
+        for (std::size_t k = 1; k < c.ib.size(); ++k)
+          mergedB = OctagonPack::mergeDisjoint(
+              mergedB, *b.packs().getPack(diffB[c.ib[k]]), true);
 
-      OctagonPack res = combinePack(mergedA, mergedB);
+        res = combinePack(mergedA, mergedB);
+      }
       if (res.hasNegativeSelfLoop())
         return PackedOctagonState(true);
       if (!tightenPackWithUnary(res, a.packs().unaryMap(), /*fromA=*/true))
@@ -1268,7 +1330,7 @@ packedMeetOp(const PackedOctagonState &a, const PackedOctagonState &b,
                             PackedOctagonState::PackPtr>>
           relPacks;
       std::vector<std::pair<const llvm::Value *, Interval>> demoted;
-      if (!splitPackIntoComponents(res, true, relPacks, demoted))
+      if (!splitPackIntoComponents(std::move(res), true, relPacks, demoted))
         return PackedOctagonState(true);
       for (auto &rp : relPacks)
         out.packs().createPack(std::move(rp.first), std::move(rp.second));
@@ -1445,82 +1507,80 @@ bool PackedOctagonState::isContainedIn(const PackedOctagonState &b) const {
     return std::nullopt;
   };
 
-  // 1) Check every pack in `b` with O(1) pointer-equality short-circuiting.
-  bool contained = true;
+  // 1) Check every non-identical pack in `b` with O(1) subtree short-circuit.
   if (!packs_.samePacksRoot(b.packs_)) {
-    b.packs_.forEachPack([&](PackId idB, const PackMap::PackEntry &pb) {
-      if (!contained || !pb.domain)
-        return;
-      if (const auto *paSameId = packs_.getPackEntry(idB)) {
-        if (paSameId->sameIdentity(pb))
-          return; // O(1) pointer-equality short-circuit
-      }
+    auto checkPack = [&](const PackMap::PackEntry &pb) -> bool {
+      if (!pb.domain)
+        return true;
       const OctagonMatrix &bClosed = pb.domain->closedMatrix();
-      bClosed.forEachExplicitEntry(
+      return bClosed.forEachExplicitEntryWhile(
           [&](std::size_t rB, std::size_t cB, int64_t cb) {
-            if (!contained)
-              return;
             if (rB == cB && cb >= 0)
-              return;
+              return true;
             const std::size_t v1Idx = rB / 2;
             const std::size_t v2Idx = cB / 2;
             if (v1Idx >= pb.domain->indexToVar.size() ||
                 v2Idx >= pb.domain->indexToVar.size())
-              return;
+              return true;
             const llvm::Value *val1 = pb.domain->indexToVar[v1Idx];
             const llvm::Value *val2 = pb.domain->indexToVar[v2Idx];
             if (!val1 || !val2)
-              return;
+              return true;
 
             auto id1 = packs_.findPackId(val1);
             auto id2 = (val1 == val2) ? id1 : packs_.findPackId(val2);
             if (id1 && id2 && *id1 == *id2) {
               auto pA = packs_.getPack(*id1);
               if (pA.get() == pb.domain.get())
-                return;
+                return true;
               auto i1 = pA->findIndex(val1);
               auto i2 = pA->findIndex(val2);
               if (i1 && i2) {
                 auto ca = pA->closedMatrix().get(2 * (*i1) + (rB & 1),
                                                  2 * (*i2) + (cB & 1));
-                if (!ca || *ca > cb)
-                  contained = false;
-                return;
+                return ca && *ca <= cb;
               }
             }
             // Cross-pack or pack-vs-unary check.
             if (val1 == val2 && rB != cB) {
               auto ua = aUnaryBound(val1, static_cast<int>(rB & 1));
-              if (!ua || *ua > static_cast<__int128>(cb))
-                contained = false;
-              return;
+              return ua && *ua <= static_cast<__int128>(cb);
             }
             if (val1 != val2) {
               auto u1 = aUnaryBound(val1, static_cast<int>(rB & 1));
               auto u2 = aUnaryBound(val2, static_cast<int>((cB ^ 1) & 1));
-              if (!u1 || !u2 ||
-                  floorHalf128(*u1) + floorHalf128(*u2) >
-                      static_cast<__int128>(cb))
-                contained = false;
-              return;
+              return u1 && u2 &&
+                     floorHalf128(*u1) + floorHalf128(*u2) <=
+                         static_cast<__int128>(cb);
             }
-            contained = false;
+            return false;
           });
-    });
+    };
+    bool packsContained = b.packs_.packTable().forEachLeftDiffWhile(
+        packs_.packTable(),
+        [&](PackId, const PackMap::PackEntry &pb) { return checkPack(pb); },
+        [&](PackId, const PackMap::PackEntry &pb,
+            const PackMap::PackEntry &pa) {
+          if (pa.sameIdentity(pb))
+            return true;
+          return checkPack(pb);
+        });
+    if (!packsContained)
+      return false;
   }
-  if (!contained)
-    return false;
 
-  // 2) Check every unary interval in `b`.
+  // 2) Check every non-identical unary interval in `b` with O(1) subtree skip.
   if (!packs_.unaryMap().sameRoot(b.packs_.unaryMap())) {
-    b.packs_.forEachUnary([&](const llvm::Value *v, const Interval &ivB) {
-      if (!contained)
-        return;
-      const Interval ivA = queryStateVarInterval(*this, v);
-      if (!IntervalDomain::intervalLeq(ivA, ivB))
-        contained = false;
-    });
-    if (!contained)
+    bool unaryContained = b.packs_.unaryMap().forEachLeftDiffWhile(
+        packs_.unaryMap(),
+        [&](const llvm::Value *v, const Interval &ivB) {
+          const Interval ivA = queryStateVarInterval(*this, v);
+          return IntervalDomain::intervalLeq(ivA, ivB);
+        },
+        [&](const llvm::Value *, const Interval &ivB, const Interval &ivA) {
+          return IntervalDomain::intervalLeq(ivA, ivB);
+        });
+    if (!unaryContained)
       return false;
   }
 
@@ -1651,9 +1711,13 @@ struct WorkingPackedOctagon {
       p->isClosed = true;
       return;
     }
-    p->matrix.strongClosureInPlace();
+    if (p->closureCache) {
+      p->matrix = *p->closureCache;
+    } else {
+      p->matrix.strongClosureInPlace();
+    }
     p->isClosed = true;
-    p->closureCache = std::nullopt;
+    p->clearClosureCache();
     if (p->matrix.hasNegativeSelfLoop())
       isBottom = true;
   }
@@ -1762,13 +1826,13 @@ struct WorkingPackedOctagon {
       return;
     if (p->isClosed) {
       p->matrix.tightenAndClose(row, col, bound);
-      p->closureCache = std::nullopt;
+      p->clearClosureCache();
       if (p->matrix.hasNegativeSelfLoop())
         isBottom = true;
     } else {
       p->matrix.setMin(row, col, bound);
       p->matrix.setMin(col ^ 1, row ^ 1, bound);
-      p->closureCache = std::nullopt;
+      p->clearClosureCache();
     }
   }
 
@@ -1781,10 +1845,15 @@ struct WorkingPackedOctagon {
     if (const Interval *u = packMap.findUnary(v))
       prevUnary = *u;
     const std::size_t idx = p->matrix.numVars();
-    p->matrix.appendVarInPlace();
+    if (p->isClosed && p->matrix.isSparseClosed()) {
+      p->matrix.appendVarPreservingClosureInPlace();
+    } else {
+      p->matrix.appendVarInPlace();
+      p->isClosed = false;
+    }
     p->varToIndex[v] = idx;
     p->indexToVar.push_back(v);
-    p->closureCache = std::nullopt;
+    p->clearClosureCache();
     packMap.addVarToPack(v, id, placeholderPackPtr());
     if (!prevUnary.isTop())
       tightenMatrixVarInterval(p->matrix, p->isClosed, idx, prevUnary, isBottom);
@@ -1800,7 +1869,7 @@ struct WorkingPackedOctagon {
       return idB;
     if (!pB)
       return idA;
-    OctagonPack merged = OctagonPack::mergeDisjoint(*pA, *pB);
+    OctagonPack merged = OctagonPack::mergeDisjoint(*pA, *pB, true);
     PackId keepId = packMap.mergePacks(
         idA, idB, [](const OctagonPack &, const OctagonPack &) {
           return placeholderPackPtr();
@@ -1838,7 +1907,7 @@ struct WorkingPackedOctagon {
     if (idU && idV) {
       if (*idU == *idV) {
         const OctagonPack *p = getConstPack(*idU);
-        return PackPair{*idU, p->varToIndex.at(u), p->varToIndex.at(v)};
+        return PackPair{*idU, p->varToIndex.lookup(u), p->varToIndex.lookup(v)};
       }
       const std::size_t szU = getConstPack(*idU)->varToIndex.size();
       const std::size_t szV = getConstPack(*idV)->varToIndex.size();
@@ -1846,20 +1915,20 @@ struct WorkingPackedOctagon {
         return std::nullopt;
       PackId merged = mergeWorkingPacks(*idU, *idV);
       const OctagonPack *p = getConstPack(merged);
-      return PackPair{merged, p->varToIndex.at(u), p->varToIndex.at(v)};
+      return PackPair{merged, p->varToIndex.lookup(u), p->varToIndex.lookup(v)};
     }
     if (idU && !idV) {
       if (getConstPack(*idU)->varToIndex.size() + 1 > maxPackSize)
         return std::nullopt;
       const std::size_t idxV = appendVarToPackInternal(*idU, v);
-      const std::size_t idxU = getConstPack(*idU)->varToIndex.at(u);
+      const std::size_t idxU = getConstPack(*idU)->varToIndex.lookup(u);
       return PackPair{*idU, idxU, idxV};
     }
     if (!idU && idV) {
       if (getConstPack(*idV)->varToIndex.size() + 1 > maxPackSize)
         return std::nullopt;
       const std::size_t idxU = appendVarToPackInternal(*idV, u);
-      const std::size_t idxV = getConstPack(*idV)->varToIndex.at(v);
+      const std::size_t idxV = getConstPack(*idV)->varToIndex.lookup(v);
       return PackPair{*idV, idxU, idxV};
     }
     // Neither packed: create a brand-new 2-variable pack importing unary bounds.
@@ -1875,7 +1944,8 @@ struct WorkingPackedOctagon {
     fresh.varToIndex[v] = 1;
     fresh.indexToVar[0] = u;
     fresh.indexToVar[1] = v;
-    fresh.isClosed = false;
+    fresh.matrix.initializeEmptyClosed();
+    fresh.isClosed = true;
     PackId newId = packMap.createPack({u, v}, placeholderPackPtr());
     tightenMatrixVarInterval(fresh.matrix, fresh.isClosed, 0, ivU, isBottom);
     tightenMatrixVarInterval(fresh.matrix, fresh.isClosed, 1, ivV, isBottom);
@@ -1899,9 +1969,12 @@ struct WorkingPackedOctagon {
       // Close before forgetting so transitive relations among remaining vars
       // in this pack survive losslessly.
       if (!p->isClosed) {
-        p->matrix.strongClosureInPlace();
+        if (p->closureCache)
+          p->matrix = *p->closureCache;
+        else
+          p->matrix.strongClosureInPlace();
         p->isClosed = true;
-        p->closureCache = std::nullopt;
+        p->clearClosureCache();
         if (p->matrix.hasNegativeSelfLoop()) {
           isBottom = true;
           return;
@@ -1912,7 +1985,7 @@ struct WorkingPackedOctagon {
       p->varToIndex.erase(it);
       if (idx < p->indexToVar.size())
         p->indexToVar[idx] = nullptr;
-      p->closureCache = std::nullopt;
+      p->clearClosureCache();
     }
     if (p->varToIndex.empty()) {
       dirtyPacks.erase(id);
@@ -1959,7 +2032,7 @@ struct WorkingPackedOctagon {
       if (it != p->varToIndex.end()) {
         tightenMatrixVarInterval(p->matrix, p->isClosed, it->second, iv,
                                  isBottom);
-        p->closureCache = std::nullopt;
+        p->clearClosureCache();
         return;
       }
     }
@@ -2051,7 +2124,15 @@ struct WorkingPackedOctagon {
       assignInterval(res, srcIv);
       return;
     }
+    ensurePackClosed(pair->id);
+    if (isBottom)
+      return;
     OctagonPack *p = getMutablePack(pair->id);
+    if (p->isClosed &&
+        p->matrix.assignVarOffsetFromClosed(pair->idxA, pair->idxB, 0)) {
+      p->clearClosureCache();
+      return;
+    }
     setDifferenceMin(p->matrix, pair->idxA, pair->idxB, 0);
     setDifferenceMin(p->matrix, pair->idxB, pair->idxA, 0);
     p->invalidateClosureCache();
@@ -2071,7 +2152,7 @@ struct WorkingPackedOctagon {
         if (isBottom)
           return;
         OctagonPack *p = getMutablePack(*id);
-        const std::size_t idx = p->varToIndex.at(res);
+        const std::size_t idx = p->varToIndex.lookup(res);
         p->matrix.assignAffineFromClosed(idx, idx, sign, offset);
         p->invalidateClosureCache();
       } else {
@@ -2107,6 +2188,11 @@ struct WorkingPackedOctagon {
     if (isBottom)
       return;
     OctagonPack *p = getMutablePack(pair->id);
+    if (sign == 1 && pair->idxA != pair->idxB &&
+        p->matrix.assignVarOffsetFromClosed(pair->idxA, pair->idxB, offset)) {
+      p->clearClosureCache();
+      return;
+    }
     p->matrix.assignAffineFromClosed(pair->idxA, pair->idxB, sign, offset);
     p->invalidateClosureCache();
   }
@@ -2204,16 +2290,20 @@ struct WorkingPackedOctagon {
       const PackId id = kv.first;
       OctagonPack &pack = kv.second;
       if (closeAndCheck && !pack.isClosed && pack.matrix.dim() > 0) {
-        pack.matrix.strongClosureInPlace();
+        if (pack.closureCache)
+          pack.matrix = *pack.closureCache;
+        else
+          pack.matrix.strongClosureInPlace();
         pack.isClosed = true;
-        pack.closureCache = std::nullopt;
+        pack.clearClosureCache();
       }
       if (pack.hasNegativeSelfLoop())
         return PackedOctagonState(true);
 
       std::vector<std::pair<std::vector<const llvm::Value *>, PackPtr>> relPacks;
       std::vector<std::pair<const llvm::Value *, Interval>> demoted;
-      if (!splitPackIntoComponents(pack, closeAndCheck, relPacks, demoted))
+      if (!splitPackIntoComponents(std::move(pack), closeAndCheck, relPacks,
+                                   demoted))
         return PackedOctagonState(true);
 
       packMap.replacePackWithComponents(id, std::move(relPacks));
@@ -3189,10 +3279,18 @@ void applyIncomingPhisInto(const Transition &t, WorkingPackedOctagon &w,
       if (sit != stagedMap.end()) {
         auto pair = w.ensureSamePack(upd.phi, effectiveSrc);
         if (pair) {
+          w.ensurePackClosed(pair->id);
+          if (w.isBottom)
+            return;
           OctagonPack *p = w.getMutablePack(pair->id);
-          setDifferenceMin(p->matrix, pair->idxA, pair->idxB, 0);
-          setDifferenceMin(p->matrix, pair->idxB, pair->idxA, 0);
-          p->invalidateClosureCache();
+          if (p->isClosed &&
+              p->matrix.assignVarOffsetFromClosed(pair->idxA, pair->idxB, 0)) {
+            p->clearClosureCache();
+          } else {
+            setDifferenceMin(p->matrix, pair->idxA, pair->idxB, 0);
+            setDifferenceMin(p->matrix, pair->idxB, pair->idxA, 0);
+            p->invalidateClosureCache();
+          }
         } else {
           w.assignInterval(upd.phi, upd.interval);
         }
@@ -3237,10 +3335,18 @@ void applyIncomingPhisInto(const Transition &t, WorkingPackedOctagon &w,
           __builtin_sub_overflow(baseVal, otherVal, &negDiff))
         continue;
       if (auto pair = w.ensureSamePack(otherPhi, basePhi)) {
-        OctagonPack *p = w.getMutablePack(pair->id);
-        setDifferenceMin(p->matrix, pair->idxA, pair->idxB, diff);
-        setDifferenceMin(p->matrix, pair->idxB, pair->idxA, negDiff);
-        p->invalidateClosureCache();
+        const OctagonPack *cp = w.getConstPack(pair->id);
+        if (cp && cp->isClosed &&
+            cp->matrix.getExplicit(2 * pair->idxB, 2 * pair->idxA).has_value() &&
+            cp->matrix.getExplicit(2 * pair->idxA, 2 * pair->idxB).has_value()) {
+          w.tightenPackEdge(pair->id, 2 * pair->idxB, 2 * pair->idxA, diff);
+          w.tightenPackEdge(pair->id, 2 * pair->idxA, 2 * pair->idxB, negDiff);
+        } else {
+          OctagonPack *p = w.getMutablePack(pair->id);
+          setDifferenceMin(p->matrix, pair->idxA, pair->idxB, diff);
+          setDifferenceMin(p->matrix, pair->idxB, pair->idxA, negDiff);
+          p->invalidateClosureCache();
+        }
       }
     }
   }
@@ -5245,6 +5351,17 @@ Interval PackedOctagonDomain::queryInterval(const PackedOctagonState &state,
   return queryStateVarInterval(state, v);
 }
 
+Interval PackedOctagonDomain::queryIntervalUnchecked(
+    const PackedOctagonState &state, const llvm::Value *v) {
+  if (!v)
+    return Interval::top();
+  if (auto c = getConstant(v))
+    return Interval::point(*c);
+  if (state.isBottom())
+    return Interval::bottom();
+  return queryStateVarInterval(state, v);
+}
+
 PointerAbstractValue
 PackedOctagonDomain::queryPointer(const PackedOctagonState &state,
                                   const llvm::Value *v,
@@ -5325,13 +5442,51 @@ PackedOctagonDomain::queryDiffBound(const PackedOctagonState &state,
 void PackedOctagonDomain::refineInterval(PackedOctagonState &state,
                                          const llvm::Value *v,
                                          const Interval &iv) {
-  WorkingPackedOctagon work(state);
-  if (work.isBottom || iv.isBottom()) {
+  if (!v || llvm::isa<llvm::Constant>(v) || iv.isTop() || state.isBottom())
+    return;
+  if (iv.isBottom() || state.hasAnyNegativeSelfLoop()) {
     state = PackedOctagonState(true);
     return;
   }
-  work.tightenInterval(v, iv);
-  state = std::move(work).toState(/*closeAndCheck=*/true);
+  if (auto idOpt = state.packs().findPackId(v)) {
+    auto packPtr = state.packs().getPack(*idOpt);
+    if (!packPtr)
+      return;
+    auto it = packPtr->varToIndex.find(v);
+    if (it == packPtr->varToIndex.end())
+      return;
+    OctagonPack updated;
+    if (packPtr->isClosed) {
+      updated = *packPtr;
+    } else {
+      updated.varToIndex = packPtr->varToIndex;
+      updated.indexToVar = packPtr->indexToVar;
+      updated.matrix = packPtr->closedMatrix();
+      updated.isClosed = true;
+    }
+    bool bottom = updated.matrix.hasNegativeSelfLoop();
+    if (!bottom)
+      tightenMatrixVarInterval(updated.matrix, updated.isClosed, it->second,
+                               iv, bottom);
+    if (bottom || updated.matrix.hasNegativeSelfLoop()) {
+      state = PackedOctagonState(true);
+      return;
+    }
+    updated.clearClosureCache();
+    updated.negLoopCache_.store(0, std::memory_order_relaxed);
+    state.packs().setPack(*idOpt, std::move(updated));
+    return;
+  }
+  Interval cur = Interval::top();
+  if (const Interval *u = state.packs().findUnary(v))
+    cur = *u;
+  Interval next = cur.intersect(iv);
+  if (next.isBottom()) {
+    state = PackedOctagonState(true);
+    return;
+  }
+  if (!next.isTop() && !(next == cur))
+    state.packs().setUnary(v, next);
 }
 
 void PackedOctagonDomain::addConstraints(
@@ -5356,8 +5511,8 @@ void PackedOctagonDomain::addConstraints(
             if (work.isBottom)
               break;
             OctagonPack *p = work.getMutablePack(*idA);
-            const std::size_t ai = p->varToIndex.at(a->first);
-            const std::size_t bi = p->varToIndex.at(b->first);
+            const std::size_t ai = p->varToIndex.lookup(a->first);
+            const std::size_t bi = p->varToIndex.lookup(b->first);
             const int sA = a->second > 0 ? 1 : -1;
             const int sB = b->second > 0 ? 1 : -1;
             const std::size_t row = 2 * ai + (sA > 0 ? 1 : 0);

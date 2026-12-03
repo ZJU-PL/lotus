@@ -2092,6 +2092,10 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::join(
         auto it = largeV.find(kv.first);
         if (it == largeV.end())
           continue;
+        if (reduced_product_detail::VarTouchScope::current() != nullptr &&
+            !(kv.second == it->second)) {
+          reduced_product_detail::recordTouchedVar(kv.first);
+        }
         SplitWrappedInterval j = kv.second.join(it->second);
         if (!j.isTop())
           rv.try_emplace(kv.first, std::move(j));

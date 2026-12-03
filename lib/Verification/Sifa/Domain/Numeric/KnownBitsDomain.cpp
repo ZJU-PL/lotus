@@ -1521,6 +1521,10 @@ KnownBitsState KnownBitsDomain::join(const State &a, const State &b) const {
       auto it = larger.find(kv.first);
       if (it == larger.end())
         continue;
+      if (reduced_product_detail::VarTouchScope::current() != nullptr &&
+          !(kv.second == it->second)) {
+        reduced_product_detail::recordTouchedVar(kv.first);
+      }
       KnownBitsValue j = kv.second.join(it->second);
       if (!j.isTop())
         rv.try_emplace(kv.first, std::move(j));

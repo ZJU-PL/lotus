@@ -1,6 +1,8 @@
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/Sifa/Domain/Core/ProductDomain.h"
+#include "Verification/Sifa/Domain/Core/ReducedProductDomain.h"
 #include "Verification/Sifa/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Sifa/Domain/Numeric/PackedOctagonDomain.h"
 #include "gtest/gtest.h"
 
 using namespace llvm;
@@ -536,5 +538,95 @@ TEST(SifaProductReductionParity, DependencySchedulingAvoidsUnrelatedRevisits) {
   // With component-scoped scheduling, refining (v0, v1) should NOT re-enqueue
   // all 30 unrelated variables.
   EXPECT_LT(reduced.steps, 48u);
+}
+
+TEST(SifaProductReductionParity, IncrementalDeltaReductionMatchesFullReduce) {
+  LLVMContext context;
+  auto module = parseModuleChecked(
+      context,
+      "define i32 @f(i32 %a, i32 %b, i32 %c) {\n"
+      "entry:\n"
+      "  %d = add i32 %a, 3\n"
+      "  %cond = icmp slt i32 %d, 100\n"
+      "  br i1 %cond, label %then, label %else\n"
+      "then:\n"
+      "  %t = xor i32 %d, 1\n"
+      "  br label %merge\n"
+      "else:\n"
+      "  %e = add i32 %b, 5\n"
+      "  br label %merge\n"
+      "merge:\n"
+      "  %m = phi i32 [ %t, %then ], [ %e, %else ]\n"
+      "  ret i32 %m\n"
+      "}\n",
+      "DeltaReductionParity");
+  auto *F = module->getFunction("f");
+  auto *entry = &F->getEntryBlock();
+  auto *thenBB = entry->getTerminator()->getSuccessor(0);
+  auto *elseBB = entry->getTerminator()->getSuccessor(1);
+  auto *mergeBB = thenBB->getTerminator()->getSuccessor(0);
+  auto *a = F->getArg(0);
+  auto *b = F->getArg(1);
+  auto *c = F->getArg(2);
+  auto *cond = cast<Instruction>(entry->getTerminator())->getOperand(0);
+
+  auto checkProductParity = [&](auto &prod) {
+    using Prod = std::decay_t<decltype(prod)>;
+    using St = typename Prod::State;
+
+    St s0 = prod.top();
+    prod.firstDomain().refineInterval(s0.first, a, {0, 20, false});
+    prod.firstDomain().refineInterval(s0.first, b, {10, 30, false});
+    prod.firstDomain().refineInterval(s0.first, c, {-5, 5, false});
+    prod.reduce(s0);
+
+    auto assertReducedEq = [&](const St &actual, const St &unreduced) {
+      St expected = unreduced;
+      prod.reduce(expected);
+      EXPECT_TRUE(prod.leq(actual, expected) && prod.leq(expected, actual));
+      for (const Value *v : {cast<Value>(a), cast<Value>(b), cast<Value>(c)}) {
+        EXPECT_EQ(Prod::queryInterval(actual, v),
+                  Prod::queryInterval(expected, v));
+      }
+    };
+
+    const Transition tThen = Transition::makeEdge(1, entry, thenBB);
+    const Transition tElse = Transition::makeEdge(2, entry, elseBB);
+    const Transition tMergeT = Transition::makeEdge(3, thenBB, mergeBB);
+    const Transition tMergeE = Transition::makeEdge(4, elseBB, mergeBB);
+
+    St postThen = prod.post(tThen, s0);
+    St postThenRaw{prod.firstDomain().post(tThen, s0.first),
+                   prod.secondDomain().post(tThen, s0.second)};
+    assertReducedEq(postThen, postThenRaw);
+
+    St postElse = prod.post(tElse, s0);
+    St postElseRaw{prod.firstDomain().post(tElse, s0.first),
+                   prod.secondDomain().post(tElse, s0.second)};
+    assertReducedEq(postElse, postElseRaw);
+
+    St assumed = prod.assumeCondition(s0, cond, true);
+    St assumedRaw{prod.firstDomain().assumeCondition(s0.first, cond, true),
+                  prod.secondDomain().assumeCondition(s0.second, cond, true)};
+    assertReducedEq(assumed, assumedRaw);
+
+    St m1 = prod.post(tMergeT, postThen);
+    St m2 = prod.post(tMergeE, postElse);
+    St joined = prod.join(m1, m2);
+    St joinedRaw{prod.firstDomain().join(m1.first, m2.first),
+                 prod.secondDomain().join(m1.second, m2.second)};
+    assertReducedEq(joined, joinedRaw);
+    EXPECT_EQ(prod.join(prod.bottom(), m1), m1);
+    EXPECT_EQ(prod.join(m1, prod.bottom()), m1);
+  };
+
+  OctagonSplitWrappedDomain osw;
+  PackedOctagonSplitWrappedDomain posw;
+  PackedOctagonSplitWrappedKnownBitsDomain poswkb;
+  OctagonSplitWrappedKnownBitsDomain oswkb;
+  checkProductParity(osw);
+  checkProductParity(posw);
+  checkProductParity(poswkb);
+  checkProductParity(oswkb);
 }
 } // namespace

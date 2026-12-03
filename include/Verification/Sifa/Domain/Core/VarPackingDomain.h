@@ -22,6 +22,10 @@
 
 #include "Verification/Sifa/Domain/Primitives/PersistentMap.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
+
 #include <algorithm>
 #include <atomic>
 #include <cstddef>
@@ -179,6 +183,12 @@ public:
     });
   }
 
+  template <typename Fn> bool forEachPackWhile(Fn &&fn) const {
+    return packs_.forEachWhile([&](const PackId &id, const PackEntry &entry) {
+      return fn(id, entry);
+    });
+  }
+
   template <typename Fn> void forEachPackedVar(Fn &&fn) const {
     varToPack_.forEach(
         [&](const VarT &v, const PackId &id) { fn(v, id); });
@@ -186,6 +196,11 @@ public:
 
   template <typename Fn> void forEachUnary(Fn &&fn) const {
     unary_.forEach([&](const VarT &v, const UnaryT &u) { fn(v, u); });
+  }
+
+  template <typename Fn> bool forEachUnaryWhile(Fn &&fn) const {
+    return unary_.forEachWhile(
+        [&](const VarT &v, const UnaryT &u) { return fn(v, u); });
   }
 
   std::vector<VarT> trackedVariables() const {
@@ -293,6 +308,46 @@ public:
   void replacePackWithComponents(
       PackId id, std::vector<std::pair<VarList, PackPtr>> components) {
     const PackEntry *existing = packs_.find(id);
+    if (components.size() == 1) {
+      auto &comp = components[0];
+      sortUniqueVars(comp.first);
+      if (comp.first.empty() || !comp.second) {
+        erasePack(id);
+        return;
+      }
+      if (id != 0 && existing && existing->vars) {
+        if (comp.first == *existing->vars) {
+          // Wait-free O(log P) update: same variable set, no varToPack_ churn.
+          packs_ = packs_.set(id, PackEntry{std::move(comp.second), existing->vars});
+          return;
+        }
+        // Two-pointer sorted diff: only update vars added/removed cleanly.
+        const VarList &oldVars = *existing->vars;
+        const VarList &newVars = comp.first;
+        std::size_t i = 0, j = 0;
+        while (i < oldVars.size() && j < newVars.size()) {
+          if (comp_(oldVars[i], newVars[j])) {
+            varToPack_ = varToPack_.erase(oldVars[i++]);
+          } else if (comp_(newVars[j], oldVars[i])) {
+            unary_ = unary_.erase(newVars[j]);
+            varToPack_ = varToPack_.set(newVars[j++], id);
+          } else {
+            ++i;
+            ++j;
+          }
+        }
+        while (i < oldVars.size())
+          varToPack_ = varToPack_.erase(oldVars[i++]);
+        while (j < newVars.size()) {
+          unary_ = unary_.erase(newVars[j]);
+          varToPack_ = varToPack_.set(newVars[j++], id);
+        }
+        packs_ = packs_.set(
+            id, PackEntry{std::move(comp.second),
+                          std::make_shared<const VarList>(std::move(comp.first))});
+        return;
+      }
+    }
     if (existing && existing->vars) {
       for (const VarT &v : *existing->vars)
         varToPack_ = varToPack_.erase(v);
@@ -438,19 +493,16 @@ public:
     diffB.clear();
     if (samePacksRoot(other))
       return;
-    std::unordered_set<PackId> sharedIds;
-    packs_.forEach([&](const PackId &id, const PackEntry &pa) {
-      const PackEntry *pb = other.packs_.find(id);
-      if (pb && pa.sameIdentity(*pb)) {
-        sharedIds.insert(id);
-      } else {
-        diffA.push_back(id);
-      }
-    });
-    other.packs_.forEach([&](const PackId &id, const PackEntry &) {
-      if (sharedIds.count(id) == 0)
-        diffB.push_back(id);
-    });
+    packs_.forEachDiff(
+        other.packs_,
+        [&](const PackId &id, const PackEntry &) { diffA.push_back(id); },
+        [&](const PackId &id, const PackEntry &) { diffB.push_back(id); },
+        [&](const PackId &id, const PackEntry &pa, const PackEntry &pb) {
+          if (!pa.sameIdentity(pb)) {
+            diffA.push_back(id);
+            diffB.push_back(id);
+          }
+        });
   }
 
   //===--------------------------------------------------------------------===//
@@ -469,26 +521,19 @@ public:
     if (samePacksRoot(other))
       return true;
 
-    bool eq = true;
-    packs_.forEach([&](const PackId &id, const PackEntry &pa) {
-      if (!eq)
-        return;
+    return packs_.forEachWhile([&](const PackId &id, const PackEntry &pa) {
       if (const PackEntry *pbSameId = other.packs_.find(id)) {
         if (pa.sameIdentity(*pbSameId))
-          return;
+          return true;
       }
       if (!pa.vars || pa.vars->empty())
-        return;
+        return true;
       const PackId *otherId = other.varToPack_.find(pa.vars->front());
-      if (!otherId) {
-        eq = false;
-        return;
-      }
+      if (!otherId)
+        return false;
       const PackEntry *pb = other.packs_.find(*otherId);
-      if (!pb || !(pa == *pb))
-        eq = false;
+      return pb && (pa == *pb);
     });
-    return eq;
   }
 
   bool operator!=(const VarPackMap &other) const { return !(*this == other); }
@@ -501,42 +546,35 @@ public:
     if (samePacksRoot(other) || other.packs_.empty())
       return true;
 
-    bool contained = true;
-    other.packs_.forEach([&](const PackId &idB, const PackEntry &pb) {
-      if (!contained)
-        return;
+    return other.packs_.forEachWhile([&](const PackId &idB, const PackEntry &pb) {
       if (const PackEntry *paSameId = packs_.find(idB)) {
         if (paSameId->sameIdentity(pb))
-          return; // O(1) pointer-equality short-circuit
+          return true; // O(1) pointer-equality short-circuit
       }
       if (!pb.domain || isTopFn(*pb.domain))
-        return;
+        return true;
 
-      std::vector<PackId> touchingA;
+      llvm::SmallVector<PackId, 8> touchingA;
       for (const VarT &v : *pb.vars) {
         if (const PackId *idA = varToPack_.find(v))
           touchingA.push_back(*idA);
       }
-      if (touchingA.empty()) {
-        contained = false;
-        return;
-      }
+      if (touchingA.empty())
+        return false;
       std::sort(touchingA.begin(), touchingA.end());
       touchingA.erase(std::unique(touchingA.begin(), touchingA.end()),
                       touchingA.end());
 
       PackPtr mergedA = getPack(touchingA[0]);
       if (touchingA.size() == 1 && mergedA.get() == pb.domain.get())
-        return; // O(1) pointer-equality short-circuit across different PackIds
+        return true; // O(1) pointer-equality short-circuit across different PackIds
       for (std::size_t k = 1; k < touchingA.size(); ++k) {
         PackPtr nextA = getPack(touchingA[k]);
         if (nextA)
           mergedA = invokeToPackPtr(mergeFn, *mergedA, *nextA);
       }
-      if (!mergedA || !domainLeq(*mergedA, *pb.domain))
-        contained = false;
+      return mergedA && domainLeq(*mergedA, *pb.domain);
     });
-    return contained;
   }
 
   /// Union-style pack combinator (join / widen) with O(1) short-circuiting for

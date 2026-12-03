@@ -8,6 +8,9 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Value.h"
 
@@ -97,6 +100,16 @@ struct HasBackwardPost<
         std::declval<const LabelT &>(),
         std::declval<const typename D::State &>()))>> : std::true_type {};
 
+template <typename P, typename S1, typename S2, typename = void>
+struct HasReduceSubset : std::false_type {};
+template <typename P, typename S1, typename S2>
+struct HasReduceSubset<
+    P, S1, S2,
+    std::void_t<decltype(std::declval<const P &>().reduceSubset(
+        std::declval<S1 &>(), std::declval<S2 &>(),
+        std::declval<const llvm::SmallVectorImpl<const llvm::Value *> &>(),
+        std::declval<std::size_t>()))>> : std::true_type {};
+
 template <typename S, typename = void> struct HasSetBottom : std::false_type {};
 template <typename S>
 struct HasSetBottom<S, std::void_t<decltype(std::declval<S &>().setBottom(
@@ -131,8 +144,9 @@ inline bool isPackedOctagonBottom(const PackedOctagonState &s) {
 
 /// Deterministic bounded worklist over tracked integer variables.
 struct VarWorklist {
-  std::deque<const llvm::Value *> queue;
-  std::set<const llvm::Value *, std::less<const llvm::Value *>> inQueue;
+  llvm::SmallVector<const llvm::Value *, 32> queue;
+  std::size_t head = 0;
+  llvm::SmallDenseSet<const llvm::Value *, 32> inQueue;
 
   void push(const llvm::Value *v) {
     if (!isTrackedIntVar(v))
@@ -142,20 +156,14 @@ struct VarWorklist {
   }
 
   template <typename Range> void pushAll(const Range &vars) {
-    std::set<const llvm::Value *, std::less<const llvm::Value *>> ordered;
-    for (const llvm::Value *v : vars) {
-      if (isTrackedIntVar(v))
-        ordered.insert(v);
-    }
-    for (const llvm::Value *v : ordered)
+    for (const llvm::Value *v : vars)
       push(v);
   }
 
-  bool empty() const { return queue.empty(); }
+  bool empty() const { return head >= queue.size(); }
 
   const llvm::Value *pop() {
-    const llvm::Value *v = queue.front();
-    queue.pop_front();
+    const llvm::Value *v = queue[head++];
     inQueue.erase(v);
     return v;
   }
@@ -163,14 +171,25 @@ struct VarWorklist {
 
 /// Re-enqueue every Octagon-tracked variable whose interval tightened since
 /// the last snapshot (propagating transitive DBM closure changes).
-inline void enqueueChangedOctagonVars(
-    const OctagonState &oct,
-    std::unordered_map<const llvm::Value *, Interval> &cachedIv,
-    VarWorklist &worklist) {
-  for (const llvm::Value *u : OctagonDomain::trackedVariables(oct)) {
+template <typename MapT>
+inline void enqueueChangedOctagonVars(const OctagonState &oct, MapT &cachedIv,
+                                      VarWorklist &worklist) {
+  for (const auto &entry : oct.varToIndex()) {
+    const llvm::Value *u = entry.first;
     if (!isTrackedIntVar(u))
       continue;
-    const Interval cur = OctagonDomain::queryInterval(oct, u);
+    const Interval cur = OctagonDomain::queryIntervalUnchecked(oct, u);
+    auto it = cachedIv.find(u);
+    if (it == cachedIv.end() || !(it->second == cur)) {
+      cachedIv[u] = cur;
+      worklist.push(u);
+    }
+  }
+  for (const auto &entry : oct.overflowIntervals()) {
+    const llvm::Value *u = entry.first;
+    if (!isTrackedIntVar(u))
+      continue;
+    const Interval &cur = entry.second;
     auto it = cachedIv.find(u);
     if (it == cachedIv.end() || !(it->second == cur)) {
       cachedIv[u] = cur;
@@ -181,20 +200,21 @@ inline void enqueueChangedOctagonVars(
 
 /// Re-enqueue only variables in `v`'s relational pack whose interval tightened
 /// after refining `v` in `PackedOctagonState` (O(|pack|) instead of O(N)).
-inline void enqueueChangedPackedOctagonVars(
-    const PackedOctagonState &po, const llvm::Value *v,
-    std::unordered_map<const llvm::Value *, Interval> &cachedIv,
-    VarWorklist &worklist) {
+template <typename MapT>
+inline void enqueueChangedPackedOctagonVars(const PackedOctagonState &po,
+                                            const llvm::Value *v,
+                                            MapT &cachedIv,
+                                            VarWorklist &worklist) {
   auto packId = po.packs().findPackId(v);
   if (!packId)
     return;
-  auto vars = po.packs().packVars(*packId);
-  if (!vars)
+  auto pack = po.packs().getPack(*packId);
+  if (!pack)
     return;
-  for (const llvm::Value *u : *vars) {
+  for (const llvm::Value *u : pack->indexToVar) {
     if (!isTrackedIntVar(u))
       continue;
-    const Interval cur = PackedOctagonDomain::queryInterval(po, u);
+    const Interval cur = pack->queryInterval(u);
     auto it = cachedIv.find(u);
     if (it == cachedIv.end() || !(it->second == cur)) {
       cachedIv[u] = cur;
@@ -235,6 +255,339 @@ inline void enqueueChangedGaugeCounterVars(
     }
     if (depends)
       worklist.push(kv.first);
+  }
+}
+
+struct StateToken {
+  std::uint64_t a = 0;
+  std::uint64_t b = 0;
+  bool valid = false;
+
+  bool operator==(const StateToken &o) const noexcept {
+    return valid && o.valid && a == o.a && b == o.b;
+  }
+};
+
+template <typename S> inline StateToken extractStateToken(const S &) noexcept {
+  return {};
+}
+template <>
+inline StateToken
+extractStateToken<OctagonState>(const OctagonState &s) noexcept {
+  if (s.isBottom())
+    return {};
+  return {s.storageId(), 0, true};
+}
+template <>
+inline StateToken
+extractStateToken<PackedOctagonState>(const PackedOctagonState &s) noexcept {
+  if (s.isBottom())
+    return {};
+  return {s.packs().packTable().rootId(), s.packs().unaryMap().rootId(), true};
+}
+template <>
+inline StateToken
+extractStateToken<SplitWrappedIntervalState>(
+    const SplitWrappedIntervalState &s) noexcept {
+  if (s.isBottom())
+    return {};
+  return {s.valuesVersion(), 0, true};
+}
+template <>
+inline StateToken
+extractStateToken<KnownBitsState>(const KnownBitsState &s) noexcept {
+  if (s.isBottom())
+    return {};
+  return {s.valuesVersion(), 0, true};
+}
+template <>
+inline StateToken
+extractStateToken<ReducedSplitWrappedKnownBitsState>(
+    const ReducedSplitWrappedKnownBitsState &s) noexcept {
+  if (s.isBottom() || !s.isReduced)
+    return {};
+  return {s.splitWrapped.valuesVersion(), s.knownBits.valuesVersion(), true};
+}
+
+struct ReducedPairCache {
+  struct Slot {
+    std::uint64_t tag = 0;
+    StateToken t1{};
+    StateToken t2{};
+  };
+  static constexpr std::size_t kSets = 1024;
+  static constexpr std::size_t kWays = 4;
+  Slot slots[kSets][kWays]{};
+  std::uint8_t nextVictim[kSets]{};
+
+  static std::size_t indexFor(std::uint64_t tag, const StateToken &t1,
+                              const StateToken &t2) noexcept {
+    std::uint64_t h = tag * 0x9e3779b97f4a7c15ULL;
+    h ^= t1.a + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= t1.b + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= t2.a + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    h ^= t2.b + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+    return static_cast<std::size_t>(h & (kSets - 1));
+  }
+
+  static ReducedPairCache &tls() noexcept {
+    thread_local ReducedPairCache instance;
+    return instance;
+  }
+
+  bool contains(std::uint64_t tag, const StateToken &t1,
+                const StateToken &t2) const noexcept {
+    if (!t1.valid || !t2.valid)
+      return false;
+    const auto &way = slots[indexFor(tag, t1, t2)];
+    for (std::size_t w = 0; w < kWays; ++w) {
+      if (way[w].tag == tag && way[w].t1 == t1 && way[w].t2 == t2)
+        return true;
+    }
+    return false;
+  }
+
+  void insert(std::uint64_t tag, const StateToken &t1,
+              const StateToken &t2) noexcept {
+    if (!t1.valid || !t2.valid)
+      return;
+    const std::size_t idx = indexFor(tag, t1, t2);
+    auto &way = slots[idx];
+    for (std::size_t w = 0; w < kWays; ++w) {
+      if (way[w].tag == tag && way[w].t1 == t1 && way[w].t2 == t2)
+        return;
+    }
+    const std::size_t v = nextVictim[idx];
+    nextVictim[idx] = static_cast<std::uint8_t>((v + 1) & (kWays - 1));
+    way[v] = Slot{tag, t1, t2};
+  }
+};
+
+template <typename S>
+inline void collectDeltaVarsFromState1(
+    const S & /*prev*/, const S & /*next*/,
+    llvm::SmallVectorImpl<const llvm::Value *> & /*seeds*/) {}
+
+inline Interval octVarIntervalFast(const OctagonState &s,
+                                   const OctagonMatrix &closed,
+                                   const llvm::Value *v) {
+  auto it = s.varToIndex().find(v);
+  if (it != s.varToIndex().end()) {
+    const std::size_t idx = it->second;
+    if (2 * idx + 1 >= closed.dim())
+      return Interval::top();
+    std::pair<bool, int64_t> l{false, 0};
+    std::pair<bool, int64_t> h{false, 0};
+    if (closed.isSparseClosed()) {
+      l = closed.rawUnary(2 * idx);
+      h = closed.rawUnary(2 * idx + 1);
+    } else {
+      if (auto opt = closed.get(2 * idx, 2 * idx + 1))
+        l = {true, *opt};
+      if (auto opt = closed.get(2 * idx + 1, 2 * idx))
+        h = {true, *opt};
+    }
+    auto floorHalf = [](int64_t x) -> int64_t {
+      return x / 2 - ((x < 0 && x % 2 != 0) ? 1 : 0);
+    };
+    std::optional<int64_t> lo, hi;
+    if (l.first)
+      lo = -floorHalf(l.second);
+    if (h.first)
+      hi = floorHalf(h.second);
+    if (lo && hi && *lo > *hi)
+      return Interval::bottom();
+    return Interval{lo, hi, false};
+  }
+  if (auto ov = s.getOverflowInterval(v))
+    return *ov;
+  return Interval::top();
+}
+
+template <>
+inline void collectDeltaVarsFromState1<OctagonState>(
+    const OctagonState &prev, const OctagonState &next,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (prev.storageId() == next.storageId())
+    return;
+  const OctagonMatrix &cPrev = prev.closedMatrix();
+  const OctagonMatrix &cNext = next.closedMatrix();
+  const bool prevRaw = cPrev.isSparseClosed();
+  const bool nextRaw = cNext.isSparseClosed();
+  std::size_t matchedPrevVars = 0;
+  std::size_t matchedPrevOv = 0;
+  const auto &prevVMap = prev.varToIndex();
+  const auto &nextVMap = next.varToIndex();
+  const auto &prevOvMap = prev.overflowIntervals();
+  const auto &nextOvMap = next.overflowIntervals();
+
+  for (const auto &kv : nextVMap) {
+    const llvm::Value *v = kv.first;
+    auto pit = prevVMap.find(v);
+    if (pit != prevVMap.end()) {
+      ++matchedPrevVars;
+      if (!isTrackedIntVar(v))
+        continue;
+      if (prevRaw && nextRaw && 2 * kv.second + 1 < cNext.dim() &&
+          2 * pit->second + 1 < cPrev.dim()) {
+        if (cNext.rawUnary(2 * kv.second) == cPrev.rawUnary(2 * pit->second) &&
+            cNext.rawUnary(2 * kv.second + 1) ==
+                cPrev.rawUnary(2 * pit->second + 1))
+          continue;
+      }
+      if (!(octVarIntervalFast(next, cNext, v) ==
+            octVarIntervalFast(prev, cPrev, v)))
+        seeds.push_back(v);
+      continue;
+    }
+    if (!isTrackedIntVar(v))
+      continue;
+    auto oit = prevOvMap.find(v);
+    if (oit != prevOvMap.end()) {
+      ++matchedPrevOv;
+      if (!(octVarIntervalFast(next, cNext, v) == oit->second))
+        seeds.push_back(v);
+    } else if (!octVarIntervalFast(next, cNext, v).isTop()) {
+      seeds.push_back(v);
+    }
+  }
+  for (const auto &kv : nextOvMap) {
+    const llvm::Value *v = kv.first;
+    if (nextVMap.count(v) != 0)
+      continue;
+    auto oit = prevOvMap.find(v);
+    if (oit != prevOvMap.end()) {
+      ++matchedPrevOv;
+      if (!isTrackedIntVar(v))
+        continue;
+      if (prevVMap.count(v) == 0) {
+        if (!(kv.second == oit->second))
+          seeds.push_back(v);
+        continue;
+      }
+    }
+    if (!isTrackedIntVar(v))
+      continue;
+    auto pit = prevVMap.find(v);
+    if (pit != prevVMap.end()) {
+      ++matchedPrevVars;
+      if (!(kv.second == octVarIntervalFast(prev, cPrev, v)))
+        seeds.push_back(v);
+    } else if (!kv.second.isTop()) {
+      seeds.push_back(v);
+    }
+  }
+  if (matchedPrevVars < prevVMap.size()) {
+    for (const auto &kv : prevVMap) {
+      const llvm::Value *v = kv.first;
+      if (!isTrackedIntVar(v) || nextVMap.count(v) != 0 ||
+          nextOvMap.count(v) != 0)
+        continue;
+      if (!octVarIntervalFast(prev, cPrev, v).isTop())
+        seeds.push_back(v);
+    }
+  }
+  if (matchedPrevOv < prevOvMap.size()) {
+    for (const auto &kv : prevOvMap) {
+      const llvm::Value *v = kv.first;
+      if (!isTrackedIntVar(v) || prevVMap.count(v) != 0 ||
+          nextVMap.count(v) != 0 || nextOvMap.count(v) != 0)
+        continue;
+      if (!kv.second.isTop())
+        seeds.push_back(v);
+    }
+  }
+}
+
+template <>
+inline void collectDeltaVarsFromState1<PackedOctagonState>(
+    const PackedOctagonState &prev, const PackedOctagonState &next,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (!prev.packs().samePacksRoot(next.packs())) {
+    std::vector<PackedOctagonState::PackId> diffPrev, diffNext;
+    prev.packs().findDifferingPacks(next.packs(), diffPrev, diffNext);
+    for (auto id : diffNext) {
+      if (auto vars = next.packs().packVars(id))
+        seeds.append(vars->begin(), vars->end());
+    }
+    for (auto id : diffPrev) {
+      if (auto vars = prev.packs().packVars(id))
+        seeds.append(vars->begin(), vars->end());
+    }
+  }
+  if (!prev.packs().unaryMap().sameRoot(next.packs().unaryMap())) {
+    prev.packs().unaryMap().forEachDiff(
+        next.packs().unaryMap(),
+        [&](const llvm::Value *v, const Interval &) { seeds.push_back(v); },
+        [&](const llvm::Value *v, const Interval &) { seeds.push_back(v); },
+        [&](const llvm::Value *v, const Interval &a, const Interval &b) {
+          if (!(a == b))
+            seeds.push_back(v);
+        });
+  }
+}
+
+template <typename S>
+inline void collectJoinDeltaVarsFromState1(
+    const S &prev, const S &next,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  collectDeltaVarsFromState1(prev, next, seeds);
+}
+
+template <>
+inline void collectJoinDeltaVarsFromState1<OctagonState>(
+    const OctagonState &a, const OctagonState &r,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (a.storageId() == r.storageId())
+    return;
+  const OctagonMatrix &cA = a.closedMatrix();
+  const OctagonMatrix &cR = r.closedMatrix();
+  for (const auto &kv : r.varToIndex()) {
+    const llvm::Value *v = kv.first;
+    if (!isTrackedIntVar(v))
+      continue;
+    if (!(octVarIntervalFast(r, cR, v) == octVarIntervalFast(a, cA, v)))
+      seeds.push_back(v);
+  }
+  for (const auto &kv : r.overflowIntervals()) {
+    const llvm::Value *v = kv.first;
+    if (!isTrackedIntVar(v) || r.varToIndex().count(v) != 0)
+      continue;
+    if (!(kv.second == octVarIntervalFast(a, cA, v)))
+      seeds.push_back(v);
+  }
+}
+
+template <>
+inline void collectJoinDeltaVarsFromState1<PackedOctagonState>(
+    const PackedOctagonState &a, const PackedOctagonState &r,
+    llvm::SmallVectorImpl<const llvm::Value *> &seeds) {
+  if (!a.packs().samePacksRoot(r.packs())) {
+    r.packs().packTable().forEachDiff(
+        a.packs().packTable(),
+        [&](PackedOctagonState::PackId,
+            const PackedOctagonState::PackMap::PackEntry &er) {
+          if (er.vars)
+            seeds.append(er.vars->begin(), er.vars->end());
+        },
+        [&](PackedOctagonState::PackId,
+            const PackedOctagonState::PackMap::PackEntry &) {},
+        [&](PackedOctagonState::PackId,
+            const PackedOctagonState::PackMap::PackEntry &er,
+            const PackedOctagonState::PackMap::PackEntry &ea) {
+          if (!er.sameIdentity(ea) && er.vars)
+            seeds.append(er.vars->begin(), er.vars->end());
+        });
+  }
+  if (!a.packs().unaryMap().sameRoot(r.packs().unaryMap())) {
+    r.packs().unaryMap().forEachDiff(
+        a.packs().unaryMap(),
+        [&](const llvm::Value *v, const Interval &) { seeds.push_back(v); },
+        [&](const llvm::Value *, const Interval &) {},
+        [&](const llvm::Value *v, const Interval &vr, const Interval &va) {
+          if (!(vr == va))
+            seeds.push_back(v);
+        });
   }
 }
 
@@ -344,6 +697,8 @@ public:
     if (res.status == ReductionStatus::Bottom || isBottom(s)) {
       s = bottom();
       res.status = ReductionStatus::Bottom;
+    } else if (res.status == ReductionStatus::FixedPoint) {
+      recordReducedPair(s);
     }
     return res;
   }
@@ -388,14 +743,44 @@ public:
 
   State join(const State &a, const State &b) const override {
     if (isBottom(a)) {
+      if (isBottom(b))
+        return bottom();
+      if constexpr (reduced_product_detail::HasReduceSubset<
+                        ReductionPolicyT, State1, State2>::value) {
+        if (isKnownReducedPair(b))
+          return b;
+      }
       State r = b;
       reduce(r);
       return r;
     }
     if (isBottom(b)) {
+      if constexpr (reduced_product_detail::HasReduceSubset<
+                        ReductionPolicyT, State1, State2>::value) {
+        if (isKnownReducedPair(a))
+          return a;
+      }
       State r = a;
       reduce(r);
       return r;
+    }
+    if constexpr (reduced_product_detail::HasReduceSubset<
+                      ReductionPolicyT, State1, State2>::value) {
+      if (isKnownReducedPair(a) && isKnownReducedPair(b)) {
+        reduced_product_detail::VarTouchScope scope;
+        State r{d1_->join(a.first, b.first), d2_->join(a.second, b.second)};
+        if (isBottom(r))
+          return bottom();
+        reduced_product_detail::collectJoinDeltaVarsFromState1(a.first, r.first,
+                                                               scope.touched);
+        const ReductionResult res = policy_.reduceSubset(
+            r.first, r.second, scope.touched, kDefaultReductionBudget);
+        if (res.status == ReductionStatus::Bottom || isBottom(r))
+          return bottom();
+        if (res.status == ReductionStatus::FixedPoint)
+          recordReducedPair(r);
+        return r;
+      }
     }
     State r{d1_->join(a.first, b.first), d2_->join(a.second, b.second)};
     reduce(r);
@@ -477,6 +862,37 @@ public:
   State post(const Label &t, const State &in) const override {
     if (isBottom(in))
       return bottom();
+    if constexpr (reduced_product_detail::HasReduceSubset<
+                      ReductionPolicyT, State1, State2>::value) {
+      const auto inTok1 = reduced_product_detail::extractStateToken(in.first);
+      const auto inTok2 = reduced_product_detail::extractStateToken(in.second);
+      const bool inReduced =
+          inTok1.valid && inTok2.valid &&
+          (reduced_product_detail::ReducedPairCache::tls().contains(
+               policyTag(), inTok1, inTok2) ||
+           (d1_->isTop(in.first) && d2_->isTop(in.second)));
+      if (inReduced) {
+        reduced_product_detail::VarTouchScope scope;
+        State r{d1_->post(t, in.first), d2_->post(t, in.second)};
+        if (isBottom(r))
+          return bottom();
+        const auto outTok1 = reduced_product_detail::extractStateToken(r.first);
+        const auto outTok2 = reduced_product_detail::extractStateToken(r.second);
+        if (outTok1 == inTok1 && outTok2 == inTok2) {
+          recordReducedPair(r);
+          return r;
+        }
+        reduced_product_detail::collectDeltaVarsFromState1(in.first, r.first,
+                                                           scope.touched);
+        const ReductionResult res = policy_.reduceSubset(
+            r.first, r.second, scope.touched, kDefaultReductionBudget);
+        if (res.status == ReductionStatus::Bottom || isBottom(r))
+          return bottom();
+        if (res.status == ReductionStatus::FixedPoint)
+          recordReducedPair(r);
+        return r;
+      }
+    }
     State r{d1_->post(t, in.first), d2_->post(t, in.second)};
     reduce(r);
     return r;
@@ -529,6 +945,45 @@ public:
                         bool truthy = true) const {
     if (isBottom(in))
       return bottom();
+    if constexpr (reduced_product_detail::HasReduceSubset<
+                      ReductionPolicyT, State1, State2>::value) {
+      const auto inTok1 = reduced_product_detail::extractStateToken(in.first);
+      const auto inTok2 = reduced_product_detail::extractStateToken(in.second);
+      const bool inReduced =
+          inTok1.valid && inTok2.valid &&
+          (reduced_product_detail::ReducedPairCache::tls().contains(
+               policyTag(), inTok1, inTok2) ||
+           (d1_->isTop(in.first) && d2_->isTop(in.second)));
+      if (inReduced) {
+        reduced_product_detail::VarTouchScope scope;
+        State1 s1 = in.first;
+        State2 s2 = in.second;
+        if constexpr (reduced_product_detail::HasAssumeCondition<
+                          Domain1T>::value)
+          s1 = d1_->assumeCondition(in.first, condition, truthy);
+        if constexpr (reduced_product_detail::HasAssumeCondition<
+                          Domain2T>::value)
+          s2 = d2_->assumeCondition(in.second, condition, truthy);
+        State r{std::move(s1), std::move(s2)};
+        if (isBottom(r))
+          return bottom();
+        const auto outTok1 = reduced_product_detail::extractStateToken(r.first);
+        const auto outTok2 = reduced_product_detail::extractStateToken(r.second);
+        if (outTok1 == inTok1 && outTok2 == inTok2) {
+          recordReducedPair(r);
+          return r;
+        }
+        reduced_product_detail::collectDeltaVarsFromState1(in.first, r.first,
+                                                           scope.touched);
+        const ReductionResult res = policy_.reduceSubset(
+            r.first, r.second, scope.touched, kDefaultReductionBudget);
+        if (res.status == ReductionStatus::Bottom || isBottom(r))
+          return bottom();
+        if (res.status == ReductionStatus::FixedPoint)
+          recordReducedPair(r);
+        return r;
+      }
+    }
     State1 s1 = in.first;
     State2 s2 = in.second;
     if constexpr (reduced_product_detail::HasAssumeCondition<Domain1T>::value)
@@ -604,6 +1059,26 @@ public:
   }
 
 private:
+  static std::uint64_t policyTag() noexcept {
+    static const char kAnchor = 0;
+    return static_cast<std::uint64_t>(reinterpret_cast<uintptr_t>(&kAnchor));
+  }
+
+  bool isKnownReducedPair(const State &s) const noexcept {
+    const auto tok1 = reduced_product_detail::extractStateToken(s.first);
+    const auto tok2 = reduced_product_detail::extractStateToken(s.second);
+    return tok1.valid && tok2.valid &&
+           (reduced_product_detail::ReducedPairCache::tls().contains(
+                policyTag(), tok1, tok2) ||
+            (d1_->isTop(s.first) && d2_->isTop(s.second)));
+  }
+
+  void recordReducedPair(const State &s) const noexcept {
+    const auto t1 = reduced_product_detail::extractStateToken(s.first);
+    const auto t2 = reduced_product_detail::extractStateToken(s.second);
+    reduced_product_detail::ReducedPairCache::tls().insert(policyTag(), t1, t2);
+  }
+
   std::optional<Domain1T> owned1_;
   std::optional<Domain2T> owned2_;
   const Domain1T *d1_ = nullptr;
@@ -635,6 +1110,21 @@ struct OctagonSplitWrappedReduction {
   ReducedProductReductionResult reduce(OctagonState &oct,
                                        SplitWrappedIntervalState &sw,
                                        std::size_t maxSteps) const {
+    return reduceImpl(oct, sw, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(OctagonState &oct, SplitWrappedIntervalState &sw,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(oct, sw, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(OctagonState &oct, SplitWrappedIntervalState &sw,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
     using namespace reduced_product_detail;
     auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
       oct.setBottom(true);
@@ -643,71 +1133,193 @@ struct OctagonSplitWrappedReduction {
     };
     if (isOctagonBottom(oct) || sw.isBottom())
       return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
 
     VarWorklist worklist;
-    worklist.pushAll(OctagonDomain::trackedVariables(oct));
-    worklist.pushAll(SplitWrappedIntervalDomain::trackedVariables(sw));
-
-    std::unordered_map<const llvm::Value *, Interval> octIvCache;
-    for (const llvm::Value *v : OctagonDomain::trackedVariables(oct)) {
-      if (isTrackedIntVar(v))
-        octIvCache[v] = OctagonDomain::queryInterval(oct, v);
-    }
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> octIvCache;
+    std::vector<const llvm::Value *> idxToVar;
+    std::size_t idxToVarMatrixVars = 0;
+    auto ensureIdxToVar = [&]() {
+      const std::size_t nVars = oct.matrix().numVars();
+      if (idxToVar.size() == nVars && idxToVarMatrixVars == nVars)
+        return;
+      idxToVar.assign(nVars, nullptr);
+      for (const auto &kv : oct.varToIndex()) {
+        if (kv.second < nVars)
+          idxToVar[kv.second] = kv.first;
+      }
+      idxToVarMatrixVars = nVars;
+    };
+    llvm::SmallVector<const llvm::Value *, 16> compOtherVars;
+    auto prepareComponentSnapshot = [&](const llvm::Value *v) -> bool {
+      compOtherVars.clear();
+      auto vIt = oct.varToIndex().find(v);
+      if (vIt == oct.varToIndex().end() ||
+          !oct.matrix().hasBinaryConstraintOnVar(vIt->second))
+        return false;
+      ensureIdxToVar();
+      const OctagonMatrix &closed = oct.closedMatrix();
+      const std::size_t nVars = closed.numVars();
+      llvm::SmallVector<std::size_t, 16> queue;
+      llvm::SmallDenseSet<std::size_t, 16> visited;
+      visited.insert(vIt->second);
+      queue.push_back(vIt->second);
+      for (std::size_t head = 0; head < queue.size(); ++head) {
+        const std::size_t cur = queue[head];
+        for (int sv = 0; sv < 2; ++sv) {
+          const std::size_t node = 2 * cur + sv;
+          closed.forEachRowEntry(node, [&](std::size_t col, int64_t) {
+            const std::size_t nb = col / 2;
+            if (nb < nVars && visited.insert(nb).second)
+              queue.push_back(nb);
+          });
+          for (std::size_t r : closed.preds(node)) {
+            const std::size_t nb = r / 2;
+            if (nb < nVars && visited.insert(nb).second)
+              queue.push_back(nb);
+          }
+        }
+      }
+      for (std::size_t k = 1; k < queue.size(); ++k) {
+        const std::size_t uIdx = queue[k];
+        const llvm::Value *u = (uIdx < idxToVar.size()) ? idxToVar[uIdx] : nullptr;
+        if (!u || !isTrackedIntVar(u))
+          continue;
+        compOtherVars.push_back(u);
+        if (octIvCache.find(u) == octIvCache.end())
+          octIvCache.try_emplace(u, octVarIntervalFast(oct, closed, u));
+      }
+      return !compOtherVars.empty();
+    };
+    auto enqueueChangedComponent = [&]() {
+      if (compOtherVars.empty())
+        return;
+      const OctagonMatrix &closed = oct.closedMatrix();
+      for (const llvm::Value *u : compOtherVars) {
+        const Interval cur = octVarIntervalFast(oct, closed, u);
+        auto it = octIvCache.find(u);
+        if (it == octIvCache.end() || !(it->second == cur)) {
+          octIvCache[u] = cur;
+          worklist.push(u);
+        }
+      }
+      idxToVar.clear();
+    };
 
     std::size_t steps = 0;
-    while (!worklist.empty()) {
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar = [&](const llvm::Value *v,
+                          const SplitWrappedInterval &swVal) -> StepStatus {
       if (steps >= maxSteps)
-        return {ReducedProductStatus::BudgetExhausted, steps};
-      const llvm::Value *v = worklist.pop();
+        return StepStatus::BudgetExhausted;
       ++steps;
 
-      const SplitWrappedInterval swVal =
-          SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
       if (swVal.isBottom())
-        return failBottom(steps);
-      Interval octIv = OctagonDomain::queryInterval(oct, v);
+        return StepStatus::Bottom;
+      Interval octIv = OctagonDomain::queryIntervalUnchecked(oct, v);
       if (octIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
 
       // SplitWrapped -> Octagon (via exact signed hull).
       bool octChanged = false;
+      bool hasCompPeers = false;
       const Interval swSignedIv = swVal.toSignedInterval();
       if (swSignedIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
       if (!swSignedIv.isTop()) {
         const Interval combined = octIv.intersect(swSignedIv);
         if (combined.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (!(combined == octIv)) {
+          hasCompPeers = prepareComponentSnapshot(v);
           OctagonDomain::refineInterval(oct, v, combined);
-          if (isOctagonBottom(oct))
-            return failBottom(steps);
+          if (oct.isBottom())
+            return StepStatus::Bottom;
+          octIv = OctagonDomain::queryIntervalUnchecked(oct, v);
+          if (octIv.isBottom())
+            return StepStatus::Bottom;
+          idxToVar.clear();
           octChanged = true;
         }
       }
-
-      // Octagon -> SplitWrapped.
-      octIv = OctagonDomain::queryInterval(oct, v);
-      if (octIv.isBottom())
-        return failBottom(steps);
       octIvCache[v] = octIv;
 
+      // Octagon -> SplitWrapped.
       bool swChanged = false;
-      if (!octIv.isTop()) {
+      if (!octIv.isTop() &&
+          (v->getType()->getIntegerBitWidth() == 1 || !(swSignedIv == octIv))) {
         SplitWrappedIntervalDomain::refineInterval(sw, v, octIv);
         if (sw.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         const SplitWrappedInterval swAfter =
             SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
         if (swAfter.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         swChanged = (swAfter != swVal);
       }
 
-      if (octChanged)
-        enqueueChangedOctagonVars(oct, octIvCache, worklist);
+      if (octChanged && hasCompPeers)
+        enqueueChangedComponent();
       if (swChanged)
         worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = sw;
+      const OctagonState octSnap = oct;
+      const auto &swVals = swSnap.values();
+
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swVal =
+            (kv.second.width() == w)
+                ? kv.second
+                : SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
+        const StepStatus st = processVar(v, swVal);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : octSnap.varToIndex()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+          continue;
+        const StepStatus st = processVar(
+            v, SplitWrappedInterval::top(v->getType()->getIntegerBitWidth()));
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : octSnap.overflowIntervals()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+          continue;
+        const StepStatus st = processVar(
+            v, SplitWrappedInterval::top(v->getType()->getIntegerBitWidth()));
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st =
+          processVar(v, SplitWrappedIntervalDomain::querySplitWrapped(sw, v));
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
     }
     return {ReducedProductStatus::FixedPoint, steps};
   }
@@ -729,67 +1341,80 @@ struct OctagonKnownBitsReduction {
     if (isOctagonBottom(oct) || kb.isBottom())
       return failBottom(0);
 
-    VarWorklist worklist;
-    worklist.pushAll(OctagonDomain::trackedVariables(oct));
-    worklist.pushAll(KnownBitsDomain::trackedVariables(kb));
+    const KnownBitsState kbSnap = kb;
+    const OctagonState octSnap = oct;
+    const auto &kbVals = kbSnap.values();
 
-    std::unordered_map<const llvm::Value *, Interval> octIvCache;
-    for (const llvm::Value *v : OctagonDomain::trackedVariables(oct)) {
-      if (isTrackedIntVar(v))
-        octIvCache[v] = OctagonDomain::queryInterval(oct, v);
-    }
+    VarWorklist worklist;
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> octIvCache;
+    auto snapshotOctIfNeeded = [&](const llvm::Value *excludeVar) {
+      for (const auto &kv : oct.varToIndex()) {
+        const llvm::Value *u = kv.first;
+        if (u != excludeVar && isTrackedIntVar(u) &&
+            octIvCache.find(u) == octIvCache.end()) {
+          octIvCache.try_emplace(u, OctagonDomain::queryIntervalUnchecked(oct, u));
+        }
+      }
+      for (const auto &kv : oct.overflowIntervals()) {
+        const llvm::Value *u = kv.first;
+        if (u != excludeVar && isTrackedIntVar(u) &&
+            octIvCache.find(u) == octIvCache.end()) {
+          octIvCache.try_emplace(u, kv.second);
+        }
+      }
+    };
 
     std::size_t steps = 0;
-    while (!worklist.empty()) {
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar = [&](const llvm::Value *v,
+                          const KnownBitsValue &kbVal) -> StepStatus {
       if (steps >= maxSteps)
-        return {ReducedProductStatus::BudgetExhausted, steps};
-      const llvm::Value *v = worklist.pop();
+        return StepStatus::BudgetExhausted;
       ++steps;
 
       const unsigned width = v->getType()->getIntegerBitWidth();
-      const KnownBitsValue kbVal = KnownBitsDomain::queryKnownBits(kb, v);
       if (kbVal.isBottom())
-        return failBottom(steps);
-      Interval octIv = OctagonDomain::queryInterval(oct, v);
+        return StepStatus::Bottom;
+      Interval octIv = OctagonDomain::queryIntervalUnchecked(oct, v);
       if (octIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
 
       // KnownBits -> Octagon.
       bool octChanged = false;
       const Interval kbIv = kbVal.toSignedInterval();
       if (kbIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
       if (!kbIv.isTop()) {
         const Interval combined = octIv.intersect(kbIv);
         if (combined.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (!(combined == octIv)) {
+          snapshotOctIfNeeded(v);
           OctagonDomain::refineInterval(oct, v, combined);
-          if (isOctagonBottom(oct))
-            return failBottom(steps);
+          if (oct.isBottom())
+            return StepStatus::Bottom;
+          octIv = OctagonDomain::queryIntervalUnchecked(oct, v);
+          if (octIv.isBottom())
+            return StepStatus::Bottom;
           octChanged = true;
         }
       }
-
-      // Octagon -> KnownBits (via llvm::ConstantRange).
-      octIv = OctagonDomain::queryInterval(oct, v);
-      if (octIv.isBottom())
-        return failBottom(steps);
       octIvCache[v] = octIv;
 
+      // Octagon -> KnownBits (via llvm::ConstantRange).
       bool kbChanged = false;
       if (!octIv.isTop()) {
         const llvm::ConstantRange cr = machine_integer::toRange(octIv, width);
         if (cr.isEmptySet())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         const KnownBitsValue fromOct = KnownBitsValue::fromConstantRange(cr);
         const KnownBitsValue met = kbVal.meet(fromOct);
         if (met.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (met != kbVal) {
           KnownBitsDomain::refineKnownBits(kb, v, met);
           if (kb.isBottom())
-            return failBottom(steps);
+            return StepStatus::Bottom;
           kbChanged = true;
         }
       }
@@ -798,6 +1423,53 @@ struct OctagonKnownBitsReduction {
         enqueueChangedOctagonVars(oct, octIvCache, worklist);
       if (kbChanged)
         worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    for (const auto &kv : kbVals) {
+      const llvm::Value *v = kv.first;
+      if (!isTrackedIntVar(v))
+        continue;
+      const unsigned w = v->getType()->getIntegerBitWidth();
+      const KnownBitsValue kbVal =
+          (kv.second.bitWidth() == w) ? kv.second
+                                      : KnownBitsDomain::queryKnownBits(kb, v);
+      const StepStatus st = processVar(v, kbVal);
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+    for (const auto &kv : octSnap.varToIndex()) {
+      const llvm::Value *v = kv.first;
+      if (!isTrackedIntVar(v) || kbVals.find(v) != kbVals.end())
+        continue;
+      const StepStatus st =
+          processVar(v, KnownBitsValue::top(v->getType()->getIntegerBitWidth()));
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+    for (const auto &kv : octSnap.overflowIntervals()) {
+      const llvm::Value *v = kv.first;
+      if (!isTrackedIntVar(v) || kbVals.find(v) != kbVals.end())
+        continue;
+      const StepStatus st =
+          processVar(v, KnownBitsValue::top(v->getType()->getIntegerBitWidth()));
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st = processVar(v, KnownBitsDomain::queryKnownBits(kb, v));
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
     }
     return {ReducedProductStatus::FixedPoint, steps};
   }
@@ -823,8 +1495,10 @@ struct GaugeSplitWrappedReduction {
       return failBottom(0);
 
     VarWorklist worklist;
-    worklist.pushAll(GaugeDomain::trackedVariables(gauge));
-    worklist.pushAll(SplitWrappedIntervalDomain::trackedVariables(sw));
+    for (const auto &kv : gauge.values())
+      worklist.push(kv.first);
+    for (const auto &kv : sw.values())
+      worklist.push(kv.first);
 
     std::size_t steps = 0;
     while (!worklist.empty()) {
@@ -898,8 +1572,10 @@ struct SplitWrappedCongruenceReduction {
       return failBottom(0);
 
     VarWorklist worklist;
-    worklist.pushAll(SplitWrappedIntervalDomain::trackedVariables(sw));
-    worklist.pushAll(CongruenceDomain::trackedVariables(cong));
+    for (const auto &kv : sw.values())
+      worklist.push(kv.first);
+    for (const auto &kv : cong.values())
+      worklist.push(kv.first);
 
     std::size_t steps = 0;
     while (!worklist.empty()) {
@@ -979,8 +1655,10 @@ struct SplitWrappedKnownBitsReduction {
       return failBottom(0);
 
     VarWorklist worklist;
-    worklist.pushAll(SplitWrappedIntervalDomain::trackedVariables(sw));
-    worklist.pushAll(KnownBitsDomain::trackedVariables(kb));
+    for (const auto &kv : sw.values())
+      worklist.push(kv.first);
+    for (const auto &kv : kb.values())
+      worklist.push(kv.first);
 
     std::size_t steps = 0;
     while (!worklist.empty()) {
@@ -1020,6 +1698,21 @@ struct OctagonReducedSWKBReduction {
   ReducedProductReductionResult reduce(OctagonState &oct,
                                        ReducedSplitWrappedKnownBitsState &swkb,
                                        std::size_t maxSteps) const {
+    return reduceImpl(oct, swkb, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(OctagonState &oct, ReducedSplitWrappedKnownBitsState &swkb,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(oct, swkb, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(OctagonState &oct, ReducedSplitWrappedKnownBitsState &swkb,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
     using namespace reduced_product_detail;
     auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
       oct.setBottom(true);
@@ -1028,112 +1721,265 @@ struct OctagonReducedSWKBReduction {
     };
     if (isOctagonBottom(oct) || swkb.isBottom())
       return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
 
     VarWorklist worklist;
-    worklist.pushAll(OctagonDomain::trackedVariables(oct));
-    worklist.pushAll(
-        SplitWrappedIntervalDomain::trackedVariables(swkb.splitWrapped));
-    worklist.pushAll(KnownBitsDomain::trackedVariables(swkb.knownBits));
-
-    std::unordered_map<const llvm::Value *, Interval> octIvCache;
-    for (const llvm::Value *v : OctagonDomain::trackedVariables(oct)) {
-      if (isTrackedIntVar(v))
-        octIvCache[v] = OctagonDomain::queryInterval(oct, v);
-    }
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> octIvCache;
+    std::vector<const llvm::Value *> idxToVar;
+    std::size_t idxToVarMatrixVars = 0;
+    auto ensureIdxToVar = [&]() {
+      const std::size_t nVars = oct.matrix().numVars();
+      if (idxToVar.size() == nVars && idxToVarMatrixVars == nVars)
+        return;
+      idxToVar.assign(nVars, nullptr);
+      for (const auto &kv : oct.varToIndex()) {
+        if (kv.second < nVars)
+          idxToVar[kv.second] = kv.first;
+      }
+      idxToVarMatrixVars = nVars;
+    };
+    llvm::SmallVector<const llvm::Value *, 16> compOtherVars;
+    auto prepareComponentSnapshot = [&](const llvm::Value *v) -> bool {
+      compOtherVars.clear();
+      auto vIt = oct.varToIndex().find(v);
+      if (vIt == oct.varToIndex().end() ||
+          !oct.matrix().hasBinaryConstraintOnVar(vIt->second))
+        return false;
+      ensureIdxToVar();
+      const OctagonMatrix &closed = oct.closedMatrix();
+      const std::size_t nVars = closed.numVars();
+      llvm::SmallVector<std::size_t, 16> queue;
+      llvm::SmallDenseSet<std::size_t, 16> visited;
+      visited.insert(vIt->second);
+      queue.push_back(vIt->second);
+      for (std::size_t head = 0; head < queue.size(); ++head) {
+        const std::size_t cur = queue[head];
+        for (int sv = 0; sv < 2; ++sv) {
+          const std::size_t node = 2 * cur + sv;
+          closed.forEachRowEntry(node, [&](std::size_t col, int64_t) {
+            const std::size_t nb = col / 2;
+            if (nb < nVars && visited.insert(nb).second)
+              queue.push_back(nb);
+          });
+          for (std::size_t r : closed.preds(node)) {
+            const std::size_t nb = r / 2;
+            if (nb < nVars && visited.insert(nb).second)
+              queue.push_back(nb);
+          }
+        }
+      }
+      for (std::size_t k = 1; k < queue.size(); ++k) {
+        const std::size_t uIdx = queue[k];
+        const llvm::Value *u = (uIdx < idxToVar.size()) ? idxToVar[uIdx] : nullptr;
+        if (!u || !isTrackedIntVar(u))
+          continue;
+        compOtherVars.push_back(u);
+        if (octIvCache.find(u) == octIvCache.end())
+          octIvCache.try_emplace(u, octVarIntervalFast(oct, closed, u));
+      }
+      return !compOtherVars.empty();
+    };
+    auto enqueueChangedComponent = [&]() {
+      if (compOtherVars.empty())
+        return;
+      const OctagonMatrix &closed = oct.closedMatrix();
+      for (const llvm::Value *u : compOtherVars) {
+        const Interval cur = octVarIntervalFast(oct, closed, u);
+        auto it = octIvCache.find(u);
+        if (it == octIvCache.end() || !(it->second == cur)) {
+          octIvCache[u] = cur;
+          worklist.push(u);
+        }
+      }
+      idxToVar.clear();
+    };
 
     std::size_t steps = 0;
-    while (!worklist.empty()) {
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar = [&](const llvm::Value *v,
+                          const SplitWrappedInterval *preSw,
+                          const KnownBitsValue *preKb) -> StepStatus {
       if (steps >= maxSteps)
-        return {ReducedProductStatus::BudgetExhausted, steps};
-      const llvm::Value *v = worklist.pop();
+        return StepStatus::BudgetExhausted;
       ++steps;
 
       const unsigned width = v->getType()->getIntegerBitWidth();
 
       // 1. Reduce SplitWrapped <-> KnownBits on `v`.
-      SplitWrappedInterval swVal = SplitWrappedIntervalDomain::querySplitWrapped(
-          swkb.splitWrapped, v);
+      SplitWrappedInterval swVal =
+          preSw ? *preSw
+                : SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped,
+                                                                v);
       KnownBitsValue kbVal =
-          KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
+          preKb ? *preKb
+                : KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
       if (swVal.isBottom() || kbVal.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
       if (SplitWrappedInterval::reduceWithKnownBits(swVal, kbVal)) {
         if (swVal.isBottom() || kbVal.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         swkb.splitWrapped.set(v, swVal);
         swkb.knownBits.set(v, kbVal);
         if (swkb.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
       }
 
       // 2. SWKB -> Octagon (using the meet of SW and KB signed intervals).
-      Interval octIv = OctagonDomain::queryInterval(oct, v);
+      Interval octIv = OctagonDomain::queryIntervalUnchecked(oct, v);
       if (octIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
       const Interval swkbIv =
           swVal.toSignedInterval().intersect(kbVal.toSignedInterval());
       if (swkbIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
 
       bool octChanged = false;
+      bool hasCompPeers = false;
       if (!swkbIv.isTop()) {
         const Interval combined = octIv.intersect(swkbIv);
         if (combined.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (!(combined == octIv)) {
+          hasCompPeers = prepareComponentSnapshot(v);
           OctagonDomain::refineInterval(oct, v, combined);
-          if (isOctagonBottom(oct))
-            return failBottom(steps);
+          if (oct.isBottom())
+            return StepStatus::Bottom;
+          octIv = OctagonDomain::queryIntervalUnchecked(oct, v);
+          if (octIv.isBottom())
+            return StepStatus::Bottom;
+          idxToVar.clear();
           octChanged = true;
         }
       }
-
-      // 3. Octagon -> SplitWrapped & KnownBits, followed by SW <-> KB closure.
-      octIv = OctagonDomain::queryInterval(oct, v);
-      if (octIv.isBottom())
-        return failBottom(steps);
       octIvCache[v] = octIv;
 
+      // 3. Octagon -> SplitWrapped & KnownBits, followed by SW <-> KB closure.
       bool swkbChanged = false;
       if (!octIv.isTop()) {
         const SplitWrappedInterval swBefore = swVal;
         const KnownBitsValue kbBefore = kbVal;
-        SplitWrappedIntervalDomain::refineInterval(swkb.splitWrapped, v, octIv);
-        if (swkb.splitWrapped.isBottom())
-          return failBottom(steps);
+        if (width == 1 || !(swVal.toSignedInterval() == octIv)) {
+          SplitWrappedIntervalDomain::refineInterval(swkb.splitWrapped, v, octIv);
+          if (swkb.splitWrapped.isBottom())
+            return StepStatus::Bottom;
+        }
         const llvm::ConstantRange cr = machine_integer::toRange(octIv, width);
         if (cr.isEmptySet())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         const KnownBitsValue fromOct = KnownBitsValue::fromConstantRange(cr);
         const KnownBitsValue kbMet = kbVal.meet(fromOct);
         if (kbMet.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (kbMet != kbVal) {
           KnownBitsDomain::refineKnownBits(swkb.knownBits, v, kbMet);
           if (swkb.knownBits.isBottom())
-            return failBottom(steps);
+            return StepStatus::Bottom;
         }
         SplitWrappedInterval swAfter =
             SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped, v);
         KnownBitsValue kbAfter =
             KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
         if (swAfter.isBottom() || kbAfter.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (SplitWrappedInterval::reduceWithKnownBits(swAfter, kbAfter)) {
           if (swAfter.isBottom() || kbAfter.isBottom())
-            return failBottom(steps);
+            return StepStatus::Bottom;
           swkb.splitWrapped.set(v, swAfter);
           swkb.knownBits.set(v, kbAfter);
           if (swkb.isBottom())
-            return failBottom(steps);
+            return StepStatus::Bottom;
         }
         swkbChanged = (swAfter != swBefore) || (kbAfter != kbBefore);
       }
 
-      if (octChanged)
-        enqueueChangedOctagonVars(oct, octIvCache, worklist);
+      if (octChanged && hasCompPeers)
+        enqueueChangedComponent();
       if (swkbChanged)
         worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = swkb.splitWrapped;
+      const KnownBitsState kbSnap = swkb.knownBits;
+      const OctagonState octSnap = oct;
+      const auto &swVals = swSnap.values();
+      const auto &kbVals = kbSnap.values();
+
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval *preSw =
+            (kv.second.width() == w) ? &kv.second : nullptr;
+        auto kbit = kbVals.find(v);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const KnownBitsValue *preKb =
+            (kbit != kbVals.end())
+                ? (kbit->second.bitWidth() == w ? &kbit->second : nullptr)
+                : &kbTop;
+        const StepStatus st = processVar(v, preSw, preKb);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : kbVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+        const KnownBitsValue *preKb =
+            (kv.second.bitWidth() == w ? &kv.second : nullptr);
+        const StepStatus st = processVar(v, &swTop, preKb);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      auto inSwOrKb = [&](const llvm::Value *v) {
+        return swVals.find(v) != swVals.end() || kbVals.find(v) != kbVals.end();
+      };
+      for (const auto &kv : octSnap.varToIndex()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || inSwOrKb(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const StepStatus st = processVar(v, &swTop, &kbTop);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+      for (const auto &kv : octSnap.overflowIntervals()) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v) || inSwOrKb(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const StepStatus st = processVar(v, &swTop, &kbTop);
+        if (st == StepStatus::Bottom)
+          return failBottom(steps);
+        if (st == StepStatus::BudgetExhausted)
+          return {ReducedProductStatus::BudgetExhausted, steps};
+      }
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st = processVar(v, nullptr, nullptr);
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
     }
     return {ReducedProductStatus::FixedPoint, steps};
   }
@@ -1194,6 +2040,21 @@ struct PackedOctagonSplitWrappedReduction {
   ReducedProductReductionResult reduce(PackedOctagonState &po,
                                        SplitWrappedIntervalState &sw,
                                        std::size_t maxSteps) const {
+    return reduceImpl(po, sw, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(PackedOctagonState &po, SplitWrappedIntervalState &sw,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(po, sw, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(PackedOctagonState &po, SplitWrappedIntervalState &sw,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
     using namespace reduced_product_detail;
     auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
       po.setBottom(true);
@@ -1202,69 +2063,180 @@ struct PackedOctagonSplitWrappedReduction {
     };
     if (isPackedOctagonBottom(po) || sw.isBottom())
       return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
 
     VarWorklist worklist;
-    worklist.pushAll(PackedOctagonDomain::trackedVariables(po));
-    worklist.pushAll(SplitWrappedIntervalDomain::trackedVariables(sw));
-
-    std::unordered_map<const llvm::Value *, Interval> poIvCache;
-    for (const llvm::Value *v : PackedOctagonDomain::trackedVariables(po)) {
-      if (isTrackedIntVar(v))
-        poIvCache[v] = PackedOctagonDomain::queryInterval(po, v);
-    }
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> poIvCache;
+    auto snapshotPackIfNeeded = [&](PackedOctagonState::PackId packId,
+                                    const llvm::Value *excludeVar) {
+      auto pack = po.packs().getPack(packId);
+      if (!pack)
+        return;
+      for (const llvm::Value *u : pack->indexToVar) {
+        if (u != excludeVar && isTrackedIntVar(u) &&
+            poIvCache.find(u) == poIvCache.end()) {
+          poIvCache.try_emplace(u, pack->queryInterval(u));
+        }
+      }
+    };
 
     std::size_t steps = 0;
-    while (!worklist.empty()) {
+    const bool hasPacks = !po.packs().packsEmpty();
+    std::size_t matchedPoPacked = 0;
+    std::size_t matchedPoUnary = 0;
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar = [&](const llvm::Value *v,
+                          const SplitWrappedInterval &swVal,
+                          const std::optional<PackedOctagonState::PackId> *knownPackId,
+                          const Interval *knownUnary,
+                          bool countInitialMatch) -> StepStatus {
       if (steps >= maxSteps)
-        return {ReducedProductStatus::BudgetExhausted, steps};
-      const llvm::Value *v = worklist.pop();
+        return StepStatus::BudgetExhausted;
       ++steps;
 
-      const SplitWrappedInterval swVal =
-          SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
       if (swVal.isBottom())
-        return failBottom(steps);
-      Interval poIv = PackedOctagonDomain::queryInterval(po, v);
+        return StepStatus::Bottom;
+      std::optional<PackedOctagonState::PackId> packId;
+      Interval poIv = Interval::top();
+      if (knownUnary != nullptr) {
+        poIv = *knownUnary;
+      } else {
+        if (knownPackId)
+          packId = *knownPackId;
+        else if (hasPacks)
+          packId = po.packs().findPackId(v);
+        if (packId) {
+          if (countInitialMatch)
+            ++matchedPoPacked;
+          if (auto pack = po.packs().getPack(*packId))
+            poIv = pack->queryInterval(v);
+        } else if (const Interval *u = po.packs().findUnary(v)) {
+          if (countInitialMatch)
+            ++matchedPoUnary;
+          poIv = *u;
+        }
+      }
       if (poIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
 
       bool poChanged = false;
       const Interval swSignedIv = swVal.toSignedInterval();
       if (swSignedIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
       if (!swSignedIv.isTop()) {
         const Interval combined = poIv.intersect(swSignedIv);
         if (combined.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (!(combined == poIv)) {
-          PackedOctagonDomain::refineInterval(po, v, combined);
-          if (isPackedOctagonBottom(po))
-            return failBottom(steps);
+          if (packId) {
+            snapshotPackIfNeeded(*packId, v);
+            PackedOctagonDomain::refineInterval(po, v, combined);
+            if (po.isBottom())
+              return StepStatus::Bottom;
+            poIv = PackedOctagonDomain::queryIntervalUnchecked(po, v);
+            if (poIv.isBottom())
+              return StepStatus::Bottom;
+          } else {
+            po.packs().setUnary(v, combined);
+            poIv = combined;
+          }
           poChanged = true;
         }
       }
 
-      poIv = PackedOctagonDomain::queryInterval(po, v);
-      if (poIv.isBottom())
-        return failBottom(steps);
-      poIvCache[v] = poIv;
+      if (packId)
+        poIvCache[v] = poIv;
 
       bool swChanged = false;
-      if (!poIv.isTop()) {
+      if (!poIv.isTop() &&
+          (v->getType()->getIntegerBitWidth() == 1 || !(swSignedIv == poIv))) {
         SplitWrappedIntervalDomain::refineInterval(sw, v, poIv);
         if (sw.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         const SplitWrappedInterval swAfter =
             SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
         if (swAfter.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         swChanged = (swAfter != swVal);
       }
 
-      if (poChanged)
+      if (poChanged && packId)
         enqueueChangedPackedOctagonVars(po, v, poIvCache, worklist);
       if (swChanged)
         worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = sw;
+      const PackedOctagonState poSnap = po;
+      const auto &swVals = swSnap.values();
+
+      StepStatus exitSt = StepStatus::Continue;
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval swVal =
+            (kv.second.width() == w)
+                ? kv.second
+                : SplitWrappedIntervalDomain::querySplitWrapped(sw, v);
+        exitSt = processVar(v, swVal, nullptr, nullptr, true);
+        if (exitSt != StepStatus::Continue)
+          break;
+      }
+      if (exitSt == StepStatus::Continue && hasPacks &&
+          matchedPoPacked < poSnap.packs().packedVarCount()) {
+        poSnap.packs().forEachPackWhile(
+            [&](PackedOctagonState::PackId id,
+                const PackedOctagonState::PackMap::PackEntry &entry) {
+              const std::optional<PackedOctagonState::PackId> pid(id);
+              for (const llvm::Value *v : *entry.vars) {
+                if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+                  continue;
+                exitSt = processVar(
+                    v,
+                    SplitWrappedInterval::top(
+                        v->getType()->getIntegerBitWidth()),
+                    &pid, nullptr, false);
+                if (exitSt != StepStatus::Continue)
+                  return false;
+              }
+              return true;
+            });
+      }
+      if (exitSt == StepStatus::Continue &&
+          matchedPoUnary < poSnap.packs().unaryVarCount()) {
+        poSnap.packs().forEachUnaryWhile(
+            [&](const llvm::Value *v, const Interval &u) {
+              if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+                return true;
+              exitSt = processVar(
+                  v,
+                  SplitWrappedInterval::top(v->getType()->getIntegerBitWidth()),
+                  nullptr, &u, false);
+              return exitSt == StepStatus::Continue;
+            });
+      }
+      if (exitSt == StepStatus::Bottom)
+        return failBottom(steps);
+      if (exitSt == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st =
+          processVar(v, SplitWrappedIntervalDomain::querySplitWrapped(sw, v),
+                     nullptr, nullptr, false);
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
     }
     return {ReducedProductStatus::FixedPoint, steps};
   }
@@ -1276,6 +2248,21 @@ struct PackedOctagonReducedSWKBReduction {
   ReducedProductReductionResult reduce(PackedOctagonState &po,
                                        ReducedSplitWrappedKnownBitsState &swkb,
                                        std::size_t maxSteps) const {
+    return reduceImpl(po, swkb, nullptr, maxSteps);
+  }
+
+  ReducedProductReductionResult
+  reduceSubset(PackedOctagonState &po, ReducedSplitWrappedKnownBitsState &swkb,
+               const llvm::SmallVectorImpl<const llvm::Value *> &seeds,
+               std::size_t maxSteps) const {
+    return reduceImpl(po, swkb, &seeds, maxSteps);
+  }
+
+private:
+  ReducedProductReductionResult
+  reduceImpl(PackedOctagonState &po, ReducedSplitWrappedKnownBitsState &swkb,
+             const llvm::SmallVectorImpl<const llvm::Value *> *seeds,
+             std::size_t maxSteps) const {
     using namespace reduced_product_detail;
     auto failBottom = [&](std::size_t steps) -> ReducedProductReductionResult {
       po.setBottom(true);
@@ -1284,109 +2271,245 @@ struct PackedOctagonReducedSWKBReduction {
     };
     if (isPackedOctagonBottom(po) || swkb.isBottom())
       return failBottom(0);
+    if (seeds && seeds->empty())
+      return {ReducedProductStatus::FixedPoint, 0};
 
     VarWorklist worklist;
-    worklist.pushAll(PackedOctagonDomain::trackedVariables(po));
-    worklist.pushAll(
-        SplitWrappedIntervalDomain::trackedVariables(swkb.splitWrapped));
-    worklist.pushAll(KnownBitsDomain::trackedVariables(swkb.knownBits));
-
-    std::unordered_map<const llvm::Value *, Interval> poIvCache;
-    for (const llvm::Value *v : PackedOctagonDomain::trackedVariables(po)) {
-      if (isTrackedIntVar(v))
-        poIvCache[v] = PackedOctagonDomain::queryInterval(po, v);
-    }
+    llvm::SmallDenseMap<const llvm::Value *, Interval, 16> poIvCache;
+    auto snapshotPackIfNeeded = [&](PackedOctagonState::PackId packId,
+                                    const llvm::Value *excludeVar) {
+      auto pack = po.packs().getPack(packId);
+      if (!pack)
+        return;
+      for (const llvm::Value *u : pack->indexToVar) {
+        if (u != excludeVar && isTrackedIntVar(u) &&
+            poIvCache.find(u) == poIvCache.end()) {
+          poIvCache.try_emplace(u, pack->queryInterval(u));
+        }
+      }
+    };
 
     std::size_t steps = 0;
-    while (!worklist.empty()) {
+    const bool hasPacks = !po.packs().packsEmpty();
+    std::size_t matchedPoPacked = 0;
+    std::size_t matchedPoUnary = 0;
+    enum class StepStatus { Continue, Bottom, BudgetExhausted };
+    auto processVar =
+        [&](const llvm::Value *v, const SplitWrappedInterval *preSw,
+            const KnownBitsValue *preKb,
+            const std::optional<PackedOctagonState::PackId> *knownPackId,
+            const Interval *knownUnary, bool countInitialMatch) -> StepStatus {
       if (steps >= maxSteps)
-        return {ReducedProductStatus::BudgetExhausted, steps};
-      const llvm::Value *v = worklist.pop();
+        return StepStatus::BudgetExhausted;
       ++steps;
 
       const unsigned width = v->getType()->getIntegerBitWidth();
 
-      SplitWrappedInterval swVal = SplitWrappedIntervalDomain::querySplitWrapped(
-          swkb.splitWrapped, v);
+      SplitWrappedInterval swVal =
+          preSw ? *preSw
+                : SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped,
+                                                                v);
       KnownBitsValue kbVal =
-          KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
+          preKb ? *preKb
+                : KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
       if (swVal.isBottom() || kbVal.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
       if (SplitWrappedInterval::reduceWithKnownBits(swVal, kbVal)) {
         if (swVal.isBottom() || kbVal.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         swkb.splitWrapped.set(v, swVal);
         swkb.knownBits.set(v, kbVal);
         if (swkb.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
       }
 
-      Interval poIv = PackedOctagonDomain::queryInterval(po, v);
+      std::optional<PackedOctagonState::PackId> packId;
+      Interval poIv = Interval::top();
+      if (knownUnary != nullptr) {
+        poIv = *knownUnary;
+      } else {
+        if (knownPackId)
+          packId = *knownPackId;
+        else if (hasPacks)
+          packId = po.packs().findPackId(v);
+        if (packId) {
+          if (countInitialMatch)
+            ++matchedPoPacked;
+          if (auto pack = po.packs().getPack(*packId))
+            poIv = pack->queryInterval(v);
+        } else if (const Interval *u = po.packs().findUnary(v)) {
+          if (countInitialMatch)
+            ++matchedPoUnary;
+          poIv = *u;
+        }
+      }
       if (poIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
       const Interval swkbIv =
           swVal.toSignedInterval().intersect(kbVal.toSignedInterval());
       if (swkbIv.isBottom())
-        return failBottom(steps);
+        return StepStatus::Bottom;
 
       bool poChanged = false;
       if (!swkbIv.isTop()) {
         const Interval combined = poIv.intersect(swkbIv);
         if (combined.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (!(combined == poIv)) {
-          PackedOctagonDomain::refineInterval(po, v, combined);
-          if (isPackedOctagonBottom(po))
-            return failBottom(steps);
+          if (packId) {
+            snapshotPackIfNeeded(*packId, v);
+            PackedOctagonDomain::refineInterval(po, v, combined);
+            if (po.isBottom())
+              return StepStatus::Bottom;
+            poIv = PackedOctagonDomain::queryIntervalUnchecked(po, v);
+            if (poIv.isBottom())
+              return StepStatus::Bottom;
+          } else {
+            po.packs().setUnary(v, combined);
+            poIv = combined;
+          }
           poChanged = true;
         }
       }
 
-      poIv = PackedOctagonDomain::queryInterval(po, v);
-      if (poIv.isBottom())
-        return failBottom(steps);
-      poIvCache[v] = poIv;
+      if (packId)
+        poIvCache[v] = poIv;
 
       bool swkbChanged = false;
       if (!poIv.isTop()) {
         const SplitWrappedInterval swBefore = swVal;
         const KnownBitsValue kbBefore = kbVal;
-        SplitWrappedIntervalDomain::refineInterval(swkb.splitWrapped, v, poIv);
-        if (swkb.splitWrapped.isBottom())
-          return failBottom(steps);
+        if (width == 1 || !(swVal.toSignedInterval() == poIv)) {
+          SplitWrappedIntervalDomain::refineInterval(swkb.splitWrapped, v, poIv);
+          if (swkb.splitWrapped.isBottom())
+            return StepStatus::Bottom;
+        }
         const llvm::ConstantRange cr = machine_integer::toRange(poIv, width);
         if (cr.isEmptySet())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         const KnownBitsValue fromPo = KnownBitsValue::fromConstantRange(cr);
         const KnownBitsValue kbMet = kbVal.meet(fromPo);
         if (kbMet.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (kbMet != kbVal) {
           swkb.knownBits.set(v, kbMet);
           if (swkb.knownBits.isBottom())
-            return failBottom(steps);
+            return StepStatus::Bottom;
         }
         SplitWrappedInterval swAfter =
             SplitWrappedIntervalDomain::querySplitWrapped(swkb.splitWrapped, v);
         KnownBitsValue kbAfter =
             KnownBitsDomain::queryKnownBits(swkb.knownBits, v);
         if (swAfter.isBottom() || kbAfter.isBottom())
-          return failBottom(steps);
+          return StepStatus::Bottom;
         if (SplitWrappedInterval::reduceWithKnownBits(swAfter, kbAfter)) {
           if (swAfter.isBottom() || kbAfter.isBottom())
-            return failBottom(steps);
+            return StepStatus::Bottom;
           swkb.splitWrapped.set(v, swAfter);
           swkb.knownBits.set(v, kbAfter);
           if (swkb.isBottom())
-            return failBottom(steps);
+            return StepStatus::Bottom;
         }
         swkbChanged = (swAfter != swBefore) || (kbAfter != kbBefore);
       }
 
-      if (poChanged)
+      if (poChanged && packId)
         enqueueChangedPackedOctagonVars(po, v, poIvCache, worklist);
       if (swkbChanged)
         worklist.push(v);
+      return StepStatus::Continue;
+    };
+
+    if (seeds) {
+      worklist.pushAll(*seeds);
+    } else {
+      const SplitWrappedIntervalState swSnap = swkb.splitWrapped;
+      const KnownBitsState kbSnap = swkb.knownBits;
+      const PackedOctagonState poSnap = po;
+      const auto &swVals = swSnap.values();
+      const auto &kbVals = kbSnap.values();
+
+      StepStatus exitSt = StepStatus::Continue;
+      for (const auto &kv : swVals) {
+        const llvm::Value *v = kv.first;
+        if (!isTrackedIntVar(v))
+          continue;
+        const unsigned w = v->getType()->getIntegerBitWidth();
+        const SplitWrappedInterval *preSw =
+            (kv.second.width() == w) ? &kv.second : nullptr;
+        auto kbit = kbVals.find(v);
+        const KnownBitsValue kbTop = KnownBitsValue::top(w);
+        const KnownBitsValue *preKb =
+            (kbit != kbVals.end())
+                ? (kbit->second.bitWidth() == w ? &kbit->second : nullptr)
+                : &kbTop;
+        exitSt = processVar(v, preSw, preKb, nullptr, nullptr, true);
+        if (exitSt != StepStatus::Continue)
+          break;
+      }
+      if (exitSt == StepStatus::Continue) {
+        for (const auto &kv : kbVals) {
+          const llvm::Value *v = kv.first;
+          if (!isTrackedIntVar(v) || swVals.find(v) != swVals.end())
+            continue;
+          const unsigned w = v->getType()->getIntegerBitWidth();
+          const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+          const KnownBitsValue *preKb =
+              (kv.second.bitWidth() == w) ? &kv.second : nullptr;
+          exitSt = processVar(v, &swTop, preKb, nullptr, nullptr, true);
+          if (exitSt != StepStatus::Continue)
+            break;
+        }
+      }
+      auto inSwOrKb = [&](const llvm::Value *v) {
+        return swVals.find(v) != swVals.end() || kbVals.find(v) != kbVals.end();
+      };
+      if (exitSt == StepStatus::Continue && hasPacks &&
+          matchedPoPacked < poSnap.packs().packedVarCount()) {
+        poSnap.packs().forEachPackWhile(
+            [&](PackedOctagonState::PackId id,
+                const PackedOctagonState::PackMap::PackEntry &entry) {
+              const std::optional<PackedOctagonState::PackId> pid(id);
+              for (const llvm::Value *v : *entry.vars) {
+                if (!isTrackedIntVar(v) || inSwOrKb(v))
+                  continue;
+                const unsigned w = v->getType()->getIntegerBitWidth();
+                const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+                const KnownBitsValue kbTop = KnownBitsValue::top(w);
+                exitSt = processVar(v, &swTop, &kbTop, &pid, nullptr, false);
+                if (exitSt != StepStatus::Continue)
+                  return false;
+              }
+              return true;
+            });
+      }
+      if (exitSt == StepStatus::Continue &&
+          matchedPoUnary < poSnap.packs().unaryVarCount()) {
+        poSnap.packs().forEachUnaryWhile(
+            [&](const llvm::Value *v, const Interval &u) {
+              if (!isTrackedIntVar(v) || inSwOrKb(v))
+                return true;
+              const unsigned w = v->getType()->getIntegerBitWidth();
+              const SplitWrappedInterval swTop = SplitWrappedInterval::top(w);
+              const KnownBitsValue kbTop = KnownBitsValue::top(w);
+              exitSt = processVar(v, &swTop, &kbTop, nullptr, &u, false);
+              return exitSt == StepStatus::Continue;
+            });
+      }
+      if (exitSt == StepStatus::Bottom)
+        return failBottom(steps);
+      if (exitSt == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
+    }
+
+    while (!worklist.empty()) {
+      const llvm::Value *v = worklist.pop();
+      const StepStatus st =
+          processVar(v, nullptr, nullptr, nullptr, nullptr, false);
+      if (st == StepStatus::Bottom)
+        return failBottom(steps);
+      if (st == StepStatus::BudgetExhausted)
+        return {ReducedProductStatus::BudgetExhausted, steps};
     }
     return {ReducedProductStatus::FixedPoint, steps};
   }

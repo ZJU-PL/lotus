@@ -6,7 +6,10 @@
 
 #include "Verification/Sifa/Domain/Primitives/OctagonMatrix.h"
 
+#include "llvm/ADT/SmallVector.h"
+
 #include <algorithm>
+#include <cstring>
 #include <deque>
 #include <functional>
 #include <limits>
@@ -24,15 +27,19 @@ std::size_t OctagonMatrix::explicitEntryCount() const {
 }
 
 std::size_t OctagonMatrix::estimatedMemoryBytes() const {
-  std::size_t bytes = rows_.capacity() * sizeof(std::vector<Entry>) +
-                      preds_.capacity() * sizeof(std::vector<std::size_t>) +
+  std::size_t bytes = rows_.capacity() * sizeof(rows_[0]) +
+                      preds_.capacity() * sizeof(preds_[0]) +
                       unaryVal_.capacity() * sizeof(int64_t) +
                       unaryFinite_.capacity() * sizeof(std::uint8_t) +
                       potentials_.capacity() * sizeof(int64_t);
-  for (const auto &row : rows_)
-    bytes += row.capacity() * sizeof(Entry);
-  for (const auto &pred : preds_)
-    bytes += pred.capacity() * sizeof(std::size_t);
+  for (const auto &row : rows_) {
+    if (row.capacity() > 4)
+      bytes += row.capacity() * sizeof(Entry);
+  }
+  for (const auto &pred : preds_) {
+    if (pred.capacity() > 4)
+      bytes += pred.capacity() * sizeof(std::size_t);
+  }
   return bytes;
 }
 
@@ -47,6 +54,24 @@ void OctagonMatrix::clear() {
   sparseClosed_ = (dim_ == 0);
   potentials_.clear();
   potentialsValid_ = (dim_ == 0);
+  maybeNegSelfLoop_ = false;
+}
+
+void OctagonMatrix::initializeEmptyClosed() {
+  for (std::size_t node = 0; node < dim_; ++node) {
+    auto &row = rows_[node];
+    row.clear();
+    row.push_back(Entry{node, 0});
+    auto &pred = preds_[node];
+    pred.clear();
+    pred.push_back(node);
+  }
+  std::fill(unaryFinite_.begin(), unaryFinite_.end(), 0);
+  potentials_.assign(dim_, 0);
+  potentialsValid_ = true;
+  implicitUnaryStrengthened_ = true;
+  sparseClosed_ = true;
+  maybeNegSelfLoop_ = false;
 }
 
 void OctagonMatrix::resize(std::size_t nVars) {
@@ -84,7 +109,7 @@ void OctagonMatrix::resize(std::size_t nVars) {
     for (std::size_t r : preds_[u]) {
       if (r < newDim) {
         auto &row = rows_[r];
-        auto it = std::lower_bound(
+        auto *it = std::lower_bound(
             row.begin(), row.end(), u,
             [](const Entry &e, std::size_t target) { return e.col < target; });
         if (it != row.end() && it->col == u)
@@ -121,7 +146,7 @@ std::optional<int64_t> OctagonMatrix::getExplicit(std::size_t i, std::size_t j) 
     return unaryVal_[i];
   }
   const auto &row = rows_[i];
-  auto it = std::lower_bound(
+  const auto *it = std::lower_bound(
       row.begin(), row.end(), j,
       [](const Entry &e, std::size_t target) { return e.col < target; });
   if (it == row.end() || it->col != j)
@@ -385,7 +410,7 @@ bool OctagonMatrix::relaxDirectedEdgeSparse(std::size_t from, std::size_t to,
   }
   // Collect sparse incoming edges directly from reverse adjacency preds_[from]
   // and sparse outgoing edges from rows_[to] in O(deg_in + deg_out).
-  std::vector<std::pair<std::size_t, int64_t>> incoming;
+  llvm::SmallVector<std::pair<std::size_t, int64_t>, 32> incoming;
   incoming.reserve(preds_[from].size() + 1);
   bool hasSelfIn = false;
   for (std::size_t src : preds_[from]) {
@@ -399,7 +424,7 @@ bool OctagonMatrix::relaxDirectedEdgeSparse(std::size_t from, std::size_t to,
   if (!hasSelfIn)
     incoming.emplace_back(from, 0);
 
-  std::vector<std::pair<std::size_t, int64_t>> outgoing;
+  llvm::SmallVector<std::pair<std::size_t, int64_t>, 32> outgoing;
   outgoing.reserve(rows_[to].size() + 1);
   bool hasSelfOut = false;
   for (const Entry &e : rows_[to]) {
@@ -460,6 +485,7 @@ OctagonMatrix::ClosureUpdate OctagonMatrix::closeAfterEdge(std::size_t u,
     }
   }
   if (!safe) {
+    sparseClosed_ = false;
     setMinExplicit(u, v, c);
     setMinExplicit(v ^ 1, u ^ 1, c);
     strongClosureInPlace();
@@ -496,33 +522,98 @@ OctagonMatrix::ClosureUpdate OctagonMatrix::tightenAndClose(std::size_t i,
     potentialsValid_ = false;
     return ClosureUpdate::Bottom;
   }
+  if (sparseClosed_) {
+    const auto old = get(i, j), coherent = get(j ^ 1, i ^ 1);
+    if (old && *old <= c && coherent && *coherent <= c)
+      return ClosureUpdate::Unchanged;
+  }
 
-  // With edge magnitudes bounded by B, a simple path has at most d-1
-  // edges, and Floyd's sums use at most 2(d-1) edges. The two incremental
-  // updates use at most three and then seven original bounds. This guard
-  // certifies that the incremental fast path can use exact int64 arithmetic.
+  // Partition ONLY the connected component of {i, i^1, j, j^1} to scope both
+  // the int64 overflow certification and any wide-128 fallback.
+  llvm::SmallVector<std::uint8_t, 64> visitedVar(n_, 0);
+  llvm::SmallVector<std::size_t, 32> compVars;
+  auto pushVar = [&](std::size_t v) {
+    if (v < n_ && !visitedVar[v]) {
+      visitedVar[v] = 1;
+      compVars.push_back(v);
+    }
+  };
+  pushVar(i / 2);
+  pushVar(j / 2);
+  for (std::size_t head = 0; head < compVars.size(); ++head) {
+    const std::size_t v = compVars[head];
+    for (int sv = 0; sv < 2; ++sv) {
+      const std::size_t node = 2 * v + sv;
+      for (const Entry &e : rows_[node])
+        pushVar(e.col / 2);
+      for (std::size_t r : preds_[node])
+        pushVar(r / 2);
+    }
+  }
+
+  // With edge magnitudes bounded by B inside this component (2*k nodes), a
+  // simple path has at most m-1 edges, and Floyd's sums use at most 2(m-1)
+  // edges. The two incremental updates use at most three and then seven
+  // original bounds. This guard certifies exact int64 arithmetic.
+  const std::size_t m = 2 * compVars.size();
   const __int128 divisor =
-      std::max<__int128>(7, 2 * static_cast<__int128>(dim_));
+      std::max<__int128>(7, 2 * static_cast<__int128>(m));
   const int64_t safeMagnitude =
       static_cast<int64_t>(std::numeric_limits<int64_t>::max() / divisor);
   bool safe = c >= -safeMagnitude && c <= safeMagnitude;
-  for (std::size_t row = 0; row < dim_ && safe; ++row) {
-    for (const Entry &e : rows_[row]) {
-      if (e.val < -safeMagnitude || e.val > safeMagnitude) {
-        safe = false;
-        break;
+  for (std::size_t idx = 0; idx < compVars.size() && safe; ++idx) {
+    const std::size_t v = compVars[idx];
+    for (int sv = 0; sv < 2 && safe; ++sv) {
+      for (const Entry &e : rows_[2 * v + sv]) {
+        if (e.val < -safeMagnitude || e.val > safeMagnitude) {
+          safe = false;
+          break;
+        }
       }
     }
   }
   if (!safe) {
+    if (sparseClosed_) {
+      setMinExplicit(i, j, c);
+      setMinExplicit(j ^ 1, i ^ 1, c);
+      potentialsValid_ = false;
+      if (compVars.size() == 1) {
+        const std::size_t v = compVars[0];
+        setMinExplicit(2 * v, 2 * v, 0);
+        setMinExplicit(2 * v + 1, 2 * v + 1, 0);
+        if (!closeUnaryPair(2 * v, 2 * v + 1)) {
+          sparseClosed_ = false;
+        }
+      } else {
+        std::sort(compVars.begin(), compVars.end());
+        llvm::SmallVector<std::size_t, 64> nodes;
+        nodes.reserve(m);
+        llvm::SmallVector<std::size_t, 128> nodeToLocal(dim_, dim_);
+        for (std::size_t idx = 0; idx < compVars.size(); ++idx) {
+          const std::size_t v = compVars[idx];
+          nodes.push_back(2 * v);
+          nodes.push_back(2 * v + 1);
+          nodeToLocal[2 * v] = 2 * idx;
+          nodeToLocal[2 * v + 1] = 2 * idx + 1;
+        }
+        if (!closeComponentWide128(nodes.data(), m, nodeToLocal.data())) {
+          implicitUnaryStrengthened_ = false;
+          sparseClosed_ = false;
+        }
+      }
+      return ClosureUpdate::FullClosure;
+    }
+    sparseClosed_ = false;
     setMinExplicit(i, j, c);
     setMinExplicit(j ^ 1, i ^ 1, c);
     strongClosureInPlace();
     return ClosureUpdate::FullClosure;
   }
 
-  for (std::size_t node = 0; node < dim_; ++node)
-    setMinExplicit(node, node, 0);
+  if (!sparseClosed_) {
+    for (std::size_t node = 0; node < dim_; ++node)
+      setMinExplicit(node, node, 0);
+  }
   const auto old = get(i, j), coherent = get(j ^ 1, i ^ 1);
   if (old && *old <= c && coherent && *coherent <= c)
     return ClosureUpdate::Unchanged;
@@ -553,7 +644,7 @@ OctagonMatrix::ClosureUpdate OctagonMatrix::tightenAndClose(std::size_t i,
 
   // Tighten unary bounds and propagate any tightened unary bounds within
   // affected explicit components, then re-enable implicit unary strengthening.
-  if (!tightenUnaryAndLocalStrengthen(i, j))
+  if (!tightenUnaryAndLocalStrengthenVars(compVars.data(), compVars.size()))
     return ClosureUpdate::Bottom;
   if (hasNegativeSelfLoop()) {
     sparseClosed_ = false;
@@ -562,6 +653,132 @@ OctagonMatrix::ClosureUpdate OctagonMatrix::tightenAndClose(std::size_t i,
   }
   sparseClosed_ = true;
   return ClosureUpdate::Incremental;
+}
+
+bool OctagonMatrix::setIsolatedUnaryClosed(std::size_t varIdx,
+                                           std::optional<int64_t> lower,
+                                           std::optional<int64_t> upper) {
+  if (varIdx >= n_)
+    return true;
+  if (hasNegativeSelfLoop()) {
+    sparseClosed_ = false;
+    potentialsValid_ = false;
+    return false;
+  }
+  const std::size_t a = 2 * varIdx;
+  const std::size_t b = 2 * varIdx + 1;
+  setMinExplicit(a, a, 0);
+  setMinExplicit(b, b, 0);
+  if (upper)
+    setMinExplicit(b, a, *upper);
+  if (lower)
+    setMinExplicit(a, b, *lower);
+  if (!closeUnaryPair(a, b)) {
+    sparseClosed_ = false;
+    potentialsValid_ = false;
+    return false;
+  }
+  if (potentialsValid_ && potentials_.size() == dim_) {
+    if ((unaryFinite_[a] &&
+         static_cast<__int128>(potentials_[a]) + unaryVal_[a] < potentials_[b]) ||
+        (unaryFinite_[b] &&
+         static_cast<__int128>(potentials_[b]) + unaryVal_[b] < potentials_[a])) {
+      potentialsValid_ = false;
+    }
+  }
+  implicitUnaryStrengthened_ = true;
+  return true;
+}
+
+bool OctagonMatrix::assignVarOffsetFromClosed(std::size_t dst,
+                                              std::size_t src,
+                                              int64_t offset) {
+  if (dst >= n_ || src >= n_ || dst == src || !sparseClosed_ ||
+      !implicitUnaryStrengthened_ || hasNegativeSelfLoop())
+    return false;
+  constexpr int64_t kQuarterMax = std::numeric_limits<int64_t>::max() / 4;
+  if (offset < -kQuarterMax || offset > kQuarterMax)
+    return false;
+
+  const std::size_t srcLo = 2 * src, srcHi = 2 * src + 1;
+  const std::size_t dstLo = 2 * dst, dstHi = 2 * dst + 1;
+
+  llvm::SmallVector<std::size_t, 16> neighbors;
+  neighbors.push_back(src);
+  auto addNeighborRow = [&](std::size_t r) {
+    for (const Entry &e : rows_[r]) {
+      const std::size_t v = e.col / 2;
+      if (v != dst && v != src)
+        neighbors.push_back(v);
+    }
+  };
+  addNeighborRow(srcLo);
+  addNeighborRow(srcHi);
+  std::sort(neighbors.begin(), neighbors.end());
+  neighbors.erase(std::unique(neighbors.begin(), neighbors.end()),
+                  neighbors.end());
+
+  struct EdgeWrite {
+    std::size_t row;
+    std::size_t col;
+    int64_t val;
+  };
+  llvm::SmallVector<EdgeWrite, 32> writes;
+  writes.reserve(4 + 8 * neighbors.size());
+  writes.push_back({dstLo, dstLo, 0});
+  writes.push_back({dstHi, dstHi, 0});
+
+  constexpr __int128 kI64Min = std::numeric_limits<int64_t>::min();
+  constexpr __int128 kI64Max = std::numeric_limits<int64_t>::max();
+  auto checkShift = [&](std::size_t r, std::size_t c, std::optional<int64_t> old,
+                        bool replaceI, bool replaceJ) -> bool {
+    if (!old)
+      return true;
+    const __int128 deltaI =
+        replaceI ? ((r & 1) ? -static_cast<__int128>(offset) : offset) : 0;
+    const __int128 deltaJ =
+        replaceJ ? ((c & 1) ? -static_cast<__int128>(offset) : offset) : 0;
+    const __int128 value = static_cast<__int128>(*old) + deltaJ - deltaI;
+    if (value < kI64Min || value > kI64Max)
+      return false;
+    writes.push_back({r, c, static_cast<int64_t>(value)});
+    return true;
+  };
+
+  if (unaryFinite_[srcLo]) {
+    if (!checkShift(dstLo, dstHi, unaryVal_[srcLo], true, true))
+      return false;
+  }
+  if (unaryFinite_[srcHi]) {
+    if (!checkShift(dstHi, dstLo, unaryVal_[srcHi], true, true))
+      return false;
+  }
+
+  for (std::size_t v : neighbors) {
+    for (int dBit = 0; dBit < 2; ++dBit) {
+      const std::size_t dNode = 2 * dst + dBit;
+      const std::size_t oldD = 2 * src + dBit;
+      for (int sv = 0; sv < 2; ++sv) {
+        const std::size_t vNode = 2 * v + sv;
+        auto oldOut =
+            oldD == vNode ? std::optional<int64_t>(0) : get(oldD, vNode);
+        if (!checkShift(dNode, vNode, oldOut, true, false))
+          return false;
+        auto oldIn =
+            vNode == oldD ? std::optional<int64_t>(0) : get(vNode, oldD);
+        if (!checkShift(vNode, dNode, oldIn, false, true))
+          return false;
+      }
+    }
+  }
+
+  relaxVarInPlace(dst);
+  for (const EdgeWrite &w : writes)
+    setExplicit(w.row, w.col, w.val);
+  potentialsValid_ = false;
+  implicitUnaryStrengthened_ = true;
+  sparseClosed_ = true;
+  return true;
 }
 
 OctagonMatrix OctagonMatrix::max(const OctagonMatrix &other) const {
@@ -628,6 +845,8 @@ OctagonMatrix OctagonMatrix::widenSimple(const OctagonMatrix &other) const {
 }
 
 void OctagonMatrix::strongClosureInPlace() {
+  if (sparseClosed_)
+    return;
   const std::size_t d = dim_;
   if (d == 0) {
     sparseClosed_ = true;
@@ -635,11 +854,7 @@ void OctagonMatrix::strongClosureInPlace() {
     return;
   }
 
-  // Coherence identifies the two graph encodings of each octagonal
-  // constraint. It is required by both strong and integer tight closure.
-  std::vector<std::tuple<std::size_t, std::size_t, int64_t>> coherentAdds;
   for (std::size_t i = 0; i < d; ++i) {
-    setMinExplicit(i, i, 0);
     for (const Entry &e : rows_[i]) {
       if (e.col == i && e.val < 0) {
         implicitUnaryStrengthened_ = false;
@@ -647,13 +862,12 @@ void OctagonMatrix::strongClosureInPlace() {
         potentialsValid_ = false;
         return;
       }
-      coherentAdds.emplace_back(e.col ^ 1, i ^ 1, e.val);
     }
   }
-  for (const auto &t : coherentAdds)
-    setMinExplicit(std::get<0>(t), std::get<1>(t), std::get<2>(t));
 
   if (n_ == 1) {
+    setMinExplicit(0, 0, 0);
+    setMinExplicit(1, 1, 0);
     if (!closeUnaryPair(0, 1)) {
       sparseClosed_ = false;
       potentialsValid_ = false;
@@ -666,8 +880,8 @@ void OctagonMatrix::strongClosureInPlace() {
   }
 
   // Partition variables into connected components over explicit binary edges
-  // in O(n + nnz) time.
-  std::vector<std::size_t> parent(n_);
+  // in O(n + nnz) time without mutating rows_ beforehand.
+  llvm::SmallVector<std::size_t, 64> parent(n_);
   for (std::size_t v = 0; v < n_; ++v)
     parent[v] = v;
   auto findRoot = [&](std::size_t x) -> std::size_t {
@@ -697,25 +911,42 @@ void OctagonMatrix::strongClosureInPlace() {
     }
   }
 
-  std::vector<std::vector<std::size_t>> compNodes(n_);
-  for (std::size_t v = 0; v < n_; ++v) {
+  // Build sorted per-component variable chains in flat SmallVectors (zero per-component allocs).
+  llvm::SmallVector<std::size_t, 64> compHead(n_, n_);
+  llvm::SmallVector<std::size_t, 64> nextVar(n_, n_);
+  llvm::SmallVector<std::size_t, 64> compCount(n_, 0);
+  for (std::size_t v = n_; v-- > 0;) {
     const std::size_t r = findRoot(v);
-    compNodes[r].push_back(2 * v);
-    compNodes[r].push_back(2 * v + 1);
+    nextVar[v] = compHead[r];
+    compHead[r] = v;
+    ++compCount[r];
   }
 
-  std::vector<std::size_t> nodeToLocal(d, d);
+  llvm::SmallVector<std::size_t, 128> nodeToLocal(d, d);
+  llvm::SmallVector<std::size_t, 64> nodes;
   for (std::size_t root = 0; root < n_; ++root) {
-    const auto &nodes = compNodes[root];
-    if (nodes.empty())
+    const std::size_t cnt = compCount[root];
+    if (cnt == 0)
       continue;
-    if (nodes.size() == 2) {
-      if (!closeUnaryPair(nodes[0], nodes[1])) {
+    if (cnt == 1) {
+      const std::size_t v = compHead[root];
+      const std::size_t a = 2 * v;
+      const std::size_t b = 2 * v + 1;
+      setMinExplicit(a, a, 0);
+      setMinExplicit(b, b, 0);
+      if (!closeUnaryPair(a, b)) {
         sparseClosed_ = false;
         potentialsValid_ = false;
         return;
       }
       continue;
+    }
+
+    nodes.clear();
+    nodes.reserve(2 * cnt);
+    for (std::size_t v = compHead[root]; v != n_; v = nextVar[v]) {
+      nodes.push_back(2 * v);
+      nodes.push_back(2 * v + 1);
     }
 
     const std::size_t m = nodes.size();
@@ -736,8 +967,8 @@ void OctagonMatrix::strongClosureInPlace() {
       }
     }
 
-    bool ok = safe ? closeComponentInt64(nodes, nodeToLocal)
-                   : closeComponentWide128(nodes, nodeToLocal);
+    bool ok = safe ? closeComponentInt64(nodes.data(), m, nodeToLocal.data())
+                   : closeComponentWide128(nodes.data(), m, nodeToLocal.data());
     for (std::size_t p = 0; p < m; ++p)
       nodeToLocal[nodes[p]] = d;
     if (!ok) {
@@ -856,6 +1087,7 @@ void OctagonMatrix::assignAffineFromClosed(std::size_t dst, std::size_t src, int
                             int64_t offset) {
   if (dst >= n_ || src >= n_ || (sign != 1 && sign != -1))
     return;
+  sparseClosed_ = false;
   const OctagonMatrix before = *this;
   const std::size_t dstLo = 2 * dst, dstHi = 2 * dst + 1;
 
@@ -994,14 +1226,26 @@ void OctagonMatrix::appendVarInPlace() {
   sparseClosed_ = false;
 }
 
+void OctagonMatrix::appendVarPreservingClosureInPlace() {
+  const bool wasClosedEmptyOrValid =
+      (dim_ == 0) || (sparseClosed_ && implicitUnaryStrengthened_);
+  appendVarInPlace();
+  if (wasClosedEmptyOrValid) {
+    const std::size_t a = dim_ - 2;
+    const std::size_t b = dim_ - 1;
+    rows_[a].push_back(Entry{a, 0});
+    preds_[a].push_back(a);
+    rows_[b].push_back(Entry{b, 0});
+    preds_[b].push_back(b);
+    implicitUnaryStrengthened_ = true;
+    sparseClosed_ = true;
+  }
+}
+
 void OctagonMatrix::shrinkToFit() {
   stride_ = dim_;
   rows_.shrink_to_fit();
-  for (auto &row : rows_)
-    row.shrink_to_fit();
   preds_.shrink_to_fit();
-  for (auto &pred : preds_)
-    pred.shrink_to_fit();
   unaryVal_.shrink_to_fit();
   unaryFinite_.shrink_to_fit();
   potentials_.shrink_to_fit();
@@ -1015,11 +1259,14 @@ OctagonMatrix OctagonMatrix::withAddedVar() const {
 }
 
 bool OctagonMatrix::hasNegativeSelfLoop() const {
+  if (!maybeNegSelfLoop_)
+    return false;
   for (std::size_t i = 0; i < dim_; ++i) {
     auto d = getExplicit(i, i);
     if (d && *d < 0)
       return true;
   }
+  maybeNegSelfLoop_ = false;
   return false;
 }
 
@@ -1044,7 +1291,7 @@ void OctagonMatrix::relaxVarInPlace(std::size_t varIdx) {
   // Remove incoming edges to lo and hi from forward adjacency in O(deg_in).
   auto eraseColFromRow = [&](std::size_t r, std::size_t col) {
     auto &row = rows_[r];
-    auto it = std::lower_bound(
+    auto *it = std::lower_bound(
         row.begin(), row.end(), col,
         [](const Entry &e, std::size_t target) { return e.col < target; });
     if (it != row.end() && it->col == col)
@@ -1092,15 +1339,31 @@ OctagonMatrix OctagonMatrix::rearrange(const std::vector<std::size_t> &copyInstr
     }
   }
   if (injective) {
+    std::fill(out.unaryFinite_.begin(), out.unaryFinite_.end(), 0);
     for (std::size_t i = 0; i < d; ++i) {
       const std::size_t si = copyInstructions[i];
       if (si >= dim_)
         continue;
+      auto &outRow = out.rows_[i];
+      outRow.reserve(rows_[si].size());
       for (const Entry &e : rows_[si]) {
         const std::size_t newCol = oldToNew[e.col];
-        if (newCol < d)
-          out.setExplicit(i, newCol, e.val);
+        if (newCol < d) {
+          outRow.push_back(Entry{newCol, e.val});
+          if (newCol == i && e.val < 0)
+            out.maybeNegSelfLoop_ = true;
+          if (newCol == (i ^ 1)) {
+            out.unaryVal_[i] = e.val;
+            out.unaryFinite_[i] = 1;
+          }
+        }
       }
+      if (outRow.size() > 1) {
+        std::sort(outRow.begin(), outRow.end(),
+                  [](const Entry &a, const Entry &b) { return a.col < b.col; });
+      }
+      for (const Entry &e : outRow)
+        out.preds_[e.col].push_back(i);
     }
     if (implicitUnaryStrengthened_ && preservesPairs) {
       out.implicitUnaryStrengthened_ = true;
@@ -1135,6 +1398,50 @@ OctagonMatrix OctagonMatrix::rearrange(const std::vector<std::size_t> &copyInstr
   return out;
 }
 
+OctagonMatrix OctagonMatrix::mergeDisjoint(
+    const OctagonMatrix &a,
+    const std::vector<std::pair<std::size_t, std::size_t>> &mapA,
+    const OctagonMatrix &b,
+    const std::vector<std::pair<std::size_t, std::size_t>> &mapB,
+    std::size_t totalVars, bool preserveClosureIfBothClosed) {
+  OctagonMatrix out(totalVars);
+  constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
+  auto copyBlock = [&](const OctagonMatrix &src,
+                       const std::vector<std::pair<std::size_t, std::size_t>>
+                           &mapping) {
+    llvm::SmallVector<std::size_t, 64> oldToNew(src.dim_, kNone);
+    for (const auto &p : mapping) {
+      if (2 * p.first + 1 < src.dim_ && 2 * p.second + 1 < out.dim_) {
+        oldToNew[2 * p.first] = 2 * p.second;
+        oldToNew[2 * p.first + 1] = 2 * p.second + 1;
+      }
+    }
+    for (std::size_t r = 0; r < src.dim_; ++r) {
+      const std::size_t nr = oldToNew[r];
+      if (nr == kNone || src.rows_[r].empty())
+        continue;
+      auto &dstRow = out.rows_[nr];
+      dstRow.reserve(src.rows_[r].size());
+      for (const Entry &e : src.rows_[r]) {
+        const std::size_t nc = oldToNew[e.col];
+        if (nc != kNone)
+          dstRow.push_back(Entry{nc, e.val});
+      }
+    }
+  };
+  copyBlock(a, mapA);
+  copyBlock(b, mapB);
+  out.finalizeRowsAndPreds();
+  if (preserveClosureIfBothClosed && a.sparseClosed_ && b.sparseClosed_ &&
+      a.implicitUnaryStrengthened_ && b.implicitUnaryStrengthened_ &&
+      !a.hasNegativeSelfLoop() && !b.hasNegativeSelfLoop()) {
+    out.implicitUnaryStrengthened_ = true;
+    out.sparseClosed_ = true;
+    out.potentialsValid_ = false;
+  }
+  return out;
+}
+
 OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMatrix &c2,
           const std::vector<std::pair<std::size_t, std::size_t>> &sharedPairs,
           std::vector<std::size_t> &keptPositions) {
@@ -1143,14 +1450,21 @@ OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMat
   if (M == 0)
     return OctagonMatrix(0);
 
-  // Map c1 node -> local node (2*u + su) for O(nnz) sparse scanning.
+  // Map c1/c2 nodes -> local node (2*u + su) for O(nnz) binary-search-free
+  // sparse scanning.
   const std::size_t kNone = std::numeric_limits<std::size_t>::max();
   std::vector<std::size_t> c1NodeToLocal(c1.dim_, kNone);
+  std::vector<std::size_t> c2NodeToLocal(c2.dim_, kNone);
   for (std::size_t u = 0; u < M; ++u) {
     const std::size_t i1 = sharedPairs[u].first;
     if (2 * i1 + 1 < c1.dim_) {
       c1NodeToLocal[2 * i1] = 2 * u;
       c1NodeToLocal[2 * i1 + 1] = 2 * u + 1;
+    }
+    const std::size_t i2 = sharedPairs[u].second;
+    if (2 * i2 + 1 < c2.dim_) {
+      c2NodeToLocal[2 * i2] = 2 * u;
+      c2NodeToLocal[2 * i2 + 1] = 2 * u + 1;
     }
   }
 
@@ -1170,8 +1484,21 @@ OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMat
     return true;
   };
 
-  std::vector<std::uint8_t> keep(M, 0);
-  // 1) Check explicit entries in c1 (and unary bounds).
+  // 1) Check explicit entries in c1 ONCE (scattering c2.rows_[r2] into flat
+  //    stamps to eliminate O(log deg) binary searches) and simultaneously collect
+  //    c2 implicit-unary candidate edges via `c1SeenStamp`.
+  struct JoinEdge {
+    std::size_t localRow;
+    std::size_t localCol;
+    int64_t val;
+  };
+  llvm::SmallVector<JoinEdge, 32> c1Edges;
+  llvm::SmallVector<JoinEdge, 32> c2ImplicitEdges;
+  llvm::SmallVector<std::uint8_t, 32> keep(M, 0);
+  llvm::SmallVector<std::size_t, 128> c2RowStamp(2 * M, 0);
+  llvm::SmallVector<int64_t, 128> c2RowVal(2 * M, 0);
+  llvm::SmallVector<std::size_t, 128> c1SeenStamp(2 * M, 0);
+
   for (std::size_t u = 0; u < M; ++u) {
     const std::size_t i1 = sharedPairs[u].first;
     const std::size_t i2 = sharedPairs[u].second;
@@ -1180,21 +1507,84 @@ OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMat
       const std::size_t r2 = 2 * i2 + su;
       if (r1 >= c1.dim_ || r2 >= c2.dim_)
         continue;
-      for (const Entry &e : c1.rows_[r1]) {
-        const std::size_t localJ = c1NodeToLocal[e.col];
-        if (localJ == kNone)
-          continue;
-        const std::size_t v = localJ / 2;
-        const int sv = static_cast<int>(localJ & 1);
-        auto v2 = c2.get(r2, 2 * sharedPairs[v].second + sv);
-        if (!v2)
-          continue;
-        if (v == u && sv == su) {
-          if (std::max(e.val, *v2) < 0)
+      const std::size_t stamp = 2 * u + static_cast<std::size_t>(su) + 1;
+      const bool c1HasImp = c1.implicitUnaryStrengthened_ && c1.unaryFinite_[r1];
+      const bool c2HasImp = c2.implicitUnaryStrengthened_ && c2.unaryFinite_[r2];
+      const auto &r1Row = c1.rows_[r1];
+      const auto &r2Row = c2.rows_[r2];
+
+      if (!r1Row.empty() && (!r2Row.empty() || c2HasImp)) {
+        for (const Entry &e2 : r2Row) {
+          const std::size_t lj = c2NodeToLocal[e2.col];
+          if (lj != kNone) {
+            c2RowStamp[lj] = stamp;
+            c2RowVal[lj] = e2.val;
+          }
+        }
+        const int64_t h2i = c2HasImp ? floorHalf64(c2.unaryVal_[r2]) : 0;
+        for (const Entry &e : r1Row) {
+          const std::size_t localJ = c1NodeToLocal[e.col];
+          if (localJ == kNone)
+            continue;
+          c1SeenStamp[localJ] = stamp;
+          const std::size_t v = localJ / 2;
+          const int sv = static_cast<int>(localJ & 1);
+          std::optional<int64_t> v2;
+          if (c2RowStamp[localJ] == stamp)
+            v2 = c2RowVal[localJ];
+          if (c2HasImp && v != u) {
+            const std::size_t c2jDual = 2 * sharedPairs[v].second + (sv ^ 1);
+            if (c2jDual < c2.dim_ && c2.unaryFinite_[c2jDual]) {
+              const __int128 bound = static_cast<__int128>(h2i) +
+                                     floorHalf64(c2.unaryVal_[c2jDual]);
+              if (bound <= std::numeric_limits<int64_t>::max()) {
+                const int64_t clamped =
+                    bound < std::numeric_limits<int64_t>::min()
+                        ? std::numeric_limits<int64_t>::min()
+                        : static_cast<int64_t>(bound);
+                if (!v2 || clamped < *v2)
+                  v2 = clamped;
+              }
+            }
+          }
+          if (!v2)
+            continue;
+          const int64_t jval = std::max(e.val, *v2);
+          if (v == u && sv == su) {
+            if (jval < 0)
+              keep[u] = 1;
+          } else {
             keep[u] = 1;
-        } else {
-          keep[u] = 1;
-          keep[v] = 1;
+            keep[v] = 1;
+            if (v != u)
+              c1Edges.push_back({2 * u + su, localJ, jval});
+          }
+        }
+      }
+
+      if (c1HasImp && !r2Row.empty()) {
+        const int64_t h1i = floorHalf64(c1.unaryVal_[r1]);
+        for (const Entry &e : r2Row) {
+          const std::size_t localJ = c2NodeToLocal[e.col];
+          if (localJ == kNone || localJ / 2 == u)
+            continue;
+          if (c1SeenStamp[localJ] == stamp)
+            continue;
+          const std::size_t v = localJ / 2;
+          const int sv = static_cast<int>(localJ & 1);
+          const std::size_t c1j = 2 * sharedPairs[v].first + sv;
+          if (c1j >= c1.dim_ || !c1.unaryFinite_[c1j ^ 1])
+            continue;
+          const __int128 bound =
+              static_cast<__int128>(h1i) + floorHalf64(c1.unaryVal_[c1j ^ 1]);
+          if (bound <= std::numeric_limits<int64_t>::max()) {
+            const int64_t clamped =
+                bound < std::numeric_limits<int64_t>::min()
+                    ? std::numeric_limits<int64_t>::min()
+                    : static_cast<int64_t>(bound);
+            c2ImplicitEdges.push_back(
+                {2 * u + su, localJ, std::max(clamped, e.val)});
+          }
         }
       }
     }
@@ -1209,89 +1599,57 @@ OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMat
   if (K == 0)
     return OctagonMatrix(0);
 
-  std::vector<std::size_t> localToOut(M, kNone);
+  llvm::SmallVector<std::size_t, 32> localToOut(M, kNone);
   for (std::size_t a = 0; a < K; ++a)
     localToOut[keptPositions[a]] = a;
 
   OctagonMatrix out(K);
-  // First populate joined unary bounds so we know which implicit cross-var
-  // bounds are strictly tighter than joined unary bounds.
-  std::vector<std::optional<int64_t>> outUnary(2 * K);
-  for (std::size_t a = 0; a < K; ++a) {
-    const std::size_t u = keptPositions[a];
-    for (int su = 0; su < 2; ++su) {
-      int64_t val = 0;
-      if (hasSharedBound(u, su, u, su ^ 1, val)) {
-        out.setExplicit(2 * a + su, 2 * a + (su ^ 1), val);
-        outUnary[2 * a + su] = val;
-      }
-      if (hasSharedBound(u, su, u, su, val)) {
-        out.setExplicit(2 * a + su, 2 * a + su, val);
-      }
-    }
-  }
-
-  // Populate explicit joined binary edges from c1's explicit edges.
+  // First populate joined unary bounds and diagonal bounds in O(1) per var.
+  const bool bothClosed = c1.sparseClosed_ && c2.sparseClosed_;
   for (std::size_t a = 0; a < K; ++a) {
     const std::size_t u = keptPositions[a];
     const std::size_t i1 = sharedPairs[u].first;
     const std::size_t i2 = sharedPairs[u].second;
     for (int su = 0; su < 2; ++su) {
-      const std::size_t r1 = 2 * i1 + su;
-      const std::size_t r2 = 2 * i2 + su;
-      for (const Entry &e : c1.rows_[r1]) {
-        const std::size_t localJ = c1NodeToLocal[e.col];
-        if (localJ == kNone)
-          continue;
-        const std::size_t v = localJ / 2;
-        const std::size_t b = localToOut[v];
-        if (b == kNone || (b == a))
-          continue;
-        const int sv = static_cast<int>(localJ & 1);
-        auto v2 = c2.get(r2, 2 * sharedPairs[v].second + sv);
-        if (v2)
-          out.setMinExplicit(2 * a + su, 2 * b + sv, std::max(e.val, *v2));
+      const std::size_t n1 = 2 * i1 + su;
+      const std::size_t n2 = 2 * i2 + su;
+      if (n1 < c1.dim_ && n2 < c2.dim_ && c1.unaryFinite_[n1] &&
+          c2.unaryFinite_[n2]) {
+        out.rows_[2 * a + su].push_back(
+            Entry{2 * a + (su ^ 1),
+                  std::max(c1.unaryVal_[n1], c2.unaryVal_[n2])});
       }
+      int64_t val = 0;
+      if (bothClosed && n1 < c1.dim_ && n2 < c2.dim_)
+        out.rows_[2 * a + su].push_back(Entry{2 * a + su, 0});
+      else if (hasSharedBound(u, su, u, su, val))
+        out.rows_[2 * a + su].push_back(Entry{2 * a + su, val});
     }
   }
 
-  // Also check c2's explicit binary edges (in case c1 had an implicit unary
-  // bound that joins with an explicit binary edge in c2).
-  if (c1.implicitUnaryStrengthened_) {
-    std::vector<std::size_t> c2NodeToOut(c2.dim_, kNone);
-    for (std::size_t a = 0; a < K; ++a) {
-      const std::size_t i2 = sharedPairs[keptPositions[a]].second;
-      if (2 * i2 + 1 < c2.dim_) {
-        c2NodeToOut[2 * i2] = 2 * a;
-        c2NodeToOut[2 * i2 + 1] = 2 * a + 1;
-      }
-    }
-    for (std::size_t a = 0; a < K; ++a) {
-      const std::size_t u = keptPositions[a];
-      const std::size_t i1 = sharedPairs[u].first;
-      const std::size_t i2 = sharedPairs[u].second;
-      for (int su = 0; su < 2; ++su) {
-        const std::size_t r2 = 2 * i2 + su;
-        for (const Entry &e : c2.rows_[r2]) {
-          const std::size_t outJ = c2NodeToOut[e.col];
-          if (outJ == kNone || outJ / 2 == a)
-            continue;
-          const std::size_t b = outJ / 2;
-          const int sv = static_cast<int>(outJ & 1);
-          const std::size_t v = keptPositions[b];
-          auto v1 = c1.get(2 * i1 + su, 2 * sharedPairs[v].first + sv);
-          if (v1)
-            out.setMinExplicit(2 * a + su, outJ, std::max(*v1, e.val));
-        }
-      }
-    }
+  // Populate explicit joined binary edges collected from c1 and c2-implicit.
+  for (const auto &edge : c1Edges) {
+    const std::size_t a = localToOut[edge.localRow / 2];
+    const std::size_t b = localToOut[edge.localCol / 2];
+    if (a == kNone || b == kNone || a == b)
+      continue;
+    out.rows_[2 * a + (edge.localRow & 1)].push_back(
+        Entry{2 * b + (edge.localCol & 1), edge.val});
+  }
+  for (const auto &edge : c2ImplicitEdges) {
+    const std::size_t a = localToOut[edge.localRow / 2];
+    const std::size_t b = localToOut[edge.localCol / 2];
+    if (a == kNone || b == kNone || a == b)
+      continue;
+    out.rows_[2 * a + (edge.localRow & 1)].push_back(
+        Entry{2 * b + (edge.localCol & 1), edge.val});
   }
 
   // Handle cross-component anti-correlated unary pairs:
   // max(u1(i)+u1(j^1), u2(i)+u2(j^1)) < max(u1(i),u2(i)) + max(u1(j^1),u2(j^1))
   // iff (u1(i) < u2(i) && u1(j^1) > u2(j^1)) or vice versa.
   if (c1.implicitUnaryStrengthened_ && c2.implicitUnaryStrengthened_) {
-    std::vector<std::size_t> incNodes, decNodes;
+    llvm::SmallVector<std::size_t, 16> incNodes, decNodes;
     for (std::size_t a = 0; a < K; ++a) {
       const std::size_t u = keptPositions[a];
       const std::size_t i1 = sharedPairs[u].first;
@@ -1309,8 +1667,8 @@ OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMat
           decNodes.push_back(2 * a + su);
       }
     }
-    auto addAntiCorrelated = [&](const std::vector<std::size_t> &left,
-                                 const std::vector<std::size_t> &right) {
+    auto addAntiCorrelated = [&](const llvm::SmallVectorImpl<std::size_t> &left,
+                                 const llvm::SmallVectorImpl<std::size_t> &right) {
       for (std::size_t rowOut : left) {
         const std::size_t a = rowOut / 2;
         const int su = static_cast<int>(rowOut & 1);
@@ -1333,7 +1691,7 @@ OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMat
             const int64_t clamped = m < std::numeric_limits<int64_t>::min()
                                         ? std::numeric_limits<int64_t>::min()
                                         : static_cast<int64_t>(m);
-            out.setMinExplicit(rowOut, colOut, clamped);
+            out.rows_[rowOut].push_back(Entry{colOut, clamped});
           }
         }
       }
@@ -1342,6 +1700,135 @@ OctagonMatrix OctagonMatrix::fusedJoin(const OctagonMatrix &c1, const OctagonMat
     addAntiCorrelated(decNodes, incNodes);
   }
 
+  out.finalizeRowsAndPreds();
+
+  if (c1.sparseClosed_ && c2.sparseClosed_ && c1.implicitUnaryStrengthened_ &&
+      c2.implicitUnaryStrengthened_) {
+    // Both inputs were consistent and tightly closed: max(c1, c2) preserves
+    // triangle inequality, zero diagonals, and even unary bounds. Ensure
+    // intra-component unary-strengthened edges are explicit inside any merged
+    // multi-variable binary components of `out`.
+    llvm::SmallVector<std::size_t, 32> parent(K);
+    for (std::size_t v = 0; v < K; ++v)
+      parent[v] = v;
+    auto findRoot = [&](std::size_t x) -> std::size_t {
+      while (parent[x] != x) {
+        parent[x] = parent[parent[x]];
+        x = parent[x];
+      }
+      return x;
+    };
+    bool hasBinary = false;
+    for (std::size_t r = 0; r < out.dim_; ++r) {
+      const std::size_t u = r / 2;
+      for (const Entry &e : out.rows_[r]) {
+        const std::size_t v = e.col / 2;
+        if (u != v) {
+          hasBinary = true;
+          const std::size_t ru = findRoot(u);
+          const std::size_t rv = findRoot(v);
+          if (ru != rv) {
+            if (ru < rv)
+              parent[rv] = ru;
+            else
+              parent[ru] = rv;
+          }
+        }
+      }
+    }
+    if (hasBinary) {
+      llvm::SmallVector<std::size_t, 32> compHead(K, K);
+      llvm::SmallVector<std::size_t, 32> nextVar(K, K);
+      llvm::SmallVector<std::size_t, 32> compCount(K, 0);
+      for (std::size_t v = K; v-- > 0;) {
+        const std::size_t r = findRoot(v);
+        nextVar[v] = compHead[r];
+        compHead[r] = v;
+        ++compCount[r];
+      }
+      llvm::SmallVector<std::size_t, 32> nodes;
+      NothrowSmallVector<Entry, 4> mergedRow;
+      bool addedAnyEdge = false;
+      for (std::size_t r = 0; r < K; ++r) {
+        if (compCount[r] < 2)
+          continue;
+        nodes.clear();
+        for (std::size_t v = compHead[r]; v != K; v = nextVar[v]) {
+          nodes.push_back(2 * v);
+          nodes.push_back(2 * v + 1);
+        }
+        // `compHead` chains variables in strictly increasing order (`v` pushed
+        // backwards), so `nodes` is already strictly sorted!
+        for (std::size_t uNode : nodes) {
+          if (!out.unaryFinite_[uNode])
+            continue;
+          const __int128 hu = floorHalf64(out.unaryVal_[uNode]);
+          auto &row = out.rows_[uNode];
+          std::size_t rowPos = 0;
+          bool rowChanged = false;
+          for (std::size_t vIdx = 0; vIdx < nodes.size(); ++vIdx) {
+            const std::size_t vNode = nodes[vIdx];
+            while (rowPos < row.size() && row[rowPos].col < vNode)
+              ++rowPos;
+            if (rowPos < row.size() && row[rowPos].col == vNode) {
+              ++rowPos;
+              continue;
+            }
+            if (vNode == uNode || vNode == (uNode ^ 1) ||
+                !out.unaryFinite_[vNode ^ 1])
+              continue;
+            const __int128 bound = hu + floorHalf64(out.unaryVal_[vNode ^ 1]);
+            if (bound >= std::numeric_limits<int64_t>::min() &&
+                bound <= std::numeric_limits<int64_t>::max()) {
+              if (!rowChanged) {
+                rowChanged = true;
+                mergedRow.clear();
+                mergedRow.reserve(row.size() + nodes.size() - vIdx);
+                for (std::size_t k = 0; k < rowPos; ++k)
+                  mergedRow.push_back(row[k]);
+              }
+              mergedRow.push_back(Entry{vNode, static_cast<int64_t>(bound)});
+              // Replay any remaining entries up to next node cleanly on the
+              // second loop below by handling subsequent iterations in merge mode.
+              for (std::size_t k = vIdx + 1; k < nodes.size(); ++k) {
+                const std::size_t vn = nodes[k];
+                while (rowPos < row.size() && row[rowPos].col < vn)
+                  mergedRow.push_back(row[rowPos++]);
+                if (rowPos < row.size() && row[rowPos].col == vn) {
+                  mergedRow.push_back(row[rowPos++]);
+                  continue;
+                }
+                if (vn == uNode || vn == (uNode ^ 1) ||
+                    !out.unaryFinite_[vn ^ 1])
+                  continue;
+                const __int128 b2 = hu + floorHalf64(out.unaryVal_[vn ^ 1]);
+                if (b2 >= std::numeric_limits<int64_t>::min() &&
+                    b2 <= std::numeric_limits<int64_t>::max()) {
+                  mergedRow.push_back(Entry{vn, static_cast<int64_t>(b2)});
+                }
+              }
+              while (rowPos < row.size())
+                mergedRow.push_back(row[rowPos++]);
+              row.swap(mergedRow);
+              addedAnyEdge = true;
+              break;
+            }
+          }
+        }
+      }
+      if (addedAnyEdge) {
+        for (std::size_t col = 0; col < out.dim_; ++col)
+          out.preds_[col].clear();
+        for (std::size_t row = 0; row < out.dim_; ++row) {
+          for (const Entry &e : out.rows_[row])
+            out.preds_[e.col].push_back(row);
+        }
+      }
+    }
+    out.implicitUnaryStrengthened_ = true;
+    out.sparseClosed_ = true;
+    out.potentialsValid_ = false;
+  }
   return out;
 }
 
@@ -1532,10 +2019,11 @@ OctagonMatrix OctagonMatrix::fusedWiden(
     const std::size_t a = localToOut[edge.localI / 2];
     const std::size_t b = localToOut[edge.localJ / 2];
     if (a != kNone && b != kNone) {
-      out.setMinExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
-                         edge.val);
+      out.rows_[2 * a + (edge.localI & 1)].push_back(
+          Entry{2 * b + (edge.localJ & 1), edge.val});
     }
   }
+  out.finalizeRowsAndPreds();
   return out;
 }
 
@@ -1788,10 +2276,11 @@ OctagonMatrix OctagonMatrix::fusedWidenWithThresholds(
     const std::size_t a = localToOut[edge.localI / 2];
     const std::size_t b = localToOut[edge.localJ / 2];
     if (a != kNone && b != kNone) {
-      out.setMinExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
-                         edge.val);
+      out.rows_[2 * a + (edge.localI & 1)].push_back(
+          Entry{2 * b + (edge.localJ & 1), edge.val});
     }
   }
+  out.finalizeRowsAndPreds();
   return out;
 }
 
@@ -1872,12 +2361,13 @@ OctagonMatrix OctagonMatrix::fusedNarrow(
         const std::size_t outV = localToOut[lj / 2];
         if (outV == kNone)
           continue;
-        out.setMinExplicit(outRow, 2 * outV + (lj & 1), e.val);
+        out.rows_[outRow].push_back(Entry{2 * outV + (lj & 1), e.val});
       }
     }
   };
   copyMinFrom(aClosed, aNodeToLocal);
   copyMinFrom(bClosed, bNodeToLocal);
+  out.finalizeRowsAndPreds();
   return out;
 }
 
@@ -2025,10 +2515,11 @@ OctagonMatrix OctagonMatrix::fusedNarrowWithThresholds(
     const std::size_t a = localToOut[edge.localI / 2];
     const std::size_t b = localToOut[edge.localJ / 2];
     if (a != kNone && b != kNone) {
-      out.setMinExplicit(2 * a + (edge.localI & 1), 2 * b + (edge.localJ & 1),
-                         edge.val);
+      out.rows_[2 * a + (edge.localI & 1)].push_back(
+          Entry{2 * b + (edge.localJ & 1), edge.val});
     }
   }
+  out.finalizeRowsAndPreds();
   return out;
 }
 
@@ -2067,25 +2558,27 @@ OctagonMatrix OctagonMatrix::fusedNarrowDescending(
 
 void OctagonMatrix::addPred(std::size_t col, std::size_t row) {
   auto &pred = preds_[col];
-  auto it = std::lower_bound(pred.begin(), pred.end(), row);
+  auto *it = std::lower_bound(pred.begin(), pred.end(), row);
   if (it == pred.end() || *it != row)
     pred.insert(it, row);
 }
 
 void OctagonMatrix::removePred(std::size_t col, std::size_t row) {
   auto &pred = preds_[col];
-  auto it = std::lower_bound(pred.begin(), pred.end(), row);
+  auto *it = std::lower_bound(pred.begin(), pred.end(), row);
   if (it != pred.end() && *it == row)
     pred.erase(it);
 }
 
 void OctagonMatrix::setExplicit(std::size_t i, std::size_t j, int64_t c) {
+  if (i == j && c < 0)
+    maybeNegSelfLoop_ = true;
   if (j == (i ^ 1)) {
     unaryVal_[i] = c;
     unaryFinite_[i] = 1;
   }
   auto &row = rows_[i];
-  auto it = std::lower_bound(
+  auto *it = std::lower_bound(
       row.begin(), row.end(), j,
       [](const Entry &e, std::size_t target) { return e.col < target; });
   if (it != row.end() && it->col == j) {
@@ -2097,6 +2590,8 @@ void OctagonMatrix::setExplicit(std::size_t i, std::size_t j, int64_t c) {
 }
 
 void OctagonMatrix::setMinExplicit(std::size_t i, std::size_t j, int64_t c) {
+  if (i == j && c < 0)
+    maybeNegSelfLoop_ = true;
   if (j == (i ^ 1)) {
     if (!unaryFinite_[i] || c < unaryVal_[i]) {
       unaryVal_[i] = c;
@@ -2104,7 +2599,7 @@ void OctagonMatrix::setMinExplicit(std::size_t i, std::size_t j, int64_t c) {
     }
   }
   auto &row = rows_[i];
-  auto it = std::lower_bound(
+  auto *it = std::lower_bound(
       row.begin(), row.end(), j,
       [](const Entry &e, std::size_t target) { return e.col < target; });
   if (it != row.end() && it->col == j) {
@@ -2116,11 +2611,55 @@ void OctagonMatrix::setMinExplicit(std::size_t i, std::size_t j, int64_t c) {
   }
 }
 
+void OctagonMatrix::finalizeRowsAndPreds() {
+  maybeNegSelfLoop_ = false;
+  std::fill(unaryFinite_.begin(), unaryFinite_.end(), 0);
+  for (std::size_t col = 0; col < dim_; ++col)
+    preds_[col].clear();
+  for (std::size_t r = 0; r < dim_; ++r) {
+    auto &row = rows_[r];
+    if (row.empty())
+      continue;
+    if (row.size() > 1) {
+      bool sortedUnique = true;
+      for (std::size_t idx = 1; idx < row.size(); ++idx) {
+        if (row[idx].col <= row[idx - 1].col) {
+          sortedUnique = false;
+          break;
+        }
+      }
+      if (!sortedUnique) {
+        std::sort(row.begin(), row.end(),
+                  [](const Entry &a, const Entry &b) { return a.col < b.col; });
+        std::size_t write = 0;
+        for (std::size_t read = 1; read < row.size(); ++read) {
+          if (row[read].col == row[write].col) {
+            if (row[read].val < row[write].val)
+              row[write].val = row[read].val;
+          } else {
+            row[++write] = row[read];
+          }
+        }
+        row.resize(write + 1);
+      }
+    }
+    for (const Entry &e : row) {
+      if (e.col == r && e.val < 0)
+        maybeNegSelfLoop_ = true;
+      if (e.col == (r ^ 1)) {
+        unaryVal_[r] = e.val;
+        unaryFinite_[r] = 1;
+      }
+      preds_[e.col].push_back(r);
+    }
+  }
+}
+
 void OctagonMatrix::eraseExplicit(std::size_t i, std::size_t j) {
   if (j == (i ^ 1))
     unaryFinite_[i] = 0;
   auto &row = rows_[i];
-  auto it = std::lower_bound(
+  auto *it = std::lower_bound(
       row.begin(), row.end(), j,
       [](const Entry &e, std::size_t target) { return e.col < target; });
   if (it != row.end() && it->col == j) {
@@ -2181,35 +2720,66 @@ bool OctagonMatrix::closeUnaryPair(std::size_t a, std::size_t b) {
   return true;
 }
 
-bool OctagonMatrix::closeComponentInt64(const std::vector<std::size_t> &nodes,
-                         const std::vector<std::size_t> &nodeToLocal) {
-  const std::size_t m = nodes.size();
-  std::vector<int64_t> dist(m * m, 0);
-  std::vector<std::uint8_t> fin(m * m, 0);
+bool OctagonMatrix::closeComponentInt64(const std::size_t *nodes,
+                                        std::size_t m,
+                                        const std::size_t *nodeToLocal) {
+  constexpr std::size_t kStackMaxM = 32;
+  int64_t stackDist[kStackMaxM * kStackMaxM];
+  std::uint8_t stackFin[kStackMaxM * kStackMaxM];
+  std::vector<int64_t> heapDist;
+  std::vector<std::uint8_t> heapFin;
+  int64_t *dist = stackDist;
+  std::uint8_t *fin = stackFin;
+  const std::size_t m2 = m * m;
+  if (m > kStackMaxM) {
+    heapDist.resize(m2);
+    heapFin.resize(m2, 0);
+    dist = heapDist.data();
+    fin = heapFin.data();
+  } else {
+    std::memset(fin, 0, m2);
+  }
 
   for (std::size_t p = 0; p < m; ++p) {
-    dist[p * m + p] = 0;
-    fin[p * m + p] = 1;
+    const std::size_t diag = p * m + p;
+    dist[diag] = 0;
+    fin[diag] = 1;
+  }
+  for (std::size_t p = 0; p < m; ++p) {
+    const std::size_t pDual = p ^ 1;
+    const std::size_t pRow = p * m;
     for (const Entry &e : rows_[nodes[p]]) {
       const std::size_t q = nodeToLocal[e.col];
       if (q < m) {
-        if (!fin[p * m + q] || e.val < dist[p * m + q]) {
-          dist[p * m + q] = e.val;
-          fin[p * m + q] = 1;
+        const std::size_t pq = pRow + q;
+        if (!fin[pq] || e.val < dist[pq]) {
+          dist[pq] = e.val;
+          fin[pq] = 1;
+        }
+        const std::size_t qpCoh = (q ^ 1) * m + pDual;
+        if (!fin[qpCoh] || e.val < dist[qpCoh]) {
+          dist[qpCoh] = e.val;
+          fin[qpCoh] = 1;
         }
       }
     }
   }
 
-  std::vector<std::size_t> inRows, outCols;
-  inRows.reserve(m);
-  outCols.reserve(m);
+  struct OutCol {
+    std::size_t j;
+    int64_t val;
+  };
+  llvm::SmallVector<std::size_t, 64> inRows;
+  llvm::SmallVector<OutCol, 64> outCols;
   for (std::size_t k = 0; k < m; ++k) {
     const std::size_t kRow = k * m;
     outCols.clear();
-    for (std::size_t j = 0; j < m; ++j)
-      if (fin[kRow + j])
-        outCols.push_back(j);
+    const int64_t *__restrict kDist = &dist[kRow];
+    const std::uint8_t *__restrict kFin = &fin[kRow];
+    for (std::size_t j = 0; j < m; ++j) {
+      if (kFin[j])
+        outCols.push_back(OutCol{j, kDist[j]});
+    }
     if (outCols.empty())
       continue;
     inRows.clear();
@@ -2220,18 +2790,20 @@ bool OctagonMatrix::closeComponentInt64(const std::vector<std::size_t> &nodes,
       continue;
     for (std::size_t i : inRows) {
       const std::size_t iRow = i * m;
-      const int64_t ik = dist[iRow + k];
-      for (std::size_t j : outCols) {
-        const int64_t sum = ik + dist[kRow + j];
-        const std::size_t ij = iRow + j;
-        if (!fin[ij] || sum < dist[ij]) {
-          dist[ij] = sum;
-          fin[ij] = 1;
-          if (i == j && sum < 0) {
-            setExplicit(nodes[i], nodes[i], -1);
-            return false;
-          }
+      int64_t *__restrict iDist = &dist[iRow];
+      std::uint8_t *__restrict iFin = &fin[iRow];
+      const int64_t ik = iDist[k];
+      for (const OutCol &oc : outCols) {
+        const int64_t sum = ik + oc.val;
+        const std::size_t j = oc.j;
+        if (!iFin[j] || sum < iDist[j]) {
+          iDist[j] = sum;
+          iFin[j] = 1;
         }
+      }
+      if (iDist[i] < 0) {
+        setExplicit(nodes[i], nodes[i], -1);
+        return false;
       }
     }
   }
@@ -2256,14 +2828,25 @@ bool OctagonMatrix::closeComponentInt64(const std::vector<std::size_t> &nodes,
     if (!fin[p * m + (p ^ 1)])
       continue;
     const int64_t hp = floorHalf64(dist[p * m + (p ^ 1)]);
+    int64_t *__restrict pDist = &dist[p * m];
+    std::uint8_t *__restrict pFin = &fin[p * m];
     for (std::size_t q = 0; q < m; ++q) {
-      if (!fin[(q ^ 1) * m + q])
+      const std::size_t qDualRow = (q ^ 1) * m + q;
+      if (!fin[qDualRow])
         continue;
-      const int64_t bound = hp + floorHalf64(dist[(q ^ 1) * m + q]);
-      if (!fin[p * m + q] || bound < dist[p * m + q]) {
-        dist[p * m + q] = bound;
-        fin[p * m + q] = 1;
+      const int64_t bound = hp + floorHalf64(dist[qDualRow]);
+      if (!pFin[q] || bound < pDist[q]) {
+        pDist[q] = bound;
+        pFin[q] = 1;
       }
+    }
+  }
+
+  bool nodesSorted = true;
+  for (std::size_t p = 1; p < m; ++p) {
+    if (nodes[p] <= nodes[p - 1]) {
+      nodesSorted = false;
+      break;
     }
   }
 
@@ -2275,31 +2858,39 @@ bool OctagonMatrix::closeComponentInt64(const std::vector<std::size_t> &nodes,
     auto &row = rows_[globalI];
     row.clear();
     unaryFinite_[globalI] = 0;
+    const int64_t *__restrict pDist = &dist[p * m];
+    const std::uint8_t *__restrict pFin = &fin[p * m];
     for (std::size_t q = 0; q < m; ++q) {
-      if (!fin[p * m + q])
+      if (!pFin[q])
         continue;
       const std::size_t globalJ = nodes[q];
-      const int64_t val = dist[p * m + q];
+      const int64_t val = pDist[q];
       if (q == (p ^ 1)) {
         unaryVal_[globalI] = val;
         unaryFinite_[globalI] = 1;
       }
+      if (globalJ == globalI && val < 0)
+        maybeNegSelfLoop_ = true;
       row.push_back(Entry{globalJ, val});
       preds_[globalJ].push_back(globalI);
     }
-    std::sort(row.begin(), row.end(),
-              [](const Entry &a, const Entry &b) { return a.col < b.col; });
+    if (!nodesSorted) {
+      std::sort(row.begin(), row.end(),
+                [](const Entry &a, const Entry &b) { return a.col < b.col; });
+    }
   }
-  for (std::size_t p = 0; p < m; ++p) {
-    auto &pred = preds_[nodes[p]];
-    std::sort(pred.begin(), pred.end());
+  if (!nodesSorted) {
+    for (std::size_t p = 0; p < m; ++p) {
+      auto &pred = preds_[nodes[p]];
+      std::sort(pred.begin(), pred.end());
+    }
   }
   return true;
 }
 
-bool OctagonMatrix::closeComponentWide128(const std::vector<std::size_t> &nodes,
-                           const std::vector<std::size_t> &nodeToLocal) {
-  const std::size_t m = nodes.size();
+bool OctagonMatrix::closeComponentWide128(const std::size_t *nodes,
+                                          std::size_t m,
+                                          const std::size_t *nodeToLocal) {
   std::vector<__int128> dist(m * m, 0);
   std::vector<std::uint8_t> fin(m * m, 0);
   // Any simple path of length <= m over int64 edges has magnitude <= m * 2^63,
@@ -2310,13 +2901,23 @@ bool OctagonMatrix::closeComponentWide128(const std::vector<std::size_t> &nodes,
   for (std::size_t p = 0; p < m; ++p) {
     dist[p * m + p] = 0;
     fin[p * m + p] = 1;
+  }
+  for (std::size_t p = 0; p < m; ++p) {
+    const std::size_t pDual = p ^ 1;
+    const std::size_t pRow = p * m;
     for (const Entry &e : rows_[nodes[p]]) {
       const std::size_t q = nodeToLocal[e.col];
       if (q < m) {
         const __int128 w = static_cast<__int128>(e.val);
-        if (!fin[p * m + q] || w < dist[p * m + q]) {
-          dist[p * m + q] = w;
-          fin[p * m + q] = 1;
+        const std::size_t pq = pRow + q;
+        if (!fin[pq] || w < dist[pq]) {
+          dist[pq] = w;
+          fin[pq] = 1;
+        }
+        const std::size_t qpCoh = (q ^ 1) * m + pDual;
+        if (!fin[qpCoh] || w < dist[qpCoh]) {
+          dist[qpCoh] = w;
+          fin[qpCoh] = 1;
         }
       }
     }
@@ -2425,6 +3026,8 @@ bool OctagonMatrix::closeComponentWide128(const std::vector<std::size_t> &nodes,
         unaryVal_[globalI] = val;
         unaryFinite_[globalI] = 1;
       }
+      if (globalJ == globalI && val < 0)
+        maybeNegSelfLoop_ = true;
       row.push_back(Entry{globalJ, val});
       preds_[globalJ].push_back(globalI);
     }
@@ -2438,27 +3041,16 @@ bool OctagonMatrix::closeComponentWide128(const std::vector<std::size_t> &nodes,
   return true;
 }
 
-bool OctagonMatrix::tightenUnaryAndLocalStrengthen(std::size_t edgeI, std::size_t edgeJ) {
-  // Collect all nodes touched in the connected component of edgeI / edgeJ.
-  std::vector<std::size_t> comp;
-  std::vector<std::uint8_t> visited(dim_, 0);
-  auto pushNode = [&](std::size_t node) {
-    if (node < dim_ && !visited[node]) {
-      visited[node] = 1;
-      comp.push_back(node);
+bool OctagonMatrix::tightenUnaryAndLocalStrengthenVars(
+    const std::size_t *compVars, std::size_t count) {
+  llvm::SmallVector<std::size_t, 64> comp;
+  comp.reserve(2 * count);
+  for (std::size_t i = 0; i < count; ++i) {
+    const std::size_t v = compVars[i];
+    if (v < n_) {
+      comp.push_back(2 * v);
+      comp.push_back(2 * v + 1);
     }
-  };
-  pushNode(edgeI);
-  pushNode(edgeI ^ 1);
-  pushNode(edgeJ);
-  pushNode(edgeJ ^ 1);
-  for (std::size_t head = 0; head < comp.size(); ++head) {
-    const std::size_t u = comp[head];
-    pushNode(u ^ 1);
-    for (const Entry &e : rows_[u])
-      pushNode(e.col);
-    for (std::size_t r : preds_[u])
-      pushNode(r);
   }
 
   for (std::size_t node : comp) {
@@ -2506,6 +3098,31 @@ bool OctagonMatrix::tightenUnaryAndLocalStrengthen(std::size_t edgeI, std::size_
   }
   implicitUnaryStrengthened_ = true;
   return true;
+}
+
+bool OctagonMatrix::tightenUnaryAndLocalStrengthen(std::size_t edgeI,
+                                                   std::size_t edgeJ) {
+  llvm::SmallVector<std::uint8_t, 64> visited(n_, 0);
+  llvm::SmallVector<std::size_t, 32> compVars;
+  auto pushVar = [&](std::size_t v) {
+    if (v < n_ && !visited[v]) {
+      visited[v] = 1;
+      compVars.push_back(v);
+    }
+  };
+  pushVar(edgeI / 2);
+  pushVar(edgeJ / 2);
+  for (std::size_t head = 0; head < compVars.size(); ++head) {
+    const std::size_t v = compVars[head];
+    for (int sv = 0; sv < 2; ++sv) {
+      const std::size_t u = 2 * v + sv;
+      for (const Entry &e : rows_[u])
+        pushVar(e.col / 2);
+      for (std::size_t r : preds_[u])
+        pushVar(r / 2);
+    }
+  }
+  return tightenUnaryAndLocalStrengthenVars(compVars.data(), compVars.size());
 }
 
 } // namespace sifa
