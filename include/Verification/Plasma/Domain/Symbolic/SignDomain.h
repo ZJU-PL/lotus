@@ -244,6 +244,24 @@ struct SignRegionOps {
   }
   static bool leq(const SignValue &a, const SignValue &b) { return a.leq(b); }
   static bool equals(const SignValue &a, const SignValue &b) { return a == b; }
+  static std::optional<uint64_t> asConstantBytes(const SignValue &v,
+                                                 uint64_t numBytes) {
+    if (!v.isDefinitelyZero() || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    return uint64_t{0};
+  }
+  static SignValue fromConstantBytes(uint64_t rawBits, uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return SignValue::top();
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << (numBytes * 8)) - 1);
+    const uint64_t v = rawBits & mask;
+    if (v == 0)
+      return SignValue::eqz();
+    const unsigned bits = static_cast<unsigned>(numBytes * 8);
+    return (v & (uint64_t{1} << (bits - 1))) ? SignValue::ltz()
+                                              : SignValue::gtz();
+  }
 };
 
 /// Functional state for SignDomain backed by PersistentMap (O(1) copy +

@@ -239,6 +239,27 @@ static cl::opt<bool> ContextDiagnosisOpt(
              "warning/error sites (default: off)"),
     cl::init(false));
 
+static cl::opt<unsigned> MaxRelationalVarsOpt(
+    "max-relational-vars",
+    cl::desc("Maximum tracked matrix variables in Zone/Octagon (default: 512)"),
+    cl::init(512));
+
+static cl::opt<unsigned> MaxPackSizeOpt(
+    "max-pack-size",
+    cl::desc("Maximum pack size in PackedZone/PackedOctagon (default: 128)"),
+    cl::init(128));
+
+static cl::opt<unsigned> MaxPartitionsOpt(
+    "max-partitions",
+    cl::desc("Maximum simultaneous partitions in PartitioningDomain "
+             "(default: 32)"),
+    cl::init(32));
+
+static cl::opt<unsigned> MaxPartitionKeyVarsOpt(
+    "max-partition-key-vars",
+    cl::desc("Maximum predicate bindings per partition key (default: 8)"),
+    cl::init(8));
+
 static bool isAliasAnalysisOff(StringRef variant) {
   StringRef v = variant.trim();
   return v.equals_insensitive("off") || v.equals_insensitive("none") ||
@@ -704,6 +725,18 @@ int main(int argc, char **argv) {
     plasmaOpts.maxCallCacheEntries =
         std::max<unsigned>(1u, MaxCallCacheOpt.getValue());
   plasmaOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
+  if (MaxRelationalVarsOpt.getNumOccurrences() > 0)
+    plasmaOpts.maxRelationalVars =
+        std::max<unsigned>(1u, MaxRelationalVarsOpt.getValue());
+  if (MaxPackSizeOpt.getNumOccurrences() > 0)
+    plasmaOpts.maxPackSize =
+        std::max<unsigned>(2u, MaxPackSizeOpt.getValue());
+  if (MaxPartitionsOpt.getNumOccurrences() > 0)
+    plasmaOpts.maxPartitions =
+        std::max<unsigned>(1u, MaxPartitionsOpt.getValue());
+  if (MaxPartitionKeyVarsOpt.getNumOccurrences() > 0)
+    plasmaOpts.maxPartitionKeyVars =
+        std::max<unsigned>(1u, MaxPartitionKeyVarsOpt.getValue());
   try {
     if (!requestedProps.empty()) {
       if (UseSymAbs) {
@@ -752,6 +785,18 @@ int main(int argc, char **argv) {
       propOpts.analyzeRecursiveFunctions = AnalyzeRecursiveOpt.getValue();
       propOpts.logLevel = logLevel;
       propOpts.precomputedAliasAnalysis = precomputedAA;
+      if (MaxRelationalVarsOpt.getNumOccurrences() > 0)
+        propOpts.maxRelationalVars =
+            std::max<unsigned>(1u, MaxRelationalVarsOpt.getValue());
+      if (MaxPackSizeOpt.getNumOccurrences() > 0)
+        propOpts.maxPackSize =
+            std::max<unsigned>(2u, MaxPackSizeOpt.getValue());
+      if (MaxPartitionsOpt.getNumOccurrences() > 0)
+        propOpts.maxPartitions =
+            std::max<unsigned>(1u, MaxPartitionsOpt.getValue());
+      if (MaxPartitionKeyVarsOpt.getNumOccurrences() > 0)
+        propOpts.maxPartitionKeyVars =
+            std::max<unsigned>(1u, MaxPartitionKeyVarsOpt.getValue());
       propOpts.symAbsOptions.abstractDomain = DomainOpt.getValue();
       propOpts.symAbsOptions.precomputedAliasAnalysis = precomputedAA;
       propOpts.symAbsOptions.representAllInstructions =

@@ -2128,7 +2128,14 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
         } else {
           Interval ia = evalBoundInterval(va, candA.counterBounds());
           Interval ib = evalBoundInterval(vb, b.counterBounds());
-          if (!vb.lb.coeffs.empty() || !ia.lo || !ib.lo || *ia.lo < *ib.lo)
+          bool allPointVb = true;
+          for (const auto &ckv : vb.lb.coeffs) {
+            if (!b.getCounterBound(ckv.first).isPoint()) {
+              allPointVb = false;
+              break;
+            }
+          }
+          if (!allPointVb || !ia.lo || !ib.lo || *ia.lo < *ib.lo)
             linearMatch = false;
         }
       }
@@ -2143,7 +2150,14 @@ bool GaugeDomain::leq(const State &a, const State &b) const {
         } else {
           Interval ia = evalBoundInterval(va, candA.counterBounds());
           Interval ib = evalBoundInterval(vb, b.counterBounds());
-          if (!vb.ub.coeffs.empty() || !ia.hi || !ib.hi || *ia.hi > *ib.hi)
+          bool allPointVb = true;
+          for (const auto &ckv : vb.ub.coeffs) {
+            if (!b.getCounterBound(ckv.first).isPoint()) {
+              allPointVb = false;
+              break;
+            }
+          }
+          if (!allPointVb || !ia.hi || !ib.hi || *ia.hi > *ib.hi)
             linearMatch = false;
         }
       }
@@ -2975,6 +2989,391 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
   }
   widenPointerAndMeta();
   return r;
+}
+
+GaugeState GaugeDomain::meet(const State &a, const State &b) const {
+  if (a.isBottom() || b.isBottom())
+    return bottom();
+  if (&a == &b || a == b)
+    return a;
+
+  auto isEmptyTop = [](const State &st) {
+    return st.values().empty() && st.counterBoundsRead().empty() &&
+           st.sectionsRead().empty() && st.regionMemoryRead().empty() &&
+           st.pointerGaugeOffsetsRead().empty() && st.pointersRead().empty() &&
+           st.pointerRegionMemoryRead().empty() &&
+           st.zeroInitRegionsRead().empty();
+  };
+  if (isEmptyTop(a))
+    return b;
+  if (isEmptyTop(b))
+    return a;
+
+  auto alignment =
+      inferCounterAlignment(a, b, /*requireFunctional=*/true);
+  if (alignment.contradiction)
+    return bottom();
+
+  auto collectCounters = [](const State &st, std::set<uintptr_t> &out) {
+    for (const auto &c : st.counterBounds())
+      out.insert(c.first);
+    for (const auto &s : st.sections())
+      if (s.second.has_value())
+        out.insert(s.first);
+    auto scan = [&](const GaugeValue &gv) {
+      for (const auto &t : gv.lb.coeffs)
+        out.insert(t.first);
+      for (const auto &t : gv.ub.coeffs)
+        out.insert(t.first);
+    };
+    for (const auto &kv : st.values())
+      scan(kv.second);
+    for (const auto &kv : st.pointerGaugeOffsets())
+      scan(kv.second);
+    for (const auto &kv : st.regionMemory().entries())
+      scan(kv.second);
+    for (const auto &kv : st.regionMemory().smashedEntries())
+      scan(kv.second.val);
+  };
+
+  std::set<uintptr_t> aCounters, bCounters;
+  collectCounters(a, aCounters);
+  collectCounters(b, bCounters);
+
+  GaugeCounterMap fullMap = alignment.mapping;
+  std::set<uintptr_t> occupied = aCounters;
+  for (const auto &kv : fullMap)
+    occupied.insert(kv.second.target);
+  uintptr_t nextFresh = 1;
+  for (uintptr_t bCid : bCounters) {
+    if (fullMap.count(bCid))
+      continue;
+    if (aCounters.count(bCid)) {
+      while (occupied.count(nextFresh) || bCounters.count(nextFresh))
+        ++nextFresh;
+      fullMap[bCid] = GaugeCounterMapEntry{nextFresh, 0};
+      occupied.insert(nextFresh);
+    }
+  }
+
+  const State bMappedStorage =
+      fullMap.empty() ? State() : remapStateCounters(b, fullMap);
+  const State &bUse = fullMap.empty() ? b : bMappedStorage;
+  if (bUse.isBottom())
+    return bottom();
+
+  State r = a;
+  for (const auto &ckv : bUse.counterBounds()) {
+    r.setCounterBound(ckv.first,
+                      r.getCounterBound(ckv.first).intersect(ckv.second));
+    if (r.isBottom())
+      return bottom();
+  }
+  for (const auto &skv : bUse.sections()) {
+    if (!skv.second.has_value())
+      continue;
+    const uintptr_t cid = skv.first;
+    const int64_t secVal = *skv.second;
+    if (auto secPrev = r.getSection(cid); secPrev && *secPrev != secVal)
+      return bottom();
+    r.setCounterBound(
+        cid, r.getCounterBound(cid).intersect(Interval::point(secVal)));
+    if (r.isBottom())
+      return bottom();
+    r.setSection(cid, secVal);
+  }
+  for (const auto &skv : a.sections()) {
+    if (!skv.second.has_value())
+      continue;
+    r.setCounterBound(
+        skv.first, r.getCounterBound(skv.first).intersect(
+                       Interval::point(*skv.second)));
+    if (r.isBottom())
+      return bottom();
+  }
+
+  for (const auto &entry : bUse.pointers()) {
+    auto pointer = r.getPointer(entry.first)
+                       .value_or(PointerAbstractValue::top())
+                       .narrow(entry.second);
+    if (pointer.isBottom())
+      return bottom();
+    r.setPointer(entry.first, pointer);
+  }
+  r.pointerRegionMemory().meetWithFn(
+      bUse.pointerRegionMemory(),
+      [&](const PointerAbstractValue &pa, const PointerAbstractValue &pb) {
+        auto pointer = pa.narrow(pb);
+        if (pointer.isBottom())
+          r.setBottom(true);
+        return pointer;
+      });
+  r.zeroInitRegions().insert(bUse.zeroInitRegions().begin(),
+                             bUse.zeroInitRegions().end());
+  if (r.isBottom())
+    return bottom();
+
+  auto meetGaugePair = [&](State &st, const GaugeValue &ga,
+                           const GaugeValue &gb) -> GaugeValue {
+    if (st.isBottom())
+      return GaugeValue::bottom();
+    if (ga.isBottom() || gb.isBottom()) {
+      st.setBottom(true);
+      return GaugeValue::bottom();
+    }
+    if (ga.isTop())
+      return gb;
+    if (gb.isTop())
+      return ga;
+
+    if (ga.lb.finite && gb.ub.finite)
+      applyCounterExprLeqZero(st, diffBoundExpr(ga.lb, gb.ub));
+    if (!st.isBottom() && gb.lb.finite && ga.ub.finite)
+      applyCounterExprLeqZero(st, diffBoundExpr(gb.lb, ga.ub));
+    if (st.isBottom())
+      return GaugeValue::bottom();
+
+    const Interval ivA = ga.toInterval(st.counterBounds());
+    const Interval ivB = gb.toInterval(st.counterBounds());
+    const Interval inter = ivA.intersect(ivB);
+    if (inter.isBottom()) {
+      st.setBottom(true);
+      return GaugeValue::bottom();
+    }
+
+    auto pickLower = [&](const GaugeBound &la,
+                         const GaugeBound &lb) -> GaugeBound {
+      if (!la.finite)
+        return lb;
+      if (!lb.finite)
+        return la;
+      if (la.coeffs == lb.coeffs)
+        return la.constant >= lb.constant ? la : lb;
+      if (la.coeffs.empty())
+        return lb;
+      if (lb.coeffs.empty())
+        return la;
+      GaugeValue gva, gvb;
+      gva.lb = la;
+      gva.ub = GaugeBound::posInf();
+      gvb.lb = lb;
+      gvb.ub = GaugeBound::posInf();
+      const Interval ia = gva.toInterval(st.counterBounds());
+      const Interval ib = gvb.toInterval(st.counterBounds());
+      if (ia.lo != ib.lo) {
+        if (!ia.lo)
+          return lb;
+        if (!ib.lo)
+          return la;
+        return *ia.lo > *ib.lo ? la : lb;
+      }
+      if (la.coeffs.size() != lb.coeffs.size())
+        return la.coeffs.size() < lb.coeffs.size() ? la : lb;
+      auto absCoeffSum = [](const GaugeBound &b) -> __int128 {
+        __int128 s = 0;
+        for (const auto &t : b.coeffs)
+          s += t.second < 0 ? -static_cast<__int128>(t.second)
+                            : static_cast<__int128>(t.second);
+        return s;
+      };
+      const __int128 sa = absCoeffSum(la);
+      const __int128 sb = absCoeffSum(lb);
+      if (sa != sb)
+        return sa < sb ? la : lb;
+      return std::tie(la.constant, la.coeffs) <= std::tie(lb.constant, lb.coeffs)
+                 ? la
+                 : lb;
+    };
+
+    auto pickUpper = [&](const GaugeBound &ua,
+                         const GaugeBound &ub) -> GaugeBound {
+      if (!ua.finite)
+        return ub;
+      if (!ub.finite)
+        return ua;
+      if (ua.coeffs == ub.coeffs)
+        return ua.constant <= ub.constant ? ua : ub;
+      if (ua.coeffs.empty())
+        return ub;
+      if (ub.coeffs.empty())
+        return ua;
+      GaugeValue gva, gvb;
+      gva.lb = GaugeBound::negInf();
+      gva.ub = ua;
+      gvb.lb = GaugeBound::negInf();
+      gvb.ub = ub;
+      const Interval ia = gva.toInterval(st.counterBounds());
+      const Interval ib = gvb.toInterval(st.counterBounds());
+      if (ia.hi != ib.hi) {
+        if (!ia.hi)
+          return ub;
+        if (!ib.hi)
+          return ua;
+        return *ia.hi < *ib.hi ? ua : ub;
+      }
+      if (ua.coeffs.size() != ub.coeffs.size())
+        return ua.coeffs.size() < ub.coeffs.size() ? ua : ub;
+      auto absCoeffSum = [](const GaugeBound &b) -> __int128 {
+        __int128 s = 0;
+        for (const auto &t : b.coeffs)
+          s += t.second < 0 ? -static_cast<__int128>(t.second)
+                            : static_cast<__int128>(t.second);
+        return s;
+      };
+      const __int128 sa = absCoeffSum(ua);
+      const __int128 sb = absCoeffSum(ub);
+      if (sa != sb)
+        return sa < sb ? ua : ub;
+      return std::tie(ua.constant, ua.coeffs) <= std::tie(ub.constant, ub.coeffs)
+                 ? ua
+                 : ub;
+    };
+
+    GaugeValue combined;
+    combined.lb = pickLower(ga.lb, gb.lb);
+    combined.ub = pickUpper(ga.ub, gb.ub);
+    if (combined.lb.finite && combined.ub.finite) {
+      if (combined.lb.coeffs == combined.ub.coeffs &&
+          combined.lb.constant > combined.ub.constant) {
+        st.setBottom(true);
+        return GaugeValue::bottom();
+      }
+      if (!(combined.lb.coeffs == combined.ub.coeffs)) {
+        // Ensure combined.lb <= combined.ub if picked from mismatched
+        // non-comparable bounds.
+        if (ga.lb.finite && ga.ub.finite &&
+            combined.lb == ga.lb && !(combined.ub == ga.ub)) {
+          // Enforce combined.lb <= combined.ub on counters, or fall back to
+          // symmetric tighter operand if direct check cannot guarantee ordering.
+          applyCounterExprLeqZero(st, diffBoundExpr(combined.lb, combined.ub));
+          if (st.isBottom())
+            return GaugeValue::bottom();
+        }
+      }
+    }
+
+    (void)refineValue(st, ga, inter);
+    (void)refineValue(st, gb, inter);
+    if (st.isBottom())
+      return GaugeValue::bottom();
+    GaugeValue refined = refineValue(st, std::move(combined), inter);
+    if (st.isBottom() || refined.isBottom()) {
+      st.setBottom(true);
+      return GaugeValue::bottom();
+    }
+    const Interval afterIv = refined.toInterval(st.counterBounds());
+    if (afterIv.isBottom()) {
+      st.setBottom(true);
+      return GaugeValue::bottom();
+    }
+    if (inter.lo && (!afterIv.lo || *afterIv.lo < *inter.lo))
+      refined.lb = GaugeBound::point(*inter.lo, true);
+    if (inter.hi && (!afterIv.hi || *afterIv.hi > *inter.hi))
+      refined.ub = GaugeBound::point(*inter.hi, false);
+    return refined;
+  };
+
+  for (const auto &entry : bUse.values()) {
+    const GaugeValue ga = r.get(entry.first);
+    GaugeValue met = meetGaugePair(r, ga, entry.second);
+    if (r.isBottom())
+      return bottom();
+    r.set(entry.first, std::move(met));
+  }
+  for (const auto &entry : bUse.pointerGaugeOffsets()) {
+    const GaugeValue ga =
+        r.getPointerGaugeOffset(entry.first).value_or(GaugeValue::top());
+    GaugeValue met = meetGaugePair(r, ga, entry.second);
+    if (r.isBottom())
+      return bottom();
+    r.setPointerGaugeOffset(entry.first, std::move(met));
+  }
+  r.regionMemory().meetWithFn(
+      bUse.regionMemory(), [&](const GaugeValue &ga, const GaugeValue &gb) {
+        return meetGaugePair(r, ga, gb);
+      });
+  if (r.isBottom())
+    return bottom();
+
+  // Propagate coupled interval/counter constraints across scalar, offset, and
+  // memory facts for a bounded number of rounds.
+  std::vector<std::pair<const llvm::Value *, Interval>> bScalarIvs;
+  for (const auto &entry : bUse.values())
+    bScalarIvs.emplace_back(entry.first,
+                            entry.second.toInterval(bUse.counterBounds()));
+  std::vector<std::pair<const llvm::Value *, Interval>> aScalarIvs;
+  for (const auto &entry : a.values())
+    aScalarIvs.emplace_back(entry.first,
+                            entry.second.toInterval(a.counterBounds()));
+
+  for (unsigned cycle = 0; cycle < 4; ++cycle) {
+    const State before = r;
+    for (const auto &entry : bScalarIvs) {
+      refineInterval(r, entry.first, entry.second);
+      if (r.isBottom())
+        return bottom();
+    }
+    for (const auto &entry : aScalarIvs) {
+      refineInterval(r, entry.first, entry.second);
+      if (r.isBottom())
+        return bottom();
+    }
+    if (r == before)
+      break;
+  }
+
+  tightenPointerOffsetsFromGauges(r);
+  if (r.isBottom())
+    return bottom();
+
+  // Fold singleton counters whose operands already pinned them to points,
+  // then prune unreferenced counters so dead auxiliaries do not accumulate.
+  std::vector<uintptr_t> pointCountersToFold;
+  for (const auto &ckv : r.counterBounds()) {
+    const uintptr_t cid = ckv.first;
+    if (!ckv.second.isPoint() || r.getSection(cid).has_value())
+      continue;
+    const bool aPinnedOrAbsent =
+        a.counterBounds().count(cid) == 0 || a.getCounterBound(cid).isPoint();
+    const bool bPinnedOrAbsent = bUse.counterBounds().count(cid) == 0 ||
+                                 bUse.getCounterBound(cid).isPoint();
+    if (aPinnedOrAbsent && bPinnedOrAbsent)
+      pointCountersToFold.push_back(cid);
+  }
+  for (uintptr_t cid : pointCountersToFold) {
+    r.counterForget(cid);
+    if (r.isBottom())
+      return bottom();
+  }
+
+  std::set<uintptr_t> liveAfterMeet;
+  for (const auto &skv : r.sections())
+    if (skv.second.has_value())
+      liveAfterMeet.insert(skv.first);
+  auto markUsed = [&](const GaugeValue &gv) {
+    for (const auto &t : gv.lb.coeffs)
+      liveAfterMeet.insert(t.first);
+    for (const auto &t : gv.ub.coeffs)
+      liveAfterMeet.insert(t.first);
+  };
+  for (const auto &kv : r.values())
+    markUsed(kv.second);
+  for (const auto &kv : r.pointerGaugeOffsets())
+    markUsed(kv.second);
+  for (const auto &kv : r.regionMemory().entries())
+    markUsed(kv.second);
+  for (const auto &kv : r.regionMemory().smashedEntries())
+    markUsed(kv.second.val);
+
+  std::vector<uintptr_t> deadCounters;
+  for (const auto &ckv : r.counterBounds()) {
+    if (!liveAfterMeet.count(ckv.first))
+      deadCounters.push_back(ckv.first);
+  }
+  for (uintptr_t cid : deadCounters)
+    r.counterForget(cid);
+
+  return r.isBottom() ? bottom() : r;
 }
 
 GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {

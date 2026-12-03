@@ -251,7 +251,7 @@ private:
 class PackedZoneDomain final
     : public AbstractDomain<Transition, PackedZoneState> {
 public:
-  static constexpr std::size_t kDefaultMaxPackSize = 64;
+  static constexpr std::size_t kDefaultMaxPackSize = 128;
 
   PackedZoneDomain() = default;
   explicit PackedZoneDomain(const BlockTransferPolicy *policy)

@@ -19,6 +19,7 @@ bool runPlasmaCliRelationalDomains(const PlasmaCliNativeContext &ctx) {
   if (ctx.domSpec.equals_insensitive("Octagon") ||
       ctx.domSpec.equals_insensitive("both")) {
     OctagonDomain dom(nullptr, ctx.aa, ctx.oracle);
+    dom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     if (ctx.interprocedural && ctx.errorLocations) {
       runInterproceduralErrorLocations<OctagonDomain, OctagonState>(
           ctx.module, ctx.entryFuncs, ctx.errorLois, dom, OctagonState(false),
@@ -54,6 +55,7 @@ bool runPlasmaCliRelationalDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PackedOctagon")) {
     PackedOctagonDomain dom(nullptr, ctx.aa, ctx.oracle);
+    dom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     runCliNativeDomain(
         ctx, dom, PackedOctagonState(false), "packed-octagon",
         [&](const std::string &lbl, const PackedOctagonState &st) {
@@ -75,6 +77,7 @@ bool runPlasmaCliRelationalDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("MemoryPackedOctagon")) {
     PackedOctagonDomain baseDom(nullptr, ctx.aa, ctx.oracle);
+    baseDom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     MemoryPackedOctagonDomain dom(std::move(baseDom), ctx.oracle, ctx.aa);
     runCliNativeDomain(
         ctx, dom, dom.top(), "memory-packed-octagon",
@@ -87,6 +90,7 @@ bool runPlasmaCliRelationalDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("Zone")) {
     ZoneDomain dom(nullptr, ctx.aa, ctx.oracle);
+    dom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     runCliNativeDomain(ctx, dom, ZoneState(false), "zone",
                        [&](const std::string &lbl, const ZoneState &st) {
                          reportNative(lbl, dom.isBottom(st), st, "zone",
@@ -97,6 +101,7 @@ bool runPlasmaCliRelationalDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PackedZone")) {
     PackedZoneDomain dom(nullptr, ctx.aa, ctx.oracle);
+    dom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     runCliNativeDomain(ctx, dom, PackedZoneState(false), "packed-zone",
                        [&](const std::string &lbl, const PackedZoneState &st) {
                          reportNative(lbl, dom.isBottom(st), st, "packed-zone",
@@ -107,6 +112,7 @@ bool runPlasmaCliRelationalDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("MemoryPackedZone")) {
     PackedZoneDomain baseDom(nullptr, ctx.aa, ctx.oracle);
+    baseDom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     MemoryPackedZoneDomain dom(std::move(baseDom), ctx.oracle, ctx.aa);
     runCliNativeDomain(
         ctx, dom, dom.top(), "memory-packed-zone",

@@ -59,6 +59,19 @@ struct NonZeroRegionOps {
     return b == NonZeroFact::Top || a == b;
   }
   static bool equals(NonZeroFact a, NonZeroFact b) { return a == b; }
+  static std::optional<uint64_t> asConstantBytes(NonZeroFact f,
+                                                 uint64_t numBytes) {
+    if (f != NonZeroFact::Zero || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    return uint64_t{0};
+  }
+  static NonZeroFact fromConstantBytes(uint64_t rawBits, uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return NonZeroFact::Top;
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << (numBytes * 8)) - 1);
+    return (rawBits & mask) == 0 ? NonZeroFact::Zero : NonZeroFact::NonZero;
+  }
 };
 
 class NonZeroState {

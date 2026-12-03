@@ -282,6 +282,24 @@ struct KnownBitsRegionOps {
   static bool equals(const KnownBitsValue &a, const KnownBitsValue &b) {
     return a == b;
   }
+  static std::optional<uint64_t> asConstantBytes(const KnownBitsValue &v,
+                                                 uint64_t numBytes) {
+    if (!v.isConstant() || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    const unsigned targetBits = static_cast<unsigned>(numBytes * 8);
+    if (v.bitWidth() != targetBits &&
+        !(numBytes == 1 && v.bitWidth() == 1 && v.isZero()))
+      return std::nullopt;
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << targetBits) - 1);
+    return v.constantValue().getZExtValue() & mask;
+  }
+  static KnownBitsValue fromConstantBytes(uint64_t rawBits, uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return top();
+    return KnownBitsValue::constant(rawBits,
+                                    static_cast<unsigned>(numBytes * 8));
+  }
 };
 
 /// State for KnownBitsDomain backed by copy-on-write DenseMap (O(1) copy +

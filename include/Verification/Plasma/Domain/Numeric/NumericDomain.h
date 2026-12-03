@@ -478,8 +478,11 @@ public:
             const std::vector<LinearConstraint> &constraints) const {
     for (const auto &constraint : constraints)
       validateExpression(constraint.expression);
-    if constexpr (std::is_same<Domain, OctagonDomain>::value ||
-                  std::is_same<Domain, CongruenceDomain>::value ||
+    if constexpr (std::is_same<Domain, OctagonDomain>::value) {
+      Domain::addConstraints(state, constraints, domain_.getMaxRelationalVars());
+      return state;
+    }
+    if constexpr (std::is_same<Domain, CongruenceDomain>::value ||
                   std::is_same<Domain, GaugeDomain>::value) {
       Domain::addConstraints(state, constraints);
       return state;

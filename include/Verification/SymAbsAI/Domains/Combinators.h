@@ -161,8 +161,9 @@ public:
   }
 
   virtual bool meetWith(const AbstractValue &other) override {
-    assert(false && "not implemented");
-    return false;
+    assert(isJoinableWith(other));
+    const If &spec = static_cast<const If &>(other);
+    return Value_->meetWith(*spec.Value_);
   }
 
   virtual bool updateWith(const ConcreteState &cstate) override {

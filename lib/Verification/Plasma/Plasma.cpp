@@ -121,6 +121,7 @@ OctagonState lotus::plasma::analyzeToWithOctagonDomain(
                            ? &*options.blockTransferPolicy
                            : nullptr,
                        options.aliasAnalysis, options.regionOracle);
+  domain.setMaxRelationalVars(options.maxRelationalVars);
   return analyzeTo<OctagonState>(F, target, initial, domain, fluid, options);
 }
 
@@ -240,6 +241,7 @@ PackedOctagonState lotus::plasma::analyzeToWithPackedOctagonDomain(
                                  ? &*options.blockTransferPolicy
                                  : nullptr,
                              options.aliasAnalysis, options.regionOracle);
+  domain.setMaxPackSize(options.maxPackSize);
   return analyzeTo<PackedOctagonState>(F, target, initial, domain, fluid,
                                        options);
 }
@@ -259,6 +261,7 @@ ZoneState lotus::plasma::analyzeToWithZoneDomain(
                         ? &*options.blockTransferPolicy
                         : nullptr,
                     options.aliasAnalysis, options.regionOracle);
+  domain.setMaxRelationalVars(options.maxRelationalVars);
   return analyzeTo<ZoneState>(F, target, initial, domain, fluid, options);
 }
 
@@ -278,6 +281,7 @@ PackedZoneState lotus::plasma::analyzeToWithPackedZoneDomain(
                               ? &*options.blockTransferPolicy
                               : nullptr,
                           options.aliasAnalysis, options.regionOracle);
+  domain.setMaxPackSize(options.maxPackSize);
   return analyzeTo<PackedZoneState>(F, target, initial, domain, fluid, options);
 }
 
@@ -316,7 +320,8 @@ PartitionedIntervalState lotus::plasma::analyzeToWithPartitionedIntervalDomain(
                           ? &*options.blockTransferPolicy
                           : nullptr,
                       options.aliasAnalysis, options.regionOracle);
-  PartitionedIntervalDomain domain(base);
+  PartitionedIntervalDomain domain(base, options.maxPartitions, true,
+                                   options.maxPartitionKeyVars);
   return analyzeTo<PartitionedIntervalState>(F, target, initial, domain, fluid,
                                              options);
 }
@@ -338,7 +343,8 @@ lotus::plasma::analyzeToWithPartitionedSplitWrappedDomain(
                                       ? &*options.blockTransferPolicy
                                       : nullptr,
                                   options.aliasAnalysis, options.regionOracle);
-  PartitionedSplitWrappedDomain domain(base);
+  PartitionedSplitWrappedDomain domain(base, options.maxPartitions, true,
+                                       options.maxPartitionKeyVars);
   return analyzeTo<PartitionedSplitWrappedState>(F, target, initial, domain,
                                                  fluid, options);
 }
@@ -360,6 +366,7 @@ MemoryPackedOctagonState lotus::plasma::analyzeToWithMemoryPackedOctagonDomain(
                                           ? &*options.blockTransferPolicy
                                           : nullptr;
   PackedOctagonDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  base.setMaxPackSize(options.maxPackSize);
   MemoryPackedOctagonDomain domain(std::move(base), options.regionOracle,
                                    options.aliasAnalysis);
   domain.setBlockTransferPolicy(policy);
@@ -383,6 +390,7 @@ MemoryPackedZoneState lotus::plasma::analyzeToWithMemoryPackedZoneDomain(
                                           ? &*options.blockTransferPolicy
                                           : nullptr;
   PackedZoneDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  base.setMaxPackSize(options.maxPackSize);
   MemoryPackedZoneDomain domain(std::move(base), options.regionOracle,
                                 options.aliasAnalysis);
   domain.setBlockTransferPolicy(policy);
@@ -470,6 +478,13 @@ static typename DomainT::State runToReturnWithDomain(
                      ? &*options.blockTransferPolicy
                      : nullptr,
                  options.aliasAnalysis, options.regionOracle);
+  if constexpr (std::is_same_v<DomainT, OctagonDomain> ||
+                std::is_same_v<DomainT, ZoneDomain>) {
+    domain.setMaxRelationalVars(options.maxRelationalVars);
+  } else if constexpr (std::is_same_v<DomainT, PackedOctagonDomain> ||
+                       std::is_same_v<DomainT, PackedZoneDomain>) {
+    domain.setMaxPackSize(options.maxPackSize);
+  }
   return runToReturnWithDomainInstance<typename DomainT::State>(
       F, initial, domain, fluid, options);
 }
@@ -608,7 +623,8 @@ lotus::plasma::analyzeToReturnWithPartitionedIntervalDomain(
                           ? &*options.blockTransferPolicy
                           : nullptr,
                       options.aliasAnalysis, options.regionOracle);
-  PartitionedIntervalDomain domain(base);
+  PartitionedIntervalDomain domain(base, options.maxPartitions, true,
+                                   options.maxPartitionKeyVars);
   return runToReturnWithDomainInstance<PartitionedIntervalState>(
       F, initial, domain, fluid, options);
 }
@@ -630,7 +646,8 @@ lotus::plasma::analyzeToReturnWithPartitionedSplitWrappedDomain(
                                       ? &*options.blockTransferPolicy
                                       : nullptr,
                                   options.aliasAnalysis, options.regionOracle);
-  PartitionedSplitWrappedDomain domain(base);
+  PartitionedSplitWrappedDomain domain(base, options.maxPartitions, true,
+                                       options.maxPartitionKeyVars);
   return runToReturnWithDomainInstance<PartitionedSplitWrappedState>(
       F, initial, domain, fluid, options);
 }
@@ -652,6 +669,7 @@ lotus::plasma::analyzeToReturnWithMemoryPackedOctagonDomain(
                                           ? &*options.blockTransferPolicy
                                           : nullptr;
   PackedOctagonDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  base.setMaxPackSize(options.maxPackSize);
   MemoryPackedOctagonDomain domain(std::move(base), options.regionOracle,
                                    options.aliasAnalysis);
   domain.setBlockTransferPolicy(policy);
@@ -676,6 +694,7 @@ lotus::plasma::analyzeToReturnWithMemoryPackedZoneDomain(
                                           ? &*options.blockTransferPolicy
                                           : nullptr;
   PackedZoneDomain base(policy, options.aliasAnalysis, options.regionOracle);
+  base.setMaxPackSize(options.maxPackSize);
   MemoryPackedZoneDomain domain(std::move(base), options.regionOracle,
                                 options.aliasAnalysis);
   domain.setBlockTransferPolicy(policy);

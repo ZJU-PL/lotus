@@ -6,6 +6,8 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Verification/Plasma/Log/PlasmaLogger.h"
+#include "Verification/SymAbsAI/Domains/Combinators.h"
+#include "Verification/SymAbsAI/Domains/Product.h"
 #include "Verification/SymAbsAI/Core/Foundation/FloatingPointModel.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Foundation/InstructionSemantics.h"
@@ -177,6 +179,45 @@ SymAbsState PlasmaSymAbsDomain::top() const {
     return nullptr;
   llvm::BasicBlock *entry = &*fn->begin();
   return makeTopAt(entry, /*after=*/false);
+}
+
+namespace {
+
+bool hasContradictoryProductConjunct(const symabs_ai::AbstractValue *val) {
+  if (!val)
+    return true;
+  if (dynamic_cast<const symabs_ai::domains::If *>(val) != nullptr)
+    return false;
+  if (val->isBottom())
+    return true;
+  if (const auto *prod =
+          dynamic_cast<const symabs_ai::domains::Product *>(val)) {
+    for (const auto &child : prod->getValues()) {
+      if (hasContradictoryProductConjunct(child.get()))
+        return true;
+    }
+  }
+  return false;
+}
+
+} // namespace
+
+SymAbsState PlasmaSymAbsDomain::meet(const State &a, const State &b) const {
+  if (isBottom(a) || isBottom(b))
+    return bottom();
+  if (a.get() == b.get())
+    return a;
+  if (a->isTop())
+    return b;
+  if (b->isTop())
+    return a;
+  if (!a->isJoinableWith(*b))
+    return a;
+  std::unique_ptr<symabs_ai::AbstractValue> out(a->clone());
+  out->meetWith(*b);
+  if (out->isBottom() || hasContradictoryProductConjunct(out.get()))
+    return bottom();
+  return State(out.release());
 }
 
 const PlasmaSymAbsDomain::Bundle &

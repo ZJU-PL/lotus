@@ -94,6 +94,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("OctagonCongruence")) {
     OctagonDomain oDom(nullptr, ctx.aa, ctx.oracle);
+    oDom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     CongruenceDomain cDom(nullptr, ctx.aa, ctx.oracle);
     ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
     using S = ReducedNumericCongruenceDomain<OctagonDomain>::State;
@@ -108,6 +109,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("OctagonSplitWrapped")) {
     OctagonDomain oDom(nullptr, ctx.aa, ctx.oracle);
+    oDom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     SplitWrappedIntervalDomain swDom(nullptr, ctx.aa, ctx.oracle);
     OctagonSplitWrappedDomain dom(oDom, swDom);
     using S = OctagonSplitWrappedDomain::State;
@@ -122,6 +124,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PackedOctagonSplitWrapped")) {
     PackedOctagonDomain poDom(nullptr, ctx.aa, ctx.oracle);
+    poDom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     SplitWrappedIntervalDomain swDom(nullptr, ctx.aa, ctx.oracle);
     PackedOctagonSplitWrappedDomain dom(poDom, swDom);
     using S = PackedOctagonSplitWrappedDomain::State;
@@ -136,6 +139,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("OctagonSplitWrappedKnownBits")) {
     OctagonDomain oDom(nullptr, ctx.aa, ctx.oracle);
+    oDom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, ctx.aa, ctx.oracle);
     OctagonSplitWrappedKnownBitsDomain dom(oDom, swkbDom);
     using S = OctagonSplitWrappedKnownBitsDomain::State;
@@ -150,6 +154,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits")) {
     PackedOctagonDomain poDom(nullptr, ctx.aa, ctx.oracle);
+    poDom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, ctx.aa, ctx.oracle);
     PackedOctagonSplitWrappedKnownBitsDomain dom(poDom, swkbDom);
     using S = PackedOctagonSplitWrappedKnownBitsDomain::State;
@@ -165,6 +170,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("ZoneCongruence")) {
     ZoneDomain zDom(nullptr, ctx.aa, ctx.oracle);
+    zDom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     CongruenceDomain cDom(nullptr, ctx.aa, ctx.oracle);
     ReducedNumericCongruenceDomain<ZoneDomain> dom(zDom, cDom);
     using S = ReducedNumericCongruenceDomain<ZoneDomain>::State;
@@ -178,6 +184,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("ZoneSplitWrapped")) {
     ZoneDomain zDom(nullptr, ctx.aa, ctx.oracle);
+    zDom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     SplitWrappedIntervalDomain swDom(nullptr, ctx.aa, ctx.oracle);
     ZoneSplitWrappedDomain dom(zDom, swDom);
     using S = ZoneSplitWrappedDomain::State;
@@ -192,6 +199,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PackedZoneSplitWrapped")) {
     PackedZoneDomain pzDom(nullptr, ctx.aa, ctx.oracle);
+    pzDom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     SplitWrappedIntervalDomain swDom(nullptr, ctx.aa, ctx.oracle);
     PackedZoneSplitWrappedDomain dom(pzDom, swDom);
     using S = PackedZoneSplitWrappedDomain::State;
@@ -206,6 +214,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("ZoneSplitWrappedKnownBits")) {
     ZoneDomain zDom(nullptr, ctx.aa, ctx.oracle);
+    zDom.setMaxRelationalVars(ctx.plasmaOpts.maxRelationalVars);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, ctx.aa, ctx.oracle);
     ZoneSplitWrappedKnownBitsDomain dom(zDom, swkbDom);
     using S = ZoneSplitWrappedKnownBitsDomain::State;
@@ -220,6 +229,7 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PackedZoneSplitWrappedKnownBits")) {
     PackedZoneDomain pzDom(nullptr, ctx.aa, ctx.oracle);
+    pzDom.setMaxPackSize(ctx.plasmaOpts.maxPackSize);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, ctx.aa, ctx.oracle);
     PackedZoneSplitWrappedKnownBitsDomain dom(pzDom, swkbDom);
     using S = PackedZoneSplitWrappedKnownBitsDomain::State;
@@ -260,7 +270,8 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PartitionedInterval")) {
     IntervalDomain baseDom(nullptr, ctx.aa, ctx.oracle);
-    PartitionedIntervalDomain dom(baseDom);
+    PartitionedIntervalDomain dom(baseDom, ctx.plasmaOpts.maxPartitions, true,
+                                  ctx.plasmaOpts.maxPartitionKeyVars);
     runCliNativeDomain(
         ctx, dom, dom.top(), "partitioned-interval",
         [&](const std::string &lbl, const PartitionedIntervalState &st) {
@@ -272,7 +283,8 @@ bool runPlasmaCliProductDomains(const PlasmaCliNativeContext &ctx) {
 
   if (ctx.domSpec.equals_insensitive("PartitionedSplitWrapped")) {
     SplitWrappedIntervalDomain baseDom(nullptr, ctx.aa, ctx.oracle);
-    PartitionedSplitWrappedDomain dom(baseDom);
+    PartitionedSplitWrappedDomain dom(baseDom, ctx.plasmaOpts.maxPartitions,
+                                      true, ctx.plasmaOpts.maxPartitionKeyVars);
     runCliNativeDomain(
         ctx, dom, dom.top(), "partitioned-split-wrapped",
         [&](const std::string &lbl, const PartitionedSplitWrappedState &st) {

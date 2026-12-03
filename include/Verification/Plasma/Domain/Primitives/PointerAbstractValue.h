@@ -33,7 +33,7 @@ struct PointerAbstractValue {
     Unknown,
   };
 
-  static constexpr std::size_t kMaxTrackedBases = 64;
+  static constexpr std::size_t kMaxTrackedBases = 128;
 
   class RegionIdSet {
   public:
@@ -187,6 +187,21 @@ struct PointerRegionOps {
   static bool equals(const PointerAbstractValue &a,
                      const PointerAbstractValue &b) {
     return a == b;
+  }
+  static std::optional<uint64_t>
+  asConstantBytes(const PointerAbstractValue &v, uint64_t numBytes) {
+    if (!v.isDefinitelyNull() || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    return uint64_t{0};
+  }
+  static PointerAbstractValue fromConstantBytes(uint64_t rawBits,
+                                                uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return PointerAbstractValue::top();
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << (numBytes * 8)) - 1);
+    return (rawBits & mask) == 0 ? PointerAbstractValue::nullPtr()
+                                 : PointerAbstractValue::top();
   }
 };
 

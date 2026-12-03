@@ -131,6 +131,38 @@ struct IntervalRegionOps {
     return true;
   }
   static bool equals(const Interval &a, const Interval &b) { return a == b; }
+  static std::optional<uint64_t> asConstantBytes(const Interval &v,
+                                                 uint64_t numBytes) {
+    if (!v.isPoint() || !v.lo || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << (numBytes * 8)) - 1);
+    return static_cast<uint64_t>(*v.lo) & mask;
+  }
+  static Interval fromConstantBytes(uint64_t rawBits, uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return Interval::top();
+    if (numBytes == 8)
+      return Interval::point(static_cast<int64_t>(rawBits));
+    const unsigned bits = static_cast<unsigned>(numBytes * 8);
+    const uint64_t mask = (uint64_t{1} << bits) - 1;
+    uint64_t v = rawBits & mask;
+    if (v & (uint64_t{1} << (bits - 1)))
+      v |= ~mask;
+    return Interval::point(static_cast<int64_t>(v));
+  }
+  static std::optional<std::pair<int64_t, int64_t>>
+  asSignedInterval(const Interval &v) {
+    if (v.isBottom() || !v.lo || !v.hi)
+      return std::nullopt;
+    return std::pair<int64_t, int64_t>{*v.lo, *v.hi};
+  }
+  static Interval fromSignedInterval(int64_t lo, int64_t hi,
+                                     uint64_t /*numBytes*/) {
+    if (lo > hi)
+      return Interval::bottom();
+    return Interval{lo, hi, false};
+  }
 };
 
 struct SatisfyingInputs {

@@ -859,7 +859,7 @@ void storeWrappedRegion(WrappedIntervalState &state,
     if (!wv.isTop() && !wv.isBottom()) {
       auto &wm = state.wrappedRegionMemory();
       wm.insert_or_assign(key, wv);
-      while (wm.size() > WrappedIntervalState::RegionMap::kDefaultMaxEntries)
+      while (wm.size() > state.regionMemoryRead().maxEntries())
         wm.erase(std::prev(wm.end()));
     }
     return;
@@ -891,7 +891,7 @@ void storeWrappedRegion(WrappedIntervalState &state,
     } else {
       auto &wm = state.wrappedRegionMemory();
       wm.insert_or_assign(key, joined);
-      while (wm.size() > WrappedIntervalState::RegionMap::kDefaultMaxEntries)
+      while (wm.size() > state.regionMemoryRead().maxEntries())
         wm.erase(std::prev(wm.end()));
     }
   }

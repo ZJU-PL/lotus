@@ -37,7 +37,6 @@ using namespace lotus::plasma;
 namespace {
 
 constexpr std::size_t kMaxOctagonVars = OctagonDomain::kDefaultMaxRelationalVars;
-constexpr std::size_t kMaxOctagonRegionVars = 192;
 
 std::optional<int64_t> getConstant(const llvm::Value *V);
 bool isFunctionLocalValue(const llvm::Function *F, const llvm::Value *v);
@@ -46,6 +45,8 @@ Interval intervalForClosedVar(const OctagonMatrix &closed, std::size_t idx);
 struct WorkingOctagon;
 void setIndexInterval(WorkingOctagon &w, std::size_t r,
                       const Interval &interval);
+void tightenWorkingInterval(WorkingOctagon &w, const llvm::Value *value,
+                            const Interval &interval);
 
 struct WorkingOctagon {
   bool isBottom = false;
@@ -290,8 +291,10 @@ std::optional<std::size_t> ensureRegionVar(WorkingOctagon &w,
   if (it != w.regionToIndex.end())
     return it->second;
   const std::size_t n = w.matrix.numVars();
+  // Reserve headroom for scalar / pointer / alloc-size variables while
+  // scaling proportionally when maxRelationalVars is configured higher.
   const std::size_t regionCap =
-      std::min<std::size_t>(kMaxOctagonRegionVars, w.maxRelationalVars);
+      std::max<std::size_t>(1, (w.maxRelationalVars * 3) / 4);
   if (n >= regionCap)
     return std::nullopt;
   w.regionToIndex[k] = n;
@@ -644,8 +647,21 @@ void addSumUpperConstraintInto(WorkingOctagon &w, const llvm::Value *u,
                                const llvm::Value *v, int64_t bound) {
   auto ui = ensureVar(w, u);
   auto vi = ensureVar(w, v);
-  if (!ui || !vi)
+  if (!ui || !vi) {
+    const Interval uIv = intervalForWorkingValue(w, u);
+    const Interval vIv = intervalForWorkingValue(w, v);
+    if (vIv.lo) {
+      int64_t hi = 0;
+      if (!__builtin_sub_overflow(bound, *vIv.lo, &hi))
+        tightenWorkingInterval(w, u, Interval{std::nullopt, hi, false});
+    }
+    if (!w.isBottom && uIv.lo) {
+      int64_t hi = 0;
+      if (!__builtin_sub_overflow(bound, *uIv.lo, &hi))
+        tightenWorkingInterval(w, v, Interval{std::nullopt, hi, false});
+    }
     return;
+  }
   w.tightenConstraint(2 * (*ui) + 1, 2 * (*vi), bound);
 }
 
@@ -658,8 +674,21 @@ void addSumLowerConstraintInto(WorkingOctagon &w, const llvm::Value *u,
     return;
   auto ui = ensureVar(w, u);
   auto vi = ensureVar(w, v);
-  if (!ui || !vi)
+  if (!ui || !vi) {
+    const Interval uIv = intervalForWorkingValue(w, u);
+    const Interval vIv = intervalForWorkingValue(w, v);
+    if (vIv.hi) {
+      int64_t lo = 0;
+      if (!__builtin_sub_overflow(bound, *vIv.hi, &lo))
+        tightenWorkingInterval(w, u, Interval{lo, std::nullopt, false});
+    }
+    if (!w.isBottom && uIv.hi) {
+      int64_t lo = 0;
+      if (!__builtin_sub_overflow(bound, *uIv.hi, &lo))
+        tightenWorkingInterval(w, v, Interval{lo, std::nullopt, false});
+    }
     return;
+  }
   w.tightenConstraint(2 * (*ui), 2 * (*vi) + 1, negBound);
 }
 
@@ -1497,8 +1526,21 @@ void addDifferenceConstraintInto(WorkingOctagon &w, const llvm::Value *lhs,
                                  const llvm::Value *rhs, int64_t bound) {
   auto lhsIndex = ensureVar(w, lhs);
   auto rhsIndex = ensureVar(w, rhs);
-  if (!lhsIndex || !rhsIndex)
+  if (!lhsIndex || !rhsIndex) {
+    const Interval rhsIv = intervalForWorkingValue(w, rhs);
+    const Interval lhsIv = intervalForWorkingValue(w, lhs);
+    if (rhsIv.hi) {
+      int64_t hi = 0;
+      if (!__builtin_add_overflow(*rhsIv.hi, bound, &hi))
+        tightenWorkingInterval(w, lhs, Interval{std::nullopt, hi, false});
+    }
+    if (!w.isBottom && lhsIv.lo) {
+      int64_t lo = 0;
+      if (!__builtin_sub_overflow(*lhsIv.lo, bound, &lo))
+        tightenWorkingInterval(w, rhs, Interval{lo, std::nullopt, false});
+    }
     return;
+  }
   tightenDifference(w, *lhsIndex, *rhsIndex, bound);
 }
 
@@ -5203,8 +5245,9 @@ void addOctagonalFromExpression(WorkingOctagon &work,
 } // namespace
 
 void OctagonDomain::addConstraints(
-    State &state, const std::vector<LinearConstraint> &constraints) {
-  WorkingOctagon work(state);
+    State &state, const std::vector<LinearConstraint> &constraints,
+    std::size_t maxRelationalVars) {
+  WorkingOctagon work(state, std::max<std::size_t>(1, maxRelationalVars));
   if (work.isBottom) {
     state = State(true);
     return;

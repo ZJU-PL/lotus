@@ -1711,8 +1711,23 @@ struct WorkingPackedZone final : public zone_detail::ZoneTransferEnv {
       return;
     }
     auto pair = ensureSamePack(lhs, rhs);
-    if (!pair)
+    if (!pair) {
+      // Pack capacity reached: propagate sound unary bounds via
+      // lhs <= hi(rhs) + bound and rhs >= lo(lhs) - bound.
+      const Interval rhsIv = queryInterval(rhs);
+      const Interval lhsIv = queryInterval(lhs);
+      if (rhsIv.hi) {
+        int64_t hi = 0;
+        if (!__builtin_add_overflow(*rhsIv.hi, bound, &hi))
+          tightenInterval(lhs, Interval{std::nullopt, hi, false});
+      }
+      if (!isBottom && lhsIv.lo) {
+        int64_t lo = 0;
+        if (!__builtin_sub_overflow(*lhsIv.lo, bound, &lo))
+          tightenInterval(rhs, Interval{lo, std::nullopt, false});
+      }
       return;
+    }
     // lhs - rhs <= bound  <=>  row = idxB (rhs), col = idxA (lhs)
     tightenPackDiffEdge(pair->id, pair->idxB, pair->idxA, bound);
   }

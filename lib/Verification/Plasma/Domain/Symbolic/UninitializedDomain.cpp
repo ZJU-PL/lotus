@@ -180,7 +180,8 @@ UninitializedValue RegionInitState::valueAt(int64_t off) const {
   return defaultState;
 }
 
-void RegionInitState::normalize() {
+void RegionInitState::normalize(std::size_t maxSlices) {
+  maxSlices = std::max<std::size_t>(1, maxSlices);
   if (defaultState.isBottom())
     defaultState = UninitializedValue::top();
   if (slices.empty())
@@ -205,9 +206,9 @@ void RegionInitState::normalize() {
   }
   slices = std::move(cleaned);
 
-  // Soundly coarsen if slice count exceeds kMaxSlices: merge adjacent slices
+  // Soundly coarsen if slice count exceeds maxSlices: merge adjacent slices
   // with minimum intervening gap, joining across the gap with defaultState.
-  while (slices.size() > kMaxSlices) {
+  while (slices.size() > maxSlices) {
     std::size_t bestIdx = 0;
     uint64_t bestGap = std::numeric_limits<uint64_t>::max();
     for (std::size_t i = 0; i + 1 < slices.size(); ++i) {

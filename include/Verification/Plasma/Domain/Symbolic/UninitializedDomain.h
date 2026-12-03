@@ -156,7 +156,7 @@ struct ByteRangeSlice {
 /// - No slice has `val == defaultState` or `val.isBottom()`.
 /// - No two adjacent slices (`slices[i].hi == slices[i+1].lo`) have equal `val`.
 struct RegionInitState {
-  static constexpr std::size_t kMaxSlices = 64;
+  static constexpr std::size_t kMaxSlices = 256;
 
   UninitializedValue defaultState = UninitializedValue::top();
   std::vector<ByteRangeSlice> slices;
@@ -167,8 +167,8 @@ struct RegionInitState {
   UninitializedValue valueAt(int64_t off) const;
 
   /// Canonicalize slices: drop empty/default slices, coalesce adjacent
-  /// identical slices, and soundly coarsen if `slices.size() > kMaxSlices`.
-  void normalize();
+  /// identical slices, and soundly coarsen if `slices.size() > maxSlices`.
+  void normalize(std::size_t maxSlices = kMaxSlices);
 
   bool operator==(const RegionInitState &other) const noexcept {
     return defaultState == other.defaultState && slices == other.slices;

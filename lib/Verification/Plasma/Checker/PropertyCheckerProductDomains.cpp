@@ -460,6 +460,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("OctagonCongruence")) {
     OctagonDomain oDom(nullptr, aa, oracle);
+    oDom.setMaxRelationalVars(options.maxRelationalVars);
     CongruenceDomain cDom(nullptr, aa, oracle);
     ReducedNumericCongruenceDomain<OctagonDomain> dom(oDom, cDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -468,6 +469,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("OctagonSplitWrapped")) {
     OctagonDomain oDom(nullptr, aa, oracle);
+    oDom.setMaxRelationalVars(options.maxRelationalVars);
     SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
     OctagonSplitWrappedDomain dom(oDom, swDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -476,6 +478,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("PackedOctagonSplitWrapped")) {
     PackedOctagonDomain poDom(nullptr, aa, oracle);
+    poDom.setMaxPackSize(options.maxPackSize);
     SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
     PackedOctagonSplitWrappedDomain dom(poDom, swDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -484,6 +487,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("OctagonSplitWrappedKnownBits")) {
     OctagonDomain oDom(nullptr, aa, oracle);
+    oDom.setMaxRelationalVars(options.maxRelationalVars);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
     OctagonSplitWrappedKnownBitsDomain dom(oDom, swkbDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -492,6 +496,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits")) {
     PackedOctagonDomain poDom(nullptr, aa, oracle);
+    poDom.setMaxPackSize(options.maxPackSize);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
     PackedOctagonSplitWrappedKnownBitsDomain dom(poDom, swkbDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -500,6 +505,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("ZoneCongruence")) {
     ZoneDomain zDom(nullptr, aa, oracle);
+    zDom.setMaxRelationalVars(options.maxRelationalVars);
     CongruenceDomain cDom(nullptr, aa, oracle);
     ReducedNumericCongruenceDomain<ZoneDomain> dom(zDom, cDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -508,6 +514,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("ZoneSplitWrapped")) {
     ZoneDomain zDom(nullptr, aa, oracle);
+    zDom.setMaxRelationalVars(options.maxRelationalVars);
     SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
     ZoneSplitWrappedDomain dom(zDom, swDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -516,6 +523,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("PackedZoneSplitWrapped")) {
     PackedZoneDomain pzDom(nullptr, aa, oracle);
+    pzDom.setMaxPackSize(options.maxPackSize);
     SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
     PackedZoneSplitWrappedDomain dom(pzDom, swDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -524,6 +532,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("ZoneSplitWrappedKnownBits")) {
     ZoneDomain zDom(nullptr, aa, oracle);
+    zDom.setMaxRelationalVars(options.maxRelationalVars);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
     ZoneSplitWrappedKnownBitsDomain dom(zDom, swkbDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -532,6 +541,7 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("PackedZoneSplitWrappedKnownBits")) {
     PackedZoneDomain pzDom(nullptr, aa, oracle);
+    pzDom.setMaxPackSize(options.maxPackSize);
     ReducedSplitWrappedKnownBitsDomain swkbDom(nullptr, aa, oracle);
     PackedZoneSplitWrappedKnownBitsDomain dom(pzDom, swkbDom);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
@@ -554,14 +564,16 @@ std::optional<PropertyCheckReport> dispatchProductNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("PartitionedInterval")) {
     IntervalDomain iDom(nullptr, aa, oracle);
-    PartitioningDomain<Transition, IntervalDomain> dom(iDom);
+    PartitioningDomain<Transition, IntervalDomain> dom(
+        iDom, options.maxPartitions, true, options.maxPartitionKeyVars);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);
   }
   if (domSpec.equals_insensitive("PartitionedSplitWrapped")) {
     SplitWrappedIntervalDomain swDom(nullptr, aa, oracle);
-    PartitioningDomain<Transition, SplitWrappedIntervalDomain> dom(swDom);
+    PartitioningDomain<Transition, SplitWrappedIntervalDomain> dom(
+        swDom, options.maxPartitions, true, options.maxPartitionKeyVars);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);

@@ -1,4 +1,12 @@
+#include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
+#include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
+#include "Verification/Plasma/Domain/Numeric/KnownBitsDomain.h"
+#include "Verification/Plasma/Domain/Numeric/SplitWrappedIntervalDomain.h"
 #include "Verification/Plasma/Domain/Primitives/IntervalValue.h"
+#include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
+#include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/SignDomain.h"
 #include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 #include "gtest/gtest.h"
 
@@ -219,5 +227,130 @@ TEST(PlasmaRegionMemoryParity, SummaryLoadsContainConcreteBytesAfterStores) {
             EXPECT_TRUE(!abstract.hi || concrete <= *abstract.hi);
           }
       }
+}
+
+TEST(PlasmaRegionMemoryParity, CrossWidthConstantReconstructionAllCarriers) {
+  // 1. Narrow constant read inside wide constant write across carriers.
+  {
+    Memory mem;
+    mem.strongUpdate({1, 0, 8, false}, Interval::point(0x1122334455667788LL));
+    EXPECT_EQ(mem.lookup({1, 0, 1, false}), Interval::point(-120)); // 0x88 signed i8
+    EXPECT_EQ(mem.lookup({1, 4, 4, false}), Interval::point(0x11223344));
+  }
+  {
+    symabs_ai::RegionMemoryMap<lotus::plasma::ExplicitValue,
+                               lotus::plasma::ExplicitRegionOps>
+        mem;
+    mem.strongUpdate({1, 0, 8, false},
+                     lotus::plasma::ExplicitValue::constant(0x1122334400000000LL));
+    EXPECT_EQ(mem.lookup({1, 0, 4, false}),
+              lotus::plasma::ExplicitValue::constant(llvm::APInt(32, 0)));
+    EXPECT_EQ(mem.lookup({1, 4, 4, false}),
+              lotus::plasma::ExplicitValue::constant(
+                  llvm::APInt(32, 0x11223344u)));
+  }
+  {
+    symabs_ai::RegionMemoryMap<lotus::plasma::SplitWrappedInterval,
+                               lotus::plasma::SplitWrappedIntervalRegionOps>
+        mem;
+    mem.strongUpdate({1, 0, 4, false},
+                     lotus::plasma::SplitWrappedInterval::point(0x00ff0080u, 32));
+    EXPECT_EQ(mem.lookup({1, 0, 1, false}),
+              lotus::plasma::SplitWrappedInterval::point(0x80u, 8));
+    EXPECT_EQ(mem.lookup({1, 2, 2, false}),
+              lotus::plasma::SplitWrappedInterval::point(0x00ffu, 16));
+  }
+  {
+    symabs_ai::RegionMemoryMap<lotus::plasma::KnownBitsValue,
+                               lotus::plasma::KnownBitsRegionOps>
+        mem;
+    mem.strongUpdate({1, 0, 4, false},
+                     lotus::plasma::KnownBitsValue::constant(0x12345678u, 32));
+    EXPECT_EQ(mem.lookup({1, 1, 2, false}),
+              lotus::plasma::KnownBitsValue::constant(0x3456u, 16));
+  }
+  {
+    symabs_ai::RegionMemoryMap<lotus::plasma::Congruence,
+                               lotus::plasma::CongruenceRegionOps>
+        mem;
+    mem.strongUpdate({1, 0, 4, false},
+                     lotus::plasma::Congruence::constant(0x00030005LL));
+    EXPECT_EQ(mem.lookup({1, 0, 2, false}),
+              lotus::plasma::Congruence::constant(5));
+    EXPECT_EQ(mem.lookup({1, 2, 2, false}),
+              lotus::plasma::Congruence::constant(3));
+  }
+  {
+    symabs_ai::RegionMemoryMap<lotus::plasma::PointerAbstractValue,
+                               lotus::plasma::PointerRegionOps>
+        mem;
+    mem.strongUpdate({1, 0, 8, false},
+                     lotus::plasma::PointerAbstractValue::nullPtr());
+    EXPECT_EQ(mem.lookup({1, 0, 4, false}),
+              lotus::plasma::PointerAbstractValue::nullPtr());
+    EXPECT_EQ(mem.lookup({1, 4, 4, false}),
+              lotus::plasma::PointerAbstractValue::nullPtr());
+  }
+  {
+    symabs_ai::RegionMemoryMap<lotus::plasma::SignValue,
+                               lotus::plasma::SignRegionOps>
+        mem;
+    mem.strongUpdate({1, 0, 8, false}, lotus::plasma::SignValue::eqz());
+    EXPECT_EQ(mem.lookup({1, 0, 4, false}), lotus::plasma::SignValue::eqz());
+  }
+  {
+    symabs_ai::RegionMemoryMap<lotus::plasma::NonZeroFact,
+                               lotus::plasma::NonZeroRegionOps>
+        mem;
+    mem.strongUpdate({1, 0, 8, false}, lotus::plasma::NonZeroFact::Zero);
+    EXPECT_EQ(mem.lookup({1, 4, 4, false}), lotus::plasma::NonZeroFact::Zero);
+  }
+
+  // 2. Wide constant assembly from contiguous narrow cells + straddling assembly
+  // + missing-byte Top guard.
+  Memory wideMem;
+  wideMem.strongUpdate({1, 0, 2, false}, Interval::point(0x0201));
+  wideMem.strongUpdate({1, 2, 2, false}, Interval::point(0x0403));
+  EXPECT_EQ(wideMem.lookup({1, 0, 4, false}), Interval::point(0x04030201));
+  EXPECT_EQ(wideMem.lookup({1, 1, 2, false}), Interval::point(0x0302));
+
+  Memory partialMem;
+  partialMem.strongUpdate({1, 0, 2, false}, Interval::point(0x0201));
+  partialMem.strongUpdate({1, 3, 1, false}, Interval::point(0x04));
+  EXPECT_TRUE(partialMem.lookup({1, 0, 4, false}).isTop());
+}
+
+TEST(PlasmaRegionMemoryParity,
+     CrossWidthIntervalReconstructionAndNegativeGuards) {
+  // Narrow from wide signed/high-zero interval (Interval and GaugeValue).
+  Memory mem;
+  mem.strongUpdate({1, 0, 4, false}, Interval{-10, 50, false});
+  EXPECT_EQ(mem.lookup({1, 0, 2, false}), (Interval{-10, 50, false}));
+
+  mem.strongUpdate({2, 0, 4, false}, Interval{0, 500, false});
+  EXPECT_EQ(mem.lookup({2, 2, 2, false}), Interval::point(0));
+
+  // Negative guard: 4-byte value can overflow signed i16 at offset 0 -> Top.
+  mem.strongUpdate({3, 0, 4, false}, Interval{-40000, 10, false});
+  EXPECT_TRUE(mem.lookup({3, 0, 2, false}).isTop());
+
+  // Wide 4-byte read assembled from adjacent non-overlapping sub-intervals.
+  Memory joinMem;
+  joinMem.strongUpdate({4, 0, 2, false}, Interval{1, 3, false});
+  joinMem.strongUpdate({4, 2, 2, false}, Interval{2, 4, false});
+  EXPECT_EQ(joinMem.lookup({4, 0, 4, false}),
+            (Interval{(int64_t{2} << 16) + 1, (int64_t{4} << 16) + 3, false}));
+
+  // GaugeValue signed interval carrier.
+  symabs_ai::RegionMemoryMap<lotus::plasma::GaugeValue,
+                             lotus::plasma::GaugeRegionOps>
+      gmem;
+  gmem.strongUpdate({1, 0, 2, false},
+                    lotus::plasma::GaugeValue::fromInterval({1, 2, false}));
+  gmem.strongUpdate({1, 2, 2, false},
+                    lotus::plasma::GaugeValue::fromInterval({3, 5, false}));
+  EXPECT_EQ(gmem.lookup({1, 0, 4, false}),
+            lotus::plasma::GaugeValue::fromInterval(
+                {(int64_t{3} << 16) + 1, (int64_t{5} << 16) + 2, false}));
 }
 } // namespace

@@ -3,12 +3,14 @@
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/Plasma/Domain/Core/ProductDomain.h"
 #include "Verification/Plasma/Domain/Core/ReducedProductDomain.h"
+#include "Verification/Plasma/Domain/Numeric/OctagonDomain.h"
+#include "Verification/Plasma/Domain/Numeric/PackedOctagonDomain.h"
 #include "Verification/Plasma/Domain/Numeric/PackedZoneDomain.h"
 #include "Verification/Plasma/Domain/Numeric/ZoneDomain.h"
 #include "Verification/Plasma/Domain/Primitives/LinearConstraints.h"
 #include "Verification/Plasma/Domain/Primitives/ZoneMatrix.h"
-#include "Verification/Plasma/PropertyChecker.h"
 #include "Verification/Plasma/Plasma.h"
+#include "Verification/Plasma/PropertyChecker.h"
 #include "gtest/gtest.h"
 
 #include <algorithm>
@@ -642,6 +644,105 @@ TEST(PlasmaZoneDomainTest, ReducedProductDeltaReductionMatchesFullReduction) {
     dom.reduce(full);
     EXPECT_EQ(s, full);
   }
+}
+
+TEST(PlasmaZoneDomainTest, ConfigurableCapacityCapsAndUnaryFallbacks) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @f(i32 %a, i32 %b, i32 %c) {
+    entry:
+      ret void
+    }
+  )",
+                              "ConfigurableCaps");
+  auto *F = M->getFunction("f");
+  Value *a = F->getArg(0), *b = F->getArg(1), *c = F->getArg(2);
+
+  // Verify raised default capacity constants.
+  EXPECT_EQ(ZoneDomain().getMaxRelationalVars(), 512u);
+  EXPECT_EQ(OctagonDomain().getMaxRelationalVars(), 512u);
+  EXPECT_EQ(PackedZoneDomain().getMaxPackSize(), 128u);
+  EXPECT_EQ(PackedOctagonDomain().getMaxPackSize(), 128u);
+  EXPECT_EQ((symabs_ai::RegionMemoryMap<Interval, IntervalRegionOps>()
+                 .maxEntries()),
+            256u);
+
+  auto makeLeDiff = [](Value *lhs, Value *rhs, int64_t bound) {
+    LinearConstraint lc;
+    lc.expression.terms[lhs] = 1;
+    lc.expression.terms[rhs] = -1;
+    lc.expression.constant = -Integer(bound); // lhs - rhs <= bound
+    lc.relation = LinearRelation::LessEqual;
+    return lc;
+  };
+  auto makeLeSum = [](Value *x, Value *y, int64_t bound) {
+    LinearConstraint lc;
+    lc.expression.terms[x] = 1;
+    lc.expression.terms[y] = 1;
+    lc.expression.constant = -Integer(bound); // x + y <= bound
+    lc.relation = LinearRelation::LessEqual;
+    return lc;
+  };
+
+  // ZoneDomain with cap=2: adding relational constraint on overflow var `c`
+  // falls back to unary interval tightening on `c` without overflowing matrix.
+  {
+    ZoneDomain zdom;
+    zdom.setMaxRelationalVars(2);
+    auto st = zdom.top();
+    ZoneDomain::refineInterval(st, a, {0, 10, false});
+    ZoneDomain::refineInterval(st, b, {1, 5, false});
+    ZoneDomain::addConstraints(st, {makeLeDiff(c, a, 3)},
+                               zdom.getMaxRelationalVars()); // c <= a + 3 <= 13
+    EXPECT_LE(st.varToIndex().size(), 2u);
+    EXPECT_EQ(ZoneDomain::queryInterval(st, c).hi, std::optional<int64_t>(13));
+  }
+
+  // OctagonDomain with cap=2: overflow sum constraint retains unary upper bound.
+  {
+    OctagonDomain odom;
+    odom.setMaxRelationalVars(2);
+    auto st = odom.top();
+    OctagonDomain::refineInterval(st, a, {2, 6, false});
+    OctagonDomain::refineInterval(st, b, {1, 4, false});
+    OctagonDomain::addConstraints(st, {makeLeSum(a, c, 12)},
+                                  odom.getMaxRelationalVars()); // c <= 12 - 2 = 10
+    EXPECT_LE(st.varToIndex().size(), 2u);
+    EXPECT_EQ(OctagonDomain::queryInterval(st, c).hi,
+              std::optional<int64_t>(10));
+  }
+
+  // PackedZoneDomain and PackedOctagonDomain with maxPackSize=2 fall back cleanly.
+  {
+    PackedZoneDomain pzdom;
+    pzdom.setMaxPackSize(2);
+    auto st = pzdom.top();
+    PackedZoneDomain::refineInterval(st, a, {0, 7, false});
+    PackedZoneDomain::refineInterval(st, b, {2, 9, false});
+    PackedZoneDomain::addConstraints(st, {makeLeDiff(c, a, 5)}); // c <= 12
+    EXPECT_EQ(PackedZoneDomain::queryInterval(st, c).hi,
+              std::optional<int64_t>(12));
+  }
+  {
+    PackedOctagonDomain podom;
+    podom.setMaxPackSize(2);
+    auto st = podom.top();
+    PackedOctagonDomain::refineInterval(st, a, {4, 8, false});
+    PackedOctagonDomain::refineInterval(st, b, {1, 3, false});
+    PackedOctagonDomain::addConstraints(st, {makeLeSum(a, c, 15)}); // c <= 11
+    EXPECT_EQ(PackedOctagonDomain::queryInterval(st, c).hi,
+              std::optional<int64_t>(11));
+  }
+
+  // RegionMemoryMap::setMaxEntries evicts to configured cap and combineWith keeps max.
+  symabs_ai::RegionMemoryMap<Interval, IntervalRegionOps> m1, m2;
+  m1.setMaxEntries(3);
+  for (int64_t i = 0; i < 6; ++i)
+    m1.strongUpdate({1, i * 4, 4, false}, Interval::point(i));
+  EXPECT_EQ(m1.entries().size(), 3u);
+  m2.setMaxEntries(5);
+  m1.joinWith(m2);
+  EXPECT_EQ(m1.maxEntries(), 5u);
 }
 
 } // namespace

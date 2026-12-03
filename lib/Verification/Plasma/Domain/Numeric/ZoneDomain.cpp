@@ -25,7 +25,6 @@ namespace plasma {
 namespace {
 
 constexpr std::size_t kMaxZoneVars = ZoneDomain::kDefaultMaxRelationalVars;
-constexpr std::size_t kMaxZoneRegionVars = 192;
 
 Interval intervalForZoneMatrixVar(const ZoneMatrix &m, std::size_t idx) {
   const auto lo = m.getLo(idx);
@@ -1146,8 +1145,10 @@ struct WorkingZone final : public zone_detail::ZoneTransferEnv {
     if (it != regionToIndex.end())
       return it->second;
     const std::size_t n = matrix.numVars();
+    // Reserve headroom for scalar / pointer / alloc-size variables while
+    // scaling proportionally when maxRelationalVars is configured higher.
     const std::size_t regionCap =
-        std::min<std::size_t>(kMaxZoneRegionVars, maxRelationalVars);
+        std::max<std::size_t>(1, (maxRelationalVars * 3) / 4);
     if (n >= regionCap)
       return std::nullopt;
     regionToIndex[k] = n;
@@ -1356,8 +1357,23 @@ struct WorkingZone final : public zone_detail::ZoneTransferEnv {
     }
     auto li = ensureVar(lhs);
     auto ri = ensureVar(rhs);
-    if (!li || !ri)
+    if (!li || !ri) {
+      // Relational cap reached: propagate sound unary bounds via
+      // lhs <= hi(rhs) + bound and rhs >= lo(lhs) - bound.
+      const Interval rhsIv = queryInterval(rhs);
+      const Interval lhsIv = queryInterval(lhs);
+      if (rhsIv.hi) {
+        int64_t hi = 0;
+        if (!__builtin_add_overflow(*rhsIv.hi, bound, &hi))
+          tightenInterval(lhs, Interval{std::nullopt, hi, false});
+      }
+      if (!isBottom && lhsIv.lo) {
+        int64_t lo = 0;
+        if (!__builtin_sub_overflow(*lhsIv.lo, bound, &lo))
+          tightenInterval(rhs, Interval{lo, std::nullopt, false});
+      }
       return;
+    }
     tightenDiffByIndices(*li, *ri, bound);
   }
 
@@ -2922,8 +2938,9 @@ void ZoneDomain::refineInterval(State &state, const llvm::Value *v,
 }
 
 void ZoneDomain::addConstraints(
-    State &state, const std::vector<LinearConstraint> &constraints) {
-  WorkingZone work(state);
+    State &state, const std::vector<LinearConstraint> &constraints,
+    std::size_t maxRelationalVars) {
+  WorkingZone work(state, std::max<std::size_t>(1, maxRelationalVars));
   if (work.isBottom) {
     state = State(true);
     return;

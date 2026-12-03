@@ -98,6 +98,12 @@ struct PlasmaPropertyOptions {
   /// Optional precomputed alias analysis to reuse instead of rebuilding.
   std::shared_ptr<lotus::AliasAnalysisWrapper> precomputedAliasAnalysis;
   PlasmaSymAbsOptions symAbsOptions = defaultPropertySymAbsOptions();
+
+  /// Capacity limits for relational and trace-partitioning domains.
+  std::size_t maxRelationalVars = 512;
+  std::size_t maxPackSize = 128;
+  std::size_t maxPartitions = 32;
+  std::size_t maxPartitionKeyVars = 8;
 };
 
 /// Run intraprocedural (or interprocedural when options.interprocedural is set

@@ -103,10 +103,10 @@ inline bool intervalContains(const Interval &iv, int64_t val) {
 struct PartitionKey {
   using Entry = std::pair<const llvm::Value *, int64_t>;
 
-  static constexpr std::size_t kDefaultMaxVars = 4;
+  static constexpr std::size_t kDefaultMaxVars = 8;
 
   /// Strictly sorted by `first` with unique `first` pointers.
-  llvm::SmallVector<Entry, 4> bindings;
+  llvm::SmallVector<Entry, 8> bindings;
 
   PartitionKey() = default;
   explicit PartitionKey(llvm::ArrayRef<Entry> entries)
@@ -160,6 +160,46 @@ struct PartitionKey {
     if (out.bindings.size() >= maxVars) {
       // Drop the first binding to keep tuple dimensionality bounded (sound).
       out.bindings.erase(out.bindings.begin());
+      it = std::lower_bound(
+          out.bindings.begin(), out.bindings.end(), v,
+          [](const Entry &e, const llvm::Value *k) { return e.first < k; });
+    }
+    out.bindings.insert(it, Entry{v, val});
+    return out;
+  }
+
+  /// Insert/update `(v, val)` while preferring to retain explicit
+  /// `preferredVars` over auto-inferred guard variables when dropping down to
+  /// `maxVars`.
+  PartitionKey
+  withBindingPreferring(const llvm::Value *v, int64_t val, std::size_t maxVars,
+                        const std::set<const llvm::Value *> &preferredVars) const {
+    if (!v || maxVars == 0)
+      return *this;
+    PartitionKey out = *this;
+    auto *it = std::lower_bound(
+        out.bindings.begin(), out.bindings.end(), v,
+        [](const Entry &e, const llvm::Value *k) { return e.first < k; });
+    if (it != out.bindings.end() && it->first == v) {
+      it->second = val;
+      return out;
+    }
+    if (out.bindings.size() >= maxVars) {
+      auto victim = out.bindings.end();
+      for (auto b = out.bindings.begin(); b != out.bindings.end(); ++b) {
+        if (preferredVars.count(b->first) == 0) {
+          victim = b;
+          break;
+        }
+      }
+      if (victim == out.bindings.end()) {
+        // Every existing binding is an explicit partition var: if the incoming
+        // variable is NOT explicit, keep the explicit vars intact soundly.
+        if (!preferredVars.empty() && preferredVars.count(v) == 0)
+          return out;
+        victim = out.bindings.begin();
+      }
+      out.bindings.erase(victim);
       it = std::lower_bound(
           out.bindings.begin(), out.bindings.end(), v,
           [](const Entry &e, const llvm::Value *k) { return e.first < k; });
@@ -388,13 +428,15 @@ public:
   using BaseState = typename BaseDomainT::State;
   using State = PartitioningState<BaseState>;
 
-  static constexpr std::size_t kMaxPartitions = 16;
+  static constexpr std::size_t kMaxPartitions = 32;
   static constexpr std::size_t kMaxKeyVars = PartitionKey::kDefaultMaxVars;
 
   explicit PartitioningDomain(const BaseDomainT &base,
                               std::size_t maxPartitions = kMaxPartitions,
-                              bool autoPartition = true)
+                              bool autoPartition = true,
+                              std::size_t maxKeyVars = kMaxKeyVars)
       : base_(base), maxPartitions_(std::max<std::size_t>(1, maxPartitions)),
+        maxKeyVars_(std::max<std::size_t>(1, maxKeyVars)),
         autoPartition_(autoPartition) {}
 
   const BaseDomainT &baseDomain() const noexcept { return base_; }
@@ -829,7 +871,8 @@ public:
           if (*existing != val)
             continue;
         } else {
-          nextKey = nextKey.withBinding(condition, val, maxKeyVars_);
+          nextKey = nextKey.withBindingPreferring(condition, val, maxKeyVars_,
+                                                  partitionVars_);
         }
       }
       insertOrJoin(out, nextKey, std::move(next));
@@ -916,95 +959,167 @@ private:
     return out;
   }
 
+  std::pair<std::size_t, std::size_t>
+  keyRetentionScore(const PartitionKey &k) const noexcept {
+    std::size_t explicitCount = 0;
+    if (!partitionVars_.empty()) {
+      for (const auto &entry : k.bindings) {
+        if (partitionVars_.count(entry.first) != 0)
+          ++explicitCount;
+      }
+    }
+    return {explicitCount, k.size()};
+  }
+
+  std::size_t commonExplicitBindingCount(const PartitionKey &a,
+                                         const PartitionKey &b) const noexcept {
+    if (partitionVars_.empty())
+      return 0;
+    std::size_t count = 0;
+    std::size_t i = 0;
+    std::size_t j = 0;
+    while (i < a.bindings.size() && j < b.bindings.size()) {
+      if (a.bindings[i].first < b.bindings[j].first) {
+        ++i;
+      } else if (b.bindings[j].first < a.bindings[i].first) {
+        ++j;
+      } else {
+        if (a.bindings[i].second == b.bindings[j].second &&
+            partitionVars_.count(a.bindings[i].first) != 0) {
+          ++count;
+        }
+        ++i;
+        ++j;
+      }
+    }
+    return count;
+  }
+
+  void collapseLowestPriorityToEmpty(
+      State &s, std::size_t targetNonEmptyCount) const {
+    auto &parts = s.partitions();
+    PartitionKey emptyKey = PartitionKey::emptyKey();
+    auto emptyIt = parts.find(emptyKey);
+    BaseState emptyState =
+        (emptyIt != parts.end()) ? std::move(emptyIt->second) : base_.bottom();
+    if (emptyIt != parts.end())
+      parts.erase(emptyIt);
+
+    if (parts.size() > targetNonEmptyCount) {
+      using Iter = typename State::PartitionMap::iterator;
+      struct RankedEntry {
+        std::pair<std::size_t, std::size_t> score;
+        Iter it;
+      };
+      std::vector<RankedEntry> ranked;
+      ranked.reserve(parts.size());
+      for (auto it = parts.begin(); it != parts.end(); ++it)
+        ranked.push_back(RankedEntry{keyRetentionScore(it->first), it});
+      const std::size_t toCollapse = parts.size() - targetNonEmptyCount;
+      std::stable_sort(ranked.begin(), ranked.end(),
+                       [](const RankedEntry &a, const RankedEntry &b) {
+                         return a.score < b.score;
+                       });
+      for (std::size_t i = 0; i < toCollapse; ++i) {
+        emptyState = base_.join(emptyState, ranked[i].it->second);
+        parts.erase(ranked[i].it);
+      }
+    }
+    if (!base_.isBottom(emptyState)) {
+      auto [it, inserted] =
+          parts.try_emplace(std::move(emptyKey), std::move(emptyState));
+      if (!inserted)
+        it->second = base_.join(it->second, emptyState);
+    }
+  }
+
   void coalesceToCapInPlace(
       State &s, std::optional<std::size_t> capOverride = std::nullopt) const {
     const std::size_t cap =
         std::max<std::size_t>(1, capOverride.value_or(maxPartitions_));
     auto &parts = s.partitions();
+    if (parts.size() <= cap)
+      return;
+    if (cap == 1) {
+      BaseState acc = collapse(s);
+      parts.clear();
+      if (!base_.isBottom(acc))
+        parts.emplace(PartitionKey::emptyKey(), std::move(acc));
+      return;
+    }
     if (parts.size() > 2 * cap) {
-      // Collapse excess tail/unmatched entries into emptyKey() in O(K) before
+      // Collapse excess lowest-priority entries into emptyKey() before
       // running prefix-preserving merges on the remaining bounded slice.
-      PartitionKey emptyKey = PartitionKey::emptyKey();
-      auto emptyIt = parts.find(emptyKey);
-      BaseState emptyState =
-          (emptyIt != parts.end()) ? emptyIt->second : base_.bottom();
-      if (emptyIt != parts.end())
-        parts.erase(emptyIt);
-      while (parts.size() + 1 > 2 * cap) {
-        auto victim = parts.begin();
-        emptyState = base_.join(emptyState, victim->second);
-        parts.erase(victim);
-      }
-      if (!base_.isBottom(emptyState)) {
-        auto [it, inserted] =
-            parts.try_emplace(std::move(emptyKey), std::move(emptyState));
-        if (!inserted)
-          it->second = base_.join(it->second, emptyState);
-      }
+      collapseLowestPriorityToEmpty(s, 2 * cap - 1);
     }
     while (parts.size() > cap) {
-      // Lexicographic ordering of PartitionKey groups keys sharing prefixes
-      // adjacently. Scan adjacent pairs in O(K) first, and only perform a
-      // bounded full pairwise scan for small maps when adjacent keys share 0
-      // bindings.
-      auto bestA = parts.begin();
-      auto bestB = std::next(bestA);
-      std::size_t bestCommon = bestA->first.commonBindingCount(bestB->first);
+      using Iter = typename State::PartitionMap::iterator;
+      struct MergeRank {
+        std::size_t identicalBase = 0;
+        std::size_t commonBindings = 0;
+        std::size_t commonExplicit = 0;
+        bool operator>(const MergeRank &o) const noexcept {
+          return std::tie(identicalBase, commonBindings, commonExplicit) >
+                 std::tie(o.identicalBase, o.commonBindings, o.commonExplicit);
+        }
+      };
+      auto rankPair = [&](const Iter &a, const Iter &b) -> MergeRank {
+        const std::size_t same = (a->second == b->second) ? 1u : 0u;
+        const std::size_t common = a->first.commonBindingCount(b->first);
+        const std::size_t exp = common ? commonExplicitBindingCount(a->first, b->first) : 0u;
+        return MergeRank{same, common, exp};
+      };
 
-      if (bestCommon < maxKeyVars_) {
+      Iter bestA = parts.begin();
+      Iter bestB = std::next(bestA);
+      MergeRank bestRank = rankPair(bestA, bestB);
+
+      const bool hasIdealAdjacent =
+          bestRank.identicalBase > 0 && bestRank.commonBindings >= maxKeyVars_;
+      if (!hasIdealAdjacent) {
         for (auto it = bestB; std::next(it) != parts.end(); ++it) {
           auto nxt = std::next(it);
-          const std::size_t c = it->first.commonBindingCount(nxt->first);
-          if (c > bestCommon) {
-            bestCommon = c;
+          const MergeRank r = rankPair(it, nxt);
+          if (r > bestRank) {
+            bestRank = r;
             bestA = it;
             bestB = nxt;
-            if (bestCommon >= maxKeyVars_)
+            if (bestRank.identicalBase > 0 &&
+                bestRank.commonBindings >= maxKeyVars_)
               break;
           }
         }
-        if (bestCommon == 0 && parts.size() <= 24) {
+        const std::size_t fullScanLimit = std::max<std::size_t>(cap * 2, 64);
+        if ((bestRank.commonBindings == 0 && bestRank.identicalBase == 0) &&
+            parts.size() <= fullScanLimit) {
           for (auto itA = parts.begin(); itA != parts.end(); ++itA) {
             if (itA->first.empty())
               continue;
             for (auto itB = std::next(itA); itB != parts.end(); ++itB) {
               if (itB->first.empty())
                 continue;
-              const std::size_t c = itA->first.commonBindingCount(itB->first);
-              if (c > bestCommon) {
-                bestCommon = c;
+              const MergeRank r = rankPair(itA, itB);
+              if (r > bestRank) {
+                bestRank = r;
                 bestA = itA;
                 bestB = itB;
-                if (bestCommon >= maxKeyVars_)
+                if (bestRank.identicalBase > 0 &&
+                    bestRank.commonBindings >= maxKeyVars_)
                   break;
               }
             }
-            if (bestCommon >= maxKeyVars_)
+            if (bestRank.identicalBase > 0 &&
+                bestRank.commonBindings >= maxKeyVars_)
               break;
           }
         }
       }
 
-      if (bestCommon == 0) {
-        // When no pair shares any binding (or in a large map with disjoint
-        // adjacent prefixes), collapsing into emptyKey() shrinks to cap in O(K).
-        PartitionKey emptyKey = PartitionKey::emptyKey();
-        BaseState emptyState = base_.join(bestA->second, bestB->second);
-        auto existingEmpty = parts.find(emptyKey);
-        if (existingEmpty != parts.end() && existingEmpty != bestA &&
-            existingEmpty != bestB)
-          emptyState = base_.join(existingEmpty->second, emptyState);
-        parts.erase(bestB);
-        parts.erase(bestA);
-        auto [emptyIt, inserted] =
-            parts.try_emplace(std::move(emptyKey), std::move(emptyState));
-        if (!inserted)
-          emptyIt->second = std::move(emptyState);
-        while (parts.size() > cap) {
-          auto victim = std::next(parts.begin());
-          emptyIt->second = base_.join(emptyIt->second, victim->second);
-          parts.erase(victim);
-        }
+      if (bestRank.commonBindings == 0 && bestRank.identicalBase == 0) {
+        // When no pair shares any binding or equal base state, preserve the
+        // `cap - 1` highest-priority partitions (explicit partitionVars_ and
+        // deeper keys) and fold the lowest-priority remainder into emptyKey().
+        collapseLowestPriorityToEmpty(s, cap - 1);
         break;
       }
 
@@ -1251,14 +1366,16 @@ private:
       }
     }
     for (const auto &binding : plan.addedBindings)
-      key = key.withBinding(binding.first, binding.second, maxKeyVars_);
+      key = key.withBindingPreferring(binding.first, binding.second,
+                                      maxKeyVars_, partitionVars_);
 
     if constexpr (partitioning_detail::HasQueryInterval<BaseDomainT>::value) {
       if (!partitionVars_.empty()) {
         for (const llvm::Value *pv : partitionVars_) {
           const Interval iv = BaseDomainT::queryInterval(nextState, pv);
           if (iv.isPoint() && iv.lo.has_value()) {
-            key = key.withBinding(pv, *iv.lo, maxKeyVars_);
+            key = key.withBindingPreferring(pv, *iv.lo, maxKeyVars_,
+                                            partitionVars_);
           } else if (auto existing = key.get(pv)) {
             if (!partitioning_detail::intervalContains(iv, *existing))
               key = key.withoutVar(pv);

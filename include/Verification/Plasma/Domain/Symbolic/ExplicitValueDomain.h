@@ -198,6 +198,27 @@ struct ExplicitRegionOps {
   static bool equals(const ExplicitValue &a, const ExplicitValue &b) {
     return a == b;
   }
+  static std::optional<uint64_t> asConstantBytes(const ExplicitValue &v,
+                                                 uint64_t numBytes) {
+    if (!v.isConstant() || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    const unsigned targetBits = static_cast<unsigned>(numBytes * 8);
+    auto ap = v.apValue();
+    if (!ap || ap->getBitWidth() > 64)
+      return std::nullopt;
+    if (ap->getBitWidth() != targetBits && ap->getBitWidth() != 64 &&
+        !(numBytes == 1 && ap->getBitWidth() == 1 && ap->isZero()))
+      return std::nullopt;
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << targetBits) - 1);
+    return ap->getZExtValue() & mask;
+  }
+  static ExplicitValue fromConstantBytes(uint64_t rawBits, uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return ExplicitValue::top();
+    return ExplicitValue::constant(
+        llvm::APInt(static_cast<unsigned>(numBytes * 8), rawBits));
+  }
 };
 
 /// State: map Value* -> optional constant + optional region memory (when AA is

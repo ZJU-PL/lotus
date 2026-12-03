@@ -92,6 +92,9 @@ public:
     return State(out.release());
   }
 
+  State meet(const State &a, const State &b) const override;
+  bool supportsMeet() const override { return true; }
+
   State post(const Label &t, const State &in) const override;
   bool supportsSplitBlockTransfer() const override { return false; }
   State postCall(const Label &t, const State &callerState) const override;

@@ -57,6 +57,7 @@ Mode, Domain & Engine
 - ``--engine=regex|wto`` chooses between the ``RegexDAG`` path-expression engine (default) and Bourdoncle WTO iteration.
 - ``--loop-widen-delay=<N>``, ``--no-narrowing``, ``--narrowing-iterations=<N>``, and ``--no-thresholds`` configure native loop fixpoint iteration.
 - ``--max-call-cache=<N>`` bounds functional call summaries cached per callee; ``--interprocedural-recursive`` enables precise recursive SCC summarization.
+- ``--max-relational-vars=<N>`` (default ``512``), ``--max-pack-size=<N>`` (default ``128``), ``--max-partitions=<N>`` (default ``32``), and ``--max-partition-key-vars=<N>`` (default ``8``) tune native domain capacity caps.
 
 Preprocessing, Memory & Checking
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^

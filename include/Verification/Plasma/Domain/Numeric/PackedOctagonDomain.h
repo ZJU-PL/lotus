@@ -266,7 +266,7 @@ class PackedOctagonDomain final
 public:
   /// Maximum size of a single connected relational pack. Independent packs
   /// are unbounded in count (no global 128/256-variable cliff).
-  static constexpr std::size_t kDefaultMaxPackSize = 64;
+  static constexpr std::size_t kDefaultMaxPackSize = 128;
 
   PackedOctagonDomain() = default;
   explicit PackedOctagonDomain(const BlockTransferPolicy *policy)
@@ -298,7 +298,9 @@ public:
   const HeapRegionOracle *getRegionOracle() const { return oracle_; }
   const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
 
-  void setMaxPackSize(std::size_t maxPackSize) { maxPackSize_ = maxPackSize; }
+  void setMaxPackSize(std::size_t maxPackSize) {
+    maxPackSize_ = std::max<std::size_t>(2, maxPackSize);
+  }
   std::size_t getMaxPackSize() const { return maxPackSize_; }
 
   //===--------------------------------------------------------------------===//

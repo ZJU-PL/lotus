@@ -327,6 +327,25 @@ struct SplitWrappedIntervalRegionOps {
                      const SplitWrappedInterval &b) {
     return a == b;
   }
+  static std::optional<uint64_t>
+  asConstantBytes(const SplitWrappedInterval &v, uint64_t numBytes) {
+    if (!v.isSingleton() || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    const unsigned targetBits = static_cast<unsigned>(numBytes * 8);
+    if (v.width() != targetBits &&
+        !(numBytes == 1 && v.width() == 1 && v.singletonBits() == 0))
+      return std::nullopt;
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << targetBits) - 1);
+    return v.singletonBits() & mask;
+  }
+  static SplitWrappedInterval fromConstantBytes(uint64_t rawBits,
+                                                uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return top();
+    return SplitWrappedInterval::point(rawBits,
+                                       static_cast<unsigned>(numBytes * 8));
+  }
 };
 
 /// State for SplitWrappedIntervalDomain backed by copy-on-write DenseMap

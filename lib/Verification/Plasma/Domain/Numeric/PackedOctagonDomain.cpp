@@ -2058,8 +2058,21 @@ struct WorkingPackedOctagon {
       return;
     }
     auto pair = ensureSamePack(lhs, rhs);
-    if (!pair)
+    if (!pair) {
+      const Interval rhsIv = queryInterval(rhs);
+      const Interval lhsIv = queryInterval(lhs);
+      if (rhsIv.hi) {
+        int64_t hi = 0;
+        if (!__builtin_add_overflow(*rhsIv.hi, bound, &hi))
+          tightenInterval(lhs, Interval{std::nullopt, hi, false});
+      }
+      if (!isBottom && lhsIv.lo) {
+        int64_t lo = 0;
+        if (!__builtin_sub_overflow(*lhsIv.lo, bound, &lo))
+          tightenInterval(rhs, Interval{lo, std::nullopt, false});
+      }
       return;
+    }
     tightenPackEdge(pair->id, 2 * pair->idxB, 2 * pair->idxA, bound);
   }
 
@@ -2072,8 +2085,21 @@ struct WorkingPackedOctagon {
       return;
     }
     auto pair = ensureSamePack(u, v);
-    if (!pair)
+    if (!pair) {
+      const Interval uIv = queryInterval(u);
+      const Interval vIv = queryInterval(v);
+      if (vIv.lo) {
+        int64_t hi = 0;
+        if (!__builtin_sub_overflow(bound, *vIv.lo, &hi))
+          tightenInterval(u, Interval{std::nullopt, hi, false});
+      }
+      if (!isBottom && uIv.lo) {
+        int64_t hi = 0;
+        if (!__builtin_sub_overflow(bound, *uIv.lo, &hi))
+          tightenInterval(v, Interval{std::nullopt, hi, false});
+      }
       return;
+    }
     tightenPackEdge(pair->id, 2 * pair->idxA + 1, 2 * pair->idxB, bound);
   }
 
@@ -2089,8 +2115,21 @@ struct WorkingPackedOctagon {
       return;
     }
     auto pair = ensureSamePack(u, v);
-    if (!pair)
+    if (!pair) {
+      const Interval uIv = queryInterval(u);
+      const Interval vIv = queryInterval(v);
+      if (vIv.hi) {
+        int64_t lo = 0;
+        if (!__builtin_sub_overflow(bound, *vIv.hi, &lo))
+          tightenInterval(u, Interval{lo, std::nullopt, false});
+      }
+      if (!isBottom && uIv.hi) {
+        int64_t lo = 0;
+        if (!__builtin_sub_overflow(bound, *uIv.hi, &lo))
+          tightenInterval(v, Interval{lo, std::nullopt, false});
+      }
       return;
+    }
     tightenPackEdge(pair->id, 2 * pair->idxA, 2 * pair->idxB + 1, negBound);
   }
 

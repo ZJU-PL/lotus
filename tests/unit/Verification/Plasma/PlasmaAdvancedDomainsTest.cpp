@@ -27,6 +27,7 @@
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/Plasma/Cfg/Transition.h"
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
+#include "Verification/Plasma/Domain/Core/PartitioningDomain.h"
 #include "Verification/Plasma/Domain/Core/ReducedProductDomain.h"
 #include "Verification/Plasma/Domain/Core/VarPackingDomain.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
@@ -43,6 +44,7 @@
 #include "Verification/Plasma/Domain/Symbolic/EqDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
+#include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/SignDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/TermNumericDomain.h"
 #include "Verification/Plasma/PropertyChecker.h"
@@ -1795,6 +1797,77 @@ TEST(PlasmaAdvancedDomains, PropertyCheckerEndToEndWithNewDomains) {
       }
     }
   }
+}
+
+TEST(PlasmaAdvancedDomains,
+     PartitioningExplicitPriorityCoalesceAndUninitializedSliceCap) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"IR(
+    define void @f(i32 %a, i32 %b, i32 %c) {
+      ret void
+    }
+  )IR",
+                              "PartAndUninit");
+  auto *F = M->getFunction("f");
+  const Value *va = F->getArg(0);
+  const Value *vb = F->getArg(1);
+  const Value *vc = F->getArg(2);
+
+  // 1. PartitionKey::withBindingPreferring preserves explicit partition vars
+  // over higher-numbered non-explicit bindings when hitting maxKeyVars.
+  IntervalDomain idom;
+  PartitioningDomain<Transition, IntervalDomain> pdom(
+      idom, /*maxPartitions=*/2, /*autoPartition=*/true, /*maxKeyVars=*/2);
+  EXPECT_EQ(pdom.maxPartitions(), 2u);
+  EXPECT_EQ(pdom.maxKeyVars(), 2u);
+  pdom.addPartitionVar(vc);
+
+  PartitionKey key;
+  key = key.withBindingPreferring(vc, 1, pdom.maxKeyVars(), pdom.partitionVars());
+  key = key.withBindingPreferring(va, 0, pdom.maxKeyVars(), pdom.partitionVars());
+  key = key.withBindingPreferring(vb, 0, pdom.maxKeyVars(), pdom.partitionVars());
+  EXPECT_EQ(key.size(), 2u);
+  EXPECT_EQ(key.get(vc), std::optional<int64_t>(1));
+
+  // Identical base states coalesce first when partition count exceeds maxPartitions.
+  IntervalState stSame = idom.top();
+  stSame.set(va, {1, 5, false});
+  IntervalState stOther = idom.top();
+  stOther.set(va, {10, 20, false});
+  PartitionKey k1, k2, k3;
+  k1 = k1.withBinding(va, 1, 2);
+  k2 = k2.withBinding(va, 2, 2);
+  k3 = k3.withBinding(vc, 1, 2);
+  auto joined = pdom.join(pdom.join(pdom.lift(stSame, k1), pdom.lift(stSame, k2)),
+                          pdom.lift(stOther, k3));
+  EXPECT_LE(joined.size(), 2u);
+  // k1 and k2 (both stSame) should coalesce cleanly, retaining [1, 5] and [10, 20] separately.
+  bool foundSame = false;
+  bool foundOther = false;
+  for (const auto &kv : joined.partitions()) {
+    const Interval iv = IntervalDomain::queryInterval(kv.second, va);
+    if (iv == (Interval{1, 5, false}))
+      foundSame = true;
+    else if (iv == (Interval{10, 20, false}))
+      foundOther = true;
+  }
+  EXPECT_TRUE(foundSame);
+  EXPECT_TRUE(foundOther);
+
+  // 2. UninitializedDomain RegionInitState preserves up to 256 slices by default
+  // and soundly coarsens when passed a smaller explicit maxSlices cap.
+  RegionInitState rstate;
+  EXPECT_EQ(RegionInitState::kMaxSlices, 256u);
+  for (int64_t i = 0; i < 100; ++i) {
+    rstate.slices.push_back(
+        ByteRangeSlice{i * 4, i * 4 + 2, UninitializedValue::initialized()});
+  }
+  rstate.normalize();
+  EXPECT_EQ(rstate.slices.size(), 100u);
+
+  RegionInitState capped = rstate;
+  capped.normalize(/*maxSlices=*/32);
+  EXPECT_LE(capped.slices.size(), 32u);
 }
 
 } // namespace

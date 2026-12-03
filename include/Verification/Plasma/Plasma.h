@@ -1,6 +1,6 @@
 //===-- Verification/Plasma/Plasma.h ------------------------------------------===//
 //
-// Plasma: Path-expression LLVM Abstract Static Machine. Implements the symbolic interpretation engine from TACAS 2020
+// Plasma: Path-expression LLVM Abstract Static Machine.
 //===----------------------------------------------------------------------===//
 
 #pragma once
@@ -212,6 +212,12 @@ struct PlasmaOptions {
   /// (unbounded by default).
   std::size_t maxCallCacheEntries = std::numeric_limits<std::size_t>::max();
   bool analyzeRecursiveFunctions = false;
+
+  /// Capacity limits for relational and trace-partitioning domains.
+  std::size_t maxRelationalVars = ZoneDomain::kDefaultMaxRelationalVars;
+  std::size_t maxPackSize = PackedZoneDomain::kDefaultMaxPackSize;
+  std::size_t maxPartitions = PartitionedIntervalDomain::kMaxPartitions;
+  std::size_t maxPartitionKeyVars = PartitionKey::kDefaultMaxVars;
 };
 
 /// Analyze all paths from entry to \p target and return the resulting abstract

@@ -72,6 +72,10 @@ cmake --build build --target lotus-verify-plasma -j8
 - `--no-thresholds` — Disable static threshold widening extracted from IR comparisons/switches.
 - `--max-call-cache=<N>` — Bound functional summary cache entries per callee (default: unbounded).
 - `--interprocedural-recursive` — Compute precise summaries for recursive SCCs (default: off, CLAM-style conservative top).
+- `--max-relational-vars=<N>` — Maximum tracked matrix variables in `Zone` / `Octagon` (default: `512`).
+- `--max-pack-size=<N>` — Maximum pack size in `PackedZone` / `PackedOctagon` (default: `128`).
+- `--max-partitions=<N>` — Maximum simultaneous partitions in `PartitioningDomain` (default: `32`).
+- `--max-partition-key-vars=<N>` — Maximum predicate bindings per partition key (default: `8`).
 
 ### IR Preprocessing & Memory / Alias Analysis
 - `--preprocess` / `--no-preprocess` — Run `VerificationPreprocess` passes before analysis (default: on).

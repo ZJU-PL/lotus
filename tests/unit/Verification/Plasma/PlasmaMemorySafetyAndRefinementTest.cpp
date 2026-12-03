@@ -47,8 +47,8 @@
 #include "Verification/Plasma/Domain/Symbolic/NonZeroDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
 #include "Verification/Plasma/HeapRegionOracle.h"
-#include "Verification/Plasma/PropertyChecker.h"
 #include "Verification/Plasma/Plasma.h"
+#include "Verification/Plasma/PropertyChecker.h"
 #include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 
 #include "gtest/gtest.h"
@@ -285,7 +285,7 @@ TEST(PlasmaMemorySafetyAndRefinement,
     EXPECT_TRUE(nullablePv.mayBeNull);
     EXPECT_EQ(nullablePv.regionIds.size(), 20u);
 
-    // Exceeding kMaxTrackedBases (64) collapses soundly to BaseKind::Unknown.
+    // Exceeding kMaxTrackedBases (128) collapses soundly to BaseKind::Unknown.
     PointerAbstractValue overflowPv = pv;
     for (uint32_t rid = 21; rid <= PointerAbstractValue::kMaxTrackedBases + 1;
          ++rid) {

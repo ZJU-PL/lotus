@@ -1,8 +1,8 @@
 #include "Verification/Plasma/PlasmaSymAbs.h"
 #include "Verification/Plasma/Fluid/NeverFluid.h"
 #include "Verification/Plasma/Interpreter/DagInterpreter.h"
-#include "Verification/Plasma/Procedure/ProcedureResources.h"
 #include "Verification/Plasma/Plasma.h"
+#include "Verification/Plasma/Procedure/ProcedureResources.h"
 #include "Verification/Plasma/Statistics/PlasmaStats.h"
 #include "Verification/Plasma/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Plasma/SymAbs/PlasmaSymAbsDomain.h"
@@ -789,6 +789,83 @@ TEST(PlasmaSymAbs, MutualRecursionCacheHeadersDecompAndBatchValidRegion) {
   auto st = lotus::plasma::analyzeSymAbsToReturn(*M, *F, opt);
   ASSERT_NE(st, nullptr);
   EXPECT_FALSE(st->isBottom());
+}
+
+TEST(PlasmaSymAbs, DomainExposesNativeMeetAndContradictoryProduct) {
+  const char *ir = R"IR(
+    define i32 @f(i32 %x, i32 %y) {
+    entry:
+      %ge1 = icmp sge i32 %x, 1
+      %le4 = icmp sle i32 %x, 4
+      %in14 = and i1 %ge1, %le4
+      br i1 %in14, label %branchA, label %checkB
+    branchA:
+      %eq7 = icmp eq i32 %y, 7
+      br i1 %eq7, label %done, label %exit
+    checkB:
+      %ge6 = icmp sge i32 %x, 6
+      %le9 = icmp sle i32 %x, 9
+      %in69 = and i1 %ge6, %le9
+      br i1 %in69, label %branchB, label %exit
+    branchB:
+      %eq8 = icmp eq i32 %y, 8
+      br i1 %eq8, label %done, label %exit
+    done:
+      ret i32 %x
+    exit:
+      ret i32 0
+    }
+  )IR";
+
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, ir, "SymAbsMeet");
+  Function *F = getFunctionChecked(*M, "f");
+  BasicBlock *entry = getBlockByName(*F, "entry");
+  BasicBlock *branchA = getBlockByName(*F, "branchA");
+  BasicBlock *checkB = getBlockByName(*F, "checkB");
+  BasicBlock *branchB = getBlockByName(*F, "branchB");
+  BasicBlock *done = getBlockByName(*F, "done");
+
+  auto cfg = makeSymAbsConfig();
+  cfg.set("AbstractDomain", "Variant", llvm::StringRef("Interval, SimpleConstProp"));
+  symabs_ai::ModuleContext mctx(M.get(), cfg);
+  auto fctx = mctx.createFunctionContext(F);
+  auto fragDecomp = symabs_ai::FragmentDecomposition::For(*fctx);
+  symabs_ai::DomainConstructor domCtor(fctx->getConfig());
+  auto analyzer = symabs_ai::Analyzer::New(*fctx, fragDecomp, domCtor);
+
+  lotus::plasma::PlasmaSymAbsDomain domain(*fctx, domCtor, *analyzer);
+  EXPECT_TRUE(domain.supportsMeet());
+
+  auto init = domain.makeTopAt(entry, /*after=*/false);
+  auto sA = domain.post(lotus::plasma::Transition::makeEdge(0, entry, branchA),
+                        init); // x in [1, 4]
+  auto sCheckB = domain.post(
+      lotus::plasma::Transition::makeEdge(0, entry, checkB), init);
+  auto sB = domain.post(
+      lotus::plasma::Transition::makeEdge(0, checkB, branchB), sCheckB); // x in [6, 9]
+
+  // Top/Bottom identities across locations.
+  EXPECT_FALSE(sA->isTop());
+  EXPECT_TRUE(domain.equal(domain.meet(sA, domain.top()), sA));
+  EXPECT_TRUE(domain.equal(domain.meet(domain.top(), sA), sA));
+  EXPECT_TRUE(domain.isBottom(domain.meet(sA, domain.bottom())));
+  EXPECT_TRUE(domain.isBottom(domain.meet(domain.bottom(), sA)));
+
+  // Meet at `done` combines Interval and SimpleConstProp conjuncts and detects
+  // contradictory conjuncts -> bottom.
+  auto doneA = domain.post(
+      lotus::plasma::Transition::makeEdge(0, branchA, done), sA); // x in [1, 4], y == 7
+  auto doneB = domain.post(
+      lotus::plasma::Transition::makeEdge(0, branchB, done), sB); // x in [6, 9], y == 8
+  EXPECT_TRUE(domain.equal(domain.meet(doneA, doneA), doneA));
+  EXPECT_TRUE(domain.isBottom(domain.meet(doneA, doneB)));
+  // Joining doneA and doneB produces a consistent state whose meet with doneA recovers doneA-bounded intersection.
+  auto joined = domain.join(doneA, doneB);
+  auto narrowed = domain.meet(joined, doneA);
+  EXPECT_FALSE(domain.isBottom(narrowed));
+  EXPECT_TRUE(domain.leq(narrowed, joined));
+  EXPECT_TRUE(domain.leq(narrowed, doneA));
 }
 
 } // namespace

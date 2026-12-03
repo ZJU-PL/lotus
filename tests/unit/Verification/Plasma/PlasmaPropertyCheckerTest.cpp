@@ -1,7 +1,7 @@
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Verification/Driver/Backend.h"
-#include "Verification/Plasma/PropertyChecker.h"
 #include "Verification/Plasma/PlasmaSymAbs.h"
+#include "Verification/Plasma/PropertyChecker.h"
 #include "Verification/SymAbsAI/Core/Engine/Analyzer.h"
 #include "Verification/SymAbsAI/Core/Foundation/DomainConstructor.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"

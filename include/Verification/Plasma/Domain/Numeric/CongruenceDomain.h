@@ -159,6 +159,26 @@ struct CongruenceRegionOps {
   static bool equals(const Congruence &a, const Congruence &b) {
     return a == b;
   }
+  static std::optional<uint64_t> asConstantBytes(const Congruence &c,
+                                                 uint64_t numBytes) {
+    if (!c.isConstant() || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << (numBytes * 8)) - 1);
+    return static_cast<uint64_t>(c.constantValue()) & mask;
+  }
+  static Congruence fromConstantBytes(uint64_t rawBits, uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return Congruence::top();
+    if (numBytes == 8)
+      return Congruence::constant(static_cast<int64_t>(rawBits));
+    const unsigned bits = static_cast<unsigned>(numBytes * 8);
+    const uint64_t mask = (uint64_t{1} << bits) - 1;
+    uint64_t v = rawBits & mask;
+    if (v & (uint64_t{1} << (bits - 1)))
+      v |= ~mask;
+    return Congruence::constant(static_cast<int64_t>(v));
+  }
 };
 
 class CongruenceState {

@@ -583,4 +583,79 @@ TEST(PlasmaDomain, CongruenceReexecutionHavocsUnknownResults) {
   EXPECT_TRUE(result.get(bits).isTop());
   EXPECT_TRUE(result.getPtrAlignment(pointer).isTop());
 }
+
+TEST(PlasmaDomain, GaugeMeetSymmetricCounterAlignmentAndContradiction) {
+  LLVMContext ctx;
+  auto module = parseModuleChecked(ctx, R"IR(
+    define void @f(i32 %x, i32 %y, i32 %z) {
+      ret void
+    })IR",
+                                   "GaugeMeetFull");
+  auto *f = module->getFunction("f");
+  auto *x = f->getArg(0);
+  auto *y = f->getArg(1);
+  auto *z = f->getArg(2);
+  GaugeDomain domain;
+
+  // 1. Functional counter alignment preserves affine relations from both sides.
+  auto a = domain.top();
+  a.setCounterBound(1, {0, 10, false});
+  GaugeValue gxA = GaugeValue::point(0);
+  gxA.lb.coeffs[1] = 1;
+  gxA.ub.coeffs[1] = 1;
+  a.set(x, gxA); // x = c1, c1 in [0, 10]
+
+  auto b = domain.top();
+  b.setCounterBound(2, {2, 8, false});
+  GaugeValue gxB = GaugeValue::point(0);
+  gxB.lb.coeffs[2] = 1;
+  gxB.ub.coeffs[2] = 1;
+  GaugeValue gyB = GaugeValue::point(1);
+  gyB.lb.coeffs[2] = 2;
+  gyB.ub.coeffs[2] = 2;
+  b.set(x, gxB); // x = c2
+  b.set(y, gyB); // y = 1 + 2*c2, c2 in [2, 8] => [5, 17]
+
+  EXPECT_EQ(domain.meet(a, domain.top()), a);
+  EXPECT_EQ(domain.meet(domain.top(), a), a);
+  EXPECT_TRUE(domain.isBottom(domain.meet(a, domain.bottom())));
+  EXPECT_TRUE(domain.isBottom(domain.meet(domain.bottom(), a)));
+
+  const auto mAB = domain.meet(a, b);
+  const auto mBA = domain.meet(b, a);
+  ASSERT_FALSE(domain.isBottom(mAB));
+  ASSERT_FALSE(domain.isBottom(mBA));
+  EXPECT_EQ(domain.queryInterval(mAB, x), (Interval{2, 8, false}));
+  EXPECT_EQ(domain.queryInterval(mAB, y), (Interval{5, 17, false}));
+  EXPECT_EQ(domain.queryInterval(mBA, x), (Interval{2, 8, false}));
+  EXPECT_EQ(domain.queryInterval(mBA, y), (Interval{5, 17, false}));
+  EXPECT_TRUE(domain.leq(mAB, a));
+  EXPECT_TRUE(domain.leq(mAB, b));
+
+  // 2. Colliding unrelated counter IDs are alpha-renamed rather than conflated.
+  auto left = domain.top();
+  left.setCounterBound(1, {1, 3, false});
+  left.set(x, gxA.scale(2)); // x = 2 * c1 in [2, 6]
+  auto right = domain.top();
+  right.setCounterBound(1, {2, 4, false});
+  right.set(z, gxA.scale(3)); // z = 3 * d1 in [6, 12]
+  const auto separated = domain.meet(left, right);
+  EXPECT_FALSE(domain.isBottom(separated));
+  EXPECT_EQ(domain.queryInterval(separated, x), (Interval{2, 6, false}));
+  EXPECT_EQ(domain.queryInterval(separated, z), (Interval{6, 12, false}));
+
+  // 3. Incompatible functional counter shifts collapse cleanly to bottom.
+  auto ca = domain.top();
+  ca.setCounterBound(1, {0, 10, false});
+  ca.set(x, gxA);
+  ca.set(y, gxA);
+  auto cb = domain.top();
+  cb.setCounterBound(2, {0, 10, false});
+  cb.set(x, gxB);
+  GaugeValue gxBPlusOne = gxB;
+  gxBPlusOne.lb.constant = 1;
+  gxBPlusOne.ub.constant = 1;
+  cb.set(y, gxBPlusOne);
+  EXPECT_TRUE(domain.isBottom(domain.meet(ca, cb)));
+}
 } // namespace

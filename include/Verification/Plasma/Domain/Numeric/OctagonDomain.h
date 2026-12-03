@@ -372,7 +372,7 @@ private:
 /// applyBlockWiseHavoc (add all defined values as unconstrained).
 class OctagonDomain final : public AbstractDomain<Transition, OctagonState> {
 public:
-  static constexpr std::size_t kDefaultMaxRelationalVars = 256;
+  static constexpr std::size_t kDefaultMaxRelationalVars = 512;
 
   static std::vector<const llvm::Value *> trackedVariables(const State &state) {
     std::vector<const llvm::Value *> result;
@@ -422,7 +422,7 @@ public:
   const HeapRegionOracle *getRegionOracle() const { return oracle_; }
   const HeapRegionOracle *resolveOracle(const llvm::Module *M) const;
   void setMaxRelationalVars(std::size_t maxVars) {
-    maxRelationalVars_ = maxVars;
+    maxRelationalVars_ = std::max<std::size_t>(1, maxVars);
   }
   std::size_t getMaxRelationalVars() const { return maxRelationalVars_; }
 
@@ -473,8 +473,9 @@ public:
   static void preimageAffine(State &post, const llvm::Value *destination,
                              const llvm::Value *source, int sign,
                              int64_t offset);
-  static void addConstraints(State &state,
-                             const std::vector<LinearConstraint> &constraints);
+  static void addConstraints(
+      State &state, const std::vector<LinearConstraint> &constraints,
+      std::size_t maxRelationalVars = kDefaultMaxRelationalVars);
 
   /// Apply block transfer (copy/constant/affine; non-linear ops havoc).
   /// Implemented in OctagonDomain.cpp.

@@ -411,6 +411,7 @@ PropertyCheckReport runOctagonNativePropertyChecks(
     lotus::AliasAnalysisWrapper *aa, const symabs_ai::HeapRegionOracle *oracle,
     const PlasmaPropertyOptions &options) {
   OctagonDomain octDom(nullptr, aa, oracle);
+  octDom.setMaxRelationalVars(options.maxRelationalVars);
   return runNativePropertyChecks(M, entryFunctions, filterFunction, octDom,
                                  properties, interprocedural, oracle, &options);
 }
@@ -424,12 +425,14 @@ std::optional<PropertyCheckReport> dispatchRelationalNativePropertyChecks(
     const PlasmaPropertyOptions &options, llvm::StringRef domSpec) {
   if (domSpec.equals_insensitive("Octagon")) {
     OctagonDomain dom(nullptr, aa, oracle);
+    dom.setMaxRelationalVars(options.maxRelationalVars);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);
   }
   if (domSpec.equals_insensitive("PackedOctagon")) {
     PackedOctagonDomain dom(nullptr, aa, oracle);
+    dom.setMaxPackSize(options.maxPackSize);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);
@@ -442,6 +445,7 @@ std::optional<PropertyCheckReport> dispatchRelationalNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("MemoryPackedOctagon")) {
     PackedOctagonDomain poDom(nullptr, aa, oracle);
+    poDom.setMaxPackSize(options.maxPackSize);
     MemoryValueDomain<PackedOctagonDomain> dom(std::move(poDom), oracle, aa);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
@@ -449,18 +453,21 @@ std::optional<PropertyCheckReport> dispatchRelationalNativePropertyChecks(
   }
   if (domSpec.equals_insensitive("Zone")) {
     ZoneDomain dom(nullptr, aa, oracle);
+    dom.setMaxRelationalVars(options.maxRelationalVars);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);
   }
   if (domSpec.equals_insensitive("PackedZone")) {
     PackedZoneDomain dom(nullptr, aa, oracle);
+    dom.setMaxPackSize(options.maxPackSize);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,
                                    &options);
   }
   if (domSpec.equals_insensitive("MemoryPackedZone")) {
     PackedZoneDomain pzDom(nullptr, aa, oracle);
+    pzDom.setMaxPackSize(options.maxPackSize);
     MemoryValueDomain<PackedZoneDomain> dom(std::move(pzDom), oracle, aa);
     return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
                                    properties, interprocedural, oracle,

@@ -9,12 +9,15 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <iterator>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -91,7 +94,13 @@ public:
   // Conjunction can retain more than one access-width summary for a region.
   // Iteration remains source-compatible with the previous region-keyed map.
   using SmashedMapT = std::multimap<uint32_t, SmashedEntry>;
-  static constexpr std::size_t kDefaultMaxEntries = 128;
+  static constexpr std::size_t kDefaultMaxEntries = 256;
+
+  void setMaxEntries(std::size_t maxEntries) {
+    maxEntries_ = std::max<std::size_t>(1, maxEntries);
+    enforceCap();
+  }
+  std::size_t maxEntries() const noexcept { return maxEntries_; }
 
   bool empty() const { return map_.empty() && smashed_.empty(); }
   std::size_t size() const { return map_.size() + smashed_.size(); }
@@ -180,7 +189,13 @@ public:
     const auto exact = map_.find(key);
     if (exact != map_.end())
       return intersectFacts(exact->second, summaryForKey(key));
-    return summaryForKey(key);
+    const ValT cross = lookupCrossWidth(key);
+    const ValT summary = summaryForKey(key);
+    if (OpsT::isTop(cross))
+      return summary;
+    if (OpsT::isTop(summary))
+      return cross;
+    return intersectFacts(cross, summary);
   }
 
   ValT load(const std::vector<RegionKey> &targets) const {
@@ -927,6 +942,7 @@ public:
 private:
   MapT map_;
   SmashedMapT smashed_;
+  std::size_t maxEntries_ = kDefaultMaxEntries;
   using SummaryKey = std::pair<uint32_t, uint64_t>;
 
   static bool isAlignedAccess(int64_t offset, uint64_t width) {
@@ -937,6 +953,291 @@ private:
   ValT summaryForKey(const RegionKey &key) const {
     return lookupSmashed(key.regionId,
                          isAlignedAccess(key.offset, key.size) ? key.size : 0);
+  }
+
+  static constexpr uint64_t byteMaskForWidth(uint64_t numBytes) noexcept {
+    return (numBytes == 0)
+               ? uint64_t{0}
+               : (numBytes >= 8 ? ~uint64_t{0}
+                                : ((uint64_t{1} << (numBytes * 8)) - 1));
+  }
+
+  static constexpr int64_t minSignedForBytes(uint64_t numBytes) noexcept {
+    if (numBytes >= 8)
+      return std::numeric_limits<int64_t>::min();
+    if (numBytes == 0)
+      return 0;
+    return -static_cast<int64_t>(uint64_t{1} << (numBytes * 8 - 1));
+  }
+
+  static constexpr int64_t maxSignedForBytes(uint64_t numBytes) noexcept {
+    if (numBytes >= 8)
+      return std::numeric_limits<int64_t>::max();
+    if (numBytes == 0)
+      return 0;
+    return static_cast<int64_t>((uint64_t{1} << (numBytes * 8 - 1)) - 1);
+  }
+
+  template <typename Ops>
+  static auto asConstantBytesImpl(const ValT &v, uint64_t numBytes, int)
+      -> decltype(std::optional<uint64_t>(Ops::asConstantBytes(v, numBytes))) {
+    return Ops::asConstantBytes(v, numBytes);
+  }
+  template <typename Ops>
+  static std::optional<uint64_t> asConstantBytesImpl(const ValT &, uint64_t,
+                                                     long) {
+    return std::nullopt;
+  }
+
+  template <typename Ops>
+  static auto fromConstantBytesImpl(uint64_t rawBits, uint64_t numBytes, int)
+      -> decltype(Ops::fromConstantBytes(rawBits, numBytes)) {
+    return Ops::fromConstantBytes(rawBits, numBytes);
+  }
+  template <typename Ops>
+  static ValT fromConstantBytesImpl(uint64_t, uint64_t, long) {
+    return OpsT::top();
+  }
+
+  template <typename Ops>
+  static auto hasByteCodecImpl(int)
+      -> std::bool_constant<
+          std::is_same_v<decltype(Ops::asConstantBytes(
+                             std::declval<const ValT &>(), uint64_t{1})),
+                         std::optional<uint64_t>> &&
+          std::is_same_v<
+              decltype(Ops::fromConstantBytes(uint64_t{0}, uint64_t{1})),
+              ValT>>;
+  template <typename Ops>
+  static std::false_type hasByteCodecImpl(long);
+  static constexpr bool kHasByteCodec =
+      decltype(hasByteCodecImpl<OpsT>(0))::value;
+
+  template <typename Ops>
+  static auto asSignedIntervalImpl(const ValT &v, int)
+      -> decltype(std::optional<std::pair<int64_t, int64_t>>(
+          Ops::asSignedInterval(v))) {
+    return Ops::asSignedInterval(v);
+  }
+  template <typename Ops>
+  static std::optional<std::pair<int64_t, int64_t>>
+  asSignedIntervalImpl(const ValT &, long) {
+    return std::nullopt;
+  }
+
+  template <typename Ops>
+  static auto fromSignedIntervalImpl(int64_t lo, int64_t hi, uint64_t numBytes,
+                                     int)
+      -> decltype(Ops::fromSignedInterval(lo, hi, numBytes)) {
+    return Ops::fromSignedInterval(lo, hi, numBytes);
+  }
+  template <typename Ops>
+  static ValT fromSignedIntervalImpl(int64_t, int64_t, uint64_t, long) {
+    return OpsT::top();
+  }
+
+  template <typename Ops>
+  static auto hasSignedIntervalCodecImpl(int)
+      -> std::bool_constant<
+          std::is_same_v<decltype(Ops::asSignedInterval(
+                             std::declval<const ValT &>())),
+                         std::optional<std::pair<int64_t, int64_t>>> &&
+          std::is_same_v<decltype(Ops::fromSignedInterval(
+                             int64_t{0}, int64_t{0}, uint64_t{1})),
+                         ValT>>;
+  template <typename Ops>
+  static std::false_type hasSignedIntervalCodecImpl(long);
+  static constexpr bool kHasSignedIntervalCodec =
+      decltype(hasSignedIntervalCodecImpl<OpsT>(0))::value;
+
+  ValT lookupCrossWidth(const RegionKey &key) const {
+    if constexpr (!kHasByteCodec && !kHasSignedIntervalCodec) {
+      return OpsT::top();
+    }
+    if (key.isWholeObject() || key.size == 0 || key.size > 8 || map_.empty())
+      return OpsT::top();
+
+    const int64_t rLo = key.offset;
+    const __int128 rHi128 =
+        static_cast<__int128>(rLo) + static_cast<__int128>(key.size);
+    if (rHi128 > std::numeric_limits<int64_t>::max())
+      return OpsT::top();
+    const int64_t rHi = static_cast<int64_t>(rHi128);
+
+    struct SliceCell {
+      int64_t lo = 0;
+      int64_t hi = 0;
+      const ValT *val = nullptr;
+    };
+    std::vector<SliceCell> overlapping;
+    auto it = map_.lower_bound(
+        RegionKey{key.regionId, std::numeric_limits<int64_t>::min(), 0, false});
+    for (; it != map_.end() && it->first.regionId == key.regionId; ++it) {
+      const RegionKey &ck = it->first;
+      if (ck.isWholeObject() || ck.size == 0 || ck.size > 8)
+        continue;
+      const __int128 cHi128 =
+          static_cast<__int128>(ck.offset) + static_cast<__int128>(ck.size);
+      if (cHi128 > std::numeric_limits<int64_t>::max())
+        continue;
+      const int64_t cLo = ck.offset;
+      const int64_t cHi = static_cast<int64_t>(cHi128);
+      if (!(cLo < rHi && rLo < cHi))
+        continue;
+
+      // 1. Single enclosing cell (narrow read inside wider write).
+      if (cLo <= rLo && rHi <= cHi) {
+        if constexpr (kHasByteCodec) {
+          if (auto raw =
+                  asConstantBytesImpl<OpsT>(it->second, ck.size, 0)) {
+            const uint64_t shift = static_cast<uint64_t>(rLo - cLo);
+            const uint64_t sliced =
+                (*raw >> (8 * shift)) & byteMaskForWidth(key.size);
+            return fromConstantBytesImpl<OpsT>(sliced, key.size, 0);
+          }
+        }
+        if constexpr (kHasSignedIntervalCodec) {
+          if (auto iv = asSignedIntervalImpl<OpsT>(it->second, 0)) {
+            if (rLo == cLo && iv->first >= minSignedForBytes(key.size) &&
+                iv->second <= maxSignedForBytes(key.size)) {
+              return fromSignedIntervalImpl<OpsT>(iv->first, iv->second,
+                                                  key.size, 0);
+            }
+            if (rLo > cLo) {
+              const uint64_t shiftBytes = static_cast<uint64_t>(rLo - cLo);
+              if (shiftBytes < 8 && iv->first >= 0 &&
+                  static_cast<uint64_t>(iv->second) <
+                      (uint64_t{1} << (8 * shiftBytes))) {
+                if constexpr (kHasByteCodec)
+                  return fromConstantBytesImpl<OpsT>(0, key.size, 0);
+                else
+                  return fromSignedIntervalImpl<OpsT>(0, 0, key.size, 0);
+              }
+            }
+          }
+        }
+      }
+      overlapping.push_back(SliceCell{cLo, cHi, &it->second});
+    }
+
+    if (overlapping.empty())
+      return OpsT::top();
+
+    // 2. Multi-cell / straddling exact constant byte-by-byte assembly.
+    if constexpr (kHasByteCodec) {
+      std::array<std::optional<uint8_t>, 8> bytes{};
+      bool conflict = false;
+      for (const SliceCell &sc : overlapping) {
+        const uint64_t cSize = static_cast<uint64_t>(sc.hi - sc.lo);
+        auto raw = asConstantBytesImpl<OpsT>(*sc.val, cSize, 0);
+        if (!raw)
+          continue;
+        const int64_t ovLo = std::max(rLo, sc.lo);
+        const int64_t ovHi = std::min(rHi, sc.hi);
+        for (int64_t p = ovLo; p < ovHi; ++p) {
+          const uint64_t cShift = static_cast<uint64_t>(p - sc.lo);
+          const uint8_t b = static_cast<uint8_t>((*raw >> (8 * cShift)) & 0xffu);
+          auto &slot = bytes[static_cast<std::size_t>(p - rLo)];
+          if (slot.has_value() && *slot != b) {
+            conflict = true;
+            break;
+          }
+          slot = b;
+        }
+        if (conflict)
+          break;
+      }
+      if (!conflict) {
+        bool allKnown = true;
+        uint64_t assembled = 0;
+        for (std::size_t i = 0; i < key.size; ++i) {
+          if (!bytes[i].has_value()) {
+            allKnown = false;
+            break;
+          }
+          assembled |= static_cast<uint64_t>(*bytes[i]) << (8 * i);
+        }
+        if (allKnown)
+          return fromConstantBytesImpl<OpsT>(assembled, key.size, 0);
+      }
+    }
+
+    // 3. Wide interval reconstruction from contiguous non-overlapping sub-cells
+    //    completely contained within [rLo, rHi).
+    if constexpr (kHasSignedIntervalCodec) {
+      std::sort(overlapping.begin(), overlapping.end(),
+                [](const SliceCell &a, const SliceCell &b) {
+                  return std::tie(a.lo, a.hi) < std::tie(b.lo, b.hi);
+                });
+      std::vector<SliceCell> tiled;
+      int64_t cursor = rLo;
+      while (cursor < rHi) {
+        const SliceCell *best = nullptr;
+        for (const SliceCell &sc : overlapping) {
+          if (sc.lo == cursor && sc.hi <= rHi) {
+            if (!best || sc.hi > best->hi)
+              best = &sc;
+          }
+        }
+        if (!best) {
+          tiled.clear();
+          break;
+        }
+        tiled.push_back(*best);
+        cursor = best->hi;
+      }
+      if (tiled.size() >= 2 && cursor == rHi) {
+        __int128 sumLo = 0;
+        __int128 sumHi = 0;
+        bool ok = true;
+        for (std::size_t i = 0; i < tiled.size(); ++i) {
+          const SliceCell &sc = tiled[i];
+          const uint64_t w = static_cast<uint64_t>(sc.hi - sc.lo);
+          auto iv = asSignedIntervalImpl<OpsT>(*sc.val, 0);
+          if (!iv) {
+            ok = false;
+            break;
+          }
+          const unsigned shift = static_cast<unsigned>((sc.lo - rLo) * 8);
+          if (i + 1 < tiled.size()) {
+            const uint64_t uMask = byteMaskForWidth(w);
+            uint64_t uLo = 0;
+            uint64_t uHi = uMask;
+            if (iv->first == iv->second) {
+              uLo = uHi = static_cast<uint64_t>(iv->first) & uMask;
+            } else if (iv->first >= 0 &&
+                       static_cast<uint64_t>(iv->second) <= uMask) {
+              uLo = static_cast<uint64_t>(iv->first);
+              uHi = static_cast<uint64_t>(iv->second);
+            } else if (iv->first < 0 && iv->second < 0 &&
+                       iv->first >= minSignedForBytes(w)) {
+              uLo = static_cast<uint64_t>(iv->first) & uMask;
+              uHi = static_cast<uint64_t>(iv->second) & uMask;
+            }
+            sumLo += static_cast<__int128>(uLo) << shift;
+            sumHi += static_cast<__int128>(uHi) << shift;
+          } else {
+            if (iv->first < minSignedForBytes(w) ||
+                iv->second > maxSignedForBytes(w)) {
+              ok = false;
+              break;
+            }
+            sumLo += static_cast<__int128>(iv->first) << shift;
+            sumHi += static_cast<__int128>(iv->second) << shift;
+          }
+        }
+        if (ok &&
+            sumLo >= static_cast<__int128>(std::numeric_limits<int64_t>::min()) &&
+            sumHi <= static_cast<__int128>(std::numeric_limits<int64_t>::max()) &&
+            sumLo <= sumHi) {
+          return fromSignedIntervalImpl<OpsT>(static_cast<int64_t>(sumLo),
+                                              static_cast<int64_t>(sumHi),
+                                              key.size, 0);
+        }
+      }
+    }
+
+    return OpsT::top();
   }
 
   template <typename Ops>
@@ -975,6 +1276,7 @@ private:
   template <typename CombineFn>
   void combineWith(const RegionMemoryMap &other, CombineFn combine) {
     RegionMemoryMap result;
+    result.maxEntries_ = std::max(maxEntries_, other.maxEntries_);
     std::set<SummaryKey> summaries;
     for (const auto &entry : smashed_)
       summaries.emplace(entry.first, entry.second.elemBytes);
@@ -1034,7 +1336,7 @@ private:
         ++it;
   }
   void enforceCap() {
-    while (map_.size() > kDefaultMaxEntries) {
+    while (map_.size() > maxEntries_) {
       auto victim = std::prev(map_.end());
       const RegionKey evKey = victim->first;
       const ValT evVal = victim->second;

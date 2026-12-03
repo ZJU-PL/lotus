@@ -209,6 +209,41 @@ struct GaugeRegionOps {
   static bool equals(const GaugeValue &a, const GaugeValue &b) {
     return a == b;
   }
+  static std::optional<uint64_t> asConstantBytes(const GaugeValue &v,
+                                                 uint64_t numBytes) {
+    if (v.isBottom() || !v.lb.finite || !v.ub.finite ||
+        !v.lb.coeffs.empty() || !v.ub.coeffs.empty() ||
+        v.lb.constant != v.ub.constant || numBytes == 0 || numBytes > 8)
+      return std::nullopt;
+    const uint64_t mask =
+        (numBytes >= 8) ? ~uint64_t{0} : ((uint64_t{1} << (numBytes * 8)) - 1);
+    return static_cast<uint64_t>(v.lb.constant) & mask;
+  }
+  static GaugeValue fromConstantBytes(uint64_t rawBits, uint64_t numBytes) {
+    if (numBytes == 0 || numBytes > 8)
+      return GaugeValue::top();
+    if (numBytes == 8)
+      return GaugeValue::point(static_cast<int64_t>(rawBits));
+    const unsigned bits = static_cast<unsigned>(numBytes * 8);
+    const uint64_t mask = (uint64_t{1} << bits) - 1;
+    uint64_t v = rawBits & mask;
+    if (v & (uint64_t{1} << (bits - 1)))
+      v |= ~mask;
+    return GaugeValue::point(static_cast<int64_t>(v));
+  }
+  static std::optional<std::pair<int64_t, int64_t>>
+  asSignedInterval(const GaugeValue &v) {
+    if (v.isBottom() || !v.lb.finite || !v.ub.finite ||
+        !v.lb.coeffs.empty() || !v.ub.coeffs.empty())
+      return std::nullopt;
+    return std::pair<int64_t, int64_t>{v.lb.constant, v.ub.constant};
+  }
+  static GaugeValue fromSignedInterval(int64_t lo, int64_t hi,
+                                       uint64_t /*numBytes*/) {
+    if (lo > hi)
+      return GaugeValue::bottom();
+    return GaugeValue::fromInterval(Interval{lo, hi, false});
+  }
 };
 
 class GaugeState {
@@ -600,10 +635,10 @@ public:
   State
   widenWithThresholds(const State &previous, const State &next,
                       const std::vector<int64_t> &thresholds) const override;
-  /// Strongest representable conjunction of two affine gauge states.
-  State meet(const State &previous, const State &next) const override {
-    return narrow(previous, next);
-  }
+  /// Sound conjunction of two affine gauge states: aligns functionally
+  /// matched counters, separates unrelated existential counters, preserves
+  /// affine forms from both operands, and cross-refines counter/interval bounds.
+  State meet(const State &a, const State &b) const override;
   bool supportsMeet() const override { return true; }
   State narrow(const State &previous, const State &next) const override;
   /// Classical terminating descending narrowing: only tightens infinite
