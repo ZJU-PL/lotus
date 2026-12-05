@@ -9,6 +9,8 @@
 #include "Dataflow/APA/EAN/PathLang.h"
 #include "Solvers/EGraph/Extract.h"
 
+#include <cmath>
+
 namespace elimination {
 namespace ean {
 
@@ -20,6 +22,18 @@ struct PathCostFn
 
   PathCostFn() = default;
   explicit PathCostFn(CostModel m) : model(m) {}
+
+  bool isNonNegativeAdditive() const {
+    for (double weight : {model.wZero, model.wOne, model.wAtom, model.wSeq,
+                          model.wJoin, model.wStar}) {
+      if (!std::isfinite(weight) || weight < 0.0) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  double nodeCost(const PathLang &n) const { return opWeight(n); }
 
   double opWeight(const PathLang &n) const {
     if (isZero(n)) return model.wZero;

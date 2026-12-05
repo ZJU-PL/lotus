@@ -125,6 +125,9 @@ void printSolveMetadata(llvm::raw_ostream &OS, const ResultT &Result,
      << (Diag.ean_laws_restricted ? "true" : "false")
      << ", peak_nodes=" << Diag.peak_matrix_nodes
      << ", semantic_star_ns=" << Diag.semantic_star_time_ns << "\n";
+  OS << "  [timing] gen_us=" << Diag.gen_time_us
+     << ", norm_us=" << Diag.norm_time_us
+     << ", interp_us=" << Diag.interp_time_us << "\n";
   emitOrderingDiagnostics(OS, Diag.ordering);
 }
 
@@ -273,5 +276,5 @@ void dumpProfile(llvm::raw_ostream &OS,
   }
 }
 
-}
+} // namespace elimination::tooling
 

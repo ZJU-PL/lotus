@@ -47,16 +47,19 @@ public:
     if (it != memo_.end()) {
       return it->second;
     }
-    Ref result = build(pick(c));
+    Ref result;
+    if (pick_) {
+      result = build(pick_(c));
+    } else {
+      withSmallestNode(
+          g_, c, [](const PathLang &) { return true; },
+          [&](const PathLang &n) { result = build(n); });
+    }
     memo_.emplace(c, result);
     return result;
   }
 
 private:
-  const PathLang &pick(Id c) {
-    return pick_ ? pick_(c) : g_[c].nodes.front();
-  }
-
   Ref build(const PathLang &n) {
     if (isZero(n)) {
       return f_.zero();

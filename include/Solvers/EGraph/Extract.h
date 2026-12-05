@@ -38,6 +38,18 @@ struct HasCallOperator<
         std::declval<const L &>(), std::function<typename CF::Cost(Id)>{}))>>
     : std::true_type {};
 
+// Opt-in contract: cost(node) = nodeCost(node) + sum(child costs), with
+// finite, nonnegative node weights whenever isNonNegativeAdditive() is true.
+// Other cost functions keep the general relaxation/cycle-checking path.
+template <typename CF, typename L, typename = void>
+struct HasAdditiveNodeCost : std::false_type {};
+template <typename CF, typename L>
+struct HasAdditiveNodeCost<
+    CF, L,
+    void_t<decltype(std::declval<const CF &>().isNonNegativeAdditive()),
+           decltype(std::declval<const CF &>().nodeCost(
+               std::declval<const L &>()))>> : std::true_type {};
+
 template <typename CF, typename L, typename ChildCostFn>
 auto invokeCost(CF &cost_fn, const L &node, ChildCostFn &&child_cost) ->
     typename CF::Cost {
@@ -284,8 +296,16 @@ private:
       return;
     }
 
-    // General CostFn path: O(edges) per-parent-enode propagation (zero O(d^2)
-    // class re-scanning!) with full soundness for non-monotone/cyclic costs!
+    if constexpr (detail::HasAdditiveNodeCost<CostFn, L>::value &&
+                  std::is_floating_point_v<Cost>) {
+      if (cost_fn_.isNonNegativeAdditive()) {
+        computeAdditive();
+        return;
+      }
+    }
+
+    // General cost functions may improve a class repeatedly. Unlike the
+    // additive path, these require re-scanning children and checking cycles.
     reach_marks_.assign(nclasses, 0);
     std::vector<uint8_t> in_queue(nclasses, 0);
     std::deque<Id> worklist;
@@ -363,6 +383,79 @@ private:
           tryRelaxEnode(p_owner, ps, p_nidx, node);
         });
       });
+    }
+  }
+
+  // Dijkstra on the e-graph's AND/OR dependencies. Finalize each class once;
+  // evaluate an e-node only after every child occurrence is finalized. A CSR
+  // dependency index avoids both repeated high-arity scans and EClass views.
+  // Zero-weight cycles are safe: a chosen node only uses earlier finalizations.
+  void computeAdditive() {
+    const auto &ids = egraph_.activeClassIds();
+    struct NodeState {
+      uint32_t nidx;
+      uint32_t owner;
+      size_t pending;
+    };
+    std::vector<NodeState> nodes;
+    nodes.reserve(egraph_.totalSize());
+    std::vector<size_t> offsets(ids.size() + 1, 0);
+    for (uint32_t owner = 0; owner < ids.size(); ++owner) {
+      egraph_.forEachClassNode(ids[owner], [&](uint32_t nidx, const L &node) {
+        nodes.push_back({nidx, owner, node.children().size()});
+        for (Id child : node.children()) {
+          ++offsets[slot(child) + 1];
+        }
+      });
+    }
+    for (size_t i = 1; i < offsets.size(); ++i) {
+      offsets[i] += offsets[i - 1];
+    }
+    std::vector<uint32_t> parents(offsets.back());
+    auto cursor = offsets;
+    for (uint32_t i = 0; i < nodes.size(); ++i) {
+      egraph_.forEachEnodeChild(
+          nodes[i].nidx, [&](Id child) { parents[cursor[slot(child)]++] = i; });
+    }
+
+    using Item = std::pair<Cost, uint32_t>;
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> worklist;
+    std::vector<std::optional<Entry>> tentative(ids.size());
+    auto ready = [&](const NodeState &state) {
+      if (best_[state.owner]) {
+        return;
+      }
+      egraph_.visitEnode(state.nidx, [&](const L &node) {
+        // Sum in the cost function's original child order (including repeated
+        // children), preserving floating-point rounding as well as weights.
+        Cost cost = detail::invokeCost(cost_fn_, node, [&](Id child) -> Cost {
+          return best_[slot(child)]->cost;
+        });
+        auto &old = tentative[state.owner];
+        if (!old || cost < old->cost) {
+          old = Entry{cost, state.nidx};
+          worklist.emplace(cost, state.owner);
+        }
+      });
+    };
+    for (const auto &node : nodes) {
+      if (node.pending == 0) {
+        ready(node);
+      }
+    }
+    while (!worklist.empty()) {
+      const auto [cost, owner] = worklist.top();
+      worklist.pop();
+      if (best_[owner] || cost != tentative[owner]->cost) {
+        continue;
+      }
+      best_[owner] = tentative[owner];
+      for (size_t e = offsets[owner]; e < offsets[owner + 1]; ++e) {
+        auto &node = nodes[parents[e]];
+        if (--node.pending == 0) {
+          ready(node);
+        }
+      }
     }
   }
 

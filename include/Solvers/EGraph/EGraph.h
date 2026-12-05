@@ -1805,6 +1805,10 @@ private:
     if (parent_meta_.size() < n_classes) {
       parent_meta_.resize(n_classes);
     }
+    // Wide variadic nodes must not do a linear duplicate search per child.
+    // Allocate marks lazily, then reuse them across all newly indexed nodes;
+    // the unique enode index serves as the generation (including index zero).
+    std::vector<uint32_t> seen_marks;
     for (uint32_t nidx = parent_indexed_until_; nidx < total; ++nidx) {
       const auto &m = enode_meta_[nidx];
       if (m.isDead()) {
@@ -1838,6 +1842,17 @@ private:
             pushParentEdge(c1, nidx);
           }
           dirty = (c0 != ch[0] || c1 != ch[1]);
+        } else if (arity > 8) {
+          if (seen_marks.empty())
+            seen_marks.assign(n_classes, std::numeric_limits<uint32_t>::max());
+          for (Id child : ch) {
+            Id c = union_find_.find(child);
+            dirty |= (c != child);
+            if (seen_marks[c.index()] != nidx) {
+              seen_marks[c.index()] = nidx;
+              pushParentEdge(c, nidx);
+            }
+          }
         } else if (arity > 2) {
           llvm::SmallVector<Id, 8> seen;
           seen.reserve(arity);

@@ -32,27 +32,22 @@ namespace detail {
 // If class `c` contains a star e-node, set `bodyClass` to its body's canonical
 // class id and return true (first star node wins — an M5 simplification).
 inline bool starBodyClass(Graph &g, Id c, Id &bodyClass) {
-  for (const PathLang &n : g[c].nodes) {
-    if (isStar(n)) {
-      bodyClass = g.find(n.children().front());
-      return true;
-    }
-  }
-  return false;
+  return withSmallestNode(g, c, isStar, [&](const PathLang &n) {
+    bodyClass = g.find(n.children().front());
+  });
 }
 
 // Body element sequence: the SEQ elements of `bodyClass`, or `[bodyClass]` if
 // the body is not a sequence (single atom/star/join).
 inline void bodyElems(Graph &g, Id bodyClass, std::vector<Id> &out) {
   out.clear();
-  for (const PathLang &n : g[bodyClass].nodes) {
-    if (isSeq(n)) {
-      out.reserve(n.children().size());
-      for (Id e : n.children()) {
-        out.push_back(g.find(e));
-      }
-      return;
-    }
+  if (withSmallestNode(g, bodyClass, isSeq, [&](const PathLang &n) {
+        out.reserve(n.children().size());
+        for (Id e : n.children()) {
+          out.push_back(g.find(e));
+        }
+      })) {
+    return;
   }
   out.push_back(g.find(bodyClass));
 }
@@ -78,10 +73,9 @@ inline std::size_t slideRound(Graph &g, const LawProfile &L) {
   std::vector<detail::SlideAction> actions;
   for (Id c0 : g.classIds()) {
     const Id c = g.find(c0);
-    const auto &cls = g[c];
-    for (const PathLang &node : cls.nodes) {
+    detail::forEachNodeInOrder(g, c, [&](uint32_t, const PathLang &node) {
       if (!isSeq(node)) {
-        continue;
+        return;
       }
       std::vector<Id> elems;
       elems.reserve(node.children().size());
@@ -107,7 +101,7 @@ inline std::size_t slideRound(Graph &g, const LawProfile &L) {
         act.suffix.assign(elems.begin() + i + 2, elems.end());
         actions.push_back(std::move(act));
       }
-    }
+    });
   }
 
   // Phase B: build the slid forms and unite them in.

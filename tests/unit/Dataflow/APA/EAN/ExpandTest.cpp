@@ -25,6 +25,51 @@ using ean::LawProfile;
 using Factory = elimination::PathExprFactory<int>;
 using Ref = Factory::Ref;
 
+TEST(EanExpand,
+     CanonicalLookupReusesStorageAndPreservesIdentitiesAndMultiplicity) {
+  ean::Graph g;
+  auto zero = ean::canon::zeroId(g), one = ean::canon::oneId(g);
+  auto a = g.add(ean::makeAtom(0)), b = g.add(ean::makeAtom(1));
+  auto ab = ean::canon::seq(g, {a, b});
+  auto aa = ean::canon::seq(g, {a, a});
+  g.rebuild();
+  ean::detail::CanonicalSeqLookup lookup(g);
+  lookup.elems() = {one, a, one, b, one};
+  EXPECT_EQ(lookup.lookup(), g.find(ab));
+  lookup.elems() = {a, a};
+  EXPECT_EQ(lookup.lookup(), g.find(aa));
+  lookup.elems() = {a, zero, b};
+  EXPECT_EQ(lookup.lookup(), g.find(zero));
+  lookup.elems() = {one};
+  EXPECT_EQ(lookup.lookup(), g.find(one));
+  lookup.elems().clear();
+  EXPECT_EQ(lookup.lookup(), g.find(one));
+  lookup.elems() = {b, a};
+  EXPECT_FALSE(lookup.lookup());
+}
+
+TEST(EanExpand, LawGateRespectsJoinPositionAndGrowthCap) {
+  Factory f;
+  auto a = f.atom(0), b = f.atom(1), c = f.atom(2), d = f.atom(3);
+  const auto join = f.unite(b, c);
+  std::vector<Ref> roots = {f.concat(join, a), f.concat(a, join),
+                            f.concat(f.concat(a, join), d)};
+  for (size_t i = 0; i < roots.size(); ++i) {
+    auto imp = ean::importCanonical<int>({roots[i]});
+    ExtractOptions opts;
+    opts.expandMinAligned = 0;
+    auto changed = ean::expandRound(imp.g, LawProfile::safeMinimal(), opts);
+    EXPECT_EQ(changed > 0, i == 1) << "join position " << i;
+  }
+  auto imp = ean::importCanonical<int>({roots[1]});
+  ExtractOptions opts;
+  opts.expandMinAligned = 0;
+  opts.expandGrowthCap = 2; // JOIN plus two missing products needs 3 nodes.
+  auto before = imp.g.totalSize();
+  EXPECT_EQ(ean::expandRound(imp.g, LawProfile::safeMinimal(), opts), 0u);
+  EXPECT_EQ(imp.g.totalSize(), before);
+}
+
 // Expansion fires when a produced branch (a·c) already exists as a shared class.
 TEST(EanExpand, FiresOnAlignedSharing) {
   Factory F;

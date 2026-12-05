@@ -42,13 +42,12 @@ namespace detail {
 // (pre-factorization) sequence had, so a reversed factorization aligns with it.
 inline void appendClassElems(Graph &g, Id id, std::vector<Id> &out) {
   const Id c = g.find(id);
-  for (const PathLang &n : g[c].nodes) {
-    if (isSeq(n)) {
-      for (Id e : n.children()) {
-        out.push_back(g.find(e));
-      }
-      return;
-    }
+  if (withSmallestNode(g, c, isSeq, [&](const PathLang &n) {
+        for (Id e : n.children()) {
+          out.push_back(g.find(e));
+        }
+      })) {
+    return;
   }
   out.push_back(c);
 }
@@ -56,46 +55,51 @@ inline void appendClassElems(Graph &g, Id id, std::vector<Id> &out) {
 // If class `c` contains a JOIN e-node, copy its (canonicalized) member ids into
 // `out` and return true (first join node wins).
 inline bool joinMembers(Graph &g, Id c, std::vector<Id> &out) {
-  for (const PathLang &n : g[c].nodes) {
-    if (isJoin(n)) {
-      out.clear();
-      out.reserve(n.children().size());
-      for (Id m : n.children()) {
-        out.push_back(g.find(m));
-      }
-      return true;
+  return withSmallestNode(g, c, isJoin, [&](const PathLang &n) {
+    out.clear();
+    out.reserve(n.children().size());
+    for (Id m : n.children()) {
+      out.push_back(g.find(m));
     }
-  }
-  return false;
+  });
 }
 
 // Read-only mirror of canon::seq: the canonical e-class id of the sequence over
 // `elems` IF it already exists, else nullopt. `elems` must be canonical
 // (find'd) and flattened. Never mutates the e-graph.
-inline std::optional<Id> lookupCanonSeq(const Graph &g,
-                                        const std::vector<Id> &elems) {
-  const auto zeroOpt = g.lookup(makeZero());
-  const auto oneOpt = g.lookup(makeOne());
-  std::vector<Id> kept;
-  kept.reserve(elems.size());
-  for (Id m : elems) {
-    const Id mc = g.find(m);
-    if (zeroOpt && mc == *zeroOpt) {
-      return zeroOpt; // 0 · x = 0
+class CanonicalSeqLookup {
+public:
+  explicit CanonicalSeqLookup(const Graph &g)
+      : g_(g), zero_(g.lookupCanonical(makeZero())),
+        one_(g.lookupCanonical(makeOne())), key_(makeSeq({})) {}
+
+  std::vector<Id> &elems() { return key_.childrenMut(); }
+
+  std::optional<Id> lookup() {
+    auto &kept = elems();
+    size_t size = 0;
+    for (Id m : kept) {
+      const Id mc = g_.find(m);
+      if (zero_ && mc == *zero_)
+        return zero_;
+      if (!one_ || mc != *one_)
+        kept[size++] = mc;
     }
-    if (oneOpt && mc == *oneOpt) {
-      continue; // drop 1
-    }
-    kept.push_back(mc);
+    kept.resize(size);
+    if (kept.empty())
+      return one_;
+    if (kept.size() == 1)
+      return kept.front();
+    // The scan is read-only and every child above is canonical. Avoid the
+    // extra node copy and canonicalization performed by Graph::lookup().
+    return g_.lookupCanonical(key_);
   }
-  if (kept.empty()) {
-    return oneOpt;
-  }
-  if (kept.size() == 1) {
-    return kept.front();
-  }
-  return g.lookup(makeSeq(kept));
-}
+
+private:
+  const Graph &g_;
+  std::optional<Id> zero_, one_;
+  PathLang key_;
+};
 
 // A recorded expansion opportunity (a JOIN element inside a SEQ), already passed
 // through the law gate and the alignment/growth guard.
@@ -120,11 +124,12 @@ inline std::size_t expandRound(Graph &g, const LawProfile &L,
 
   // Phase A: scan (read-only). Collect admitted expansion actions.
   std::vector<detail::ExpandAction> actions;
+  detail::CanonicalSeqLookup lookup(g);
   for (Id c0 : g.classIds()) {
     const Id c = g.find(c0);
-    for (const PathLang &node : g[c].nodes) {
+    detail::forEachNodeInOrder(g, c, [&](uint32_t, const PathLang &node) {
       if (!isSeq(node)) {
-        continue;
+        return;
       }
       std::vector<Id> elems;
       elems.reserve(node.children().size());
@@ -132,10 +137,6 @@ inline std::size_t expandRound(Graph &g, const LawProfile &L,
         elems.push_back(g.find(e));
       }
       for (std::size_t i = 0; i < elems.size(); ++i) {
-        std::vector<Id> branches;
-        if (!detail::joinMembers(g, elems[i], branches)) {
-          continue; // element i is not a JOIN
-        }
         const bool hasPrefix = i > 0;
         const bool hasSuffix = i + 1 < elems.size();
         // Law gate: pulling a prefix into the join needs left distributivity;
@@ -147,6 +148,13 @@ inline std::size_t expandRound(Graph &g, const LawProfile &L,
           continue;
         }
 
+        std::vector<Id> branches;
+        if (!detail::joinMembers(g, elems[i], branches) ||
+            branches.size() < opts.expandMinAligned ||
+            opts.expandGrowthCap == 0) {
+          continue;
+        }
+
         std::vector<Id> prefix(elems.begin(), elems.begin() + i);
         std::vector<Id> suffix(elems.begin() + i + 1, elems.end());
 
@@ -155,14 +163,17 @@ inline std::size_t expandRound(Graph &g, const LawProfile &L,
         std::size_t aligned = 0;
         std::size_t newNodes = 1; // the produced JOIN itself
         for (Id rm : branches) {
-          std::vector<Id> flat = prefix;
+          auto &flat = lookup.elems();
+          flat.assign(prefix.begin(), prefix.end());
           detail::appendClassElems(g, rm, flat);
           flat.insert(flat.end(), suffix.begin(), suffix.end());
-          if (detail::lookupCanonSeq(g, flat)) {
+          if (lookup.lookup()) {
             ++aligned;
           } else {
             ++newNodes;
           }
+          if (newNodes > opts.expandGrowthCap)
+            break;
         }
         if (aligned < opts.expandMinAligned || newNodes > opts.expandGrowthCap) {
           continue;
@@ -175,7 +186,7 @@ inline std::size_t expandRound(Graph &g, const LawProfile &L,
         a.suffix = std::move(suffix);
         actions.push_back(std::move(a));
       }
-    }
+    });
   }
 
   // Phase B: materialize the expanded (distributed) join and unite it in.

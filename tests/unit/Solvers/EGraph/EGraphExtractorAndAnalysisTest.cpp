@@ -1,5 +1,99 @@
 #include "EGraphFeatureTestSupport.h"
 
+namespace {
+struct AdditiveSymbolCost
+    : CostFunction<AdditiveSymbolCost, SymbolLang, double> {
+  using Cost = double;
+  bool enabled = true;
+  std::shared_ptr<size_t> child_reads = std::make_shared<size_t>(0);
+  bool isNonNegativeAdditive() const { return enabled; }
+  double nodeCost(const SymbolLang &node) const {
+    return node.op() == "free" ? 0.0 : node.op() == "heavy" ? 3.5 : 1.0;
+  }
+  template <typename Fn> double cost(const SymbolLang &node, Fn child_cost) {
+    double total = nodeCost(node);
+    for (Id child : node.children()) {
+      ++*child_reads;
+      total += child_cost(child);
+    }
+    return total;
+  }
+};
+} // namespace
+
+TEST(EGraphFeatureTest, AdditiveExtractorScansHighArityDependenciesOnce) {
+  EGraph<SymbolLang> graph;
+  std::vector<Id> children;
+  for (size_t i = 0; i < 128; ++i)
+    children.push_back(graph.add(SymbolLang::leaf("leaf" + std::to_string(i))));
+  // Repeated children must contribute repeatedly, even though the e-graph's
+  // usual parent index deduplicates child/class pairs.
+  children.insert(children.end(), 128, children.front());
+  Id root = graph.add(SymbolLang(Symbol("wide"), children));
+  graph.rebuild();
+  AdditiveSymbolCost fast_cost;
+  Extractor<SymbolLang, NoAnalysis<SymbolLang>, AdditiveSymbolCost> fast(
+      graph, fast_cost);
+  EXPECT_DOUBLE_EQ(fast.findBestCost(root), 257.0);
+  EXPECT_EQ(*fast_cost.child_reads, children.size());
+
+  AdditiveSymbolCost general_cost;
+  general_cost.enabled = false;
+  Extractor<SymbolLang, NoAnalysis<SymbolLang>, AdditiveSymbolCost> general(
+      graph, general_cost);
+  EXPECT_DOUBLE_EQ(fast.findBestCost(root), general.findBestCost(root));
+  EXPECT_GT(*general_cost.child_reads, *fast_cost.child_reads);
+}
+
+TEST(EGraphFeatureTest, AdditiveExtractorHandlesZeroCostCyclesAndDirtyAliases) {
+  EGraph<SymbolLang> graph;
+  Id leaf = graph.add(SymbolLang::leaf("free"));
+  Id self = graph.add(SymbolLang(Symbol("free"), {leaf}));
+  Id pair = graph.add(SymbolLang(Symbol("heavy"), {self, self}));
+  Id alternative = graph.add(SymbolLang(Symbol("heavy"), {leaf}));
+  graph.rebuild();
+  graph.unite(leaf, self);
+  graph.unite(pair, alternative);
+  // Exercise canonicalization both before and after a rebuild.
+  for (bool rebuild : {false, true}) {
+    if (rebuild)
+      graph.rebuild();
+    AdditiveSymbolCost fast_cost, general_cost;
+    general_cost.enabled = false;
+    Extractor<SymbolLang, NoAnalysis<SymbolLang>, AdditiveSymbolCost> fast(
+        graph, fast_cost);
+    Extractor<SymbolLang, NoAnalysis<SymbolLang>, AdditiveSymbolCost> general(
+        graph, general_cost);
+    for (Id id : graph.activeClassIds()) {
+      EXPECT_DOUBLE_EQ(fast.findBestCost(id), general.findBestCost(id));
+      auto best = fast.findBest(id);
+      EXPECT_DOUBLE_EQ(fast_cost.costRec(best.second), best.first);
+    }
+    EXPECT_DOUBLE_EQ(fast.findBestCost(leaf), 0.0);
+    EXPECT_DOUBLE_EQ(fast.findBestCost(pair), 3.5);
+  }
+}
+
+TEST(EGraphFeatureTest, WideParentIndexDeduplicatesRepeatedCanonicalChildren) {
+  EGraph<SymbolLang> graph;
+  std::vector<Id> children;
+  for (size_t i = 0; i < 32; ++i)
+    children.push_back(graph.add(SymbolLang::leaf("leaf" + std::to_string(i))));
+  children.insert(children.end(), 32, children.front());
+  Id root = graph.add(SymbolLang(Symbol("wide"), children));
+  graph.rebuild();
+  // Build the lazy index after aliases have been introduced.
+  graph.unite(children[0], children[1]);
+  for (Id child : {children[0], children[2]}) {
+    size_t visits = 0;
+    graph.forEachParentEnode(graph.find(child), [&](uint32_t, Id owner) {
+      if (graph.find(owner) == graph.find(root))
+        ++visits;
+    });
+    EXPECT_EQ(visits, 1u);
+  }
+}
+
 TEST(EGraphFeatureTest, ExtractorAstSizeOverflowKeepsMonotoneCosting) {
   std::vector<Rewrite<SymbolLang>> rules = {
       makeRewrite<SymbolLang>("explode", "(meow ?a)", "(meow (meow ?a ?a))")};

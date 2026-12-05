@@ -46,18 +46,13 @@ namespace detail {
 // ids into `out` and return true. SEQ nodes always have >= 2 elements (canon
 // collapses shorter ones), so a SEQ member has a well-defined first and last.
 inline bool seqElems(Graph &g, Id member, std::vector<Id> &out) {
-  const auto &cls = g[member];
-  for (const PathLang &n : cls.nodes) {
-    if (isSeq(n)) {
-      out.clear();
-      out.reserve(n.children().size());
-      for (Id e : n.children()) {
-        out.push_back(g.find(e));
-      }
-      return true;
+  return withSmallestNode(g, member, isSeq, [&](const PathLang &n) {
+    out.clear();
+    out.reserve(n.children().size());
+    for (Id e : n.children()) {
+      out.push_back(g.find(e));
     }
-  }
-  return false;
+  });
 }
 
 // A recorded factoring opportunity, resolved into concrete e-nodes in Phase B.
@@ -187,10 +182,9 @@ inline std::size_t factorizeRound(Graph &g, const LawProfile &L) {
   std::vector<detail::FactorAction> actions;
   for (Id c : g.classIds()) {
     c = g.find(c);
-    const auto &cls = g[c];
-    for (const PathLang &node : cls.nodes) {
+    detail::forEachNodeInOrder(g, c, [&](uint32_t, const PathLang &node) {
       if (!isJoin(node)) {
-        continue;
+        return;
       }
       std::vector<Id> members;
       members.reserve(node.children().size());
@@ -208,7 +202,7 @@ inline std::size_t factorizeRound(Graph &g, const LawProfile &L) {
       if (doSuffix) {
         detail::scanSuffix(c, members, isSeqM, elems, actions);
       }
-    }
+    });
   }
 
   // Phase B: materialize factored forms and unite them into their classes.
