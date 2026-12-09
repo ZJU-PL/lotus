@@ -97,6 +97,10 @@ elimination::EliminationOptions buildElimOpts(const APADriverOptions &Opts) {
   auto ElimOpts = lotus::dataflow_tool::parseEliminationOptions(Opts.ElimMethod);
   ElimOpts.Ordering = parseOrderingPolicy(Opts.Ordering);
   ElimOpts.Order = buildOrderOpts(Opts);
+  ElimOpts.EnableFastRDConstruction = Opts.OrderFastConstruction;
+  if (Opts.OrderSCCPrefixConstruction)
+    ElimOpts.RDFastConstruction =
+        elimination::detail::FastConstructionStrategy::SCCPrefix;
   ElimOpts.EnableEAN = Opts.Ean;
   ElimOpts.EnableGreedy = Opts.Greedy;
   ElimOpts.EANLaws = (Opts.EanLaws == "kleene")
@@ -171,8 +175,20 @@ void validateDriverOptions(APADriverOptions &Opts) {
     throw std::invalid_argument(
         "--memo-interp and --memoize-interpretation are mutually exclusive");
   }
-  elimination::order::validateOrderConfiguration(
-      buildOrderOpts(Opts), parseOrderingPolicy(Opts.Ordering));
+  const auto Policy = parseOrderingPolicy(Opts.Ordering);
+  if (Opts.OrderSCCPrefixConstruction && !Opts.OrderFastConstruction) {
+    throw std::invalid_argument(
+        "--order-scc-prefix-construction requires --order-fast-construction");
+  }
+  if (Opts.OrderFastConstruction &&
+      (StringRef(Opts.Analysis).trim(",") != "reaching_defs" ||
+       Opts.Interp != "generic" ||
+       Opts.ElimMethod != "state" || Policy != OrderingPolicy::HybridNoStar)) {
+    throw std::invalid_argument(
+        "--order-fast-construction requires generic state reaching_defs with "
+        "hybrid-no-star");
+  }
+  elimination::order::validateOrderConfiguration(buildOrderOpts(Opts), Policy);
   if (Opts.InterEngine != "context" && Opts.InterEngine != "expanded" &&
       Opts.InterEngine != "modular") {
     throw std::invalid_argument("unknown interprocedural engine: " +

@@ -57,6 +57,8 @@ struct APADriverOptions {
   // Preserve the distinction between omission and an explicit false flag.
   bool MemoizeInterpretationSpecified = false;
   bool InterpretationMemoBudgetSpecified = false;
+  bool OrderFastConstruction = false;
+  bool OrderSCCPrefixConstruction = false;
 };
 
 struct APADriverState {

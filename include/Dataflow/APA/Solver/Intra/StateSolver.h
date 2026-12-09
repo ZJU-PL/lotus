@@ -232,7 +232,8 @@ bool solveStateElimination(
         Policy = OrderingPolicy::Explicit;
       }
       SparseElimination<typename Context::transfer_t> Solver(
-          Ctx.Exprs, std::move(Base), Policy, Options);
+          Ctx.Exprs, std::move(Base), Policy, Options, /*Forward=*/true, {},
+          /*IdentityDiagonal=*/true, Ctx.Opts.RDFastConstruction);
       for (std::size_t I = 0; I < Ctx.Nodes.size(); ++I) {
         for (const auto &Dst : Ctx.Problem.succs(Ctx.Nodes[I])) {
           const auto Target = Ctx.Index.find(Dst);

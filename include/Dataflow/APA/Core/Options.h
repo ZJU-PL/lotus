@@ -14,6 +14,11 @@
 
 namespace elimination {
 
+namespace detail {
+// Individual modes let research callers isolate the two construction changes.
+enum class FastConstructionStrategy { Baseline, PrefixOrder, SCC, SCCPrefix };
+} // namespace detail
+
 enum class EliminationMethod {
   // Generic O(n^3) state-elimination (Floyd–Warshall-style) over all nodes.
   StateElimination,
@@ -129,6 +134,9 @@ struct OrderingDiagnostics final {
   std::uint64_t selection_time_ns = 0;
   std::vector<CandidateScoreSample> score_updates;
   std::vector<EliminationStepTrace> trace;
+  bool fast_construction = false;
+  bool scc_construction = false;
+  bool prefix_ordering = false;
 
   void append(const OrderingDiagnostics &Other) {
     for (auto Sample : Other.score_updates) {
@@ -140,6 +148,9 @@ struct OrderingDiagnostics final {
       trace.push_back(std::move(Step));
     }
     regions += Other.regions;
+    fast_construction |= Other.fast_construction;
+    scc_construction |= Other.scc_construction;
+    prefix_ordering |= Other.prefix_ordering;
     selected_nodes += Other.selected_nodes;
     score_refreshes += Other.score_refreshes;
     stale_heap_entries += Other.stale_heap_entries;
@@ -293,6 +304,10 @@ struct EliminationOptions final {
   // epoch when external call/return facts may have changed.
   bool MemoizeInterpretation = false;
   std::size_t InterpretationMemoBudget = 4096;
+  // Opt in through runIntraElimReachingDefinitions with state HybridNoStar.
+  bool EnableFastRDConstruction = false;
+  detail::FastConstructionStrategy RDFastConstruction =
+      detail::FastConstructionStrategy::Baseline;
 };
 
 inline EliminationOptions defaultContextOptions() {

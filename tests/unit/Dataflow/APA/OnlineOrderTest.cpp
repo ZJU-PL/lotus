@@ -1,5 +1,6 @@
 #include "Dataflow/APA/Solver/Elimination/SparseSolver.h"
 
+#include <cstdint>
 #include <limits>
 #include <random>
 #include <set>
@@ -200,6 +201,105 @@ TEST(APAOnlineOrder, DAGSizeCacheCountsDistinctNodesAndHonorsCaps) {
   E.atom("a");
   E.concat(A, B);
   EXPECT_EQ(E.allocationCount(), Before);
+}
+
+TEST(APAOnlineOrder, UnsignedTransferNodesKeepTheirKindAndCachedSize) {
+  using UIntFactory = elimination::PathExprFactory<std::uint32_t>;
+  for (bool Fast : {false, true}) {
+    UIntFactory E(Fast);
+    const auto Zero = E.zero();
+    const auto One = E.one();
+    const auto Atom = E.atom(std::uint32_t{42});
+    EXPECT_TRUE(UIntFactory::isZero(Zero));
+    EXPECT_TRUE(UIntFactory::isOne(One));
+    EXPECT_FALSE(Zero->Transfer);
+    EXPECT_FALSE(One->Transfer);
+    ASSERT_TRUE(Atom->Transfer);
+    EXPECT_EQ(*Atom->Transfer, 42u);
+    EXPECT_EQ(E.cacheReachableNodeCount(Zero, 32), 0u);
+    EXPECT_EQ(E.cacheReachableNodeCount(One, 32), 1u);
+    EXPECT_EQ(E.cacheReachableNodeCount(Atom, 32), 1u);
+    EXPECT_EQ(E.cachedReachableNodeCount(Atom, 32), 1u);
+  }
+}
+
+TEST(APAOnlineOrder, FastConstructionPreservesPivotsAndLoopLanguages) {
+  const std::vector<Edge> Edges = {
+      {0, 1, "a"}, {0, 1, "b"}, {0, 2, "c"}, {0, 3, "d"},
+      {1, 1, "e"}, {1, 4, "f"}, {2, 4, "g"}, {3, 1, "h"},
+  };
+  OrderPolicyOptions Opts;
+  Opts.RecordTrace = true;
+  auto Run = [&](bool Fast) {
+    Factory E(Fast);
+    SparseSolver Solver(E, {E.one(), E.zero(), E.zero(), E.zero(), E.zero()},
+                        OrderingPolicy::HybridNoStar, Opts);
+    for (const auto &Edge : Edges)
+      Solver.addEdge(Edge.source, Edge.target, E.atom(Edge.label));
+    return std::make_pair(Solver.solve(), Solver.diagnostics());
+  };
+  const auto [Original, OriginalDiag] = Run(false);
+  const auto [Fast, FastDiag] = Run(true);
+  EXPECT_FALSE(OriginalDiag.fast_construction);
+  EXPECT_TRUE(FastDiag.fast_construction);
+  EXPECT_EQ(pivots(OriginalDiag), pivots(FastDiag));
+  EXPECT_EQ(OriginalDiag.allocated_nodes, FastDiag.allocated_nodes);
+  EXPECT_EQ(OriginalDiag.bypasses, FastDiag.bypasses);
+  EXPECT_EQ(OriginalDiag.peak_live_nodes, FastDiag.peak_live_nodes);
+  EXPECT_EQ(elimination::detail::countDag<std::string>(Original),
+            elimination::detail::countDag<std::string>(Fast));
+  LanguageInterpreter Interpret(4);
+  for (std::size_t I = 0; I < Fast.size(); ++I) {
+    EXPECT_EQ(Interpret.eval(Original[I]), Interpret.eval(Fast[I]));
+    EXPECT_EQ(Interpret.eval(Fast[I]),
+              enumeratePaths(Fast.size(), Edges, I, 4));
+  }
+}
+
+TEST(APAOnlineOrder, SCCConstructionPreservesLanguagesAndPartitionsCycles) {
+  using Strategy = elimination::detail::FastConstructionStrategy;
+  const std::vector<Edge> Edges = {
+      {0, 1, "a"}, {0, 2, "b"}, {1, 2, "c"}, {2, 1, "d"},
+      {1, 1, "e"}, {2, 3, "f"}, {3, 3, "g"}, {3, 4, "h"},
+      {0, 4, "i"}, {5, 6, "j"}, {6, 5, "k"},
+  };
+  constexpr std::size_t N = 7;
+  for (const auto Mode : {Strategy::Baseline, Strategy::PrefixOrder,
+                          Strategy::SCC, Strategy::SCCPrefix}) {
+    Factory E(/*FastConstruction=*/true);
+    std::vector<Factory::Ref> Base(N, E.zero());
+    Base[0] = E.one();
+    SparseSolver Solver(E, std::move(Base), OrderingPolicy::HybridNoStar, {},
+                        /*Forward=*/true, {}, /*IdentityDiagonal=*/true, Mode);
+    for (const auto &Edge : Edges)
+      Solver.addEdge(Edge.source, Edge.target, E.atom(Edge.label));
+    const auto Roots = Solver.solve();
+    EXPECT_EQ(Solver.diagnostics().scc_construction,
+              Mode == Strategy::SCC || Mode == Strategy::SCCPrefix);
+    EXPECT_EQ(Solver.diagnostics().prefix_ordering,
+              Mode == Strategy::PrefixOrder || Mode == Strategy::SCCPrefix);
+    EXPECT_EQ(Solver.diagnostics().selected_nodes, N);
+    LanguageInterpreter Interpret(5);
+    for (std::size_t I = 0; I < N; ++I)
+      EXPECT_EQ(Interpret.eval(Roots[I]), enumeratePaths(N, Edges, I, 5));
+  }
+}
+
+TEST(APAOnlineOrder, WholeCycleUsesPrefixOrderingWithoutSCCSubstitution) {
+  using Strategy = elimination::detail::FastConstructionStrategy;
+  Factory E(/*FastConstruction=*/true);
+  SparseSolver Solver(E, {E.one(), E.zero()}, OrderingPolicy::HybridNoStar, {},
+                      /*Forward=*/true, {}, /*IdentityDiagonal=*/true,
+                      Strategy::SCCPrefix);
+  const std::vector<Edge> Edges = {{0, 1, "a"}, {1, 0, "b"}};
+  for (const auto &Edge : Edges)
+    Solver.addEdge(Edge.source, Edge.target, E.atom(Edge.label));
+  const auto Roots = Solver.solve();
+  EXPECT_FALSE(Solver.diagnostics().scc_construction);
+  EXPECT_TRUE(Solver.diagnostics().prefix_ordering);
+  LanguageInterpreter Interpret(4);
+  for (std::size_t I = 0; I < Roots.size(); ++I)
+    EXPECT_EQ(Interpret.eval(Roots[I]), enumeratePaths(Roots.size(), Edges, I, 4));
 }
 
 TEST(APAOnlineOrder, LocalSignalsMatchDraftAndCacheIsSemanticNotSyntactic) {

@@ -12,7 +12,7 @@
 #include <vector>
 
 namespace elimination {
-namespace {
+namespace detail {
 
 class ElimReachingDefinitionsProblem
     : public LLVMIntraEliminationProblem<ReachingDefinitionsFact,
@@ -38,6 +38,20 @@ public:
   }
 
   ReachingDefinitionsFact initialFact() const override { return InitFact; }
+
+  ReachingDefinitionsResult solve(const EliminationOptions &Opts) const {
+    const bool FastConstruction =
+        Opts.EnableFastRDConstruction &&
+        Opts.Method == EliminationMethod::StateElimination &&
+        Opts.Ordering == OrderingPolicy::HybridNoStar;
+    IntraEliminationSolver<
+        LLVMAnalysisTypes<ReachingDefinitionsFact, ReachingDefinitionsDomain>>
+        Solver(*this, Opts, FastConstruction);
+    auto Status = Solver.solve();
+    auto Out = Solver.getResults();
+    Out.setSolveMetadata(Status, Solver.getDiagnostics());
+    return Out;
+  }
 
 private:
   llvm::AAResults *AA = nullptr;
@@ -136,7 +150,7 @@ private:
   }
 };
 
-} // namespace
+} // namespace detail
 
 ReachingDefinitionsResult
 runIntraElimReachingDefinitions(llvm::Function *F, EliminationOptions Opts) {
@@ -157,14 +171,7 @@ runIntraElimReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
     return ReachingDefinitionsResult{};
   }
 
-  ElimReachingDefinitionsProblem Problem(F, AA, MSSA);
-  IntraEliminationSolver<
-      LLVMAnalysisTypes<ReachingDefinitionsFact, ReachingDefinitionsDomain>>
-      Solver(Problem, Opts);
-  auto Status = Solver.solve();
-  auto Out = Solver.getResults();
-  Out.setSolveMetadata(Status, Solver.getDiagnostics());
-  return Out;
+  return detail::ElimReachingDefinitionsProblem(F, AA, MSSA).solve(Opts);
 }
 
 ReachingDefinitionsResult
@@ -187,7 +194,7 @@ runIntraTranslApaReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
     Opts.InterpMemo = true;
   }
 
-  ElimReachingDefinitionsProblem Problem(F, AA, nullptr);
+  detail::ElimReachingDefinitionsProblem Problem(F, AA, nullptr);
   IntraEliminationSolver<
       LLVMAnalysisTypes<ReachingDefinitionsFact, ReachingDefinitionsDomain>>
       Solver(Problem, Opts);

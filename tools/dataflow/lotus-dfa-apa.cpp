@@ -80,6 +80,13 @@ static cl::opt<bool>
 static cl::opt<bool>
     OrderSparse("order-sparse", cl::init(false),
                 cl::desc("Use common sparse engine for baseline comparisons"));
+static cl::opt<bool> OrderFastConstruction(
+    "order-fast-construction", cl::init(false),
+    cl::desc("Use fast sparse construction for generic RD HybridNoStar"));
+static cl::opt<bool> OrderSCCPrefixConstruction(
+    "order-scc-prefix-construction", cl::init(false),
+    cl::desc("Use SCC prefix construction with --order-fast-construction "
+             "(falls back when tracing or measuring live nodes)"));
 static cl::opt<unsigned long long>
     OrderSeed("order-seed", cl::init(0),
               cl::desc("Seed for randomized pivot order"));
@@ -180,6 +187,8 @@ int main(int argc, char **argv) {
   Opts.OrderFullRescore = OrderFullRescore;
   Opts.OrderTrace = OrderTrace;
   Opts.OrderSparse = OrderSparse;
+  Opts.OrderFastConstruction = OrderFastConstruction;
+  Opts.OrderSCCPrefixConstruction = OrderSCCPrefixConstruction;
   Opts.OrderSeed = OrderSeed;
   Opts.OrderExplicit = OrderExplicit;
   Opts.Ean = EanOpt;

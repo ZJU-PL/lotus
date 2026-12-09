@@ -21,6 +21,25 @@ if(TARGET lotus-dfa-apa)
     "  [interp] mode=generic memoize=true memo-budget=8192"
     --analysis=reaching_defs --memoize-interpretation
     --interpretation-memo-budget=8192 --stdout)
+  add_test(NAME apa_cli.reaching_defs.fast_construction
+    COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_fast_rd_construction.py"
+    $<TARGET_FILE:lotus-dfa-apa> "${APA_ORDER_CLI_INPUT}")
+  set_tests_properties(apa_cli.reaching_defs.fast_construction PROPERTIES
+    LABELS "lotus;integration;dataflow;apa-cli" TIMEOUT 60)
+  add_apa_interpreter_test(
+    apa_cli.reaching_defs.scc_prefix_requires_fast_construction rejection
+    "error: --order-scc-prefix-construction requires --order-fast-construction"
+    --analysis=reaching_defs --ordering=hybrid-no-star
+    --order-scc-prefix-construction --stdout)
+  add_apa_interpreter_test(apa_cli.reachable.fast_construction_rejected rejection
+    "error: --order-fast-construction requires generic state reaching_defs with hybrid-no-star"
+    --analysis=reachable --ordering=hybrid-no-star --order-fast-construction
+    --stdout)
+  add_apa_interpreter_test(apa_cli.reaching_defs.fast_construction_wrong_order
+    rejection
+    "error: --order-fast-construction requires generic state reaching_defs with hybrid-no-star"
+    --analysis=reaching_defs --ordering=hybrid --order-fast-construction --stdout)
   add_apa_interpreter_test(
     apa_cli.reachable.memoize_interpretation_default_budget success
     "  [interp] mode=generic memoize=true memo-budget=4096"
