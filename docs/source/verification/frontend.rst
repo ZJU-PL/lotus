@@ -24,6 +24,32 @@ Lowers parsed programs to the NPA dataflow framework via
 Used by ``lotus-dfa-npa`` (via ``NPABooleanDriver``) and by the unit test
 ``tests/unit/Verification/BooleanProgramFrontendTest.cpp``.
 
+Command-line usage
+------------------
+
+This frontend has no binary of its own. To verify a Boolean program, run the
+NPA dataflow driver in Boolean mode:
+
+.. code-block:: bash
+
+   # Is a failing assert or a true abortif reachable from main?
+   lotus-dfa-npa --input-format=boolean --stdout program.bp
+
+   # Is a label reachable from main?
+   lotus-dfa-npa --input-format=boolean --stdout --bp-query=worker:ERROR program.bp
+
+The ``[program] assertion_or_abort_reachable`` line covers ``assert`` and
+``abortif``. SLAM/SDV-generated programs usually have no assertion. They mark
+the violation with the label ``SLIC_ERROR`` in a procedure
+``SLIC_ERROR_ROUTINE_<n>``, so check them with
+``--bp-query=SLIC_ERROR_ROUTINE_<n>:SLIC_ERROR``. For all options, see
+:doc:`../tools/dataflow/index` (``lotus-dfa-npa``) and
+``tools/verifier/boolean-program/README.md``.
+
+``lotus-bool-parse`` and ``lotus-bool-normalize``
+(``-DLOTUS_ENABLE_BOOLEAN_PROGRAM_TOOLS=ON``) only prepare input for the
+``lotus-demand-apa`` experiments. They do not verify programs.
+
 Scope and usage
 ---------------
 

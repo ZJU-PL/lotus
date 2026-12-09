@@ -21,6 +21,11 @@
 - **Formal Verification** — Abstract interpretation using Plasma, CLAM, SeaHorn, and custom symbolic execution backends.
 - **Program Optimization** — Partial evaluation, prefetching, etc.
 
+Most analyses take LLVM IR. Some engines also accept other input languages:
+
+- **Boolean programs** (Bebop/SLAM-style `.bp`): verified with the NPA engine through `build/bin/lotus-dfa-npa --input-format=boolean` (see [tools/verifier/boolean-program](tools/verifier/boolean-program/README.md)).
+- **Constrained Horn clauses** (SMT-LIB2): solved by `build/bin/lotus-verify-mosaic`.
+
 ## Quick Start
 
 ### System Requirements

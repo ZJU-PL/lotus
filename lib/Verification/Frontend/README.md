@@ -1,6 +1,13 @@
 
 # Boolean-program frontend
 
+**Command-line entry point:** this frontend has no binary of its own. To verify
+a Boolean program, run
+`build/bin/lotus-dfa-npa --input-format=boolean --stdout program.bp`. Add
+`--bp-query=<procedure>:<label>` for label reachability. All Boolean-program
+binaries are listed in
+[tools/verifier/boolean-program/README.md](../../../tools/verifier/boolean-program/README.md).
+
 `BooleanProgramParser.cpp` preserves the public `parseBooleanProgram` AST API
 used by Lotus's NPA lowering and existing callers. `bp_parser.yy` and
 `bp_scanner.ll` implement the OOPSLA 23 Boolean-program grammar. They build the `lotus-bool-parse` tool, whose flat

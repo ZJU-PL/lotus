@@ -103,6 +103,10 @@ both intraprocedural and interprocedural analyses.
 .. code-block:: bash
 
    lotus-dfa-npa [options] <bitcode file>
+   lotus-dfa-npa --input-format=boolean [options] <Boolean program>
+
+This is also the command-line entry point for verifying Boolean programs
+(see below).
 
 **Options**:
 
@@ -127,6 +131,12 @@ analysis names do not apply there: leave ``--analysis`` unset or set
 ``--require-tensor`` fails unless a tensor linear-solve round runs, and
 ``--verify-solvers`` compares Kleene, SCC Newton, and tensor Newton; both
 options apply only to Boolean input.
+
+``[program] assertion_or_abort_reachable`` reports whether a failing
+``assert`` or a true ``abortif`` is reachable from the entry procedure.
+SLAM/SDV programs mark the violation with a ``SLIC_ERROR`` label instead, so
+query that label directly, e.g.
+``--bp-query=SLIC_ERROR_ROUTINE_14:SLIC_ERROR``.
 
 NPA execution is serial. Shared Lotus libraries register the global
 ``-nworkers`` option in the binary, but it does not control NPA scheduling.

@@ -27,7 +27,7 @@ The table below summarizes the major tool subdirectories and the binaries they p
    * - ``tools/optimization/``
      - ``lotus-opt-ipo``, ``lotus-opt-prefetch``, ``lotus-opt-purity``
    * - ``tools/verifier/``
-     - ``lotus-verify-symabs-ai``, ``lotus-verify-plasma``, ``lotus-verify-mosaic``, ``clam``, ``seahorn``, ``smack``; SMACK helpers ``llvm2bpl`` and ``extern-statics`` (``LOTUS_ENABLE_SMACK``); optional ``lotus-bool-parse`` and ``lotus-bool-normalize`` (``LOTUS_ENABLE_BOOLEAN_PROGRAM_TOOLS``)
+     - ``lotus-verify-symabs-ai``, ``lotus-verify-plasma``, ``lotus-verify-mosaic``, ``clam``, ``seahorn``, ``smack``; SMACK helpers ``llvm2bpl`` and ``extern-statics`` (``LOTUS_ENABLE_SMACK``); optional ``lotus-bool-parse`` and ``lotus-bool-normalize`` (``LOTUS_ENABLE_BOOLEAN_PROGRAM_TOOLS``; DemandAPA input preparation only). Boolean programs are verified with ``lotus-dfa-npa --input-format=boolean`` from ``tools/dataflow/``
    * - ``tools/ir/``
      - ``lotus-ir-pdg-query``, ``lotus-ir-control-dependence``, ``lotus-ir-usetracessa``, ``lotus-ir-ufg``
    * - ``tools/solver/``

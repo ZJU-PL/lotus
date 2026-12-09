@@ -3,6 +3,11 @@
 This directory contains verification-oriented command-line frontends built on
 top of `lib/Verification/` and imported verifier integrations.
 
+Most tools here take LLVM bitcode. `lotus-verify-mosaic` takes Horn clauses in
+SMT-LIB2. Boolean programs (`.bp`) are verified by
+`build/bin/lotus-dfa-npa --input-format=boolean`, which lives under
+`tools/dataflow/`. See [Boolean programs](#boolean-programs) below.
+
 ## Build
 
 ```bash
@@ -30,7 +35,8 @@ Several verifier families are optional:
 | `seahorn`, `seapp`, `seainspect` | `LOTUS_ENABLE_SEAHORN=ON` | SeaHorn verification, preprocessing, and inspection tools. |
 | `llvm2bpl` | `LOTUS_ENABLE_SMACK=ON` | SMACK LLVM-to-Boogie translation and verification frontend. |
 | `hice-dt` | `LOTUS_ENABLE_HORN_ICE=ON` | ICE-style learning for Horn clauses / Boogie workflows. |
-| `lotus-bool-parse`, `lotus-bool-normalize` | `LOTUS_ENABLE_BOOLEAN_PROGRAM_TOOLS=ON` | Parsing and normalizer tools for Boolean/predicate programs. |
+| `lotus-bool-parse`, `lotus-bool-normalize` | `LOTUS_ENABLE_BOOLEAN_PROGRAM_TOOLS=ON` | Preparation tools for the DemandAPA Boolean-program pipeline (they do not verify). |
+| `lotus-dfa-npa --input-format=boolean` | default (built under `tools/dataflow/`) | Verifies Boolean programs: reachability of assertions, aborts, and labels. |
 
 ## Default tools
 
@@ -65,6 +71,21 @@ build/bin/lotus-verify-symabs-ai input.bc --config config/symabs-ai/01_const_fun
 
 Useful options include `--list-configs`, `--fragment-strategy`,
 `--memory-model`, `--widening-delay`, and `--check-memsafety`.
+
+## Boolean programs
+
+To verify a Boolean program, run the NPA dataflow driver in Boolean mode:
+
+```bash
+build/bin/lotus-dfa-npa --input-format=boolean --stdout program.bp
+build/bin/lotus-dfa-npa --input-format=boolean --stdout \
+  --bp-query=SLIC_ERROR_ROUTINE_14:SLIC_ERROR program.bp   # SLAM/SDV-style label
+```
+
+`tools/verifier/boolean-program/` holds only the DemandAPA preparation tools
+(`lotus-bool-parse`, `lotus-bool-normalize`). Its
+[README](boolean-program/README.md) lists every Boolean-program entry point,
+explains the output, and covers the SLAM `SLIC_ERROR` convention.
 
 ## Optional integrations
 

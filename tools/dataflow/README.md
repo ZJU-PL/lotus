@@ -145,6 +145,9 @@ Kleene, SCC Newton, and tensor Newton. `--require-tensor` fails if the selected
 Newton run never enters the tensor backend. `--bp-prepare-only` reports parser
 and equation-construction results without solving. Concurrent Boolean-program
 statements are rejected because this analysis models sequential programs.
+This mode is the command-line entry point for verifying Boolean programs; see
+`tools/verifier/boolean-program/README.md` for an overview, including the
+SLAM/SDV `SLIC_ERROR` label convention.
 
 `--solver={newton,kleene}` applies to the intraprocedural analyses. The
 module-level interprocedural clients use Newton and currently reject
