@@ -150,6 +150,19 @@ void printSolveMetadata(
        << ", interp_us=" << D.interp_time_us
        << ", semantic_star_ns=" << D.semantic_star_time_ns
        << ", star_iters=" << D.star_iterations_total << "\n";
+    const auto &Prefix = D.context_prefix;
+    if (Prefix.Plans || Prefix.PrepareNS) {
+      OS << "  [context-prefix] plans=" << Prefix.Plans
+         << ", epochs=" << Prefix.Epochs
+         << ", delegated_ops=" << Prefix.DelegatedOperations
+         << ", workspace_reuses=" << Prefix.WorkspaceReuses
+         << ", prepare_ns=" << Prefix.PrepareNS << "\n";
+    }
+    if (Prefix.SharedPlanHits)
+      OS << "  [context-prefix-sharing] hits=" << Prefix.SharedPlanHits << "\n";
+    if (Prefix.PublishedSlotEpochs)
+      OS << "  [context-prefix-publication] slot_epochs="
+         << Prefix.PublishedSlotEpochs << "\n";
     emitOrderingDiagnostics(OS, D.ordering);
   }
 }

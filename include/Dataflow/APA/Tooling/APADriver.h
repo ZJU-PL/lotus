@@ -59,6 +59,10 @@ struct APADriverOptions {
   bool InterpretationMemoBudgetSpecified = false;
   bool OrderFastConstruction = false;
   bool OrderSCCPrefixConstruction = false;
+  bool InterPrefixEval = false;
+  bool InterPrefixReuseWorkspace = false;
+  bool InterPrefixShareProcedurePlans = false;
+  bool InterPrefixPublishQuerySlots = false;
 };
 
 struct APADriverState {

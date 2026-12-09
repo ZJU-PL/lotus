@@ -27,6 +27,12 @@ if(TARGET lotus-dfa-apa)
     $<TARGET_FILE:lotus-dfa-apa> "${APA_ORDER_CLI_INPUT}")
   set_tests_properties(apa_cli.reaching_defs.fast_construction PROPERTIES
     LABELS "lotus;integration;dataflow;apa-cli" TIMEOUT 60)
+  add_test(NAME apa_cli.inter_nonnull.prefix_evaluation
+    COMMAND "${Python3_EXECUTABLE}"
+    "${CMAKE_CURRENT_SOURCE_DIR}/check_nonnull_context_prefix.py"
+    $<TARGET_FILE:lotus-dfa-apa> "${CMAKE_CURRENT_SOURCE_DIR}/nonnull-context-prefix.ll")
+  set_tests_properties(apa_cli.inter_nonnull.prefix_evaluation PROPERTIES
+    LABELS "lotus;integration;dataflow;apa-cli" TIMEOUT 60)
   add_apa_interpreter_test(
     apa_cli.reaching_defs.scc_prefix_requires_fast_construction rejection
     "error: --order-scc-prefix-construction requires --order-fast-construction"

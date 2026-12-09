@@ -213,6 +213,29 @@ enum class ADTRejectionReason {
   BackEdgeMissesIntervalEntry,
 };
 
+enum class ContextPrefixEvaluation { Generic, Local, ReuseWorkspace };
+
+struct ContextPrefixDiagnostics final {
+  std::size_t Plans = 0;
+  std::size_t Epochs = 0;
+  std::size_t DelegatedOperations = 0;
+  std::size_t WorkspaceReuses = 0;
+  std::uint64_t PrepareNS = 0;
+  // First-time contexts served by a plan previously built for their function.
+  std::size_t SharedPlanHits = 0;
+  std::size_t PublishedSlotEpochs = 0;
+
+  void append(const ContextPrefixDiagnostics &Other) {
+    Plans += Other.Plans;
+    Epochs += Other.Epochs;
+    DelegatedOperations += Other.DelegatedOperations;
+    WorkspaceReuses += Other.WorkspaceReuses;
+    PrepareNS += Other.PrepareNS;
+    SharedPlanHits += Other.SharedPlanHits;
+    PublishedSlotEpochs += Other.PublishedSlotEpochs;
+  }
+};
+
 struct SolveDiagnostics final {
   bool used_adt = false;
   EliminationMethod requested_method = EliminationMethod::StateElimination;
@@ -243,6 +266,7 @@ struct SolveDiagnostics final {
   std::size_t procedure_context_count = 0;
   std::size_t procedure_summary_builds = 0;
   std::size_t procedure_summary_reuses = 0;
+  ContextPrefixDiagnostics context_prefix;
 };
 
 struct EliminationOptions final {
@@ -308,6 +332,13 @@ struct EliminationOptions final {
   bool EnableFastRDConstruction = false;
   detail::FastConstructionStrategy RDFastConstruction =
       detail::FastConstructionStrategy::Baseline;
+  // Opt in through the state-based interprocedural NonNull client.
+  ContextPrefixEvaluation NonNullPrefixMode = ContextPrefixEvaluation::Generic;
+  // Enable function-level sharing with Local prefixes and the built-in LLVM
+  // CFG for sparse HybridNoStar NonNull context solving.
+  bool ShareNonNullProcedurePlans = false;
+  // Publish successful Local epochs from query slots when plan sharing is enabled.
+  bool PublishNonNullPrefixQuerySlots = false;
 };
 
 inline EliminationOptions defaultContextOptions() {

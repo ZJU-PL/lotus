@@ -143,6 +143,22 @@ static cl::opt<std::string>
     InterEngineOpt("inter-engine",
                    cl::desc("Interprocedural model: context|expanded|modular"),
                    cl::init("context"));
+static cl::opt<bool> InterPrefixEvalOpt(
+    "inter-prefix-eval",
+    cl::desc("Locally compile prefixes for state-based inter_nonnull in the context engine"),
+    cl::init(false));
+static cl::opt<bool> InterPrefixReuseWorkspaceOpt(
+    "inter-prefix-reuse-workspace",
+    cl::desc("Reuse the slot array across context prefix evaluations"),
+    cl::init(false));
+static cl::opt<bool> InterPrefixShareProcedurePlansOpt(
+    "inter-prefix-share-procedure-plans",
+    cl::desc("Share immutable NonNull prefix plans per function in a context solve"),
+    cl::init(false));
+static cl::opt<bool> InterPrefixPublishQuerySlotsOpt(
+    "inter-prefix-publish-query-slots",
+    cl::desc("Publish NonNull facts from the query slots of shared Local prefix plans"),
+    cl::init(false));
 static cl::opt<bool> MemoInterpOpt(
     "memo-interp",
     cl::desc("Affine client only: memoizing transformer interpreter "
@@ -204,6 +220,10 @@ int main(int argc, char **argv) {
   Opts.EanMinNodes = EanMinNodes;
   Opts.InterpRepeat = InterpRepeat;
   Opts.InterEngine = InterEngineOpt;
+  Opts.InterPrefixEval = InterPrefixEvalOpt;
+  Opts.InterPrefixReuseWorkspace = InterPrefixReuseWorkspaceOpt;
+  Opts.InterPrefixShareProcedurePlans = InterPrefixShareProcedurePlansOpt;
+  Opts.InterPrefixPublishQuerySlots = InterPrefixPublishQuerySlotsOpt;
   Opts.MemoInterp = MemoInterpOpt;
   Opts.MemoizeInterpretation = MemoizeInterpretationOpt;
   Opts.InterpretationMemoBudget = InterpretationMemoBudgetOpt;

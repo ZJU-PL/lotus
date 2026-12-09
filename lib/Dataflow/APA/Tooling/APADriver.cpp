@@ -123,6 +123,13 @@ elimination::EliminationOptions buildElimOpts(const APADriverOptions &Opts) {
   ElimOpts.InterpMemo = Opts.MemoInterp;
   ElimOpts.MemoizeInterpretation = Opts.MemoizeInterpretation;
   ElimOpts.InterpretationMemoBudget = Opts.InterpretationMemoBudget;
+  if (Opts.InterPrefixEval)
+    ElimOpts.NonNullPrefixMode =
+        Opts.InterPrefixReuseWorkspace
+            ? elimination::ContextPrefixEvaluation::ReuseWorkspace
+            : elimination::ContextPrefixEvaluation::Local;
+  ElimOpts.ShareNonNullProcedurePlans = Opts.InterPrefixShareProcedurePlans;
+  ElimOpts.PublishNonNullPrefixQuerySlots = Opts.InterPrefixPublishQuerySlots;
   return ElimOpts;
 }
 
@@ -193,6 +200,31 @@ void validateDriverOptions(APADriverOptions &Opts) {
       Opts.InterEngine != "modular") {
     throw std::invalid_argument("unknown interprocedural engine: " +
                                 Opts.InterEngine);
+  }
+  if (Opts.InterPrefixReuseWorkspace && !Opts.InterPrefixEval) {
+    throw std::invalid_argument(
+        "--inter-prefix-reuse-workspace requires --inter-prefix-eval");
+  }
+  if (Opts.InterPrefixEval &&
+      (StringRef(Opts.Analysis).trim(",") != "inter_nonnull" ||
+       Opts.InterEngine != "context" || Opts.Interp != "generic" ||
+       Opts.ElimMethod != "state")) {
+    throw std::invalid_argument(
+        "--inter-prefix-eval requires generic state inter_nonnull with context");
+  }
+  if (Opts.InterPrefixShareProcedurePlans &&
+      (!Opts.InterPrefixEval || Opts.InterPrefixReuseWorkspace ||
+       Policy != OrderingPolicy::HybridNoStar || !Opts.OrderSparse ||
+       Opts.Ean || Opts.Greedy || Opts.OrderTrace || Opts.MeasurePeak)) {
+    throw std::invalid_argument(
+        "--inter-prefix-share-procedure-plans requires --inter-prefix-eval, "
+        "--ordering=hybrid-no-star and --order-sparse, with "
+        "--inter-prefix-reuse-workspace, --ean, --greedy, --order-trace and "
+        "--measure-peak disabled");
+  }
+  if (Opts.InterPrefixPublishQuerySlots && !Opts.InterPrefixShareProcedurePlans) {
+    throw std::invalid_argument(
+        "--inter-prefix-publish-query-slots requires --inter-prefix-share-procedure-plans");
   }
   if (Opts.InterEngine == "modular" && Opts.Analysis != "inter_reachable") {
     throw std::invalid_argument(

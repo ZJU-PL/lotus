@@ -4,17 +4,24 @@
 #include "Dataflow/APA/Core/InterResult.h"
 #include "Dataflow/APA/Core/Problem.h"
 #include "Dataflow/APA/Solver/Inter/Interpreter.h"
+#include "Dataflow/APA/Solver/Inter/PartialPrefixPlan.h"
 #include "Dataflow/APA/Solver/Intra/IntraSolver.h"
 #include "Dataflow/Mono/Core/CallStringContext.h"
 
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <vector>
 
 namespace elimination {
+
+namespace detail {
+class InterNonNullProblem;
+}
 
 template <typename AnalysisTypesT, unsigned K>
 class InterEliminationSolver final {
@@ -56,7 +63,8 @@ public:
   explicit InterEliminationSolver(
       ProblemTy &Problem,
       EliminationOptions ProcedureOptions = defaultProcedureOptions())
-      : Problem(Problem), ProcedureOptions(ProcedureOptions) {}
+      : InterEliminationSolver(Problem, ProcedureOptions,
+                               ContextPrefixEvaluation::Generic) {}
 
   SolveStatus solve() {
     Diagnostics = {};
@@ -76,6 +84,7 @@ public:
     LastBoundaries.clear();
     ActiveCalls.clear();
     SolvedContexts.clear();
+    SharedPlans.clear();
     SummaryCache.clear();
     std::deque<ProcedureContextKey> Worklist;
     std::set<ProcedureContextKey> InQueue;
@@ -139,11 +148,19 @@ public:
 
   const result_t *getResults() const { return HaveResult ? &Result : nullptr; }
   SolveStatus getLastStatus() const { return LastStatus; }
-  // Construction is counted once per procedure/context; interpretation and
-  // semantic iteration are accumulated over all fact-propagation epochs.
+  // Construction timings describe actual plan builds. Summary builds count
+  // first visits to contexts, and interpretation spans all propagation epochs.
   const SolveDiagnostics &getDiagnostics() const { return Diagnostics; }
 
 private:
+  friend class detail::InterNonNullProblem;
+
+  InterEliminationSolver(ProblemTy &Problem, EliminationOptions ProcedureOptions,
+                         ContextPrefixEvaluation PrefixMode,
+                         bool ShareProcedurePlans = false)
+      : Problem(Problem), ProcedureOptions(ProcedureOptions),
+        PrefixMode(PrefixMode), ShareProcedurePlans(ShareProcedurePlans) {}
+
   class ProcedureProblemAdapter final
       : public IntraEliminationProblem<AnalysisTypesT> {
   public:
@@ -222,26 +239,60 @@ private:
                                     EntryFact);
     auto Cached = SummaryCache.find(Key);
     if (Cached == SummaryCache.end()) {
-      auto BuildOptions = ProcedureOptions;
-      BuildOptions.InterpMemo =
-          true; // Build/normalize expressions, not boundary-specific facts.
-      IntraEliminationSolver<AnalysisTypesT> Builder(Adapter, BuildOptions);
-      const auto Status = Builder.solve();
-      const auto &D = Builder.getDiagnostics();
-      Diagnostics.ordering.append(D.ordering);
-      Diagnostics.gen_time_us += D.gen_time_us;
-      Diagnostics.norm_time_us += D.norm_time_us;
-      Diagnostics.peak_matrix_nodes =
-          std::max(Diagnostics.peak_matrix_nodes, D.peak_matrix_nodes);
-      if (Status == SolveStatus::InvalidProblem) {
-        LastStatus = Status;
-        return false;
+      auto Shared = ShareProcedurePlans ? SharedPlans.find(Function)
+                                        : SharedPlans.end();
+      if (Shared != SharedPlans.end()) {
+        Cached =
+            SummaryCache.emplace(Key, CachedProcedure{{}, {}, Shared->second})
+                .first;
+        ++Diagnostics.context_prefix.SharedPlanHits;
+        ++Cached->second.Diagnostics.context_prefix.SharedPlanHits;
+      } else {
+        auto BuildOptions = ProcedureOptions;
+        BuildOptions.InterpMemo =
+            true; // Build expressions for evaluation in the context worklist.
+        IntraEliminationSolver<AnalysisTypesT> Builder(Adapter, BuildOptions);
+        const auto Status = Builder.solve();
+        const auto &D = Builder.getDiagnostics();
+        Diagnostics.ordering.append(D.ordering);
+        Diagnostics.gen_time_us += D.gen_time_us;
+        Diagnostics.norm_time_us += D.norm_time_us;
+        Diagnostics.peak_matrix_nodes =
+            std::max(Diagnostics.peak_matrix_nodes, D.peak_matrix_nodes);
+        if (Status == SolveStatus::InvalidProblem) {
+          LastStatus = Status;
+          return false;
+        }
+        Cached = SummaryCache
+                     .emplace(Key, CachedProcedure{{Builder.getResults(),
+                                                    Adapter.nodes(),
+                                                    Adapter.entry(), {}},
+                                                   D})
+                     .first;
+        auto &Procedure = Cached->second.Owned;
+        if (PrefixMode != ContextPrefixEvaluation::Generic) {
+          auto &Prefix = Cached->second.Diagnostics.context_prefix;
+          const auto PrepareStart = std::chrono::steady_clock::now();
+          std::vector<typename PrefixPlan::Ref> Roots;
+          Roots.reserve(Procedure.Nodes.size());
+          for (auto Node : Procedure.Nodes)
+            Roots.push_back(Procedure.Expressions.ExprTo(Node));
+          Procedure.Prefix = PrefixPlan::prepare(Roots);
+          Prefix.PrepareNS = std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                 std::chrono::steady_clock::now() - PrepareStart)
+                                 .count();
+          if (Procedure.Prefix) {
+            Prefix.Plans = 1;
+            Prefix.DelegatedOperations = Procedure.Prefix->delegatedOperations();
+          }
+          Diagnostics.context_prefix.append(Prefix);
+        }
+        if (ShareProcedurePlans) {
+          auto Plan = std::make_shared<const ProcedurePlan>(std::move(Procedure));
+          SharedPlans.emplace(Function, Plan);
+          Cached->second.Shared = std::move(Plan);
+        }
       }
-      Cached = SummaryCache
-                   .emplace(Key, CachedProcedure{Builder.getResults(),
-                                                 Adapter.nodes(),
-                                                 Adapter.entry(), D})
-                   .first;
       ++Diagnostics.procedure_summary_builds;
     } else {
       ++Diagnostics.procedure_summary_reuses;
@@ -259,10 +310,45 @@ private:
     SolveDiagnostics Epoch;
     detail::FactInterpreter<ProcedureProblemAdapter> Interpreter(
         Adapter, InterpretOptions, Epoch, Failed);
-    auto ProcRes = Cached->second.Expressions;
+    const auto &Procedure = Cached->second.plan();
+    const auto *PublicationPlan =
+        ShareProcedurePlans && ProcedureOptions.PublishNonNullPrefixQuerySlots &&
+                Procedure.Prefix
+            ? &*Procedure.Prefix
+            : nullptr;
+    std::optional<decltype(Procedure.Expressions)> ProcRes;
+    if (!PublicationPlan)
+      ProcRes.emplace(Procedure.Expressions);
+    std::vector<std::optional<fact_t>> QuerySlots;
     const auto InterpStart = std::chrono::steady_clock::now();
-    for (auto Node : Cached->second.Nodes) {
-      ProcRes.IN(Node) = Interpreter.eval(ProcRes.ExprTo(Node), EntryFact);
+    const auto &Nodes = Procedure.Nodes;
+    if (const auto &Plan = Procedure.Prefix) {
+      const bool Reuse = PrefixMode == ContextPrefixEvaluation::ReuseWorkspace;
+      std::vector<std::optional<fact_t>> Slots;
+      if (Reuse)
+        Slots.swap(PrefixWorkspace);
+      Epoch.context_prefix.Epochs = 1;
+      Epoch.context_prefix.WorkspaceReuses =
+          Reuse && Slots.capacity() >= Plan->slotCount();
+      auto Eval = [&](const auto &Expr, const auto &In) {
+        return Interpreter.eval(Expr, In);
+      };
+      auto Join = [&](const auto &L, const auto &R) { return Adapter.join(L, R); };
+      if (PublicationPlan) {
+        Plan->compute(EntryFact, Eval, Join, QuerySlots);
+      } else {
+        std::size_t Next = 0;
+        Plan->evaluate(EntryFact, Eval, Join,
+                       [&](const auto &Fact) { ProcRes->IN(Nodes[Next++]) = Fact; },
+                       Slots);
+      }
+      if (Reuse) {
+        Slots.clear();
+        Slots.swap(PrefixWorkspace);
+      }
+    } else {
+      for (auto Node : Nodes)
+        ProcRes->IN(Node) = Interpreter.eval(ProcRes->ExprTo(Node), EntryFact);
     }
     Epoch.interp_time_us =
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -272,11 +358,14 @@ private:
     Diagnostics.star_iterations_total += Epoch.star_iterations_total;
     Diagnostics.semantic_star_time_ns += Epoch.semantic_star_time_ns;
     Diagnostics.max_star_hit |= Epoch.max_star_hit;
+    Epoch.context_prefix.PublishedSlotEpochs = PublicationPlan && !Failed;
+    Diagnostics.context_prefix.append(Epoch.context_prefix);
     auto &PerPair = Cached->second.Diagnostics;
     PerPair.interp_time_us += Epoch.interp_time_us;
     PerPair.star_iterations_total += Epoch.star_iterations_total;
     PerPair.semantic_star_time_ns += Epoch.semantic_star_time_ns;
     PerPair.max_star_hit |= Epoch.max_star_hit;
+    PerPair.context_prefix.append(Epoch.context_prefix);
     PerPair.procedure_summary_builds = 1;
     if (Failed) {
       LastStatus = SolveStatus::NonConvergentStar;
@@ -284,15 +373,19 @@ private:
     }
 
     bool Changed = false;
-    const auto &Nodes = Cached->second.Nodes;
     auto &Calls = ActiveCalls[Key];
     Calls.clear();
+    const auto &Expressions = PublicationPlan ? Procedure.Expressions : *ProcRes;
+    std::size_t NextQuery = 0;
     for (auto Inst : Nodes) {
-      auto Expr = ProcRes.ExprTo(Inst);
+      auto Expr = Expressions.ExprTo(Inst);
       if (ICF.isCallSite(Inst) && Expr &&
           !PathExprFactory<transfer_t>::isZero(Expr))
         Calls.insert(Inst);
-      const auto *In = ProcRes.tryIN(Inst);
+      // Nodes were also used to prepare the plan's Roots, in this order.
+      const auto *In = PublicationPlan
+                           ? std::addressof(PublicationPlan->queryValue(NextQuery++, QuerySlots))
+                           : ProcRes->tryIN(Inst);
       if (In == nullptr) {
         continue;
       }
@@ -422,22 +515,37 @@ private:
   }
 
   ProblemTy &Problem;
-  struct CachedProcedure {
+  using PrefixPlan = detail::PartialPrefixPlan<transfer_t>;
+  struct ProcedurePlan {
     DataFlowResultT<n_t, fact_t, transfer_t> Expressions;
     std::vector<n_t> Nodes;
     n_t Boundary{};
+    std::optional<PrefixPlan> Prefix;
+  };
+  struct CachedProcedure {
+    ProcedurePlan Owned;
     SolveDiagnostics Diagnostics;
+    std::shared_ptr<const ProcedurePlan> Shared = {};
+
+    const ProcedurePlan &plan() const { return Shared ? *Shared : Owned; }
   };
   void publishProcedureDiagnostics() {
     std::vector<ProcedureContextDiagnostics<K, n_t>> Records;
     for (const auto &Pair : SummaryCache) {
-      Records.push_back({Pair.second.Boundary, Pair.first.Ctx,
-                         Pair.second.Nodes, Pair.second.Diagnostics});
+      const auto &Plan = Pair.second.plan();
+      Records.push_back({Plan.Boundary, Pair.first.Ctx, Plan.Nodes,
+                         Pair.second.Diagnostics});
     }
     Result.setProcedureContextDiagnostics(std::move(Records));
   }
   std::map<ProcedureContextKey, CachedProcedure> SummaryCache;
+  // Only the finalized plan is shared. Diagnostics and facts are per context.
+  std::map<f_t, std::shared_ptr<const ProcedurePlan>> SharedPlans;
   EliminationOptions ProcedureOptions;
+  ContextPrefixEvaluation PrefixMode;
+  bool ShareProcedurePlans;
+  // The procedure worklist is serial. Retain just one slot array's capacity.
+  std::vector<std::optional<fact_t>> PrefixWorkspace;
   result_t Result;
   bool HaveResult = false;
   SolveStatus LastStatus = SolveStatus::Ok;
