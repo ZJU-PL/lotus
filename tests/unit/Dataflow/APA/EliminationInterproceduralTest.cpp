@@ -1,6 +1,10 @@
 #include "Dataflow/APA/LLVM/InterProblem.h"
+#include "Dataflow/APA/Domains/IndexedSet.h"
 #include "Dataflow/APA/Solver/Inter/ContextSolver.h"
 #include "EliminationTestSupport.h"
+
+#include <set>
+#include <utility>
 
 namespace {
 
@@ -61,7 +65,755 @@ llvm::CallInst *firstCall(llvm::Function *F) {
   return nullptr;
 }
 
+// root -> weighted -> {stable leaf, value-producing leaf}
+// weighted loops after the two calls. Once value-producing exits, the stable
+// call's OUT changes, but callFlow projects that change away.
+struct IncrementalSkipICF final {
+  bool isCallSite(int Inst) const {
+    return Inst == 2 || Inst == 12 || Inst == 13;
+  }
+
+  std::vector<int> getAllInstructionsOf(int Function) const {
+    switch (Function) {
+    case 100:
+      return {1, 2, 3};
+    case 200:
+      return {11, 12, 13, 14, 15};
+    case 300:
+      return {21, 22};
+    case 400:
+      return {31, 32};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getSuccsOf(int Inst,
+                              dataflow::controlflow::FlowDirection) const {
+    switch (Inst) {
+    case 1:
+      return {2};
+    case 2:
+      return {3};
+    case 11:
+      return {12};
+    case 12:
+      return {13};
+    case 13:
+      return {14};
+    case 14:
+      return {12, 15};
+    case 21:
+      return {22};
+    case 31:
+      return {32};
+    default:
+      return {};
+    }
+  }
+
+  int getFunctionOf(int Inst) const {
+    if (Inst >= 1 && Inst <= 3)
+      return 100;
+    if (Inst >= 11 && Inst <= 15)
+      return 200;
+    if (Inst >= 21 && Inst <= 22)
+      return 300;
+    if (Inst >= 31 && Inst <= 32)
+      return 400;
+    return 0;
+  }
+
+  std::vector<int> getStartPointsOf(int Function) const {
+    switch (Function) {
+    case 100:
+      return {1};
+    case 200:
+      return {11};
+    case 300:
+      return {21};
+    case 400:
+      return {31};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getExitPointsOf(int Function) const {
+    switch (Function) {
+    case 100:
+      return {3};
+    case 200:
+      return {15};
+    case 300:
+      return {22};
+    case 400:
+      return {32};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getReturnSitesOfCallAt(int CallSite) const {
+    switch (CallSite) {
+    case 2:
+      return {3};
+    case 12:
+      return {13};
+    case 13:
+      return {14};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getCalleesOfCallAt(int CallSite) const {
+    switch (CallSite) {
+    case 2:
+      return {200};
+    case 12:
+      return {300};
+    case 13:
+      return {400};
+    default:
+      return {};
+    }
+  }
+};
+
+struct IncrementalSkipTypes final {
+  using n_t = int;
+  using fact_t = std::set<int>;
+  using transfer_t = int;
+  using f_t = int;
+  using i_t = IncrementalSkipICF;
+  using abstract_domain_t = elimination::UnionDomain<fact_t>;
+};
+
+class IncrementalSkipProblem final
+    : public elimination::InterEliminationProblem<IncrementalSkipTypes> {
+public:
+  explicit IncrementalSkipProblem(const IncrementalSkipICF &ICF)
+      : InterEliminationProblem({100}, &ICF), ICF(ICF) {}
+
+  fact_t normalFlow(n_t Inst, const fact_t &In) override {
+    fact_t Out = In;
+    if (Inst == 32)
+      Out.insert(9);
+    return Out;
+  }
+
+  fact_t callFlow(n_t CallSite, f_t, const fact_t &In) override {
+    if (CallSite == 12)
+      return In.count(1) != 0 ? fact_t{1} : fact_t{};
+    return In;
+  }
+
+  fact_t returnFlow(n_t, f_t Callee, n_t, n_t, const fact_t &In) override {
+    fact_t Out = In;
+    if (Callee == 400)
+      Out.insert(9);
+    return Out;
+  }
+
+  fact_t callToRetFlow(n_t, n_t, const std::vector<f_t> &,
+                       const fact_t &In) override {
+    return In;
+  }
+
+  std::vector<f_t> getCalleesOfCallAt(n_t CallSite) const override {
+    return ICF.getCalleesOfCallAt(CallSite);
+  }
+
+  std::unordered_map<n_t, fact_t> initialSeeds() override { return {{1, {1}}}; }
+
+private:
+  const IncrementalSkipICF &ICF;
+};
+
+// The root calls one callee from two callsites. The first edge grows from {}
+// to {7}, while the second edge already contributes {7, 8} to the shared
+// callee boundary. The changed edge is therefore covered by the prior join.
+struct CoveredEdgeICF final {
+  bool isCallSite(int Inst) const {
+    return Inst == 2 || Inst == 3 || Inst == 4;
+  }
+
+  std::vector<int> getAllInstructionsOf(int Function) const {
+    switch (Function) {
+    case 100:
+      return {1, 2, 3, 4, 5};
+    case 200:
+      return {11, 12};
+    case 300:
+      return {21, 22};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getSuccsOf(int Inst,
+                              dataflow::controlflow::FlowDirection) const {
+    switch (Inst) {
+    case 1:
+      return {2};
+    case 2:
+      return {3};
+    case 3:
+      return {4};
+    case 4:
+      return {5};
+    case 5:
+      return {2};
+    case 11:
+      return {12};
+    case 21:
+      return {22};
+    default:
+      return {};
+    }
+  }
+
+  int getFunctionOf(int Inst) const {
+    if (Inst >= 1 && Inst <= 5)
+      return 100;
+    if (Inst >= 11 && Inst <= 12)
+      return 200;
+    if (Inst >= 21 && Inst <= 22)
+      return 300;
+    return 0;
+  }
+
+  std::vector<int> getStartPointsOf(int Function) const {
+    switch (Function) {
+    case 100:
+      return {1};
+    case 200:
+      return {11};
+    case 300:
+      return {21};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getExitPointsOf(int Function) const {
+    switch (Function) {
+    case 100:
+      return {5};
+    case 200:
+      return {12};
+    case 300:
+      return {22};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getReturnSitesOfCallAt(int CallSite) const {
+    switch (CallSite) {
+    case 2:
+      return {3};
+    case 3:
+      return {4};
+    case 4:
+      return {5};
+    default:
+      return {};
+    }
+  }
+
+  std::vector<int> getCalleesOfCallAt(int CallSite) const {
+    switch (CallSite) {
+    case 2:
+    case 3:
+      return {200};
+    case 4:
+      return {300};
+    default:
+      return {};
+    }
+  }
+};
+
+struct CoveredEdgeTypes final {
+  using n_t = int;
+  using fact_t = std::set<int>;
+  using transfer_t = int;
+  using f_t = int;
+  using i_t = CoveredEdgeICF;
+  using abstract_domain_t = elimination::UnionDomain<fact_t>;
+};
+
+class CoveredEdgeProblem final
+    : public elimination::InterEliminationProblem<CoveredEdgeTypes> {
+public:
+  explicit CoveredEdgeProblem(const CoveredEdgeICF &ICF,
+                              bool CoveredValue = true)
+      : InterEliminationProblem({100}, &ICF), ICF(ICF),
+        CoveredValue(CoveredValue) {}
+
+  fact_t normalFlow(n_t Inst, const fact_t &In) override {
+    fact_t Out = In;
+    if (Inst == 22)
+      Out.insert(9);
+    return Out;
+  }
+
+  fact_t callFlow(n_t CallSite, f_t, const fact_t &In) override {
+    if (CallSite == 2)
+      return In.count(9) != 0 ? fact_t{CoveredValue ? 7 : 9} : fact_t{};
+    if (CallSite == 3)
+      return {7, 8};
+    return In;
+  }
+
+  fact_t returnFlow(n_t, f_t Callee, n_t, n_t, const fact_t &In) override {
+    fact_t Out = In;
+    if (Callee == 300)
+      Out.insert(9);
+    return Out;
+  }
+
+  fact_t callToRetFlow(n_t, n_t, const std::vector<f_t> &,
+                       const fact_t &In) override {
+    return In;
+  }
+
+  std::vector<f_t> getCalleesOfCallAt(n_t CallSite) const override {
+    return ICF.getCalleesOfCallAt(CallSite);
+  }
+
+  std::unordered_map<n_t, fact_t> initialSeeds() override { return {{1, {1}}}; }
+
+private:
+  const CoveredEdgeICF &ICF;
+  const bool CoveredValue;
+};
+
+struct UnionReplacementTypes final {
+  using n_t = int;
+  using fact_t = elimination::IndexedSet<int>;
+  using transfer_t = int;
+  using f_t = int;
+  using i_t = CoveredEdgeICF;
+  using abstract_domain_t = elimination::IndexedUnionDomain<int>;
+};
+
+class UnionReplacementProblem final
+    : public elimination::InterEliminationProblem<UnionReplacementTypes> {
+public:
+  explicit UnionReplacementProblem(const CoveredEdgeICF &ICF)
+      : InterEliminationProblem({100}, &ICF, makeDomain()), ICF(ICF) {}
+
+  fact_t normalFlow(n_t Inst, const fact_t &In) override {
+    fact_t Out = In;
+    if (Inst == 22)
+      Out.insert(9);
+    return Out;
+  }
+
+  fact_t callFlow(n_t CallSite, f_t, const fact_t &In) override {
+    if (CallSite == 2)
+      return In.count(9) != 0 ? makeFact({8}) : makeFact({7});
+    if (CallSite == 3)
+      return makeFact({8});
+    return In;
+  }
+
+  fact_t returnFlow(n_t, f_t Callee, n_t, n_t,
+                    const fact_t &In) override {
+    fact_t Out = In;
+    if (Callee == 300)
+      Out.insert(9);
+    return Out;
+  }
+
+  fact_t callToRetFlow(n_t, n_t, const std::vector<f_t> &,
+                       const fact_t &In) override {
+    return In;
+  }
+
+  std::vector<f_t> getCalleesOfCallAt(n_t CallSite) const override {
+    return ICF.getCalleesOfCallAt(CallSite);
+  }
+
+  std::unordered_map<n_t, fact_t> initialSeeds() override {
+    return {{1, makeFact({7})}};
+  }
+
+private:
+  static abstract_domain_t makeDomain() {
+    auto Universe = fact_t::makeUniverse(std::vector<int>{7, 8, 9});
+    return abstract_domain_t(std::move(Universe));
+  }
+
+  fact_t makeFact(std::initializer_list<int> Values) const {
+    fact_t Fact = this->getAbstractDomain().bottom();
+    Fact.insert(Values.begin(), Values.end());
+    return Fact;
+  }
+
+  const CoveredEdgeICF &ICF;
+};
+
+// Forward order in Root: call Leaf, return site, call Root, return site, exit.
+// A zero-length call string merges the recursive call with the seeded context.
+struct BackwardScheduleICF final {
+  static constexpr int Root = 100;
+  static constexpr int Leaf = 200;
+  static constexpr int LeafCall = 1;
+  static constexpr int RootCall = 3;
+  static constexpr int RootExit = 5;
+  static constexpr int LeafExit = 12;
+
+  bool isCallSite(int Inst) const { return Inst == LeafCall || Inst == RootCall; }
+
+  std::vector<int> getAllInstructionsOf(int Function) const {
+    return Function == Root ? std::vector<int>{1, 2, 3, 4, 5}
+                            : std::vector<int>{11, 12};
+  }
+
+  std::vector<int>
+  getSuccsOf(int Inst, dataflow::controlflow::FlowDirection) const {
+    if ((Inst > LeafCall && Inst <= RootExit) || Inst == LeafExit)
+      return {Inst - 1};
+    return {};
+  }
+
+  int getFunctionOf(int Inst) const { return Inst <= RootExit ? Root : Leaf; }
+
+  std::vector<int> getStartPointsOf(int Function) const {
+    return {Function == Root ? LeafCall : 11};
+  }
+
+  std::vector<int> getExitPointsOf(int Function) const {
+    return {Function == Root ? RootExit : LeafExit};
+  }
+
+  std::vector<int> getReturnSitesOfCallAt(int Inst) const {
+    return isCallSite(Inst) ? std::vector<int>{Inst + 1} : std::vector<int>{};
+  }
+
+  std::vector<int> getCalleesOfCallAt(int Inst) const {
+    if (Inst == LeafCall)
+      return {Leaf};
+    if (Inst == RootCall)
+      return {Root};
+    return {};
+  }
+};
+
+struct BackwardScheduleTypes {
+  using n_t = int;
+  using f_t = int;
+  using transfer_t = int;
+  using fact_t = std::set<int>;
+  using i_t = BackwardScheduleICF;
+  using abstract_domain_t = elimination::UnionDomain<fact_t>;
+};
+
+class BackwardScheduleProblem final
+    : public elimination::InterEliminationProblem<BackwardScheduleTypes> {
+public:
+  explicit BackwardScheduleProblem(const BackwardScheduleICF &ICF)
+      : InterEliminationProblem({BackwardScheduleICF::Root}, &ICF) {}
+
+  dataflow::controlflow::FlowDirection direction() const override {
+    return dataflow::controlflow::FlowDirection::Backward;
+  }
+
+  fact_t normalFlow(n_t Inst, const fact_t &In) override {
+    return Inst == BackwardScheduleICF::LeafCall ? fact_t{} : In;
+  }
+
+  fact_t callFlow(n_t, f_t, const fact_t &In) override { return In; }
+
+  fact_t returnFlow(n_t, f_t Callee, n_t, n_t, const fact_t &In) override {
+    auto Out = In;
+    if (Callee == BackwardScheduleICF::Root)
+      Out.insert(2);
+    return Out;
+  }
+
+  fact_t callToRetFlow(n_t, n_t, const std::vector<f_t> &,
+                       const fact_t &In) override {
+    return In;
+  }
+
+  std::vector<f_t> getCalleesOfCallAt(n_t Inst) const override {
+    return getICFG()->getCalleesOfCallAt(Inst);
+  }
+
+  std::unordered_map<n_t, fact_t> initialSeeds() override {
+    return {{BackwardScheduleICF::RootExit, {1}}};
+  }
+};
+
+template <typename FactMap>
+void expectSameFacts(const FactMap &Expected, const FactMap &Actual) {
+  ASSERT_EQ(Actual.size(), Expected.size());
+  for (const auto &Entry : Expected) {
+    const auto It = Actual.find(Entry.first);
+    ASSERT_NE(It, Actual.end()) << "instruction " << Entry.first.Inst;
+    EXPECT_EQ(It->second, Entry.second) << "instruction " << Entry.first.Inst;
+  }
+}
+
+void expectInactiveScheduling(const elimination::SolveDiagnostics &D) {
+  EXPECT_EQ(D.procedure_boundary_checks, 0u);
+  EXPECT_EQ(D.procedure_out_changed_epochs, 0u);
+  EXPECT_EQ(D.procedure_schedule_dirty_callsites, 0u);
+  EXPECT_EQ(D.procedure_schedule_callsite_checks, 0u);
+  EXPECT_EQ(D.procedure_schedule_callsite_skips, 0u);
+  EXPECT_EQ(D.procedure_schedule_caller_checks, 0u);
+  EXPECT_EQ(D.procedure_schedule_caller_skips, 0u);
+  EXPECT_EQ(D.procedure_caller_relevant_out_changed_epochs, 0u);
+  EXPECT_EQ(D.procedure_call_edge_cache_evaluations, 0u);
+  EXPECT_EQ(D.procedure_call_edge_cache_reuses, 0u);
+  EXPECT_EQ(D.procedure_call_edge_cache_unchanged_skips, 0u);
+  EXPECT_EQ(D.procedure_call_edge_cache_unready_deferrals, 0u);
+}
+
 } // namespace
+
+TEST(InterIncrementalSchedule, BackwardUsesConservativeScheduling) {
+  const BackwardScheduleICF ICF;
+  using Solver = elimination::InterEliminationSolver<BackwardScheduleTypes, 0>;
+  auto Options = elimination::defaultContextOptions();
+  BackwardScheduleProblem ReferenceProblem(ICF);
+  Solver Reference(ReferenceProblem, Options);
+  ASSERT_EQ(Reference.solve(), elimination::SolveStatus::Ok);
+  ASSERT_NE(Reference.getResults(), nullptr);
+  const auto &Expected = *Reference.getResults();
+  const auto *LeafEntryFact = Expected.tryIN(BackwardScheduleICF::LeafExit, {});
+  ASSERT_NE(LeafEntryFact, nullptr);
+  EXPECT_EQ(*LeafEntryFact, (std::set<int>{1, 2}));
+  expectInactiveScheduling(Reference.getDiagnostics());
+
+  Options.InterCallsiteDeltaSchedule = true;
+  for (const auto &[ExitDelta, EdgeCache] :
+       {std::pair{false, false}, std::pair{true, false}, std::pair{true, true}}) {
+    SCOPED_TRACE(::testing::Message()
+                 << "exit delta=" << ExitDelta << ", edge cache=" << EdgeCache);
+    Options.InterExitDeltaWake = ExitDelta;
+    Options.InterCallEdgeCache = EdgeCache;
+    BackwardScheduleProblem Problem(ICF);
+    Solver Run(Problem, Options);
+    ASSERT_EQ(Run.solve(), elimination::SolveStatus::Ok);
+    ASSERT_NE(Run.getResults(), nullptr);
+    expectSameFacts(Expected.getINMap(), Run.getResults()->getINMap());
+    expectSameFacts(Expected.getOUTMap(), Run.getResults()->getOUTMap());
+    expectInactiveScheduling(Run.getDiagnostics());
+  }
+}
+
+TEST(InterIncrementalSchedule, DirectAPISuboptionsRequireCallsiteDelta) {
+  const IncrementalSkipICF ICF;
+  using Solver = elimination::InterEliminationSolver<IncrementalSkipTypes, 2>;
+  const auto Defaults = elimination::defaultContextOptions();
+  IncrementalSkipProblem ReferenceProblem(ICF);
+  Solver Reference(ReferenceProblem, Defaults);
+  ASSERT_EQ(Reference.solve(), elimination::SolveStatus::Ok);
+  ASSERT_NE(Reference.getResults(), nullptr);
+  const auto &Expected = *Reference.getResults();
+
+  for (const bool EdgeCache : {false, true}) {
+    SCOPED_TRACE(EdgeCache ? "edge cache alone" : "exit delta alone");
+    auto Options = Defaults;
+    Options.InterCallEdgeCache = EdgeCache;
+    Options.InterExitDeltaWake = !EdgeCache;
+    IncrementalSkipProblem Problem(ICF);
+    Solver Run(Problem, Options);
+    ASSERT_EQ(Run.solve(), elimination::SolveStatus::Ok);
+    ASSERT_NE(Run.getResults(), nullptr);
+    expectSameFacts(Expected.getINMap(), Run.getResults()->getINMap());
+    expectSameFacts(Expected.getOUTMap(), Run.getResults()->getOUTMap());
+    expectInactiveScheduling(Run.getDiagnostics());
+  }
+}
+
+TEST(InterIncrementalSchedule, UnchangedEdgeSkipsBoundaryReduction) {
+  IncrementalSkipICF ICF;
+  IncrementalSkipProblem Problem(ICF);
+  elimination::EliminationOptions Options;
+  Options.Method = elimination::EliminationMethod::ADTSimple;
+  Options.InterCallsiteDeltaSchedule = true;
+  Options.InterExitDeltaWake = true;
+  Options.InterCallEdgeCache = true;
+
+  elimination::InterEliminationSolver<IncrementalSkipTypes, 2> Solver(Problem,
+                                                                      Options);
+  ASSERT_EQ(Solver.solve(), elimination::SolveStatus::Ok);
+  const auto &Diagnostics = Solver.getDiagnostics();
+  EXPECT_GT(Diagnostics.procedure_call_edge_cache_evaluations, 0u);
+  EXPECT_GT(Diagnostics.procedure_call_edge_cache_reuses, 0u);
+  EXPECT_GT(Diagnostics.procedure_call_edge_cache_unchanged_skips, 0u);
+
+  IncrementalSkipICF ReferenceICF;
+  IncrementalSkipProblem ReferenceProblem(ReferenceICF);
+  Options.InterCallEdgeCache = false;
+  elimination::InterEliminationSolver<IncrementalSkipTypes, 2> Reference(
+      ReferenceProblem, Options);
+  ASSERT_EQ(Reference.solve(), elimination::SolveStatus::Ok);
+  const auto &ReferenceDiagnostics = Reference.getDiagnostics();
+  EXPECT_EQ(Diagnostics.procedure_context_count,
+            ReferenceDiagnostics.procedure_context_count);
+
+  const auto *CachedResult = Solver.getResults();
+  const auto *ReferenceResult = Reference.getResults();
+  ASSERT_NE(CachedResult, nullptr);
+  ASSERT_NE(ReferenceResult, nullptr);
+  ASSERT_EQ(CachedResult->getINMap().size(),
+            ReferenceResult->getINMap().size());
+  ASSERT_EQ(CachedResult->getOUTMap().size(),
+            ReferenceResult->getOUTMap().size());
+  for (const auto &Entry : ReferenceResult->getINMap()) {
+    const auto Cached = CachedResult->getINMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getINMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+  for (const auto &Entry : ReferenceResult->getOUTMap()) {
+    const auto Cached = CachedResult->getOUTMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getOUTMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+}
+
+TEST(InterIncrementalSchedule, ChangedEdgeCoveredByBoundaryRecomputesReduction) {
+  CoveredEdgeICF ICF;
+  CoveredEdgeProblem Problem(ICF);
+  elimination::EliminationOptions Options;
+  Options.Method = elimination::EliminationMethod::ADTSimple;
+  Options.InterCallsiteDeltaSchedule = true;
+  Options.InterExitDeltaWake = true;
+  Options.InterCallEdgeCache = true;
+
+  elimination::InterEliminationSolver<CoveredEdgeTypes, 0> Solver(Problem,
+                                                                  Options);
+  ASSERT_EQ(Solver.solve(), elimination::SolveStatus::Ok);
+  const auto &Diagnostics = Solver.getDiagnostics();
+  EXPECT_GT(Diagnostics.procedure_call_edge_cache_evaluations, 0u);
+  EXPECT_GT(Diagnostics.procedure_boundary_checks, 0u);
+
+  CoveredEdgeICF ReferenceICF;
+  CoveredEdgeProblem ReferenceProblem(ReferenceICF);
+  Options.InterCallEdgeCache = false;
+  elimination::InterEliminationSolver<CoveredEdgeTypes, 0> Reference(
+      ReferenceProblem, Options);
+  ASSERT_EQ(Reference.solve(), elimination::SolveStatus::Ok);
+  const auto &ReferenceDiagnostics = Reference.getDiagnostics();
+  EXPECT_EQ(Diagnostics.procedure_context_count,
+            ReferenceDiagnostics.procedure_context_count);
+
+  const auto *CachedResult = Solver.getResults();
+  const auto *ReferenceResult = Reference.getResults();
+  ASSERT_NE(CachedResult, nullptr);
+  ASSERT_NE(ReferenceResult, nullptr);
+  ASSERT_EQ(CachedResult->getINMap().size(),
+            ReferenceResult->getINMap().size());
+  ASSERT_EQ(CachedResult->getOUTMap().size(),
+            ReferenceResult->getOUTMap().size());
+  for (const auto &Entry : ReferenceResult->getINMap()) {
+    const auto Cached = CachedResult->getINMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getINMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+  for (const auto &Entry : ReferenceResult->getOUTMap()) {
+    const auto Cached = CachedResult->getOUTMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getOUTMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+}
+
+TEST(InterIncrementalSchedule,
+     ReplacedUnionEdgeCoveredByBoundaryRecomputesReduction) {
+  CoveredEdgeICF ICF;
+  UnionReplacementProblem Problem(ICF);
+  elimination::EliminationOptions Options;
+  Options.Method = elimination::EliminationMethod::ADTSimple;
+  Options.InterCallsiteDeltaSchedule = true;
+  Options.InterExitDeltaWake = true;
+  Options.InterCallEdgeCache = true;
+
+  elimination::InterEliminationSolver<UnionReplacementTypes, 0> Solver(
+      Problem, Options);
+  ASSERT_EQ(Solver.solve(), elimination::SolveStatus::Ok);
+
+  CoveredEdgeICF ReferenceICF;
+  UnionReplacementProblem ReferenceProblem(ReferenceICF);
+  Options.InterCallEdgeCache = false;
+  elimination::InterEliminationSolver<UnionReplacementTypes, 0> Reference(
+      ReferenceProblem, Options);
+  ASSERT_EQ(Reference.solve(), elimination::SolveStatus::Ok);
+
+  const auto *CachedResult = Solver.getResults();
+  const auto *ReferenceResult = Reference.getResults();
+  ASSERT_NE(CachedResult, nullptr);
+  ASSERT_NE(ReferenceResult, nullptr);
+  ASSERT_EQ(CachedResult->getINMap().size(),
+            ReferenceResult->getINMap().size());
+  ASSERT_EQ(CachedResult->getOUTMap().size(),
+            ReferenceResult->getOUTMap().size());
+  for (const auto &Entry : ReferenceResult->getINMap()) {
+    const auto Cached = CachedResult->getINMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getINMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+  for (const auto &Entry : ReferenceResult->getOUTMap()) {
+    const auto Cached = CachedResult->getOUTMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getOUTMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+}
+
+TEST(InterIncrementalSchedule, EnqueuedEdgeDefersBoundaryReduction) {
+  CoveredEdgeICF ICF;
+  CoveredEdgeProblem Problem(ICF, false);
+  elimination::EliminationOptions Options;
+  Options.Method = elimination::EliminationMethod::ADTSimple;
+  Options.InterCallsiteDeltaSchedule = true;
+  Options.InterExitDeltaWake = true;
+  Options.InterCallEdgeCache = true;
+
+  elimination::InterEliminationSolver<CoveredEdgeTypes, 0> Solver(Problem,
+                                                                  Options);
+  ASSERT_EQ(Solver.solve(), elimination::SolveStatus::Ok);
+  const auto &Diagnostics = Solver.getDiagnostics();
+  EXPECT_GT(Diagnostics.procedure_call_edge_cache_evaluations, 0u);
+  EXPECT_GT(Diagnostics.procedure_call_edge_cache_unready_deferrals, 0u);
+
+  CoveredEdgeICF ReferenceICF;
+  CoveredEdgeProblem ReferenceProblem(ReferenceICF, false);
+  Options.InterCallEdgeCache = false;
+  elimination::InterEliminationSolver<CoveredEdgeTypes, 0> Reference(
+      ReferenceProblem, Options);
+  ASSERT_EQ(Reference.solve(), elimination::SolveStatus::Ok);
+  const auto &ReferenceDiagnostics = Reference.getDiagnostics();
+  EXPECT_EQ(Diagnostics.procedure_context_count,
+            ReferenceDiagnostics.procedure_context_count);
+  EXPECT_EQ(Diagnostics.procedure_summary_reuses,
+            ReferenceDiagnostics.procedure_summary_reuses);
+
+  const auto *CachedResult = Solver.getResults();
+  const auto *ReferenceResult = Reference.getResults();
+  ASSERT_NE(CachedResult, nullptr);
+  ASSERT_NE(ReferenceResult, nullptr);
+  ASSERT_EQ(CachedResult->getINMap().size(),
+            ReferenceResult->getINMap().size());
+  ASSERT_EQ(CachedResult->getOUTMap().size(),
+            ReferenceResult->getOUTMap().size());
+  for (const auto &Entry : ReferenceResult->getINMap()) {
+    const auto Cached = CachedResult->getINMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getINMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+  for (const auto &Entry : ReferenceResult->getOUTMap()) {
+    const auto Cached = CachedResult->getOUTMap().find(Entry.first);
+    ASSERT_NE(Cached, CachedResult->getOUTMap().end());
+    EXPECT_EQ(Cached->second, Entry.second);
+  }
+}
 
 TEST_F(APATest, InterproceduralReachabilityDirectCallAndDeadFunction) {
   const char *Source = R"(

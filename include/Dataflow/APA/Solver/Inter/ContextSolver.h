@@ -8,6 +8,7 @@
 #include "Dataflow/APA/Solver/Intra/IntraSolver.h"
 #include "Dataflow/Mono/Core/CallStringContext.h"
 
+#include <algorithm>
 #include <deque>
 #include <functional>
 #include <map>
@@ -81,6 +82,8 @@ public:
     HaveResult = true;
 
     IncomingCalls.clear();
+    CallEdgeFacts.clear();
+    DeferredCallEdgeFacts.clear();
     LastBoundaries.clear();
     ActiveCalls.clear();
     SolvedContexts.clear();
@@ -120,13 +123,23 @@ public:
       }
     }
 
+    const bool DeltaSchedule = useForwardCallsiteDelta();
     while (!Worklist.empty()) {
       auto Key = Worklist.front();
       Worklist.pop_front();
       InQueue.erase(Key);
 
       const bool FirstSolve = SolvedContexts.insert(Key).second;
-      const bool Changed = solveProcedureForContext(Key, *ICF);
+      bool OutChanged = false;
+      bool CallerRelevantOutChanged = false;
+      std::set<n_t> DirtyCallSites;
+      auto *DirtyCallSitesPtr = DeltaSchedule ? &DirtyCallSites : nullptr;
+      auto *OutChangedPtr = DeltaSchedule ? &OutChanged : nullptr;
+      auto *CallerRelevantOutChangedPtr =
+          DeltaSchedule ? &CallerRelevantOutChanged : nullptr;
+      const bool Changed = solveProcedureForContext(
+          Key, *ICF, FirstSolve, DirtyCallSitesPtr, OutChangedPtr,
+          CallerRelevantOutChangedPtr);
       if (LastStatus == SolveStatus::InvalidProblem ||
           LastStatus == SolveStatus::NonConvergentStar) {
         HaveResult = LastStatus != SolveStatus::InvalidProblem;
@@ -135,8 +148,13 @@ public:
         publishProcedureDiagnostics();
         return LastStatus;
       }
+      auto IsQueued = [&](const ProcedureContextKey &Candidate) {
+        return InQueue.count(Candidate) != 0;
+      };
       if (Changed || FirstSolve)
-        scheduleAdjacentProcedures(Key, *ICF, Enqueue);
+        scheduleAdjacentProcedures(Key, *ICF, Enqueue, DirtyCallSitesPtr,
+                                   FirstSolve, OutChanged,
+                                   CallerRelevantOutChanged, IsQueued);
     }
 
     Result.setSolveStatus(SolveStatus::Ok);
@@ -160,6 +178,21 @@ private:
                          bool ShareProcedurePlans = false)
       : Problem(Problem), ProcedureOptions(ProcedureOptions),
         PrefixMode(PrefixMode), ShareProcedurePlans(ShareProcedurePlans) {}
+
+  // Backward call boundaries depend on return-site OUT, which can change
+  // independently of the callsite OUT tracked by incremental scheduling.
+  bool useForwardCallsiteDelta() const {
+    return ProcedureOptions.InterCallsiteDeltaSchedule &&
+           Problem.direction() == dataflow::controlflow::FlowDirection::Forward;
+  }
+
+  bool useForwardExitDeltaWake() const {
+    return ProcedureOptions.InterExitDeltaWake && useForwardCallsiteDelta();
+  }
+
+  bool useForwardCallEdgeCache() const {
+    return ProcedureOptions.InterCallEdgeCache && useForwardCallsiteDelta();
+  }
 
   class ProcedureProblemAdapter final
       : public IntraEliminationProblem<AnalysisTypesT> {
@@ -226,15 +259,31 @@ private:
 
   void loadSeedFacts() { SeedFacts = Problem.initialSeeds(); }
 
-  bool solveProcedureForContext(const ProcedureContextKey &Key,
-                                const i_t &ICF) {
+  bool solveProcedureForContext(const ProcedureContextKey &Key, const i_t &ICF,
+                                bool FirstSolve,
+                                std::set<n_t> *DirtyCallSites = nullptr,
+                                bool *AnyOutChanged = nullptr,
+                                bool *AnyCallerRelevantOutChanged = nullptr) {
+    if (DirtyCallSites != nullptr)
+      DirtyCallSites->clear();
+    if (AnyOutChanged != nullptr)
+      *AnyOutChanged = false;
+    if (AnyCallerRelevantOutChanged != nullptr)
+      *AnyCallerRelevantOutChanged = false;
     auto Function = Key.Function;
     if (Function == f_t{} || ICF.getStartPointsOf(Function).empty()) {
       return false;
     }
 
+    const bool DeltaSchedule = useForwardCallsiteDelta();
+    if (DeltaSchedule)
+      ++Diagnostics.procedure_boundary_checks;
     auto EntryFact = boundaryFactForContext(Function, Key.Ctx, ICF);
     LastBoundaries[Key] = EntryFact;
+    const bool ExitDeltaWake = useForwardExitDeltaWake();
+    std::vector<n_t> ExitPoints;
+    if (ExitDeltaWake)
+      ExitPoints = ICF.getExitPointsOf(Function);
     ProcedureProblemAdapter Adapter(Problem, Function, Key.Ctx, Result, ICF,
                                     EntryFact);
     auto Cached = SummaryCache.find(Key);
@@ -373,6 +422,8 @@ private:
     }
 
     bool Changed = false;
+    bool EpochOutChanged = false;
+    bool EpochCallerRelevantOutChanged = false;
     auto &Calls = ActiveCalls[Key];
     Calls.clear();
     const auto &Expressions = PublicationPlan ? Procedure.Expressions : *ProcRes;
@@ -390,10 +441,14 @@ private:
         continue;
       }
       auto &InSlot = Result.IN(Inst, Key.Ctx);
-      if (!Problem.equal(InSlot, *In)) {
+      const bool InputChanged = !Problem.equal(InSlot, *In);
+      if (InputChanged) {
         InSlot = *In;
         Changed = true;
       }
+
+      if (DeltaSchedule && !FirstSolve && !InputChanged)
+        continue;
 
       auto OutTransfer =
           Problem.direction() == dataflow::controlflow::FlowDirection::Backward
@@ -404,9 +459,27 @@ private:
       if (!Problem.equal(OutSlot, Out)) {
         OutSlot = std::move(Out);
         Changed = true;
+        EpochOutChanged = true;
+        if (!ExitDeltaWake ||
+            std::find(ExitPoints.begin(), ExitPoints.end(), Inst) !=
+                ExitPoints.end()) {
+          EpochCallerRelevantOutChanged = true;
+        }
+        if (DirtyCallSites != nullptr && Calls.count(Inst) != 0 &&
+            DirtyCallSites->insert(Inst).second) {
+          ++Diagnostics.procedure_schedule_dirty_callsites;
+        }
       }
     }
 
+    if (DeltaSchedule && EpochOutChanged)
+      ++Diagnostics.procedure_out_changed_epochs;
+    if (DeltaSchedule && EpochCallerRelevantOutChanged)
+      ++Diagnostics.procedure_caller_relevant_out_changed_epochs;
+    if (AnyOutChanged != nullptr)
+      *AnyOutChanged = EpochOutChanged;
+    if (AnyCallerRelevantOutChanged != nullptr)
+      *AnyCallerRelevantOutChanged = EpochCallerRelevantOutChanged;
     return Changed;
   }
 
@@ -470,26 +543,98 @@ private:
         MergeBoundary(It->second);
     }
 
+    const bool UseEdgeCache = useForwardCallEdgeCache();
+    auto CachedFactsIt =
+        UseEdgeCache ? CallEdgeFacts.find(CalleeKey) : CallEdgeFacts.end();
+    auto DeferredFactsIt =
+        UseEdgeCache ? DeferredCallEdgeFacts.find(CalleeKey)
+                     : DeferredCallEdgeFacts.end();
     if (LinksIt != IncomingCalls.end()) {
       for (const auto &Link : LinksIt->second) {
+        const bool Deferred =
+            DeferredFactsIt != DeferredCallEdgeFacts.end() &&
+            DeferredFactsIt->second.count(Link) != 0;
+        if (UseEdgeCache && !Deferred &&
+            CachedFactsIt != CallEdgeFacts.end()) {
+          auto CachedFactIt = CachedFactsIt->second.find(Link);
+          if (CachedFactIt != CachedFactsIt->second.end()) {
+            MergeBoundary(CachedFactIt->second);
+            ++Diagnostics.procedure_call_edge_cache_reuses;
+            continue;
+          }
+        }
         auto *CallerFacts = Result.tryOUT(Link.CallSite, Link.Caller.Ctx);
         if (CallerFacts == nullptr)
           continue;
+        if (UseEdgeCache)
+          ++Diagnostics.procedure_call_edge_cache_evaluations;
         InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
             Problem, ICF, Result, Link.Caller.Ctx);
-        MergeBoundary(
-            Evaluator.applyCallEntry(Link.CallSite, Function, *CallerFacts));
+        auto Fact =
+            Evaluator.applyCallEntry(Link.CallSite, Function, *CallerFacts);
+        if (UseEdgeCache) {
+          CallEdgeFacts[CalleeKey].insert_or_assign(Link, Fact);
+          if (DeferredFactsIt != DeferredCallEdgeFacts.end())
+            DeferredFactsIt->second.erase(Link);
+        }
+        MergeBoundary(std::move(Fact));
       }
     }
+    if (DeferredFactsIt != DeferredCallEdgeFacts.end() &&
+        DeferredFactsIt->second.empty())
+      DeferredCallEdgeFacts.erase(DeferredFactsIt);
     return HaveBoundary ? Boundary : Problem.bottom();
   }
 
-  template <typename EnqueueT>
+  enum class CallEdgeRefresh {
+    Unavailable,
+    Unchanged,
+    Changed,
+  };
+
+  CallEdgeRefresh refreshCallEdgeFact(const ProcedureContextKey &CalleeKey,
+                                      f_t Callee, const CallLink &Link,
+                                      const i_t &ICF) {
+    if (!useForwardCallEdgeCache())
+      return CallEdgeRefresh::Unavailable;
+
+    auto *CallerFacts = Result.tryOUT(Link.CallSite, Link.Caller.Ctx);
+    if (CallerFacts == nullptr) {
+      CallEdgeFacts[CalleeKey].erase(Link);
+      return CallEdgeRefresh::Unavailable;
+    }
+
+    InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
+        Problem, ICF, Result, Link.Caller.Ctx);
+    auto Fact = Evaluator.applyCallEntry(Link.CallSite, Callee, *CallerFacts);
+    ++Diagnostics.procedure_call_edge_cache_evaluations;
+    auto &Facts = CallEdgeFacts[CalleeKey];
+    auto Existing = Facts.find(Link);
+    if (Existing != Facts.end() && Problem.equal(Existing->second, Fact))
+      return CallEdgeRefresh::Unchanged;
+    Facts.insert_or_assign(Link, std::move(Fact));
+    return CallEdgeRefresh::Changed;
+  }
+
+  template <typename EnqueueT, typename IsQueuedT>
   void scheduleAdjacentProcedures(const ProcedureContextKey &Key,
-                                  const i_t &ICF, EnqueueT &&Enqueue) {
+                                  const i_t &ICF, EnqueueT &&Enqueue,
+                                  const std::set<n_t> *DirtyCallSites,
+                                  bool FirstSolve, bool AnyOutChanged,
+                                  bool CallerRelevantOutChanged,
+                                  IsQueuedT &&IsQueued) {
+    const bool DeltaSchedule = useForwardCallsiteDelta();
+    const bool UseEdgeCache = useForwardCallEdgeCache();
     auto CallsIt = ActiveCalls.find(Key);
     if (CallsIt != ActiveCalls.end()) {
       for (auto Inst : CallsIt->second) {
+        if (DeltaSchedule && !FirstSolve &&
+            (DirtyCallSites == nullptr || DirtyCallSites->count(Inst) == 0)) {
+          ++Diagnostics.procedure_schedule_callsite_skips;
+          continue;
+        }
+        if (DeltaSchedule)
+          ++Diagnostics.procedure_schedule_callsite_checks;
         Context CalleeCtx = Key.Ctx;
         CalleeCtx.push_back(Inst);
         for (auto Callee : ICF.getCalleesOfCallAt(Inst)) {
@@ -497,9 +642,36 @@ private:
               ICF.getExitPointsOf(Callee).empty())
             continue;
           ProcedureContextKey CalleeKey{Callee, CalleeCtx};
-          IncomingCalls[CalleeKey].insert(CallLink{Key, Inst});
-          auto Boundary = boundaryFactForContext(Callee, CalleeCtx, ICF);
+          CallLink Link{Key, Inst};
+          IncomingCalls[CalleeKey].insert(Link);
+          const bool AlreadyQueued = IsQueued(CalleeKey);
           auto LastIt = LastBoundaries.find(CalleeKey);
+          if (DeltaSchedule &&
+              (AlreadyQueued || LastIt == LastBoundaries.end())) {
+            if (UseEdgeCache) {
+              ++Diagnostics.procedure_call_edge_cache_unready_deferrals;
+              // Refresh the deferred edge when the callee is dequeued.
+              DeferredCallEdgeFacts[CalleeKey].insert(Link);
+            }
+            Enqueue(CalleeKey);
+            continue;
+          }
+          if (UseEdgeCache) {
+            const auto Refresh = refreshCallEdgeFact(CalleeKey, Callee, Link, ICF);
+            if (Refresh == CallEdgeRefresh::Unchanged) {
+              ++Diagnostics.procedure_call_edge_cache_unchanged_skips;
+              continue;
+            }
+            if (Refresh == CallEdgeRefresh::Changed) {
+              // A replacement can remove the old edge's contribution. Reduce
+              // the current edge facts together when the callee is dequeued.
+              Enqueue(CalleeKey);
+              continue;
+            }
+          }
+          if (DeltaSchedule)
+            ++Diagnostics.procedure_boundary_checks;
+          auto Boundary = boundaryFactForContext(Callee, CalleeCtx, ICF);
           if (LastIt == LastBoundaries.end() ||
               !Problem.equal(LastIt->second, Boundary))
             Enqueue(CalleeKey);
@@ -509,8 +681,17 @@ private:
 
     auto LinksIt = IncomingCalls.find(Key);
     if (LinksIt != IncomingCalls.end()) {
-      for (const auto &Link : LinksIt->second)
+      const bool WakeForOut =
+          useForwardExitDeltaWake() ? CallerRelevantOutChanged : AnyOutChanged;
+      for (const auto &Link : LinksIt->second) {
+        if (DeltaSchedule && !FirstSolve && !WakeForOut) {
+          ++Diagnostics.procedure_schedule_caller_skips;
+          continue;
+        }
+        if (DeltaSchedule)
+          ++Diagnostics.procedure_schedule_caller_checks;
         Enqueue(Link.Caller);
+      }
     }
   }
 
@@ -552,6 +733,8 @@ private:
   SolveDiagnostics Diagnostics;
   std::unordered_map<n_t, fact_t> SeedFacts;
   std::map<ProcedureContextKey, std::set<CallLink>> IncomingCalls;
+  std::map<ProcedureContextKey, std::map<CallLink, fact_t>> CallEdgeFacts;
+  std::map<ProcedureContextKey, std::set<CallLink>> DeferredCallEdgeFacts;
   std::map<ProcedureContextKey, fact_t> LastBoundaries;
   std::map<ProcedureContextKey, std::set<n_t>> ActiveCalls;
   std::set<ProcedureContextKey> SolvedContexts;

@@ -91,6 +91,126 @@ TEST_F(APATest, InterproceduralNonNullMapsArgumentsAndReturnValues) {
   Check(elimination::runInterSummaryElimNonNull(Main));
 }
 
+TEST_F(APATest, InterDeltaSchedulingPreservesRecursiveNonNullFacts) {
+  const char *Source = R"(
+    define i8* @walk(i8* %p, i32 %depth) {
+    entry:
+      %done = icmp eq i32 %depth, 0
+      br i1 %done, label %exit, label %recurse
+    recurse:
+      %next = sub i32 %depth, 1
+      %nested = call i8* @walk(i8* %p, i32 %next)
+      br label %exit
+    exit:
+      %result = phi i8* [ %p, %entry ], [ %nested, %recurse ]
+      ret i8* %result
+    }
+
+    define i8* @left(i8* %p) {
+    entry:
+      %result = call i8* @walk(i8* %p, i32 2)
+      ret i8* %result
+    }
+
+    define i8* @right(i8* %p) {
+    entry:
+      %result = call i8* @walk(i8* %p, i32 1)
+      ret i8* %result
+    }
+
+    define i32 @main(i1 %condition) {
+    entry:
+      %storage = alloca i8
+      br i1 %condition, label %choose.left, label %choose.right
+    choose.left:
+      %from.left = call i8* @left(i8* %storage)
+      br label %exit
+    choose.right:
+      %from.right = call i8* @right(i8* %storage)
+      br label %exit
+    exit:
+      %result = phi i8* [ %from.left, %choose.left ], [ %from.right, %choose.right ]
+      ret i32 0
+    }
+  )";
+
+  auto Module = lotus::unittest::parseModule(
+      Context, Source, "APAInterDeltaRecursiveNonNull");
+  ASSERT_NE(Module, nullptr);
+  auto *Main = Module->getFunction("main");
+  ASSERT_NE(Main, nullptr);
+
+  elimination::EliminationOptions BaseOptions;
+  BaseOptions.Ordering = elimination::OrderingPolicy::Hybrid;
+  auto DeltaOptions = BaseOptions;
+  DeltaOptions.InterCallsiteDeltaSchedule = true;
+  auto ExitDeltaOptions = DeltaOptions;
+  ExitDeltaOptions.InterExitDeltaWake = true;
+  auto EdgeCacheOptions = DeltaOptions;
+  EdgeCacheOptions.InterCallEdgeCache = true;
+
+  const auto Base = elimination::runInterElimNonNull(
+      Main, nullptr, nullptr, nullptr, BaseOptions);
+  const auto Delta = elimination::runInterElimNonNull(
+      Main, nullptr, nullptr, nullptr, DeltaOptions);
+  const auto ExitDelta = elimination::runInterElimNonNull(
+      Main, nullptr, nullptr, nullptr, ExitDeltaOptions);
+  const auto EdgeCache = elimination::runInterElimNonNull(
+      Main, nullptr, nullptr, nullptr, EdgeCacheOptions);
+  ASSERT_EQ(Base.solveStatus(), elimination::SolveStatus::Ok);
+  ASSERT_EQ(Delta.solveStatus(), elimination::SolveStatus::Ok);
+  ASSERT_EQ(ExitDelta.solveStatus(), elimination::SolveStatus::Ok);
+  ASSERT_EQ(EdgeCache.solveStatus(), elimination::SolveStatus::Ok);
+
+  ASSERT_TRUE(Delta.hasContextSolveDiagnostics());
+  const auto &Diagnostics = Delta.contextSolveDiagnostics();
+  EXPECT_GT(Diagnostics.procedure_schedule_callsite_checks, 0u);
+  EXPECT_GT(Diagnostics.procedure_schedule_callsite_skips, 0u);
+  EXPECT_EQ(Diagnostics.procedure_call_edge_cache_evaluations, 0u);
+  EXPECT_EQ(Diagnostics.procedure_call_edge_cache_reuses, 0u);
+  EXPECT_EQ(Diagnostics.procedure_call_edge_cache_unchanged_skips, 0u);
+  ASSERT_TRUE(ExitDelta.hasContextSolveDiagnostics());
+  const auto &ExitDiagnostics = ExitDelta.contextSolveDiagnostics();
+  EXPECT_GT(ExitDiagnostics.procedure_schedule_caller_skips, 0u);
+  ASSERT_TRUE(EdgeCache.hasContextSolveDiagnostics());
+  const auto &EdgeDiagnostics = EdgeCache.contextSolveDiagnostics();
+  EXPECT_GT(EdgeDiagnostics.procedure_call_edge_cache_evaluations, 0u);
+  EXPECT_GT(EdgeDiagnostics.procedure_call_edge_cache_reuses,
+            EdgeDiagnostics.procedure_call_edge_cache_evaluations);
+  EXPECT_EQ(EdgeDiagnostics.procedure_call_edge_cache_unchanged_skips, 0u);
+
+  auto CheckResult = [&](const auto &Optimized, const char *Name) {
+    const auto &BaseIN = Base.getINMap();
+    const auto &OptimizedIN = Optimized.getINMap();
+    ASSERT_EQ(BaseIN.size(), OptimizedIN.size()) << Name << " IN map size";
+    for (const auto &Entry : BaseIN) {
+      const auto It = OptimizedIN.find(Entry.first);
+      ASSERT_NE(It, OptimizedIN.end())
+          << Name << " missing IN for "
+          << Entry.first.Inst->getOpcodeName();
+      EXPECT_TRUE(Entry.second == It->second)
+          << Name << " IN mismatch for "
+          << Entry.first.Inst->getOpcodeName();
+    }
+
+    const auto &BaseOUT = Base.getOUTMap();
+    const auto &OptimizedOUT = Optimized.getOUTMap();
+    ASSERT_EQ(BaseOUT.size(), OptimizedOUT.size()) << Name << " OUT map size";
+    for (const auto &Entry : BaseOUT) {
+      const auto It = OptimizedOUT.find(Entry.first);
+      ASSERT_NE(It, OptimizedOUT.end())
+          << Name << " missing OUT for "
+          << Entry.first.Inst->getOpcodeName();
+      EXPECT_TRUE(Entry.second == It->second)
+          << Name << " OUT mismatch for "
+          << Entry.first.Inst->getOpcodeName();
+    }
+  };
+  CheckResult(Delta, "callsite-delta");
+  CheckResult(ExitDelta, "exit-delta");
+  CheckResult(EdgeCache, "call-edge-cache");
+}
+
 TEST_F(APATest, InterproceduralAvailableExpressionsSurvivePureCalls) {
   const char *Source = R"(
     define void @callee() {

@@ -159,6 +159,18 @@ static cl::opt<bool> InterPrefixPublishQuerySlotsOpt(
     "inter-prefix-publish-query-slots",
     cl::desc("Publish NonNull facts from the query slots of shared Local prefix plans"),
     cl::init(false));
+static cl::opt<bool> InterCallsiteDeltaScheduleOpt(
+    "inter-callsite-delta-schedule",
+    cl::desc("Schedule interprocedural work from changed callsite facts"),
+    cl::init(false));
+static cl::opt<bool> InterExitDeltaWakeOpt(
+    "inter-exit-delta-wake",
+    cl::desc("Wake callers only when an interprocedural exit fact changes"),
+    cl::init(false));
+static cl::opt<bool> InterCallEdgeCacheOpt(
+    "inter-call-edge-cache",
+    cl::desc("Cache call-flow facts for incremental interprocedural boundaries"),
+    cl::init(false));
 static cl::opt<bool> MemoInterpOpt(
     "memo-interp",
     cl::desc("Affine client only: memoizing transformer interpreter "
@@ -224,6 +236,9 @@ int main(int argc, char **argv) {
   Opts.InterPrefixReuseWorkspace = InterPrefixReuseWorkspaceOpt;
   Opts.InterPrefixShareProcedurePlans = InterPrefixShareProcedurePlansOpt;
   Opts.InterPrefixPublishQuerySlots = InterPrefixPublishQuerySlotsOpt;
+  Opts.InterCallsiteDeltaSchedule = InterCallsiteDeltaScheduleOpt;
+  Opts.InterExitDeltaWake = InterExitDeltaWakeOpt;
+  Opts.InterCallEdgeCache = InterCallEdgeCacheOpt;
   Opts.MemoInterp = MemoInterpOpt;
   Opts.MemoizeInterpretation = MemoizeInterpretationOpt;
   Opts.InterpretationMemoBudget = InterpretationMemoBudgetOpt;

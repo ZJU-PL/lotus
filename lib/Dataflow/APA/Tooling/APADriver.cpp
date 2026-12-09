@@ -130,6 +130,9 @@ elimination::EliminationOptions buildElimOpts(const APADriverOptions &Opts) {
             : elimination::ContextPrefixEvaluation::Local;
   ElimOpts.ShareNonNullProcedurePlans = Opts.InterPrefixShareProcedurePlans;
   ElimOpts.PublishNonNullPrefixQuerySlots = Opts.InterPrefixPublishQuerySlots;
+  ElimOpts.InterCallsiteDeltaSchedule = Opts.InterCallsiteDeltaSchedule;
+  ElimOpts.InterExitDeltaWake = Opts.InterExitDeltaWake;
+  ElimOpts.InterCallEdgeCache = Opts.InterCallEdgeCache;
   return ElimOpts;
 }
 
@@ -225,6 +228,14 @@ void validateDriverOptions(APADriverOptions &Opts) {
   if (Opts.InterPrefixPublishQuerySlots && !Opts.InterPrefixShareProcedurePlans) {
     throw std::invalid_argument(
         "--inter-prefix-publish-query-slots requires --inter-prefix-share-procedure-plans");
+  }
+  if (Opts.InterExitDeltaWake && !Opts.InterCallsiteDeltaSchedule) {
+    throw std::invalid_argument(
+        "--inter-exit-delta-wake requires --inter-callsite-delta-schedule");
+  }
+  if (Opts.InterCallEdgeCache && !Opts.InterCallsiteDeltaSchedule) {
+    throw std::invalid_argument(
+        "--inter-call-edge-cache requires --inter-callsite-delta-schedule");
   }
   if (Opts.InterEngine == "modular" && Opts.Analysis != "inter_reachable") {
     throw std::invalid_argument(

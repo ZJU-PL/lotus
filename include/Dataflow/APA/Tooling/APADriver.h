@@ -63,6 +63,9 @@ struct APADriverOptions {
   bool InterPrefixReuseWorkspace = false;
   bool InterPrefixShareProcedurePlans = false;
   bool InterPrefixPublishQuerySlots = false;
+  bool InterCallsiteDeltaSchedule = false;
+  bool InterExitDeltaWake = false;
+  bool InterCallEdgeCache = false;
 };
 
 struct APADriverState {

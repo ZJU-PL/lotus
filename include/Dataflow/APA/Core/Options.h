@@ -267,6 +267,23 @@ struct SolveDiagnostics final {
   std::size_t procedure_summary_builds = 0;
   std::size_t procedure_summary_reuses = 0;
   ContextPrefixDiagnostics context_prefix;
+  // Incremental context scheduling counters. The optimization is opt-in, and
+  // these counters distinguish skipped callsites from skipped caller wakes.
+  std::size_t procedure_boundary_checks = 0;
+  std::size_t procedure_out_changed_epochs = 0;
+  std::size_t procedure_schedule_dirty_callsites = 0;
+  std::size_t procedure_schedule_callsite_checks = 0;
+  std::size_t procedure_schedule_callsite_skips = 0;
+  std::size_t procedure_schedule_caller_checks = 0;
+  std::size_t procedure_schedule_caller_skips = 0;
+  std::size_t procedure_caller_relevant_out_changed_epochs = 0;
+  std::size_t procedure_call_edge_cache_evaluations = 0;
+  std::size_t procedure_call_edge_cache_reuses = 0;
+  std::size_t procedure_call_edge_cache_unchanged_skips = 0;
+  // Edge facts are only useful when the callee has a prior boundary and is
+  // not already waiting in the worklist. The schedule defers evaluations
+  // outside that state; this counter measures the avoided work.
+  std::size_t procedure_call_edge_cache_unready_deferrals = 0;
 };
 
 struct EliminationOptions final {
@@ -339,6 +356,17 @@ struct EliminationOptions final {
   bool ShareNonNullProcedurePlans = false;
   // Publish successful Local epochs from query slots when plan sharing is enabled.
   bool PublishNonNullPrefixQuerySlots = false;
+  // In forward analyses, inspect changed callsite OUT facts after the first
+  // solve of a context. The first solve still discovers every static edge.
+  // Backward analyses use conservative context scheduling.
+  bool InterCallsiteDeltaSchedule = false;
+  // Wake callers on changed exit OUT facts. Requires callsite delta scheduling.
+  bool InterExitDeltaWake = false;
+  // Cache the latest callFlow result for each forward call edge. Skip an
+  // unchanged edge and defer a changed edge's boundary reduction until the
+  // callee is dequeued, when it can reuse current edge facts. Requires
+  // callsite delta scheduling.
+  bool InterCallEdgeCache = false;
 };
 
 inline EliminationOptions defaultContextOptions() {

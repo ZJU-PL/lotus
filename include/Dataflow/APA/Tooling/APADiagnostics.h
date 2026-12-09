@@ -163,6 +163,37 @@ void printSolveMetadata(
     if (Prefix.PublishedSlotEpochs)
       OS << "  [context-prefix-publication] slot_epochs="
          << Prefix.PublishedSlotEpochs << "\n";
+    const std::size_t SchedulingEvents =
+        D.procedure_schedule_callsite_checks +
+        D.procedure_schedule_callsite_skips +
+        D.procedure_schedule_caller_checks +
+        D.procedure_schedule_caller_skips;
+    if (SchedulingEvents != 0) {
+      OS << "  [context-scheduling] boundary_checks="
+         << D.procedure_boundary_checks
+         << ", out_changed_epochs=" << D.procedure_out_changed_epochs
+         << ", dirty_callsites=" << D.procedure_schedule_dirty_callsites
+         << ", callsite_checks=" << D.procedure_schedule_callsite_checks
+         << ", callsite_skips=" << D.procedure_schedule_callsite_skips
+         << ", caller_checks=" << D.procedure_schedule_caller_checks
+         << ", caller_skips=" << D.procedure_schedule_caller_skips
+         << ", caller_relevant_out_changed_epochs="
+         << D.procedure_caller_relevant_out_changed_epochs << "\n";
+    }
+    const std::size_t EdgeCacheEvents =
+        D.procedure_call_edge_cache_evaluations +
+        D.procedure_call_edge_cache_reuses +
+        D.procedure_call_edge_cache_unchanged_skips +
+        D.procedure_call_edge_cache_unready_deferrals;
+    if (EdgeCacheEvents != 0) {
+      OS << "  [context-edge-cache] evaluations="
+         << D.procedure_call_edge_cache_evaluations
+         << ", reuses=" << D.procedure_call_edge_cache_reuses
+         << ", unchanged_boundary_skips="
+         << D.procedure_call_edge_cache_unchanged_skips
+         << ", unready_deferrals="
+         << D.procedure_call_edge_cache_unready_deferrals << "\n";
+    }
     emitOrderingDiagnostics(OS, D.ordering);
   }
 }
