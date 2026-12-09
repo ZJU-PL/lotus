@@ -23,9 +23,14 @@
 #include "IR/ICFG/ICFG.h"
 #include "IR/SVFG/SVFGBuilder.h"
 
+#include <deque>
 #include <functional>
 #include <queue>
 
+#include <llvm/ADT/BitVector.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/PostOrderIterator.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/DominanceFrontier.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
@@ -98,27 +103,24 @@ static const Function *getProgramEntryFunction(const ICFG *icfg) {
   return soleRoot;
 }
 
-static bool icfgHasCallEdgeTo(const ICFG *icfg, const CallBase *call,
-                              const Function *callee) {
-  if (!icfg || !call || !callee || callee->isDeclaration())
-    return false;
+static void ensureICFGInterEdges(ICFG *mutableICFG, ICFGNode *callerNode,
+                                 ICFGNode *returnSiteNode, const CallBase *call,
+                                 const Function *callee) {
+  if (!mutableICFG || !callerNode || !call || !callee ||
+      callee->isDeclaration())
+    return;
 
-  const ICFGNode *callerNode =
-      const_cast<ICFG *>(icfg)->getIntraBlockNode(call->getParent());
-  const ICFGNode *calleeEntry =
-      const_cast<ICFG *>(icfg)->getFunEntryICFGNode(callee);
-  if (!callerNode || !calleeEntry)
-    return false;
+  ICFGNode *calleeEntryNode = mutableICFG->getFunEntryICFGNode(callee);
+  if (!calleeEntryNode)
+    return;
 
-  for (const auto *edge : callerNode->getOutEdges()) {
-    const auto *callEdge = llvm::dyn_cast<CallCFGEdge>(edge);
-    if (!callEdge)
-      continue;
-    if (callEdge->getDstNode() == calleeEntry &&
-        callEdge->getCallSite() == call)
-      return true;
-  }
-  return false;
+  (void)mutableICFG->addCallEdge(callerNode, calleeEntryNode, call);
+
+  if (!returnSiteNode)
+    return;
+
+  if (ICFGNode *calleeExitNode = mutableICFG->getFunExitICFGNode(callee))
+    (void)mutableICFG->addRetEdge(calleeExitNode, returnSiteNode, call);
 }
 
 static void ensureICFGInterEdges(const ICFG *icfg, const CallBase *call,
@@ -127,38 +129,20 @@ static void ensureICFGInterEdges(const ICFG *icfg, const CallBase *call,
     return;
 
   ICFG *mutableICFG = const_cast<ICFG *>(icfg);
-  ICFGNode *callerNode = mutableICFG->getIntraBlockNode(call->getParent());
-  ICFGNode *calleeEntryNode = mutableICFG->getFunEntryICFGNode(callee);
-  if (!callerNode || !calleeEntryNode)
-    return;
-
-  (void)mutableICFG->addCallEdge(callerNode, calleeEntryNode, call);
-
-  ICFGNode *returnSiteNode = mutableICFG->getRetICFGNode(call);
-  if (!returnSiteNode)
-    return;
-
-  ICFGNode *calleeExitNode = mutableICFG->getFunExitICFGNode(callee);
-  if (calleeExitNode)
-    (void)mutableICFG->addRetEdge(calleeExitNode, returnSiteNode, call);
+  ensureICFGInterEdges(mutableICFG,
+                       mutableICFG->getIntraBlockNode(call->getParent()),
+                       mutableICFG->getRetICFGNode(call), call, callee);
 }
 
-static std::vector<const Function *>
-filterCalleesByICFG(const ICFG *icfg, const CallBase *call,
-                    const std::vector<const Function *> &ptaCallees) {
-  if (!icfg)
-    return ptaCallees;
-
-  std::vector<const Function *> filtered;
-  filtered.reserve(ptaCallees.size());
-  for (const Function *callee : ptaCallees) {
-    if (icfgHasCallEdgeTo(icfg, call, callee)) {
-      filtered.push_back(callee);
-    }
-  }
-
-  // Keep PTA resolution if ICFG does not expose matching call edges.
-  return filtered.empty() ? ptaCallees : filtered;
+static bool pointsToSetsOverlap(const SVFGNodeBS &lhs, const SVFGNodeBS &rhs,
+                                uint32_t unknownObjId,
+                                bool wildcardUnknown = true) {
+  if (lhs.empty() || rhs.empty())
+    return false;
+  if (wildcardUnknown && unknownObjId != 0 &&
+      (lhs.count(unknownObjId) != 0 || rhs.count(unknownObjId) != 0))
+    return true;
+  return lhs.intersects(rhs);
 }
 
 static SVFGNodeBS intersectPointsToSets(const SVFGNodeBS &lhs,
@@ -180,18 +164,46 @@ static SVFGNodeBS intersectPointsToSets(const SVFGNodeBS &lhs,
       return lhs;
   }
 
-  SVFGNodeBS out;
-  const SVFGNodeBS *small = &lhs;
-  const SVFGNodeBS *large = &rhs;
-  if (rhs.size() < lhs.size()) {
-    small = &rhs;
-    large = &lhs;
+  return lhs.intersectedWith(rhs);
+}
+
+static void connectUnmodifiedCallMemoryImpl(
+    SVFG *graph, const CallBase *call, const SVFGNodeSet &actualIns,
+    const SVFGNodeSet &actualOuts, const SVFGNodeBS &modified,
+    uint32_t unknownObjId, std::vector<SVFGEdge *> *edges) {
+  static const SVFGNodeBS kEmptyPts;
+  for (SVFGNode *actualOutNode : actualOuts) {
+    auto *actualOut = dyn_cast<ActualOutSVFGNode>(actualOutNode);
+    if (!actualOut)
+      continue;
+    const SVFGNodeBS *aOutPtsPtr = actualOut->getPointsTo();
+    const SVFGNodeBS &aOutPts = aOutPtsPtr ? *aOutPtsPtr : kEmptyPts;
+    SVFGNodeBS preserved;
+    for (uint32_t object : aOutPts)
+      if (modified.count(object) == 0)
+        preserved.insert(object);
+    if (preserved.empty())
+      continue;
+    for (SVFGNode *actualInNode : actualIns) {
+      auto *actualIn = dyn_cast<ActualInSVFGNode>(actualInNode);
+      if (!actualIn)
+        continue;
+      if (actualIn->getMemReg() != 0 &&
+          actualIn->getMemReg() != actualOut->getMemReg())
+        continue;
+      const SVFGNodeBS *aInPtsPtr = actualIn->getPointsTo();
+      const SVFGNodeBS &aInPts = aInPtsPtr ? *aInPtsPtr : kEmptyPts;
+      SVFGNodeBS guard =
+          intersectPointsToSets(preserved, aInPts, unknownObjId);
+      if (guard.empty())
+        continue;
+      if (SVFGEdge *edge = graph->addEdge(
+              actualIn, actualOut, SVFGEdgeK::IntraIndirect, call, guard)) {
+        if (edges)
+          edges->push_back(edge);
+      }
+    }
   }
-  for (uint32_t id : *small) {
-    if (large->count(id))
-      out.insert(id);
-  }
-  return out;
 }
 
 void SVFGBuilder::buildMemorySSA() {
@@ -211,12 +223,13 @@ void SVFGBuilder::buildMemorySSA() {
   };
 
   auto addRegion = [](MemRegPtsMap &dst, uint32_t memReg,
-                      const SVFGNodeBS &pts) {
+                      const SVFGNodeBS &pts) -> bool {
     auto &bucket = dst[memReg];
-    if (bucket.empty())
+    if (bucket.empty()) {
       bucket = pts;
-    else if (bucket != pts)
-      bucket.insert(pts.begin(), pts.end());
+      return !pts.empty();
+    }
+    return bucket.unite(pts);
   };
 
   auto getPtsForMemReg = [&](uint32_t memReg) -> SVFGNodeBS {
@@ -258,9 +271,13 @@ void SVFGBuilder::buildMemorySSA() {
           *const_cast<Function *>(function));
     return tree.get();
   };
+  std::unordered_map<const LoadInst *, const Value *> domStoredValCache;
   auto getDominatingStoredValue = [&](const LoadInst *load) -> const Value * {
     if (!load || !load->getFunction())
       return nullptr;
+    auto cached = domStoredValCache.find(load);
+    if (cached != domStoredValCache.end())
+      return cached->second;
     const Value *location = load->getPointerOperand()->stripPointerCasts();
     DominatorTree *dominance = getDominance(load->getFunction());
     if (!dominance)
@@ -275,7 +292,9 @@ void SVFGBuilder::buildMemorySSA() {
       if (!nearest || dominance->dominates(nearest, store))
         nearest = store;
     }
-    return nearest ? nearest->getValueOperand() : nullptr;
+    const Value *res = nearest ? nearest->getValueOperand() : nullptr;
+    domStoredValCache.emplace(load, res);
+    return res;
   };
 
   auto getSpilledFormalOrigin = [&](const Value *value) -> const Argument * {
@@ -327,25 +346,36 @@ void SVFGBuilder::buildMemorySSA() {
     return origins.size() == 1 ? *origins.begin() : nullptr;
   };
 
+  std::unordered_map<const Value *, std::pair<uint32_t, SVFGNodeBS>>
+      canonicalRegionCache;
   auto getCanonicalRegionForPointer =
       [&](const Value *ptr) -> std::pair<uint32_t, SVFGNodeBS> {
     if (!ptr || !ptr->getType()->isPointerTy())
       return {0, {}};
+    auto cachedReg = canonicalRegionCache.find(ptr);
+    if (cachedReg != canonicalRegionCache.end())
+      return cachedReg->second;
+    auto cacheAndReturn = [&](uint32_t memRegId, const SVFGNodeBS &pts)
+        -> std::pair<uint32_t, SVFGNodeBS> {
+      auto res = std::make_pair(memRegId, pts);
+      canonicalRegionCache.emplace(ptr, res);
+      return res;
+    };
     if (isa<GetElementPtrInst>(ptr)) {
       const SVFGNodeBS &mapped = svfg->getObjectIds(ptr);
       if (!mapped.empty()) {
         SVFGNodeBS expanded = mapped;
         for (uint32_t obj : mapped) {
           if (svfg && svfg->isFieldInsensitiveObject(obj)) {
-            const SVFGNodeBS fields = svfg->getFieldObjects(obj);
-            expanded.insert(fields.begin(), fields.end());
+            expanded.unite(svfg->getFieldObjects(obj));
           }
         }
         const uint32_t memRegId =
             getOrCreateMemRegForPointsTo(expanded, getMemoryRegionScope(ptr));
         auto canonical = memRegToPts.find(memRegId);
-        return {memRegId,
-                canonical == memRegToPts.end() ? expanded : canonical->second};
+        return cacheAndReturn(
+            memRegId,
+            canonical == memRegToPts.end() ? expanded : canonical->second);
       }
     }
     SVFGNodeBS objIds = getObjectIdsForValue(ptr);
@@ -353,27 +383,28 @@ void SVFGBuilder::buildMemorySSA() {
       SVFGNodeBS expanded = objIds;
       for (uint32_t obj : objIds) {
         if (svfg && svfg->isFieldInsensitiveObject(obj)) {
-          const SVFGNodeBS fields = svfg->getFieldObjects(obj);
-          expanded.insert(fields.begin(), fields.end());
+          expanded.unite(svfg->getFieldObjects(obj));
         }
       }
       const uint32_t memRegId =
           getOrCreateMemRegForPointsTo(expanded, getMemoryRegionScope(ptr));
       auto canonical = memRegToPts.find(memRegId);
-      return {memRegId,
-              canonical == memRegToPts.end() ? expanded : canonical->second};
+      return cacheAndReturn(
+          memRegId,
+          canonical == memRegToPts.end() ? expanded : canonical->second);
     }
     if (const Argument *origin = getSpilledFormalOrigin(ptr)) {
-      SVFGNodeBS originObjects =
-          convertPTAObjectsToObjIDs(getPointsToSet(origin));
+      SVFGNodeBS originObjects = getPointsToObjIDs(origin);
       if (!originObjects.empty()) {
         const uint32_t memRegId = getOrCreateMemRegForPointsTo(
             originObjects, getMemoryRegionScope(origin));
         auto canonical = memRegToPts.find(memRegId);
-        return {memRegId, canonical == memRegToPts.end() ? originObjects
-                                                         : canonical->second};
+        return cacheAndReturn(
+            memRegId,
+            canonical == memRegToPts.end() ? originObjects : canonical->second);
       }
-      return {getOrCreateMemReg(origin), SVFGNodeBS{getOrCreateUnknownObjId()}};
+      return cacheAndReturn(getOrCreateMemReg(origin),
+                            SVFGNodeBS{getOrCreateUnknownObjId()});
     }
     if (const GlobalValue *global = getGlobalBase(ptr)) {
       // AserPTA may omit a field object for ConstantExpr GEPs. Give that
@@ -400,15 +431,17 @@ void SVFGBuilder::buildMemorySSA() {
       }
       const SVFGNodeBS synthetic{object};
       const uint32_t memRegId = getOrCreateMemRegForPointsTo(synthetic);
-      return {memRegId, synthetic};
+      return cacheAndReturn(memRegId, synthetic);
     }
     const uint32_t unknown = getOrCreateUnknownObjId();
-    return {getOrCreateMemReg(ptr), SVFGNodeBS{unknown}};
+    return cacheAndReturn(getOrCreateMemReg(ptr), SVFGNodeBS{unknown});
   };
 
-  auto mergeRegions = [&](MemRegPtsMap &dst, const MemRegPtsMap &src) {
+  auto mergeRegions = [&](MemRegPtsMap &dst, const MemRegPtsMap &src) -> bool {
+    bool changed = false;
     for (const auto &entry : src)
-      addRegion(dst, entry.first, entry.second);
+      changed |= addRegion(dst, entry.first, entry.second);
+    return changed;
   };
 
   // Region identifiers belong to a function's partition. Repartition a
@@ -419,7 +452,8 @@ void SVFGBuilder::buildMemorySSA() {
                      std::unordered_map<uint32_t, RegionTranslation>>
       regionTranslations;
   auto mergeScopedRegions = [&](MemRegPtsMap &dst, const MemRegPtsMap &src,
-                                const Function *scope) {
+                                const Function *scope) -> bool {
+    bool changed = false;
     auto &translations = regionTranslations[scope];
     for (const auto &entry : src) {
       auto &cached = translations[entry.first];
@@ -433,8 +467,9 @@ void SVFGBuilder::buildMemorySSA() {
             addRegion(cached.second, region, SVFGNodeBS{object});
         }
       }
-      mergeRegions(dst, cached.second);
+      changed |= mergeRegions(dst, cached.second);
     }
+    return changed;
   };
 
   auto regionMapsEqual = [](const MemRegPtsMap &lhs, const MemRegPtsMap &rhs) {
@@ -504,9 +539,17 @@ void SVFGBuilder::buildMemorySSA() {
     return false;
   };
 
+  std::unordered_map<const Value *, bool> globalDerivedCache;
   auto isGlobalDerivedPointer = [&](const Value *value) {
+    if (!value)
+      return false;
+    auto cached = globalDerivedCache.find(value);
+    if (cached != globalDerivedCache.end())
+      return cached->second;
     std::unordered_set<const Value *> visited;
-    return isGlobalDerivedPointerRec(value, visited);
+    const bool res = isGlobalDerivedPointerRec(value, visited);
+    globalDerivedCache.emplace(value, res);
+    return res;
   };
 
   SVFGNodeBS globalReachableObjIds;
@@ -535,7 +578,8 @@ void SVFGBuilder::buildMemorySSA() {
     }
   }
 
-  auto collectVisibleRegions = [&](const Value *ptr, uint64_t accessLen = 0) -> MemRegPtsMap {
+  auto collectVisibleRegions = [&](const Value *ptr, uint64_t accessLen = 0,
+                                   const SVFGNodeBS *preObjIds = nullptr) -> MemRegPtsMap {
     MemRegPtsMap regions;
     if (!ptr || !ptr->getType()->isPointerTy())
       return regions;
@@ -546,8 +590,9 @@ void SVFGBuilder::buildMemorySSA() {
         return regions;
     }
 
-    std::vector<const void *> ptsVoid = getPointsToSet(ptr);
-    SVFGNodeBS objIds = convertPTAObjectsToObjIDs(ptsVoid);
+    SVFGNodeBS localObjIds;
+    const SVFGNodeBS &objIds =
+        preObjIds ? *preObjIds : (localObjIds = getPointsToObjIDs(ptr));
     const bool directlyGlobal =
         isa<GlobalVariable>(base) || isa<GlobalAlias>(base);
     bool globallyVisiblePointees =
@@ -660,9 +705,19 @@ void SVFGBuilder::buildMemorySSA() {
   // `s->arr1` is not syntactically derived from a formal, but it is memory
   // reachable from `strm` through the store into `strm->state`.  Likewise for
   // `o->in->arr` when `o->in` is loaded instead of stored locally.
+  std::unordered_map<uint32_t, SVFGNodeBS> globalFieldsOfBase;
+  if (svfg) {
+    for (const auto &entry : svfg->getObjectDebugMap()) {
+      const uint32_t object = entry.first;
+      const auto *info = svfg->getObjectInfo(object);
+      if (!info || info->baseObjId == 0 || info->baseObjId == object)
+        continue;
+      globalFieldsOfBase[info->baseObjId].insertBit(object);
+    }
+  }
+
   struct EscapeFacts {
     std::unordered_map<uint32_t, SVFGNodeBS> storedInto;
-    std::unordered_map<uint32_t, SVFGNodeBS> fieldsOfBase;
     std::unordered_map<const Argument *, SVFGNodeBS> formalReach;
   };
   std::unordered_map<const Function *, std::unique_ptr<EscapeFacts>>
@@ -692,16 +747,7 @@ void SVFGBuilder::buildMemorySSA() {
         if (stored.empty())
           continue;
         for (uint32_t object : region.second)
-          facts->storedInto[object].insert(stored.begin(), stored.end());
-      }
-    }
-    if (svfg) {
-      for (const auto &entry : svfg->getObjectDebugMap()) {
-        const uint32_t object = entry.first;
-        const auto *info = svfg->getObjectInfo(object);
-        if (!info || info->baseObjId == 0 || info->baseObjId == object)
-          continue;
-        facts->fieldsOfBase[info->baseObjId].insert(object);
+          facts->storedInto[object].unite(stored);
       }
     }
     EscapeFacts *raw = facts.get();
@@ -718,7 +764,7 @@ void SVFGBuilder::buildMemorySSA() {
     if (cached != facts->formalReach.end())
       return cached->second;
 
-    SVFGNodeBS reachable = convertPTAObjectsToObjIDs(getPointsToSet(arg));
+    SVFGNodeBS reachable = getPointsToObjIDs(arg);
     std::vector<uint32_t> worklist(reachable.begin(), reachable.end());
     // Bound the closure: pointer-heavy functions can have very large escape
     // graphs, and this is only a summary-attribution aid.
@@ -728,11 +774,11 @@ void SVFGBuilder::buildMemorySSA() {
       worklist.pop_back();
       auto addAll = [&](const SVFGNodeBS &add) {
         for (uint32_t id : add)
-          if (reachable.insert(id).second)
+          if (reachable.insertBit(id))
             worklist.push_back(id);
       };
-      auto fieldsIt = facts->fieldsOfBase.find(object);
-      if (fieldsIt != facts->fieldsOfBase.end())
+      auto fieldsIt = globalFieldsOfBase.find(object);
+      if (fieldsIt != globalFieldsOfBase.end())
         addAll(fieldsIt->second);
       auto storedIt = facts->storedInto.find(object);
       if (storedIt != facts->storedInto.end())
@@ -742,50 +788,48 @@ void SVFGBuilder::buildMemorySSA() {
         .first->second;
   };
 
+  static const bool debugEnabled = (::getenv("LOTUS_SVFG_DEBUG") != nullptr);
   auto recordVisibleAccess = [&](const Function *context, const Value *ptr,
                                  FunctionMemorySummary &summary, bool isRead,
-                                 bool isWrite, uint64_t accessLen = 0) {
+                                 bool isWrite, uint64_t accessLen = 0) -> bool {
     if (!ptr || !ptr->getType()->isPointerTy())
-      return;
+      return false;
 
     const Value *base = ptr->stripPointerCasts();
     if (const auto *gv = dyn_cast<GlobalVariable>(base)) {
       if (gv->isConstant())
         isWrite = false;
       if (config.pointerOnly && !canTypeContainPointer(gv->getValueType()))
-        return;
+        return false;
     }
 
-    if (const auto *arg = dyn_cast<Argument>(ptr->stripPointerCasts())) {
+    if (const auto *arg = dyn_cast<Argument>(base)) {
       if (arg->getParent() == context) {
+        bool changed = false;
         if (isRead)
-          summary.readArgs.insert(arg->getArgNo());
+          changed |= summary.readArgs.insert(arg->getArgNo()).second;
         if (isWrite)
-          summary.writeArgs.insert(arg->getArgNo());
-        return;
+          changed |= summary.writeArgs.insert(arg->getArgNo()).second;
+        return changed;
       }
     }
 
+    bool changed = false;
     const std::unordered_set<unsigned> syntacticOrigins =
         collectFormalPointerOrigins(context, ptr);
     bool matchedArgument = !syntacticOrigins.empty();
     if (!syntacticOrigins.empty()) {
       for (unsigned argument : syntacticOrigins) {
         if (isRead)
-          summary.readArgs.insert(argument);
+          changed |= summary.readArgs.insert(argument).second;
         if (isWrite)
-          summary.writeArgs.insert(argument);
+          changed |= summary.writeArgs.insert(argument).second;
       }
     }
 
-    // A memory operand is often a load from an unoptimized local slot that
-    // contains a formal pointer (e.g. -O0 parameter spilling). Attribute the
-    // access to every formal whose auxiliary points-to set overlaps it. This
-    // is the region-level equivalent of SVF's PAG/MemSSA parameter summary;
-    // checking only `ptr` itself for Argument misses all such spilled forms.
-    const SVFGNodeBS accessObjects =
-        convertPTAObjectsToObjIDs(getPointsToSet(ptr));
+    const SVFGNodeBS accessObjects = getPointsToObjIDs(ptr);
     if (!matchedArgument && context && !accessObjects.empty()) {
+      const uint32_t unknownId = getOrCreateUnknownObjId();
       for (const Argument &argument : context->args()) {
         if (!argument.getType()->isPointerTy())
           continue;
@@ -793,33 +837,25 @@ void SVFGBuilder::buildMemorySSA() {
             reachableFromFormal(context, &argument);
         if (argumentObjects.empty())
           continue;
-        if (intersectPointsToSets(accessObjects, argumentObjects,
-                                  getOrCreateUnknownObjId())
-                .empty())
+        if (!pointsToSetsOverlap(accessObjects, argumentObjects, unknownId))
           continue;
         if (isRead)
-          summary.readArgs.insert(argument.getArgNo());
+          changed |= summary.readArgs.insert(argument.getArgNo()).second;
         if (isWrite)
-          summary.writeArgs.insert(argument.getArgNo());
+          changed |= summary.writeArgs.insert(argument.getArgNo()).second;
         matchedArgument = true;
       }
     }
-    MemRegPtsMap visibleRegs = collectVisibleRegions(ptr, accessLen);
+    MemRegPtsMap visibleRegs =
+        collectVisibleRegions(ptr, accessLen, &accessObjects);
     if (isRead)
-      mergeRegions(summary.readGlobals, visibleRegs);
+      changed |= mergeRegions(summary.readGlobals, visibleRegs);
     if (isWrite)
-      mergeRegions(summary.writeGlobals, visibleRegs);
+      changed |= mergeRegions(summary.writeGlobals, visibleRegs);
 
-    // `readArgs`/`writeArgs` are region-agnostic: they only remember the
-    // argument index, and FormalIn/FormalOut creation later maps that index to
-    // the argument's *base* region.  An access through a field of a formal
-    // (e.g. `arg->field`) therefore used to have no formal-in/out node for the
-    // field region, so a callee load saw an empty memory state and a callee
-    // store was invisible to its caller.  Record the concrete region of every
-    // argument-derived access next to the argument index.
     if (matchedArgument) {
       const auto region = getCanonicalRegionForPointer(ptr);
-      if (::getenv("LOTUS_SVFG_DEBUG")) {
+      if (debugEnabled) {
         auto label = [&](uint32_t id) -> std::string {
           auto it = svfg->getObjectDebugMap().find(id);
           return it == svfg->getObjectDebugMap().end() ? std::string("<none>")
@@ -839,35 +875,36 @@ void SVFGBuilder::buildMemorySSA() {
           region.second.count(unknownId) == 0;
       if (isSpecificRegion) {
         if (isRead)
-          addRegion(summary.readGlobals, region.first, region.second);
+          changed |= addRegion(summary.readGlobals, region.first, region.second);
         if (isWrite)
-          addRegion(summary.writeGlobals, region.first, region.second);
+          changed |= addRegion(summary.writeGlobals, region.first, region.second);
       }
     }
+    return changed;
   };
 
-  auto getCallTargets = [&](const CallBase *call) {
-    std::vector<const Function *> callees;
+  llvm::DenseMap<const Function *, std::vector<const Function *>>
+      directCalleeSingleton;
+  auto getCallTargets = [&](const CallBase *call)
+      -> const std::vector<const Function *> & {
+    static const std::vector<const Function *> kEmptyCallees;
     if (!call)
-      return callees;
-
+      return kEmptyCallees;
     if (const Function *directCallee = call->getCalledFunction()) {
-      if (!directCallee->isDeclaration())
-        callees.push_back(directCallee);
-      return callees;
+      if (directCallee->isDeclaration())
+        return kEmptyCallees;
+      auto it = directCalleeSingleton.find(directCallee);
+      if (it != directCalleeSingleton.end())
+        return it->second;
+      return directCalleeSingleton
+          .try_emplace(directCallee, std::vector<const Function *>{directCallee})
+          .first->second;
     }
-
-    // Match SVF's DDA setup: even when top-level call/return edges are left
-    // unresolved for on-demand refinement, MemorySSA still needs the
-    // pre-analysis indirect-call targets to build ActualIn/ActualOut nodes and
-    // memory summaries. Without those nodes, DDA can never reach the
-    // callsite-ret/function-entry memory nodes that trigger resolveFunPtr().
     if (config.usePointerAnalysis && ptaSolverWrapper &&
         ptaSolverWrapper->solver) {
-      callees = getIndirectCallTargets(call);
-      callees = filterCalleesByICFG(icfg, call, callees);
+      return getFilteredIndirectCallTargets(call);
     }
-    return callees;
+    return kEmptyCallees;
   };
 
   auto collectDirectSummary = [&](const Function &F) {
@@ -915,8 +952,11 @@ void SVFGBuilder::buildMemorySSA() {
           continue;
         const auto *intrinsic = dyn_cast<IntrinsicInst>(call);
         if (!intrinsic) {
-          for (const auto &effect : externalAllocations[call])
-            recordVisibleAccess(&F, effect.destination, summary, false, true);
+          auto extIt = externalAllocations.find(call);
+          if (extIt != externalAllocations.end()) {
+            for (const auto &effect : extIt->second)
+              recordVisibleAccess(&F, effect.destination, summary, false, true);
+          }
           continue;
         }
         switch (intrinsic->getIntrinsicID()) {
@@ -962,91 +1002,150 @@ void SVFGBuilder::buildMemorySSA() {
 
   std::unordered_map<const Function *, FunctionMemorySummary> directSummaries;
   std::unordered_map<const Function *, FunctionMemorySummary> summaries;
+  struct CallEdgeSummary {
+    const CallBase *call = nullptr;
+    bool mayRead = false;
+    bool mayWrite = false;
+    std::vector<const Function *> callees;
+    std::vector<uint64_t> lastSeenEpoch;
+    std::unordered_set<unsigned> processedReadArgs;
+    std::unordered_set<unsigned> processedWriteArgs;
+  };
+  std::unordered_map<const Function *, std::vector<CallEdgeSummary>> callerEdges;
+  std::unordered_map<const Function *, std::vector<const Function *>> callersOf;
+  std::unordered_map<const Function *, uint64_t> summaryEpoch;
+
+  auto isEmptySummary = [](const FunctionMemorySummary &s) {
+    return s.readArgs.empty() && s.writeArgs.empty() && s.readGlobals.empty() &&
+           s.writeGlobals.empty();
+  };
+
   for (const Function &F : *M) {
     if (F.isDeclaration())
       continue;
-    directSummaries[&F] = collectDirectSummary(F);
-    summaries[&F] = directSummaries[&F];
-  }
-
-  bool summaryChanged = true;
-  while (summaryChanged) {
-    summaryChanged = false;
-    for (const Function &F : *M) {
-      if (F.isDeclaration())
-        continue;
-
-      FunctionMemorySummary next = directSummaries[&F];
-      for (const BasicBlock &bb : F) {
-        for (const Instruction &inst : bb) {
-          const auto *call = dyn_cast<CallBase>(&inst);
-          if (!call)
-            continue;
-          if (isa<IntrinsicInst>(call))
-            continue;
-
-          const bool mayRead = callMayReadMemory(call);
-          const bool mayWrite = callMayModifyMemory(call);
-          if (!mayRead && !mayWrite)
-            continue;
-
-          const std::vector<const Function *> callees = getCallTargets(call);
-          if (callees.empty()) {
-            for (unsigned i = 0; i < call->arg_size(); ++i) {
-              const Value *arg = call->getArgOperand(i);
-              if (!arg->getType()->isPointerTy())
-                continue;
-              const Value *argBase = arg->stripPointerCasts();
-              if (const auto *gv = dyn_cast<GlobalVariable>(argBase)) {
-                if (config.pointerOnly &&
-                    !canTypeContainPointer(gv->getValueType()))
-                  continue;
-              }
-              const bool argWrite =
-                  mayWrite && callArgMayModifyMemory(call, i) &&
-                  !(isa<GlobalVariable>(argBase) &&
-                    cast<GlobalVariable>(argBase)->isConstant());
-              recordVisibleAccess(&F, arg, next,
-                                  mayRead && callArgMayReadMemory(call, i),
-                                  argWrite);
-            }
-            continue;
-          }
-
-          for (const Function *callee : callees) {
-            auto calleeIt = summaries.find(callee);
-            if (calleeIt == summaries.end())
+    FunctionMemorySummary sum = collectDirectSummary(F);
+    auto &edges = callerEdges[&F];
+    for (const BasicBlock &bb : F) {
+      for (const Instruction &inst : bb) {
+        const auto *call = dyn_cast<CallBase>(&inst);
+        if (!call || isa<IntrinsicInst>(call))
+          continue;
+        const bool mayRead = callMayReadMemory(call);
+        const bool mayWrite = callMayModifyMemory(call);
+        if (!mayRead && !mayWrite)
+          continue;
+        const std::vector<const Function *> &callees = getCallTargets(call);
+        if (callees.empty()) {
+          for (unsigned i = 0; i < call->arg_size(); ++i) {
+            const Value *arg = call->getArgOperand(i);
+            if (!arg->getType()->isPointerTy())
               continue;
-            const FunctionMemorySummary &calleeSummary = calleeIt->second;
-
-            if (mayRead) {
-              for (unsigned argIdx : calleeSummary.readArgs) {
-                if (argIdx >= call->arg_size() ||
-                    !callArgMayReadMemory(call, argIdx))
-                  continue;
-                recordVisibleAccess(&F, call->getArgOperand(argIdx), next, true,
-                                    false);
-              }
-              mergeScopedRegions(next.readGlobals, calleeSummary.readGlobals, &F);
+            const Value *argBase = arg->stripPointerCasts();
+            if (const auto *gv = dyn_cast<GlobalVariable>(argBase)) {
+              if (config.pointerOnly &&
+                  !canTypeContainPointer(gv->getValueType()))
+                continue;
             }
-
-            if (mayWrite) {
-              for (unsigned argIdx : calleeSummary.writeArgs) {
-                if (argIdx >= call->arg_size() ||
-                    !callArgMayModifyMemory(call, argIdx))
-                  continue;
-                recordVisibleAccess(&F, call->getArgOperand(argIdx), next,
-                                    false, true);
-              }
-              mergeScopedRegions(next.writeGlobals, calleeSummary.writeGlobals, &F);
-            }
+            const bool argWrite =
+                mayWrite && callArgMayModifyMemory(call, i) &&
+                !(isa<GlobalVariable>(argBase) &&
+                  cast<GlobalVariable>(argBase)->isConstant());
+            recordVisibleAccess(&F, arg, sum,
+                                mayRead && callArgMayReadMemory(call, i),
+                                argWrite);
           }
+          continue;
+        }
+        CallEdgeSummary edge;
+        edge.call = call;
+        edge.mayRead = mayRead;
+        edge.mayWrite = mayWrite;
+        edge.callees = callees;
+        edge.lastSeenEpoch.assign(callees.size(), 0);
+        edges.push_back(std::move(edge));
+        for (const Function *callee : callees) {
+          if (callee && !callee->isDeclaration())
+            callersOf[callee].push_back(&F);
         }
       }
+    }
+    summaryEpoch[&F] = isEmptySummary(sum) ? 0 : 1;
+    directSummaries.emplace(&F, sum);
+    summaries.emplace(&F, std::move(sum));
+  }
+  for (auto &[callee, list] : callersOf) {
+    std::sort(list.begin(), list.end());
+    list.erase(std::unique(list.begin(), list.end()), list.end());
+  }
+  std::queue<const Function *> worklist;
+  std::unordered_set<const Function *> inWorklist;
+  for (const Function &F : *M) {
+    if (F.isDeclaration())
+      continue;
+    auto it = callerEdges.find(&F);
+    if (it != callerEdges.end() && !it->second.empty()) {
+      worklist.push(&F);
+      inWorklist.insert(&F);
+    }
+  }
 
-      if (!summariesEqual(next, summaries[&F])) {
-        summaries[&F] = std::move(next);
-        summaryChanged = true;
+  while (!worklist.empty()) {
+    const Function *F = worklist.front();
+    worklist.pop();
+    inWorklist.erase(F);
+
+    FunctionMemorySummary &curSummary = summaries[F];
+    bool changed = false;
+    for (CallEdgeSummary &edge : callerEdges[F]) {
+      for (size_t cIdx = 0; cIdx < edge.callees.size(); ++cIdx) {
+        const Function *callee = edge.callees[cIdx];
+        auto calleeIt = summaries.find(callee);
+        if (calleeIt == summaries.end())
+          continue;
+        const uint64_t curEpoch = summaryEpoch[callee];
+        if (edge.lastSeenEpoch[cIdx] == curEpoch)
+          continue;
+        edge.lastSeenEpoch[cIdx] = curEpoch;
+        const FunctionMemorySummary &calleeSummary = calleeIt->second;
+
+        if (edge.mayRead) {
+          for (unsigned argIdx : calleeSummary.readArgs) {
+            if (argIdx >= edge.call->arg_size() ||
+                !callArgMayReadMemory(edge.call, argIdx))
+              continue;
+            if (edge.processedReadArgs.insert(argIdx).second) {
+              changed |= recordVisibleAccess(
+                  F, edge.call->getArgOperand(argIdx), curSummary, true, false);
+            }
+          }
+          changed |= mergeScopedRegions(curSummary.readGlobals,
+                                        calleeSummary.readGlobals, F);
+        }
+
+        if (edge.mayWrite) {
+          for (unsigned argIdx : calleeSummary.writeArgs) {
+            if (argIdx >= edge.call->arg_size() ||
+                !callArgMayModifyMemory(edge.call, argIdx))
+              continue;
+            if (edge.processedWriteArgs.insert(argIdx).second) {
+              changed |= recordVisibleAccess(
+                  F, edge.call->getArgOperand(argIdx), curSummary, false, true);
+            }
+          }
+          changed |= mergeScopedRegions(curSummary.writeGlobals,
+                                        calleeSummary.writeGlobals, F);
+        }
+      }
+    }
+
+    if (changed) {
+      ++summaryEpoch[F];
+      auto callersIt = callersOf.find(F);
+      if (callersIt != callersOf.end()) {
+        for (const Function *caller : callersIt->second) {
+          if (inWorklist.insert(caller).second)
+            worklist.push(caller);
+        }
       }
     }
   }
@@ -1202,10 +1301,13 @@ void SVFGBuilder::buildMemorySSA() {
           }
         }
 
-        for (const auto &effect : externalAllocations[call]) {
-          const auto region = getCanonicalRegionForPointer(effect.destination);
-          if (region.first != 0)
-            addRegion(writeRegs, region.first, region.second);
+        auto extIt = externalAllocations.find(call);
+        if (extIt != externalAllocations.end()) {
+          for (const auto &effect : extIt->second) {
+            const auto region = getCanonicalRegionForPointer(effect.destination);
+            if (region.first != 0)
+              addRegion(writeRegs, region.first, region.second);
+          }
         }
 
         // Preserve the true read-only set for ModRef queries before adding
@@ -1213,10 +1315,10 @@ void SVFGBuilder::buildMemorySSA() {
         if (svfg) {
           SVFGNodeBS readOnly;
           for (const auto &entry : readRegs)
-            readOnly.insert(entry.second.begin(), entry.second.end());
+            readOnly.unite(entry.second);
           SVFGNodeBS writeOnly;
           for (const auto &entry : writeRegs)
-            writeOnly.insert(entry.second.begin(), entry.second.end());
+            writeOnly.unite(entry.second);
           svfg->setCallReadOnlyObjects(call, readOnly);
           svfg->setCallWriteObjects(call, writeOnly);
         }
@@ -1238,7 +1340,7 @@ void SVFGBuilder::buildMemorySSA() {
   for (const Function &F : *M) {
     if (F.isDeclaration())
       continue;
-    DominatorTree dominance(const_cast<Function &>(F));
+    DominatorTree *lazyDominance = nullptr;
 
     // Canonical MemorySSA surface:
     //   - Load/store statements carry the direct memory use/def metadata.
@@ -1264,8 +1366,10 @@ void SVFGBuilder::buildMemorySSA() {
           const SVFGNodeBS &pts = region.second;
           if (memRegId != 0) {
             loadNode->setMemoryUse(memRegId, 0, pts);
-            if (isa<GetElementPtrInst>(ptr) && !pts.empty())
+            if (isa<GetElementPtrInst>(ptr) && !pts.empty()) {
               svfg->setObjectsForValue(ptr, pts);
+              canonicalRegionCache.erase(ptr);
+            }
           }
         }
 
@@ -1288,8 +1392,10 @@ void SVFGBuilder::buildMemorySSA() {
           const SVFGNodeBS &pts = region.second;
           if (memRegId == 0)
             continue;
-          if (isa<GetElementPtrInst>(ptr) && !pts.empty())
+          if (isa<GetElementPtrInst>(ptr) && !pts.empty()) {
             svfg->setObjectsForValue(ptr, pts);
+            canonicalRegionCache.erase(ptr);
+          }
           const uint32_t version = nextVersion(&F, memRegId);
           storeNode->setMemoryDef(memRegId, version, pts);
           svfg->setMSSADef(memRegId, storeNode, version);
@@ -1303,20 +1409,15 @@ void SVFGBuilder::buildMemorySSA() {
             continue;
 
           // Find ICFG node
-          const ICFGNode *icfgNode = nullptr;
-          for (auto &pair : *icfg) {
-            if (IntraBlockNode *blockNode =
-                    dyn_cast<IntraBlockNode>(pair.second)) {
-              if (blockNode->getBasicBlock() == &bb) {
-                icfgNode = blockNode;
-                break;
-              }
-            }
-          }
+          const ICFGNode *icfgNode = findICFGNodeForBlock(icfg, &bb);
 
           auto &muVec = callToMuNodes[call];
           auto &chiVec = callToChiNodes[call];
+          auto extIt = externalAllocations.find(call);
+          const bool hasExtAllocs =
+              extIt != externalAllocations.end() && !extIt->second.empty();
           if (readRegsIt != callReadRegions.end()) {
+            muVec.reserve(readRegsIt->second.size());
             for (const auto &entry : readRegsIt->second) {
               const uint32_t memRegId = entry.first;
               const SVFGNodeBS pts = getPtsForMemReg(memRegId);
@@ -1329,6 +1430,7 @@ void SVFGBuilder::buildMemorySSA() {
             }
           }
           if (writeRegsIt != callWriteRegions.end()) {
+            chiVec.reserve(writeRegsIt->second.size());
             for (const auto &entry : writeRegsIt->second) {
               const uint32_t memRegId = entry.first;
               const SVFGNodeBS pts = getPtsForMemReg(memRegId);
@@ -1337,8 +1439,10 @@ void SVFGBuilder::buildMemorySSA() {
               auto *actualOut = new ActualOutSVFGNode(
                   actualOutId, findReturnSiteICFGNode(icfg, call), call,
                   memRegId, pts, actualOutVersion);
-              for (const auto &effect : externalAllocations[call])
-                actualOut->addAllocation(effect);
+              if (hasExtAllocs) {
+                for (const auto &effect : extIt->second)
+                  actualOut->addAllocation(effect);
+              }
               svfg->addNode(actualOut);
               svfg->addActualOut(call, actualOut);
               chiVec.push_back(actualOutId);
@@ -1346,7 +1450,7 @@ void SVFGBuilder::buildMemorySSA() {
             }
           }
 
-          if (!externalAllocations[call].empty()) {
+          if (hasExtAllocs) {
             for (uint32_t chiId : chiVec) {
               SVFGNode *output = svfg->getNode(chiId);
               for (uint32_t muId : muVec) {
@@ -1357,7 +1461,7 @@ void SVFGBuilder::buildMemorySSA() {
                   svfg->addEdge(input, output, SVFGEdgeK::IntraIndirect, call,
                                 guard);
               }
-              for (const auto &effect : externalAllocations[call])
+              for (const auto &effect : extIt->second)
                 if (SVFGNode *pointer = svfg->getValueNode(effect.destination))
                   svfg->addEdge(pointer, output, SVFGEdgeK::IntraCopy, call);
             }
@@ -1406,7 +1510,11 @@ void SVFGBuilder::buildMemorySSA() {
                 sourceObjectBases.insert(
                     info && info->baseObjId != 0 ? info->baseObjId : object);
               }
+              if (!lazyDominance)
+                lazyDominance = getDominance(&F);
               for (const auto &[store, storeNodeId] : storeToStoreNode) {
+                if (store->getFunction() != &F)
+                  continue;
                 const bool sameSourceBase =
                     underlyingBase(store->getPointerOperand()) == sourceBase;
                 bool sameSourceObject = false;
@@ -1420,7 +1528,7 @@ void SVFGBuilder::buildMemorySSA() {
                   }
                 }
                 if ((!sameSourceBase && !sameSourceObject) ||
-                    !dominance.dominates(store, intrinsic))
+                    !lazyDominance->dominates(store, intrinsic))
                   continue;
                 SVFGNode *storeNode = svfg->getNode(storeNodeId);
                 auto *st = dyn_cast_or_null<StoreSVFGNode>(storeNode);
@@ -1432,6 +1540,8 @@ void SVFGBuilder::buildMemorySSA() {
                                 svfg->getNode(chiId), SVFGEdgeK::IntraIndirect, call, stGuard);
               }
               for (const auto &[load, loadNodeId] : loadToLoadNode) {
+                if (load->getFunction() != &F)
+                  continue;
                 if (underlyingBase(load->getPointerOperand()) !=
                     destinationBase)
                   continue;
@@ -1631,14 +1741,14 @@ void SVFGBuilder::buildMemoryPHINodes() {
     return SVFGNodeBS{getOrCreateUnknownObjId()};
   };
 
-  auto getDefInfo = [&](SVFGNode *node, uint32_t &memReg, uint32_t &version,
-                        SVFGNodeBS &pts) -> bool {
+  auto getDefInfoRef = [&](SVFGNode *node, uint32_t &memReg, uint32_t &version,
+                           const SVFGNodeBS *&pts) -> bool {
     if (!node)
       return false;
     if (auto *store = dyn_cast<StoreSVFGNode>(node)) {
       memReg = store->getMemoryDefReg();
       version = store->getMemoryDefVersion();
-      pts = store->getMemoryPointsTo();
+      pts = &store->getMemoryPointsTo();
       return memReg != 0;
     }
     if (auto *mem = dyn_cast<MSSASVFGNode>(node)) {
@@ -1648,8 +1758,8 @@ void SVFGBuilder::buildMemoryPHINodes() {
       }
       memReg = mem->getMemReg();
       version = mem->getSSAVersion();
-      pts = mem->getDefSVFVars();
-      return memReg != 0;
+      pts = mem->getPointsTo();
+      return memReg != 0 && pts != nullptr;
     }
     return false;
   };
@@ -1658,134 +1768,87 @@ void SVFGBuilder::buildMemoryPHINodes() {
     if (F.isDeclaration())
       continue;
 
-    std::unordered_map<uint32_t, SVFGNode *> formalInByReg;
-    std::set<uint32_t> memRegsWithDefs;
-    std::unordered_map<const BasicBlock *,
-                       std::unordered_map<uint32_t, SVFGNode *>>
-        localDefs;
+    uint32_t numBBs = 0;
+    llvm::DenseMap<const BasicBlock *, uint32_t> bbToIdx;
+    std::vector<const BasicBlock *> bbList;
+    for (const BasicBlock &bb : F) {
+      bbToIdx.try_emplace(&bb, numBBs++);
+      bbList.push_back(&bb);
+    }
+    if (numBBs == 0)
+      continue;
 
+    std::vector<std::vector<uint32_t>> predsIdx(numBBs), succsIdx(numBBs);
+    std::vector<uint8_t> isRetBB(numBBs, 0);
+    for (uint32_t b = 0; b < numBBs; ++b) {
+      const BasicBlock *bb = bbList[b];
+      if (isa<ReturnInst>(bb->getTerminator()))
+        isRetBB[b] = 1;
+      for (const BasicBlock *pred : predecessors(bb)) {
+        auto it = bbToIdx.find(pred);
+        if (it != bbToIdx.end())
+          predsIdx[b].push_back(it->second);
+      }
+      for (const BasicBlock *succ : successors(bb)) {
+        auto it = bbToIdx.find(succ);
+        if (it != bbToIdx.end())
+          succsIdx[b].push_back(it->second);
+      }
+    }
+
+    llvm::DenseMap<uint32_t, SVFGNode *> formalInByReg;
     for (uint32_t formalInId : funcEntryChi[&F]) {
       if (auto *formalIn =
               dyn_cast<FormalInSVFGNode>(svfg->getNode(formalInId))) {
         formalInByReg[formalIn->getMemReg()] = formalIn;
-        memRegsWithDefs.insert(formalIn->getMemReg());
       }
     }
 
-    for (const BasicBlock &bb : F) {
-      auto &blockDefs = localDefs[&bb];
-      for (const Instruction &inst : bb) {
-        if (const auto *store = dyn_cast<StoreInst>(&inst)) {
-          if (config.pointerOnly &&
-              !store->getValueOperand()->getType()->isPointerTy())
-            continue;
-          auto storeIt = storeToStoreNode.find(store);
-          if (storeIt == storeToStoreNode.end())
-            continue;
-          auto *storeNode =
-              dyn_cast<StoreSVFGNode>(svfg->getNode(storeIt->second));
-          if (!storeNode || storeNode->getMemoryDefReg() == 0)
-            continue;
-          blockDefs[storeNode->getMemoryDefReg()] = storeNode;
-          memRegsWithDefs.insert(storeNode->getMemoryDefReg());
-        }
+    llvm::DenseMap<uint32_t, uint32_t> regToIdx;
+    std::vector<uint32_t> idxToReg;
+    std::vector<llvm::BitVector> liveIn;
+    std::vector<llvm::BitVector> kills;
+    std::vector<std::vector<uint32_t>> reg2BBIdx;
+    std::vector<uint32_t> varKillStamp;
+    std::vector<llvm::DenseMap<uint32_t, SVFGNode *>> localDefsByIdx(numBBs);
+    llvm::BitVector usedRegBits;
 
-        if (const auto *call = dyn_cast<CallBase>(&inst)) {
-          auto chiIt = callToChiNodes.find(call);
-          if (chiIt != callToChiNodes.end()) {
-            for (uint32_t chiId : chiIt->second) {
-              if (auto *actualOut =
-                      dyn_cast<ActualOutSVFGNode>(svfg->getNode(chiId))) {
-                blockDefs[actualOut->getMemReg()] = actualOut;
-                memRegsWithDefs.insert(actualOut->getMemReg());
-              }
-            }
-          }
-        }
-      }
-    }
-
-    using ReachingDefSet = std::set<SVFGNode *>;
-    using BlockReachingDefs =
-        std::unordered_map<const BasicBlock *,
-                           std::unordered_map<uint32_t, ReachingDefSet>>;
-    auto computeExitDefs = [&](BlockReachingDefs &out) {
-      out.clear();
-      std::queue<const BasicBlock *> worklist;
-      std::set<const BasicBlock *> inQueue;
-      worklist.push(&F.getEntryBlock());
-      inQueue.insert(&F.getEntryBlock());
-
-      while (!worklist.empty()) {
-        const BasicBlock *bb = worklist.front();
-        worklist.pop();
-        inQueue.erase(bb);
-
-        std::unordered_map<uint32_t, ReachingDefSet> current;
-        if (bb == &F.getEntryBlock()) {
-          for (const auto &[memReg, formalIn] : formalInByReg)
-            current[memReg].insert(formalIn);
-        } else {
-          for (const BasicBlock *pred : predecessors(bb)) {
-            auto predIt = out.find(pred);
-            if (predIt == out.end())
-              continue;
-            for (const auto &pair : predIt->second) {
-              const uint32_t memReg = pair.first;
-              auto phiIt = bbToMemPhi[bb].find(memReg);
-              if (phiIt != bbToMemPhi[bb].end()) {
-                current[memReg] = {svfg->getNode(phiIt->second)};
-                continue;
-              }
-              current[memReg].insert(pair.second.begin(), pair.second.end());
-            }
-          }
-        }
-
-        auto phiMapIt = bbToMemPhi.find(bb);
-        if (phiMapIt != bbToMemPhi.end()) {
-          for (const auto &phiPair : phiMapIt->second)
-            current[phiPair.first] = {svfg->getNode(phiPair.second)};
-        }
-
-        auto localIt = localDefs.find(bb);
-        if (localIt != localDefs.end()) {
-          for (const auto &pair : localIt->second)
-            current[pair.first] = {pair.second};
-        }
-
-        const bool changed = (out.find(bb) == out.end()) || out[bb] != current;
-        if (!changed)
-          continue;
-
-        out[bb] = std::move(current);
-        for (const BasicBlock *succ : successors(bb)) {
-          if (inQueue.insert(succ).second)
-            worklist.push(succ);
-        }
-      }
+    auto getRegIdx = [&](uint32_t reg) -> uint32_t {
+      auto it = regToIdx.find(reg);
+      if (it != regToIdx.end())
+        return it->second;
+      const uint32_t rIdx = static_cast<uint32_t>(idxToReg.size());
+      regToIdx.try_emplace(reg, rIdx);
+      idxToReg.push_back(reg);
+      liveIn.emplace_back(numBBs);
+      kills.emplace_back(numBBs);
+      reg2BBIdx.emplace_back();
+      varKillStamp.push_back(0);
+      usedRegBits.resize(rIdx + 1);
+      return rIdx;
     };
 
-    // Compute usedRegs (upwards-exposed uses) and reg2BBMap (definition blocks)
-    // for Pruned SSA / Cytron's Iterated Dominance Frontier (IDF) PHI placement.
-    std::unordered_set<uint32_t> usedRegs;
-    std::unordered_map<uint32_t, std::vector<const BasicBlock *>> reg2BBMap;
-    std::unordered_map<uint32_t, std::unordered_set<const BasicBlock *>> liveIn;
-    std::unordered_map<const BasicBlock *, std::unordered_set<uint32_t>> kills;
-
-    for (const BasicBlock &bb : F) {
-      std::unordered_set<uint32_t> varKills;
+    for (uint32_t b = 0; b < numBBs; ++b) {
+      const BasicBlock &bb = *bbList[b];
+      const uint32_t curStamp = b + 1;
+      auto &blockDefs = localDefsByIdx[b];
       auto recordUse = [&](uint32_t reg) {
-        if (reg != 0 && varKills.count(reg) == 0) {
-          usedRegs.insert(reg);
-          liveIn[reg].insert(&bb);
+        if (reg == 0)
+          return;
+        const uint32_t rIdx = getRegIdx(reg);
+        if (varKillStamp[rIdx] != curStamp) {
+          usedRegBits.set(rIdx);
+          liveIn[rIdx].set(b);
         }
       };
       auto recordDef = [&](uint32_t reg) {
-        if (reg != 0) {
-          varKills.insert(reg);
-          kills[&bb].insert(reg);
-          reg2BBMap[reg].push_back(&bb);
+        if (reg == 0)
+          return;
+        const uint32_t rIdx = getRegIdx(reg);
+        varKillStamp[rIdx] = curStamp;
+        if (!kills[rIdx].test(b)) {
+          kills[rIdx].set(b);
+          reg2BBIdx[rIdx].push_back(b);
         }
       };
 
@@ -1793,7 +1856,6 @@ void SVFGBuilder::buildMemoryPHINodes() {
         if (const auto *load = dyn_cast<LoadInst>(&inst)) {
           if (config.pointerOnly && !load->getType()->isPointerTy())
             continue;
-          // Scalar loads do not necessarily have a top-level SVFG node.
           if (!config.pointerOnly && !load->getType()->isPointerTy()) {
             const Value *ptr = load->getPointerOperand();
             const SVFGNodeBS objects = getObjectIdsForValue(ptr);
@@ -1819,9 +1881,11 @@ void SVFGBuilder::buildMemoryPHINodes() {
           if (it != storeToStoreNode.end()) {
             if (auto *storeNode =
                     dyn_cast<StoreSVFGNode>(svfg->getNode(it->second))) {
-              if (storeNode->getMemoryDefReg() != 0) {
-                recordUse(storeNode->getMemoryDefReg());
-                recordDef(storeNode->getMemoryDefReg());
+              const uint32_t defReg = storeNode->getMemoryDefReg();
+              if (defReg != 0) {
+                blockDefs[defReg] = storeNode;
+                recordUse(defReg);
+                recordDef(defReg);
               }
             }
           }
@@ -1834,8 +1898,11 @@ void SVFGBuilder::buildMemoryPHINodes() {
           }
           for (SVFGNode *actualOut : svfg->getActualOuts(call)) {
             if (auto *ao = dyn_cast<ActualOutSVFGNode>(actualOut)) {
-              recordUse(ao->getMemReg());
-              recordDef(ao->getMemReg());
+              const uint32_t defReg = ao->getMemReg();
+              if (defReg != 0)
+                blockDefs[defReg] = ao;
+              recordUse(defReg);
+              recordDef(defReg);
             }
           }
           continue;
@@ -1844,58 +1911,89 @@ void SVFGBuilder::buildMemoryPHINodes() {
     }
 
     // Return mus are real uses even when there is no local load.
-    for (const BasicBlock &bb : F) {
-      if (!isa<ReturnInst>(bb.getTerminator()))
-        continue;
-      for (SVFGNode *node : svfg->getFormalOuts(&F)) {
-        const auto *out = dyn_cast<FormalOutSVFGNode>(node);
-        if (out && !kills[&bb].count(out->getMemReg())) {
-          usedRegs.insert(out->getMemReg());
-          liveIn[out->getMemReg()].insert(&bb);
+    const auto &formalOuts = svfg->getFormalOuts(&F);
+    if (!formalOuts.empty()) {
+      for (uint32_t b = 0; b < numBBs; ++b) {
+        if (!isRetBB[b])
+          continue;
+        for (SVFGNode *node : formalOuts) {
+          const auto *out = dyn_cast<FormalOutSVFGNode>(node);
+          if (!out || out->getMemReg() == 0)
+            continue;
+          const uint32_t rIdx = getRegIdx(out->getMemReg());
+          if (!kills[rIdx].test(b)) {
+            usedRegBits.set(rIdx);
+            liveIn[rIdx].set(b);
+          }
         }
       }
     }
+
     // Propagate upward-exposed uses backwards, stopping at definitions.
-    // Chi operands above remain uses: a may-store is not a strong kill.
-    for (uint32_t reg : usedRegs) {
-      auto &live = liveIn[reg];
-      std::vector<const BasicBlock *> work(live.begin(), live.end());
+    std::vector<uint32_t> work;
+    for (int rIdx : usedRegBits.set_bits()) {
+      work.clear();
+      llvm::BitVector &live = liveIn[rIdx];
+      const llvm::BitVector &kill = kills[rIdx];
+      for (int b : live.set_bits())
+        work.push_back(static_cast<uint32_t>(b));
       while (!work.empty()) {
-        const BasicBlock *bb = work.back();
+        const uint32_t b = work.back();
         work.pop_back();
-        for (const BasicBlock *pred : predecessors(bb)) {
-          if (!kills[pred].count(reg) && live.insert(pred).second)
+        for (uint32_t pred : predsIdx[b]) {
+          if (!kill.test(pred) && !live.test(pred)) {
+            live.set(pred);
             work.push_back(pred);
+          }
         }
       }
     }
+
+    bool anyCandidateDefs = false;
+    for (int rIdx : usedRegBits.set_bits()) {
+      if (!reg2BBIdx[rIdx].empty()) {
+        anyCandidateDefs = true;
+        break;
+      }
+    }
+    if (!anyCandidateDefs)
+      continue;
 
     DominatorTree dominance(const_cast<Function &>(F));
     DominanceFrontier DF;
     DF.analyze(dominance);
 
-    std::unordered_map<const BasicBlock *, std::unordered_set<uint32_t>>
-        bb2MRSetMap;
+    std::vector<uint32_t> phiStamp(numBBs, 0);
+    std::vector<uint32_t> phiRegIndices;
+    std::vector<std::pair<uint32_t, IntraMSSAPhiSVFGNode *>> placedPhis;
 
-    for (uint32_t mr : usedRegs) {
-      auto defIt = reg2BBMap.find(mr);
-      if (defIt == reg2BBMap.end())
+    for (int rIdxInt : usedRegBits.set_bits()) {
+      const uint32_t rIdx = static_cast<uint32_t>(rIdxInt);
+      if (reg2BBIdx[rIdx].empty())
         continue;
+      const uint32_t mr = idxToReg[rIdx];
+      const llvm::BitVector &live = liveIn[rIdx];
+      const uint32_t curStamp = rIdx + 1;
+      bool placedForReg = false;
 
-      std::vector<const BasicBlock *> bbs = defIt->second;
+      std::vector<uint32_t> bbs = reg2BBIdx[rIdx];
       while (!bbs.empty()) {
-        const BasicBlock *bb = bbs.back();
+        const uint32_t b = bbs.back();
         bbs.pop_back();
 
-        auto dfIt = DF.find(const_cast<BasicBlock *>(bb));
+        auto dfIt = DF.find(const_cast<BasicBlock *>(bbList[b]));
         if (dfIt == DF.end())
           continue;
 
         for (const BasicBlock *pbb : dfIt->second) {
-          if (!liveIn[mr].count(pbb) ||
-              std::distance(pred_begin(pbb), pred_end(pbb)) < 2)
+          auto pIdxIt = bbToIdx.find(pbb);
+          if (pIdxIt == bbToIdx.end())
             continue;
-          if (bb2MRSetMap[pbb].insert(mr).second) {
+          const uint32_t pIdx = pIdxIt->second;
+          if (!live.test(pIdx) || predsIdx[pIdx].size() < 2)
+            continue;
+          if (phiStamp[pIdx] != curStamp) {
+            phiStamp[pIdx] = curStamp;
             const uint32_t phiNodeId = createMemoryPHI(mr, pbb);
             auto *phiNode =
                 dyn_cast<IntraMSSAPhiSVFGNode>(svfg->getNode(phiNodeId));
@@ -1905,50 +2003,142 @@ void SVFGBuilder::buildMemoryPHINodes() {
                 *phiPts = getPtsForMemReg(mr);
               }
             }
-            bbs.push_back(pbb);
+            if (phiNode)
+              placedPhis.emplace_back(pIdx, phiNode);
+            placedForReg = true;
+            bbs.push_back(pIdx);
           }
         }
       }
+      if (placedForReg)
+        phiRegIndices.push_back(rIdx);
     }
 
-    // Phi placement changes the definitions which leave earlier joins. Wire
-    // operands only after placement reaches a fixed point; using the first
-    // round's flattened store sets can lose an initializer/bypass path at a
-    // later join (and can leave a loop phi pointing at the wrong definition).
-    BlockReachingDefs exitDefs;
-    computeExitDefs(exitDefs);
-    for (const BasicBlock &bb : F) {
-      const auto phiIt = bbToMemPhi.find(&bb);
-      if (phiIt == bbToMemPhi.end())
-        continue;
-      for (const auto &[memReg, phiId] : phiIt->second) {
-        auto *phi = dyn_cast<IntraMSSAPhiSVFGNode>(svfg->getNode(phiId));
-        if (!phi)
-          continue;
-        uint32_t position = 0;
-        for (const BasicBlock *pred : predecessors(&bb)) {
-          ReachingDefSet incoming = exitDefs[pred][memReg];
-          if (incoming.empty()) {
-            const auto entryIt = formalInByReg.find(memReg);
-            if (entryIt != formalInByReg.end())
-              incoming.insert(entryIt->second);
+    if (phiRegIndices.empty())
+      continue;
+
+    // Build reverse-postorder basic block ordering once per function.
+    std::vector<uint32_t> rpoBlocks;
+    rpoBlocks.reserve(numBBs);
+    llvm::ReversePostOrderTraversal<const Function *> RPOT(&F);
+    for (const BasicBlock *bb : RPOT) {
+      auto it = bbToIdx.find(bb);
+      if (it != bbToIdx.end())
+        rpoBlocks.push_back(it->second);
+    }
+    const uint32_t entryIdx = bbToIdx[&F.getEntryBlock()];
+
+    using NodeVec = llvm::SmallVector<SVFGNode *, 2>;
+    std::vector<NodeVec> outDefs(numBBs);
+    std::vector<SVFGNode *> fixedExitDef(numBBs, nullptr);
+    llvm::BitVector inQueue(numBBs);
+    std::deque<uint32_t> q;
+
+    const uint32_t unknownId = getOrCreateUnknownObjId();
+    for (uint32_t rIdx : phiRegIndices) {
+      const uint32_t memReg = idxToReg[rIdx];
+      SVFGNode *entryDef = formalInByReg.lookup(memReg);
+
+      std::fill(fixedExitDef.begin(), fixedExitDef.end(), nullptr);
+      for (uint32_t b = 0; b < numBBs; ++b) {
+        outDefs[b].clear();
+        auto locIt = localDefsByIdx[b].find(memReg);
+        if (locIt != localDefsByIdx[b].end() && locIt->second)
+          fixedExitDef[b] = locIt->second;
+      }
+
+      std::vector<std::pair<uint32_t, IntraMSSAPhiSVFGNode *>> regPhis;
+      for (const auto &phiPair : placedPhis) {
+        if (phiPair.second->getMemReg() == memReg) {
+          regPhis.push_back(phiPair);
+          if (!fixedExitDef[phiPair.first])
+            fixedExitDef[phiPair.first] = phiPair.second;
+        }
+      }
+
+      // Per-memReg reaching-defs fixed point over RPO blocks.
+      inQueue.reset();
+      q.clear();
+      for (uint32_t b : rpoBlocks) {
+        q.push_back(b);
+        inQueue.set(b);
+      }
+      NodeVec current;
+      while (!q.empty()) {
+        const uint32_t b = q.front();
+        q.pop_front();
+        inQueue.reset(b);
+
+        current.clear();
+        if (SVFGNode *fixed = fixedExitDef[b]) {
+          current.push_back(fixed);
+        } else if (b == entryIdx) {
+          if (entryDef)
+            current.push_back(entryDef);
+        } else {
+          for (uint32_t pred : predsIdx[b]) {
+            for (SVFGNode *def : outDefs[pred]) {
+              if (std::find(current.begin(), current.end(), def) ==
+                  current.end())
+                current.push_back(def);
+            }
           }
-          for (SVFGNode *definition : incoming) {
-            uint32_t defReg = 0, version = 0;
-            SVFGNodeBS objects;
-            if (!getDefInfo(definition, defReg, version, objects))
-              continue;
-            SVFGNodeBS guard = intersectPointsToSets(
-                objects, phi->getDefSVFVars(), getOrCreateUnknownObjId());
-            if (guard.empty())
-              guard = phi->getDefSVFVars();
-            if (guard.empty())
-              guard = objects;
-            if (guard.empty())
-              guard.insert(getOrCreateUnknownObjId());
-            svfg->addEdge(definition, phi, SVFGEdgeK::IntraIndirect, nullptr,
-                          guard);
-            phi->setOpVer(position, defReg, version);
+          std::sort(current.begin(), current.end());
+        }
+
+        if (current != outDefs[b]) {
+          outDefs[b] = current;
+          for (uint32_t succ : succsIdx[b]) {
+            if (!inQueue.test(succ)) {
+              inQueue.set(succ);
+              q.push_back(succ);
+            }
+          }
+        }
+      }
+
+      for (const auto &[phiBBIdx, phi] : regPhis) {
+        uint32_t position = 0;
+        for (uint32_t predIdx : predsIdx[phiBBIdx]) {
+          const NodeVec &predOut = outDefs[predIdx];
+          if (predOut.empty()) {
+            if (entryDef) {
+              uint32_t defReg = 0, version = 0;
+              const SVFGNodeBS *objects = nullptr;
+              if (getDefInfoRef(entryDef, defReg, version, objects)) {
+                const SVFGNodeBS &phiVars = phi->getDefSVFVars();
+                SVFGNodeBS guard =
+                    intersectPointsToSets(*objects, phiVars, unknownId);
+                if (guard.empty())
+                  guard = phiVars;
+                if (guard.empty())
+                  guard = *objects;
+                if (guard.empty())
+                  guard.insertBit(unknownId);
+                svfg->addEdge(entryDef, phi, SVFGEdgeK::IntraIndirect, nullptr,
+                              guard);
+                phi->setOpVer(position, defReg, version);
+              }
+            }
+          } else {
+            for (SVFGNode *definition : predOut) {
+              uint32_t defReg = 0, version = 0;
+              const SVFGNodeBS *objects = nullptr;
+              if (!getDefInfoRef(definition, defReg, version, objects))
+                continue;
+              const SVFGNodeBS &phiVars = phi->getDefSVFVars();
+              SVFGNodeBS guard =
+                  intersectPointsToSets(*objects, phiVars, unknownId);
+              if (guard.empty())
+                guard = phiVars;
+              if (guard.empty())
+                guard = *objects;
+              if (guard.empty())
+                guard.insertBit(unknownId);
+              svfg->addEdge(definition, phi, SVFGEdgeK::IntraIndirect, nullptr,
+                            guard);
+              phi->setOpVer(position, defReg, version);
+            }
           }
           ++position;
         }
@@ -2004,14 +2194,14 @@ void SVFGBuilder::connectMemorySSAEdges() {
     return (it != storeToStoreNode.end()) ? svfg->getNode(it->second) : nullptr;
   };
 
-  auto getDefInfo = [&](SVFGNode *node, uint32_t &memReg, uint32_t &version,
-                        SVFGNodeBS &pts) -> bool {
+  auto getDefInfoRef = [&](SVFGNode *node, uint32_t &memReg, uint32_t &version,
+                           const SVFGNodeBS *&pts) -> bool {
     if (!node)
       return false;
     if (auto *store = dyn_cast<StoreSVFGNode>(node)) {
       memReg = store->getMemoryDefReg();
       version = store->getMemoryDefVersion();
-      pts = store->getMemoryPointsTo();
+      pts = &store->getMemoryPointsTo();
       return memReg != 0;
     }
     if (auto *mem = dyn_cast<MSSASVFGNode>(node)) {
@@ -2020,92 +2210,118 @@ void SVFGBuilder::connectMemorySSAEdges() {
         return false;
       memReg = mem->getMemReg();
       version = mem->getSSAVersion();
-      pts = mem->getDefSVFVars();
-      return memReg != 0;
+      pts = mem->getPointsTo();
+      return memReg != 0 && pts != nullptr;
     }
     return false;
   };
 
+  const uint32_t unknownId = getOrCreateUnknownObjId();
   auto buildGuard = [&](const SVFGNodeBS &lhs, const SVFGNodeBS &rhs) {
-    SVFGNodeBS pts = intersectPointsToSets(lhs, rhs, getOrCreateUnknownObjId());
+    SVFGNodeBS pts = intersectPointsToSets(lhs, rhs, unknownId);
     if (!pts.empty())
       return pts;
     if (!rhs.empty())
       return rhs;
     if (!lhs.empty())
       return lhs;
-    return SVFGNodeBS{getOrCreateUnknownObjId()};
+    return SVFGNodeBS{unknownId};
   };
 
-  std::unordered_map<const Function *, std::unordered_map<uint32_t, SVFGNode *>>
-      funcEntryChiMap;
-
-  // First pass: collect function-entry defs.
   for (const Function &F : *M) {
     if (F.isDeclaration())
       continue;
 
+    uint32_t numBBs = 0;
+    llvm::DenseMap<const BasicBlock *, uint32_t> bbToIdx;
+    std::vector<const BasicBlock *> bbList;
+    for (const BasicBlock &bb : F) {
+      bbToIdx.try_emplace(&bb, numBBs++);
+      bbList.push_back(&bb);
+    }
+    if (numBBs == 0)
+      continue;
+
+    llvm::DenseMap<uint32_t, SVFGNode *> entryChiMap;
     for (uint32_t formalInId : funcEntryChi[&F]) {
       SVFGNode *formalInNode = svfg->getNode(formalInId);
-      if (auto *formalIn = dyn_cast<FormalInSVFGNode>(formalInNode)) {
-        uint32_t memReg = formalIn->getMemReg();
-        funcEntryChiMap[&F][memReg] = formalInNode;
+      if (auto *formalIn = dyn_cast<FormalInSVFGNode>(formalInNode))
+        entryChiMap[formalIn->getMemReg()] = formalInNode;
+    }
+
+    std::vector<std::vector<uint32_t>> predsIdx(numBBs), succsIdx(numBBs);
+    std::vector<uint32_t> returnBlockIndices;
+    std::vector<const llvm::DenseMap<uint32_t, SVFGNode *> *> bbPhiMaps(
+        numBBs, nullptr);
+    std::deque<llvm::DenseMap<uint32_t, SVFGNode *>> ownedPhiMaps;
+    // Map global bbToMemPhi once per block without inserting empty maps.
+    for (uint32_t b = 0; b < numBBs; ++b) {
+      const BasicBlock *bb = bbList[b];
+      if (isa<ReturnInst>(bb->getTerminator()))
+        returnBlockIndices.push_back(b);
+      for (const BasicBlock *pred : predecessors(bb)) {
+        auto it = bbToIdx.find(pred);
+        if (it != bbToIdx.end())
+          predsIdx[b].push_back(it->second);
+      }
+      for (const BasicBlock *succ : successors(bb)) {
+        auto it = bbToIdx.find(succ);
+        if (it != bbToIdx.end())
+          succsIdx[b].push_back(it->second);
+      }
+      auto phiIt = bbToMemPhi.find(bb);
+      if (phiIt != bbToMemPhi.end() && !phiIt->second.empty()) {
+        ownedPhiMaps.emplace_back();
+        auto &m = ownedPhiMaps.back();
+        for (const auto &kv : phiIt->second)
+          m.try_emplace(kv.first, svfg->getNode(kv.second));
+        bbPhiMaps[b] = &m;
       }
     }
-  }
 
-  // Track last def per memory region per function for exit summary building.
-  std::unordered_map<
-      const Function *,
-      std::unordered_map<const BasicBlock *,
-                         std::unordered_map<uint32_t, SVFGNode *>>>
-      lastDefAtBlockMap;
+    std::vector<llvm::DenseMap<uint32_t, SVFGNode *>> lastDefAtBlock(numBBs);
+    const uint32_t entryIdx = bbToIdx[&F.getEntryBlock()];
+    for (auto &pair : entryChiMap)
+      lastDefAtBlock[entryIdx][pair.first] = pair.second;
 
-  for (const Function &F : *M) {
-    if (F.isDeclaration())
-      continue;
-
-    // Track last def per memory region as we traverse blocks
-    std::unordered_map<const BasicBlock *,
-                       std::unordered_map<uint32_t, SVFGNode *>>
-        &lastDefAtBlock = lastDefAtBlockMap[&F];
-
-    // Initialize entry block with EntryChi nodes
-    for (auto &pair : funcEntryChiMap[&F]) {
-      lastDefAtBlock[&F.getEntryBlock()][pair.first] = pair.second;
+    std::deque<uint32_t> worklist;
+    llvm::BitVector inQueue(numBBs);
+    llvm::ReversePostOrderTraversal<const Function *> RPOT(&F);
+    for (const BasicBlock *bb : RPOT) {
+      auto it = bbToIdx.find(bb);
+      if (it != bbToIdx.end()) {
+        worklist.push_back(it->second);
+        inQueue.set(it->second);
+      }
     }
 
-    std::queue<const BasicBlock *> worklist;
-    std::set<const BasicBlock *> inQueue;
-    worklist.push(&F.getEntryBlock());
-    inQueue.insert(&F.getEntryBlock());
+    llvm::DenseMap<uint32_t, SVFGNode *> lastDef;
+    llvm::SmallVector<std::pair<uint32_t, SVFGNode *>, 8> callIns;
+    llvm::SmallVector<std::pair<uint32_t, SVFGNode *>, 8> callOuts;
 
     while (!worklist.empty()) {
-      const BasicBlock *bb = worklist.front();
-      worklist.pop();
-      inQueue.erase(bb);
+      const uint32_t b = worklist.front();
+      worklist.pop_front();
+      inQueue.reset(b);
 
-      std::unordered_map<uint32_t, SVFGNode *> lastDef;
-      if (bb == &F.getEntryBlock()) {
-        for (auto &pair : funcEntryChiMap[&F]) {
+      const BasicBlock *bb = bbList[b];
+      const auto *phiMap = bbPhiMaps[b];
+      lastDef.clear();
+      if (b == entryIdx) {
+        for (auto &pair : entryChiMap)
           lastDef[pair.first] = pair.second;
-        }
       } else {
-        for (const BasicBlock *pred : predecessors(bb)) {
-          auto predDefsIt = lastDefAtBlock.find(pred);
-          if (predDefsIt == lastDefAtBlock.end())
-            continue;
-          for (auto &pair : predDefsIt->second) {
-            uint32_t memReg = pair.first;
+        for (uint32_t pred : predsIdx[b]) {
+          for (const auto &pair : lastDefAtBlock[pred]) {
+            const uint32_t memReg = pair.first;
             SVFGNode *def = pair.second;
-            auto phiIt = bbToMemPhi[bb].find(memReg);
-            if (phiIt != bbToMemPhi[bb].end()) {
-              lastDef[memReg] = svfg->getNode(phiIt->second);
-              continue;
+            if (phiMap) {
+              auto phiIt = phiMap->find(memReg);
+              if (phiIt != phiMap->end()) {
+                lastDef[memReg] = phiIt->second;
+                continue;
+              }
             }
-            // Pruned, dead regions may have multiple reaching definitions
-            // without a phi. Use a stable meet; choosing the first available
-            // predecessor can oscillate forever around a dead loop.
             auto existing = lastDef.find(memReg);
             if (existing == lastDef.end() ||
                 def->getId() < existing->second->getId())
@@ -2127,32 +2343,30 @@ void SVFGBuilder::connectMemorySSAEdges() {
           auto defIt = lastDef.find(memReg);
           if (defIt != lastDef.end() && defIt->second) {
             reachingDef = defIt->second;
-          } else {
-            auto phiIt = bbToMemPhi[bb].find(memReg);
-            if (phiIt != bbToMemPhi[bb].end()) {
-              reachingDef = svfg->getNode(phiIt->second);
-            } else {
-              auto entryIt = funcEntryChiMap[&F].find(memReg);
-              if (entryIt != funcEntryChiMap[&F].end())
-                reachingDef = entryIt->second;
-            }
+          } else if (phiMap) {
+            auto phiIt = phiMap->find(memReg);
+            if (phiIt != phiMap->end())
+              reachingDef = phiIt->second;
+          }
+          if (!reachingDef) {
+            auto entryIt = entryChiMap.find(memReg);
+            if (entryIt != entryChiMap.end())
+              reachingDef = entryIt->second;
           }
 
           if (!reachingDef)
             continue;
           uint32_t defReg = 0;
           uint32_t defVersion = 0;
-          SVFGNodeBS defPts;
-          if (!getDefInfo(reachingDef, defReg, defVersion, defPts))
+          const SVFGNodeBS *defPts = nullptr;
+          if (!getDefInfoRef(reachingDef, defReg, defVersion, defPts))
             continue;
           loadNode->setMemoryUse(memReg, defVersion,
                                  loadNode->getMemoryPointsTo());
           svfg->addEdge(reachingDef, loadNode, SVFGEdgeK::IntraIndirect,
                         nullptr,
-                        buildGuard(defPts, loadNode->getMemoryPointsTo()));
-        }
-
-        if (const StoreInst *store = dyn_cast<StoreInst>(&inst)) {
+                        buildGuard(*defPts, loadNode->getMemoryPointsTo()));
+        } else if (const StoreInst *store = dyn_cast<StoreInst>(&inst)) {
           if (config.pointerOnly &&
               !store->getValueOperand()->getType()->isPointerTy())
             continue;
@@ -2165,141 +2379,122 @@ void SVFGBuilder::connectMemorySSAEdges() {
               prevIt->second != storeNode) {
             uint32_t prevReg = 0;
             uint32_t prevVersion = 0;
-            SVFGNodeBS prevPts;
-            if (getDefInfo(prevIt->second, prevReg, prevVersion, prevPts)) {
+            const SVFGNodeBS *prevPts = nullptr;
+            if (getDefInfoRef(prevIt->second, prevReg, prevVersion, prevPts)) {
               svfg->addEdge(
                   prevIt->second, storeNode, SVFGEdgeK::IntraIndirect, nullptr,
-                  buildGuard(prevPts, storeNode->getMemoryPointsTo()));
+                  buildGuard(*prevPts, storeNode->getMemoryPointsTo()));
             }
           }
           lastDef[memReg] = storeNode;
-        }
-
-        if (const auto *call = dyn_cast<CallBase>(&inst)) {
+        } else if (const auto *call = dyn_cast<CallBase>(&inst)) {
           auto muIt = callToMuNodes.find(call);
           auto chiIt = callToChiNodes.find(call);
-          if (muIt != callToMuNodes.end() || chiIt != callToChiNodes.end()) {
-            std::unordered_map<uint32_t, SVFGNode *> actualInByReg;
-            std::unordered_map<uint32_t, SVFGNode *> actualOutByReg;
+          if (muIt == callToMuNodes.end() && chiIt == callToChiNodes.end())
+            continue;
 
-            if (muIt != callToMuNodes.end()) {
-              for (uint32_t muId : muIt->second) {
-                SVFGNode *muNode = svfg->getNode(muId);
-                if (auto *actualIn = dyn_cast<ActualInSVFGNode>(muNode)) {
-                  actualInByReg[actualIn->getMemReg()] = muNode;
-                }
-              }
+          callIns.clear();
+          callOuts.clear();
+          if (muIt != callToMuNodes.end()) {
+            for (uint32_t muId : muIt->second) {
+              SVFGNode *muNode = svfg->getNode(muId);
+              if (auto *actualIn = dyn_cast<ActualInSVFGNode>(muNode))
+                callIns.emplace_back(actualIn->getMemReg(), muNode);
             }
-            if (chiIt != callToChiNodes.end()) {
-              for (uint32_t chiId : chiIt->second) {
-                SVFGNode *chiNode = svfg->getNode(chiId);
-                if (auto *actualOut = dyn_cast<ActualOutSVFGNode>(chiNode)) {
-                  actualOutByReg[actualOut->getMemReg()] = chiNode;
-                }
-              }
+            std::sort(callIns.begin(), callIns.end(),
+                      [](const auto &a, const auto &b) {
+                        return a.first < b.first;
+                      });
+          }
+          if (chiIt != callToChiNodes.end()) {
+            for (uint32_t chiId : chiIt->second) {
+              SVFGNode *chiNode = svfg->getNode(chiId);
+              if (auto *actualOut = dyn_cast<ActualOutSVFGNode>(chiNode))
+                callOuts.emplace_back(actualOut->getMemReg(), chiNode);
+            }
+            std::sort(callOuts.begin(), callOuts.end(),
+                      [](const auto &a, const auto &b) {
+                        return a.first < b.first;
+                      });
+          }
+
+          size_t i = 0, j = 0;
+          while (i < callIns.size() || j < callOuts.size()) {
+            uint32_t memReg = 0;
+            SVFGNode *actualInNode = nullptr;
+            SVFGNode *actualOutNode = nullptr;
+            if (j == callOuts.size() ||
+                (i < callIns.size() && callIns[i].first < callOuts[j].first)) {
+              memReg = callIns[i].first;
+              actualInNode = callIns[i].second;
+              ++i;
+            } else if (i == callIns.size() ||
+                       callOuts[j].first < callIns[i].first) {
+              memReg = callOuts[j].first;
+              actualOutNode = callOuts[j].second;
+              ++j;
+            } else {
+              memReg = callIns[i].first;
+              actualInNode = callIns[i].second;
+              actualOutNode = callOuts[j].second;
+              ++i;
+              ++j;
             }
 
-            std::set<uint32_t> touchedRegs;
-            for (const auto &pair : actualInByReg)
-              touchedRegs.insert(pair.first);
-            for (const auto &pair : actualOutByReg)
-              touchedRegs.insert(pair.first);
-
-            for (uint32_t memReg : touchedRegs) {
-              SVFGNode *actualInNode = nullptr;
-              SVFGNode *actualOutNode = nullptr;
-              auto muNodeIt = actualInByReg.find(memReg);
-              if (muNodeIt != actualInByReg.end())
-                actualInNode = muNodeIt->second;
-              auto chiNodeIt = actualOutByReg.find(memReg);
-              if (chiNodeIt != actualOutByReg.end())
-                actualOutNode = chiNodeIt->second;
-
+            if (actualInNode) {
               auto defIt = lastDef.find(memReg);
               SVFGNode *reachingDef =
                   (defIt != lastDef.end()) ? defIt->second : nullptr;
-
-              if (actualInNode && reachingDef) {
-                if (auto *actualIn = dyn_cast<ActualInSVFGNode>(actualInNode)) {
-                  uint32_t defReg = 0;
-                  uint32_t defVersion = 0;
-                  SVFGNodeBS defPts;
-                  if (getDefInfo(reachingDef, defReg, defVersion, defPts)) {
-                    actualIn->setSSAVersion(defVersion);
-                    svfg->addEdge(
-                        reachingDef, actualInNode, SVFGEdgeK::IntraIndirect,
-                        nullptr, buildGuard(defPts, actualIn->getDefSVFVars()));
-                  }
+              if (reachingDef) {
+                auto *actualIn = static_cast<ActualInSVFGNode *>(actualInNode);
+                uint32_t defReg = 0;
+                uint32_t defVersion = 0;
+                const SVFGNodeBS *defPts = nullptr;
+                if (getDefInfoRef(reachingDef, defReg, defVersion, defPts)) {
+                  actualIn->setSSAVersion(defVersion);
+                  svfg->addEdge(
+                      reachingDef, actualInNode, SVFGEdgeK::IntraIndirect,
+                      nullptr, buildGuard(*defPts, actualIn->getDefSVFVars()));
                 }
               }
-
-              if (actualOutNode)
-                lastDef[memReg] = actualOutNode;
             }
+            if (actualOutNode)
+              lastDef[memReg] = actualOutNode;
           }
         }
       }
 
-      auto &prevOut = lastDefAtBlock[bb];
-      const bool changed = prevOut != lastDef;
+      auto &prevOut = lastDefAtBlock[b];
+      const bool changed = (prevOut.size() != lastDef.size()) || prevOut != lastDef;
       if (changed) {
         prevOut = lastDef;
-      }
-
-      if (changed) {
-        for (const BasicBlock *succ : successors(bb)) {
-          if (inQueue.insert(succ).second) {
-            worklist.push(succ);
-          }
-        }
-      } else if (bb == &F.getEntryBlock()) {
-        for (const BasicBlock *succ : successors(bb)) {
-          if (inQueue.insert(succ).second) {
-            worklist.push(succ);
+        for (uint32_t succ : succsIdx[b]) {
+          if (!inQueue.test(succ)) {
+            inQueue.set(succ);
+            worklist.push_back(succ);
           }
         }
       }
-    }
-  }
-
-  for (const Function &F : *M) {
-    if (F.isDeclaration())
-      continue;
-
-    auto funcDefsIt = lastDefAtBlockMap.find(&F);
-    if (funcDefsIt == lastDefAtBlockMap.end())
-      continue;
-    const auto &lastDefAtBlock = funcDefsIt->second;
-
-    std::vector<const BasicBlock *> returnBlocks;
-    for (const BasicBlock &bb : F) {
-      if (isa<ReturnInst>(bb.getTerminator()))
-        returnBlocks.push_back(&bb);
     }
 
     for (auto *formalOut : svfg->getFormalOuts(&F)) {
       if (auto *formalOutMem = dyn_cast<FormalOutSVFGNode>(formalOut)) {
-        uint32_t memReg = formalOutMem->getMemReg();
-        std::set<SVFGNode *> exitDefs;
-
-        if (!returnBlocks.empty()) {
-          for (const BasicBlock *retBB : returnBlocks) {
-            auto defsIt = lastDefAtBlock.find(retBB);
-            if (defsIt != lastDefAtBlock.end()) {
-              auto memDefIt = defsIt->second.find(memReg);
-              if (memDefIt != defsIt->second.end() && memDefIt->second)
-                exitDefs.insert(memDefIt->second);
-            }
+        const uint32_t memReg = formalOutMem->getMemReg();
+        llvm::SmallVector<SVFGNode *, 4> exitDefs;
+        for (uint32_t retIdx : returnBlockIndices) {
+          auto memDefIt = lastDefAtBlock[retIdx].find(memReg);
+          if (memDefIt != lastDefAtBlock[retIdx].end() && memDefIt->second) {
+            if (std::find(exitDefs.begin(), exitDefs.end(),
+                          memDefIt->second) == exitDefs.end())
+              exitDefs.push_back(memDefIt->second);
           }
         }
+        std::sort(exitDefs.begin(), exitDefs.end());
 
         if (exitDefs.empty()) {
-          auto entryIt = funcEntryChiMap.find(&F);
-          if (entryIt != funcEntryChiMap.end()) {
-            auto memEntryIt = entryIt->second.find(memReg);
-            if (memEntryIt != entryIt->second.end())
-              exitDefs.insert(memEntryIt->second);
-          }
+          auto memEntryIt = entryChiMap.find(memReg);
+          if (memEntryIt != entryChiMap.end())
+            exitDefs.push_back(memEntryIt->second);
         }
 
         if (exitDefs.empty())
@@ -2307,7 +2502,7 @@ void SVFGBuilder::connectMemorySSAEdges() {
 
         SVFGNode *formalOutDef = nullptr;
         if (exitDefs.size() == 1) {
-          formalOutDef = *exitDefs.begin();
+          formalOutDef = exitDefs.front();
         } else {
           const uint32_t exitPhiId = nextNode();
           const uint32_t exitPhiVersion = nextVersion(&F, memReg);
@@ -2320,155 +2515,124 @@ void SVFGBuilder::connectMemorySSAEdges() {
           for (SVFGNode *exitDef : exitDefs) {
             uint32_t defReg = 0;
             uint32_t defVersion = 0;
-            SVFGNodeBS defPts;
-            if (!getDefInfo(exitDef, defReg, defVersion, defPts))
+            const SVFGNodeBS *defPts = nullptr;
+            if (!getDefInfoRef(exitDef, defReg, defVersion, defPts))
               continue;
             exitPhi->setOpVer(predIdx++, defReg, defVersion);
             svfg->addEdge(exitDef, exitPhi, SVFGEdgeK::IntraIndirect, nullptr,
-                          buildGuard(defPts, exitPhi->getDefSVFVars()));
+                          buildGuard(*defPts, exitPhi->getDefSVFVars()));
           }
           formalOutDef = exitPhi;
         }
 
         uint32_t defReg = 0;
         uint32_t defVersion = 0;
-        SVFGNodeBS defPts;
-        if (!getDefInfo(formalOutDef, defReg, defVersion, defPts))
+        const SVFGNodeBS *defPts = nullptr;
+        if (!getDefInfoRef(formalOutDef, defReg, defVersion, defPts))
           continue;
         formalOutMem->setSSAVersion(defVersion);
         svfg->addEdge(formalOutDef, formalOutMem, SVFGEdgeK::IntraIndirect,
                       nullptr,
-                      buildGuard(defPts, formalOutMem->getDefSVFVars()));
+                      buildGuard(*defPts, formalOutMem->getDefSVFVars()));
       }
     }
   }
 }
 
 void SVFGBuilder::buildInterproceduralEdges() {
-  buildCallEdges();
-  buildReturnEdges();
-}
-
-void SVFGBuilder::buildCallEdges() {
-  for (auto &pair : *icfg) {
-    auto *blockNode = dyn_cast<IntraBlockNode>(pair.second);
-    if (!blockNode || !blockNode->getBasicBlock())
-      continue;
-
-    for (const Instruction &inst : *blockNode->getBasicBlock()) {
-      const auto *call = dyn_cast<CallBase>(&inst);
-      if (!call)
+  struct CalleeFormalIndex {
+    llvm::DenseMap<unsigned, std::vector<FormalParmSVFGNode *>> parmByIdx;
+    std::vector<VarArgSVFGNode *> varArgs;
+    std::vector<FormalInSVFGNode *> allFormalIns;
+    llvm::DenseMap<uint32_t, std::vector<uint32_t>> formalInByReg;
+    llvm::DenseMap<uint32_t, std::vector<uint32_t>> formalInByObj;
+    std::vector<uint32_t> formalInWildcards;
+    std::vector<FormalOutSVFGNode *> allFormalOuts;
+    llvm::DenseMap<uint32_t, std::vector<uint32_t>> formalOutByReg;
+    llvm::DenseMap<uint32_t, std::vector<uint32_t>> formalOutByObj;
+    std::vector<uint32_t> formalOutWildcards;
+    SVFGNodeBS formalOutModified;
+    bool formalOutHasUnknown = false;
+    std::vector<FormalRetSVFGNode *> formalRets;
+  };
+  llvm::DenseMap<const Function *, CalleeFormalIndex> calleeIndexCache;
+  auto getCalleeIndex = [&](const Function *callee) -> const CalleeFormalIndex & {
+    auto it = calleeIndexCache.find(callee);
+    if (it != calleeIndexCache.end())
+      return it->second;
+    CalleeFormalIndex idx;
+    for (SVFGNode *formal : svfg->getFormalParms(callee)) {
+      if (auto *fp = dyn_cast<FormalParmSVFGNode>(formal))
+        idx.parmByIdx[fp->getParamIndex()].push_back(fp);
+      else if (auto *va = dyn_cast<VarArgSVFGNode>(formal))
+        idx.varArgs.push_back(va);
+    }
+    for (SVFGNode *formal : svfg->getFormalIns(callee)) {
+      auto *fi = dyn_cast<FormalInSVFGNode>(formal);
+      if (!fi)
         continue;
-
-      std::vector<const Function *> callees;
-      const Function *directCallee = call->getCalledFunction();
-      if (directCallee) {
-        if (!directCallee->isDeclaration())
-          callees.push_back(directCallee);
-      } else if (config.usePointerAnalysis && ptaSolverWrapper &&
-                 ptaSolverWrapper->solver && config.resolveIndirectCalls) {
-        callees = getIndirectCallTargets(call);
-        callees = filterCalleesByICFG(icfg, call, callees);
+      const uint32_t pos = static_cast<uint32_t>(idx.allFormalIns.size());
+      idx.allFormalIns.push_back(fi);
+      if (fi->getMemReg() != 0)
+        idx.formalInByReg[fi->getMemReg()].push_back(pos);
+      const SVFGNodeBS *ptsPtr = fi->getPointsTo();
+      static const SVFGNodeBS kEmptyPts;
+      const SVFGNodeBS &pts = ptsPtr ? *ptsPtr : kEmptyPts;
+      if ((pts.empty() && !config.usePointerAnalysis) ||
+          (unknownObjId != 0 && pts.count(unknownObjId) != 0)) {
+        idx.formalInWildcards.push_back(pos);
+      } else {
+        for (uint32_t obj : pts)
+          idx.formalInByObj[obj].push_back(pos);
       }
-
-      for (const Function *callee : callees)
-        ensureICFGInterEdges(icfg, call, callee);
-
-      for (SVFGNode *actualNode : svfg->getActualParms(call)) {
-        auto *actualParm = dyn_cast<ActualParmSVFGNode>(actualNode);
-        if (!actualParm)
-          continue;
-        for (const Function *callee : callees) {
-          svfg->markConnectedCallee(call, callee);
-          recordRefinedCallEdge(call, callee);
-
-          const unsigned actualIdx = actualParm->getParamIndex();
-          const bool isVarArgExtra =
-              callee->isVarArg() && actualIdx >= callee->arg_size();
-
-          if (isVarArgExtra) {
-            // Connect extra arguments (beyond declared params) to
-            // VarArgSVFGNode
-            for (SVFGNode *formal : svfg->getFormalParms(callee)) {
-              auto *varArgNode = dyn_cast<VarArgSVFGNode>(formal);
-              if (!varArgNode)
-                continue;
-              const bool isDirectEdge =
-                  (directCallee && directCallee == callee &&
-                   !directCallee->isDeclaration());
-              if (SVFGEdge *e = svfg->addEdge(actualParm, varArgNode,
-                                              isDirectEdge ? SVFGEdgeK::CallDir
-                                                           : SVFGEdgeK::CallInd,
-                                              call)) {
-                if (!isDirectEdge)
-                  vfEdgesAtIndCallSite.insert(e);
-              }
-            }
-          } else {
-            // Normal parameter matching
-            for (SVFGNode *formal : svfg->getFormalParms(callee)) {
-              auto *formalParm = dyn_cast<FormalParmSVFGNode>(formal);
-              if (!formalParm)
-                continue;
-              if (formalParm->getParamIndex() != actualIdx)
-                continue;
-              // Use only CallDir/CallInd – ParamCall is a duplicate and is
-              // removed to avoid confusing DDA clients that pattern-match on
-              // edge kind.  (SVF uses a single CallDirVF/CallIndVF per pair.)
-              const bool isDirectEdge =
-                  (directCallee && directCallee == callee &&
-                   !directCallee->isDeclaration());
-              if (SVFGEdge *e = svfg->addEdge(actualParm, formalParm,
-                                              isDirectEdge ? SVFGEdgeK::CallDir
-                                                           : SVFGEdgeK::CallInd,
-                                              call)) {
-                // Track pre-computed indirect edges for spurious-edge
-                // filtering.
-                if (!isDirectEdge)
-                  vfEdgesAtIndCallSite.insert(e);
-              }
-            }
-          }
-        }
+    }
+    for (SVFGNode *formal : svfg->getFormalOuts(callee)) {
+      auto *fo = dyn_cast<FormalOutSVFGNode>(formal);
+      if (!fo)
+        continue;
+      const uint32_t pos = static_cast<uint32_t>(idx.allFormalOuts.size());
+      idx.allFormalOuts.push_back(fo);
+      if (fo->getMemReg() != 0)
+        idx.formalOutByReg[fo->getMemReg()].push_back(pos);
+      const SVFGNodeBS *ptsPtr = fo->getPointsTo();
+      static const SVFGNodeBS kEmptyPts;
+      const SVFGNodeBS &pts = ptsPtr ? *ptsPtr : kEmptyPts;
+      if ((pts.empty() && !config.usePointerAnalysis) ||
+          (unknownObjId != 0 && pts.count(unknownObjId) != 0)) {
+        idx.formalOutWildcards.push_back(pos);
+      } else {
+        for (uint32_t obj : pts)
+          idx.formalOutByObj[obj].push_back(pos);
       }
-
-      for (SVFGNode *actualNode : svfg->getActualIns(call)) {
-        auto *actualIn = dyn_cast<ActualInSVFGNode>(actualNode);
-        if (!actualIn)
-          continue;
-        for (const Function *callee : callees) {
-          svfg->markConnectedCallee(call, callee);
-          recordRefinedCallEdge(call, callee);
-          for (SVFGNode *formal : svfg->getFormalIns(callee)) {
-            auto *formalIn = dyn_cast<FormalInSVFGNode>(formal);
-            if (!formalIn)
-              continue;
-            if (!mayAliasMemoryNodes(actualIn, formalIn))
-              continue;
-            SVFGNodeBS edgePts =
-                intersectPointsToSets(actualIn->getDefSVFVars(),
-                                      formalIn->getDefSVFVars(), unknownObjId);
-            if (edgePts.empty() && actualIn->getMemReg() != 0 &&
-                actualIn->getMemReg() == formalIn->getMemReg()) {
-              edgePts = actualIn->getDefSVFVars().empty()
-                            ? formalIn->getDefSVFVars()
-                            : actualIn->getDefSVFVars();
-            }
-            if (edgePts.empty())
-              continue;
-            if (SVFGEdge *e = svfg->addEdge(
-                    actualIn, formalIn, SVFGEdgeK::CallAIn, call, edgePts)) {
-              if (!directCallee)
-                vfEdgesAtIndCallSite.insert(e);
-            }
-          }
+      if (!pts.empty()) {
+        idx.formalOutModified.unite(pts);
+        if (svfg->isUnknownObject(*pts.begin()) ||
+            (unknownObjId != 0 && pts.count(unknownObjId) != 0))
+          idx.formalOutHasUnknown = true;
+      }
+    }
+    if (!idx.formalOutHasUnknown) {
+      for (uint32_t object : idx.formalOutModified) {
+        if (svfg->isUnknownObject(object)) {
+          idx.formalOutHasUnknown = true;
+          break;
         }
       }
     }
-  }
-}
+    for (SVFGNode *formal : svfg->getFormalRets(callee)) {
+      if (auto *fr = dyn_cast<FormalRetSVFGNode>(formal))
+        idx.formalRets.push_back(fr);
+    }
+    return calleeIndexCache.try_emplace(callee, std::move(idx)).first->second;
+  };
 
-void SVFGBuilder::buildReturnEdges() {
+  std::vector<uint32_t> candStamp;
+  uint32_t stampEpoch = 0;
+  std::vector<uint32_t> candidates;
+  ICFG *mutableICFG = const_cast<ICFG *>(icfg);
+  llvm::DenseMap<const Function *, std::vector<const Function *>>
+      directCalleeVecs;
+
   for (auto &pair : *icfg) {
     auto *blockNode = dyn_cast<IntraBlockNode>(pair.second);
     if (!blockNode || !blockNode->getBasicBlock())
@@ -2479,86 +2643,251 @@ void SVFGBuilder::buildReturnEdges() {
       if (!call)
         continue;
 
-      std::vector<const Function *> callees;
+      static const std::vector<const Function *> kEmptyCallees;
       const Function *directCallee = call->getCalledFunction();
+      const std::vector<const Function *> *calleesPtr = &kEmptyCallees;
       if (directCallee) {
-        if (!directCallee->isDeclaration())
-          callees.push_back(directCallee);
+        if (!directCallee->isDeclaration()) {
+          auto it = directCalleeVecs.find(directCallee);
+          if (it == directCalleeVecs.end())
+            it = directCalleeVecs
+                     .try_emplace(directCallee,
+                                  std::vector<const Function *>{directCallee})
+                     .first;
+          calleesPtr = &it->second;
+        }
       } else if (config.usePointerAnalysis && ptaSolverWrapper &&
                  ptaSolverWrapper->solver && config.resolveIndirectCalls) {
-        callees = getIndirectCallTargets(call);
-        callees = filterCalleesByICFG(icfg, call, callees);
+        calleesPtr = &getFilteredIndirectCallTargets(call);
       }
 
+      const std::vector<const Function *> &callees = *calleesPtr;
+      if (callees.empty())
+        continue;
+
+      ICFGNode *returnSiteNode =
+          mutableICFG ? mutableICFG->getRetICFGNode(call) : nullptr;
       for (const Function *callee : callees)
-        ensureICFGInterEdges(icfg, call, callee);
+        ensureICFGInterEdges(mutableICFG, blockNode, returnSiteNode, call,
+                             callee);
 
-      for (SVFGNode *actualNode : svfg->getActualRets(call)) {
-        auto *actualRet = dyn_cast<ActualRetSVFGNode>(actualNode);
-        if (!actualRet)
-          continue;
+      const auto &actualParms = svfg->getActualParms(call);
+      const auto &actualIns = svfg->getActualIns(call);
+      const auto &actualRets = svfg->getActualRets(call);
+      const auto &actualOuts = svfg->getActualOuts(call);
+      const bool hasAnyCallNodes = !actualParms.empty() || !actualIns.empty() ||
+                                   !actualRets.empty() || !actualOuts.empty();
+      if (hasAnyCallNodes) {
         for (const Function *callee : callees) {
           svfg->markConnectedCallee(call, callee);
           recordRefinedCallEdge(call, callee);
-          for (SVFGNode *formal : svfg->getFormalRets(callee)) {
-            auto *formalRet = dyn_cast<FormalRetSVFGNode>(formal);
-            if (!formalRet)
-              continue;
-            // Use only RetDir/RetInd – ParamRet is a duplicate (same fix as
-            // for ParamCall above).
-            const bool isDirectEdge = (directCallee && directCallee == callee &&
-                                       !directCallee->isDeclaration());
-            if (SVFGEdge *e = svfg->addEdge(formalRet, actualRet,
-                                            isDirectEdge ? SVFGEdgeK::RetDir
-                                                         : SVFGEdgeK::RetInd,
-                                            call)) {
-              if (!isDirectEdge)
-                vfEdgesAtIndCallSite.insert(e);
-            }
-          }
         }
       }
 
-      for (SVFGNode *actualNode : svfg->getActualOuts(call)) {
-        auto *actualOut = dyn_cast<ActualOutSVFGNode>(actualNode);
-        if (!actualOut)
-          continue;
-        for (const Function *callee : callees) {
-          svfg->markConnectedCallee(call, callee);
-          recordRefinedCallEdge(call, callee);
-          for (SVFGNode *formal : svfg->getFormalOuts(callee)) {
-            auto *formalOut = dyn_cast<FormalOutSVFGNode>(formal);
-            if (!formalOut)
-              continue;
-            if (!mayAliasMemoryNodes(formalOut, actualOut))
-              continue;
-            SVFGNodeBS edgePts =
-                intersectPointsToSets(formalOut->getDefSVFVars(),
-                                      actualOut->getDefSVFVars(), unknownObjId);
-            if (edgePts.empty() && formalOut->getMemReg() != 0 &&
-                formalOut->getMemReg() == actualOut->getMemReg()) {
-              edgePts = formalOut->getDefSVFVars().empty()
-                            ? actualOut->getDefSVFVars()
-                            : formalOut->getDefSVFVars();
-            }
-            if (edgePts.empty())
-              continue;
-            if (SVFGEdge *e = svfg->addEdge(
-                    formalOut, actualOut, SVFGEdgeK::RetAOut, call, edgePts)) {
-              if (!directCallee)
-                vfEdgesAtIndCallSite.insert(e);
-            }
-          }
-        }
-      }
       for (const Function *callee : callees) {
-        std::vector<SVFGEdge *> edges;
-        connectUnmodifiedCallMemory(svfg.get(), call, callee, edges);
+        const CalleeFormalIndex &idx = getCalleeIndex(callee);
+        const bool isDirectEdge = (directCallee && directCallee == callee &&
+                                   !directCallee->isDeclaration());
+
+        if (!actualParms.empty()) {
+          const SVFGEdgeK parmKind =
+              isDirectEdge ? SVFGEdgeK::CallDir : SVFGEdgeK::CallInd;
+          for (SVFGNode *actualNode : actualParms) {
+            auto *actualParm = dyn_cast<ActualParmSVFGNode>(actualNode);
+            if (!actualParm)
+              continue;
+            const unsigned actualIdx = actualParm->getParamIndex();
+            const bool isVarArgExtra =
+                callee->isVarArg() && actualIdx >= callee->arg_size();
+            if (isVarArgExtra) {
+              for (VarArgSVFGNode *varArgNode : idx.varArgs) {
+                if (SVFGEdge *e =
+                        svfg->addEdge(actualParm, varArgNode, parmKind, call)) {
+                  if (!isDirectEdge)
+                    vfEdgesAtIndCallSite.insert(e);
+                }
+              }
+            } else {
+              auto fIt = idx.parmByIdx.find(actualIdx);
+              if (fIt != idx.parmByIdx.end()) {
+                for (FormalParmSVFGNode *formalParm : fIt->second) {
+                  if (SVFGEdge *e = svfg->addEdge(actualParm, formalParm,
+                                                  parmKind, call)) {
+                    if (!isDirectEdge)
+                      vfEdgesAtIndCallSite.insert(e);
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (!actualIns.empty() && !idx.allFormalIns.empty()) {
+          if (candStamp.size() < idx.allFormalIns.size())
+            candStamp.resize(idx.allFormalIns.size(), 0);
+          for (SVFGNode *actualNode : actualIns) {
+            auto *actualIn = dyn_cast<ActualInSVFGNode>(actualNode);
+            if (!actualIn)
+              continue;
+            static const SVFGNodeBS kEmptyPts;
+            const SVFGNodeBS *aPtsPtr = actualIn->getPointsTo();
+            const SVFGNodeBS &aPts = aPtsPtr ? *aPtsPtr : kEmptyPts;
+            const bool scanAll =
+                (aPts.empty() && !config.usePointerAnalysis) ||
+                (unknownObjId != 0 && aPts.count(unknownObjId) != 0);
+            auto emitCallAIn = [&](FormalInSVFGNode *formalIn) {
+              const SVFGNodeBS *fPtsPtr = formalIn->getPointsTo();
+              const SVFGNodeBS &fPts = fPtsPtr ? *fPtsPtr : kEmptyPts;
+              SVFGNodeBS edgePts =
+                  intersectPointsToSets(aPts, fPts, unknownObjId);
+              if (edgePts.empty() && actualIn->getMemReg() != 0 &&
+                  actualIn->getMemReg() == formalIn->getMemReg()) {
+                edgePts = aPts.empty() ? fPts : aPts;
+              }
+              if (edgePts.empty())
+                return;
+              if (SVFGEdge *e = svfg->addEdge(
+                      actualIn, formalIn, SVFGEdgeK::CallAIn, call, edgePts)) {
+                if (!directCallee)
+                  vfEdgesAtIndCallSite.insert(e);
+              }
+            };
+            if (scanAll) {
+              for (FormalInSVFGNode *formalIn : idx.allFormalIns) {
+                if (mayAliasMemoryNodes(actualIn, formalIn))
+                  emitCallAIn(formalIn);
+              }
+            } else {
+              ++stampEpoch;
+              if (stampEpoch == 0) {
+                std::fill(candStamp.begin(), candStamp.end(), 0);
+                stampEpoch = 1;
+              }
+              candidates.clear();
+              auto pushCand = [&](uint32_t pos) {
+                if (candStamp[pos] != stampEpoch) {
+                  candStamp[pos] = stampEpoch;
+                  candidates.push_back(pos);
+                }
+              };
+              if (actualIn->getMemReg() != 0) {
+                auto rIt = idx.formalInByReg.find(actualIn->getMemReg());
+                if (rIt != idx.formalInByReg.end())
+                  for (uint32_t pos : rIt->second)
+                    pushCand(pos);
+              }
+              for (uint32_t pos : idx.formalInWildcards)
+                pushCand(pos);
+              for (uint32_t obj : aPts) {
+                auto oIt = idx.formalInByObj.find(obj);
+                if (oIt != idx.formalInByObj.end())
+                  for (uint32_t pos : oIt->second)
+                    pushCand(pos);
+              }
+              for (uint32_t pos : candidates)
+                emitCallAIn(idx.allFormalIns[pos]);
+            }
+          }
+        }
+
+        if (!actualRets.empty() && !idx.formalRets.empty()) {
+          const SVFGEdgeK retKind =
+              isDirectEdge ? SVFGEdgeK::RetDir : SVFGEdgeK::RetInd;
+          for (SVFGNode *actualNode : actualRets) {
+            auto *actualRet = dyn_cast<ActualRetSVFGNode>(actualNode);
+            if (!actualRet)
+              continue;
+            for (FormalRetSVFGNode *formalRet : idx.formalRets) {
+              if (SVFGEdge *e =
+                      svfg->addEdge(formalRet, actualRet, retKind, call)) {
+                if (!isDirectEdge)
+                  vfEdgesAtIndCallSite.insert(e);
+              }
+            }
+          }
+        }
+
+        if (!actualOuts.empty() && !idx.allFormalOuts.empty()) {
+          if (candStamp.size() < idx.allFormalOuts.size())
+            candStamp.resize(idx.allFormalOuts.size(), 0);
+          for (SVFGNode *actualNode : actualOuts) {
+            auto *actualOut = dyn_cast<ActualOutSVFGNode>(actualNode);
+            if (!actualOut)
+              continue;
+            static const SVFGNodeBS kEmptyPts;
+            const SVFGNodeBS *aPtsPtr = actualOut->getPointsTo();
+            const SVFGNodeBS &aPts = aPtsPtr ? *aPtsPtr : kEmptyPts;
+            const bool scanAll =
+                (aPts.empty() && !config.usePointerAnalysis) ||
+                (unknownObjId != 0 && aPts.count(unknownObjId) != 0);
+            auto emitRetAOut = [&](FormalOutSVFGNode *formalOut) {
+              const SVFGNodeBS *fPtsPtr = formalOut->getPointsTo();
+              const SVFGNodeBS &fPts = fPtsPtr ? *fPtsPtr : kEmptyPts;
+              SVFGNodeBS edgePts =
+                  intersectPointsToSets(fPts, aPts, unknownObjId);
+              if (edgePts.empty() && formalOut->getMemReg() != 0 &&
+                  formalOut->getMemReg() == actualOut->getMemReg()) {
+                edgePts = fPts.empty() ? aPts : fPts;
+              }
+              if (edgePts.empty())
+                return;
+              if (SVFGEdge *e = svfg->addEdge(
+                      formalOut, actualOut, SVFGEdgeK::RetAOut, call, edgePts)) {
+                if (!directCallee)
+                  vfEdgesAtIndCallSite.insert(e);
+              }
+            };
+            if (scanAll) {
+              for (FormalOutSVFGNode *formalOut : idx.allFormalOuts) {
+                if (mayAliasMemoryNodes(formalOut, actualOut))
+                  emitRetAOut(formalOut);
+              }
+            } else {
+              ++stampEpoch;
+              if (stampEpoch == 0) {
+                std::fill(candStamp.begin(), candStamp.end(), 0);
+                stampEpoch = 1;
+              }
+              candidates.clear();
+              auto pushCand = [&](uint32_t pos) {
+                if (candStamp[pos] != stampEpoch) {
+                  candStamp[pos] = stampEpoch;
+                  candidates.push_back(pos);
+                }
+              };
+              if (actualOut->getMemReg() != 0) {
+                auto rIt = idx.formalOutByReg.find(actualOut->getMemReg());
+                if (rIt != idx.formalOutByReg.end())
+                  for (uint32_t pos : rIt->second)
+                    pushCand(pos);
+              }
+              for (uint32_t pos : idx.formalOutWildcards)
+                pushCand(pos);
+              for (uint32_t obj : aPts) {
+                auto oIt = idx.formalOutByObj.find(obj);
+                if (oIt != idx.formalOutByObj.end())
+                  for (uint32_t pos : oIt->second)
+                    pushCand(pos);
+              }
+              for (uint32_t pos : candidates)
+                emitRetAOut(idx.allFormalOuts[pos]);
+            }
+          }
+        }
+
+        if (!directCallee && !actualOuts.empty() && !actualIns.empty() &&
+            !idx.formalOutHasUnknown) {
+          connectUnmodifiedCallMemoryImpl(svfg.get(), call, actualIns,
+                                          actualOuts, idx.formalOutModified,
+                                          unknownObjId, nullptr);
+        }
       }
     }
   }
-  // End of buildReturnEdges
 }
+
+void SVFGBuilder::buildCallEdges() {}
+void SVFGBuilder::buildReturnEdges() {}
 
 void SVFGBuilder::connectUnmodifiedCallMemory(SVFG *graph, const CallBase *call,
                                               const Function *callee,
@@ -2570,40 +2899,21 @@ void SVFGBuilder::connectUnmodifiedCallMemory(SVFG *graph, const CallBase *call,
   if (call->getCalledFunction())
     return;
 
+  const auto &actualOuts = graph->getActualOuts(call);
+  const auto &actualIns = graph->getActualIns(call);
+  if (actualOuts.empty() || actualIns.empty())
+    return;
+
   SVFGNodeBS modified;
   for (const SVFGNode *formal : graph->getFormalOuts(callee)) {
-    const SVFGNodeBS objects = formal->getDefSVFVars();
-    modified.insert(objects.begin(), objects.end());
+    if (const SVFGNodeBS *pts = formal->getPointsTo())
+      modified.unite(*pts);
   }
   for (uint32_t object : modified)
     if (graph->isUnknownObject(object))
       return;
-  for (SVFGNode *actualOutNode : graph->getActualOuts(call)) {
-    auto *actualOut = dyn_cast<ActualOutSVFGNode>(actualOutNode);
-    if (!actualOut)
-      continue;
-    SVFGNodeBS preserved;
-    for (uint32_t object : actualOut->getDefSVFVars())
-      if (modified.count(object) == 0)
-        preserved.insert(object);
-    if (preserved.empty())
-      continue;
-    for (SVFGNode *actualInNode : graph->getActualIns(call)) {
-      auto *actualIn = dyn_cast<ActualInSVFGNode>(actualInNode);
-      if (!actualIn)
-        continue;
-      if (actualIn->getMemReg() != 0 &&
-          actualIn->getMemReg() != actualOut->getMemReg())
-        continue;
-      SVFGNodeBS guard = intersectPointsToSets(
-          preserved, actualIn->getDefSVFVars(), unknownObjId);
-      if (guard.empty())
-        continue;
-      if (SVFGEdge *edge = graph->addEdge(
-              actualIn, actualOut, SVFGEdgeK::IntraIndirect, call, guard))
-        edges.push_back(edge);
-    }
-  }
+  connectUnmodifiedCallMemoryImpl(graph, call, actualIns, actualOuts, modified,
+                                  unknownObjId, &edges);
 }
 
 bool SVFGBuilder::connectCallSiteToCalleeOnTheFly(

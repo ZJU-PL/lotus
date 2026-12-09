@@ -58,6 +58,9 @@
 #include "IR/SVFG/SVFG.h"
 #include "Utils/ADT/HierarchicalClusterer.h"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+
 #include <limits>
 #include <memory>
 #include <optional>
@@ -68,6 +71,8 @@
 
 namespace lotus {
 namespace analysis {
+
+struct NormalizedGepOffset;
 
 /// @brief SVFGBuilder configuration
 struct SVFGBuilderConfig {
@@ -241,18 +246,18 @@ private:
   uint32_t nextValueId = kValueIdBase;
 
   /// @brief Value to SVFG node mapping
-  std::unordered_map<const llvm::Value *, uint32_t> valueToNode;
+  llvm::DenseMap<const llvm::Value *, uint32_t> valueToNode;
   /// Recursion guard while normalizing auxiliary targets of pointer merges.
   std::unordered_set<const llvm::Value *> objectQueryStack;
   std::unordered_map<const llvm::Value *, SVFGNodeBS> objectQueryResults;
   /// @brief LLVM value to canonical top-level value-symbol ID.
-  std::unordered_map<const llvm::Value *, uint32_t> valueToValueId;
+  llvm::DenseMap<const llvm::Value *, uint32_t> valueToValueId;
   /// @brief Synthetic value-symbol IDs for formal returns and varargs.
   std::unordered_map<const llvm::Function *, uint32_t> formalRetValueIds;
   std::unordered_map<const llvm::Function *, uint32_t> varArgValueIds;
 
   /// @brief PTA object to SVFG node mapping (for points-to set conversion)
-  std::unordered_map<const void *, uint32_t> ptaObjectToObjId;
+  llvm::DenseMap<const void *, uint32_t> ptaObjectToObjId;
   /// @brief Reverse mapping for PTA object lookup by objId.
   std::unordered_map<uint32_t, const void *> objIdToPTAObject;
   /// @brief Field-insensitive object ID per base object.
@@ -291,10 +296,10 @@ private:
   std::unordered_map<const llvm::GlobalVariable *, uint32_t> globalToMemReg;
 
   /// @brief Load instruction to top-level Load SVFG node mapping
-  std::unordered_map<const llvm::LoadInst *, uint32_t> loadToLoadNode;
+  llvm::DenseMap<const llvm::LoadInst *, uint32_t> loadToLoadNode;
 
   /// @brief Store instruction to top-level Store SVFG node mapping
-  std::unordered_map<const llvm::StoreInst *, uint32_t> storeToStoreNode;
+  llvm::DenseMap<const llvm::StoreInst *, uint32_t> storeToStoreNode;
 
   /// @brief Memory region version mapping
   std::unordered_map<MemRegVer, uint32_t, MemRegVerHash> memRegVerToNode;
@@ -348,6 +353,20 @@ private:
   /// Used by optimization/update passes to avoid retaining stale speculative
   /// inter-procedural edges when points-to information changes.
   std::unordered_set<SVFGEdge *> vfEdgesAtIndCallSite;
+  llvm::DenseMap<const llvm::CallBase *, std::vector<const llvm::Function *>>
+      indirectCallTargetsCache;
+  llvm::DenseMap<const llvm::CallBase *, std::vector<const llvm::Function *>>
+      filteredIndirectCallTargetsCache;
+  std::unordered_map<const llvm::Function *, bool> mayReadCache;
+  std::unordered_map<const llvm::Function *, bool> mayModifyCache;
+  std::unordered_map<uint32_t, const llvm::AllocaInst *> memRegToAlloca;
+
+  const std::vector<const llvm::Function *> &
+  getFilteredIndirectCallTargets(const llvm::CallBase *call);
+  uint32_t getGepObjectIdImpl(uint32_t baseObjId,
+                              const llvm::GetElementPtrInst *gep,
+                              const NormalizedGepOffset &normalized,
+                              bool hasConstantIndices, bool *recordedAccess);
 
   /// @brief Last graph returned by build(); used for compatibility accessors.
   SVFG *lastBuiltSVFG = nullptr;
@@ -599,6 +618,8 @@ private:
   /// When keepFunctions is false, function objects are filtered out.
   SVFGNodeBS convertPTAObjectsToObjIDs(const std::vector<const void *> &ptaObjects,
                                       bool keepFunctions = false);
+  SVFGNodeBS getPointsToObjIDs(const llvm::Value *ptr,
+                               bool keepFunctions = false);
 
   /// @brief Get or create a wildcard "unknown" object ID.
   ///

@@ -4,10 +4,12 @@
  */
 #pragma once
 
+#include "IR/SVFG/PointsToSetHash.h"
 #include "IR/SVFG/SVFGNode.h"
 
 #include <cstddef>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace llvm {
@@ -69,6 +71,13 @@ private:
   bool frozen_ = false;
   std::vector<std::pair<const llvm::Function *, SVFGNodeBS>> observations_;
   std::unordered_map<const llvm::Function *, RegionList> partitions_;
+  std::unordered_map<const llvm::Function *,
+                     std::unordered_map<uint32_t, std::size_t>>
+      objToRegion_;
+  std::unordered_map<
+      const llvm::Function *,
+      std::unordered_set<SVFGNodeBS, PointsToSetHash, PointsToSetEqual>>
+      distinctSeen_;
   Statistics stats_;
 };
 

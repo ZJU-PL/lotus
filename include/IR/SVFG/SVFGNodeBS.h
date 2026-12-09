@@ -983,6 +983,45 @@ public:
     return false;
   }
 
+  /// Return `*this ∩ other` computed directly across matching chunks.
+  SVFGNodeBS intersectedWith(const SVFGNodeBS &other) const {
+    SVFGNodeBS out;
+    if (size_ == 0 || other.size_ == 0)
+      return out;
+    if (this == &other)
+      return *this;
+    const std::uint32_t lSize = numChunks_;
+    const std::uint32_t rSize = other.numChunks_;
+    const Word *lArr = data();
+    const Word *rArr = other.data();
+    if (lArr[lSize - 1].base < rArr[0].base ||
+        rArr[rSize - 1].base < lArr[0].base)
+      return out;
+    size_type left = 0, right = 0;
+    while (left < lSize && right < rSize) {
+      const Word &lw = lArr[left];
+      const Word &rw = rArr[right];
+      if (lw.base < rw.base) {
+        left = gallopLowerBound(lArr, left + 1, lSize, rw.base);
+      } else if (rw.base < lw.base) {
+        right = gallopLowerBound(rArr, right + 1, rSize, lw.base);
+      } else {
+        const std::uint64_t a0 = lw.bits[0] & rw.bits[0];
+        const std::uint64_t a1 = lw.bits[1] & rw.bits[1];
+        const std::uint64_t a2 = lw.bits[2] & rw.bits[2];
+        const std::uint64_t a3 = lw.bits[3] & rw.bits[3];
+        if ((a0 | a1 | a2 | a3) != 0) {
+          Word w{lw.base, {a0, a1, a2, a3}};
+          out.size_ += static_cast<std::uint32_t>(w.popcount());
+          out.appendChunk(w);
+        }
+        ++left;
+        ++right;
+      }
+    }
+    return out;
+  }
+
   /// Invoke `fn(id)` for every `id` in `*this ∩ other` in ascending order,
   /// scanning only matching chunks with galloping skips.
   template <typename Fn>

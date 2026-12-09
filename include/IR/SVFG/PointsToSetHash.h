@@ -49,14 +49,7 @@ struct PointsToSetHash {
   size_t operator()(const SVFGNodeBS &pts) const noexcept {
     if (pts.empty())
       return 0;
-
-    uint64_t hash = FNV_OFFSET_BASIS;
-    for (uint32_t id : pts) {
-      // FNV-1a: hash = (hash XOR byte) * FNV_PRIME
-      hash ^= static_cast<uint64_t>(id);
-      hash *= FNV_PRIME;
-    }
-    return static_cast<size_t>(hash);
+    return static_cast<size_t>(pts.hash());
   }
 };
 

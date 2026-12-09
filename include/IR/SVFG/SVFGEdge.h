@@ -177,9 +177,7 @@ public:
   inline bool hasCallSiteDebug() const { return !callSiteDebug.empty(); }
   inline const SVFGNodeBS &getPointsTo() const { return pointsTo; }
   inline bool addPointsTo(const SVFGNodeBS &pts) {
-    const size_t oldSize = pointsTo.size();
-    pointsTo.insert(pts.begin(), pts.end());
-    return pointsTo.size() != oldSize;
+    return pointsTo.unite(pts);
   }
 
   /// Rewrite the object IDs carried by this edge's guard.

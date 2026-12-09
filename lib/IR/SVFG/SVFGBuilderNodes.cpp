@@ -96,104 +96,108 @@ void SVFGBuilder::buildNodes() {
     // canonical field objects so clients use the field offset rather than the
     // aggregate base object.
     const DataLayout &layout = M->getDataLayout();
-    std::unordered_set<const Constant *> visited;
-    std::function<void(const Constant *)> registerConstantFields =
-        [&](const Constant *constant) {
-          if (!constant || !visited.insert(constant).second)
-            return;
-          for (const Use &operand : constant->operands())
-            registerConstantFields(dyn_cast<Constant>(operand.get()));
+    llvm::DenseSet<const Constant *> visited;
+    auto registerConstantFields = [&](auto &self,
+                                      const Constant *constant) -> void {
+      if (!constant)
+        return;
+      if (!isa<ConstantAggregate>(constant) && !isa<ConstantExpr>(constant) &&
+          !isa<GlobalAlias>(constant))
+        return;
+      if (!visited.insert(constant).second)
+        return;
+      for (const Use &operand : constant->operands()) {
+        if (const auto *c = dyn_cast<Constant>(operand.get()))
+          self(self, c);
+      }
 
-          const auto *expression = dyn_cast<ConstantExpr>(constant);
-          if (const auto *alias = dyn_cast<GlobalAlias>(constant)) {
-            const auto &objects = svfg->getObjectIds(alias->getAliasee());
-            svfg->setObjectsForValue(alias, objects);
-            return;
-          }
-          if (expression && expression->isCast()) {
-            const auto &objects = svfg->getObjectIds(expression->getOperand(0));
-            if (!objects.empty())
-              svfg->setObjectsForValue(expression, objects);
-            return;
-          }
-          if (!expression ||
-              expression->getOpcode() != Instruction::GetElementPtr)
-            return;
-          const auto *gep = cast<GEPOperator>(expression);
-          const auto access = getNormalizedGepOffset(gep, layout);
+      const auto *expression = dyn_cast<ConstantExpr>(constant);
+      if (const auto *alias = dyn_cast<GlobalAlias>(constant)) {
+        const auto &objects = svfg->getObjectIds(alias->getAliasee());
+        svfg->setObjectsForValue(alias, objects);
+        return;
+      }
+      if (expression && expression->isCast()) {
+        const auto &objects = svfg->getObjectIds(expression->getOperand(0));
+        if (!objects.empty())
+          svfg->setObjectsForValue(expression, objects);
+        return;
+      }
+      if (!expression || expression->getOpcode() != Instruction::GetElementPtr)
+        return;
+      const auto *gep = cast<GEPOperator>(expression);
+      const auto access = getNormalizedGepOffset(gep, layout);
 
-          uint32_t baseObject = 0;
-          uint64_t baseOffset = 0;
-          const SVFGNodeBS &pointerObjects =
-              svfg->getObjectIds(gep->getPointerOperand());
-          if (pointerObjects.size() == 1) {
-            baseObject = *pointerObjects.begin();
-            if (const auto *info = svfg->getObjectInfo(baseObject)) {
-              if (info->baseObjId != 0)
-                baseObject = info->baseObjId;
-              if (info->hasFieldOffset)
-                baseOffset = info->fieldOffset;
-            }
-          } else {
-            const Value *base =
-                gep->getPointerOperand()->stripPointerCasts();
-            while (const auto *baseGep = dyn_cast<GEPOperator>(base))
-              base = baseGep->getPointerOperand()->stripPointerCasts();
-            baseObject = svfg->getObjectId(base);
-          }
-          if (baseObject == 0)
-            return;
-          if (const auto *info = svfg->getObjectInfo(baseObject))
-            if (info->baseObjId != 0)
-              baseObject = info->baseObjId;
+      uint32_t baseObject = 0;
+      uint64_t baseOffset = 0;
+      const SVFGNodeBS &pointerObjects =
+          svfg->getObjectIds(gep->getPointerOperand());
+      if (pointerObjects.size() == 1) {
+        baseObject = *pointerObjects.begin();
+        if (const auto *info = svfg->getObjectInfo(baseObject)) {
+          if (info->baseObjId != 0)
+            baseObject = info->baseObjId;
+          if (info->hasFieldOffset)
+            baseOffset = info->fieldOffset;
+        }
+      } else {
+        const Value *base = gep->getPointerOperand()->stripPointerCasts();
+        while (const auto *baseGep = dyn_cast<GEPOperator>(base))
+          base = baseGep->getPointerOperand()->stripPointerCasts();
+        baseObject = svfg->getObjectId(base);
+      }
+      if (baseObject == 0)
+        return;
+      if (const auto *info = svfg->getObjectInfo(baseObject))
+        if (info->baseObjId != 0)
+          baseObject = info->baseObjId;
 
-          if (!access.valid) {
-            svfg->setObjectsForValue(
-                expression, SVFGNodeBS{getOrCreateFIObjId(baseObject)});
-            return;
-          }
-          const uint64_t localOffset = access.offset;
-          if (localOffset >
-              std::numeric_limits<uint64_t>::max() - baseOffset)
-            return;
-          const uint64_t byteOffset = baseOffset + localOffset;
-          uint32_t fieldObject =
-              byteOffset == 0 ? baseObject
-                              : svfg->getOffsetObject(baseObject, byteOffset);
-          if (fieldObject == 0) {
-            fieldObject = allocateObjectId();
-            SVFG::ObjectInfo info;
-            if (const auto *baseInfo = svfg->getObjectInfo(baseObject))
-              info = *baseInfo;
-            info.baseObjId = baseObject;
-            info.fieldOffset = byteOffset;
-            info.hasFieldOffset = true;
-            info.isArray = info.isArray || access.traversesArray;
-            svfg->setObjectInfo(fieldObject, info);
-            svfg->setObjectBase(fieldObject, baseObject);
-            svfg->setObjectOffset(fieldObject, byteOffset);
-            svfg->setOffsetObject(baseObject, byteOffset, fieldObject);
-            svfg->setObjectDebug(
-                fieldObject,
-                "FIELD(" + std::to_string(baseObject) + "," +
-                    std::to_string(byteOffset) + ")");
-          }
-          if (byteOffset != 0)
-            svfg->setObjectValue(fieldObject, expression);
-          svfg->setObjectsForValue(expression, SVFGNodeBS{fieldObject});
-        };
+      if (!access.valid) {
+        svfg->setObjectsForValue(
+            expression, SVFGNodeBS{getOrCreateFIObjId(baseObject)});
+        return;
+      }
+      const uint64_t localOffset = access.offset;
+      if (localOffset > std::numeric_limits<uint64_t>::max() - baseOffset)
+        return;
+      const uint64_t byteOffset = baseOffset + localOffset;
+      uint32_t fieldObject =
+          byteOffset == 0 ? baseObject
+                          : svfg->getOffsetObject(baseObject, byteOffset);
+      if (fieldObject == 0) {
+        fieldObject = allocateObjectId();
+        SVFG::ObjectInfo info;
+        if (const auto *baseInfo = svfg->getObjectInfo(baseObject))
+          info = *baseInfo;
+        info.baseObjId = baseObject;
+        info.fieldOffset = byteOffset;
+        info.hasFieldOffset = true;
+        info.isArray = info.isArray || access.traversesArray;
+        svfg->setObjectInfo(fieldObject, info);
+        svfg->setObjectBase(fieldObject, baseObject);
+        svfg->setObjectOffset(fieldObject, byteOffset);
+        svfg->setOffsetObject(baseObject, byteOffset, fieldObject);
+        svfg->setObjectDebug(fieldObject,
+                             "FIELD(" + std::to_string(baseObject) + "," +
+                                 std::to_string(byteOffset) + ")");
+      }
+      if (byteOffset != 0)
+        svfg->setObjectValue(fieldObject, expression);
+      svfg->setObjectsForValue(expression, SVFGNodeBS{fieldObject});
+    };
     for (const GlobalVariable &GV : M->globals())
       if (GV.hasInitializer())
-        registerConstantFields(GV.getInitializer());
+        registerConstantFields(registerConstantFields, GV.getInitializer());
     for (const GlobalAlias &alias : M->aliases())
-      registerConstantFields(&alias);
+      registerConstantFields(registerConstantFields, &alias);
     // Expressions in instruction operands need the same objects as global
     // initializers (including nested GEPs used by stores, phis and calls).
     for (const Function &function : *M)
       for (const BasicBlock &block : function)
         for (const Instruction &instruction : block)
           for (const Use &operand : instruction.operands())
-            registerConstantFields(dyn_cast<Constant>(operand.get()));
+            if (const auto *c = dyn_cast<Constant>(operand.get()))
+              registerConstantFields(registerConstantFields, c);
   }
   buildTopLevelNodes();
   buildAggregateEdges();
@@ -219,13 +223,13 @@ void SVFGBuilder::buildTopLevelNodes() {
                                        IntraBlockNode *at) -> uint32_t {
     if (!v)
       return std::numeric_limits<uint32_t>::max();
-    auto it = valueToNode.find(v);
-    if (it != valueToNode.end())
-      return it->second;
     const bool isConstPtrTarget = isa<Function>(v) || isa<GlobalVariable>(v) ||
                                   isa<GlobalAlias>(v) || isa<ConstantExpr>(v);
     if (!isConstPtrTarget)
       return std::numeric_limits<uint32_t>::max();
+    auto it = valueToNode.find(v);
+    if (it != valueToNode.end())
+      return it->second;
 
     // Also register a base object ID for this constant so DDA can seed
     // points-to sets even when PTA queries return empty (e.g., in minimal IR
@@ -247,7 +251,7 @@ void SVFGBuilder::buildTopLevelNodes() {
     if (baseObjId != 0)
       addrNode->setObjectId(baseObjId);
     svfg->addNode(addrNode);
-    valueToNode.emplace(v, nodeId);
+    valueToNode.try_emplace(v, nodeId);
     svfg->setValueNode(v, nodeId);
     return nodeId;
   };
@@ -274,7 +278,7 @@ void SVFGBuilder::buildTopLevelNodes() {
             const uint32_t canonId =
                 ensureAddrNodeForConstPtr(canon, blockNode);
             if (canonId != std::numeric_limits<uint32_t>::max()) {
-              valueToNode.emplace(opVal, canonId);
+              valueToNode.try_emplace(opVal, canonId);
               svfg->setValueNode(opVal, canonId);
             }
           }
@@ -285,7 +289,7 @@ void SVFGBuilder::buildTopLevelNodes() {
           auto *nullNode = new NullPtrSVFGNode(nullPtrNodeId, blockNode);
           svfg->addNode(nullNode);
         }
-        valueToNode.emplace(opVal, nullPtrNodeId);
+        valueToNode.try_emplace(opVal, nullPtrNodeId);
         svfg->setValueNode(opVal, nullPtrNodeId);
       }
 
@@ -398,17 +402,37 @@ void SVFGBuilder::buildTopLevelNodes() {
         svfg->setDef(&inst, nodeId);
         valueToNode[&inst] = nodeId;
         svfg->setValueNode(&inst, nodeId);
-        SVFGNodeBS fieldObjects;
-        for (uint32_t baseObject :
-             getObjectIdsForValue(gep->getPointerOperand())) {
-          const uint32_t fieldObject = getGepObjectId(baseObject, gep);
-          if (fieldObject != 0) {
-            fieldObjects.insert(fieldObject);
-            svfg->setGepObject(gep, baseObject, fieldObject);
+        const SVFGNodeBS baseObjects =
+            getObjectIdsForValue(gep->getPointerOperand());
+        if (!baseObjects.empty()) {
+          const NormalizedGepOffset normalized =
+              gep->getModule()
+                  ? getNormalizedGepOffset(cast<GEPOperator>(gep),
+                                           gep->getModule()->getDataLayout())
+                  : NormalizedGepOffset{};
+          bool hasConstantIndices = true;
+          for (const auto &idx : gep->indices()) {
+            if (!isa<ConstantInt>(idx)) {
+              hasConstantIndices = false;
+              break;
+            }
           }
+          SVFGNodeBS fieldObjects;
+          bool recordedAccess = false;
+          auto *gepMap = svfg->getOrCreateGepObjectMap(gep);
+          for (uint32_t baseObject : baseObjects) {
+            const uint32_t fieldObject =
+                getGepObjectIdImpl(baseObject, gep, normalized,
+                                   hasConstantIndices, &recordedAccess);
+            if (fieldObject != 0) {
+              fieldObjects.insert(fieldObject);
+              if (gepMap)
+                (*gepMap)[baseObject] = fieldObject;
+            }
+          }
+          if (!fieldObjects.empty())
+            svfg->setObjectsForValue(&inst, fieldObjects);
         }
-        if (!fieldObjects.empty())
-          svfg->setObjectsForValue(&inst, fieldObjects);
       } else if (isa<BinaryOperator>(&inst)) {
         uint32_t nodeId = nextNode();
         auto *binaryNode = new BinaryOpSVFGNode(nodeId, blockNode, &inst);
@@ -572,6 +596,7 @@ void SVFGBuilder::buildAddressTakenNodes() {
   // Handle globals (both pointer and non-pointer types if address-taken)
   const Module *M = getModuleFromICFG(icfg);
   if (M && config.includeGlobals) {
+    const std::vector<const Function *> rootFuncs = getRootFunctionsFromICFG();
     for (const GlobalVariable &gv : M->globals()) {
       if (config.pointerOnly &&
           !canTypeContainPointer(gv.getValueType()))
@@ -624,7 +649,7 @@ void SVFGBuilder::buildAddressTakenNodes() {
               canonical == memRegToPts.end() ? objIds : canonical->second;
         }
 
-        for (const Function *entryFunc : getRootFunctionsFromICFG()) {
+        for (const Function *entryFunc : rootFuncs) {
           if (objIds.empty()) {
             const uint32_t memReg = getOrCreateMemReg(&gv);
             funcEntryChiMemRegs[entryFunc].insert(memReg);
@@ -666,8 +691,7 @@ void SVFGBuilder::buildFormalParmNodes() {
       if (!config.buildMSSA)
         continue;
 
-      std::vector<const void *> ptsVoid = getPointsToSet(arg);
-      SVFGNodeBS objIds = convertPTAObjectsToObjIDs(ptsVoid);
+      SVFGNodeBS objIds = getPointsToObjIDs(arg);
 
       auto &memRegsForArg = argToMemRegs[arg];
       if (objIds.empty()) {

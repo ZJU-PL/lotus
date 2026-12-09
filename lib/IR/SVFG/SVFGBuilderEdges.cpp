@@ -29,18 +29,97 @@ using namespace lotus::analysis;
 using namespace llvm;
 
 void SVFGBuilder::buildEdges() {
-  buildDirectEdges();
-  buildCopyEdges();
-  buildGepEdges();
-  buildPhiEdges();
-  if (!config.pointerOnly) {
-    buildCmpEdges();
-    buildBranchEdges();
+  for (auto &pair : *icfg) {
+    auto *blockNode = dyn_cast<IntraBlockNode>(pair.second);
+    if (!blockNode)
+      continue;
+
+    const BasicBlock *bb = blockNode->getBasicBlock();
+    if (!bb)
+      continue;
+
+    for (const Instruction &inst : *bb) {
+      auto dstIt = valueToNode.find(&inst);
+      if (dstIt == valueToNode.end())
+        continue;
+
+      SVFGNode *dstNode = svfg->getNode(dstIt->second);
+      if (!dstNode)
+        continue;
+
+      if (isa<BinaryOpSVFGNode>(dstNode) || isa<UnaryOpSVFGNode>(dstNode)) {
+        for (const Use &op : inst.operands()) {
+          auto srcIt = valueToNode.find(op.get());
+          if (srcIt == valueToNode.end())
+            continue;
+          SVFGNode *srcNode = svfg->getNode(srcIt->second);
+          if (srcNode && srcNode != dstNode)
+            svfg->addEdge(srcNode, dstNode, SVFGEdgeK::IntraDirect);
+        }
+      }
+
+      if (isa<GetElementPtrInst>(&inst)) {
+        if (inst.getNumOperands() > 0) {
+          auto srcIt = valueToNode.find(inst.getOperand(0));
+          if (srcIt != valueToNode.end()) {
+            if (SVFGNode *srcNode = svfg->getNode(srcIt->second))
+              svfg->addEdge(srcNode, dstNode, SVFGEdgeK::IntraGep);
+          }
+        }
+      } else if (isa<PHINode>(&inst) || isa<SelectInst>(&inst)) {
+        if (dstNode->isPhiNode()) {
+          for (const Use &op : inst.operands()) {
+            auto srcIt = valueToNode.find(op.get());
+            if (srcIt == valueToNode.end())
+              continue;
+            if (SVFGNode *srcNode = svfg->getNode(srcIt->second))
+              svfg->addEdge(srcNode, dstNode, SVFGEdgeK::IntraPhi);
+          }
+        }
+      } else if (isa<CmpInst>(&inst)) {
+        if (!config.pointerOnly) {
+          for (const Use &op : inst.operands()) {
+            auto srcIt = valueToNode.find(op.get());
+            if (srcIt == valueToNode.end())
+              continue;
+            if (SVFGNode *srcNode = svfg->getNode(srcIt->second))
+              svfg->addEdge(srcNode, dstNode, SVFGEdgeK::IntraCmp);
+          }
+        }
+      } else if (const auto *br = dyn_cast<BranchInst>(&inst)) {
+        if (!config.pointerOnly && br->isConditional()) {
+          auto srcIt = valueToNode.find(br->getCondition());
+          if (srcIt != valueToNode.end()) {
+            if (SVFGNode *srcNode = svfg->getNode(srcIt->second))
+              svfg->addEdge(srcNode, dstNode, SVFGEdgeK::IntraBranch);
+          }
+        }
+      } else if (!isa<LoadInst>(&inst) && !isa<StoreInst>(&inst) &&
+                 !isa<CallBase>(&inst) && !isa<BinaryOperator>(&inst)) {
+        for (const Use &op : inst.operands()) {
+          auto srcIt = valueToNode.find(op.get());
+          if (srcIt == valueToNode.end())
+            continue;
+          if (SVFGNode *srcNode = svfg->getNode(srcIt->second))
+            svfg->addEdge(srcNode, dstNode, SVFGEdgeK::IntraCopy);
+        }
+      }
+    }
   }
   buildMemoryEdges(); // This calls buildLoadEdges() and buildStoreEdges()
 }
 
 void SVFGBuilder::buildAggregateEdges() {
+  bool hasPointerExtract = false;
+  for (const auto &entry : valueToNode) {
+    const auto *extract = dyn_cast<ExtractValueInst>(entry.first);
+    if (extract && extract->getType()->isPointerTy()) {
+      hasPointerExtract = true;
+      break;
+    }
+  }
+  if (!hasPointerExtract)
+    return;
   using Path = std::vector<unsigned>;
   std::map<const Value *, std::map<Path, SVFGNode *>> fields;
   std::function<SVFGNode *(const Value *, const Path &, const ICFGNode *)> field;
@@ -62,7 +141,7 @@ void SVFGBuilder::buildAggregateEdges() {
     cached = result;
     if (pointerLeaf) {
       result->setValueId(getOrCreateValueId(value));
-      valueToNode.emplace(value, result->getId());
+      valueToNode.try_emplace(value, result->getId());
       svfg->setValueNode(value, result->getId());
     }
     auto copy = [&](const Value *operand, const Path &indices) {

@@ -289,9 +289,17 @@ private:
       gepAccessInfo;
   std::unordered_map<uint32_t, ObjectInfo> objIdToInfo;
   std::unordered_map<uint32_t, SVFGNodeBS> baseToFieldObjects;
+  std::unordered_map<uint32_t, uint32_t> baseToFIObjId;
   /// Object-ID permutation applied by the builder (empty = identity).
   std::unordered_map<uint32_t, uint32_t> objectIdMapping;
   std::unordered_map<uint32_t, uint32_t> reverseObjectIdMapping;
+
+  void indexFIObject(uint32_t objId, const ObjectInfo &info) {
+    if (info.isFieldInsensitive && !info.hasFieldOffset &&
+        info.baseObjId != 0 && info.baseObjId != objId) {
+      baseToFIObjId.try_emplace(info.baseObjId, objId);
+    }
+  }
 
   void indexObjectBase(uint32_t object, uint32_t oldBase, uint32_t newBase) {
     oldBase = oldBase ? oldBase : object;
@@ -643,6 +651,11 @@ public:
     if (value && objId != 0)
       valueToObjIds[value].insert(objId);
   }
+  inline void addObjectsForValue(const llvm::Value *value,
+                                 const SVFGNodeBS &objIds) {
+    if (value && !objIds.empty())
+      valueToObjIds[value].unite(objIds);
+  }
   inline void setObjectsForValue(const llvm::Value *value,
                                  const SVFGNodeBS &objIds) {
     if (!value)
@@ -661,6 +674,10 @@ public:
                            uint32_t baseObjId, uint32_t fieldObjId) {
     if (gep && baseObjId != 0 && fieldObjId != 0)
       gepBaseToFieldObject[gep][baseObjId] = fieldObjId;
+  }
+  inline std::unordered_map<uint32_t, uint32_t> *
+  getOrCreateGepObjectMap(const llvm::GetElementPtrInst *gep) {
+    return gep ? &gepBaseToFieldObject[gep] : nullptr;
   }
   inline uint32_t getGepObject(const llvm::GetElementPtrInst *gep,
                                uint32_t baseObjId) const {
@@ -848,6 +865,7 @@ public:
     const auto *old = getObjectInfo(objId);
     indexObjectBase(objId, old ? old->baseObjId : 0, info.baseObjId);
     objIdToInfo[objId] = info;
+    indexFIObject(objId, info);
   }
 
   /// @brief Update (merge) object metadata for an abstract object ID.
@@ -873,6 +891,7 @@ public:
       dst.fieldOffset = info.fieldOffset;
       dst.hasFieldOffset = true;
     }
+    indexFIObject(objId, dst);
   }
 
   /// @brief Get object metadata (nullptr if unknown).
@@ -886,6 +905,7 @@ public:
       auto &info = objIdToInfo[objId];
       indexObjectBase(objId, info.baseObjId, baseObjId);
       info.baseObjId = baseObjId;
+      indexFIObject(objId, info);
     }
   }
   inline void setObjectOffset(uint32_t objId, uint64_t offset) {
@@ -894,7 +914,12 @@ public:
     auto &info = objIdToInfo[objId];
     indexObjectBase(objId, info.baseObjId, info.baseObjId);
     info.fieldOffset = offset;
-    objIdToInfo[objId].hasFieldOffset = true;
+    info.hasFieldOffset = true;
+    if (info.baseObjId != 0) {
+      auto fiIt = baseToFIObjId.find(info.baseObjId);
+      if (fiIt != baseToFIObjId.end() && fiIt->second == objId)
+        baseToFIObjId.erase(fiIt);
+    }
   }
   inline uint32_t getOffsetObject(uint32_t baseObjId, uint64_t offset) const {
     auto it = baseOffsetToFieldObject.find({baseObjId, offset});
@@ -1037,6 +1062,18 @@ public:
       return info->isSingleton;
     return false;
   }
+  inline void uniteFieldObjects(uint32_t objId, SVFGNodeBS &out) const {
+    uint32_t base = objId;
+    if (const ObjectInfo *info = getObjectInfo(objId))
+      if (info->baseObjId != 0)
+        base = info->baseObjId;
+    auto it = baseToFieldObjects.find(base);
+    if (it != baseToFieldObjects.end())
+      out.unite(it->second);
+    else
+      out.insertBit(objId);
+  }
+
   inline SVFGNodeBS getFieldObjects(uint32_t objId) const {
     SVFGNodeBS fields;
     uint32_t base = objId;

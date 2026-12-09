@@ -25,8 +25,8 @@
 #include <queue>
 #include <unordered_set>
 
-#include <llvm/Support/Casting.h>
 #include <llvm/IR/Operator.h>
+#include <llvm/Support/Casting.h>
 
 using namespace lotus::analysis;
 using namespace llvm;
@@ -54,8 +54,7 @@ SVFGNodeBS SVFG::expandObjectsForAlias(const SVFGNodeBS &objects,
     if (isFieldInsensitiveObject(object) ||
         (!fieldPointer &&
          (!info || info->baseObjId == 0 || info->baseObjId == object))) {
-      const auto fields = getFieldObjects(object);
-      expanded.insert(fields.begin(), fields.end());
+      expanded.unite(getFieldObjects(object));
     }
   }
   return expanded;
@@ -204,7 +203,9 @@ SVFGEdge *SVFG::addEdge(SVFGNode *src, SVFGNode *dst, SVFGEdgeK kind,
   if (!src || !dst)
     return nullptr;
 
-  if (callSiteDebug.empty() && callSite) {
+  auto buildCallSiteDebug = [&]() {
+    if (!callSiteDebug.empty() || !callSite)
+      return;
     llvm::raw_string_ostream os(callSiteDebug);
     os << callSite->getFunction()->getName();
     if (const Function *callee = callSite->getCalledFunction()) {
@@ -215,20 +216,40 @@ SVFGEdge *SVFG::addEdge(SVFGNode *src, SVFGNode *dst, SVFGEdgeK kind,
     if (const DebugLoc &dl = callSite->getDebugLoc()) {
       os << "@" << dl.getLine() << ":" << dl.getCol();
     }
-  }
+  };
 
-  for (auto *existing : src->getOutEdges()) {
-    if (existing->getDstNode() == dst && existing->getEdgeKind() == kind &&
-        existing->getCallSite() == callSite) {
-      existing->addPointsTo(pointsTo);
-      // Opportunistically fill in the debug string if it was missing.
-      if (existing->getCallSiteDebug().empty() && !callSiteDebug.empty()) {
-        existing->setCallSiteDebug(callSiteDebug);
+  const auto &outEdges = src->getOutEdges();
+  const auto &inEdges = dst->getInEdges();
+  SVFGEdge *existingEdge = nullptr;
+  if (outEdges.size() <= inEdges.size()) {
+    for (auto *existing : outEdges) {
+      if (existing->getDstNode() == dst && existing->getEdgeKind() == kind &&
+          existing->getCallSite() == callSite) {
+        existingEdge = existing;
+        break;
       }
-      return existing;
+    }
+  } else {
+    for (auto *existing : inEdges) {
+      if (existing->getSrcNode() == src && existing->getEdgeKind() == kind &&
+          existing->getCallSite() == callSite) {
+        existingEdge = existing;
+        break;
+      }
     }
   }
+  if (existingEdge) {
+    existingEdge->addPointsTo(pointsTo);
+    // Opportunistically fill in the debug string if it was missing.
+    if (existingEdge->getCallSiteDebug().empty() && callSite) {
+      buildCallSiteDebug();
+      if (!callSiteDebug.empty())
+        existingEdge->setCallSiteDebug(callSiteDebug);
+    }
+    return existingEdge;
+  }
 
+  buildCallSiteDebug();
   SVFGEdge *edge = new SVFGEdge(src, dst, kind, SVFGEdge::EdgeWeight::One,
                                 callSite, std::move(callSiteDebug), pointsTo);
   src->addOutEdge(edge);
@@ -294,6 +315,15 @@ uint32_t SVFG::getFieldInsensitiveObject(uint32_t baseObjId) const {
     if (info->isFieldInsensitive && baseObjId != canonical &&
         !info->hasFieldOffset)
       return baseObjId;
+
+  auto fiIt = baseToFIObjId.find(canonical);
+  if (fiIt != baseToFIObjId.end()) {
+    const ObjectInfo *info = getObjectInfo(fiIt->second);
+    if (info && info->isFieldInsensitive && !info->hasFieldOffset &&
+        info->baseObjId == canonical && fiIt->second != canonical) {
+      return fiIt->second;
+    }
+  }
 
   for (const auto &entry : objIdToInfo) {
     if (entry.first == canonical)
@@ -549,6 +579,9 @@ bool SVFG::remapObjectIds(
   }
 
   objIdToInfo = std::move(newInfo);
+  baseToFIObjId.clear();
+  for (const auto &entry : objIdToInfo)
+    indexFIObject(entry.first, entry.second);
   objectDebug = std::move(newDebug);
   objIdToValue = std::move(newObjToValue);
   valueToObjId = std::move(newValueToObj);
@@ -604,6 +637,10 @@ bool SVFG::objectsOverlap(uint32_t lhs, uint32_t rhs) const {
 
 bool SVFG::objectSetsOverlap(const SVFGNodeBS &lhs,
                              const SVFGNodeBS &rhs) const {
+  if (lhs.empty() || rhs.empty())
+    return false;
+  if (lhs.intersects(rhs))
+    return true;
   for (uint32_t lhsObject : lhs)
     for (uint32_t rhsObject : rhs)
       if (objectsOverlap(lhsObject, rhsObject))
@@ -633,7 +670,7 @@ SVFG::getCallReadWriteObjects(const llvm::CallBase *call) const {
       if (!node)
         continue;
       if (const SVFGNodeBS *pts = node->getPointsTo())
-        result.insert(pts->begin(), pts->end());
+        result.unite(*pts);
     }
     return result;
   };
@@ -1275,6 +1312,7 @@ void SVFG::swapWith(SVFG &other) {
   swap(gepAccessInfo, other.gepAccessInfo);
   swap(objIdToInfo, other.objIdToInfo);
   swap(baseToFieldObjects, other.baseToFieldObjects);
+  swap(baseToFIObjId, other.baseToFIObjId);
   swap(objectIdMapping, other.objectIdMapping);
   swap(reverseObjectIdMapping, other.reverseObjectIdMapping);
   swap(nodeFunctionDebug, other.nodeFunctionDebug);

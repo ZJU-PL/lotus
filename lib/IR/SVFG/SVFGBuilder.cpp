@@ -81,6 +81,26 @@ using LMT = LangModelTrait<LangModelTy>;
 
 namespace {
 
+static bool svfgDebugEnabled() {
+  static const bool enabled = (::getenv("LOTUS_SVFG_DEBUG") != nullptr);
+  return enabled;
+}
+
+static bool isSingletonObjectValue(const Value *val) {
+  if (!val)
+    return false;
+  if (isa<Function, GlobalValue>(val))
+    return true;
+  if (const auto *inst = dyn_cast<Instruction>(val)) {
+    if (isa<AllocaInst>(inst) || isAllocationFn(inst, nullptr)) {
+      const Function *F = inst->getFunction();
+      return F && F->getName() == "main" &&
+             inst->getParent() == &F->getEntryBlock();
+    }
+  }
+  return false;
+}
+
 static bool isConcreteHeapAllocationSite(const Value *val) {
   const auto *inst = dyn_cast_or_null<Instruction>(val);
   if (!inst)
@@ -159,18 +179,7 @@ static SVFGNodeBS intersectPointsToSets(const SVFGNodeBS &lhs,
       return lhs;
   }
 
-  SVFGNodeBS out;
-  const SVFGNodeBS *small = &lhs;
-  const SVFGNodeBS *large = &rhs;
-  if (rhs.size() < lhs.size()) {
-    small = &rhs;
-    large = &lhs;
-  }
-  for (uint32_t id : *small) {
-    if (large->count(id))
-      out.insert(id);
-  }
-  return out;
+  return lhs.intersectedWith(rhs);
 }
 
 // Implement SolverWrapper::destroy()
@@ -215,45 +224,55 @@ static const ICFGNode *findICFGNodeForBlock(const ICFG *icfg,
   return const_cast<ICFG *>(icfg)->getIntraBlockNode(bb);
 }
 
-static bool icfgHasCallEdgeTo(const ICFG *icfg, const CallBase *call,
-                              const Function *callee) {
-  if (!icfg || !call || !callee || callee->isDeclaration())
-    return false;
-
-  const ICFGNode *callerNode =
-      const_cast<ICFG *>(icfg)->getIntraBlockNode(call->getParent());
-  const ICFGNode *calleeEntry =
-      const_cast<ICFG *>(icfg)->getFunEntryICFGNode(callee);
-  if (!callerNode || !calleeEntry)
-    return false;
-
-  for (const auto *edge : callerNode->getOutEdges()) {
-    const auto *callEdge = llvm::dyn_cast<CallCFGEdge>(edge);
-    if (!callEdge)
-      continue;
-    if (callEdge->getDstNode() == calleeEntry &&
-        callEdge->getCallSite() == call)
-      return true;
-  }
-  return false;
-}
-
 static std::vector<const Function *>
 filterCalleesByICFG(const ICFG *icfg, const CallBase *call,
                     const std::vector<const Function *> &ptaCallees) {
-  if (!icfg)
+  if (!icfg || !call || ptaCallees.empty())
+    return ptaCallees;
+
+  const ICFGNode *callerNode =
+      const_cast<ICFG *>(icfg)->getIntraBlockNode(call->getParent());
+  if (!callerNode)
+    return ptaCallees;
+
+  llvm::SmallDenseSet<const ICFGNode *, 16> icfgTargets;
+  for (const auto *edge : callerNode->getOutEdges()) {
+    const auto *callEdge = llvm::dyn_cast<CallCFGEdge>(edge);
+    if (callEdge && callEdge->getCallSite() == call && callEdge->getDstNode())
+      icfgTargets.insert(callEdge->getDstNode());
+  }
+  if (icfgTargets.empty())
     return ptaCallees;
 
   std::vector<const Function *> filtered;
   filtered.reserve(ptaCallees.size());
+  ICFG *mutableICFG = const_cast<ICFG *>(icfg);
   for (const Function *callee : ptaCallees) {
-    if (icfgHasCallEdgeTo(icfg, call, callee)) {
-      filtered.push_back(callee);
+    if (!callee || callee->isDeclaration())
+      continue;
+    if (const ICFGNode *entry = mutableICFG->getFunEntryICFGNode(callee)) {
+      if (icfgTargets.count(entry))
+        filtered.push_back(callee);
     }
   }
 
   // Keep PTA resolution if ICFG does not expose matching call edges.
   return filtered.empty() ? ptaCallees : filtered;
+}
+
+const std::vector<const Function *> &
+SVFGBuilder::getFilteredIndirectCallTargets(const CallBase *call) {
+  static const std::vector<const Function *> kEmpty;
+  if (!call)
+    return kEmpty;
+  auto it = filteredIndirectCallTargetsCache.find(call);
+  if (it != filteredIndirectCallTargetsCache.end())
+    return it->second;
+  std::vector<const Function *> filtered =
+      filterCalleesByICFG(icfg, call, getIndirectCallTargets(call));
+  return filteredIndirectCallTargetsCache
+      .try_emplace(call, std::move(filtered))
+      .first->second;
 }
 
 void SVFGBuilder::initializeIndirectCallReverseIndex() {
@@ -265,22 +284,56 @@ void SVFGBuilder::initializeIndirectCallReverseIndex() {
   if (!M)
     return;
 
+  ICFG *mutableICFG = const_cast<ICFG *>(icfg);
   for (const Function &F : *M) {
     if (F.isDeclaration() || F.isIntrinsic())
       continue;
     for (const BasicBlock &BB : F) {
+      bool builtBlockMap = false;
+      llvm::SmallDenseMap<const Instruction *,
+                          llvm::SmallDenseSet<const ICFGNode *, 8>, 4>
+          callEdgeTargets;
       for (const Instruction &I : BB) {
         const auto *call = dyn_cast<CallBase>(&I);
         if (!call || call->getCalledFunction())
           continue;
 
-        std::vector<const Function *> callees =
-            filterCalleesByICFG(icfg, call, getIndirectCallTargets(call));
+        if (!builtBlockMap) {
+          builtBlockMap = true;
+          if (const ICFGNode *callerNode = mutableICFG->getIntraBlockNode(&BB)) {
+            for (const auto *edge : callerNode->getOutEdges()) {
+              const auto *callEdge = llvm::dyn_cast<CallCFGEdge>(edge);
+              if (callEdge && callEdge->getCallSite() && callEdge->getDstNode())
+                callEdgeTargets[callEdge->getCallSite()].insert(
+                    callEdge->getDstNode());
+            }
+          }
+        }
+
+        const std::vector<const Function *> ptaCallees =
+            getIndirectCallTargets(call);
+        std::vector<const Function *> callees;
+        auto edgeIt = callEdgeTargets.find(call);
+        if (edgeIt != callEdgeTargets.end() && !edgeIt->second.empty()) {
+          callees.reserve(ptaCallees.size());
+          for (const Function *callee : ptaCallees) {
+            if (!callee || callee->isDeclaration())
+              continue;
+            if (const ICFGNode *entry = mutableICFG->getFunEntryICFGNode(callee)) {
+              if (edgeIt->second.count(entry))
+                callees.push_back(callee);
+            }
+          }
+        }
+        if (callees.empty())
+          callees = ptaCallees;
+
         for (const Function *callee : callees) {
           if (!callee || callee->isDeclaration())
             continue;
           svfg->addCalleeToIndCallSite(callee, call);
         }
+        filteredIndirectCallTargetsCache.try_emplace(call, std::move(callees));
       }
     }
   }
@@ -406,6 +459,11 @@ void SVFGBuilder::initialize(const ICFG *cfg) {
   funcEntryChiMemRegs.clear();
   globalEntryRegions.clear();
   vfEdgesAtIndCallSite.clear();
+  indirectCallTargetsCache.clear();
+  filteredIndirectCallTargetsCache.clear();
+  mayReadCache.clear();
+  mayModifyCache.clear();
+  memRegToAlloca.clear();
 }
 
 void SVFGBuilder::recordRefinedCallEdge(const CallBase *call,
@@ -474,22 +532,37 @@ void SVFGBuilder::prepareMemoryRegionPartitioning() {
     return;
   }
 
+  std::unordered_map<const Value *, SVFGNodeBS> expandedCache;
+  std::unordered_map<SVFGNodeBS, SVFGNodeBS, PointsToSetHash, PointsToSetEqual>
+      ptsExpandedCache;
   auto observe = [&](const Value *pointer, const Function *scope) {
     if (!pointer || !pointer->getType()->isPointerTy())
       return;
+    auto cachedIt = expandedCache.find(pointer);
+    if (cachedIt != expandedCache.end()) {
+      if (!cachedIt->second.empty())
+        memoryRegionPartitioner.observe(scope, cachedIt->second);
+      return;
+    }
     const SVFGNodeBS objects = getObjectIdsForValue(pointer);
-    if (!objects.empty()) {
+    if (objects.empty()) {
+      expandedCache.emplace(pointer, SVFGNodeBS{});
+      return;
+    }
+    auto ptsIt = ptsExpandedCache.find(objects);
+    if (ptsIt == ptsExpandedCache.end()) {
       SVFGNodeBS expanded = objects;
       if (svfg) {
         for (uint32_t obj : objects) {
-          if (svfg->isFieldInsensitiveObject(obj)) {
-            const SVFGNodeBS fields = svfg->getFieldObjects(obj);
-            expanded.insert(fields.begin(), fields.end());
-          }
+          if (svfg->isFieldInsensitiveObject(obj))
+            svfg->uniteFieldObjects(obj, expanded);
         }
       }
-      memoryRegionPartitioner.observe(scope, expanded);
+      ptsIt = ptsExpandedCache.emplace(objects, std::move(expanded)).first;
     }
+    if (!ptsIt->second.empty())
+      memoryRegionPartitioner.observe(scope, ptsIt->second);
+    expandedCache.emplace(pointer, ptsIt->second);
   };
 
   for (const GlobalVariable &global : module->globals()) {
@@ -659,7 +732,7 @@ uint32_t SVFGBuilder::getOrCreateValueId(const Value *val) {
   if (it != valueToValueId.end())
     return it->second;
   const uint32_t id = nextValueId++;
-  valueToValueId.emplace(val, id);
+  valueToValueId.try_emplace(val, id);
   return id;
 }
 
@@ -693,6 +766,7 @@ uint32_t SVFGBuilder::getOrCreateMemReg(const AllocaInst *alloca) {
 
   uint32_t memRegId = nextMemRegId++;
   allocaToMemReg[alloca] = memRegId;
+  memRegToAlloca[memRegId] = alloca;
   return memRegId;
 }
 
@@ -827,7 +901,7 @@ SVFGNodeBS SVFGBuilder::convertPTAObjectsToObjIDs(
     info.isFieldInsensitive = obj->isFIObject();
     const Value *val = obj->getValue();
     if (val) {
-      info.isSingleton = inferObjectInfoFromValue(val).isSingleton;
+      info.isSingleton = isSingletonObjectValue(val);
       if (const auto *gv = dyn_cast<GlobalVariable>(val))
         info.isConstant = gv->isConstant();
       else
@@ -855,9 +929,9 @@ SVFGNodeBS SVFGBuilder::convertPTAObjectsToObjIDs(
     if (cachedIt != ptaObjectToObjId.end()) {
       const uint32_t objId = cachedIt->second;
       result.insert(objId);
-      if (objIdToPTAObject.find(objId) == objIdToPTAObject.end())
-        objIdToPTAObject.emplace(objId, v);
-      if (svfg) {
+      if (svfg && !svfg->getObjectInfo(objId)) {
+        if (objIdToPTAObject.find(objId) == objIdToPTAObject.end())
+          objIdToPTAObject.emplace(objId, v);
         svfg->updateObjectInfo(objId, buildInfoForObject(obj));
         if (const Value *val = obj->getValue())
           svfg->setObjectValue(objId, val);
@@ -866,7 +940,7 @@ SVFGNodeBS SVFGBuilder::convertPTAObjectsToObjIDs(
     }
 
     const uint32_t objId = allocateObjectId();
-    ptaObjectToObjId.emplace(v, objId);
+    ptaObjectToObjId.try_emplace(v, objId);
     objIdToPTAObject.emplace(objId, v);
     result.insert(objId);
 
@@ -973,8 +1047,7 @@ SVFGNodeBS SVFGBuilder::getObjectIdsForValue(const Value *ptr) {
   if (normalize && graph) {
     auto addOperand = [&](const Value *operand) {
       if (operand && operand->getType()->isPointerTy()) {
-        const SVFGNodeBS targets = getObjectIdsForValue(operand);
-        result.insert(targets.begin(), targets.end());
+        result.unite(getObjectIdsForValue(operand));
       }
     };
     bool merge = false;
@@ -1011,8 +1084,7 @@ SVFGNodeBS SVFGBuilder::getObjectIdsForValue(const Value *ptr) {
         // Return aliases (notably realloc's original allocation) must also
         // bound the graph's memory regions and variant-GEP collapses. The
         // auxiliary solver may model only the fresh allocation alternative.
-        const auto auxiliary = convertPTAObjectsToObjIDs(getPointsToSet(ptr));
-        result.insert(auxiliary.begin(), auxiliary.end());
+        result.unite(getPointsToObjIDs(ptr));
       }
     }
     if (merge && !result.empty()) {
@@ -1023,8 +1095,7 @@ SVFGNodeBS SVFGBuilder::getObjectIdsForValue(const Value *ptr) {
   }
   if (config.usePointerAnalysis && ptaSolverWrapper &&
       ptaSolverWrapper->solver && ptr->getType()->isPointerTy()) {
-    std::vector<const void *> ptsVoid = getPointsToSet(ptr);
-    result = convertPTAObjectsToObjIDs(ptsVoid, true);
+    result = getPointsToObjIDs(ptr, true);
     auto isCanonicalObjectValue = [&](const Value *v) {
       if (!v)
         return false;
@@ -1045,9 +1116,8 @@ SVFGNodeBS SVFGBuilder::getObjectIdsForValue(const Value *ptr) {
     if (objId != 0)
       result.insert(objId);
   }
-  if (graph)
-    for (uint32_t objId : result)
-      graph->addObjectForValue(ptr, objId);
+  if (graph && !result.empty())
+    graph->addObjectsForValue(ptr, result);
   if (normalize)
     objectQueryResults[ptr] = result;
   return result;
@@ -1057,9 +1127,28 @@ uint32_t SVFGBuilder::getGepObjectId(uint32_t baseObjId,
                                      const GetElementPtrInst *gep) {
   if (!gep || baseObjId == 0)
     return 0;
+  const NormalizedGepOffset normalized = getInstructionGepOffset(gep);
+  bool hasConstantIndices = true;
+  for (auto &idx : gep->indices()) {
+    if (!isa<ConstantInt>(idx)) {
+      hasConstantIndices = false;
+      break;
+    }
+  }
+  return getGepObjectIdImpl(baseObjId, gep, normalized, hasConstantIndices,
+                            nullptr);
+}
+
+uint32_t SVFGBuilder::getGepObjectIdImpl(uint32_t baseObjId,
+                                         const GetElementPtrInst *gep,
+                                         const NormalizedGepOffset &normalized,
+                                         bool hasConstantIndices,
+                                         bool *recordedAccess) {
+  if (!gep || baseObjId == 0)
+    return 0;
   SVFG *graph = getActiveSVFG();
   const uint32_t canonicalBaseObjId = getCanonicalBaseObjId(baseObjId);
-  if (::getenv("LOTUS_SVFG_DEBUG")) {
+  if (svfgDebugEnabled()) {
     auto label = [&](uint32_t id) -> std::string {
       if (!graph)
         return "<no-graph>";
@@ -1067,12 +1156,11 @@ uint32_t SVFGBuilder::getGepObjectId(uint32_t baseObjId,
       return it == graph->getObjectDebugMap().end() ? std::string("<none>")
                                                     : it->second;
     };
-    const auto dbgNorm = getInstructionGepOffset(gep);
     llvm::errs() << "[svfg] gep-entry ";
     gep->printAsOperand(llvm::errs(), false);
     llvm::errs() << " base=" << baseObjId << "[" << label(baseObjId)
                  << "] canon=" << canonicalBaseObjId
-                 << " off=" << dbgNorm.offset << "\n";
+                 << " off=" << normalized.offset << "\n";
   }
 
   if (graph && graph->isUnknownObject(baseObjId))
@@ -1136,9 +1224,12 @@ uint32_t SVFGBuilder::getGepObjectId(uint32_t baseObjId,
     return ids.empty() ? 0 : *ids.begin();
   };
 
-  const NormalizedGepOffset normalized = getInstructionGepOffset(gep);
   if (graph && normalized.valid) {
-    graph->setGepAccess(gep, normalized.offset, normalized.traversesArray);
+    if (!recordedAccess || !*recordedAccess) {
+      graph->setGepAccess(gep, normalized.offset, normalized.traversesArray);
+      if (recordedAccess)
+        *recordedAccess = true;
+    }
     uint64_t baseOffset = 0;
     if (const SVFG::ObjectInfo *baseInfo = graph->getObjectInfo(baseObjId))
       if (baseInfo->hasFieldOffset)
@@ -1166,7 +1257,7 @@ uint32_t SVFGBuilder::getGepObjectId(uint32_t baseObjId,
     }
 
     uint32_t fieldObjId = queryAserFieldObject();
-    if (::getenv("LOTUS_SVFG_DEBUG")) {
+    if (svfgDebugEnabled()) {
       auto label = [&](uint32_t id) -> std::string {
         auto it = graph->getObjectDebugMap().find(id);
         return it == graph->getObjectDebugMap().end() ? std::string("<none>")
@@ -1223,13 +1314,6 @@ uint32_t SVFGBuilder::getGepObjectId(uint32_t baseObjId,
 
   // GEP with non-constant indices falls back to base object (array element
   // tracking)
-  bool hasConstantIndices = true;
-  for (auto &idx : gep->indices()) {
-    if (!isa<ConstantInt>(idx)) {
-      hasConstantIndices = false;
-      break;
-    }
-  }
   if (!hasConstantIndices) {
     // Arrays: treat as field-insensitive when indices are symbolic.
     return getOrCreateFIObjId(canonicalBaseObjId);
@@ -1408,6 +1492,7 @@ std::vector<const void *> SVFGBuilder::getPointsToSet(const Value *ptr) {
   }
 
   // Convert to void* vector for opaque interface.
+  result.reserve(ptsResult.size());
   for (const auto *obj : ptsResult) {
     result.push_back(static_cast<const void *>(obj));
   }
@@ -1432,8 +1517,52 @@ std::vector<const void *> SVFGBuilder::getPointsToSet(const Value *ptr) {
   return result;
 }
 
+SVFGNodeBS SVFGBuilder::getPointsToObjIDs(const Value *ptr, bool keepFunctions) {
+  if (!config.usePointerAnalysis || !ptaSolverWrapper ||
+      !ptaSolverWrapper->solver) {
+    return {};
+  }
+
+  static thread_local std::vector<const FSObjectTy *> ptsResult;
+  ptsResult.clear();
+  switch (ptaSolverWrapper->kind) {
+  case SolverWrapper::SolverKind::Wave: {
+    auto *solver = static_cast<CIWaveSolver *>(ptaSolverWrapper->solver);
+    if (solver)
+      solver->getPointsTo(nullptr, ptr, ptsResult);
+    break;
+  }
+  case SolverWrapper::SolverKind::Deep: {
+    auto *solver = static_cast<CIDeepSolver *>(ptaSolverWrapper->solver);
+    if (solver)
+      solver->getPointsTo(nullptr, ptr, ptsResult);
+    break;
+  }
+  case SolverWrapper::SolverKind::Basic: {
+    auto *solver = static_cast<CIBasicSolver *>(ptaSolverWrapper->solver);
+    if (solver)
+      solver->getPointsTo(nullptr, ptr, ptsResult);
+    break;
+  }
+  }
+  if (ptsResult.empty())
+    return {};
+
+  static thread_local std::vector<const void *> voidScratch;
+  voidScratch.clear();
+  voidScratch.reserve(ptsResult.size());
+  for (const auto *obj : ptsResult)
+    voidScratch.push_back(static_cast<const void *>(obj));
+  return convertPTAObjectsToObjIDs(voidScratch, keepFunctions);
+}
+
 std::vector<const Function *>
 SVFGBuilder::getIndirectCallTargets(const CallBase *call) {
+  if (call) {
+    auto cacheIt = indirectCallTargetsCache.find(call);
+    if (cacheIt != indirectCallTargetsCache.end())
+      return cacheIt->second;
+  }
   std::vector<const Function *> targets;
 
   if (!config.usePointerAnalysis || !ptaSolverWrapper ||
@@ -1628,6 +1757,8 @@ SVFGBuilder::getIndirectCallTargets(const CallBase *call) {
     for (const Function *target : targets)
       svfg->addCalleeToIndCallSite(target, call);
   }
+  if (call)
+    indirectCallTargetsCache.try_emplace(call, targets);
 
   return targets;
 }
@@ -1706,8 +1837,11 @@ bool SVFGBuilder::mayAliasMemoryNodes(const MSSASVFGNode *lhs,
       lhs->getMemReg() == rhs->getMemReg())
     return true;
 
-  const SVFGNodeBS lhsPts = lhs->getDefSVFVars();
-  const SVFGNodeBS rhsPts = rhs->getDefSVFVars();
+  static const SVFGNodeBS kEmpty;
+  const SVFGNodeBS *lhsPtr = lhs->getPointsTo();
+  const SVFGNodeBS *rhsPtr = rhs->getPointsTo();
+  const SVFGNodeBS &lhsPts = lhsPtr ? *lhsPtr : kEmpty;
+  const SVFGNodeBS &rhsPts = rhsPtr ? *rhsPtr : kEmpty;
 
   if (lhsPts.empty() || rhsPts.empty())
     return !config.usePointerAnalysis;
@@ -1716,11 +1850,7 @@ bool SVFGBuilder::mayAliasMemoryNodes(const MSSASVFGNode *lhs,
       (lhsPts.count(unknownObjId) != 0 || rhsPts.count(unknownObjId) != 0))
     return true;
 
-  for (uint32_t id : lhsPts) {
-    if (rhsPts.count(id))
-      return true;
-  }
-  return false;
+  return lhsPts.intersects(rhsPts);
 }
 
 uint32_t SVFGBuilder::createMemRegVerNode(uint32_t memReg, uint32_t version,
@@ -1737,17 +1867,12 @@ uint32_t SVFGBuilder::createMemRegVerNode(uint32_t memReg, uint32_t version,
   // Get points-to information from the memory region
   // Find the alloca or heap allocation that created this region
   const AllocaInst *alloca = nullptr;
-  for (auto &p : allocaToMemReg) {
-    if (p.second == memReg) {
-      alloca = p.first;
-      break;
-    }
-  }
+  auto allocaIt = memRegToAlloca.find(memReg);
+  if (allocaIt != memRegToAlloca.end())
+    alloca = allocaIt->second;
 
   if (alloca) {
-    std::vector<const void *> ptsVoid = getPointsToSet(alloca);
-    // Convert PTA objects to SVFG node IDs
-    pts = convertPTAObjectsToObjIDs(ptsVoid);
+    pts = getPointsToObjIDs(alloca);
   }
 
   auto *phiNode =
@@ -1787,15 +1912,7 @@ uint32_t SVFGBuilder::createMemoryPHI(uint32_t memReg, const BasicBlock *bb) {
   }
 
   // Find ICFG node for this basic block
-  const ICFGNode *icfgNode = nullptr;
-  for (auto &pair : *icfg) {
-    if (IntraBlockNode *blockNode = dyn_cast<IntraBlockNode>(pair.second)) {
-      if (blockNode->getBasicBlock() == bb) {
-        icfgNode = blockNode;
-        break;
-      }
-    }
-  }
+  const ICFGNode *icfgNode = findICFGNodeForBlock(icfg, bb);
 
   auto *phiNode =
       new IntraMSSAPhiSVFGNode(nodeId, icfgNode, memReg, version, pts);
@@ -1830,13 +1947,27 @@ void SVFGBuilder::updateMemorySSAEdges(SVFG *svfg) {
 }
 
 bool SVFGBuilder::mayModifyMemory(const Function *F) {
+  if (!F)
+    return true;
+  auto cached = mayModifyCache.find(F);
+  if (cached != mayModifyCache.end())
+    return cached->second;
   std::unordered_set<const Function *> visited;
-  return mayModifyMemory(F, visited);
+  const bool result = mayModifyMemory(F, visited);
+  mayModifyCache.emplace(F, result);
+  return result;
 }
 
 bool SVFGBuilder::mayReadMemory(const Function *F) {
+  if (!F)
+    return true;
+  auto cached = mayReadCache.find(F);
+  if (cached != mayReadCache.end())
+    return cached->second;
   std::unordered_set<const Function *> visited;
-  return mayReadMemory(F, visited);
+  const bool result = mayReadMemory(F, visited);
+  mayReadCache.emplace(F, result);
+  return result;
 }
 
 bool SVFGBuilder::mayReadMemory(const Function *F,
