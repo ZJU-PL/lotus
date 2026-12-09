@@ -1,5 +1,6 @@
 #include "Dataflow/APA/Analyses/Inter/ReachingDefinitions.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/IR/Instructions.h"
@@ -9,6 +10,8 @@
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include <memory>
+#include <utility>
+#include <vector>
 
 namespace elimination {
 namespace {
@@ -23,82 +26,54 @@ struct InterReachingDefinitionsAnalysisTypes {
 };
 
 class InterElimReachingDefinitionsProblem
-    : public LLVMInterEliminationProblem<InterReachingDefinitionsAnalysisTypes> {
+    : public LLVMInterEliminationProblem<
+          InterReachingDefinitionsAnalysisTypes> {
 public:
   explicit InterElimReachingDefinitionsProblem(
       llvm::Function *Entry, llvm::AAResults *AA = nullptr,
       llvm::MemorySSA *MSSA = nullptr,
       const dataflow::controlflow::InterCFG *ICF = nullptr)
-        : LLVMInterEliminationProblem<InterReachingDefinitionsAnalysisTypes>(
+      : LLVMInterEliminationProblem<InterReachingDefinitionsAnalysisTypes>(
             std::vector<llvm::Function *>{Entry}, ICF),
         AA(AA), MSSA(MSSA) {
     buildTransferCache(Entry != nullptr ? Entry->getParent() : nullptr);
   }
 
   fact_t normalFlow(n_t Inst, const fact_t &In) override {
-    fact_t Out = In;
     auto It = Transfers.find(Inst);
-    if (It == Transfers.end()) {
-      return Out;
-    }
-    Out.subtract(It->second.Kill);
-    Out.unionWith(It->second.Gen);
-    return Out;
+    if (It == Transfers.end())
+      return In;
+    return fact_t::applyGenKill(In, It->second.Kill, It->second.Gen);
   }
 
   fact_t callFlow(n_t /*CallSite*/, f_t Callee, const fact_t &In) override {
-    fact_t Out = this->bottom();
-    if (Callee == nullptr) {
+    fact_t Out = retainGlobalsAndStores(In);
+    if (Callee == nullptr)
       return Out;
+    auto ArgIt = CalleeArgs.find(Callee);
+    if (ArgIt != CalleeArgs.end())
+      Out.unionWith(ArgIt->second);
+    else {
+      for (auto &Arg : Callee->args())
+        Out.insert(&Arg);
     }
-
-    for (auto &Arg : Callee->args()) {
-      Out.insert(&Arg);
-    }
-    llvm_inter::copyGlobalValueFacts(In, Out);
-    llvm_inter::copyStoreFacts(In, Out);
     return Out;
   }
 
-  fact_t returnFlow(n_t CallSite, f_t Callee, n_t ExitStmt, n_t /*RetSite*/,
-                    const fact_t &In) override {
-    fact_t Out = this->bottom();
-    llvm_inter::copyGlobalValueFacts(In, Out);
-    llvm_inter::copyStoreFacts(In, Out);
+  fact_t returnFlow(n_t CallSite, f_t /*Callee*/, n_t ExitStmt,
+                    n_t /*RetSite*/, const fact_t &In) override {
+    fact_t Out = retainGlobalsAndStores(In);
 
     auto *Ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(ExitStmt);
     auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
-    if (!llvm_inter::hasConcreteReturnValue(Call, Ret)) {
+    if (!llvm_inter::hasConcreteReturnValue(Call, Ret))
       return Out;
-    }
 
-    Out.insert(CallSite);
-
-    if (Callee != nullptr) {
-      llvm_inter::forEachActualFormalPair(
-          Call, Callee,
-          [&](llvm::Value *Actual, llvm::Argument *Formal, unsigned /*Index*/) {
-            if (!Formal->getType()->isPointerTy()) {
-              return;
-            }
-            for (auto *Def : In) {
-              auto *Store = llvm::dyn_cast<llvm::StoreInst>(Def);
-              if (Store == nullptr) {
-                continue;
-              }
-              if (AA == nullptr) {
-                Out.insert(Store);
-              } else if (AA->alias(
-                             llvm::MemoryLocation::get(Store),
-                             llvm::MemoryLocation(
-                                 Actual,
-                                 llvm::LocationSize::beforeOrAfterPointer(),
-                                 llvm::AAMDNodes())) !=
-                         llvm::AliasResult::NoAlias) {
-                Out.insert(Store);
-              }
-            }
-          });
+    if (auto IdxIt = CallIndices.find(CallSite);
+        IdxIt != CallIndices.end() && Out.universe() == AllStores.universe()) {
+      Out.setIndex(IdxIt->second);
+    } else {
+      Out.insert(CallSite);
     }
     return Out;
   }
@@ -131,150 +106,123 @@ private:
     fact_t Gen;
     fact_t Kill;
   };
-  std::unordered_map<n_t, TransferInfo> Transfers;
+  llvm::DenseMap<n_t, TransferInfo> Transfers;
+  llvm::DenseMap<f_t, fact_t> CalleeArgs;
+  llvm::DenseMap<n_t, std::size_t> CallIndices;
+  fact_t AllStores;
+  std::size_t PreInternedCount = 0;
+
+  fact_t retainGlobalsAndStores(const fact_t &In) const {
+    if (In.empty())
+      return this->bottom();
+    fact_t Out = fact_t::filter(In, AllStores);
+    if (In.universe() != AllStores.universe() ||
+        In.universe()->size() != PreInternedCount) {
+      llvm_inter::copyGlobalValueFacts(In, Out);
+    }
+    return Out;
+  }
 
   void buildTransferCache(llvm::Module *M) {
+    const auto Empty = this->bottom();
+    AllStores = Empty;
     if (M == nullptr)
       return;
-    auto AllFacts = this->bottom();
+
+    std::vector<std::pair<const llvm::StoreInst *, std::size_t>> StoreFacts;
+    llvm::DenseMap<const llvm::Instruction *, std::size_t> InstIndices;
+
     for (auto &F : *M) {
       if (F.isDeclaration())
         continue;
+      fact_t ArgsFact = Empty;
       for (auto &Arg : F.args())
-        AllFacts.insert(&Arg);
-      for (auto &BB : F)
-        for (auto &I : BB)
-          if (llvm::isa<llvm::StoreInst>(&I) || !I.getType()->isVoidTy())
-            AllFacts.insert(&I);
+        ArgsFact.setIndex(ArgsFact.internIndex(&Arg));
+      if (!ArgsFact.empty())
+        CalleeArgs.try_emplace(&F, std::move(ArgsFact));
+
+      for (auto &BB : F) {
+        for (auto &I : BB) {
+          const bool IsStore = llvm::isa<llvm::StoreInst>(&I);
+          const bool IsNonVoid = !I.getType()->isVoidTy();
+          if (IsStore || IsNonVoid) {
+            const std::size_t Idx = AllStores.internIndex(&I);
+            InstIndices.try_emplace(&I, Idx);
+            if (IsStore) {
+              AllStores.setIndex(Idx);
+              StoreFacts.emplace_back(llvm::cast<llvm::StoreInst>(&I), Idx);
+            } else if (llvm::isa<llvm::CallBase>(&I)) {
+              CallIndices.try_emplace(&I, Idx);
+            }
+          }
+        }
+      }
     }
+    PreInternedCount = AllStores.universe()->size();
+
+    auto *Walker = MSSA != nullptr ? MSSA->getWalker() : nullptr;
 
     for (auto &F : *M) {
       if (F.isDeclaration())
         continue;
       for (auto &BB : F) {
         for (auto &I : BB) {
-          auto &Info = Transfers[&I];
-          Info.Gen = this->bottom();
-          Info.Kill = this->bottom();
-          auto Survivors = AllFacts;
-          bool HasKill = false;
-          if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-            HasKill = true;
-            if (MSSA != nullptr)
-              killStoresWithMemorySSA(Store, Survivors);
-            else if (AA == nullptr)
-              killAllStores(Survivors);
-            else
-              killAliasedStores(Store, Survivors);
-            Info.Gen.insert(Store);
-          } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
-            if (Call->mayWriteToMemory()) {
-              HasKill = true;
-              if (MSSA != nullptr)
-                killStoresWithMemorySSA(Call, Survivors);
-              else if (AA == nullptr)
-                killAllStores(Survivors);
-              else
-                killStoresModdedByCall(Call, Survivors);
+          const bool IsStore = llvm::isa<llvm::StoreInst>(&I);
+          const auto *Call =
+              !IsStore ? llvm::dyn_cast<llvm::CallBase>(&I) : nullptr;
+          const bool WritesMem =
+              IsStore || (Call != nullptr && Call->mayWriteToMemory());
+          const bool IsNonVoid = !I.getType()->isVoidTy();
+          if (!WritesMem && !IsNonVoid)
+            continue;
+
+          TransferInfo Info{Empty, Empty};
+          if (IsStore || IsNonVoid)
+            Info.Gen.setIndex(InstIndices.lookup(&I));
+
+          if (WritesMem) {
+            if (MSSA != nullptr) {
+              auto *MA = MSSA->getMemoryAccess(&I);
+              if (MA == nullptr) {
+                Info.Kill = AllStores;
+              } else {
+                for (const auto &Entry : StoreFacts) {
+                  auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+                  if (Walker->getClobberingMemoryAccess(MA, DefLoc) == MA)
+                    Info.Kill.setIndex(Entry.second);
+                }
+              }
+            } else if (AA == nullptr) {
+              Info.Kill = AllStores;
+            } else if (IsStore) {
+              auto StoreLoc =
+                  llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(&I));
+              for (const auto &Entry : StoreFacts) {
+                auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+                if (AA->alias(StoreLoc, DefLoc) != llvm::AliasResult::NoAlias)
+                  Info.Kill.setIndex(Entry.second);
+              }
+            } else {
+              for (const auto &Entry : StoreFacts) {
+                auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+                if (llvm::isModSet(AA->getModRefInfo(Call, DefLoc)))
+                  Info.Kill.setIndex(Entry.second);
+              }
             }
           }
-          if (!I.getType()->isVoidTy())
-            Info.Gen.insert(&I);
-          if (HasKill) {
-            Info.Kill = AllFacts;
-            Info.Kill.subtract(Survivors);
-          }
+
+          Transfers.try_emplace(&I, std::move(Info));
         }
       }
-    }
-  }
-
-  static void killAllStores(fact_t &Out) {
-    for (auto It = Out.begin(); It != Out.end();) {
-      if (llvm::isa<llvm::StoreInst>(*It)) {
-        It = Out.erase(It);
-      } else {
-        ++It;
-      }
-    }
-  }
-
-  void killAliasedStores(const llvm::StoreInst *Store, fact_t &Out) const {
-    if (AA == nullptr || Store == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    auto StoreLoc = llvm::MemoryLocation::get(Store);
-    for (auto It = Out.begin(); It != Out.end();) {
-      auto *Def = llvm::dyn_cast<llvm::StoreInst>(*It);
-      if (Def == nullptr) {
-        ++It;
-        continue;
-      }
-      auto DefLoc = llvm::MemoryLocation::get(Def);
-      if (AA->alias(StoreLoc, DefLoc) != llvm::AliasResult::NoAlias) {
-        It = Out.erase(It);
-        continue;
-      }
-      ++It;
-    }
-  }
-
-  void killStoresModdedByCall(const llvm::CallBase *Call, fact_t &Out) const {
-    if (AA == nullptr || Call == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    for (auto It = Out.begin(); It != Out.end();) {
-      auto *Def = llvm::dyn_cast<llvm::StoreInst>(*It);
-      if (Def == nullptr) {
-        ++It;
-        continue;
-      }
-      auto DefLoc = llvm::MemoryLocation::get(Def);
-      if (llvm::isModSet(AA->getModRefInfo(Call, DefLoc))) {
-        It = Out.erase(It);
-        continue;
-      }
-      ++It;
-    }
-  }
-
-  void killStoresWithMemorySSA(const llvm::Instruction *Inst,
-                               fact_t &Out) const {
-    if (MSSA == nullptr || Inst == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    auto *MA = MSSA->getMemoryAccess(Inst);
-    if (MA == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    auto *Walker = MSSA->getWalker();
-    for (auto It = Out.begin(); It != Out.end();) {
-      auto *Def = llvm::dyn_cast<llvm::StoreInst>(*It);
-      if (Def == nullptr) {
-        ++It;
-        continue;
-      }
-      auto DefLoc = llvm::MemoryLocation::get(Def);
-      auto *Clobber = Walker->getClobberingMemoryAccess(MA, DefLoc);
-      if (Clobber == MA) {
-        It = Out.erase(It);
-        continue;
-      }
-      ++It;
     }
   }
 };
 
 } // namespace
 
-InterReachingDefinitionsResult
-runInterElimReachingDefinitions(llvm::Function *Entry, llvm::AAResults *AA,
-                                llvm::MemorySSA *MSSA,
-                                const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
+InterReachingDefinitionsResult runInterElimReachingDefinitions(
+    llvm::Function *Entry, llvm::AAResults *AA, llvm::MemorySSA *MSSA,
+    const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
   InterReachingDefinitionsResult Out;
   if (Entry == nullptr || Entry->isDeclaration()) {
     return Out;

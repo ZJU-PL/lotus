@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/UninitializedVariables.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
@@ -11,11 +13,10 @@
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
-#include <algorithm>
-#include <iterator>
+#include <limits>
 #include <memory>
-#include <unordered_map>
-#include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace elimination {
 namespace {
@@ -45,150 +46,192 @@ public:
   }
 
   fact_t normalFlow(n_t Inst, const fact_t &In) override {
-    fact_t Out = In;
-    if (Inst == nullptr) {
+    auto It = Transfers.find(Inst);
+    if (It == Transfers.end())
+      return In;
+    const auto &Act = It->second;
+    auto UniversePtr = this->getAbstractDomain().universe();
+    const bool SameUniverse = (In.universe() == UniversePtr);
+
+    auto HasIndex = [&](std::size_t Idx, llvm::Value *Val) -> bool {
+      if (Idx == kInvalidIdx)
+        return false;
+      return SameUniverse ? In.testIndex(Idx) : (In.count(Val) != 0);
+    };
+    auto SetIndex = [&](fact_t &Out, std::size_t Idx, llvm::Value *Val) {
+      if (Idx == kInvalidIdx)
+        return;
+      if (SameUniverse)
+        Out.setIndex(Idx);
+      else
+        Out.insert(Val);
+    };
+
+    switch (Act.K) {
+    case ActionKind::InsertSelf: {
+      if (HasIndex(Act.DstIdx, Act.DstVal))
+        return In;
+      fact_t Out = In;
+      SetIndex(Out, Act.DstIdx, Act.DstVal);
       return Out;
     }
-
-    if (auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Inst)) {
-      Out.insert(Alloca);
+    case ActionKind::StoreAlwaysMark: {
+      if (HasIndex(Act.PtrNormIdx, Act.PtrNormVal))
+        return In;
+      fact_t Out = In;
+      SetIndex(Out, Act.PtrNormIdx, Act.PtrNormVal);
       return Out;
     }
-
-    if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
-      auto *Ptr = Store->getPointerOperand();
-      auto *Val = Store->getValueOperand();
-      if (Ptr == nullptr) {
+    case ActionKind::StoreAlwaysClear: {
+      if (In.empty())
+        return In;
+      fact_t Out = In;
+      Out.subtract(Act.ClearMask);
+      return Out;
+    }
+    case ActionKind::StoreConditional: {
+      if (HasIndex(Act.SrcIdx, Act.SrcVal)) {
+        if (HasIndex(Act.PtrNormIdx, Act.PtrNormVal))
+          return In;
+        fact_t Out = In;
+        SetIndex(Out, Act.PtrNormIdx, Act.PtrNormVal);
         return Out;
       }
-      if (llvm::isa<llvm::UndefValue>(Val) ||
-          llvm::isa<llvm::PoisonValue>(Val)) {
-        markAliasUninit(Out, Ptr);
-        return Out;
-      }
-      if (GuaranteedInitialized.count(Store)) {
-        clearAliasUninit(Out, Ptr);
-        clearAliasSetUninit(Out, Ptr);
-        return Out;
-      }
-
-      auto *StoredInst = llvm::dyn_cast<llvm::Instruction>(Val);
-      if (StoredInst != nullptr && In.count(StoredInst)) {
-        markAliasUninit(Out, Ptr);
-      } else {
-        clearAliasUninit(Out, Ptr);
-        clearAliasSetUninit(Out, Ptr);
-      }
+      if (In.empty())
+        return In;
+      fact_t Out = In;
+      Out.subtract(Act.ClearMask);
       return Out;
     }
-
-    if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(Inst)) {
-      if (In.count(normalizeMaybePointer(Load->getPointerOperand()))) {
-        Out.insert(Load);
-      }
+    case ActionKind::PropagateIfSet: {
+      if (!HasIndex(Act.SrcIdx, Act.SrcVal) ||
+          HasIndex(Act.DstIdx, Act.DstVal))
+        return In;
+      fact_t Out = In;
+      SetIndex(Out, Act.DstIdx, Act.DstVal);
       return Out;
     }
-
-    if (auto *Bitcast = llvm::dyn_cast<llvm::BitCastInst>(Inst)) {
-      if (In.count(normalizeMaybePointer(Bitcast->getOperand(0)))) {
-        Out.insert(Bitcast);
-      }
+    case ActionKind::PropagateAny2: {
+      if ((!HasIndex(Act.SrcIdx, Act.SrcVal) &&
+           !HasIndex(Act.SrcIdx2, Act.SrcVal2)) ||
+          HasIndex(Act.DstIdx, Act.DstVal))
+        return In;
+      fact_t Out = In;
+      SetIndex(Out, Act.DstIdx, Act.DstVal);
       return Out;
     }
-
-    if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Inst)) {
-      if (In.count(normalizeMaybePointer(GEP->getPointerOperand()))) {
-        Out.insert(GEP);
-      }
-      return Out;
-    }
-
-    if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(Inst)) {
-      for (auto &IncomingUse : Phi->incoming_values()) {
-        if (In.count(IncomingUse.get())) {
-          Out.insert(Phi);
+    case ActionKind::PropagatePhi: {
+      if (HasIndex(Act.DstIdx, Act.DstVal))
+        return In;
+      bool AnySet = false;
+      for (std::size_t K = 0; K < Act.PhiSrcs.size(); ++K) {
+        if (HasIndex(Act.PhiSrcs[K].first, Act.PhiSrcs[K].second)) {
+          AnySet = true;
           break;
         }
       }
+      if (!AnySet)
+        return In;
+      fact_t Out = In;
+      SetIndex(Out, Act.DstIdx, Act.DstVal);
       return Out;
     }
-
-    if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(Inst)) {
-      if (In.count(normalizeMaybePointer(Select->getTrueValue())) ||
-          In.count(normalizeMaybePointer(Select->getFalseValue()))) {
-        Out.insert(Select);
-      }
-      return Out;
     }
-
-    if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(Inst)) {
-      if (In.count(normalizeMaybePointer(Cast->getOperand(0)))) {
-        Out.insert(Cast);
-      }
-      return Out;
-    }
-
-    if (auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(Inst)) {
-      if (In.count(normalizeMaybePointer(Freeze->getOperand(0)))) {
-        Out.insert(Freeze);
-      }
-      return Out;
-    }
-
-    if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
-      handleMemIntrinsics(Call, Out);
-      return Out;
-    }
-
-    return Out;
+    return In;
   }
 
   fact_t callFlow(n_t CallSite, f_t Callee, const fact_t &In) override {
-    fact_t Out = this->bottom();
+    if (In.empty())
+      return this->bottom();
+    fact_t Out = retainGlobals(In);
     auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
     if (Call == nullptr || Callee == nullptr) {
       return Out;
     }
 
+    const bool SameUniverse = (In.universe() == GlobalMask.universe());
     llvm_inter::forEachActualFormalPair(
         Call, Callee,
         [&](llvm::Value *Actual, llvm::Argument *Formal, unsigned /*Index*/) {
-          if (In.count(Actual) ||
-              (Actual != nullptr && Actual->getType()->isPointerTy() &&
-               In.count(normalizeMaybePointer(Actual)))) {
+          bool Uninit = false;
+          if (SameUniverse) {
+            const std::size_t ActIdx = IndexOf(Actual);
+            if (ActIdx != kInvalidIdx && In.testIndex(ActIdx)) {
+              Uninit = true;
+            } else if (Actual != nullptr && Actual->getType()->isPointerTy()) {
+              const std::size_t NormIdx = IndexOf(normalizeMaybePointer(Actual));
+              Uninit = (NormIdx != kInvalidIdx && In.testIndex(NormIdx));
+            }
+          } else {
+            Uninit = In.count(Actual) ||
+                     (Actual != nullptr && Actual->getType()->isPointerTy() &&
+                      In.count(normalizeMaybePointer(Actual)));
+          }
+          if (Uninit) {
+            if (SameUniverse) {
+              const std::size_t FormIdx = IndexOf(Formal);
+              if (FormIdx != kInvalidIdx) {
+                Out.setIndex(FormIdx);
+                return;
+              }
+            }
             Out.insert(Formal);
           }
         });
 
-    llvm_inter::copyGlobalValueFacts(In, Out);
     return Out;
   }
 
   fact_t returnFlow(n_t CallSite, f_t Callee, n_t ExitStmt, n_t /*RetSite*/,
                     const fact_t &In) override {
-    fact_t Out = this->bottom();
+    if (In.empty())
+      return this->bottom();
+    fact_t Out = retainGlobals(In);
     auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
     auto *Ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(ExitStmt);
     if (Call == nullptr) {
       return Out;
     }
 
-    llvm_inter::copyGlobalValueFacts(In, Out);
-
+    const bool SameUniverse = (In.universe() == GlobalMask.universe());
     if (Callee != nullptr) {
       llvm_inter::forEachActualFormalPair(
           Call, Callee,
           [&](llvm::Value *Actual, llvm::Argument *Formal, unsigned /*Index*/) {
-            if (Formal->getType()->isPointerTy() && In.count(Formal) &&
-                Actual != nullptr) {
-              Out.insert(normalizePointer(Actual));
+            if (!Formal->getType()->isPointerTy() || Actual == nullptr)
+              return;
+            bool FormalUninit = false;
+            if (SameUniverse) {
+              const std::size_t FormIdx = IndexOf(Formal);
+              FormalUninit = (FormIdx != kInvalidIdx && In.testIndex(FormIdx));
+            } else {
+              FormalUninit = In.count(Formal) != 0;
+            }
+            if (FormalUninit) {
+              llvm::Value *Norm = normalizePointer(Actual);
+              if (SameUniverse) {
+                const std::size_t NormIdx = IndexOf(Norm);
+                if (NormIdx != kInvalidIdx) {
+                  Out.setIndex(NormIdx);
+                  return;
+                }
+              }
+              Out.insert(Norm);
             }
           });
     }
 
-    if (llvm_inter::hasConcreteReturnValue(Call, Ret) &&
-        In.count(Ret->getReturnValue())) {
-      Out.insert(CallSite);
+    if (llvm_inter::hasConcreteReturnValue(Call, Ret)) {
+      llvm::Value *RV = Ret->getReturnValue();
+      const bool RetUninit =
+          SameUniverse ? (IndexOf(RV) != kInvalidIdx && In.testIndex(IndexOf(RV)))
+                       : (In.count(RV) != 0);
+      if (RetUninit) {
+        if (SameUniverse && IndexOf(CallSite) != kInvalidIdx)
+          Out.setIndex(IndexOf(CallSite));
+        else
+          Out.insert(CallSite);
+      }
     }
     return Out;
   }
@@ -210,82 +253,318 @@ public:
   }
 
 private:
+  static constexpr std::size_t kInvalidIdx =
+      std::numeric_limits<std::size_t>::max();
+
+  enum class ActionKind : std::uint8_t {
+    InsertSelf,
+    StoreAlwaysMark,
+    StoreAlwaysClear,
+    StoreConditional,
+    PropagateIfSet,
+    PropagateAny2,
+    PropagatePhi
+  };
+
+  struct TransferAction {
+    ActionKind K = ActionKind::InsertSelf;
+    std::size_t DstIdx = kInvalidIdx;
+    std::size_t SrcIdx = kInvalidIdx;
+    std::size_t SrcIdx2 = kInvalidIdx;
+    std::size_t PtrNormIdx = kInvalidIdx;
+    llvm::Value *DstVal = nullptr;
+    llvm::Value *SrcVal = nullptr;
+    llvm::Value *SrcVal2 = nullptr;
+    llvm::Value *PtrNormVal = nullptr;
+    fact_t ClearMask;
+    llvm::SmallVector<std::pair<std::size_t, llvm::Value *>, 4> PhiSrcs;
+  };
+
   const llvm::DataLayout *DL = nullptr;
   llvm::AAResults *AA = nullptr;
   llvm::AssumptionCache *AC = nullptr;
   llvm::DominatorTree *DT = nullptr;
-  std::unordered_map<const llvm::Value *, const llvm::Value *> BaseCache;
-  std::unordered_map<const llvm::Value *, fact_t> BaseClear;
-  std::unordered_map<const llvm::Value *, fact_t> AliasClear;
-  std::unordered_set<const llvm::StoreInst *> GuaranteedInitialized;
+  llvm::DenseMap<const llvm::Value *, std::size_t> ValIndices;
+  llvm::DenseMap<const llvm::Value *, const llvm::Value *> BaseCache;
+  llvm::DenseMap<const llvm::Instruction *, TransferAction> Transfers;
+  fact_t GlobalMask;
+  std::size_t PreInternedCount = 0;
+
+  std::size_t IndexOf(const llvm::Value *V) const {
+    if (V == nullptr)
+      return kInvalidIdx;
+    auto It = ValIndices.find(V);
+    return It != ValIndices.end() ? It->second : kInvalidIdx;
+  }
+
+  fact_t retainGlobals(const fact_t &In) const {
+    if (In.universe() == GlobalMask.universe() &&
+        In.universe()->size() == PreInternedCount) {
+      return fact_t::filter(In, GlobalMask);
+    }
+    fact_t Out = this->bottom();
+    llvm_inter::copyGlobalValueFacts(In, Out);
+    return Out;
+  }
 
   void buildTransferCache(llvm::Module *M) {
+    const auto Empty = this->bottom();
+    GlobalMask = Empty;
     if (M == nullptr)
       return;
-    std::vector<llvm::Value *> Values;
-    std::unordered_set<llvm::Value *> Seen;
-    auto Record = [&](llvm::Value *V) {
-      if (V != nullptr && Seen.insert(V).second)
-        Values.push_back(V);
+    (void)DL;
+
+    std::vector<llvm::Value *> PointerValues;
+    auto Intern = [&](llvm::Value *V) -> std::size_t {
+      if (V == nullptr)
+        return kInvalidIdx;
+      auto It = ValIndices.find(V);
+      if (It != ValIndices.end())
+        return It->second;
+      const std::size_t Idx = GlobalMask.internIndex(V);
+      ValIndices.try_emplace(V, Idx);
+      if (llvm::isa<llvm::GlobalValue>(V))
+        GlobalMask.setIndex(Idx);
+      if (V->getType()->isPointerTy()) {
+        PointerValues.push_back(V);
+        const auto *Base = llvm::getUnderlyingObject(V);
+        BaseCache.try_emplace(V, Base);
+        if (Base != nullptr && ValIndices.find(Base) == ValIndices.end()) {
+          auto *BaseMut = const_cast<llvm::Value *>(Base);
+          const std::size_t BaseIdx = GlobalMask.internIndex(BaseMut);
+          ValIndices.try_emplace(Base, BaseIdx);
+          if (llvm::isa<llvm::GlobalValue>(BaseMut))
+            GlobalMask.setIndex(BaseIdx);
+        }
+      }
+      return Idx;
     };
+
     for (auto &F : *M) {
       if (F.isDeclaration())
         continue;
       for (auto &Arg : F.args())
-        Record(&Arg);
+        Intern(&Arg);
       for (auto &BB : F) {
         for (auto &I : BB) {
-          Record(&I);
+          Intern(&I);
           for (auto &Op : I.operands())
-            Record(Op.get());
-          if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-            if (llvm::isGuaranteedNotToBeUndefOrPoison(Store->getValueOperand(),
-                                                       AC, Store, DT))
-              GuaranteedInitialized.insert(Store);
-          }
+            Intern(Op.get());
         }
       }
     }
+    PreInternedCount = GlobalMask.universe()->size();
 
-    auto Universe = this->bottom();
-    for (auto *V : Values) {
-      Universe.insert(V);
-      if (!V->getType()->isPointerTy())
-        continue;
-      const auto *Base = llvm::getUnderlyingObject(V);
-      BaseCache[V] = Base;
-      if (Base != nullptr)
-        Universe.insert(const_cast<llvm::Value *>(Base));
-    }
-    for (auto *Candidate : Values) {
-      if (!Candidate->getType()->isPointerTy())
-        continue;
+    llvm::DenseMap<const llvm::Value *, fact_t> BaseClear;
+    for (llvm::Value *Candidate : PointerValues) {
       const auto *Base = getBaseObject(Candidate);
       const auto *Norm = Base != nullptr ? Base : Candidate;
       auto It = BaseClear.find(Norm);
       if (It == BaseClear.end())
-        It = BaseClear.emplace(Norm, this->bottom()).first;
-      It->second.insert(Candidate);
-      It->second.insert(const_cast<llvm::Value *>(Norm));
+        It = BaseClear.try_emplace(Norm, Empty).first;
+      It->second.setIndex(IndexOf(Candidate));
+      It->second.setIndex(IndexOf(Norm));
     }
-    if (AA == nullptr)
-      return;
-    for (auto *Ptr : Values) {
-      if (!Ptr->getType()->isPointerTy())
-        continue;
-      auto Kill = this->bottom();
+
+    llvm::DenseMap<const llvm::Value *, fact_t> AliasClear;
+    auto GetAliasClear = [&](llvm::Value *Ptr) -> const fact_t * {
+      if (AA == nullptr || Ptr == nullptr)
+        return nullptr;
+      auto It = AliasClear.find(Ptr);
+      if (It != AliasClear.end())
+        return &It->second;
+      fact_t Kill = Empty;
       llvm::MemoryLocation StoreLoc(
           Ptr, llvm::LocationSize::beforeOrAfterPointer(), llvm::AAMDNodes());
-      for (auto *Candidate : Values) {
-        if (!Candidate->getType()->isPointerTy())
-          continue;
+      for (llvm::Value *Candidate : PointerValues) {
         llvm::MemoryLocation CandLoc(Candidate,
                                      llvm::LocationSize::beforeOrAfterPointer(),
                                      llvm::AAMDNodes());
         if (AA->alias(StoreLoc, CandLoc) != llvm::AliasResult::NoAlias)
-          Kill.insert(Candidate);
+          Kill.setIndex(IndexOf(Candidate));
       }
-      AliasClear.emplace(Ptr, std::move(Kill));
+      return &AliasClear.try_emplace(Ptr, std::move(Kill)).first->second;
+    };
+
+    auto BuildClearMask = [&](llvm::Value *Ptr, bool IncludeAA) -> fact_t {
+      const auto *Base = getBaseObject(Ptr);
+      const auto *Norm = Base != nullptr ? Base : Ptr;
+      auto BaseIt = BaseClear.find(Norm);
+      fact_t Mask = BaseIt != BaseClear.end() ? BaseIt->second : Empty;
+      if (BaseIt == BaseClear.end()) {
+        if (std::size_t NormIdx = IndexOf(Norm); NormIdx != kInvalidIdx)
+          Mask.setIndex(NormIdx);
+      }
+      if (IncludeAA) {
+        if (const auto *AliasMask = GetAliasClear(Ptr))
+          Mask.unionWith(*AliasMask);
+      }
+      return Mask;
+    };
+
+    for (auto &F : *M) {
+      if (F.isDeclaration())
+        continue;
+      for (auto &BB : F) {
+        for (auto &I : BB) {
+          if (auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+            TransferAction Act;
+            Act.K = ActionKind::InsertSelf;
+            Act.DstVal = Alloca;
+            Act.DstIdx = IndexOf(Alloca);
+            Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            auto *Ptr = Store->getPointerOperand();
+            auto *Val = Store->getValueOperand();
+            if (Ptr == nullptr)
+              continue;
+            llvm::Value *NormPtr = normalizePointer(Ptr);
+            const std::size_t NormIdx = IndexOf(NormPtr);
+
+            TransferAction Act;
+            Act.PtrNormVal = NormPtr;
+            Act.PtrNormIdx = NormIdx;
+            if (llvm::isa<llvm::UndefValue>(Val) ||
+                llvm::isa<llvm::PoisonValue>(Val)) {
+              Act.K = ActionKind::StoreAlwaysMark;
+              Transfers.try_emplace(&I, std::move(Act));
+              continue;
+            }
+
+            Act.ClearMask = BuildClearMask(Ptr, /*IncludeAA=*/true);
+            if (llvm::isGuaranteedNotToBeUndefOrPoison(Val, AC, Store, DT)) {
+              Act.K = ActionKind::StoreAlwaysClear;
+              Transfers.try_emplace(&I, std::move(Act));
+              continue;
+            }
+
+            if (auto *StoredInst = llvm::dyn_cast<llvm::Instruction>(Val)) {
+              Act.K = ActionKind::StoreConditional;
+              Act.SrcVal = StoredInst;
+              Act.SrcIdx = IndexOf(StoredInst);
+            } else {
+              Act.K = ActionKind::StoreAlwaysClear;
+            }
+            Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+            llvm::Value *Src = normalizeMaybePointer(Load->getPointerOperand());
+            TransferAction Act;
+            Act.K = ActionKind::PropagateIfSet;
+            Act.SrcVal = Src;
+            Act.SrcIdx = IndexOf(Src);
+            Act.DstVal = Load;
+            Act.DstIdx = IndexOf(Load);
+            Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+            llvm::Value *Src = normalizeMaybePointer(GEP->getPointerOperand());
+            TransferAction Act;
+            Act.K = ActionKind::PropagateIfSet;
+            Act.SrcVal = Src;
+            Act.SrcIdx = IndexOf(Src);
+            Act.DstVal = GEP;
+            Act.DstIdx = IndexOf(GEP);
+            Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+            TransferAction Act;
+            Act.K = ActionKind::PropagatePhi;
+            Act.DstVal = Phi;
+            Act.DstIdx = IndexOf(Phi);
+            for (auto &IncomingUse : Phi->incoming_values()) {
+              llvm::Value *Inc = IncomingUse.get();
+              Act.PhiSrcs.emplace_back(IndexOf(Inc), Inc);
+            }
+            if (!Act.PhiSrcs.empty())
+              Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+            llvm::Value *TVal = normalizeMaybePointer(Select->getTrueValue());
+            llvm::Value *FVal = normalizeMaybePointer(Select->getFalseValue());
+            TransferAction Act;
+            Act.K = ActionKind::PropagateAny2;
+            Act.SrcVal = TVal;
+            Act.SrcIdx = IndexOf(TVal);
+            Act.SrcVal2 = FVal;
+            Act.SrcIdx2 = IndexOf(FVal);
+            Act.DstVal = Select;
+            Act.DstIdx = IndexOf(Select);
+            Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
+            llvm::Value *Src = normalizeMaybePointer(Cast->getOperand(0));
+            TransferAction Act;
+            Act.K = ActionKind::PropagateIfSet;
+            Act.SrcVal = Src;
+            Act.SrcIdx = IndexOf(Src);
+            Act.DstVal = Cast;
+            Act.DstIdx = IndexOf(Cast);
+            Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(&I)) {
+            llvm::Value *Src = normalizeMaybePointer(Freeze->getOperand(0));
+            TransferAction Act;
+            Act.K = ActionKind::PropagateIfSet;
+            Act.SrcVal = Src;
+            Act.SrcIdx = IndexOf(Src);
+            Act.DstVal = Freeze;
+            Act.DstIdx = IndexOf(Freeze);
+            Transfers.try_emplace(&I, std::move(Act));
+            continue;
+          }
+
+          if (auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            auto *Callee = Call->getCalledFunction();
+            if (Callee == nullptr || Call->arg_size() < 2)
+              continue;
+            const auto ID = Callee->getIntrinsicID();
+            if (ID == llvm::Intrinsic::memset) {
+              auto *Dest = Call->getArgOperand(0);
+              auto *Val = Call->getArgOperand(1);
+              llvm::Value *NormDest = normalizePointer(Dest);
+              TransferAction Act;
+              Act.PtrNormVal = NormDest;
+              Act.PtrNormIdx = IndexOf(NormDest);
+              if (llvm::isa<llvm::UndefValue>(Val)) {
+                Act.K = ActionKind::StoreAlwaysMark;
+              } else {
+                Act.K = ActionKind::StoreAlwaysClear;
+                Act.ClearMask = BuildClearMask(Dest, /*IncludeAA=*/false);
+              }
+              Transfers.try_emplace(&I, std::move(Act));
+            } else if (ID == llvm::Intrinsic::memcpy ||
+                       ID == llvm::Intrinsic::memmove) {
+              auto *Dest = Call->getArgOperand(0);
+              auto *Src = Call->getArgOperand(1);
+              llvm::Value *NormDest = normalizePointer(Dest);
+              TransferAction Act;
+              Act.K = ActionKind::StoreConditional;
+              Act.SrcVal = Src;
+              Act.SrcIdx = IndexOf(Src);
+              Act.PtrNormVal = NormDest;
+              Act.PtrNormIdx = IndexOf(NormDest);
+              Act.ClearMask = BuildClearMask(Dest, /*IncludeAA=*/false);
+              Transfers.try_emplace(&I, std::move(Act));
+            }
+          }
+        }
+      }
     }
   }
 
@@ -308,68 +587,14 @@ private:
     }
     return V;
   }
-
-  void clearAliasUninit(fact_t &Out, const llvm::Value *Ptr) const {
-    auto *Base = getBaseObject(Ptr);
-    auto *Norm = Base != nullptr ? Base : Ptr;
-    auto It = BaseClear.find(Norm);
-    if (It != BaseClear.end())
-      Out.subtract(It->second);
-    else
-      Out.erase(const_cast<llvm::Value *>(Norm));
-  }
-
-  void markAliasUninit(fact_t &Out, llvm::Value *Ptr) const {
-    Out.insert(normalizePointer(Ptr));
-  }
-
-  void clearAliasSetUninit(fact_t &Out, llvm::Value *Ptr) const {
-    if (AA == nullptr || Ptr == nullptr) {
-      return;
-    }
-    auto It = AliasClear.find(Ptr);
-    if (It != AliasClear.end())
-      Out.subtract(It->second);
-  }
-
-  static bool isMemIntrinsic(llvm::Function *Callee, llvm::Intrinsic::ID ID) {
-    return Callee != nullptr && Callee->getIntrinsicID() == ID;
-  }
-
-  void handleMemIntrinsics(llvm::CallBase *Call, fact_t &Out) const {
-    auto *Callee = Call->getCalledFunction();
-    if (isMemIntrinsic(Callee, llvm::Intrinsic::memset)) {
-      if (Call->arg_size() >= 2) {
-        auto *Dest = Call->getArgOperand(0);
-        auto *Val = Call->getArgOperand(1);
-        if (!llvm::isa<llvm::UndefValue>(Val)) {
-          clearAliasUninit(Out, Dest);
-        } else {
-          markAliasUninit(Out, Dest);
-        }
-      }
-      return;
-    }
-    if (isMemIntrinsic(Callee, llvm::Intrinsic::memcpy) ||
-        isMemIntrinsic(Callee, llvm::Intrinsic::memmove)) {
-      if (Call->arg_size() >= 2) {
-        auto *Dest = Call->getArgOperand(0);
-        auto *Src = Call->getArgOperand(1);
-        if (Out.count(Src)) {
-          markAliasUninit(Out, Dest);
-        } else {
-          clearAliasUninit(Out, Dest);
-        }
-      }
-    }
-  }
 };
 
 } // namespace
 
 InterUninitializedVariablesResult runInterElimUninitializedVariables(
     llvm::Function *Entry, llvm::AAResults *AA, llvm::AssumptionCache *AC,
-    llvm::DominatorTree *DT, const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
+    llvm::DominatorTree *DT, const dataflow::controlflow::InterCFG *ICF,
+    EliminationOptions Options) {
   InterUninitializedVariablesResult Out;
   if (Entry == nullptr || Entry->isDeclaration()) {
     return Out;

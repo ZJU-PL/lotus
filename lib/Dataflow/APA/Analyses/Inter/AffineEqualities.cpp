@@ -9,9 +9,13 @@
 #include "Dataflow/APA/Solver/Inter/ContextSolver.h"
 
 #include <algorithm>
+#include <optional>
 #include <unordered_set>
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
@@ -63,15 +67,44 @@ public:
     if (T.inst == nullptr)
       return In;
 
-    Relation out = In;
+    const auto Key = std::make_pair(T.inst, T.succ);
+    if (NoOpEdges.contains(Key))
+      return In;
+    if (auto Found = EdgeTransferCache.find(Key);
+        Found != EdgeTransferCache.end()) {
+      return D::extend(Found->second, In);
+    }
+
+    Relation Composed = D::identity();
+    bool HasTransfer = false;
+    auto ComposeStep = [&](const Relation &Step) {
+      if (!HasTransfer) {
+        Composed = Step;
+        HasTransfer = true;
+      } else {
+        Composed = D::extend(Step, Composed);
+      }
+    };
+
     if (!llvm::isa<llvm::PHINode>(T.inst) && instructionHasEffect(*T.inst))
-      out = D::extend(instructionTransfer(*T.inst), out);
+      ComposeStep(instructionTransfer(*T.inst));
 
     if (auto *Succ = T.succ; Succ != nullptr && edgeHasCondition(*T.inst))
-      out = D::extend(edgeTransferRelation(*T.inst, *Succ), out);
+      ComposeStep(edgeTransferRelation(*T.inst, *Succ));
     if (auto *Succ = T.succ; Succ != nullptr && edgeEntersPhi(*T.inst, *Succ))
-      out = D::extend(phiTransferForEdge(*T.inst, *Succ), out);
-    return out;
+      ComposeStep(phiTransferForEdge(*T.inst, *Succ));
+
+    if (!HasTransfer || Composed.identity) {
+      if (NoOpEdges.size() < 65536)
+        NoOpEdges.insert(Key);
+      return In;
+    }
+
+    fact_t Out = D::extend(Composed, In);
+    if (EdgeTransferCache.size() >= 256)
+      EdgeTransferCache.clear();
+    EdgeTransferCache.try_emplace(Key, std::move(Composed));
+    return Out;
   }
 
   n_t transferNode(const transfer_t &T) const override { return T.inst; }
@@ -85,7 +118,16 @@ public:
     auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
     if (Call == nullptr || Callee == nullptr)
       return D::zero();
-    return D::project(D::extend(callEntryTransfer(*Call, *Callee), In));
+    const auto Key = std::make_pair(Call, Callee);
+    auto It = CallEntryCache.find(Key);
+    if (It == CallEntryCache.end()) {
+      if (CallEntryCache.size() >= 256)
+        CallEntryCache.clear();
+      It = CallEntryCache
+               .try_emplace(Key, callEntryTransfer(*Call, *Callee))
+               .first;
+    }
+    return D::project(D::extend(It->second, In));
   }
 
   fact_t returnFlow(n_t CallSite, f_t Callee, n_t ExitStmt, n_t RetSite,
@@ -102,8 +144,16 @@ public:
     if (Call == nullptr || Callee == nullptr || ExitStmt == nullptr)
       return CallerFact;
 
-    Relation returned =
-        D::extend(callReturnTransfer(*Call, *Callee, ExitStmt), CalleeExit);
+    const auto Key = std::make_pair(Call, ExitStmt);
+    auto It = CallReturnCache.find(Key);
+    if (It == CallReturnCache.end()) {
+      if (CallReturnCache.size() >= 256)
+        CallReturnCache.clear();
+      It = CallReturnCache
+               .try_emplace(Key, callReturnTransfer(*Call, *Callee, ExitStmt))
+               .first;
+    }
+    Relation returned = D::extend(It->second, CalleeExit);
     auto LocalIt = FunctionLocals.find(Call->getFunction());
     const std::vector<const llvm::Value *> &locals =
         LocalIt != FunctionLocals.end() ? LocalIt->second : EmptyLocals;
@@ -114,15 +164,20 @@ public:
                        const std::vector<f_t> &Callees,
                        const fact_t &In) override {
     (void)RetSite;
+    (void)Callees;
     if (CallSite == nullptr)
       return In;
     auto *Call = llvm::dyn_cast<llvm::CallBase>(CallSite);
     if (Call == nullptr || Call->getType()->isVoidTy() ||
         !D::isTrackedValue(Call))
       return In;
-    if (Callees.empty())
-      return D::extend(D::makeForget(Call), In);
-    return D::extend(D::makeForget(Call), In);
+    auto It = ForgetCache.find(Call);
+    if (It == ForgetCache.end()) {
+      if (ForgetCache.size() >= 256)
+        ForgetCache.clear();
+      It = ForgetCache.try_emplace(Call, D::makeForget(Call)).first;
+    }
+    return D::extend(It->second, In);
   }
 
   std::unordered_map<n_t, fact_t> initialSeeds() override {
@@ -144,6 +199,15 @@ private:
   std::vector<const llvm::Value *> EmptyLocals;
   InterAffineVocabularyMode VocabularyMode;
   std::size_t MaxTrackedValues = 0;
+  mutable llvm::DenseSet<std::pair<n_t, n_t>> NoOpEdges;
+  mutable llvm::DenseMap<std::pair<n_t, n_t>, Relation> EdgeTransferCache;
+  mutable llvm::DenseMap<std::pair<const llvm::CallBase *, const llvm::Function *>,
+                         Relation>
+      CallEntryCache;
+  mutable llvm::DenseMap<std::pair<const llvm::CallBase *, const llvm::Instruction *>,
+                         Relation>
+      CallReturnCache;
+  mutable llvm::DenseMap<const llvm::Value *, Relation> ForgetCache;
 
   static std::vector<llvm::Function *> findEntryPoints(llvm::Module &M) {
     std::vector<llvm::Function *> Entries;
@@ -357,6 +421,12 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
   if (Result == nullptr)
     return Out;
 
+  llvm::DenseMap<const llvm::Instruction *,
+                 llvm::SmallVector<ResultT::ContextKey, 2>>
+      ContextsByInst;
+  for (const auto &Entry : Result->getINMap())
+    ContextsByInst[Entry.first.Inst].push_back(Entry.first);
+
   for (auto &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
@@ -365,7 +435,10 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
     for (auto *Exit : ICF->getExitPointsOf(&F)) {
       if (Exit == nullptr)
         continue;
-      for (const auto &Key : Result->contextsForInstruction(Exit)) {
+      auto CtxIt = ContextsByInst.find(Exit);
+      if (CtxIt == ContextsByInst.end())
+        continue;
+      for (const auto &Key : CtxIt->second) {
         const auto *Fact = Result->tryOUT(Key);
         if (Fact == nullptr)
           continue;
@@ -387,7 +460,10 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
         auto *PredTerm = PredBB->getTerminator();
         if (PredTerm == nullptr)
           continue;
-        for (const auto &Key : Result->contextsForInstruction(PredTerm)) {
+        auto CtxIt = ContextsByInst.find(PredTerm);
+        if (CtxIt == ContextsByInst.end())
+          continue;
+        for (const auto &Key : CtxIt->second) {
           const auto *Fact = Result->tryOUT(Key);
           if (Fact == nullptr)
             continue;
@@ -400,12 +476,16 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
       }
 
       if (!HaveBlock) {
-        for (const auto &Key : Result->contextsForInstruction(EntryInst)) {
-          const auto *Fact = Result->tryIN(Key);
-          if (Fact == nullptr)
-            continue;
-          BlockRelation = HaveBlock ? D::combine(BlockRelation, *Fact) : *Fact;
-          HaveBlock = true;
+        auto CtxIt = ContextsByInst.find(EntryInst);
+        if (CtxIt != ContextsByInst.end()) {
+          for (const auto &Key : CtxIt->second) {
+            const auto *Fact = Result->tryIN(Key);
+            if (Fact == nullptr)
+              continue;
+            BlockRelation =
+                HaveBlock ? D::combine(BlockRelation, *Fact) : *Fact;
+            HaveBlock = true;
+          }
         }
       }
       if (HaveBlock)

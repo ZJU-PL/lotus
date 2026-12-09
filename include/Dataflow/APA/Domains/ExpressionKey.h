@@ -1,13 +1,16 @@
 #pragma once
 
+#include "llvm/ADT/DenseMapInfo.h"
+#include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/InstrTypes.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Metadata.h"
 #include "llvm/IR/Operator.h"
 #include "llvm/IR/Type.h"
 
+#include <cstdint>
 #include <tuple>
-#include <vector>
 
 namespace elimination {
 
@@ -20,7 +23,7 @@ struct ExpressionKey {
   unsigned Opcode = 0;
   unsigned Predicate = 0;
   const llvm::Type *Ty = nullptr;
-  std::vector<const llvm::Value *> Ops;
+  llvm::SmallVector<const llvm::Value *, 4> Ops;
   unsigned FMF = 0;
   unsigned OverflowFlags = 0;
   bool Exact = false;
@@ -178,4 +181,55 @@ inline const llvm::Value *getLoadPointerOperand(const ExpressionKey &Key) {
 }
 
 } // namespace elimination
+
+namespace llvm {
+template <> struct DenseMapInfo<elimination::ExpressionKey> {
+  static inline elimination::ExpressionKey getEmptyKey() {
+    elimination::ExpressionKey Key;
+    Key.Opcode = ~0u;
+    return Key;
+  }
+  static inline elimination::ExpressionKey getTombstoneKey() {
+    elimination::ExpressionKey Key;
+    Key.Opcode = ~0u - 1;
+    return Key;
+  }
+  static unsigned getHashValue(const elimination::ExpressionKey &Key) {
+    auto Mix = [](std::uint64_t Seed, std::uint64_t V) {
+      Seed ^= V + 0x9e3779b97f4a7c15ULL + (Seed << 6) + (Seed >> 2);
+      return Seed;
+    };
+    auto PtrBits = [](const void *P) {
+      return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(P));
+    };
+    std::uint64_t H = static_cast<std::uint64_t>(Key.Opcode) |
+                      (static_cast<std::uint64_t>(Key.Predicate) << 32);
+    H = Mix(H, PtrBits(Key.Ty));
+    H = Mix(H, static_cast<std::uint64_t>(Key.FMF) |
+                   (static_cast<std::uint64_t>(Key.OverflowFlags) << 16) |
+                   (static_cast<std::uint64_t>(Key.Exact) << 32) |
+                   (static_cast<std::uint64_t>(Key.IsVolatile) << 33) |
+                   (static_cast<std::uint64_t>(Key.IsAtomic) << 34) |
+                   (static_cast<std::uint64_t>(Key.Ordering) << 35) |
+                   (static_cast<std::uint64_t>(Key.SyncScopeID) << 40));
+    if (Key.MemoryAccess != nullptr)
+      H = Mix(H, PtrBits(Key.MemoryAccess));
+    if (Key.AATags.TBAA || Key.AATags.TBAAStruct || Key.AATags.Scope ||
+        Key.AATags.NoAlias) {
+      H = Mix(H, PtrBits(Key.AATags.TBAA));
+      H = Mix(H, PtrBits(Key.AATags.TBAAStruct));
+      H = Mix(H, PtrBits(Key.AATags.Scope));
+      H = Mix(H, PtrBits(Key.AATags.NoAlias));
+    }
+    H = Mix(H, static_cast<std::uint64_t>(Key.Ops.size()));
+    for (const auto *Op : Key.Ops)
+      H = Mix(H, PtrBits(Op));
+    return static_cast<unsigned>(H ^ (H >> 32));
+  }
+  static bool isEqual(const elimination::ExpressionKey &Lhs,
+                      const elimination::ExpressionKey &Rhs) {
+    return Lhs == Rhs;
+  }
+};
+} // namespace llvm
 

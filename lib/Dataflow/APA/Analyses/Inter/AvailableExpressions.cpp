@@ -1,5 +1,6 @@
 #include "Dataflow/APA/Analyses/Inter/AvailableExpressions.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
@@ -8,8 +9,7 @@
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include <memory>
-#include <set>
-#include <unordered_map>
+#include <utility>
 
 namespace elimination {
 namespace {
@@ -35,22 +35,6 @@ bool isCandidateExpression(const llvm::Instruction *Inst) {
          llvm::isSafeToSpeculativelyExecute(Inst);
 }
 
-AvailableExpressionsDomain makeDomain(llvm::Function *Entry) {
-  AvailableExpressionsFact Universe;
-  auto *M = Entry != nullptr ? Entry->getParent() : nullptr;
-  if (M != nullptr) {
-    for (auto &F : *M) {
-      for (auto &BB : F) {
-        for (auto &I : BB) {
-          if (isCandidateExpression(&I))
-            Universe.insert(makeExpressionKey(&I));
-        }
-      }
-    }
-  }
-  return AvailableExpressionsDomain(Universe);
-}
-
 bool allCalleesDefined(const std::vector<llvm::Function *> &Callees) {
   if (Callees.empty())
     return false;
@@ -68,18 +52,15 @@ public:
   InterAvailableExpressionsProblem(llvm::Function *Entry,
                                    const dataflow::controlflow::InterCFG *ICF)
       : LLVMInterEliminationProblem<InterAvailableExpressionsAnalysisTypes>(
-            std::vector<llvm::Function *>{Entry}, ICF, makeDomain(Entry)) {
+            std::vector<llvm::Function *>{Entry}, ICF) {
     buildTransferCache(Entry != nullptr ? Entry->getParent() : nullptr);
   }
 
   fact_t normalFlow(n_t Inst, const fact_t &In) override {
-    fact_t Out = In;
     auto It = Transfers.find(Inst);
     if (It == Transfers.end())
-      return Out;
-    Out.subtract(It->second.Kill);
-    Out.unionWith(It->second.Gen);
-    return Out;
+      return In;
+    return fact_t::applyGenKill(In, It->second.Kill, It->second.Gen);
   }
 
   fact_t callFlow(n_t, f_t, const fact_t &In) override { return In; }
@@ -117,45 +98,49 @@ private:
     fact_t Kill;
   };
 
-  std::set<ExpressionKey> LoadExpressions;
-  std::unordered_map<n_t, TransferInfo> Transfers;
-
-  void killLoads(fact_t &Fact) const {
-    for (auto It = Fact.begin(); It != Fact.end();) {
-      if (LoadExpressions.count(*It) != 0)
-        It = Fact.erase(It);
-      else
-        ++It;
-    }
-  }
+  llvm::DenseMap<n_t, TransferInfo> Transfers;
 
   void buildTransferCache(llvm::Module *M) {
     if (M == nullptr)
       return;
-    auto Universe = this->bottom();
-    for (const auto &Expression : Universe) {
-      if (isLoadKey(Expression))
-        LoadExpressions.insert(Expression);
-    }
-    const auto Empty = this->getAbstractDomain().empty();
+    auto UniversePtr = this->getAbstractDomain().universe();
+    fact_t Universe(UniversePtr);
+    fact_t AllLoads(UniversePtr);
+    const fact_t Empty(UniversePtr);
+
+    llvm::DenseMap<const llvm::Instruction *, std::size_t> CandIndices;
     for (auto &F : *M) {
       for (auto &BB : F) {
         for (auto &I : BB) {
-          auto &Transfer = Transfers[&I];
-          Transfer.Gen = Empty;
-          Transfer.Kill = Empty;
+          if (!isCandidateExpression(&I))
+            continue;
+          const std::size_t Idx = Universe.internIndex(makeExpressionKey(&I));
+          Universe.setIndex(Idx);
+          CandIndices.try_emplace(&I, Idx);
+          if (llvm::isa<llvm::LoadInst>(&I))
+            AllLoads.setIndex(Idx);
+        }
+      }
+    }
+    this->getAbstractDomain().setUniverse(Universe);
+
+    for (auto &F : *M) {
+      for (auto &BB : F) {
+        for (auto &I : BB) {
           const bool KillsMemory =
               (llvm::isa<llvm::LoadInst>(I) &&
                llvm::cast<llvm::LoadInst>(I).isVolatile()) ||
               I.mayWriteToMemory();
-          if (KillsMemory) {
-            auto Survivors = Universe;
-            killLoads(Survivors);
-            Transfer.Kill = Universe;
-            Transfer.Kill.subtract(Survivors);
-          }
-          if (isCandidateExpression(&I))
-            Transfer.Gen.insert(makeExpressionKey(&I));
+          auto CandIt = CandIndices.find(&I);
+          const bool IsCand = CandIt != CandIndices.end();
+          if (!KillsMemory && !IsCand)
+            continue;
+          TransferInfo Transfer{Empty, Empty};
+          if (KillsMemory)
+            Transfer.Kill = AllLoads;
+          if (IsCand)
+            Transfer.Gen.setIndex(CandIt->second);
+          Transfers.try_emplace(&I, std::move(Transfer));
         }
       }
     }
@@ -164,9 +149,9 @@ private:
 
 } // namespace
 
-InterAvailableExpressionsResult
-runInterElimAvailableExpressions(llvm::Function *Entry,
-                                 const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
+InterAvailableExpressionsResult runInterElimAvailableExpressions(
+    llvm::Function *Entry, const dataflow::controlflow::InterCFG *ICF,
+    EliminationOptions Options) {
   InterAvailableExpressionsResult Out;
   if (Entry == nullptr || Entry->isDeclaration())
     return Out;

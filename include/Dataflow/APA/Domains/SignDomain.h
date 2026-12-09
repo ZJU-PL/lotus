@@ -47,37 +47,23 @@ using SignMap = CopyOnWriteMap<const llvm::Value *, SignValue>;
 struct SignDomain {
   using value_type = SignMap;
   SignDomain() : U(value_type::makeUniverse()) {}
+  explicit SignDomain(typename value_type::universe_ptr U)
+      : U(U ? std::move(U) : value_type::makeUniverse()) {}
 
+  typename value_type::universe_ptr universe() const { return U; }
   value_type bottom() const { return value_type(U); }
 
   value_type join(const value_type &Lhs, const value_type &Rhs) const {
-    value_type Out = Lhs;
-    for (const auto &Entry : Rhs) {
-      auto It = Out.find(Entry.first);
-      auto Value = It == Out.end() ? SignValue::bottom() : It->second;
-      Value.mergeIn(Entry.second);
-      Out.set(Entry.first, Value);
-    }
-    return Out;
+    return value_type::joinWithFn(Lhs, Rhs, [](SignValue A, SignValue B) {
+      A.mergeIn(B);
+      return A;
+    });
   }
 
   bool equal(const value_type &Lhs, const value_type &Rhs) const {
-    for (const auto &Entry : Lhs) {
-      auto It = Rhs.find(Entry.first);
-      if (It == Rhs.end()) {
-        if (!Entry.second.isBottom())
-          return false;
-        continue;
-      }
-      if (Entry.second != It->second)
-        return false;
-    }
-    for (const auto &Entry : Rhs) {
-      auto It = Lhs.find(Entry.first);
-      if (It == Lhs.end() && !Entry.second.isBottom())
-        return false;
-    }
-    return true;
+    return value_type::equalWithDefault(
+        Lhs, Rhs, SignValue::bottom(),
+        [](SignValue A, SignValue B) { return A == B; });
   }
 
 private:

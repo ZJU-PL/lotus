@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
 #include <optional>
 #include <unordered_map>
 #include <vector>
@@ -34,9 +35,14 @@ struct AffineRelationVocabulary {
   std::vector<const llvm::Value *> localValues;
 };
 
+namespace detail {
+struct AffineSparseMeta;
+} // namespace detail
+
 struct AffineRelationComponent {
   unsigned bitWidth = 0;
   AffineMatrix constraints;
+  mutable std::shared_ptr<const detail::AffineSparseMeta> meta;
 
   bool operator==(const AffineRelationComponent &other) const;
 };

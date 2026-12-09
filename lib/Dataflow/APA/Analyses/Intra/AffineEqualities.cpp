@@ -3,8 +3,10 @@
 #include "Dataflow/APA/Solver/Intra/IntraSolver.h"
 
 #include <chrono>
+#include <optional>
 #include <unordered_map>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 
@@ -57,39 +59,50 @@ public:
       return in;
     const auto key = std::make_pair(edge.inst, edge.succ);
     auto found = transfers.find(key);
-    if (found != transfers.end())
-      return apply(found->second, in);
-    std::vector<AffineFact> sequence;
+    if (found != transfers.end()) {
+      return found->second ? D::extend(*found->second, in) : in;
+    }
+
+    AffineFact composed = D::identity();
+    bool hasTransfer = false;
+    auto composeStep = [&](const AffineFact &step) {
+      if (!hasTransfer) {
+        composed = step;
+        hasTransfer = true;
+      } else {
+        composed = D::extend(step, composed);
+      }
+    };
+
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(edge.inst)) {
       if (builder.isAssumeLikeCall(*call))
-        sequence.push_back(builder.instructionTransfer(*call));
+        composeStep(builder.instructionTransfer(*call));
       else if (D::isTrackedValue(call))
-        sequence.push_back(D::makeForget(call));
+        composeStep(D::makeForget(call));
     } else if (!llvm::isa<llvm::PHINode>(edge.inst) &&
                builder.instructionHasEffect(*edge.inst)) {
-      sequence.push_back(builder.instructionTransfer(*edge.inst));
+      composeStep(builder.instructionTransfer(*edge.inst));
     }
     if (edge.succ && edge.inst->isTerminator()) {
       if (builder.edgeHasCondition(*edge.inst))
-        sequence.push_back(
-            builder.edgeTransferRelation(*edge.inst, *edge.succ));
+        composeStep(builder.edgeTransferRelation(*edge.inst, *edge.succ));
       if (builder.edgeEntersPhi(*edge.inst, *edge.succ))
-        sequence.push_back(builder.phiTransferForEdge(*edge.inst, *edge.succ));
+        composeStep(builder.phiTransferForEdge(*edge.inst, *edge.succ));
     }
-    auto result = apply(sequence, in);
-    transfers.emplace(key, std::move(sequence));
+
+    std::optional<AffineFact> cached;
+    if (hasTransfer && !composed.identity)
+      cached = std::move(composed);
+    fact_t result = cached ? D::extend(*cached, in) : in;
+    transfers.try_emplace(key, std::move(cached));
     return result;
   }
 
 private:
-  static fact_t apply(const std::vector<AffineFact> &sequence, fact_t in) {
-    for (const auto &transfer : sequence)
-      in = D::extend(transfer, in);
-    return in;
-  }
   AffineGraph graph;
   AffineTransferBuilder builder;
-  mutable std::map<std::pair<n_t, n_t>, std::vector<AffineFact>> transfers;
+  mutable llvm::DenseMap<std::pair<n_t, n_t>, std::optional<AffineFact>>
+      transfers;
 };
 
 using Factory = PathExprFactory<AffineEdgeTransfer>;

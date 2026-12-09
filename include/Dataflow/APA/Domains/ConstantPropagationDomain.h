@@ -90,38 +90,25 @@ using ConstantPropagationMap =
 struct ConstantPropagationDomain {
   using value_type = ConstantPropagationMap;
   ConstantPropagationDomain() : U(value_type::makeUniverse()) {}
+  explicit ConstantPropagationDomain(typename value_type::universe_ptr U)
+      : U(U ? std::move(U) : value_type::makeUniverse()) {}
+
+  typename value_type::universe_ptr universe() const { return U; }
   value_type bottom() const { return value_type(U); }
 
   value_type join(const value_type &Lhs, const value_type &Rhs) const {
-    value_type Out = Lhs;
-    for (const auto &Entry : Rhs) {
-      auto It = Out.find(Entry.first);
-      if (It == Out.end()) {
-        Out.insert({Entry.first, Entry.second});
-      } else {
-        Out.set(Entry.first, joinValue(It->second, Entry.second));
-      }
-    }
-    return Out;
+    return value_type::joinWithFn(
+        Lhs, Rhs,
+        [](const ConstantPropagationValue &A,
+           const ConstantPropagationValue &B) { return joinValue(A, B); });
   }
 
   bool equal(const value_type &Lhs, const value_type &Rhs) const {
-    for (const auto &Entry : Lhs) {
-      auto It = Rhs.find(Entry.first);
-      if (It == Rhs.end()) {
-        if (!Entry.second.isUnknown())
-          return false;
-        continue;
-      }
-      if (!valueEqual(Entry.second, It->second))
-        return false;
-    }
-    for (const auto &Entry : Rhs) {
-      auto It = Lhs.find(Entry.first);
-      if (It == Lhs.end() && !Entry.second.isUnknown())
-        return false;
-    }
-    return true;
+    static const ConstantPropagationValue DefaultUnknown{};
+    return value_type::equalWithDefault(
+        Lhs, Rhs, DefaultUnknown,
+        [](const ConstantPropagationValue &A,
+           const ConstantPropagationValue &B) { return valueEqual(A, B); });
   }
 
 private:

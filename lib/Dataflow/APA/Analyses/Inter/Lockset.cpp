@@ -1,5 +1,6 @@
 #include "Dataflow/APA/Analyses/Inter/Lockset.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"
 
@@ -7,12 +8,12 @@
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
-#include <unordered_map>
+#include <limits>
 
 namespace elimination {
 namespace {
 
-enum class LockAction { None, Lock, Unlock };
+enum class LockAction : std::uint8_t { None, Lock, Unlock };
 
 struct InterLocksetAnalysisTypes {
   using n_t = llvm::Instruction *;
@@ -77,39 +78,64 @@ public:
     auto *M = Entry != nullptr ? Entry->getParent() : nullptr;
     if (M == nullptr)
       return;
+    auto UniversePtr = this->getAbstractDomain().universe();
     for (auto &F : *M) {
       if (F.isDeclaration())
         continue;
       for (auto &BB : F) {
         for (auto &I : BB) {
           auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-          Transfers[&I] = {classifyCall(Call), lockOperand(Call)};
+          if (Call == nullptr)
+            continue;
+          const LockAction Action = classifyCall(Call);
+          if (Action == LockAction::None)
+            continue;
+          const llvm::Value *Key = lockOperand(Call);
+          if (Key == nullptr)
+            continue;
+          const std::size_t KeyIdx = UniversePtr->intern(Key);
+          Transfers.try_emplace(&I, TransferInfo{Action, Key, KeyIdx});
         }
       }
     }
   }
 
   fact_t normalFlow(n_t Inst, const fact_t &In) override {
-    fact_t Out = In;
+    if (Transfers.empty())
+      return In;
     auto It = Transfers.find(Inst);
-    if (It == Transfers.end() || It->second.Action == LockAction::None) {
+    if (It == Transfers.end())
+      return In;
+
+    const auto &Info = It->second;
+    const bool SameUniverse =
+        (In.universe() == this->getAbstractDomain().universe());
+    if (Info.Action == LockAction::Lock) {
+      if (SameUniverse ? In.testIndex(Info.KeyIdx) : (In.count(Info.Key) != 0))
+        return In;
+      fact_t Out = In;
+      if (SameUniverse)
+        Out.setIndex(Info.KeyIdx);
+      else
+        Out.insert(Info.Key);
       return Out;
     }
 
-    const auto *Key = It->second.Key;
-    if (Key == nullptr) {
-      return Out;
-    }
-
-    if (It->second.Action == LockAction::Lock) {
-      Out.insert(Key);
-    } else {
-      Out.erase(Key);
-    }
+    if (In.empty())
+      return In;
+    if (SameUniverse ? !In.testIndex(Info.KeyIdx) : (In.count(Info.Key) == 0))
+      return In;
+    fact_t Out = In;
+    if (SameUniverse)
+      Out.resetIndex(Info.KeyIdx);
+    else
+      Out.erase(Info.Key);
     return Out;
   }
 
   fact_t callFlow(n_t CallSite, f_t Callee, const fact_t &In) override {
+    if (In.empty())
+      return this->bottom();
     fact_t Out = this->bottom();
     const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
     if (Call == nullptr || Callee == nullptr) {
@@ -127,8 +153,10 @@ public:
     return Out;
   }
 
-  fact_t returnFlow(n_t CallSite, f_t Callee, n_t /*ExitStmt*/, n_t /*RetSite*/,
-                    const fact_t &In) override {
+  fact_t returnFlow(n_t CallSite, f_t Callee, n_t /*ExitStmt*/,
+                    n_t /*RetSite*/, const fact_t &In) override {
+    if (In.empty())
+      return this->bottom();
     fact_t Out = this->bottom();
     const auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
     if (Call == nullptr) {
@@ -168,15 +196,17 @@ private:
   struct TransferInfo {
     LockAction Action = LockAction::None;
     const llvm::Value *Key = nullptr;
+    std::size_t KeyIdx = std::numeric_limits<std::size_t>::max();
   };
-  std::unordered_map<n_t, TransferInfo> Transfers;
+  llvm::DenseMap<n_t, TransferInfo> Transfers;
 };
 
 } // namespace
 
 InterLocksetResult
 runInterElimLockset(llvm::Function *Entry,
-                    const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
+                    const dataflow::controlflow::InterCFG *ICF,
+                    EliminationOptions Options) {
   InterLocksetResult Out;
   if (Entry == nullptr || Entry->isDeclaration()) {
     return Out;

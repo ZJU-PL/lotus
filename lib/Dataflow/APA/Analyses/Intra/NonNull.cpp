@@ -1,3 +1,6 @@
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumeBundleQueries.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/DataLayout.h"
@@ -11,10 +14,8 @@
 #include "Dataflow/APA/Solver/Intra/IntraSolver.h"
 #include "Dataflow/ControlFlow/IntraCFG.h"
 
-#include <deque>
-#include <map>
-#include <unordered_map>
-#include <unordered_set>
+#include <limits>
+#include <vector>
 
 namespace elimination {
 namespace {
@@ -58,18 +59,78 @@ public:
   }
 
   fact_t applyTransfer(const transfer_t &T, const fact_t &In) const override {
-    fact_t Out = In;
     auto *Src = T.Src;
-    auto *Dst = T.Dst;
     if (Src == nullptr) {
-      return Out;
+      return In;
     }
 
-    auto It = StaticTransfers.find({Src, Dst});
-    if (It != StaticTransfers.end())
-      Out.unionWith(It->second);
-    addStateDependentFacts(Src, In, Out);
+    auto It = Transfers.find(Src);
+    if (It == Transfers.end()) {
+      return In;
+    }
 
+    const auto &Compiled = It->second;
+    const auto DomainU = Universe.universe();
+    if (In.universe() != DomainU) {
+      if (!In.empty()) {
+        fact_t Normalized(DomainU);
+        Normalized.insert(In.begin(), In.end());
+        return applyTransfer(T, Normalized);
+      }
+      return applyTransfer(T, fact_t(DomainU));
+    }
+
+    const auto *Dst = T.Dst;
+    bool AddBranch = false;
+    if (Compiled.BranchPtrIdx != kInvalidIdx) {
+      const bool IsTrueSucc =
+          Compiled.BranchTrueBB == (Dst ? Dst->getParent() : nullptr);
+      AddBranch = (IsTrueSucc == Compiled.BranchOnTrueBB) &&
+                  !In.testIndex(Compiled.BranchPtrIdx);
+    }
+
+    bool AddDep = false;
+    switch (Compiled.Kind) {
+    case CompiledTransfer::DepKind::None:
+      break;
+    case CompiledTransfer::DepKind::CastOrGEP:
+      AddDep =
+          In.testIndex(Compiled.Op0Idx) && !In.testIndex(Compiled.DefIdx);
+      break;
+    case CompiledTransfer::DepKind::Select:
+      AddDep = In.testIndex(Compiled.Op0Idx) &&
+               In.testIndex(Compiled.Op1Idx) &&
+               !In.testIndex(Compiled.DefIdx);
+      break;
+    case CompiledTransfer::DepKind::Phi:
+      if (!In.testIndex(Compiled.DefIdx)) {
+        bool AllNonNull = true;
+        for (const auto Idx : Compiled.PhiOps) {
+          if (!In.testIndex(Idx)) {
+            AllNonNull = false;
+            break;
+          }
+        }
+        AddDep = AllNonNull;
+      }
+      break;
+    }
+
+    const bool HasStatic = !Compiled.StaticFacts.empty();
+    if (!HasStatic && !AddBranch && !AddDep) {
+      return In;
+    }
+
+    fact_t Out = In;
+    if (HasStatic) {
+      Out.unionWith(Compiled.StaticFacts);
+    }
+    if (AddBranch) {
+      Out.setIndex(Compiled.BranchPtrIdx);
+    }
+    if (AddDep) {
+      Out.setIndex(Compiled.DefIdx);
+    }
     return Out;
   }
 
@@ -91,9 +152,10 @@ public:
   std::vector<Edge> edges() const override {
     ensurePrepared();
     std::vector<Edge> Result;
-    for (auto *Src : Nodes) {
-      for (auto *Dst :
-           CFG.getSuccsOf(Src, dataflow::controlflow::FlowDirection::Forward)) {
+    Result.reserve(EdgeCount);
+    for (std::size_t I = 0; I < Nodes.size(); ++I) {
+      auto *Src = Nodes[I];
+      for (auto *Dst : NodeSuccs[I]) {
         Result.push_back({Src, Dst});
       }
     }
@@ -102,45 +164,53 @@ public:
 
   std::vector<n_t> topologicalOrder() const override {
     ensurePrepared();
-    if (Nodes.empty()) {
+    const std::size_t N = Nodes.size();
+    if (N == 0) {
       return {};
     }
     // Build forward-edge adjacency and in-degree, skipping back edges.
-    std::unordered_map<n_t, std::vector<n_t>> Succ;
-    std::unordered_map<n_t, std::size_t> InDeg;
-    for (auto *N : Nodes) {
-      InDeg[N] = 0;
-    }
-    for (auto *Src : Nodes) {
-      for (auto *Dst :
-           CFG.getSuccsOf(Src, dataflow::controlflow::FlowDirection::Forward)) {
+    std::vector<llvm::SmallVector<std::size_t, 2>> Succ(N);
+    std::vector<std::size_t> InDeg(N, 0);
+    for (std::size_t I = 0; I < N; ++I) {
+      auto *Src = Nodes[I];
+      for (auto *Dst : NodeSuccs[I]) {
         if (!dominates(Dst, Src)) { // skip back edges
-          Succ[Src].push_back(Dst);
-          ++InDeg[Dst];
+          auto It = NodeIndices.find(Dst);
+          if (It != NodeIndices.end()) {
+            const std::size_t DstIdx = It->second;
+            Succ[I].push_back(DstIdx);
+            ++InDeg[DstIdx];
+          }
         }
       }
     }
     auto *EntryNode = entry();
-    std::deque<n_t> Ready;
-    Ready.push_back(EntryNode);
-    for (auto *N : Nodes) {
-      if (N != EntryNode && InDeg[N] == 0) {
-        Ready.push_back(N);
+    std::vector<std::size_t> Ready;
+    Ready.reserve(N);
+    auto EntryIt = NodeIndices.find(EntryNode);
+    const std::size_t EntryIdx =
+        EntryIt != NodeIndices.end() ? EntryIt->second : kInvalidIdx;
+    if (EntryIdx != kInvalidIdx) {
+      Ready.push_back(EntryIdx);
+    }
+    for (std::size_t I = 0; I < N; ++I) {
+      if (I != EntryIdx && InDeg[I] == 0) {
+        Ready.push_back(I);
       }
     }
     std::vector<n_t> Topo;
-    Topo.reserve(Nodes.size());
-    while (!Ready.empty()) {
-      auto *Cur = Ready.front();
-      Ready.pop_front();
-      Topo.push_back(Cur);
-      for (auto *S : Succ[Cur]) {
+    Topo.reserve(N);
+    std::size_t Head = 0;
+    while (Head < Ready.size()) {
+      const std::size_t Cur = Ready[Head++];
+      Topo.push_back(Nodes[Cur]);
+      for (const std::size_t S : Succ[Cur]) {
         if (--InDeg[S] == 0) {
           Ready.push_back(S);
         }
       }
     }
-    if (Topo.size() != Nodes.size()) {
+    if (Topo.size() != N) {
       return {}; // cycle detected (irreducible)
     }
     return Topo;
@@ -203,6 +273,23 @@ private:
   mutable std::unique_ptr<llvm::DominatorTree> OwnedDT;
 
 private:
+  static constexpr std::size_t kInvalidIdx =
+      (std::numeric_limits<std::size_t>::max)();
+
+  struct CompiledTransfer {
+    enum class DepKind : std::uint8_t { None, CastOrGEP, Select, Phi };
+
+    fact_t StaticFacts;
+    llvm::BasicBlock *BranchTrueBB = nullptr;
+    std::size_t BranchPtrIdx = kInvalidIdx;
+    bool BranchOnTrueBB = false;
+    DepKind Kind = DepKind::None;
+    std::size_t DefIdx = kInvalidIdx;
+    std::size_t Op0Idx = kInvalidIdx;
+    std::size_t Op1Idx = kInvalidIdx;
+    llvm::SmallVector<std::size_t, 4> PhiOps;
+  };
+
   llvm::Function *F = nullptr;
   llvm::AssumptionCache *AC = nullptr;
   llvm::DominatorTree *DT = nullptr;
@@ -210,8 +297,11 @@ private:
   dataflow::controlflow::LLVMIntraCFG CFG;
   mutable bool Prepared = false;
   mutable std::vector<n_t> Nodes;
+  mutable llvm::DenseMap<n_t, std::size_t> NodeIndices;
+  mutable std::vector<llvm::SmallVector<n_t, 2>> NodeSuccs;
+  mutable std::size_t EdgeCount = 0;
   fact_t Universe;
-  std::map<std::pair<n_t, n_t>, fact_t> StaticTransfers;
+  llvm::DenseMap<n_t, CompiledTransfer> Transfers;
 
   void buildUniverse() {
     Universe.clear();
@@ -220,18 +310,18 @@ private:
     }
     for (auto &Arg : F->args()) {
       if (Arg.getType()->isPointerTy()) {
-        Universe.insert(&Arg);
+        Universe.internIndex(&Arg);
       }
     }
     for (auto &BB : *F) {
       for (auto &I : BB) {
         if (I.getType()->isPointerTy()) {
-          Universe.insert(&I);
+          Universe.internIndex(&I);
         }
         for (auto &Op : I.operands()) {
           auto *V = Op.get();
           if (V != nullptr && V->getType()->isPointerTy())
-            Universe.insert(V);
+            Universe.internIndex(V);
         }
       }
     }
@@ -243,43 +333,94 @@ private:
     const auto Empty = this->getAbstractDomain().empty();
     for (auto &BB : *F) {
       for (auto &I : BB) {
-        auto Succs = CFG.getSuccsOf(
-            &I, dataflow::controlflow::FlowDirection::Forward);
-        for (auto *Dst : Succs) {
-          auto Static = Empty;
-          addNonNullFromInstruction(&I, Empty, Static);
-          addNonNullFromAssume(&I, Static);
-          addNonNullFromAssumeBundles(&I, Static);
-          addNonNullFromBranch(&I, Dst, Static);
-          StaticTransfers.emplace(std::make_pair(&I, Dst), std::move(Static));
+        CompiledTransfer Entry;
+        Entry.StaticFacts = Empty;
+        addNonNullFromInstruction(&I, Empty, Entry.StaticFacts);
+        addNonNullFromAssume(&I, Entry.StaticFacts);
+        addNonNullFromAssumeBundles(&I, Entry.StaticFacts);
+
+        if (auto *BI = llvm::dyn_cast<llvm::BranchInst>(&I)) {
+          if (BI->isConditional()) {
+            if (auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(BI->getCondition())) {
+              if (auto *Ptr = getNullCheckedPointer(Cmp)) {
+                if (Cmp->getPredicate() == llvm::ICmpInst::ICMP_NE) {
+                  const std::size_t Idx = Universe.findIndex(Ptr);
+                  if (Idx != fact_t::Universe::npos) {
+                    Entry.BranchTrueBB = BI->getSuccessor(0);
+                    Entry.BranchPtrIdx = Idx;
+                    Entry.BranchOnTrueBB = true;
+                  }
+                } else if (Cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) {
+                  const std::size_t Idx = Universe.findIndex(Ptr);
+                  if (Idx != fact_t::Universe::npos) {
+                    Entry.BranchTrueBB = BI->getSuccessor(0);
+                    Entry.BranchPtrIdx = Idx;
+                    Entry.BranchOnTrueBB = false;
+                  }
+                }
+              }
+            }
+          }
+        }
+
+        if (I.getType()->isPointerTy()) {
+          const std::size_t DefIdx = Universe.findIndex(&I);
+          if (DefIdx != fact_t::Universe::npos) {
+            if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
+              const std::size_t Op0Idx = Universe.findIndex(Cast->getOperand(0));
+              if (Op0Idx != fact_t::Universe::npos) {
+                Entry.Kind = CompiledTransfer::DepKind::CastOrGEP;
+                Entry.DefIdx = DefIdx;
+                Entry.Op0Idx = Op0Idx;
+              }
+            } else if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+              const std::size_t Op0Idx =
+                  Universe.findIndex(GEP->getPointerOperand());
+              if (Op0Idx != fact_t::Universe::npos) {
+                Entry.Kind = CompiledTransfer::DepKind::CastOrGEP;
+                Entry.DefIdx = DefIdx;
+                Entry.Op0Idx = Op0Idx;
+              }
+            } else if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+              const std::size_t Op0Idx =
+                  Universe.findIndex(Select->getTrueValue());
+              const std::size_t Op1Idx =
+                  Universe.findIndex(Select->getFalseValue());
+              if (Op0Idx != fact_t::Universe::npos &&
+                  Op1Idx != fact_t::Universe::npos) {
+                Entry.Kind = CompiledTransfer::DepKind::Select;
+                Entry.DefIdx = DefIdx;
+                Entry.Op0Idx = Op0Idx;
+                Entry.Op1Idx = Op1Idx;
+              }
+            } else if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+              if (Phi->getNumIncomingValues() > 0) {
+                bool AllInUniverse = true;
+                Entry.PhiOps.reserve(Phi->getNumIncomingValues());
+                for (auto &Incoming : Phi->incoming_values()) {
+                  const std::size_t OpIdx = Universe.findIndex(Incoming.get());
+                  if (OpIdx == fact_t::Universe::npos) {
+                    AllInUniverse = false;
+                    Entry.PhiOps.clear();
+                    break;
+                  }
+                  Entry.PhiOps.push_back(OpIdx);
+                }
+                if (AllInUniverse) {
+                  Entry.Kind = CompiledTransfer::DepKind::Phi;
+                  Entry.DefIdx = DefIdx;
+                }
+              }
+            }
+          }
+        }
+
+        if (!Entry.StaticFacts.empty() ||
+            Entry.BranchPtrIdx != kInvalidIdx ||
+            Entry.Kind != CompiledTransfer::DepKind::None) {
+          Transfers.try_emplace(&I, std::move(Entry));
         }
       }
-    }
-  }
-
-  static void addStateDependentFacts(llvm::Instruction *Inst,
-                                     const fact_t &In, fact_t &Out) {
-    if (Inst == nullptr || !Inst->getType()->isPointerTy())
-      return;
-    if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(Inst)) {
-      if (In.count(Cast->getOperand(0)))
-        Out.insert(Cast);
-    }
-    if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Inst)) {
-      if (In.count(GEP->getPointerOperand()))
-        Out.insert(GEP);
-    }
-    if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(Inst)) {
-      if (In.count(Select->getTrueValue()) &&
-          In.count(Select->getFalseValue()))
-        Out.insert(Select);
-    }
-    if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(Inst)) {
-      bool AllNonNull = Phi->getNumIncomingValues() != 0;
-      for (auto &Incoming : Phi->incoming_values())
-        AllNonNull = AllNonNull && In.count(Incoming.get());
-      if (AllNonNull)
-        Out.insert(Phi);
     }
   }
 
@@ -289,6 +430,9 @@ private:
     }
     Prepared = true;
     Nodes.clear();
+    NodeIndices.clear();
+    NodeSuccs.clear();
+    EdgeCount = 0;
     if (F == nullptr || F->isDeclaration()) {
       return;
     }
@@ -298,24 +442,33 @@ private:
       return;
     }
 
-    std::unordered_set<n_t> Reach;
+    llvm::DenseMap<n_t, llvm::SmallVector<n_t, 2>> SuccMap;
     std::vector<n_t> Stack;
     Stack.push_back(Entry);
-    Reach.insert(Entry);
+    SuccMap.try_emplace(Entry);
     while (!Stack.empty()) {
       auto *Cur = Stack.back();
       Stack.pop_back();
-      for (auto *Succ :
-           CFG.getSuccsOf(Cur, dataflow::controlflow::FlowDirection::Forward)) {
-        if (Reach.insert(Succ).second) {
+      auto Succs = CFG.getSuccsOf(Cur, dataflow::controlflow::FlowDirection::Forward);
+      llvm::SmallVector<n_t, 2> CachedSuccs(Succs.begin(), Succs.end());
+      for (auto *Succ : CachedSuccs) {
+        if (SuccMap.try_emplace(Succ).second) {
           Stack.push_back(Succ);
         }
       }
+      SuccMap[Cur] = std::move(CachedSuccs);
     }
 
+    Nodes.reserve(SuccMap.size());
+    NodeIndices.reserve(SuccMap.size());
+    NodeSuccs.reserve(SuccMap.size());
     for (auto *N : CFG.getAllInstructionsOf(F)) {
-      if (Reach.count(N)) {
+      auto It = SuccMap.find(N);
+      if (It != SuccMap.end()) {
+        NodeIndices.try_emplace(N, Nodes.size());
         Nodes.push_back(N);
+        EdgeCount += It->second.size();
+        NodeSuccs.push_back(std::move(It->second));
       }
     }
   }
@@ -386,11 +539,13 @@ private:
       }
     }
 
-    addNonNullFromKnowledge(Inst, Out);
-    for (auto &Op : Inst->operands()) {
-      auto *V = Op.get();
-      if (V != nullptr && V->getType()->isPointerTy()) {
-        addNonNullFromKnowledge(V, Out, Inst);
+    if (AC != nullptr) {
+      addNonNullFromKnowledge(Inst, Out);
+      for (auto &Op : Inst->operands()) {
+        auto *V = Op.get();
+        if (V != nullptr && V->getType()->isPointerTy()) {
+          addNonNullFromKnowledge(V, Out, Inst);
+        }
       }
     }
   }
@@ -408,34 +563,6 @@ private:
       return Op0;
     }
     return nullptr;
-  }
-
-  void addNonNullFromBranch(llvm::Instruction *Src, llvm::Instruction *Dst,
-                            fact_t &Out) const {
-    auto *BI = llvm::dyn_cast<llvm::BranchInst>(Src);
-    if (BI == nullptr || !BI->isConditional()) {
-      return;
-    }
-    auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(BI->getCondition());
-    if (Cmp == nullptr) {
-      return;
-    }
-    auto *Ptr = getNullCheckedPointer(Cmp);
-    if (Ptr == nullptr) {
-      return;
-    }
-
-    bool IsTrueSucc = BI->getSuccessor(0) == (Dst ? Dst->getParent() : nullptr);
-    bool NonNullOnEdge = false;
-    if (Cmp->getPredicate() == llvm::ICmpInst::ICMP_NE) {
-      NonNullOnEdge = IsTrueSucc;
-    } else if (Cmp->getPredicate() == llvm::ICmpInst::ICMP_EQ) {
-      NonNullOnEdge = !IsTrueSucc;
-    }
-
-    if (NonNullOnEdge) {
-      Out.insert(Ptr);
-    }
   }
 
   void addNonNullFromAssume(llvm::Instruction *Src, fact_t &Out) const {

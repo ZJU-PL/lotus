@@ -1,5 +1,6 @@
 #include "Dataflow/APA/Analyses/Intra/AvailableExpressions.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/Analysis/TargetLibraryInfo.h"
@@ -7,9 +8,8 @@
 #include "llvm/IR/Dominators.h"
 #include "llvm/IR/Instructions.h"
 
-#include <algorithm>
-#include <iterator>
-#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace elimination {
 namespace {
@@ -48,30 +48,27 @@ ExpressionKey makeKeyWithMSSA(const llvm::Instruction *Inst,
 }
 
 class ElimAvailableExpressionsProblem
-    : public LLVMIntraEliminationProblem<AvailableExpressionsFact, AvailableExpressionsDomain> {
+    : public LLVMIntraEliminationProblem<AvailableExpressionsFact,
+                                         AvailableExpressionsDomain> {
 public:
   explicit ElimAvailableExpressionsProblem(
       llvm::Function *F, llvm::AAResults *AA = nullptr,
       llvm::DominatorTree *DT = nullptr, llvm::TargetLibraryInfo *TLI = nullptr,
       llvm::MemorySSA *MSSA = nullptr)
-      : LLVMIntraEliminationProblem<AvailableExpressionsFact, AvailableExpressionsDomain>(F), AA(AA),
-        DT(DT), TLI(TLI), MSSA(MSSA) {
-    buildUniverse(F);
-    this->getAbstractDomain().setUniverse(AllExprs);
-    buildTransferCache(F);
+      : LLVMIntraEliminationProblem<AvailableExpressionsFact,
+                                    AvailableExpressionsDomain>(F),
+        AA(AA), DT(DT), TLI(TLI), MSSA(MSSA) {
+    buildUniverseAndTransferCache(F);
   }
 
   AvailableExpressionsFact
   applyTransfer(const transfer_t &T,
                 const AvailableExpressionsFact &In) const override {
-    AvailableExpressionsFact Out = In;
     auto It = Transfers.find(T);
-    if (It == Transfers.end()) {
-      return Out;
-    }
-    Out.subtract(It->second.Kill);
-    Out.unionWith(It->second.Gen);
-    return Out;
+    if (It == Transfers.end())
+      return In;
+    return AvailableExpressionsFact::applyGenKill(In, It->second.Kill,
+                                                  It->second.Gen);
   }
 
   AvailableExpressionsFact initialFact() const override {
@@ -83,57 +80,110 @@ private:
   llvm::DominatorTree *DT = nullptr;
   llvm::TargetLibraryInfo *TLI = nullptr;
   llvm::MemorySSA *MSSA = nullptr;
-  AvailableExpressionsFact AllExprs;
-  std::set<ExpressionKey> LoadExprs;
   struct TransferInfo {
     AvailableExpressionsFact Gen;
     AvailableExpressionsFact Kill;
   };
-  std::unordered_map<llvm::Instruction *, TransferInfo> Transfers;
+  llvm::DenseMap<const llvm::Instruction *, TransferInfo> Transfers;
 
-  void buildUniverse(llvm::Function *F) {
-    AllExprs.clear();
-    LoadExprs.clear();
-    if (F == nullptr || F->isDeclaration()) {
+  void buildUniverseAndTransferCache(llvm::Function *F) {
+    if (F == nullptr || F->isDeclaration())
       return;
-    }
+
+    auto UniversePtr = this->getAbstractDomain().universe();
+    AvailableExpressionsFact AllExprs(UniversePtr);
+    AvailableExpressionsFact AllLoads(UniversePtr);
+    const AvailableExpressionsFact Empty(UniversePtr);
+    std::vector<std::pair<ExpressionKey, std::size_t>> LoadEntries;
+    llvm::DenseMap<const llvm::Instruction *, std::size_t> CandIndices;
+
     for (auto &BB : *F) {
       for (auto &I : BB) {
-        if (!isCandidateExpr(&I, DT, TLI)) {
+        if (!isCandidateExpr(&I, DT, TLI))
           continue;
-        }
         auto Key = makeKeyWithMSSA(&I, MSSA);
-        AllExprs.insert(Key);
-        if (llvm::isa<llvm::LoadInst>(&I)) {
-          LoadExprs.insert(Key);
+        const std::size_t Idx = AllExprs.internIndex(Key);
+        AllExprs.setIndex(Idx);
+        CandIndices.try_emplace(&I, Idx);
+        if (llvm::isa<llvm::LoadInst>(&I) && !AllLoads.testIndex(Idx)) {
+          AllLoads.setIndex(Idx);
+          LoadEntries.emplace_back(std::move(Key), Idx);
         }
       }
     }
-  }
 
-  void buildTransferCache(llvm::Function *F) {
-    if (F == nullptr || F->isDeclaration())
-      return;
+    this->getAbstractDomain().setUniverse(AllExprs);
+
+    auto *Walker = MSSA != nullptr ? MSSA->getWalker() : nullptr;
+
     for (auto &BB : *F) {
       for (auto &I : BB) {
-        auto &Info = Transfers[&I];
-        Info.Gen = this->getAbstractDomain().empty();
-        Info.Kill = this->getAbstractDomain().empty();
+        const bool KillsMem = killsMemory(&I);
+        auto CandIt = CandIndices.find(&I);
+        const bool IsCand = CandIt != CandIndices.end();
+        if (!KillsMem && !IsCand)
+          continue;
 
-        if (killsMemory(&I)) {
-          auto Survivors = AllExprs;
-          if (MSSA != nullptr)
-            killLoadsWithMemorySSA(&I, Survivors);
-          else if (AA == nullptr)
-            killAllLoads(Survivors);
-          else
-            killAliasedLoads(&I, Survivors);
-          Info.Kill = AllExprs;
-          Info.Kill.subtract(Survivors);
+        TransferInfo Info{Empty, Empty};
+        if (KillsMem) {
+          if (MSSA != nullptr) {
+            auto *MA = MSSA->getMemoryAccess(&I);
+            if (MA == nullptr) {
+              Info.Kill = AllLoads;
+            } else {
+              for (const auto &Entry : LoadEntries) {
+                const auto *Ptr = getLoadPointerOperand(Entry.first);
+                if (Ptr == nullptr) {
+                  Info.Kill.setIndex(Entry.second);
+                  continue;
+                }
+                llvm::MemoryLocation LoadLoc(
+                    Ptr, llvm::LocationSize::beforeOrAfterPointer(),
+                    Entry.first.AATags);
+                if (Walker->getClobberingMemoryAccess(MA, LoadLoc) == MA)
+                  Info.Kill.setIndex(Entry.second);
+              }
+            }
+          } else if (AA == nullptr) {
+            Info.Kill = AllLoads;
+          } else if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+            auto StoreLoc = llvm::MemoryLocation::get(Store);
+            for (const auto &Entry : LoadEntries) {
+              const auto *Ptr = getLoadPointerOperand(Entry.first);
+              if (Ptr == nullptr) {
+                Info.Kill.setIndex(Entry.second);
+                continue;
+              }
+              llvm::MemoryLocation LoadLoc(
+                  Ptr, llvm::LocationSize::beforeOrAfterPointer(),
+                  Entry.first.AATags);
+              if (AA->alias(StoreLoc, LoadLoc) != llvm::AliasResult::NoAlias)
+                Info.Kill.setIndex(Entry.second);
+            }
+          } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            if (Call->mayWriteToMemory()) {
+              for (const auto &Entry : LoadEntries) {
+                const auto *Ptr = getLoadPointerOperand(Entry.first);
+                if (Ptr == nullptr) {
+                  Info.Kill.setIndex(Entry.second);
+                  continue;
+                }
+                llvm::MemoryLocation LoadLoc(
+                    Ptr, llvm::LocationSize::beforeOrAfterPointer(),
+                    Entry.first.AATags);
+                if (llvm::isModSet(AA->getModRefInfo(Call, LoadLoc)))
+                  Info.Kill.setIndex(Entry.second);
+              }
+            }
+          } else {
+            Info.Kill = AllLoads;
+          }
         }
 
-        if (isCandidateExpr(&I, DT, TLI))
-          Info.Gen.insert(makeKeyWithMSSA(&I, MSSA));
+        if (IsCand)
+          Info.Gen.setIndex(CandIt->second);
+
+        Transfers.try_emplace(&I, std::move(Info));
       }
     }
   }
@@ -146,111 +196,6 @@ private:
       return Load->isVolatile();
     }
     return Inst->mayWriteToMemory();
-  }
-
-  void killAllLoads(AvailableExpressionsFact &Out) const {
-    for (auto It = Out.begin(); It != Out.end();) {
-      if (LoadExprs.count(*It)) {
-        It = Out.erase(It);
-      } else {
-        ++It;
-      }
-    }
-  }
-
-  void killAliasedLoads(const llvm::Instruction *Inst,
-                        AvailableExpressionsFact &Out) const {
-    if (AA == nullptr || Inst == nullptr) {
-      killAllLoads(Out);
-      return;
-    }
-
-    if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
-      auto StoreLoc = llvm::MemoryLocation::get(Store);
-      for (auto It = Out.begin(); It != Out.end();) {
-        const auto &Key = *It;
-        if (!isLoadKey(Key)) {
-          ++It;
-          continue;
-        }
-        auto *Ptr = getLoadPointerOperand(Key);
-        if (Ptr == nullptr) {
-          It = Out.erase(It);
-          continue;
-        }
-        auto LoadLoc = llvm::MemoryLocation(
-            Ptr, llvm::LocationSize::beforeOrAfterPointer(), Key.AATags);
-        if (AA->alias(StoreLoc, LoadLoc) != llvm::AliasResult::NoAlias) {
-          It = Out.erase(It);
-          continue;
-        }
-        ++It;
-      }
-      return;
-    }
-
-    if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
-      if (!Call->mayWriteToMemory()) {
-        return;
-      }
-      for (auto It = Out.begin(); It != Out.end();) {
-        const auto &Key = *It;
-        if (!isLoadKey(Key)) {
-          ++It;
-          continue;
-        }
-        auto *Ptr = getLoadPointerOperand(Key);
-        if (Ptr == nullptr) {
-          It = Out.erase(It);
-          continue;
-        }
-        auto LoadLoc = llvm::MemoryLocation(
-            Ptr, llvm::LocationSize::beforeOrAfterPointer(), Key.AATags);
-        auto Info = AA->getModRefInfo(Call, LoadLoc);
-        if (llvm::isModSet(Info)) {
-          It = Out.erase(It);
-          continue;
-        }
-        ++It;
-      }
-      return;
-    }
-
-    killAllLoads(Out);
-  }
-
-  void killLoadsWithMemorySSA(const llvm::Instruction *Inst,
-                              AvailableExpressionsFact &Out) const {
-    if (MSSA == nullptr || Inst == nullptr) {
-      killAllLoads(Out);
-      return;
-    }
-    auto *MA = MSSA->getMemoryAccess(Inst);
-    if (MA == nullptr) {
-      killAllLoads(Out);
-      return;
-    }
-    auto *Walker = MSSA->getWalker();
-    for (auto It = Out.begin(); It != Out.end();) {
-      const auto &Key = *It;
-      if (!isLoadKey(Key)) {
-        ++It;
-        continue;
-      }
-      auto *Ptr = getLoadPointerOperand(Key);
-      if (Ptr == nullptr) {
-        It = Out.erase(It);
-        continue;
-      }
-      llvm::MemoryLocation LoadLoc(
-          Ptr, llvm::LocationSize::beforeOrAfterPointer(), Key.AATags);
-      auto *Clobber = Walker->getClobberingMemoryAccess(MA, LoadLoc);
-      if (Clobber == MA) {
-        It = Out.erase(It);
-        continue;
-      }
-      ++It;
-    }
   }
 };
 
@@ -282,7 +227,8 @@ AvailableExpressionsResult runIntraElimAvailableExpressions(
   }
 
   ElimAvailableExpressionsProblem Problem(F, AA, DT, TLI, MSSA);
-  IntraEliminationSolver<LLVMAnalysisTypes<AvailableExpressionsFact, AvailableExpressionsDomain>>
+  IntraEliminationSolver<LLVMAnalysisTypes<AvailableExpressionsFact,
+                                           AvailableExpressionsDomain>>
       Solver(Problem, Opts);
   auto Status = Solver.solve();
   auto Out = Solver.getResults();

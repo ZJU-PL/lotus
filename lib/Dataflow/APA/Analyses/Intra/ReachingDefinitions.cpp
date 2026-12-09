@@ -3,50 +3,41 @@
 #include "Dataflow/APA/Baseline/TranslAPA/AtomTranslator.h"
 #include "Dataflow/APA/Baseline/TranslAPA/Driver.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/MemorySSA.h"
 #include "llvm/IR/Instructions.h"
 
-#include <unordered_map>
+#include <utility>
+#include <vector>
 
 namespace elimination {
 namespace {
 
 class ElimReachingDefinitionsProblem
-    : public LLVMIntraEliminationProblem<ReachingDefinitionsFact, ReachingDefinitionsDomain> {
+    : public LLVMIntraEliminationProblem<ReachingDefinitionsFact,
+                                         ReachingDefinitionsDomain> {
 public:
   explicit ElimReachingDefinitionsProblem(llvm::Function *F,
                                           llvm::AAResults *AA = nullptr,
                                           llvm::MemorySSA *MSSA = nullptr)
-      : LLVMIntraEliminationProblem<ReachingDefinitionsFact, ReachingDefinitionsDomain>(F), AA(AA),
-        MSSA(MSSA) {
+      : LLVMIntraEliminationProblem<ReachingDefinitionsFact,
+                                    ReachingDefinitionsDomain>(F),
+        AA(AA), MSSA(MSSA) {
     buildTransferCache(F);
   }
 
   ReachingDefinitionsFact
   applyTransfer(const transfer_t &T,
                 const ReachingDefinitionsFact &In) const override {
-    ReachingDefinitionsFact Out = In;
     auto It = Transfers.find(T);
-    if (It == Transfers.end()) {
-      return Out;
-    }
-    Out.subtract(It->second.Kill);
-    Out.unionWith(It->second.Gen);
-    return Out;
+    if (It == Transfers.end())
+      return In;
+    return ReachingDefinitionsFact::applyGenKill(In, It->second.Kill,
+                                                 It->second.Gen);
   }
 
-  ReachingDefinitionsFact initialFact() const override {
-    ReachingDefinitionsFact Out = this->bottom();
-    auto *F = this->entry() != nullptr ? this->entry()->getFunction() : nullptr;
-    if (F == nullptr) {
-      return Out;
-    }
-    for (auto &Arg : F->args()) {
-      Out.insert(&Arg);
-    }
-    return Out;
-  }
+  ReachingDefinitionsFact initialFact() const override { return InitFact; }
 
 private:
   llvm::AAResults *AA = nullptr;
@@ -55,138 +46,92 @@ private:
     ReachingDefinitionsFact Gen;
     ReachingDefinitionsFact Kill;
   };
-  std::unordered_map<llvm::Instruction *, TransferInfo> Transfers;
+  llvm::DenseMap<const llvm::Instruction *, TransferInfo> Transfers;
+  ReachingDefinitionsFact InitFact;
 
   void buildTransferCache(llvm::Function *F) {
+    const auto Empty = this->bottom();
+    InitFact = Empty;
     if (F == nullptr || F->isDeclaration())
       return;
 
-    auto AllFacts = this->bottom();
     for (auto &Arg : F->args())
-      AllFacts.insert(&Arg);
-    for (auto &BB : *F)
-      for (auto &I : BB)
-        if (llvm::isa<llvm::StoreInst>(&I) || !I.getType()->isVoidTy())
-          AllFacts.insert(&I);
+      InitFact.insert(&Arg);
+
+    ReachingDefinitionsFact AllStores = Empty;
+    std::vector<std::pair<const llvm::StoreInst *, std::size_t>> StoreFacts;
+    std::vector<std::pair<llvm::Instruction *, std::size_t>> NonVoidInsts;
+    llvm::DenseMap<const llvm::Instruction *, std::size_t> StoreIndices;
 
     for (auto &BB : *F) {
       for (auto &I : BB) {
-        auto &Info = Transfers[&I];
-        Info.Gen = this->bottom();
-        Info.Kill = this->bottom();
-        auto Survivors = AllFacts;
-        bool HasKill = false;
+        const bool IsStore = llvm::isa<llvm::StoreInst>(&I);
+        const bool IsNonVoid = !I.getType()->isVoidTy();
+        if (IsStore || IsNonVoid) {
+          const std::size_t Idx = AllStores.internIndex(&I);
+          if (IsStore) {
+            AllStores.setIndex(Idx);
+            StoreFacts.emplace_back(llvm::cast<llvm::StoreInst>(&I), Idx);
+            StoreIndices.try_emplace(&I, Idx);
+          }
+          if (IsNonVoid)
+            NonVoidInsts.emplace_back(&I, Idx);
+        }
+      }
+    }
 
-        if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-          HasKill = true;
-          if (MSSA != nullptr)
-            killStoresWithMemorySSA(Store, Survivors);
-          else if (AA == nullptr)
-            killAllStores(Survivors);
-          else
-            killAliasedStores(Store, Survivors);
-          Info.Gen.insert(Store);
-        } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
-          if (Call->mayWriteToMemory()) {
-            HasKill = true;
-            if (MSSA != nullptr)
-              killStoresWithMemorySSA(Call, Survivors);
-            else if (AA == nullptr)
-              killAllStores(Survivors);
-            else
-              killStoresModdedByCall(Call, Survivors);
+    auto *Walker = MSSA != nullptr ? MSSA->getWalker() : nullptr;
+
+    for (auto &BB : *F) {
+      for (auto &I : BB) {
+        const bool IsStore = llvm::isa<llvm::StoreInst>(&I);
+        const auto *Call = !IsStore ? llvm::dyn_cast<llvm::CallBase>(&I) : nullptr;
+        const bool WritesMem =
+            IsStore || (Call != nullptr && Call->mayWriteToMemory());
+        const bool IsNonVoid = !I.getType()->isVoidTy();
+        if (!WritesMem && !IsNonVoid)
+          continue;
+
+        TransferInfo Info{Empty, Empty};
+        if (IsStore) {
+          Info.Gen.setIndex(StoreIndices.lookup(&I));
+        } else if (IsNonVoid) {
+          Info.Gen.setIndex(Info.Gen.internIndex(&I));
+        }
+
+        if (WritesMem) {
+          if (MSSA != nullptr) {
+            auto *MA = MSSA->getMemoryAccess(&I);
+            if (MA == nullptr) {
+              Info.Kill = AllStores;
+            } else {
+              for (const auto &Entry : StoreFacts) {
+                auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+                if (Walker->getClobberingMemoryAccess(MA, DefLoc) == MA)
+                  Info.Kill.setIndex(Entry.second);
+              }
+            }
+          } else if (AA == nullptr) {
+            Info.Kill = AllStores;
+          } else if (IsStore) {
+            auto StoreLoc =
+                llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(&I));
+            for (const auto &Entry : StoreFacts) {
+              auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+              if (AA->alias(StoreLoc, DefLoc) != llvm::AliasResult::NoAlias)
+                Info.Kill.setIndex(Entry.second);
+            }
+          } else {
+            for (const auto &Entry : StoreFacts) {
+              auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+              if (llvm::isModSet(AA->getModRefInfo(Call, DefLoc)))
+                Info.Kill.setIndex(Entry.second);
+            }
           }
         }
 
-        if (!I.getType()->isVoidTy())
-          Info.Gen.insert(&I);
-        if (HasKill) {
-          Info.Kill = AllFacts;
-          Info.Kill.subtract(Survivors);
-        }
+        Transfers.try_emplace(&I, std::move(Info));
       }
-    }
-  }
-
-  static void killAllStores(ReachingDefinitionsFact &Out) {
-    for (auto It = Out.begin(); It != Out.end();) {
-      if (llvm::isa<llvm::StoreInst>(*It)) {
-        It = Out.erase(It);
-      } else {
-        ++It;
-      }
-    }
-  }
-
-  void killAliasedStores(const llvm::StoreInst *Store,
-                         ReachingDefinitionsFact &Out) const {
-    if (AA == nullptr || Store == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    auto StoreLoc = llvm::MemoryLocation::get(Store);
-    for (auto It = Out.begin(); It != Out.end();) {
-      auto *Def = llvm::dyn_cast<llvm::StoreInst>(*It);
-      if (Def == nullptr) {
-        ++It;
-        continue;
-      }
-      auto DefLoc = llvm::MemoryLocation::get(Def);
-      if (AA->alias(StoreLoc, DefLoc) != llvm::AliasResult::NoAlias) {
-        It = Out.erase(It);
-        continue;
-      }
-      ++It;
-    }
-  }
-
-  void killStoresModdedByCall(const llvm::CallBase *Call,
-                              ReachingDefinitionsFact &Out) const {
-    if (AA == nullptr || Call == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    for (auto It = Out.begin(); It != Out.end();) {
-      auto *Def = llvm::dyn_cast<llvm::StoreInst>(*It);
-      if (Def == nullptr) {
-        ++It;
-        continue;
-      }
-      auto DefLoc = llvm::MemoryLocation::get(Def);
-      auto Info = AA->getModRefInfo(Call, DefLoc);
-      if (llvm::isModSet(Info)) {
-        It = Out.erase(It);
-        continue;
-      }
-      ++It;
-    }
-  }
-
-  void killStoresWithMemorySSA(const llvm::Instruction *Inst,
-                               ReachingDefinitionsFact &Out) const {
-    if (MSSA == nullptr || Inst == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    auto *MA = MSSA->getMemoryAccess(Inst);
-    if (MA == nullptr) {
-      killAllStores(Out);
-      return;
-    }
-    auto *Walker = MSSA->getWalker();
-    for (auto It = Out.begin(); It != Out.end();) {
-      auto *Def = llvm::dyn_cast<llvm::StoreInst>(*It);
-      if (Def == nullptr) {
-        ++It;
-        continue;
-      }
-      auto DefLoc = llvm::MemoryLocation::get(Def);
-      auto *Clobber = Walker->getClobberingMemoryAccess(MA, DefLoc);
-      if (Clobber == MA) {
-        It = Out.erase(It);
-        continue;
-      }
-      ++It;
     }
   }
 };
@@ -213,8 +158,9 @@ runIntraElimReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
   }
 
   ElimReachingDefinitionsProblem Problem(F, AA, MSSA);
-  IntraEliminationSolver<LLVMAnalysisTypes<ReachingDefinitionsFact, ReachingDefinitionsDomain>> Solver(
-      Problem, Opts);
+  IntraEliminationSolver<
+      LLVMAnalysisTypes<ReachingDefinitionsFact, ReachingDefinitionsDomain>>
+      Solver(Problem, Opts);
   auto Status = Solver.solve();
   auto Out = Solver.getResults();
   Out.setSolveMetadata(Status, Solver.getDiagnostics());

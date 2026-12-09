@@ -30,6 +30,8 @@ void forEachActualFormalPair(const llvm::CallBase *Call, llvm::Function *Callee,
 
 template <typename FactT, typename PredicateT>
 void copyFactsIf(const FactT &In, FactT &Out, PredicateT &&Predicate) {
+  if (In.empty())
+    return;
   for (const auto &Entry : In) {
     if (Predicate(Entry)) {
       Out.insert(Entry);

@@ -1,5 +1,6 @@
 #include "Dataflow/APA/Analyses/Intra/ConstantPropagation.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/ConstantFolding.h"
@@ -15,7 +16,8 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 
-#include <unordered_map>
+#include <limits>
+#include <vector>
 
 namespace elimination {
 namespace {
@@ -69,25 +71,34 @@ bool isMemoryKey(const llvm::Value *V) {
   return V != nullptr && V->getType()->isPointerTy();
 }
 
-void clobberMemoryByCall(const llvm::CallBase *Call,
-                         ConstantPropagationMap &Out, llvm::AAResults *AA) {
-  if (Call == nullptr) {
+void clobberMemoryByCall(
+    const llvm::CallBase *Call, ConstantPropagationMap &Out,
+    llvm::AAResults *AA,
+    const std::vector<std::uint16_t> &PointerMaskPages,
+    const ConstantPropagationMap::universe_ptr &U,
+    std::size_t PreInternedCount) {
+  if (Call == nullptr || Out.empty()) {
     return;
   }
+  const auto Overdefined = makeOverdefined();
   if (AA == nullptr) {
-    std::vector<const llvm::Value *> Keys;
+    if (Out.universe() == U && Out.universe()->size() == PreInternedCount) {
+      Out.setMatchingPresent(PointerMaskPages, Overdefined);
+      return;
+    }
+    llvm::SmallVector<const llvm::Value *, 16> Keys;
     for (const auto &Entry : Out)
       if (isMemoryKey(Entry.first))
         Keys.push_back(Entry.first);
     for (auto *Key : Keys)
-      Out.set(Key, makeOverdefined());
+      Out.set(Key, Overdefined);
     return;
   }
 
-  std::vector<const llvm::Value *> Keys;
+  llvm::SmallVector<const llvm::Value *, 16> Keys;
   for (const auto &Entry : Out) {
     const auto *Key = Entry.first;
-    if (!isMemoryKey(Key)) {
+    if (!isMemoryKey(Key) || Entry.second.isOverdefined()) {
       continue;
     }
     llvm::MemoryLocation Loc(Key, llvm::LocationSize::beforeOrAfterPointer(),
@@ -97,7 +108,7 @@ void clobberMemoryByCall(const llvm::CallBase *Call,
     }
   }
   for (auto *Key : Keys)
-    Out.set(Key, makeOverdefined());
+    Out.set(Key, Overdefined);
 }
 
 ConstantPropagationValue evalBinaryOp(const llvm::Instruction *Inst,
@@ -178,19 +189,6 @@ ConstantPropagationValue evalSelect(const llvm::SelectInst *Select,
   return Out;
 }
 
-ConstantPropagationValue evalPhi(const llvm::PHINode *Phi,
-                                 const ConstantPropagationMap &In) {
-  if (Phi == nullptr) {
-    return makeOverdefined();
-  }
-  ConstantPropagationValue Acc = makeUnknown();
-  for (const auto &Incoming : Phi->incoming_values()) {
-    auto IncomingVal = resolveValue(In, Incoming.get());
-    Acc.mergeIn(IncomingVal);
-  }
-  return Acc;
-}
-
 class ElimConstantPropagationProblem
     : public LLVMIntraEliminationProblem<ConstantPropagationMap,
                                          ConstantPropagationDomain> {
@@ -209,174 +207,202 @@ public:
   ConstantPropagationMap
   applyTransfer(const transfer_t &T,
                 const ConstantPropagationMap &In) const override {
-    auto *Inst = T;
-    ConstantPropagationMap Out = In;
-    if (Inst == nullptr) {
-      return Out;
-    }
+    if (T == nullptr)
+      return In;
+    auto It = Transfers.find(T);
+    if (It == Transfers.end())
+      return In;
 
-    if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Inst)) {
-      if (Alloca->getAllocatedType()->isIntegerTy()) {
-        Out[Alloca] = makeUnknown();
-      }
-      return Out;
-    }
+    const auto &Act = It->second;
+    const auto U = this->getAbstractDomain().universe();
+    const bool SameUniverse = (In.universe() == U);
 
-    if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
-      auto *Ptr = Store->getPointerOperand();
-      if (Ptr == nullptr) {
-        return Out;
+    auto ResolveOp = [&](const OperandRef &Op) -> ConstantPropagationValue {
+      if (Op.IsStatic)
+        return Op.StaticVal;
+      if (SameUniverse) {
+        const auto *V = In.lookupByIndex(Op.Idx);
+        return V != nullptr ? *V : makeUnknown();
       }
-      auto Val = resolveValue(In, Store->getValueOperand());
-      auto *Key = cachedMemKey(Store, Ptr);
-      if (Val.isConstant()) {
-        Out[Key] = Val;
-      } else {
-        Out[Key] = makeOverdefined();
-      }
-      if (AA != nullptr) {
-        llvm::MemoryLocation StoreLoc = llvm::MemoryLocation::get(Store);
-        std::vector<const llvm::Value *> Keys;
-        for (const auto &Entry : Out) {
-          const auto *Cand = Entry.first;
-          if (Cand == Key || Cand == nullptr ||
-              !Cand->getType()->isPointerTy()) {
-            continue;
-          }
-          llvm::MemoryLocation CandLoc(
-              Cand, llvm::LocationSize::beforeOrAfterPointer(),
-              llvm::AAMDNodes());
-          if (AA->alias(StoreLoc, CandLoc) != llvm::AliasResult::NoAlias) {
-            Keys.push_back(Cand);
-          }
+      return resolveValue(In, Op.Raw);
+    };
+
+    auto WithDef =
+        [&](std::size_t KeyIdx, const llvm::Value *KeyRaw,
+            const ConstantPropagationValue &Val) -> ConstantPropagationMap {
+      if (SameUniverse) {
+        if (const auto *Existing = In.lookupByIndex(KeyIdx)) {
+          if (*Existing == Val)
+            return In;
         }
-        for (auto *Cand : Keys)
-          Out.set(Cand, makeOverdefined());
-      }
-      return Out;
-    }
-
-    if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(Inst)) {
-      auto *Key = cachedMemKey(Load, Load->getPointerOperand());
-      auto It = In.find(Key);
-      if (It != In.end()) {
-        Out[Load] = It->second;
-      } else if (auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(Key)) {
-        Out[Load] = resolveValue(In, GV);
-      }
-      return Out;
-    }
-
-    if (const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(Inst)) {
-      auto Lhs = resolveValue(In, Op->getOperand(0));
-      auto Rhs = resolveValue(In, Op->getOperand(1));
-      Out[Op] = evalBinaryOp(Op, Lhs, Rhs);
-      return Out;
-    }
-
-    if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(Inst)) {
-      auto Src = resolveValue(In, Cast->getOperand(0));
-      if (!isConst(Src)) {
-        Out[Cast] = makeOverdefined();
+        ConstantPropagationMap Out = In;
+        Out.setByIndex(KeyIdx, Val);
         return Out;
       }
+      if (const auto *Existing = In.lookup(KeyRaw)) {
+        if (*Existing == Val)
+          return In;
+      }
+      ConstantPropagationMap Out = In;
+      Out.set(KeyRaw, Val);
+      return Out;
+    };
+
+    switch (Act.Kind) {
+    case TransferKind::AllocaInt:
+      return WithDef(Act.DefIdx, T, makeUnknown());
+
+    case TransferKind::Store: {
+      const auto Val = ResolveOp(Act.Op0);
+      const auto Stored = Val.isConstant() ? Val : makeOverdefined();
+      if (AA == nullptr)
+        return WithDef(Act.MemKeyIdx, Act.MemKeyRaw, Stored);
+
+      ConstantPropagationMap Out = In;
+      if (SameUniverse)
+        Out.setByIndex(Act.MemKeyIdx, Stored);
+      else
+        Out.set(Act.MemKeyRaw, Stored);
+      const auto *Store = llvm::cast<llvm::StoreInst>(T);
+      llvm::MemoryLocation StoreLoc = llvm::MemoryLocation::get(Store);
+      llvm::SmallVector<const llvm::Value *, 16> Keys;
+      for (const auto &Entry : Out) {
+        const auto *Cand = Entry.first;
+        if (Cand == Act.MemKeyRaw || !isMemoryKey(Cand) ||
+            Entry.second.isOverdefined()) {
+          continue;
+        }
+        llvm::MemoryLocation CandLoc(
+            Cand, llvm::LocationSize::beforeOrAfterPointer(),
+            llvm::AAMDNodes());
+        if (AA->alias(StoreLoc, CandLoc) != llvm::AliasResult::NoAlias) {
+          Keys.push_back(Cand);
+        }
+      }
+      const auto Overdefined = makeOverdefined();
+      for (auto *Cand : Keys)
+        Out.set(Cand, Overdefined);
+      return Out;
+    }
+
+    case TransferKind::Load: {
+      const auto *Existing =
+          SameUniverse ? In.lookupByIndex(Act.MemKeyIdx) : In.lookup(Act.MemKeyRaw);
+      if (Existing != nullptr)
+        return WithDef(Act.DefIdx, T, *Existing);
+      if (Act.IsGlobalMemKey)
+        return WithDef(Act.DefIdx, T, Act.Op0.StaticVal);
+      return In;
+    }
+
+    case TransferKind::BinaryOp:
+      return WithDef(Act.DefIdx, T,
+                     evalBinaryOp(T, ResolveOp(Act.Op0), ResolveOp(Act.Op1)));
+
+    case TransferKind::Cast: {
+      auto Src = ResolveOp(Act.Op0);
+      if (!isConst(Src) || DL == nullptr)
+        return WithDef(Act.DefIdx, T, makeOverdefined());
       auto *C = Src.getConstant();
-      if (C == nullptr || DL == nullptr) {
-        Out[Cast] = makeOverdefined();
-        return Out;
-      }
-      if (llvm::CastInst::castIsValid(Cast->getOpcode(), C, Cast->getType())) {
+      const auto *Cast = llvm::cast<llvm::CastInst>(T);
+      if (C != nullptr &&
+          llvm::CastInst::castIsValid(Cast->getOpcode(), C, Cast->getType())) {
         auto *Folded = llvm::ConstantFoldCastOperand(Cast->getOpcode(), C,
                                                      Cast->getType(), *DL);
-        Out[Cast] = makeConst(Folded);
-        return Out;
+        return WithDef(Act.DefIdx, T, makeConst(Folded));
       }
-      Out[Cast] = makeOverdefined();
-      return Out;
+      return WithDef(Act.DefIdx, T, makeOverdefined());
     }
 
-    if (const auto *ICmp = llvm::dyn_cast<llvm::ICmpInst>(Inst)) {
-      auto Lhs = resolveValue(In, ICmp->getOperand(0));
-      auto Rhs = resolveValue(In, ICmp->getOperand(1));
-      Out[ICmp] = evalICmp(ICmp, Lhs, Rhs);
-      return Out;
-    }
+    case TransferKind::ICmp:
+      return WithDef(Act.DefIdx, T,
+                     evalICmp(llvm::cast<llvm::ICmpInst>(T), ResolveOp(Act.Op0),
+                              ResolveOp(Act.Op1)));
 
-    if (const auto *FCmp = llvm::dyn_cast<llvm::FCmpInst>(Inst)) {
-      auto Lhs = resolveValue(In, FCmp->getOperand(0));
-      auto Rhs = resolveValue(In, FCmp->getOperand(1));
+    case TransferKind::FCmp: {
+      const auto *FCmp = llvm::cast<llvm::FCmpInst>(T);
+      auto Lhs = ResolveOp(Act.Op0);
+      auto Rhs = ResolveOp(Act.Op1);
       if (!Lhs.isConstant() || !Rhs.isConstant() ||
           Lhs.getConstant()->getType() != FCmp->getOperand(0)->getType() ||
           Rhs.getConstant()->getType() != FCmp->getOperand(1)->getType()) {
-        Out[FCmp] = makeOverdefined();
-        return Out;
+        return WithDef(Act.DefIdx, T, makeOverdefined());
       }
       auto *Folded = llvm::ConstantFoldCompareInstOperands(
           FCmp->getPredicate(), Lhs.getConstant(), Rhs.getConstant(), *DL);
-      Out[FCmp] = makeConst(llvm::dyn_cast_or_null<llvm::Constant>(Folded));
-      return Out;
+      return WithDef(Act.DefIdx, T,
+                     makeConst(llvm::dyn_cast_or_null<llvm::Constant>(Folded)));
     }
 
-    if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(Inst)) {
-      auto Cond = resolveValue(In, Select->getCondition());
-      auto TVal = resolveValue(In, Select->getTrueValue());
-      auto FVal = resolveValue(In, Select->getFalseValue());
-      auto Res = evalSelect(Select, Cond, TVal, FVal);
-      Out[Select] = Res;
-      return Out;
+    case TransferKind::Select: {
+      const auto *Select = llvm::cast<llvm::SelectInst>(T);
+      return WithDef(Act.DefIdx, T,
+                     evalSelect(Select, ResolveOp(Act.Op0), ResolveOp(Act.Op1),
+                                ResolveOp(Act.Op2)));
     }
 
-    if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(Inst)) {
-      Out[Phi] = evalPhi(Phi, In);
-      return Out;
-    }
-
-    if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(Inst)) {
-      auto Val = resolveValue(In, Freeze->getOperand(0));
-      Out[Freeze] = Val.isConstant() ? Val : makeOverdefined();
-      return Out;
-    }
-
-    if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
-      if (Call->mayWriteToMemory()) {
-        clobberMemoryByCall(Call, Out, AA);
-      }
-    }
-
-    if (DL != nullptr && !Inst->getType()->isVoidTy()) {
-      llvm::SmallVector<llvm::Constant *, 4> Ops;
-      Ops.reserve(Inst->getNumOperands());
-      bool AllConst = true;
-      for (unsigned I = 0; I < Inst->getNumOperands(); ++I) {
-        const auto *OpV = Inst->getOperand(I);
-        auto CV = resolveValue(In, OpV);
-        if (!isConst(CV)) {
-          AllConst = false;
+    case TransferKind::Phi: {
+      ConstantPropagationValue Acc = makeUnknown();
+      for (const auto &Op : Act.Ops) {
+        Acc.mergeIn(ResolveOp(Op));
+        if (Acc.isOverdefined())
           break;
-        }
-        auto *C = CV.getConstant();
-        if (C == nullptr || C->getType() != OpV->getType()) {
-          AllConst = false;
-          break;
-        }
-        Ops.push_back(C);
       }
-      if (AllConst) {
-        auto *Folded = llvm::ConstantFoldInstOperands(
-            const_cast<llvm::Instruction *>(Inst), Ops, *DL);
-        if (auto *C = llvm::dyn_cast_or_null<llvm::Constant>(Folded)) {
-          Out[Inst] = makeConst(C);
+      return WithDef(Act.DefIdx, T, Acc);
+    }
+
+    case TransferKind::Freeze: {
+      auto Val = ResolveOp(Act.Op0);
+      return WithDef(Act.DefIdx, T,
+                     Val.isConstant() ? Val : makeOverdefined());
+    }
+
+    case TransferKind::CallOrGeneric: {
+      ConstantPropagationMap Out = In;
+      if (Act.MayWriteMemory) {
+        clobberMemoryByCall(llvm::cast<llvm::CallBase>(T), Out, AA,
+                            PointerMaskPages, U, PreInternedCount);
+      }
+      if (Act.NeedsGenericFold) {
+        llvm::SmallVector<llvm::Constant *, 4> Ops;
+        Ops.reserve(Act.Ops.size());
+        bool AllConst = true;
+        for (std::size_t I = 0; I < Act.Ops.size(); ++I) {
+          const auto CV = ResolveOp(Act.Ops[I]);
+          if (!isConst(CV)) {
+            AllConst = false;
+            break;
+          }
+          auto *C = CV.getConstant();
+          if (C == nullptr || C->getType() != T->getOperand(I)->getType()) {
+            AllConst = false;
+            break;
+          }
+          Ops.push_back(C);
+        }
+        if (AllConst) {
+          auto *Folded = llvm::ConstantFoldInstOperands(
+              const_cast<llvm::Instruction *>(T), Ops, *DL);
+          if (auto *C = llvm::dyn_cast_or_null<llvm::Constant>(Folded)) {
+            if (SameUniverse)
+              Out.setByIndex(Act.DefIdx, makeConst(C));
+            else
+              Out.set(T, makeConst(C));
+            return Out;
+          }
+        }
+        if (Act.HasStaticConstant) {
+          if (SameUniverse)
+            Out.setByIndex(Act.DefIdx, Act.StaticConstVal);
+          else
+            Out.set(T, Act.StaticConstVal);
           return Out;
         }
       }
-      auto It = StaticConstants.find(Inst);
-      if (It != StaticConstants.end()) {
-        Out[Inst] = makeConst(It->second);
-        return Out;
-      }
+      return Out;
     }
-
-    return Out;
+    }
+    return In;
   }
 
   // meet is a symmetric join: for each key present in either map, merge the
@@ -386,45 +412,232 @@ public:
   ConstantPropagationMap initialFact() const override { return this->bottom(); }
 
 private:
+  static constexpr std::size_t kInvalidIdx =
+      (std::numeric_limits<std::size_t>::max)();
+
+  enum class TransferKind : std::uint8_t {
+    AllocaInt,
+    Store,
+    Load,
+    BinaryOp,
+    Cast,
+    ICmp,
+    FCmp,
+    Select,
+    Phi,
+    Freeze,
+    CallOrGeneric,
+  };
+
+  struct OperandRef {
+    ConstantPropagationValue StaticVal;
+    bool IsStatic = false;
+    std::size_t Idx = kInvalidIdx;
+    const llvm::Value *Raw = nullptr;
+  };
+
+  struct CompiledTransfer {
+    TransferKind Kind = TransferKind::CallOrGeneric;
+    std::size_t DefIdx = kInvalidIdx;
+    std::size_t MemKeyIdx = kInvalidIdx;
+    const llvm::Value *MemKeyRaw = nullptr;
+    bool IsGlobalMemKey = false;
+    bool MayWriteMemory = false;
+    bool NeedsGenericFold = false;
+    bool HasStaticConstant = false;
+    ConstantPropagationValue StaticConstVal;
+    OperandRef Op0;
+    OperandRef Op1;
+    OperandRef Op2;
+    llvm::SmallVector<OperandRef, 4> Ops;
+  };
+
   const llvm::DataLayout *DL;
   llvm::AAResults *AA = nullptr;
   llvm::AssumptionCache *AC = nullptr;
   llvm::DominatorTree *DT = nullptr;
   llvm::TargetLibraryInfo *TLI = nullptr;
-  std::unordered_map<const llvm::Instruction *, const llvm::Value *> MemoryKeys;
-  std::unordered_map<const llvm::Instruction *, llvm::Constant *>
-      StaticConstants;
-
-  const llvm::Value *cachedMemKey(const llvm::Instruction *Inst,
-                                  const llvm::Value *Ptr) const {
-    auto It = MemoryKeys.find(Inst);
-    return It != MemoryKeys.end() ? It->second : getMemKey(Ptr);
-  }
+  llvm::DenseMap<const llvm::Instruction *, CompiledTransfer> Transfers;
+  std::vector<std::uint16_t> PointerMaskPages;
+  std::size_t PreInternedCount = 0;
 
   void buildTransferCache(llvm::Function *F) {
     if (F == nullptr || F->isDeclaration())
       return;
+    const auto U = this->getAbstractDomain().universe();
+    auto MarkPointerKey = [&](std::size_t Idx, const llvm::Value *Key) {
+      if (!isMemoryKey(Key))
+        return;
+      const std::size_t PageIdx =
+          Idx / ConstantPropagationMap::PAGE_SIZE;
+      if (PageIdx >= PointerMaskPages.size())
+        PointerMaskPages.resize(PageIdx + 1, 0);
+      PointerMaskPages[PageIdx] |= static_cast<std::uint16_t>(
+          std::uint16_t{1} << (Idx % ConstantPropagationMap::PAGE_SIZE));
+    };
+    auto InternKey = [&](const llvm::Value *V) -> std::size_t {
+      const std::size_t Idx = U->intern(V);
+      MarkPointerKey(Idx, V);
+      return Idx;
+    };
+    auto CompileOp = [&](const llvm::Value *V) -> OperandRef {
+      OperandRef Ref;
+      Ref.Raw = V;
+      if (auto *GV = llvm::dyn_cast_or_null<llvm::GlobalVariable>(V)) {
+        if (GV->isConstant() && GV->hasInitializer()) {
+          Ref.IsStatic = true;
+          Ref.StaticVal = makeConst(GV->getInitializer());
+          return Ref;
+        }
+      }
+      if (auto *C = llvm::dyn_cast_or_null<llvm::Constant>(V)) {
+        Ref.IsStatic = true;
+        Ref.StaticVal = makeConst(C);
+        return Ref;
+      }
+      if (V != nullptr)
+        Ref.Idx = InternKey(V);
+      return Ref;
+    };
+
     for (auto &BB : *F) {
       for (auto &I : BB) {
-        if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I))
-          MemoryKeys[&I] = getMemKey(Store->getPointerOperand());
-        else if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I))
-          MemoryKeys[&I] = getMemKey(Load->getPointerOperand());
-
-        if (DL == nullptr || I.getType()->isVoidTy() ||
-            llvm::isa<llvm::AllocaInst>(I) || llvm::isa<llvm::LoadInst>(I) ||
-            llvm::isa<llvm::BinaryOperator>(I) ||
-            llvm::isa<llvm::CastInst>(I) || llvm::isa<llvm::CmpInst>(I) ||
-            llvm::isa<llvm::SelectInst>(I) || llvm::isa<llvm::PHINode>(I) ||
-            llvm::isa<llvm::FreezeInst>(I))
+        if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+          if (Alloca->getAllocatedType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::AllocaInt;
+            Act.DefIdx = InternKey(Alloca);
+            Transfers.try_emplace(&I, std::move(Act));
+          }
           continue;
-        llvm::SimplifyQuery SQ(*DL, TLI, DT, AC, nullptr, true);
-        SQ.CxtI = &I;
-        if (auto *Simplified = llvm::SimplifyInstruction(&I, SQ))
-          if (auto *C = llvm::dyn_cast<llvm::Constant>(Simplified))
-            StaticConstants[&I] = C;
+        }
+
+        if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          auto *Ptr = Store->getPointerOperand();
+          if (Ptr == nullptr)
+            continue;
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::Store;
+          Act.MemKeyRaw = getMemKey(Ptr);
+          Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+          Act.Op0 = CompileOp(Store->getValueOperand());
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::Load;
+          Act.DefIdx = InternKey(Load);
+          Act.MemKeyRaw = getMemKey(Load->getPointerOperand());
+          Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+          if (llvm::isa<llvm::GlobalVariable>(Act.MemKeyRaw)) {
+            Act.IsGlobalMemKey = true;
+            Act.Op0 = CompileOp(Act.MemKeyRaw);
+          }
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::BinaryOp;
+          Act.DefIdx = InternKey(Op);
+          Act.Op0 = CompileOp(Op->getOperand(0));
+          Act.Op1 = CompileOp(Op->getOperand(1));
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::Cast;
+          Act.DefIdx = InternKey(Cast);
+          Act.Op0 = CompileOp(Cast->getOperand(0));
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *ICmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::ICmp;
+          Act.DefIdx = InternKey(ICmp);
+          Act.Op0 = CompileOp(ICmp->getOperand(0));
+          Act.Op1 = CompileOp(ICmp->getOperand(1));
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *FCmp = llvm::dyn_cast<llvm::FCmpInst>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::FCmp;
+          Act.DefIdx = InternKey(FCmp);
+          Act.Op0 = CompileOp(FCmp->getOperand(0));
+          Act.Op1 = CompileOp(FCmp->getOperand(1));
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::Select;
+          Act.DefIdx = InternKey(Select);
+          Act.Op0 = CompileOp(Select->getCondition());
+          Act.Op1 = CompileOp(Select->getTrueValue());
+          Act.Op2 = CompileOp(Select->getFalseValue());
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::Phi;
+          Act.DefIdx = InternKey(Phi);
+          Act.Ops.reserve(Phi->getNumIncomingValues());
+          for (const auto &Incoming : Phi->incoming_values())
+            Act.Ops.push_back(CompileOp(Incoming.get()));
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::Freeze;
+          Act.DefIdx = InternKey(Freeze);
+          Act.Op0 = CompileOp(Freeze->getOperand(0));
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
+        const bool MayWrite = (Call != nullptr && Call->mayWriteToMemory());
+        const bool NeedsFold = (DL != nullptr && !I.getType()->isVoidTy());
+        if (!MayWrite && !NeedsFold)
+          continue;
+
+        CompiledTransfer Act;
+        Act.Kind = TransferKind::CallOrGeneric;
+        Act.MayWriteMemory = MayWrite;
+        Act.NeedsGenericFold = NeedsFold;
+        if (NeedsFold) {
+          Act.DefIdx = InternKey(&I);
+          Act.Ops.reserve(I.getNumOperands());
+          for (unsigned Idx = 0; Idx < I.getNumOperands(); ++Idx)
+            Act.Ops.push_back(CompileOp(I.getOperand(Idx)));
+
+          llvm::SimplifyQuery SQ(*DL, TLI, DT, AC, nullptr, true);
+          SQ.CxtI = &I;
+          if (auto *Simplified = llvm::SimplifyInstruction(&I, SQ)) {
+            if (auto *C = llvm::dyn_cast<llvm::Constant>(Simplified)) {
+              Act.HasStaticConstant = true;
+              Act.StaticConstVal = makeConst(C);
+            }
+          }
+        }
+        Transfers.try_emplace(&I, std::move(Act));
       }
     }
+    PreInternedCount = U->size();
   }
 };
 

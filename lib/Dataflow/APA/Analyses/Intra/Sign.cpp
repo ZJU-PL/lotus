@@ -1,12 +1,15 @@
 #include "Dataflow/APA/Analyses/Intra/Sign.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
 
-#include <unordered_map>
+#include <limits>
+#include <vector>
 
 namespace elimination {
 namespace {
@@ -100,12 +103,11 @@ SignValue divSigns(SignValue L, SignValue R) {
   return mulSigns(L, R);
 }
 
-SignValue evalBinaryOp(const llvm::BinaryOperator *Op, SignValue L,
-                       SignValue R) {
-  if (Op == nullptr || L.isBottom() || R.isBottom()) {
+SignValue evalBinaryOp(unsigned Opcode, SignValue L, SignValue R) {
+  if (L.isBottom() || R.isBottom()) {
     return SignValue::bottom();
   }
-  switch (Op->getOpcode()) {
+  switch (Opcode) {
   case llvm::Instruction::Add:
     return addSigns(L, R);
   case llvm::Instruction::Sub:
@@ -138,51 +140,33 @@ SignValue evalBinaryOp(const llvm::BinaryOperator *Op, SignValue L,
   }
 }
 
-SignValue evalCast(const llvm::CastInst *Cast, SignValue Src) {
-  if (Cast == nullptr || Src.isBottom() || !Cast->getType()->isIntegerTy()) {
+SignValue evalCast(unsigned Opcode, bool IsI1, SignValue Src) {
+  if (Src.isBottom()) {
     return SignValue::bottom();
   }
-  switch (Cast->getOpcode()) {
+  switch (Opcode) {
   case llvm::Instruction::ZExt:
   case llvm::Instruction::PtrToInt:
     return SignValue::nonNegative();
   case llvm::Instruction::SExt:
     return Src;
   case llvm::Instruction::Trunc:
-    return Cast->getType()->isIntegerTy(1) ? SignValue::nonNegative()
-                                           : SignValue::top();
+    return IsI1 ? SignValue::nonNegative() : SignValue::top();
   default:
     return SignValue::top();
   }
 }
 
-SignValue evalSelect(const llvm::SelectInst *Select, const SignMap &In) {
-  auto Cond = resolveValue(In, Select->getCondition());
-  auto TrueVal = resolveValue(In, Select->getTrueValue());
-  auto FalseVal = resolveValue(In, Select->getFalseValue());
-  if (Cond == SignValue::zero()) {
-    return FalseVal;
-  }
-  if (!Cond.mayBeZero() && !Cond.isBottom()) {
-    return TrueVal;
-  }
-  TrueVal.mergeIn(FalseVal);
-  return TrueVal;
-}
-
-SignValue evalPhi(const llvm::PHINode *Phi, const SignMap &In) {
-  SignValue Out = SignValue::bottom();
-  for (const auto &Incoming : Phi->incoming_values()) {
-    Out.mergeIn(resolveValue(In, Incoming.get()));
-  }
-  return Out;
-}
-
-void clobberMemoryByCall(const llvm::CallBase *Call, SignMap &Out) {
-  if (Call == nullptr || !Call->mayWriteToMemory()) {
+void clobberMemoryByCall(const SignMap::universe_ptr &U,
+                         const std::vector<std::uint16_t> &PointerMaskPages,
+                         std::size_t PreInternedCount, SignMap &Out) {
+  if (Out.empty())
+    return;
+  if (Out.universe() == U && Out.universe()->size() == PreInternedCount) {
+    Out.setMatchingPresent(PointerMaskPages, SignValue::top());
     return;
   }
-  std::vector<const llvm::Value *> Keys;
+  llvm::SmallVector<const llvm::Value *, 16> Keys;
   for (const auto &Entry : Out)
     if (Entry.first != nullptr && Entry.first->getType()->isPointerTy())
       Keys.push_back(Entry.first);
@@ -195,116 +179,336 @@ class ElimSignAnalysisProblem
 public:
   explicit ElimSignAnalysisProblem(llvm::Function *F)
       : LLVMIntraEliminationProblem<SignMap, SignDomain>(F) {
-    if (F == nullptr)
-      return;
-    for (auto &BB : *F) {
-      for (auto &I : BB) {
-        if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I))
-          MemoryKeys[&I] = getMemKey(Store->getPointerOperand());
-        else if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I))
-          MemoryKeys[&I] = getMemKey(Load->getPointerOperand());
-      }
-    }
+    buildTransferCache(F);
   }
 
   SignMap applyTransfer(const transfer_t &T, const SignMap &In) const override {
-    auto *Inst = T;
-    SignMap Out = In;
-    if (Inst == nullptr) {
+    if (T == nullptr)
+      return In;
+    auto It = Transfers.find(T);
+    if (It == Transfers.end())
+      return In;
+
+    const auto &Act = It->second;
+    const auto U = this->getAbstractDomain().universe();
+    const bool SameUniverse = (In.universe() == U);
+
+    auto ResolveOp = [&](const OperandRef &Op) -> SignValue {
+      if (Op.IsStatic)
+        return Op.StaticVal;
+      if (SameUniverse) {
+        const auto *V = In.lookupByIndex(Op.Idx);
+        return V != nullptr ? *V : SignValue::bottom();
+      }
+      return resolveValue(In, Op.Raw);
+    };
+
+    auto WithDef = [&](std::size_t KeyIdx, const llvm::Value *KeyRaw,
+                       SignValue Val) -> SignMap {
+      if (SameUniverse) {
+        if (const auto *Existing = In.lookupByIndex(KeyIdx)) {
+          if (*Existing == Val)
+            return In;
+        }
+        SignMap Out = In;
+        Out.setByIndex(KeyIdx, Val);
+        return Out;
+      }
+      if (const auto *Existing = In.lookup(KeyRaw)) {
+        if (*Existing == Val)
+          return In;
+      }
+      SignMap Out = In;
+      Out.set(KeyRaw, Val);
       return Out;
+    };
+
+    switch (Act.Kind) {
+    case TransferKind::AllocaInt:
+      return WithDef(Act.DefIdx, T, SignValue::bottom());
+
+    case TransferKind::Store:
+      return WithDef(Act.MemKeyIdx, Act.MemKeyRaw, ResolveOp(Act.Op0));
+
+    case TransferKind::Load: {
+      const auto *Existing =
+          SameUniverse ? In.lookupByIndex(Act.MemKeyIdx) : In.lookup(Act.MemKeyRaw);
+      return WithDef(Act.DefIdx, T,
+                     Existing != nullptr ? *Existing : SignValue::top());
     }
 
-    if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Inst)) {
-      if (Alloca->getAllocatedType()->isIntegerTy()) {
-        Out[Alloca] = SignValue::bottom();
+    case TransferKind::BinaryOp:
+      return WithDef(Act.DefIdx, T,
+                     evalBinaryOp(Act.SubOpcode, ResolveOp(Act.Op0),
+                                  ResolveOp(Act.Op1)));
+
+    case TransferKind::Cast:
+      return WithDef(Act.DefIdx, T,
+                     evalCast(Act.SubOpcode, Act.IsI1, ResolveOp(Act.Op0)));
+
+    case TransferKind::AssignConst:
+      return WithDef(Act.DefIdx, T, Act.StaticVal);
+
+    case TransferKind::Select: {
+      const auto Cond = ResolveOp(Act.Op0);
+      auto TrueVal = ResolveOp(Act.Op1);
+      const auto FalseVal = ResolveOp(Act.Op2);
+      if (Cond == SignValue::zero())
+        return WithDef(Act.DefIdx, T, FalseVal);
+      if (!Cond.mayBeZero() && !Cond.isBottom())
+        return WithDef(Act.DefIdx, T, TrueVal);
+      TrueVal.mergeIn(FalseVal);
+      return WithDef(Act.DefIdx, T, TrueVal);
+    }
+
+    case TransferKind::Phi: {
+      SignValue Acc = SignValue::bottom();
+      const auto TopVal = SignValue::top();
+      for (const auto &Op : Act.Ops) {
+        Acc.mergeIn(ResolveOp(Op));
+        if (Acc == TopVal)
+          break;
+      }
+      return WithDef(Act.DefIdx, T, Acc);
+    }
+
+    case TransferKind::Freeze:
+      return WithDef(Act.DefIdx, T, ResolveOp(Act.Op0));
+
+    case TransferKind::Call: {
+      SignMap Out = In;
+      if (Act.MayWriteMemory)
+        clobberMemoryByCall(U, PointerMaskPages, PreInternedCount, Out);
+      if (Act.CallReturnsInt) {
+        if (SameUniverse)
+          Out.setByIndex(Act.DefIdx, SignValue::top());
+        else
+          Out.set(T, SignValue::top());
       }
       return Out;
     }
-
-    if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Inst)) {
-      auto *Ptr = Store->getPointerOperand();
-      if (Ptr != nullptr &&
-          Store->getValueOperand()->getType()->isIntegerTy()) {
-        Out[cachedMemKey(Store, Ptr)] =
-            resolveValue(In, Store->getValueOperand());
-      }
-      return Out;
     }
-
-    if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(Inst)) {
-      if (Load->getType()->isIntegerTy()) {
-        auto *Key = cachedMemKey(Load, Load->getPointerOperand());
-        auto It = In.find(Key);
-        Out[Load] = It != In.end() ? It->second : SignValue::top();
-      }
-      return Out;
-    }
-
-    if (const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(Inst)) {
-      if (Op->getType()->isIntegerTy()) {
-        Out[Op] = evalBinaryOp(Op, resolveValue(In, Op->getOperand(0)),
-                               resolveValue(In, Op->getOperand(1)));
-      }
-      return Out;
-    }
-
-    if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(Inst)) {
-      if (Cast->getType()->isIntegerTy()) {
-        Out[Cast] = evalCast(Cast, resolveValue(In, Cast->getOperand(0)));
-      }
-      return Out;
-    }
-
-    if (const auto *ICmp = llvm::dyn_cast<llvm::ICmpInst>(Inst)) {
-      Out[ICmp] = SignValue::nonNegative();
-      return Out;
-    }
-
-    if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(Inst)) {
-      if (Select->getType()->isIntegerTy()) {
-        Out[Select] = evalSelect(Select, In);
-      }
-      return Out;
-    }
-
-    if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(Inst)) {
-      if (Phi->getType()->isIntegerTy()) {
-        Out[Phi] = evalPhi(Phi, In);
-      }
-      return Out;
-    }
-
-    if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(Inst)) {
-      if (Freeze->getType()->isIntegerTy()) {
-        Out[Freeze] = resolveValue(In, Freeze->getOperand(0));
-      }
-      return Out;
-    }
-
-    if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
-      clobberMemoryByCall(Call, Out);
-      if (Call->getType()->isIntegerTy()) {
-        Out[Call] = SignValue::top();
-      }
-      return Out;
-    }
-
-    if (isIntegerLike(Inst)) {
-      Out[Inst] = SignValue::top();
-    }
-    return Out;
+    return In;
   }
 
   SignMap initialFact() const override { return this->bottom(); }
 
 private:
-  const llvm::Value *cachedMemKey(const llvm::Instruction *Inst,
-                                  const llvm::Value *Ptr) const {
-    auto It = MemoryKeys.find(Inst);
-    return It != MemoryKeys.end() ? It->second : getMemKey(Ptr);
-  }
+  static constexpr std::size_t kInvalidIdx =
+      (std::numeric_limits<std::size_t>::max)();
 
-  std::unordered_map<const llvm::Instruction *, const llvm::Value *> MemoryKeys;
+  enum class TransferKind : std::uint8_t {
+    AllocaInt,
+    Store,
+    Load,
+    BinaryOp,
+    Cast,
+    AssignConst,
+    Select,
+    Phi,
+    Freeze,
+    Call,
+  };
+
+  struct OperandRef {
+    SignValue StaticVal;
+    bool IsStatic = false;
+    std::size_t Idx = kInvalidIdx;
+    const llvm::Value *Raw = nullptr;
+  };
+
+  struct CompiledTransfer {
+    TransferKind Kind = TransferKind::AssignConst;
+    unsigned SubOpcode = 0;
+    bool IsI1 = false;
+    bool MayWriteMemory = false;
+    bool CallReturnsInt = false;
+    SignValue StaticVal;
+    std::size_t DefIdx = kInvalidIdx;
+    std::size_t MemKeyIdx = kInvalidIdx;
+    const llvm::Value *MemKeyRaw = nullptr;
+    OperandRef Op0;
+    OperandRef Op1;
+    OperandRef Op2;
+    llvm::SmallVector<OperandRef, 4> Ops;
+  };
+
+  llvm::DenseMap<const llvm::Instruction *, CompiledTransfer> Transfers;
+  std::vector<std::uint16_t> PointerMaskPages;
+  std::size_t PreInternedCount = 0;
+
+  void buildTransferCache(llvm::Function *F) {
+    if (F == nullptr)
+      return;
+    const auto U = this->getAbstractDomain().universe();
+    auto InternKey = [&](const llvm::Value *V) -> std::size_t {
+      const std::size_t Idx = U->intern(V);
+      if (V != nullptr && V->getType()->isPointerTy()) {
+        const std::size_t PageIdx = Idx / SignMap::PAGE_SIZE;
+        if (PageIdx >= PointerMaskPages.size())
+          PointerMaskPages.resize(PageIdx + 1, 0);
+        PointerMaskPages[PageIdx] |= static_cast<std::uint16_t>(
+            std::uint16_t{1} << (Idx % SignMap::PAGE_SIZE));
+      }
+      return Idx;
+    };
+    auto CompileOp = [&](const llvm::Value *V) -> OperandRef {
+      OperandRef Ref;
+      Ref.Raw = V;
+      if (auto *GV = llvm::dyn_cast_or_null<llvm::GlobalVariable>(V)) {
+        if (GV->isConstant() && GV->hasInitializer() &&
+            GV->getInitializer()->getType()->isIntegerTy()) {
+          Ref.IsStatic = true;
+          Ref.StaticVal = signOfConstant(GV->getInitializer());
+          return Ref;
+        }
+      }
+      if (auto *C = llvm::dyn_cast_or_null<llvm::Constant>(V)) {
+        Ref.IsStatic = true;
+        Ref.StaticVal = signOfConstant(C);
+        return Ref;
+      }
+      if (V != nullptr)
+        Ref.Idx = InternKey(V);
+      return Ref;
+    };
+
+    for (auto &BB : *F) {
+      for (auto &I : BB) {
+        if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
+          if (Alloca->getAllocatedType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::AllocaInt;
+            Act.DefIdx = InternKey(Alloca);
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
+          auto *Ptr = Store->getPointerOperand();
+          if (Ptr != nullptr &&
+              Store->getValueOperand()->getType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::Store;
+            Act.MemKeyRaw = getMemKey(Ptr);
+            Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+            Act.Op0 = CompileOp(Store->getValueOperand());
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
+          if (Load->getType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::Load;
+            Act.DefIdx = InternKey(Load);
+            Act.MemKeyRaw = getMemKey(Load->getPointerOperand());
+            Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *Op = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
+          if (Op->getType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::BinaryOp;
+            Act.SubOpcode = Op->getOpcode();
+            Act.DefIdx = InternKey(Op);
+            Act.Op0 = CompileOp(Op->getOperand(0));
+            Act.Op1 = CompileOp(Op->getOperand(1));
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
+          if (Cast->getType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::Cast;
+            Act.SubOpcode = Cast->getOpcode();
+            Act.IsI1 = Cast->getType()->isIntegerTy(1);
+            Act.DefIdx = InternKey(Cast);
+            Act.Op0 = CompileOp(Cast->getOperand(0));
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *ICmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::AssignConst;
+          Act.DefIdx = InternKey(ICmp);
+          Act.StaticVal = SignValue::nonNegative();
+          Transfers.try_emplace(&I, std::move(Act));
+          continue;
+        }
+
+        if (const auto *Select = llvm::dyn_cast<llvm::SelectInst>(&I)) {
+          if (Select->getType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::Select;
+            Act.DefIdx = InternKey(Select);
+            Act.Op0 = CompileOp(Select->getCondition());
+            Act.Op1 = CompileOp(Select->getTrueValue());
+            Act.Op2 = CompileOp(Select->getFalseValue());
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
+          if (Phi->getType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::Phi;
+            Act.DefIdx = InternKey(Phi);
+            Act.Ops.reserve(Phi->getNumIncomingValues());
+            for (const auto &Incoming : Phi->incoming_values())
+              Act.Ops.push_back(CompileOp(Incoming.get()));
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *Freeze = llvm::dyn_cast<llvm::FreezeInst>(&I)) {
+          if (Freeze->getType()->isIntegerTy()) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::Freeze;
+            Act.DefIdx = InternKey(Freeze);
+            Act.Op0 = CompileOp(Freeze->getOperand(0));
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+          const bool MayWrite = Call->mayWriteToMemory();
+          const bool ReturnsInt = Call->getType()->isIntegerTy();
+          if (MayWrite || ReturnsInt) {
+            CompiledTransfer Act;
+            Act.Kind = TransferKind::Call;
+            Act.MayWriteMemory = MayWrite;
+            Act.CallReturnsInt = ReturnsInt;
+            if (ReturnsInt)
+              Act.DefIdx = InternKey(Call);
+            Transfers.try_emplace(&I, std::move(Act));
+          }
+          continue;
+        }
+
+        if (isIntegerLike(&I)) {
+          CompiledTransfer Act;
+          Act.Kind = TransferKind::AssignConst;
+          Act.DefIdx = InternKey(&I);
+          Act.StaticVal = SignValue::top();
+          Transfers.try_emplace(&I, std::move(Act));
+        }
+      }
+    }
+    PreInternedCount = U->size();
+  }
 };
 
 } // namespace

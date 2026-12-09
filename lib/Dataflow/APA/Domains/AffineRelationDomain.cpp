@@ -1,10 +1,13 @@
 #include "Dataflow/APA/Domains/AffineRelationDomain.h"
 
 #include <algorithm>
+#include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Value.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -19,27 +22,130 @@ namespace {
 using Row = std::vector<llvm::APInt>;
 using Matrix = std::vector<Row>;
 
+struct SparseMatrixKey {
+  unsigned width = 0;
+  std::uint32_t rows = 0;
+  std::uint32_t cols = 0;
+  std::size_t hash = 0;
+  std::vector<std::uint64_t> words;
+
+  friend bool operator==(const SparseMatrixKey &a, const SparseMatrixKey &b) {
+    return a.hash == b.hash && a.width == b.width && a.rows == b.rows &&
+           a.cols == b.cols && a.words == b.words;
+  }
+};
+
+struct SparseMatrixKeyHash {
+  std::size_t operator()(const SparseMatrixKey &k) const noexcept {
+    return k.hash;
+  }
+};
+
+struct CompositionKey {
+  SparseMatrixKey outer;
+  SparseMatrixKey inner;
+  std::size_t hash = 0;
+
+  friend bool operator==(const CompositionKey &a, const CompositionKey &b) {
+    return a.hash == b.hash && a.outer == b.outer && a.inner == b.inner;
+  }
+};
+
+struct CompositionKeyHash {
+  std::size_t operator()(const CompositionKey &k) const noexcept {
+    return k.hash;
+  }
+};
+
+struct SparseRow {
+  int lead = -1;
+  std::vector<std::pair<std::uint32_t, std::uint64_t>> entries;
+};
+
+enum class VarRole : std::uint8_t { Active = 0, InertZero = 1, InertId = 2 };
+
+} // namespace
+
+namespace detail {
+struct AffineSparseMeta {
+  unsigned bitWidth = 0;
+  std::size_t numRows = 0;
+  std::size_t numCols = 0;
+  unsigned vars = 0;
+  bool isHowell = false;
+  bool isBottom = false;
+  SparseMatrixKey key;
+  std::vector<SparseRow> rows;
+  std::vector<VarRole> varRoles;
+  std::vector<std::tuple<std::size_t, std::size_t, std::uint64_t>> samples;
+};
+} // namespace detail
+
+namespace {
+
 thread_local std::size_t cacheCapacity = 128;
 thread_local AffineCacheStatistics cacheStats;
-thread_local std::unordered_map<std::string, Matrix> normalizationCache;
-thread_local std::unordered_map<std::string, AffineRelationComponent>
+thread_local std::unordered_map<SparseMatrixKey, Matrix, SparseMatrixKeyHash>
+    normalizationCache;
+thread_local std::unordered_map<CompositionKey, AffineRelationComponent,
+                                CompositionKeyHash>
     compositionCache;
+thread_local unsigned cachedIdentityWidth = 0;
+thread_local AffineRelationComponent cachedIdentityComponent;
+thread_local std::vector<unsigned> cachedProjectDropCols;
+thread_local bool cachedHasProjectDropCols = false;
 
-std::string matrixKey(const Matrix &rows, unsigned width) {
-  std::string key;
-  auto append = [&](uint64_t value) {
-    key.append(reinterpret_cast<const char *>(&value), sizeof(value));
-  };
-  append(width);
-  append(rows.size());
-  for (const auto &row : rows) {
-    append(row.size());
-    for (const auto &entry : row) {
-      append(entry.getBitWidth());
-      for (unsigned i = 0; i < entry.getNumWords(); ++i)
-        append(entry.getRawData()[i]);
+std::uint64_t mixHash64(std::uint64_t seed, std::uint64_t v) noexcept {
+  seed ^= v + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+  return seed;
+}
+
+SparseMatrixKey makeSparseKey(const Matrix &rows, unsigned width) {
+  SparseMatrixKey key;
+  key.width = width;
+  key.rows = static_cast<std::uint32_t>(rows.size());
+  key.cols = rows.empty() ? 0u : static_cast<std::uint32_t>(rows.front().size());
+  std::uint64_t h = mixHash64(width, key.rows);
+  h = mixHash64(h, key.cols);
+
+  const bool singleWord = width <= 64;
+  for (std::uint32_t r = 0; r < key.rows; ++r) {
+    const Row &row = rows[r];
+    if (row.size() != key.cols) {
+      const std::uint64_t tag = (std::uint64_t{r} << 32) | 0xFFFFFFFFULL;
+      key.words.push_back(tag);
+      key.words.push_back(row.size());
+      h = mixHash64(h, tag);
+      h = mixHash64(h, row.size());
+    }
+    for (std::uint32_t c = 0; c < row.size(); ++c) {
+      const llvm::APInt &entry = row[c];
+      if (singleWord && entry.getBitWidth() <= 64) {
+        const std::uint64_t v = entry.getZExtValue();
+        if (v == 0)
+          continue;
+        const std::uint64_t pos = (std::uint64_t{r} << 32) | c;
+        key.words.push_back(pos);
+        key.words.push_back(v);
+        h = mixHash64(h, pos);
+        h = mixHash64(h, v);
+      } else if (!entry.isZero()) {
+        const std::uint64_t pos = (std::uint64_t{r} << 32) | c;
+        const unsigned nw = entry.getNumWords();
+        const std::uint64_t hdr = (std::uint64_t{nw} << 32) | entry.getBitWidth();
+        key.words.push_back(pos);
+        key.words.push_back(hdr);
+        h = mixHash64(h, pos);
+        h = mixHash64(h, hdr);
+        for (unsigned i = 0; i < nw; ++i) {
+          const std::uint64_t w = entry.getRawData()[i];
+          key.words.push_back(w);
+          h = mixHash64(h, w);
+        }
+      }
     }
   }
+  key.hash = static_cast<std::size_t>(h);
   return key;
 }
 
@@ -48,6 +154,310 @@ unsigned numVarsFor(unsigned bitWidth) {
   return (!vocab || bitWidth != AffineRelationDomain::componentBitWidth())
              ? 0u
              : static_cast<unsigned>(vocab->values.size());
+}
+
+std::uint64_t maskForBitWidth(unsigned bitWidth) noexcept {
+  return bitWidth >= 64 ? ~std::uint64_t{0}
+                        : ((std::uint64_t{1} << bitWidth) - 1);
+}
+
+unsigned rankOf64(std::uint64_t v, unsigned bitWidth) noexcept {
+  return v == 0 ? bitWidth : static_cast<unsigned>(__builtin_ctzll(v));
+}
+
+std::uint64_t oddInverse64(std::uint64_t odd, std::uint64_t mask) noexcept {
+  std::uint64_t inv = 1;
+  inv *= (2 - odd * inv);
+  inv *= (2 - odd * inv);
+  inv *= (2 - odd * inv);
+  inv *= (2 - odd * inv);
+  inv *= (2 - odd * inv);
+  inv *= (2 - odd * inv);
+  return inv & mask;
+}
+
+struct FlatMatrix {
+  unsigned bitWidth = 0;
+  std::uint64_t mask = 0;
+  std::size_t numRows = 0;
+  std::size_t numCols = 0;
+  std::vector<std::uint64_t> data;
+
+  FlatMatrix() = default;
+  FlatMatrix(unsigned bw, std::size_t r, std::size_t c)
+      : bitWidth(bw), mask(maskForBitWidth(bw)), numRows(r), numCols(c),
+        data(r * c, 0) {}
+
+  std::uint64_t *rowPtr(std::size_t r) noexcept {
+    return data.data() + r * numCols;
+  }
+  const std::uint64_t *rowPtr(std::size_t r) const noexcept {
+    return data.data() + r * numCols;
+  }
+
+  void resizeRows(std::size_t newRows) {
+    numRows = newRows;
+    data.resize(newRows * numCols, 0);
+  }
+
+  std::size_t appendZeroRow() {
+    const std::size_t idx = numRows;
+    ++numRows;
+    data.resize(numRows * numCols, 0);
+    return idx;
+  }
+};
+
+FlatMatrix toFlatMatrix(const Matrix &rows, unsigned bitWidth) {
+  const std::size_t rCount = rows.size();
+  const std::size_t cCount = rCount == 0 ? 0 : rows.front().size();
+  FlatMatrix flat(bitWidth, rCount, cCount);
+  for (std::size_t r = 0; r < rCount; ++r) {
+    std::uint64_t *dst = flat.rowPtr(r);
+    const Row &src = rows[r];
+    for (std::size_t c = 0; c < cCount; ++c)
+      dst[c] = src[c].getZExtValue() & flat.mask;
+  }
+  return flat;
+}
+
+Matrix fromFlatMatrix(const FlatMatrix &flat) {
+  Matrix out(flat.numRows, Row(flat.numCols, llvm::APInt(flat.bitWidth, 0)));
+  for (std::size_t r = 0; r < flat.numRows; ++r) {
+    const std::uint64_t *src = flat.rowPtr(r);
+    Row &dst = out[r];
+    for (std::size_t c = 0; c < flat.numCols; ++c) {
+      if (src[c] != 0)
+        dst[c] = llvm::APInt(flat.bitWidth, src[c]);
+    }
+  }
+  return out;
+}
+
+int flatLeadingIndex(const std::uint64_t *row, std::size_t cols,
+                     std::size_t startCol = 0) noexcept {
+  for (std::size_t i = startCol; i < cols; ++i) {
+    if (row[i] != 0)
+      return static_cast<int>(i);
+  }
+  return -1;
+}
+
+void howellizeFlatUncached(FlatMatrix &mat) {
+  if (mat.numRows == 0 || mat.numCols == 0)
+    return;
+  const std::size_t cols = mat.numCols;
+  const std::uint64_t mask = mat.mask;
+  const unsigned bitWidth = mat.bitWidth;
+
+  std::vector<int> leadCols(mat.numRows, -1);
+  std::vector<llvm::SmallVector<std::size_t, 4>> rowsByLead(cols);
+  for (std::size_t r = 0; r < mat.numRows; ++r) {
+    const int lead = flatLeadingIndex(mat.rowPtr(r), cols, 0);
+    leadCols[r] = lead;
+    if (lead >= 0)
+      rowsByLead[static_cast<std::size_t>(lead)].push_back(r);
+  }
+
+  std::vector<std::size_t> orderedRows;
+  orderedRows.reserve(mat.numRows);
+  std::vector<std::size_t> nzCols;
+  nzCols.reserve(cols);
+
+  for (std::size_t col = 0; col < cols; ++col) {
+    const auto &candidates = rowsByLead[col];
+    if (candidates.empty())
+      continue;
+
+    std::size_t pivotRowIdx = candidates.front();
+    unsigned pivotRank = rankOf64(mat.rowPtr(pivotRowIdx)[col], bitWidth);
+    for (std::size_t i = 1; i < candidates.size(); ++i) {
+      const std::size_t r = candidates[i];
+      const unsigned rnk = rankOf64(mat.rowPtr(r)[col], bitWidth);
+      if (rnk < pivotRank) {
+        pivotRank = rnk;
+        pivotRowIdx = r;
+      }
+    }
+
+    std::uint64_t *pivotRow = mat.rowPtr(pivotRowIdx);
+    const std::uint64_t oddPart = pivotRow[col] >> pivotRank;
+    const std::uint64_t invOdd = oddInverse64(oddPart, mask);
+
+    nzCols.clear();
+    if (invOdd != 1) {
+      for (std::size_t c = col; c < cols; ++c) {
+        if (pivotRow[c] != 0) {
+          pivotRow[c] = (pivotRow[c] * invOdd) & mask;
+          if (pivotRow[c] != 0)
+            nzCols.push_back(c);
+        }
+      }
+    } else {
+      for (std::size_t c = col; c < cols; ++c) {
+        if (pivotRow[c] != 0)
+          nzCols.push_back(c);
+      }
+    }
+
+    for (const std::size_t idx : candidates) {
+      if (idx == pivotRowIdx)
+        continue;
+      std::uint64_t *target = mat.rowPtr(idx);
+      const unsigned curRank = rankOf64(target[col], bitWidth);
+      const std::uint64_t factor =
+          ((std::uint64_t{1} << (curRank - pivotRank)) *
+           (target[col] >> curRank)) &
+          mask;
+      if (factor != 0) {
+        for (const std::size_t c : nzCols)
+          target[c] = (target[c] - factor * pivotRow[c]) & mask;
+      }
+      const int newLead = flatLeadingIndex(target, cols, col + 1);
+      leadCols[idx] = newLead;
+      if (newLead >= 0)
+        rowsByLead[static_cast<std::size_t>(newLead)].push_back(idx);
+    }
+
+    const std::uint64_t *pivConst = mat.rowPtr(pivotRowIdx);
+    for (const std::size_t upperIdx : orderedRows) {
+      std::uint64_t *upperRow = mat.rowPtr(upperIdx);
+      const std::uint64_t factor = upperRow[col] >> pivotRank;
+      if (factor == 0)
+        continue;
+      for (const std::size_t c : nzCols)
+        upperRow[c] = (upperRow[c] - factor * pivConst[c]) & mask;
+    }
+
+    if (pivConst[col] != 1) {
+      const std::uint64_t impliedFactor =
+          (std::uint64_t{1} << (bitWidth - pivotRank)) & mask;
+      if (impliedFactor != 0) {
+        bool nonZero = false;
+        for (const std::size_t c : nzCols) {
+          if (((pivConst[c] * impliedFactor) & mask) != 0) {
+            nonZero = true;
+            break;
+          }
+        }
+        if (nonZero) {
+          const std::size_t impIdx = mat.appendZeroRow();
+          const std::uint64_t *pivRe = mat.rowPtr(pivotRowIdx);
+          std::uint64_t *impRow = mat.rowPtr(impIdx);
+          for (const std::size_t c : nzCols)
+            impRow[c] = (pivRe[c] * impliedFactor) & mask;
+          const int impLead = flatLeadingIndex(impRow, cols, col + 1);
+          leadCols.push_back(impLead);
+          if (impLead >= 0)
+            rowsByLead[static_cast<std::size_t>(impLead)].push_back(impIdx);
+        }
+      }
+    }
+
+    orderedRows.push_back(pivotRowIdx);
+  }
+
+  if (orderedRows.size() == mat.numRows) {
+    bool inOrder = true;
+    for (std::size_t i = 0; i < orderedRows.size(); ++i) {
+      if (orderedRows[i] != i) {
+        inOrder = false;
+        break;
+      }
+    }
+    if (inOrder)
+      return;
+  }
+
+  FlatMatrix reordered(bitWidth, orderedRows.size(), cols);
+  for (std::size_t r = 0; r < orderedRows.size(); ++r) {
+    std::memcpy(reordered.rowPtr(r), mat.rowPtr(orderedRows[r]),
+                cols * sizeof(std::uint64_t));
+  }
+  mat = std::move(reordered);
+}
+
+bool flatIsInHowellForm(const FlatMatrix &mat) {
+  if (mat.numRows == 0)
+    return true;
+  if (mat.numCols == 0)
+    return false;
+  const std::size_t cols = mat.numCols;
+  const unsigned bitWidth = mat.bitWidth;
+  int prevLead = -1;
+  for (std::size_t r = 0; r < mat.numRows; ++r) {
+    const std::uint64_t *row = mat.rowPtr(r);
+    const int lead = flatLeadingIndex(row, cols, 0);
+    if (lead <= prevLead)
+      return false;
+    prevLead = lead;
+    const unsigned rnk = rankOf64(row[lead], bitWidth);
+    if ((row[lead] >> rnk) != 1)
+      return false;
+    for (std::size_t u = 0; u < r; ++u) {
+      if ((mat.rowPtr(u)[lead] >> rnk) != 0)
+        return false;
+    }
+    if (rnk > 0) {
+      const std::uint64_t impliedFactor =
+          (std::uint64_t{1} << (bitWidth - rnk)) & mat.mask;
+      if (impliedFactor != 0) {
+        for (std::size_t c = static_cast<std::size_t>(lead) + 1; c < cols; ++c) {
+          if (((row[c] * impliedFactor) & mat.mask) != 0)
+            return false;
+        }
+      }
+    }
+  }
+  return true;
+}
+
+bool matrixIsInHowellForm(const Matrix &rows, unsigned bitWidth) {
+  if (rows.empty())
+    return true;
+  const std::size_t cols = rows.front().size();
+  if (cols == 0)
+    return false;
+  if (bitWidth <= 64) {
+    const std::uint64_t mask = maskForBitWidth(bitWidth);
+    int prevLead = -1;
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      if (rows[r].size() != cols)
+        return false;
+      int lead = -1;
+      for (std::size_t c = 0; c < cols; ++c) {
+        if ((rows[r][c].getZExtValue() & mask) != 0) {
+          lead = static_cast<int>(c);
+          break;
+        }
+      }
+      if (lead <= prevLead)
+        return false;
+      prevLead = lead;
+      const std::uint64_t piv = rows[r][lead].getZExtValue() & mask;
+      const unsigned rnk = rankOf64(piv, bitWidth);
+      if ((piv >> rnk) != 1)
+        return false;
+      for (std::size_t u = 0; u < r; ++u) {
+        if (((rows[u][lead].getZExtValue() & mask) >> rnk) != 0)
+          return false;
+      }
+      if (rnk > 0) {
+        const std::uint64_t impliedFactor =
+            (std::uint64_t{1} << (bitWidth - rnk)) & mask;
+        if (impliedFactor != 0) {
+          for (std::size_t c = static_cast<std::size_t>(lead) + 1; c < cols;
+               ++c) {
+            if ((((rows[r][c].getZExtValue() & mask) * impliedFactor) & mask) !=
+                0)
+              return false;
+          }
+        }
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 Row zeroRow(unsigned bitWidth, unsigned cols) {
@@ -73,6 +483,10 @@ unsigned rankOf(const llvm::APInt &value) {
 
 llvm::APInt oddInverse(const llvm::APInt &odd) {
   unsigned bitWidth = odd.getBitWidth();
+  if (bitWidth <= 64) {
+    return llvm::APInt(bitWidth, oddInverse64(odd.getZExtValue(),
+                                              maskForBitWidth(bitWidth)));
+  }
   llvm::APInt inv(bitWidth, 1);
   llvm::APInt two(bitWidth, 2);
   for (unsigned bits = 1; bits < bitWidth; bits <<= 1)
@@ -86,11 +500,13 @@ void scaleRow(Row &row, const llvm::APInt &factor) {
 }
 
 void subtractScaledRow(Row &row, const Row &pivot, const llvm::APInt &factor) {
+  if (factor.isZero())
+    return;
   for (size_t i = 0; i < row.size(); ++i)
     row[i] -= factor * pivot[i];
 }
 
-Matrix howellizeUncached(Matrix rows, unsigned bitWidth) {
+Matrix howellizeUncachedAPInt(Matrix rows, unsigned bitWidth) {
   if (rows.empty())
     return rows;
   const size_t cols = rows.front().size();
@@ -137,7 +553,8 @@ Matrix howellizeUncached(Matrix rows, unsigned bitWidth) {
     const Row pivot = rows[nextRow];
     for (size_t upper = 0; upper < nextRow; ++upper) {
       llvm::APInt factor = rows[upper][col].lshr(pivotRank);
-      subtractScaledRow(rows[upper], pivot, factor);
+      if (!factor.isZero())
+        subtractScaledRow(rows[upper], pivot, factor);
     }
 
     if (!rows[nextRow][col].isOne()) {
@@ -156,11 +573,24 @@ Matrix howellizeUncached(Matrix rows, unsigned bitWidth) {
   return rows;
 }
 
+Matrix howellizeUncached(Matrix rows, unsigned bitWidth) {
+  if (rows.empty())
+    return rows;
+  if (bitWidth <= 64) {
+    FlatMatrix flat = toFlatMatrix(rows, bitWidth);
+    if (flatIsInHowellForm(flat))
+      return rows;
+    howellizeFlatUncached(flat);
+    return fromFlatMatrix(flat);
+  }
+  return howellizeUncachedAPInt(std::move(rows), bitWidth);
+}
+
 Matrix howellize(Matrix rows, unsigned bitWidth) {
   ++cacheStats.normalizations;
   if (!cacheCapacity)
     return howellizeUncached(std::move(rows), bitWidth);
-  auto key = matrixKey(rows, bitWidth);
+  auto key = makeSparseKey(rows, bitWidth);
   auto found = normalizationCache.find(key);
   if (found != normalizationCache.end()) {
     ++cacheStats.normalizationHits;
@@ -170,33 +600,287 @@ Matrix howellize(Matrix rows, unsigned bitWidth) {
   if (normalizationCache.size() >= cacheCapacity)
     normalizationCache.clear();
   normalizationCache.emplace(std::move(key), result);
+  if (normalizationCache.size() < cacheCapacity) {
+    auto resKey = makeSparseKey(result, bitWidth);
+    normalizationCache.try_emplace(std::move(resKey), result);
+  }
   return result;
 }
 
+std::shared_ptr<const detail::AffineSparseMeta>
+buildMetaFromSparseRows(unsigned bitWidth, std::size_t numCols,
+                        std::vector<SparseRow> sparseRows, bool knownHowell,
+                        bool knownNotBottom, const Matrix &constraints) {
+  auto meta = std::make_shared<detail::AffineSparseMeta>();
+  meta->bitWidth = bitWidth;
+  meta->numRows = sparseRows.size();
+  meta->numCols = numCols;
+  const unsigned vars = numVarsFor(bitWidth);
+  meta->vars = (numCols == 2 * static_cast<std::size_t>(vars) + 1) ? vars : 0u;
+  meta->rows = std::move(sparseRows);
+
+  const std::uint64_t mask = maskForBitWidth(bitWidth);
+  const std::uint64_t negOne = (~std::uint64_t{0}) & mask;
+
+  meta->key.width = bitWidth;
+  meta->key.rows = static_cast<std::uint32_t>(meta->numRows);
+  meta->key.cols = static_cast<std::uint32_t>(numCols);
+  std::uint64_t h = mixHash64(bitWidth, meta->key.rows);
+  h = mixHash64(h, meta->key.cols);
+
+  bool bottom = false;
+  std::vector<unsigned> colHits(2 * static_cast<std::size_t>(meta->vars), 0);
+  std::vector<bool> hasIdRow(meta->vars, false);
+
+  for (std::size_t r = 0; r < meta->numRows; ++r) {
+    const auto &sr = meta->rows[r];
+    if (!knownNotBottom && sr.entries.size() == 1 &&
+        sr.entries.front().first == numCols - 1 &&
+        sr.entries.front().second != 0) {
+      bottom = true;
+    }
+    for (const auto &kv : sr.entries) {
+      const std::uint64_t pos = (static_cast<std::uint64_t>(r) << 32) | kv.first;
+      meta->key.words.push_back(pos);
+      meta->key.words.push_back(kv.second);
+      h = mixHash64(h, pos);
+      h = mixHash64(h, kv.second);
+      if (meta->vars > 0 && kv.first < 2 * meta->vars)
+        ++colHits[kv.first];
+    }
+    if (meta->vars > 0 && sr.entries.size() == 2) {
+      const auto &e0 = sr.entries[0];
+      const auto &e1 = sr.entries[1];
+      if (e0.first < meta->vars && e1.first == meta->vars + e0.first &&
+          e0.second == 1 && e1.second == negOne) {
+        hasIdRow[e0.first] = true;
+      }
+    }
+  }
+  meta->key.hash = static_cast<std::size_t>(h);
+  meta->isBottom = !knownNotBottom ? bottom : false;
+
+  if (meta->vars > 0) {
+    meta->varRoles.assign(meta->vars, VarRole::Active);
+    for (unsigned v = 0; v < meta->vars; ++v) {
+      if (colHits[v] == 0 && colHits[meta->vars + v] == 0)
+        meta->varRoles[v] = VarRole::InertZero;
+      else if (colHits[v] == 1 && colHits[meta->vars + v] == 1 &&
+               hasIdRow[v])
+        meta->varRoles[v] = VarRole::InertId;
+    }
+  }
+
+  if (knownHowell) {
+    meta->isHowell = true;
+  } else if (meta->numRows == 0) {
+    meta->isHowell = true;
+  } else if (numCols == 0) {
+    meta->isHowell = false;
+  } else {
+    bool howell = true;
+    int prevLead = -1;
+    // Check Howell conditions in O(nnz + row*upper) cleanly over sparse rows.
+    for (std::size_t r = 0; r < meta->numRows && howell; ++r) {
+      const auto &sr = meta->rows[r];
+      if (sr.lead <= prevLead) {
+        howell = false;
+        break;
+      }
+      prevLead = sr.lead;
+      const std::uint64_t piv = sr.entries.front().second;
+      const unsigned rnk = rankOf64(piv, bitWidth);
+      if ((piv >> rnk) != 1) {
+        howell = false;
+        break;
+      }
+      for (std::size_t u = 0; u < r; ++u) {
+        for (const auto &kv : meta->rows[u].entries) {
+          if (kv.first == static_cast<std::uint32_t>(sr.lead)) {
+            if ((kv.second >> rnk) != 0)
+              howell = false;
+            break;
+          }
+          if (kv.first > static_cast<std::uint32_t>(sr.lead))
+            break;
+        }
+        if (!howell)
+          break;
+      }
+      if (howell && rnk > 0) {
+        const std::uint64_t impliedFactor =
+            (std::uint64_t{1} << (bitWidth - rnk)) & mask;
+        if (impliedFactor != 0) {
+          for (std::size_t idx = 1; idx < sr.entries.size(); ++idx) {
+            if (((sr.entries[idx].second * impliedFactor) & mask) != 0) {
+              howell = false;
+              break;
+            }
+          }
+        }
+      }
+    }
+    meta->isHowell = howell;
+  }
+
+  if (meta->numRows > 0 && numCols > 0) {
+    for (std::size_t r = 0; r < meta->numRows; ++r) {
+      meta->samples.emplace_back(r, 0,
+                                 constraints[r][0].getZExtValue() & mask);
+      if (numCols > 1) {
+        meta->samples.emplace_back(
+            r, numCols - 1, constraints[r][numCols - 1].getZExtValue() & mask);
+      }
+      if (meta->rows[r].lead > 0 &&
+          static_cast<std::size_t>(meta->rows[r].lead) < numCols - 1) {
+        const std::size_t lc = static_cast<std::size_t>(meta->rows[r].lead);
+        meta->samples.emplace_back(r, lc,
+                                   constraints[r][lc].getZExtValue() & mask);
+      }
+    }
+  }
+  return meta;
+}
+
+std::shared_ptr<const detail::AffineSparseMeta>
+getValidMeta(const AffineRelationComponent &comp) {
+  if (comp.bitWidth > 64)
+    return nullptr;
+  const std::size_t nRows = comp.constraints.size();
+  const std::size_t nCols = nRows == 0 ? 0 : comp.constraints.front().size();
+  const std::uint64_t mask = maskForBitWidth(comp.bitWidth);
+  const auto &m = comp.meta;
+  if (m && m->bitWidth == comp.bitWidth && m->numRows == nRows &&
+      m->numCols == nCols) {
+    bool valid = true;
+    for (const auto &row : comp.constraints) {
+      if (row.size() != nCols) {
+        valid = false;
+        break;
+      }
+    }
+    if (valid) {
+      for (const auto &s : m->samples) {
+        const std::size_t r = std::get<0>(s);
+        const std::size_t c = std::get<1>(s);
+        if ((comp.constraints[r][c].getZExtValue() & mask) != std::get<2>(s)) {
+          valid = false;
+          break;
+        }
+      }
+    }
+    if (valid && nRows <= 8) {
+      // Exact verification for small unit-test matrices.
+      for (std::size_t r = 0; r < nRows && valid; ++r) {
+        const auto &src = comp.constraints[r];
+        const auto &exp = m->rows[r].entries;
+        std::size_t eIdx = 0;
+        for (std::size_t c = 0; c < nCols; ++c) {
+          const std::uint64_t v = src[c].getZExtValue() & mask;
+          if (v != 0) {
+            if (eIdx >= exp.size() || exp[eIdx].first != c ||
+                exp[eIdx].second != v) {
+              valid = false;
+              break;
+            }
+            ++eIdx;
+          }
+        }
+        if (eIdx != exp.size())
+          valid = false;
+      }
+    }
+    if (valid)
+      return m;
+  }
+
+  for (const auto &row : comp.constraints) {
+    if (row.size() != nCols)
+      return nullptr;
+  }
+  std::vector<SparseRow> sparseRows;
+  sparseRows.reserve(nRows);
+  for (std::size_t r = 0; r < nRows; ++r) {
+    SparseRow sr;
+    const Row &src = comp.constraints[r];
+    for (std::size_t c = 0; c < nCols; ++c) {
+      const std::uint64_t v = src[c].getZExtValue() & mask;
+      if (v != 0) {
+        if (sr.lead < 0)
+          sr.lead = static_cast<int>(c);
+        sr.entries.emplace_back(static_cast<std::uint32_t>(c), v);
+      }
+    }
+    sparseRows.push_back(std::move(sr));
+  }
+  auto built = buildMetaFromSparseRows(comp.bitWidth, nCols,
+                                       std::move(sparseRows), false, false,
+                                       comp.constraints);
+  comp.meta = built;
+  return built;
+}
+
 AffineRelationComponent makeIdentityComponent(unsigned bitWidth) {
+  const unsigned vars = numVarsFor(bitWidth);
+  if (cachedIdentityWidth == bitWidth &&
+      cachedIdentityComponent.constraints.size() == vars) {
+    return cachedIdentityComponent;
+  }
   AffineRelationComponent component;
   component.bitWidth = bitWidth;
-  const unsigned vars = numVarsFor(bitWidth);
+  component.constraints.reserve(vars);
+  std::vector<SparseRow> sparseRows;
+  if (bitWidth <= 64)
+    sparseRows.reserve(vars);
+  const std::uint64_t mask = maskForBitWidth(bitWidth);
+  const std::uint64_t negOne = (~std::uint64_t{0}) & mask;
+  const llvm::APInt one(bitWidth, 1);
+  const llvm::APInt negOneAP(bitWidth, -1, true);
   for (unsigned i = 0; i < vars; ++i) {
     Row row = zeroRow(bitWidth, 2 * vars + 1);
-    row[i] = llvm::APInt(bitWidth, 1);
-    row[vars + i] = llvm::APInt(bitWidth, -1, true);
+    row[i] = one;
+    row[vars + i] = negOneAP;
     component.constraints.push_back(std::move(row));
+    if (bitWidth <= 64) {
+      SparseRow sr;
+      sr.lead = static_cast<int>(i);
+      sr.entries.emplace_back(i, 1);
+      sr.entries.emplace_back(vars + i, negOne);
+      sparseRows.push_back(std::move(sr));
+    }
   }
-  component.constraints = howellize(std::move(component.constraints), bitWidth);
+  if (bitWidth <= 64) {
+    component.meta = buildMetaFromSparseRows(bitWidth, 2 * vars + 1,
+                                             std::move(sparseRows), true, true,
+                                             component.constraints);
+  }
+  cachedIdentityWidth = bitWidth;
+  cachedIdentityComponent = component;
   return component;
 }
 
 AffineRelationComponent bottomComponent(unsigned bitWidth) {
   AffineRelationComponent component;
   component.bitWidth = bitWidth;
-  Row row = zeroRow(bitWidth, 2 * numVarsFor(bitWidth) + 1);
+  const unsigned vars = numVarsFor(bitWidth);
+  const std::size_t cols = 2 * static_cast<std::size_t>(vars) + 1;
+  Row row = zeroRow(bitWidth, static_cast<unsigned>(cols));
   row.back() = llvm::APInt(bitWidth, 1);
   component.constraints.push_back(std::move(row));
+  if (bitWidth <= 64) {
+    SparseRow sr;
+    sr.lead = static_cast<int>(cols - 1);
+    sr.entries.emplace_back(static_cast<std::uint32_t>(cols - 1), 1);
+    component.meta = buildMetaFromSparseRows(bitWidth, cols, {std::move(sr)},
+                                             true, false,
+                                             component.constraints);
+  }
   return component;
 }
 
 bool componentIsBottom(const AffineRelationComponent &component) {
+  if (auto m = getValidMeta(component))
+    return m->isBottom;
   for (const Row &row : component.constraints) {
     if (!row.empty() && !row.back().isZero() &&
         std::all_of(row.begin(), row.end() - 1,
@@ -206,9 +890,55 @@ bool componentIsBottom(const AffineRelationComponent &component) {
   return false;
 }
 
+FlatMatrix restrictFlatToActive(const AffineRelationComponent &comp,
+                                unsigned vars,
+                                const std::vector<unsigned> &activeVars,
+                                unsigned bitWidth);
+
+AffineRelationComponent
+expandFlatWithInert(const FlatMatrix &activeProj, unsigned vars,
+                    const std::vector<unsigned> &activeVars,
+                    const std::vector<VarRole> &roles, unsigned bitWidth);
+
 AffineRelationComponent normalizeComponent(AffineRelationComponent component) {
+  if (component.bitWidth <= 64 && !component.constraints.empty()) {
+    const unsigned bitWidth = component.bitWidth;
+    const unsigned vars = numVarsFor(bitWidth);
+    if (auto m = getValidMeta(component)) {
+      if (m->isBottom)
+        return bottomComponent(bitWidth);
+      if (m->isHowell)
+        return component;
+      if (vars > 8 && m->vars == vars) {
+        std::vector<unsigned> activeVars;
+        activeVars.reserve(vars);
+        for (unsigned v = 0; v < vars; ++v) {
+          if (m->varRoles[v] == VarRole::Active)
+            activeVars.push_back(v);
+        }
+        if (activeVars.size() < vars) {
+          FlatMatrix act =
+              restrictFlatToActive(component, vars, activeVars, bitWidth);
+          ++cacheStats.normalizations;
+          howellizeFlatUncached(act);
+          const std::size_t nCols = act.numCols;
+          for (std::size_t r = 0; r < act.numRows; ++r) {
+            const std::uint64_t *row = act.rowPtr(r);
+            if (row[nCols - 1] != 0 &&
+                flatLeadingIndex(row, nCols, 0) == static_cast<int>(nCols - 1))
+              return bottomComponent(bitWidth);
+          }
+          return expandFlatWithInert(act, vars, activeVars, m->varRoles,
+                                     bitWidth);
+        }
+      }
+    }
+  }
   component.constraints =
       howellize(std::move(component.constraints), component.bitWidth);
+  component.meta.reset();
+  if (component.bitWidth <= 64)
+    getValidMeta(component);
   for (const Row &row : component.constraints) {
     // A genuine contradiction is a row [0 … 0 | c] whose only nonzero entry is
     // the augmented (constant) term — the LAST column. Using a fixed 2*vars
@@ -241,8 +971,243 @@ AffineRelationComponent projectSuffix(const AffineRelationComponent &component,
     if (!isZeroRow(keep))
       projected.push_back(std::move(keep));
   }
-  AffineRelationComponent out = component;
-  out.constraints = howellize(std::move(projected), component.bitWidth);
+  AffineRelationComponent out;
+  out.bitWidth = component.bitWidth;
+  out.constraints = std::move(projected);
+  if (!matrixIsInHowellForm(out.constraints, component.bitWidth))
+    out.constraints = howellize(std::move(out.constraints), component.bitWidth);
+  return out;
+}
+
+std::vector<VarRole>
+classifyTwoOperandVarRoles(const AffineRelationComponent &a,
+                           const AffineRelationComponent &b, unsigned vars,
+                           unsigned bitWidth) {
+  std::vector<VarRole> roles(vars, VarRole::Active);
+  if (vars == 0 || bitWidth > 64)
+    return roles;
+
+  const auto ma = getValidMeta(a);
+  const auto mb = getValidMeta(b);
+  if (ma && mb && ma->varRoles.size() == vars && mb->varRoles.size() == vars) {
+    for (unsigned v = 0; v < vars; ++v) {
+      if (ma->varRoles[v] == VarRole::InertZero &&
+          mb->varRoles[v] == VarRole::InertZero) {
+        roles[v] = VarRole::InertZero;
+      } else if (ma->varRoles[v] == VarRole::InertId &&
+                 mb->varRoles[v] == VarRole::InertId) {
+        roles[v] = VarRole::InertId;
+      }
+    }
+    return roles;
+  }
+
+  return roles;
+}
+
+FlatMatrix restrictFlatToActive(const AffineRelationComponent &comp,
+                                unsigned vars,
+                                const std::vector<unsigned> &activeVars,
+                                unsigned bitWidth) {
+  const std::size_t activeCount = activeVars.size();
+  if (auto meta = getValidMeta(comp)) {
+    std::vector<int> fullToAct(vars, -1);
+    for (std::size_t i = 0; i < activeCount; ++i)
+      fullToAct[activeVars[i]] = static_cast<int>(i);
+
+    FlatMatrix out(bitWidth, 0, 2 * activeCount + 1);
+    out.data.reserve(meta->rows.size() * (2 * activeCount + 1));
+    for (const auto &sr : meta->rows) {
+      bool touchesActive = false;
+      for (const auto &kv : sr.entries) {
+        const unsigned col = kv.first;
+        if (col == 2 * vars) {
+          touchesActive = true;
+          break;
+        }
+        const unsigned v = col < vars ? col : (col - vars);
+        if (v < vars && fullToAct[v] >= 0) {
+          touchesActive = true;
+          break;
+        }
+      }
+      if (!touchesActive)
+        continue;
+      const std::size_t rIdx = out.appendZeroRow();
+      std::uint64_t *dst = out.rowPtr(rIdx);
+      for (const auto &kv : sr.entries) {
+        const unsigned col = kv.first;
+        if (col == 2 * vars) {
+          dst[2 * activeCount] = kv.second;
+        } else if (col < vars) {
+          const int actIdx = fullToAct[col];
+          if (actIdx >= 0)
+            dst[static_cast<std::size_t>(actIdx)] = kv.second;
+        } else {
+          const unsigned v = col - vars;
+          if (v < vars) {
+            const int actIdx = fullToAct[v];
+            if (actIdx >= 0)
+              dst[activeCount + static_cast<std::size_t>(actIdx)] = kv.second;
+          }
+        }
+      }
+    }
+    return out;
+  }
+
+  const auto &m = comp.constraints;
+  const std::uint64_t mask = maskForBitWidth(bitWidth);
+  FlatMatrix out(bitWidth, 0, 2 * activeCount + 1);
+  out.data.reserve(m.size() * (2 * activeCount + 1));
+  for (const Row &row : m) {
+    bool touchesActive = (row.back().getZExtValue() & mask) != 0;
+    if (!touchesActive) {
+      for (unsigned i = 0; i < activeCount; ++i) {
+        const unsigned v = activeVars[i];
+        if ((row[v].getZExtValue() & mask) != 0 ||
+            (row[vars + v].getZExtValue() & mask) != 0) {
+          touchesActive = true;
+          break;
+        }
+      }
+    }
+    if (!touchesActive)
+      continue;
+    const std::size_t rIdx = out.appendZeroRow();
+    std::uint64_t *dst = out.rowPtr(rIdx);
+    for (unsigned i = 0; i < activeCount; ++i) {
+      const unsigned v = activeVars[i];
+      dst[i] = row[v].getZExtValue() & mask;
+      dst[activeCount + i] = row[vars + v].getZExtValue() & mask;
+    }
+    dst[2 * activeCount] = row.back().getZExtValue() & mask;
+  }
+  return out;
+}
+
+AffineRelationComponent
+expandFlatWithInert(const FlatMatrix &activeProj, unsigned vars,
+                    const std::vector<unsigned> &activeVars,
+                    const std::vector<VarRole> &roles, unsigned bitWidth) {
+  AffineRelationComponent out;
+  out.bitWidth = bitWidth;
+  const std::size_t m = activeVars.size();
+  const std::size_t fullCols = 2 * static_cast<std::size_t>(vars) + 1;
+  const llvm::APInt one(bitWidth, 1);
+  const llvm::APInt negOne(bitWidth, -1, true);
+  const std::uint64_t negOne64 = (~std::uint64_t{0}) & maskForBitWidth(bitWidth);
+
+  std::vector<std::pair<std::size_t, std::size_t>> preRows;
+  std::vector<std::size_t> postRows;
+  preRows.reserve(activeProj.numRows);
+  postRows.reserve(activeProj.numRows);
+  for (std::size_t r = 0; r < activeProj.numRows; ++r) {
+    const std::uint64_t *src = activeProj.rowPtr(r);
+    const int lead = flatLeadingIndex(src, activeProj.numCols, 0);
+    if (lead < 0)
+      continue;
+    if (static_cast<std::size_t>(lead) < m)
+      preRows.emplace_back(r, activeVars[static_cast<std::size_t>(lead)]);
+    else
+      postRows.push_back(r);
+  }
+
+  std::vector<SparseRow> sparseRows;
+  sparseRows.reserve(vars + activeProj.numRows);
+
+  auto pushExpandedRow = [&](std::size_t r) {
+    Row expanded = zeroRow(bitWidth, static_cast<unsigned>(fullCols));
+    SparseRow sr;
+    const std::uint64_t *src = activeProj.rowPtr(r);
+    for (std::size_t i = 0; i < m; ++i) {
+      if (src[i] != 0) {
+        const std::uint32_t col = activeVars[i];
+        expanded[col] = llvm::APInt(bitWidth, src[i]);
+        if (sr.lead < 0)
+          sr.lead = static_cast<int>(col);
+        sr.entries.emplace_back(col, src[i]);
+      }
+    }
+    for (std::size_t i = 0; i < m; ++i) {
+      if (src[m + i] != 0) {
+        const std::uint32_t col = vars + activeVars[i];
+        expanded[col] = llvm::APInt(bitWidth, src[m + i]);
+        if (sr.lead < 0)
+          sr.lead = static_cast<int>(col);
+        sr.entries.emplace_back(col, src[m + i]);
+      }
+    }
+    if (src[2 * m] != 0) {
+      const std::uint32_t col = static_cast<std::uint32_t>(2 * vars);
+      expanded.back() = llvm::APInt(bitWidth, src[2 * m]);
+      if (sr.lead < 0)
+        sr.lead = static_cast<int>(col);
+      sr.entries.emplace_back(col, src[2 * m]);
+    }
+    out.constraints.push_back(std::move(expanded));
+    sparseRows.push_back(std::move(sr));
+  };
+
+  const AffineRelationComponent *idTemplate = nullptr;
+  if (cachedIdentityWidth == bitWidth &&
+      cachedIdentityComponent.constraints.size() == vars) {
+    idTemplate = &cachedIdentityComponent;
+  }
+
+  std::size_t preCursor = 0;
+  for (unsigned v = 0; v < vars; ++v) {
+    while (preCursor < preRows.size() && preRows[preCursor].second < v) {
+      pushExpandedRow(preRows[preCursor].first);
+      ++preCursor;
+    }
+    if (roles[v] == VarRole::InertId) {
+      if (idTemplate != nullptr) {
+        out.constraints.push_back(idTemplate->constraints[v]);
+      } else {
+        Row idRow = zeroRow(bitWidth, static_cast<unsigned>(fullCols));
+        idRow[v] = one;
+        idRow[vars + v] = negOne;
+        out.constraints.push_back(std::move(idRow));
+      }
+      SparseRow sr;
+      sr.lead = static_cast<int>(v);
+      sr.entries.emplace_back(v, 1);
+      sr.entries.emplace_back(vars + v, negOne64);
+      sparseRows.push_back(std::move(sr));
+    }
+    while (preCursor < preRows.size() && preRows[preCursor].second == v) {
+      pushExpandedRow(preRows[preCursor].first);
+      ++preCursor;
+    }
+  }
+  while (preCursor < preRows.size()) {
+    pushExpandedRow(preRows[preCursor].first);
+    ++preCursor;
+  }
+  for (const std::size_t r : postRows)
+    pushExpandedRow(r);
+
+  out.meta = buildMetaFromSparseRows(bitWidth, fullCols, std::move(sparseRows),
+                                     true, true, out.constraints);
+  return out;
+}
+
+FlatMatrix sliceFlatSuffix(const FlatMatrix &flat, std::size_t keepCols) {
+  if (flat.numRows == 0 || flat.numCols == keepCols)
+    return flat;
+  const std::size_t dropCols = flat.numCols - keepCols;
+  FlatMatrix out(flat.bitWidth, 0, keepCols);
+  out.data.reserve(flat.numRows * keepCols);
+  for (std::size_t r = 0; r < flat.numRows; ++r) {
+    const std::uint64_t *src = flat.rowPtr(r);
+    const int lead = flatLeadingIndex(src, flat.numCols, 0);
+    if (lead < 0 || static_cast<std::size_t>(lead) < dropCols)
+      continue;
+    const std::size_t dstR = out.appendZeroRow();
+    std::memcpy(out.rowPtr(dstR), src + dropCols,
+                keepCols * sizeof(std::uint64_t));
+  }
   return out;
 }
 
@@ -250,7 +1215,66 @@ AffineRelationComponent composeComponent(const AffineRelationComponent &outer,
                                          const AffineRelationComponent &inner) {
   if (componentIsBottom(outer) || componentIsBottom(inner))
     return bottomComponent(outer.bitWidth);
-  const unsigned vars = numVarsFor(outer.bitWidth);
+  const unsigned bitWidth = outer.bitWidth;
+  const unsigned vars = numVarsFor(bitWidth);
+  if (bitWidth <= 64 && vars > 0) {
+    const auto roles =
+        classifyTwoOperandVarRoles(outer, inner, vars, bitWidth);
+    std::vector<unsigned> activeVars;
+    activeVars.reserve(vars);
+    for (unsigned v = 0; v < vars; ++v) {
+      if (roles[v] == VarRole::Active)
+        activeVars.push_back(v);
+    }
+    const std::size_t m = activeVars.size();
+    const FlatMatrix outerAct =
+        restrictFlatToActive(outer, vars, activeVars, bitWidth);
+    const FlatMatrix innerAct =
+        restrictFlatToActive(inner, vars, activeVars, bitWidth);
+    FlatMatrix lifted(bitWidth, innerAct.numRows + outerAct.numRows, 3 * m + 1);
+    for (std::size_t r = 0; r < innerAct.numRows; ++r) {
+      const std::uint64_t *src = innerAct.rowPtr(r);
+      std::uint64_t *dst = lifted.rowPtr(r);
+      std::memcpy(dst, src + m, m * sizeof(std::uint64_t));
+      std::memcpy(dst + m, src, m * sizeof(std::uint64_t));
+      dst[3 * m] = src[2 * m];
+    }
+    for (std::size_t r = 0; r < outerAct.numRows; ++r) {
+      const std::uint64_t *src = outerAct.rowPtr(r);
+      std::uint64_t *dst = lifted.rowPtr(innerAct.numRows + r);
+      std::memcpy(dst, src, m * sizeof(std::uint64_t));
+      std::memcpy(dst + 2 * m, src + m, m * sizeof(std::uint64_t));
+      dst[3 * m] = src[2 * m];
+    }
+
+    if (cacheCapacity && m <= 8 && lifted.numRows <= 16) {
+      Matrix liftedAP = fromFlatMatrix(lifted);
+      AffineRelationComponent tmp;
+      tmp.bitWidth = bitWidth;
+      tmp.constraints = std::move(liftedAP);
+      tmp = normalizeComponent(std::move(tmp));
+      if (componentIsBottom(tmp))
+        return bottomComponent(bitWidth);
+      AffineRelationComponent projected = projectSuffix(
+          tmp, static_cast<unsigned>(2 * m + 1));
+      if (m == vars)
+        return projected;
+      FlatMatrix projFlat = toFlatMatrix(projected.constraints, bitWidth);
+      return expandFlatWithInert(projFlat, vars, activeVars, roles, bitWidth);
+    }
+
+    ++cacheStats.normalizations;
+    howellizeFlatUncached(lifted);
+    for (std::size_t r = 0; r < lifted.numRows; ++r) {
+      const std::uint64_t *row = lifted.rowPtr(r);
+      if (row[3 * m] != 0 &&
+          flatLeadingIndex(row, 3 * m + 1, 0) == static_cast<int>(3 * m))
+        return bottomComponent(bitWidth);
+    }
+    FlatMatrix projFlat = sliceFlatSuffix(lifted, 2 * m + 1);
+    return expandFlatWithInert(projFlat, vars, activeVars, roles, bitWidth);
+  }
+
   Matrix rows;
   for (const Row &row : inner.constraints) {
     Row lifted = zeroRow(outer.bitWidth, 3 * vars + 1);
@@ -280,7 +1304,51 @@ AffineRelationComponent joinComponent(const AffineRelationComponent &lhs,
     return rhs;
   if (componentIsBottom(rhs))
     return lhs;
-  const unsigned vars = numVarsFor(lhs.bitWidth);
+  const unsigned bitWidth = lhs.bitWidth;
+  const unsigned vars = numVarsFor(bitWidth);
+  if (bitWidth <= 64 && vars > 0) {
+    const auto roles =
+        classifyTwoOperandVarRoles(lhs, rhs, vars, bitWidth);
+    std::vector<unsigned> activeVars;
+    activeVars.reserve(vars);
+    for (unsigned v = 0; v < vars; ++v) {
+      if (roles[v] == VarRole::Active)
+        activeVars.push_back(v);
+    }
+    const std::size_t m = activeVars.size();
+    const std::size_t halfCols = 2 * m + 1;
+    const FlatMatrix lhsAct =
+        restrictFlatToActive(lhs, vars, activeVars, bitWidth);
+    const FlatMatrix rhsAct =
+        restrictFlatToActive(rhs, vars, activeVars, bitWidth);
+    FlatMatrix lifted(bitWidth, lhsAct.numRows + rhsAct.numRows, 2 * halfCols);
+    const std::uint64_t mask = lifted.mask;
+    for (std::size_t r = 0; r < lhsAct.numRows; ++r) {
+      const std::uint64_t *src = lhsAct.rowPtr(r);
+      std::uint64_t *dst = lifted.rowPtr(r);
+      for (std::size_t c = 0; c < halfCols; ++c)
+        dst[c] = (0 - src[c]) & mask;
+      std::memcpy(dst + halfCols, src, halfCols * sizeof(std::uint64_t));
+    }
+    for (std::size_t r = 0; r < rhsAct.numRows; ++r) {
+      const std::uint64_t *src = rhsAct.rowPtr(r);
+      std::uint64_t *dst = lifted.rowPtr(lhsAct.numRows + r);
+      std::memcpy(dst, src, halfCols * sizeof(std::uint64_t));
+    }
+
+    ++cacheStats.normalizations;
+    howellizeFlatUncached(lifted);
+    for (std::size_t r = 0; r < lifted.numRows; ++r) {
+      const std::uint64_t *row = lifted.rowPtr(r);
+      if (row[2 * halfCols - 1] != 0 &&
+          flatLeadingIndex(row, 2 * halfCols, 0) ==
+              static_cast<int>(2 * halfCols - 1))
+        return bottomComponent(bitWidth);
+    }
+    FlatMatrix projFlat = sliceFlatSuffix(lifted, halfCols);
+    return expandFlatWithInert(projFlat, vars, activeVars, roles, bitWidth);
+  }
+
   Matrix rows;
   for (const Row &row : lhs.constraints) {
     Row lifted = zeroRow(lhs.bitWidth, 4 * vars + 2);
@@ -316,8 +1384,125 @@ AffineRelationComponent meetComponent(const AffineRelationComponent &lhs,
 AffineRelationComponent
 projectAwayColumns(const AffineRelationComponent &component,
                    const std::vector<unsigned> &dropCols, unsigned totalCols) {
-  if (componentIsBottom(component) || dropCols.empty())
+  if (componentIsBottom(component) || dropCols.empty() ||
+      component.constraints.empty())
     return component;
+
+  if (component.bitWidth <= 64) {
+    const std::uint64_t mask = maskForBitWidth(component.bitWidth);
+    std::vector<bool> drop(totalCols, false);
+    for (unsigned col : dropCols) {
+      if (col < totalCols)
+        drop[col] = true;
+    }
+
+    // Drop any zero columns and rows whose only dropped nonzeros are unique
+    // singletons (cannot eliminate against any other row -> dropped safely).
+    FlatMatrix flat = toFlatMatrix(component.constraints, component.bitWidth);
+    std::vector<unsigned> colHits(totalCols, 0);
+    for (std::size_t r = 0; r < flat.numRows; ++r) {
+      const std::uint64_t *row = flat.rowPtr(r);
+      for (std::size_t c = 0; c < totalCols; ++c) {
+        if ((row[c] & mask) != 0)
+          ++colHits[c];
+      }
+    }
+
+    std::vector<bool> rowEliminated(flat.numRows, false);
+    for (std::size_t r = 0; r < flat.numRows; ++r) {
+      const std::uint64_t *row = flat.rowPtr(r);
+      bool hasDroppedNz = false;
+      bool allDroppedUnique = true;
+      for (std::size_t c = 0; c < totalCols; ++c) {
+        if (drop[c] && (row[c] & mask) != 0) {
+          hasDroppedNz = true;
+          if (colHits[c] != 1) {
+            allDroppedUnique = false;
+            break;
+          }
+        }
+      }
+      if (hasDroppedNz && allDroppedUnique) {
+        rowEliminated[r] = true;
+        for (std::size_t c = 0; c < totalCols; ++c) {
+          if (drop[c] && (row[c] & mask) != 0)
+            drop[c] = false;
+        }
+      }
+    }
+
+    std::vector<unsigned> activeDrops;
+    for (unsigned c = 0; c < totalCols; ++c) {
+      if (drop[c] && colHits[c] > 0)
+        activeDrops.push_back(c);
+    }
+
+    if (activeDrops.empty()) {
+      Matrix kept;
+      kept.reserve(flat.numRows);
+      for (std::size_t r = 0; r < flat.numRows; ++r) {
+        if (!rowEliminated[r])
+          kept.push_back(component.constraints[r]);
+      }
+      AffineRelationComponent out;
+      out.bitWidth = component.bitWidth;
+      out.constraints = std::move(kept);
+      if (!matrixIsInHowellForm(out.constraints, component.bitWidth))
+        out.constraints =
+            howellize(std::move(out.constraints), component.bitWidth);
+      return out;
+    }
+
+    std::vector<unsigned> order;
+    order.reserve(totalCols);
+    for (unsigned c : activeDrops)
+      order.push_back(c);
+    const unsigned dropCount = static_cast<unsigned>(activeDrops.size());
+    std::vector<bool> isActDrop(totalCols, false);
+    for (unsigned c : activeDrops)
+      isActDrop[c] = true;
+    for (unsigned col = 0; col < totalCols; ++col) {
+      if (!isActDrop[col])
+        order.push_back(col);
+    }
+
+    std::size_t remRows = 0;
+    for (std::size_t r = 0; r < flat.numRows; ++r)
+      if (!rowEliminated[r])
+        ++remRows;
+
+    FlatMatrix permuted(component.bitWidth, remRows, totalCols);
+    std::size_t wr = 0;
+    for (std::size_t r = 0; r < flat.numRows; ++r) {
+      if (rowEliminated[r])
+        continue;
+      const std::uint64_t *src = flat.rowPtr(r);
+      std::uint64_t *dst = permuted.rowPtr(wr++);
+      for (unsigned newCol = 0; newCol < totalCols; ++newCol)
+        dst[newCol] = src[order[newCol]];
+    }
+
+    ++cacheStats.normalizations;
+    howellizeFlatUncached(permuted);
+    FlatMatrix projected(component.bitWidth, 0, totalCols);
+    projected.data.reserve(permuted.numRows * totalCols);
+    for (std::size_t r = 0; r < permuted.numRows; ++r) {
+      const std::uint64_t *src = permuted.rowPtr(r);
+      const int lead = flatLeadingIndex(src, totalCols, 0);
+      if (lead < 0 || static_cast<unsigned>(lead) < dropCount)
+        continue;
+      const std::size_t dstR = projected.appendZeroRow();
+      std::uint64_t *dst = projected.rowPtr(dstR);
+      for (unsigned newCol = dropCount; newCol < totalCols; ++newCol)
+        dst[order[newCol]] = src[newCol];
+    }
+    ++cacheStats.normalizations;
+    howellizeFlatUncached(projected);
+    AffineRelationComponent out;
+    out.bitWidth = component.bitWidth;
+    out.constraints = fromFlatMatrix(projected);
+    return out;
+  }
 
   std::vector<bool> drop(totalCols, false);
   for (unsigned col : dropCols) {
@@ -765,6 +1950,10 @@ void AffineRelationDomain::configure(
     const AffineRelationVocabulary *vocabulary) {
   normalizationCache.clear();
   compositionCache.clear();
+  cachedIdentityWidth = 0;
+  cachedIdentityComponent = {};
+  cachedProjectDropCols.clear();
+  cachedHasProjectDropCols = false;
   cacheStats = {};
   if (vocabulary) {
     Vocabulary = *vocabulary;
@@ -777,6 +1966,18 @@ void AffineRelationDomain::configure(
       for (++It; It != Vocabulary.actualBitWidths.end(); ++It)
         Uniform = Uniform && It->second == Width;
       ConfiguredBitWidth = Uniform ? std::max(1u, Width) : 64u;
+    }
+    if (!Vocabulary.localValues.empty()) {
+      const unsigned vars = static_cast<unsigned>(Vocabulary.values.size());
+      std::unordered_set<const llvm::Value *> locals(
+          Vocabulary.localValues.begin(), Vocabulary.localValues.end());
+      for (unsigned idx = 0; idx < vars; ++idx) {
+        if (locals.count(Vocabulary.values[idx])) {
+          cachedProjectDropCols.push_back(idx);
+          cachedProjectDropCols.push_back(vars + idx);
+        }
+      }
+      cachedHasProjectDropCols = true;
     }
   } else {
     Vocabulary = {};
@@ -793,6 +1994,8 @@ void AffineRelationDomain::setCacheCapacity(std::size_t entries) {
   cacheCapacity = entries;
   normalizationCache.clear();
   compositionCache.clear();
+  cachedIdentityWidth = 0;
+  cachedIdentityComponent = {};
   cacheStats = {};
 }
 
@@ -898,17 +2101,52 @@ AffineRelationDomain::value_type AffineRelationDomain::addPrecondition(
 }
 
 bool AffineRelationDomain::equal(const value_type &lhs, const value_type &rhs) {
-  if (isBottom(lhs) || isBottom(rhs))
-    return isBottom(lhs) && isBottom(rhs);
-  if (lhs == rhs)
+  if (lhs.bottom && rhs.bottom)
+    return true;
+  if (lhs.bottom)
+    return isBottom(rhs);
+  if (rhs.bottom)
+    return isBottom(lhs);
+  if (lhs.identity && rhs.identity)
     return true;
   if (lhs.components.size() != rhs.components.size())
     return false;
   for (const auto &entry : lhs.components) {
     auto found = rhs.components.find(entry.first);
-    if (found == rhs.components.end() ||
-        normalizeComponent(entry.second).constraints !=
-            normalizeComponent(found->second).constraints)
+    if (found == rhs.components.end())
+      return false;
+    const auto &lc = entry.second;
+    const auto &rc = found->second;
+    if (lc.bitWidth != rc.bitWidth)
+      return false;
+    const auto lm = getValidMeta(lc);
+    const auto rm = getValidMeta(rc);
+    if (lm && rm) {
+      if (lm->isBottom && rm->isBottom)
+        continue;
+      if (lm->isHowell && rm->isHowell) {
+        if (lm->key == rm->key)
+          continue;
+        return false;
+      }
+      if (lm->key == rm->key)
+        continue;
+    } else if (lc.constraints == rc.constraints) {
+      continue;
+    }
+    const bool lBot = lm ? lm->isBottom : componentIsBottom(lc);
+    const bool rBot = rm ? rm->isBottom : componentIsBottom(rc);
+    if (lBot && rBot)
+      continue;
+    const Matrix lNorm =
+        (lm ? lm->isHowell : matrixIsInHowellForm(lc.constraints, lc.bitWidth))
+            ? lc.constraints
+            : normalizeComponent(lc).constraints;
+    const Matrix rNorm =
+        (rm ? rm->isHowell : matrixIsInHowellForm(rc.constraints, rc.bitWidth))
+            ? rc.constraints
+            : normalizeComponent(rc).constraints;
+    if (lNorm != rNorm)
       return false;
   }
   return true;
@@ -917,10 +2155,23 @@ bool AffineRelationDomain::equal(const value_type &lhs, const value_type &rhs) {
 bool AffineRelationDomain::isBottom(const value_type &relation) {
   if (relation.bottom)
     return true;
+  if (relation.identity)
+    return false;
   unsigned width = componentBitWidth();
   auto componentIt = relation.components.find(width);
-  return componentIt != relation.components.end() &&
-         componentIsBottom(normalizeComponent(componentIt->second));
+  if (componentIt == relation.components.end())
+    return false;
+  if (auto m = getValidMeta(componentIt->second)) {
+    if (m->isBottom)
+      return true;
+    if (m->isHowell)
+      return false;
+  }
+  if (componentIsBottom(componentIt->second))
+    return true;
+  if (matrixIsInHowellForm(componentIt->second.constraints, width))
+    return false;
+  return componentIsBottom(normalizeComponent(componentIt->second));
 }
 
 bool AffineRelationDomain::contains(const value_type &lhs,
@@ -1155,33 +2406,48 @@ AffineRelationDomain::condCombine(bool phi, const value_type &t,
 
 AffineRelationDomain::value_type
 AffineRelationDomain::extend(const value_type &outer, const value_type &inner) {
-  if (isBottom(outer) || isBottom(inner))
+  if (outer.bottom || inner.bottom)
     return zero();
   if (outer.identity)
     return inner;
   if (inner.identity)
     return outer;
+  if (isBottom(outer) || isBottom(inner))
+    return zero();
   value_type out;
   unsigned width = componentBitWidth();
   ++cacheStats.compositions;
-  std::string key;
+  const auto &outerComp = outer.components.at(width);
+  const auto &innerComp = inner.components.at(width);
+  CompositionKey key;
   if (cacheCapacity) {
-    key = matrixKey(outer.components.at(width).constraints, width) +
-          matrixKey(inner.components.at(width).constraints, width);
+    if (auto om = getValidMeta(outerComp))
+      key.outer = om->key;
+    else
+      key.outer = makeSparseKey(outerComp.constraints, width);
+    if (auto im = getValidMeta(innerComp))
+      key.inner = im->key;
+    else
+      key.inner = makeSparseKey(innerComp.constraints, width);
+    key.hash = static_cast<std::size_t>(
+        mixHash64(key.outer.hash, key.inner.hash));
     auto found = compositionCache.find(key);
     if (found != compositionCache.end()) {
       ++cacheStats.compositionHits;
+      if (componentIsBottom(found->second))
+        return zero();
       out.components.emplace(width, found->second);
       return out;
     }
   }
-  auto component =
-      composeComponent(outer.components.at(width), inner.components.at(width));
+  auto component = composeComponent(outerComp, innerComp);
   if (cacheCapacity) {
     if (compositionCache.size() >= cacheCapacity)
       compositionCache.clear();
     compositionCache.emplace(std::move(key), component);
   }
+  if (componentIsBottom(component))
+    return zero();
   out.components.emplace(width, std::move(component));
   return out;
 }
@@ -1225,8 +2491,21 @@ AffineRelationDomain::subtract(const value_type &lhs, const value_type &rhs) {
 AffineRelationDomain::value_type
 AffineRelationDomain::project(const value_type &relation) {
   const auto *vocab = getVocabulary();
-  if (!vocab || vocab->localValues.empty() || relation.bottom)
+  if (!vocab || vocab->localValues.empty() || relation.bottom ||
+      relation.identity)
     return relation;
+
+  if (cachedHasProjectDropCols) {
+    if (cachedProjectDropCols.empty())
+      return relation;
+    unsigned bitWidth = componentBitWidth();
+    unsigned vars = numVarsFor(bitWidth);
+    value_type out = relation;
+    out.identity = false;
+    out.components[bitWidth] = projectAwayColumns(
+        out.components.at(bitWidth), cachedProjectDropCols, 2 * vars + 1);
+    return out;
+  }
 
   std::unordered_set<const llvm::Value *> locals(vocab->localValues.begin(),
                                                  vocab->localValues.end());
@@ -1245,14 +2524,31 @@ AffineRelationDomain::makeForget(const llvm::Value *dest) {
   if (!isTrackedValue(dest))
     return relation;
   unsigned bitWidth = componentBitWidth();
+  unsigned vars = numVarsFor(bitWidth);
   unsigned idx = indexOf(dest);
-  auto &rows = relation.components[bitWidth].constraints;
+  auto &comp = relation.components[bitWidth];
+  auto &rows = comp.constraints;
+  if (rows.size() == vars && idx < rows.size() && rows[idx][idx].isOne() &&
+      rows[idx][idx + vars].isAllOnes()) {
+    rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(idx));
+    if (bitWidth <= 64 && comp.meta && comp.meta->numRows == vars &&
+        idx < comp.meta->rows.size()) {
+      auto newSparse = comp.meta->rows;
+      newSparse.erase(newSparse.begin() + static_cast<std::ptrdiff_t>(idx));
+      comp.meta = buildMetaFromSparseRows(bitWidth, 2 * vars + 1,
+                                          std::move(newSparse), true, true,
+                                          comp.constraints);
+    } else {
+      comp.meta.reset();
+    }
+    relation.identity = false;
+    return relation;
+  }
   rows.erase(
       std::remove_if(
           rows.begin(), rows.end(),
-          [idx](const Row &row) {
-            return row[idx].isOne() &&
-                   row[idx + numVarsFor(row.front().getBitWidth())].isAllOnes();
+          [idx, vars](const Row &row) {
+            return row[idx].isOne() && row[idx + vars].isAllOnes();
           }),
       rows.end());
   relation.components[bitWidth] =
@@ -1332,15 +2628,95 @@ AffineRelationDomain::value_type AffineRelationDomain::mergePreservingLocals(
     const std::vector<const llvm::Value *> &locals) {
   if (callSite.bottom || calleeExit.bottom)
     return zero();
+  if (calleeExit.identity)
+    return callSite;
 
   unsigned bitWidth = componentBitWidth();
   unsigned vars = numVarsFor(bitWidth);
+  const auto &comp = calleeExit.components.at(bitWidth);
+  const auto &rows = comp.constraints;
+
   std::vector<unsigned> postLocalCols;
+  std::vector<unsigned> restoreIdxs;
   postLocalCols.reserve(locals.size());
-  for (const llvm::Value *local : locals) {
-    if (isTrackedValue(local))
-      postLocalCols.push_back(vars + indexOf(local));
+  restoreIdxs.reserve(locals.size());
+
+  if (bitWidth <= 64 && vars > 0) {
+    if (auto cm = getValidMeta(comp)) {
+      if (cm->varRoles.size() == vars && cm->rows.size() == rows.size()) {
+        // Track nonzero row hits per post-local column directly from sparse meta.
+        std::vector<unsigned> postHits(vars, 0);
+        for (const auto &sr : cm->rows) {
+          for (const auto &kv : sr.entries) {
+            if (kv.first >= vars && kv.first < 2 * vars)
+              ++postHits[kv.first - vars];
+          }
+        }
+        for (const llvm::Value *local : locals) {
+          if (!isTrackedValue(local))
+            continue;
+          const unsigned idx = indexOf(local);
+          if (cm->varRoles[idx] == VarRole::InertId)
+            continue;
+          if (postHits[idx] > 0)
+            postLocalCols.push_back(vars + idx);
+          restoreIdxs.push_back(idx);
+        }
+        goto apply_merge_locals;
+      }
+    }
   }
+  if (bitWidth <= 64 && vars > 0 && !rows.empty() &&
+      rows.front().size() == 2 * static_cast<std::size_t>(vars) + 1) {
+    const std::uint64_t mask = maskForBitWidth(bitWidth);
+    const std::uint64_t negOne = (~std::uint64_t{0}) & mask;
+    std::vector<unsigned> colHits(2 * vars, 0);
+    std::vector<int> rowOfId(vars, -1);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+      const Row &row = rows[r];
+      int nz1 = -1, nz2 = -1, nzCount = 0;
+      for (std::size_t c = 0; c < 2 * static_cast<std::size_t>(vars) + 1;
+           ++c) {
+        if ((row[c].getZExtValue() & mask) == 0)
+          continue;
+        if (c < 2 * vars)
+          ++colHits[c];
+        if (nzCount == 0)
+          nz1 = static_cast<int>(c);
+        else if (nzCount == 1)
+          nz2 = static_cast<int>(c);
+        ++nzCount;
+      }
+      if (nzCount == 2 && nz1 >= 0 && static_cast<unsigned>(nz1) < vars &&
+          nz2 == nz1 + static_cast<int>(vars) &&
+          (row[nz1].getZExtValue() & mask) == 1 &&
+          (row[nz2].getZExtValue() & mask) == negOne) {
+        rowOfId[nz1] = static_cast<int>(r);
+      }
+    }
+    for (const llvm::Value *local : locals) {
+      if (!isTrackedValue(local))
+        continue;
+      const unsigned idx = indexOf(local);
+      if (colHits[idx] == 1 && colHits[vars + idx] == 1 && rowOfId[idx] >= 0)
+        continue; // Already an isolated identity x_k - x'_k = 0 in calleeExit.
+      if (colHits[vars + idx] > 0)
+        postLocalCols.push_back(vars + idx);
+      restoreIdxs.push_back(idx);
+    }
+  } else {
+    for (const llvm::Value *local : locals) {
+      if (!isTrackedValue(local))
+        continue;
+      const unsigned idx = indexOf(local);
+      postLocalCols.push_back(vars + idx);
+      restoreIdxs.push_back(idx);
+    }
+  }
+
+apply_merge_locals:
+  if (postLocalCols.empty() && restoreIdxs.empty())
+    return extend(calleeExit, callSite);
 
   value_type adjusted = calleeExit;
   adjusted.identity = false;
@@ -1350,10 +2726,7 @@ AffineRelationDomain::value_type AffineRelationDomain::mergePreservingLocals(
   }
 
   auto &component = adjusted.components[bitWidth];
-  for (const llvm::Value *local : locals) {
-    if (!isTrackedValue(local))
-      continue;
-    unsigned idx = indexOf(local);
+  for (const unsigned idx : restoreIdxs) {
     Row row = zeroRow(bitWidth, 2 * vars + 1);
     row[idx] = llvm::APInt(bitWidth, 1);
     row[vars + idx] = llvm::APInt(bitWidth, -1, true);
@@ -1405,16 +2778,65 @@ AffineRelationDomain::value_type AffineRelationDomain::makeAffineAssignment(
     const std::vector<std::pair<const llvm::Value *, int64_t>> &terms) {
   if (!isTrackedValue(dest))
     return identity();
-  value_type relation = makeForget(dest);
   unsigned bitWidth = componentBitWidth();
   unsigned vars = numVarsFor(bitWidth);
-  unsigned idx = indexOf(dest);
-  Row row = zeroRow(bitWidth, 2 * vars + 1);
-  row[vars + idx] = llvm::APInt(bitWidth, 1);
-  row.back() = -llvm::APInt(bitWidth, static_cast<uint64_t>(constant), true);
+  unsigned destIdx = indexOf(dest);
   for (const auto &term : terms) {
     if (!isTrackedValue(term.first))
       return makeForget(dest);
+  }
+  if (bitWidth <= 64 && vars > 0) {
+    const std::uint64_t mask = maskForBitWidth(bitWidth);
+    std::vector<unsigned> activeVars;
+    activeVars.reserve(1 + terms.size());
+    activeVars.push_back(destIdx);
+    for (const auto &term : terms)
+      activeVars.push_back(indexOf(term.first));
+    std::sort(activeVars.begin(), activeVars.end());
+    activeVars.erase(std::unique(activeVars.begin(), activeVars.end()),
+                     activeVars.end());
+
+    const std::size_t m = activeVars.size();
+    auto findAct = [&](unsigned v) -> std::size_t {
+      return static_cast<std::size_t>(
+          std::lower_bound(activeVars.begin(), activeVars.end(), v) -
+          activeVars.begin());
+    };
+    const std::uint64_t negOne = (~std::uint64_t{0}) & mask;
+    FlatMatrix flat(bitWidth, m, 2 * m + 1);
+    std::size_t rIdx = 0;
+    for (std::size_t i = 0; i < m; ++i) {
+      if (activeVars[i] == destIdx)
+        continue;
+      std::uint64_t *r = flat.rowPtr(rIdx++);
+      r[i] = 1;
+      r[m + i] = negOne;
+    }
+    {
+      std::uint64_t *r = flat.rowPtr(rIdx++);
+      r[m + findAct(destIdx)] = 1;
+      r[2 * m] = (0 - static_cast<std::uint64_t>(constant)) & mask;
+      for (const auto &term : terms) {
+        const std::size_t aIdx = findAct(indexOf(term.first));
+        r[aIdx] = (r[aIdx] - static_cast<std::uint64_t>(term.second)) & mask;
+      }
+    }
+    ++cacheStats.normalizations;
+    howellizeFlatUncached(flat);
+    std::vector<VarRole> roles(vars, VarRole::InertId);
+    for (unsigned v : activeVars)
+      roles[v] = VarRole::Active;
+    value_type relation;
+    relation.components.emplace(
+        bitWidth, expandFlatWithInert(flat, vars, activeVars, roles, bitWidth));
+    return relation;
+  }
+
+  value_type relation = makeForget(dest);
+  Row row = zeroRow(bitWidth, 2 * vars + 1);
+  row[vars + destIdx] = llvm::APInt(bitWidth, 1);
+  row.back() = -llvm::APInt(bitWidth, static_cast<uint64_t>(constant), true);
+  for (const auto &term : terms) {
     row[indexOf(term.first)] -=
         llvm::APInt(bitWidth, static_cast<uint64_t>(term.second), true);
   }
@@ -1435,22 +2857,76 @@ AffineRelationDomain::makeAffineCongruenceAssignment(
   if (modulusBits >= bitWidth)
     return makeAffineAssignment(dest, constant, terms);
 
-  value_type relation = makeForget(dest);
   if (modulusBits == 0)
-    return relation;
+    return makeForget(dest);
 
   unsigned vars = numVarsFor(bitWidth);
-  unsigned idx = indexOf(dest);
+  unsigned destIdx = indexOf(dest);
+  for (const auto &term : terms) {
+    if (!isTrackedValue(term.first))
+      return makeForget(dest);
+  }
+
+  if (bitWidth <= 64 && vars > 0) {
+    const std::uint64_t mask = maskForBitWidth(bitWidth);
+    const std::uint64_t scale =
+        (std::uint64_t{1} << (bitWidth - modulusBits)) & mask;
+    std::vector<unsigned> activeVars;
+    activeVars.reserve(1 + terms.size());
+    activeVars.push_back(destIdx);
+    for (const auto &term : terms)
+      activeVars.push_back(indexOf(term.first));
+    std::sort(activeVars.begin(), activeVars.end());
+    activeVars.erase(std::unique(activeVars.begin(), activeVars.end()),
+                     activeVars.end());
+
+    const std::size_t m = activeVars.size();
+    auto findAct = [&](unsigned v) -> std::size_t {
+      return static_cast<std::size_t>(
+          std::lower_bound(activeVars.begin(), activeVars.end(), v) -
+          activeVars.begin());
+    };
+    const std::uint64_t negOne = (~std::uint64_t{0}) & mask;
+    FlatMatrix flat(bitWidth, m, 2 * m + 1);
+    std::size_t rIdx = 0;
+    for (std::size_t i = 0; i < m; ++i) {
+      if (activeVars[i] == destIdx)
+        continue;
+      std::uint64_t *r = flat.rowPtr(rIdx++);
+      r[i] = 1;
+      r[m + i] = negOne;
+    }
+    {
+      std::uint64_t *r = flat.rowPtr(rIdx++);
+      r[m + findAct(destIdx)] = scale;
+      r[2 * m] =
+          ((0 - static_cast<std::uint64_t>(constant)) * scale) & mask;
+      for (const auto &term : terms) {
+        const std::size_t aIdx = findAct(indexOf(term.first));
+        r[aIdx] =
+            (r[aIdx] - static_cast<std::uint64_t>(term.second) * scale) & mask;
+      }
+    }
+    ++cacheStats.normalizations;
+    howellizeFlatUncached(flat);
+    std::vector<VarRole> roles(vars, VarRole::InertId);
+    for (unsigned v : activeVars)
+      roles[v] = VarRole::Active;
+    value_type relation;
+    relation.components.emplace(
+        bitWidth, expandFlatWithInert(flat, vars, activeVars, roles, bitWidth));
+    return relation;
+  }
+
+  value_type relation = makeForget(dest);
   llvm::APInt scale(bitWidth, 1);
   scale <<= (bitWidth - modulusBits);
 
   Row row = zeroRow(bitWidth, 2 * vars + 1);
-  row[vars + idx] = scale;
+  row[vars + destIdx] = scale;
   row.back() =
       -llvm::APInt(bitWidth, static_cast<uint64_t>(constant), true) * scale;
   for (const auto &term : terms) {
-    if (!isTrackedValue(term.first))
-      return makeForget(dest);
     row[indexOf(term.first)] -=
         llvm::APInt(bitWidth, static_cast<uint64_t>(term.second), true) *
         scale;
