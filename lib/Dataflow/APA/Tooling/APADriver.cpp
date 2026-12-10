@@ -49,6 +49,7 @@ elimination::OrderingPolicy parseOrderingPolicy(StringRef OrderingOpt) {
       {"expression-aware", P::ExpressionAware},
       {"star-risk", P::StarRisk},
       {"hybrid", P::Hybrid},
+      {"hybrid-no-star", P::HybridNoStar},
       {"rpo", P::ReversePostOrder},
       {"random", P::Random},
       {"min-degree", P::MinDegree},
@@ -96,6 +97,10 @@ elimination::EliminationOptions buildElimOpts(const APADriverOptions &Opts) {
   auto ElimOpts = lotus::dataflow_tool::parseEliminationOptions(Opts.ElimMethod);
   ElimOpts.Ordering = parseOrderingPolicy(Opts.Ordering);
   ElimOpts.Order = buildOrderOpts(Opts);
+  ElimOpts.EnableFastRDConstruction = Opts.OrderFastConstruction;
+  if (Opts.OrderSCCPrefixConstruction)
+    ElimOpts.RDFastConstruction =
+        elimination::detail::FastConstructionStrategy::SCCPrefix;
   ElimOpts.EnableEAN = Opts.Ean;
   ElimOpts.EnableGreedy = Opts.Greedy;
   ElimOpts.EANLaws = (Opts.EanLaws == "kleene")
@@ -116,6 +121,18 @@ elimination::EliminationOptions buildElimOpts(const APADriverOptions &Opts) {
   ElimOpts.EANMonotone = Opts.EanMonotone;
   ElimOpts.InterpRepeat = Opts.InterpRepeat ? Opts.InterpRepeat : 1;
   ElimOpts.InterpMemo = Opts.MemoInterp;
+  ElimOpts.MemoizeInterpretation = Opts.MemoizeInterpretation;
+  ElimOpts.InterpretationMemoBudget = Opts.InterpretationMemoBudget;
+  if (Opts.InterPrefixEval)
+    ElimOpts.NonNullPrefixMode =
+        Opts.InterPrefixReuseWorkspace
+            ? elimination::ContextPrefixEvaluation::ReuseWorkspace
+            : elimination::ContextPrefixEvaluation::Local;
+  ElimOpts.ShareNonNullProcedurePlans = Opts.InterPrefixShareProcedurePlans;
+  ElimOpts.PublishNonNullPrefixQuerySlots = Opts.InterPrefixPublishQuerySlots;
+  ElimOpts.InterCallsiteDeltaSchedule = Opts.InterCallsiteDeltaSchedule;
+  ElimOpts.InterExitDeltaWake = Opts.InterExitDeltaWake;
+  ElimOpts.InterCallEdgeCache = Opts.InterCallEdgeCache;
   return ElimOpts;
 }
 
@@ -146,17 +163,99 @@ elimination::PathSummaryEquationOptions buildInterSummaryOpts(const APADriverOpt
 }
 
 void validateDriverOptions(APADriverOptions &Opts) {
-  (void)parseOrderingPolicy(Opts.Ordering);
-  elimination::order::validateOrderOptions(
-      buildOrderOpts(Opts), elimination::OrderingPolicy::Default, 0);
+  if (Opts.Interp != "generic" && Opts.Interp != "translapa") {
+    throw std::invalid_argument("unknown interpreter: " + Opts.Interp);
+  }
+  if (Opts.Interp == "translapa" &&
+      (Opts.MemoizeInterpretation || Opts.MemoizeInterpretationSpecified ||
+       Opts.InterpretationMemoBudgetSpecified)) {
+    throw std::invalid_argument(
+        "generic memo options cannot be used with --interp=translapa");
+  }
+  if (Opts.MemoizeInterpretation && Opts.InterpretationMemoBudget == 0) {
+    throw std::invalid_argument(
+        "--interpretation-memo-budget must be greater than zero when "
+        "memoization is enabled");
+  }
+  if (!Opts.MemoizeInterpretation && Opts.InterpretationMemoBudgetSpecified) {
+    throw std::invalid_argument(
+        "--interpretation-memo-budget requires --memoize-interpretation");
+  }
+  if (Opts.MemoInterp && Opts.MemoizeInterpretation) {
+    throw std::invalid_argument(
+        "--memo-interp and --memoize-interpretation are mutually exclusive");
+  }
+  const auto Policy = parseOrderingPolicy(Opts.Ordering);
+  if (Opts.OrderSCCPrefixConstruction && !Opts.OrderFastConstruction) {
+    throw std::invalid_argument(
+        "--order-scc-prefix-construction requires --order-fast-construction");
+  }
+  if (Opts.OrderFastConstruction &&
+      (StringRef(Opts.Analysis).trim(",") != "reaching_defs" ||
+       Opts.Interp != "generic" ||
+       Opts.ElimMethod != "state" || Policy != OrderingPolicy::HybridNoStar)) {
+    throw std::invalid_argument(
+        "--order-fast-construction requires generic state reaching_defs with "
+        "hybrid-no-star");
+  }
+  elimination::order::validateOrderConfiguration(buildOrderOpts(Opts), Policy);
   if (Opts.InterEngine != "context" && Opts.InterEngine != "expanded" &&
       Opts.InterEngine != "modular") {
     throw std::invalid_argument("unknown interprocedural engine: " +
                                 Opts.InterEngine);
   }
+  if (Opts.InterPrefixReuseWorkspace && !Opts.InterPrefixEval) {
+    throw std::invalid_argument(
+        "--inter-prefix-reuse-workspace requires --inter-prefix-eval");
+  }
+  if (Opts.InterPrefixEval &&
+      (StringRef(Opts.Analysis).trim(",") != "inter_nonnull" ||
+       Opts.InterEngine != "context" || Opts.Interp != "generic" ||
+       Opts.ElimMethod != "state")) {
+    throw std::invalid_argument(
+        "--inter-prefix-eval requires generic state inter_nonnull with context");
+  }
+  if (Opts.InterPrefixShareProcedurePlans &&
+      (!Opts.InterPrefixEval || Opts.InterPrefixReuseWorkspace ||
+       Policy != OrderingPolicy::HybridNoStar || !Opts.OrderSparse ||
+       Opts.Ean || Opts.Greedy || Opts.OrderTrace || Opts.MeasurePeak)) {
+    throw std::invalid_argument(
+        "--inter-prefix-share-procedure-plans requires --inter-prefix-eval, "
+        "--ordering=hybrid-no-star and --order-sparse, with "
+        "--inter-prefix-reuse-workspace, --ean, --greedy, --order-trace and "
+        "--measure-peak disabled");
+  }
+  if (Opts.InterPrefixPublishQuerySlots && !Opts.InterPrefixShareProcedurePlans) {
+    throw std::invalid_argument(
+        "--inter-prefix-publish-query-slots requires --inter-prefix-share-procedure-plans");
+  }
+  if (Opts.InterExitDeltaWake && !Opts.InterCallsiteDeltaSchedule) {
+    throw std::invalid_argument(
+        "--inter-exit-delta-wake requires --inter-callsite-delta-schedule");
+  }
+  if (Opts.InterCallEdgeCache && !Opts.InterCallsiteDeltaSchedule) {
+    throw std::invalid_argument(
+        "--inter-call-edge-cache requires --inter-callsite-delta-schedule");
+  }
   if (Opts.InterEngine == "modular" && Opts.Analysis != "inter_reachable") {
     throw std::invalid_argument(
         "the modular CLI currently supports inter_reachable only");
+  }
+  if (Opts.MemoInterp) {
+    std::stringstream Names(Opts.Analysis);
+    std::string Name;
+    std::size_t Count = 0;
+    bool OnlyAffine = true;
+    while (std::getline(Names, Name, ',')) {
+      if (Name.empty())
+        continue;
+      ++Count;
+      OnlyAffine = OnlyAffine && Name == "affine";
+    }
+    if (Count != 1 || !OnlyAffine) {
+      throw std::invalid_argument(
+          "--memo-interp is only supported for --analysis=affine");
+    }
   }
   if (Opts.OrderTrace) {
     Opts.DumpProfile = true;
@@ -164,6 +263,15 @@ void validateDriverOptions(APADriverOptions &Opts) {
 }
 
 namespace {
+
+void emitInterpreterMode(raw_ostream &OS, bool TranslApa,
+                         const elimination::EliminationOptions &Opts) {
+  OS << "  [interp] mode=" << (TranslApa ? "translapa" : "generic");
+  if (!TranslApa && Opts.MemoizeInterpretation) {
+    OS << " memoize=true memo-budget=" << Opts.InterpretationMemoBudget;
+  }
+  OS << "\n";
+}
 
 template <typename ResultT, typename Printer>
 void dumpAnalysisResult(raw_ostream &OS, const FunctionView &View, ResultT &Result,
@@ -455,8 +563,9 @@ void runReachingDefinitions(raw_ostream &OS, const FunctionView &View,
                             const APADriverOptions &Opts,
                             APADriverState &State) {
   const bool TranslApa = (Opts.Interp == "translapa");
-  if (Opts.DumpProfile)
-    OS << "  [interp] mode=" << (TranslApa ? "translapa" : "generic") << "\n";
+  if (Opts.DumpProfile || Opts.MemoizeInterpretation ||
+      Opts.MemoizeInterpretationSpecified)
+    emitInterpreterMode(OS, TranslApa, ElimOpts);
   runSetIntraAnalysis(
       OS, View, ElimOpts, Opts, State,
       [TranslApa](Function &F, const elimination::EliminationOptions &EliminationOpts) {
@@ -571,8 +680,9 @@ void runReachable(raw_ostream &OS, const FunctionView &View,
                   const elimination::EliminationOptions &ElimOpts,
                   const APADriverOptions &Opts, APADriverState &State) {
   const bool TranslApa = (Opts.Interp == "translapa");
-  if (Opts.DumpProfile)
-    OS << "  [interp] mode=" << (TranslApa ? "translapa" : "generic") << "\n";
+  if (Opts.DumpProfile || Opts.MemoizeInterpretation ||
+      Opts.MemoizeInterpretationSpecified)
+    emitInterpreterMode(OS, TranslApa, ElimOpts);
   runBoolIntraAnalysis(
       OS, View, ElimOpts, Opts, State,
       [TranslApa](Function &F, const elimination::EliminationOptions &EliminationOpts) {

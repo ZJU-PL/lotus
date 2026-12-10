@@ -51,7 +51,15 @@ void emitOrderingDiagnostics(raw_ostream &OS,
      << ", peak_active_edges=" << D.peak_active_edges
      << ", metadata_ns=" << D.metadata_time_ns
      << ", scoring_ns=" << D.scoring_time_ns << ", heap_ns=" << D.heap_time_ns
-     << ", ranking_ns=" << D.metadata_time_ns + D.selection_time_ns << "\n";
+     << ", ranking_ns=" << D.metadata_time_ns + D.selection_time_ns;
+  if (D.scc_construction)
+    OS << (D.prefix_ordering ? ", construction=scc-prefix"
+                             : ", construction=scc");
+  else if (D.prefix_ordering)
+    OS << ", construction=prefix";
+  else if (D.fast_construction)
+    OS << ", construction=fast";
+  OS << "\n";
   for (const auto &S : D.score_updates) {
     OS << "  [order-score] region=" << S.region << ", step=" << S.step
        << ", node=" << S.node << ", version=" << S.version

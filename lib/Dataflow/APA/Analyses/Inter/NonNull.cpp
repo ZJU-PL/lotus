@@ -18,7 +18,7 @@
 #include <memory>
 
 namespace elimination {
-namespace {
+namespace detail {
 
 struct InterNonNullAnalysisTypes {
   using n_t = llvm::Instruction *;
@@ -29,7 +29,7 @@ struct InterNonNullAnalysisTypes {
   using abstract_domain_t = NonNullDomain;
 };
 
-NonNullDomain makeDomain(llvm::Function *Entry) {
+static NonNullDomain makeDomain(llvm::Function *Entry) {
   NonNullFact Universe;
   auto *M = Entry != nullptr ? Entry->getParent() : nullptr;
   if (M == nullptr)
@@ -53,7 +53,7 @@ NonNullDomain makeDomain(llvm::Function *Entry) {
   return NonNullDomain(Universe);
 }
 
-bool allCalleesDefined(const std::vector<llvm::Function *> &Callees) {
+static bool allCalleesDefined(const std::vector<llvm::Function *> &Callees) {
   if (Callees.empty())
     return false;
   for (auto *Callee : Callees) {
@@ -74,6 +74,29 @@ public:
         Entry(Entry), AC(AC), DT(DT),
         DL(Entry != nullptr ? &Entry->getParent()->getDataLayout() : nullptr) {
     buildTransferCache(Entry != nullptr ? Entry->getParent() : nullptr);
+  }
+
+  InterNonNullResult solve(const EliminationOptions &Options) {
+    const auto PrefixMode = Options.Method == EliminationMethod::StateElimination
+                                ? Options.NonNullPrefixMode
+                                : ContextPrefixEvaluation::Generic;
+    const bool SharePlans =
+        Options.ShareNonNullProcedurePlans &&
+        PrefixMode == ContextPrefixEvaluation::Local &&
+        Options.Ordering == OrderingPolicy::HybridNoStar &&
+        Options.Order.UseSparseElimination && !Options.EnableEAN &&
+        !Options.EnableGreedy && !Options.Order.IsStarResultCached &&
+        !Options.Order.RecordTrace && !Options.MeasurePeakNodes &&
+        !Options.Order.MeasureLiveNodes;
+    InterEliminationSolver<InterNonNullAnalysisTypes,
+                           kDefaultInterElimNonNullCallStringLength>
+        Solver(*this, Options, PrefixMode, SharePlans);
+    auto Status = Solver.solve();
+    InterNonNullResult Out;
+    if (const auto *Result = Solver.getResults())
+      Out = *Result;
+    Out.setSolveStatus(Status);
+    return Out;
   }
 
   transfer_t edgeTransfer(n_t Src, n_t Dst) const override {
@@ -401,30 +424,24 @@ private:
   }
 };
 
-} // namespace
+} // namespace detail
 
 InterNonNullResult
 runInterElimNonNull(llvm::Function *Entry, llvm::AssumptionCache *AC,
                     llvm::DominatorTree *DT,
                     const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
-  InterNonNullResult Out;
   if (Entry == nullptr || Entry->isDeclaration())
-    return Out;
+    return {};
+  if (ICF != nullptr)
+    Options.ShareNonNullProcedurePlans = false;
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
     OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
         Entry->getParent());
     ICF = OwnedICF.get();
   }
-  InterNonNullProblem Problem(Entry, AC, DT, ICF);
-  InterEliminationSolver<InterNonNullAnalysisTypes,
-                         kDefaultInterElimNonNullCallStringLength>
-      Solver(Problem, Options);
-  auto Status = Solver.solve();
-  if (const auto *Result = Solver.getResults())
-    Out = *Result;
-  Out.setSolveStatus(Status);
-  return Out;
+  detail::InterNonNullProblem Problem(Entry, AC, DT, ICF);
+  return Problem.solve(Options);
 }
 
 InterNonNullResult
@@ -441,8 +458,8 @@ runInterSummaryElimNonNull(llvm::Function *Entry, llvm::AssumptionCache *AC,
         Entry->getParent());
     ICF = OwnedICF.get();
   }
-  InterNonNullProblem Problem(Entry, AC, DT, ICF);
-  ForwardInterSummarySolver<InterNonNullAnalysisTypes,
+  detail::InterNonNullProblem Problem(Entry, AC, DT, ICF);
+  ForwardInterSummarySolver<detail::InterNonNullAnalysisTypes,
                             kDefaultInterElimNonNullCallStringLength>
       Solver(Problem, Options);
   auto Status = Solver.solve();

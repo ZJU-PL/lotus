@@ -7,6 +7,9 @@
 #include "Dataflow/APA/Solver/Intra/StateSolver.h"
 
 namespace elimination {
+namespace detail {
+class ElimReachingDefinitionsProblem;
+}
 
 // Public entry point for the intraprocedural APA solver.
 //
@@ -120,6 +123,12 @@ public:
   bool usedADT() const { return UsedADT; }
 
 private:
+  friend class detail::ElimReachingDefinitionsProblem;
+
+  IntraEliminationSolver(const ProblemTy &Problem,
+                         const EliminationOptions &Opts, bool FastConstruction)
+      : Ctx(Problem, Opts, FastConstruction), Opts(Opts) {}
+
   Context Ctx;
   EliminationOptions Opts;
   SolveStatus LastStatus = SolveStatus::Ok;

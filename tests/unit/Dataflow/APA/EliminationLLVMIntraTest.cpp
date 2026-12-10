@@ -1,4 +1,180 @@
 #include "EliminationTestSupport.h"
+#include "Dataflow/APA/Tooling/APADiagnostics.h"
+#include "Dataflow/APA/Tooling/APADriver.h"
+
+#include <stdexcept>
+#include <string>
+
+#include "llvm/Support/raw_ostream.h"
+
+TEST_F(APATest, InterDeltaOptionsAreOffByDefaultAndDriverControlled) {
+  elimination::tooling::APADriverOptions DriverOptions;
+  const auto Defaults = elimination::tooling::buildElimOpts(DriverOptions);
+  EXPECT_FALSE(Defaults.InterCallsiteDeltaSchedule);
+  EXPECT_FALSE(Defaults.InterExitDeltaWake);
+  EXPECT_FALSE(Defaults.InterCallEdgeCache);
+
+  DriverOptions.InterCallsiteDeltaSchedule = true;
+  DriverOptions.InterExitDeltaWake = true;
+  DriverOptions.InterCallEdgeCache = true;
+  const auto Enabled = elimination::tooling::buildElimOpts(DriverOptions);
+  EXPECT_TRUE(Enabled.InterCallsiteDeltaSchedule);
+  EXPECT_TRUE(Enabled.InterExitDeltaWake);
+  EXPECT_TRUE(Enabled.InterCallEdgeCache);
+}
+
+TEST_F(APATest, InterExitDeltaWakeRequiresCallsiteDeltaSchedule) {
+  elimination::tooling::APADriverOptions DriverOptions;
+  DriverOptions.InterExitDeltaWake = true;
+  EXPECT_THROW(elimination::tooling::validateDriverOptions(DriverOptions),
+               std::invalid_argument);
+
+  DriverOptions.InterCallsiteDeltaSchedule = true;
+  EXPECT_NO_THROW(
+      elimination::tooling::validateDriverOptions(DriverOptions));
+}
+
+TEST_F(APATest, InterCallEdgeCacheRequiresCallsiteDeltaSchedule) {
+  elimination::tooling::APADriverOptions DriverOptions;
+  DriverOptions.InterCallEdgeCache = true;
+  EXPECT_THROW(elimination::tooling::validateDriverOptions(DriverOptions),
+               std::invalid_argument);
+
+  DriverOptions.InterCallsiteDeltaSchedule = true;
+  EXPECT_NO_THROW(
+      elimination::tooling::validateDriverOptions(DriverOptions));
+}
+
+TEST_F(APATest, InterCallsiteDeltaSchedulePreservesContextFacts) {
+  const char *Source = R"(
+    define i32 @helper(i32 %value, i1 %again) {
+    entry:
+      br label %loop
+    loop:
+      %index = phi i32 [ 0, %entry ], [ %next, %loop ]
+      %next = add i32 %index, 1
+      br i1 %again, label %loop, label %exit
+    exit:
+      %result = add i32 %value, 1
+      ret i32 %result
+    }
+    define i32 @main(i1 %condition) {
+    entry:
+      br i1 %condition, label %left, label %right
+    left:
+      %left.result = call i32 @helper(i32 1, i1 true)
+      br label %exit
+    right:
+      %right.result = call i32 @helper(i32 2, i1 false)
+      br label %exit
+    exit:
+      %result = phi i32 [ %left.result, %left ], [ %right.result, %right ]
+      ret i32 %result
+    }
+  )";
+  auto M = lotus::unittest::parseModule(Context, Source,
+                                        "APACallsiteDeltaSchedule");
+  ASSERT_NE(M, nullptr);
+  auto *Entry = M->getFunction("main");
+  ASSERT_NE(Entry, nullptr);
+
+  elimination::EliminationOptions BaseOptions;
+  BaseOptions.Ordering = elimination::OrderingPolicy::Hybrid;
+  auto DeltaOptions = BaseOptions;
+  DeltaOptions.InterCallsiteDeltaSchedule = true;
+  auto ExitDeltaOptions = DeltaOptions;
+  ExitDeltaOptions.InterExitDeltaWake = true;
+  auto EdgeCacheOptions = ExitDeltaOptions;
+  EdgeCacheOptions.InterCallEdgeCache = true;
+
+  const auto Base = elimination::runInterElimConstantPropagation(
+      Entry, nullptr, nullptr, nullptr, nullptr, nullptr, BaseOptions);
+  const auto Delta = elimination::runInterElimConstantPropagation(
+      Entry, nullptr, nullptr, nullptr, nullptr, nullptr, DeltaOptions);
+  const auto ExitDelta = elimination::runInterElimConstantPropagation(
+      Entry, nullptr, nullptr, nullptr, nullptr, nullptr, ExitDeltaOptions);
+  const auto EdgeCache = elimination::runInterElimConstantPropagation(
+      Entry, nullptr, nullptr, nullptr, nullptr, nullptr, EdgeCacheOptions);
+  ASSERT_EQ(Base.solveStatus(), elimination::SolveStatus::Ok);
+  ASSERT_EQ(Delta.solveStatus(), elimination::SolveStatus::Ok);
+  ASSERT_EQ(ExitDelta.solveStatus(), elimination::SolveStatus::Ok);
+  ASSERT_EQ(EdgeCache.solveStatus(), elimination::SolveStatus::Ok);
+  ASSERT_TRUE(Delta.hasContextSolveDiagnostics());
+  const auto &Diagnostics = Delta.contextSolveDiagnostics();
+  EXPECT_GT(Diagnostics.procedure_boundary_checks, 0u);
+  EXPECT_GT(Diagnostics.procedure_schedule_callsite_checks, 0u);
+  EXPECT_GT(Diagnostics.procedure_schedule_callsite_skips, 0u);
+  ASSERT_TRUE(ExitDelta.hasContextSolveDiagnostics());
+  EXPECT_GT(ExitDelta.contextSolveDiagnostics().procedure_schedule_caller_checks,
+            0u);
+  ASSERT_TRUE(EdgeCache.hasContextSolveDiagnostics());
+  const auto &EdgeDiagnostics = EdgeCache.contextSolveDiagnostics();
+  EXPECT_GT(EdgeDiagnostics.procedure_call_edge_cache_evaluations, 0u);
+
+  std::string Metadata;
+  llvm::raw_string_ostream MetadataStream(Metadata);
+  bool HadSolveError = false;
+  elimination::tooling::printSolveMetadata(MetadataStream, EdgeCache,
+                                           HadSolveError);
+  MetadataStream.flush();
+  EXPECT_FALSE(HadSolveError);
+  EXPECT_NE(Metadata.find("  [context-scheduling] boundary_checks="),
+            std::string::npos);
+  EXPECT_NE(Metadata.find("callsite_checks="), std::string::npos);
+  EXPECT_NE(Metadata.find("caller_checks="), std::string::npos);
+  EXPECT_NE(Metadata.find("[context-edge-cache]"), std::string::npos);
+  EXPECT_NE(Metadata.find("unchanged_boundary_skips="), std::string::npos);
+
+  elimination::ConstantPropagationDomain Domain;
+  for (auto &Function : *M) {
+    for (auto &Block : Function) {
+      for (auto &Instruction : Block) {
+        const auto BaseKeys = Base.contextsForInstruction(&Instruction);
+        const auto DeltaKeys = Delta.contextsForInstruction(&Instruction);
+        const auto ExitDeltaKeys =
+            ExitDelta.contextsForInstruction(&Instruction);
+        const auto EdgeCacheKeys =
+            EdgeCache.contextsForInstruction(&Instruction);
+        ASSERT_EQ(BaseKeys.size(), DeltaKeys.size())
+            << Instruction.getOpcodeName();
+        ASSERT_EQ(BaseKeys.size(), ExitDeltaKeys.size())
+            << Instruction.getOpcodeName();
+        ASSERT_EQ(BaseKeys.size(), EdgeCacheKeys.size())
+            << Instruction.getOpcodeName();
+        for (const auto &Key : BaseKeys) {
+          const auto *BaseFact = Base.tryIN(Key);
+          const auto *DeltaFact = Delta.tryIN(Key);
+          ASSERT_NE(BaseFact, nullptr);
+          ASSERT_NE(DeltaFact, nullptr);
+          EXPECT_TRUE(Domain.equal(*BaseFact, *DeltaFact))
+              << "IN " << Instruction.getOpcodeName();
+          const auto *BaseOut = Base.tryOUT(Key);
+          const auto *DeltaOut = Delta.tryOUT(Key);
+          ASSERT_NE(BaseOut, nullptr);
+          ASSERT_NE(DeltaOut, nullptr);
+          EXPECT_TRUE(Domain.equal(*BaseOut, *DeltaOut))
+              << "OUT " << Instruction.getOpcodeName();
+          const auto *ExitDeltaIn = ExitDelta.tryIN(Key);
+          const auto *ExitDeltaOut = ExitDelta.tryOUT(Key);
+          const auto *EdgeCacheIn = EdgeCache.tryIN(Key);
+          const auto *EdgeCacheOut = EdgeCache.tryOUT(Key);
+          ASSERT_NE(ExitDeltaIn, nullptr);
+          ASSERT_NE(ExitDeltaOut, nullptr);
+          ASSERT_NE(EdgeCacheIn, nullptr);
+          ASSERT_NE(EdgeCacheOut, nullptr);
+          EXPECT_TRUE(Domain.equal(*BaseFact, *ExitDeltaIn))
+              << "IN " << Instruction.getOpcodeName();
+          EXPECT_TRUE(Domain.equal(*BaseOut, *ExitDeltaOut))
+              << "OUT " << Instruction.getOpcodeName();
+          EXPECT_TRUE(Domain.equal(*BaseFact, *EdgeCacheIn))
+              << "edge-cache IN " << Instruction.getOpcodeName();
+          EXPECT_TRUE(Domain.equal(*BaseOut, *EdgeCacheOut))
+              << "edge-cache OUT " << Instruction.getOpcodeName();
+        }
+      }
+    }
+  }
+}
 
 TEST_F(APATest, ContextSummariesAreBuiltOnceAfterCalleeFactsChange) {
   const char *Source = R"(

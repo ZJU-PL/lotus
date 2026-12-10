@@ -51,6 +51,21 @@ struct APADriverOptions {
   std::string InterEngine = "context";
   bool MemoInterp = false;
   std::string Interp = "generic";
+  // Append fields so existing positional aggregate initializers keep working.
+  bool MemoizeInterpretation = false;
+  unsigned InterpretationMemoBudget = 4096;
+  // Preserve the distinction between omission and an explicit false flag.
+  bool MemoizeInterpretationSpecified = false;
+  bool InterpretationMemoBudgetSpecified = false;
+  bool OrderFastConstruction = false;
+  bool OrderSCCPrefixConstruction = false;
+  bool InterPrefixEval = false;
+  bool InterPrefixReuseWorkspace = false;
+  bool InterPrefixShareProcedurePlans = false;
+  bool InterPrefixPublishQuerySlots = false;
+  bool InterCallsiteDeltaSchedule = false;
+  bool InterExitDeltaWake = false;
+  bool InterCallEdgeCache = false;
 };
 
 struct APADriverState {

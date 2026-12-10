@@ -3,6 +3,7 @@
 #include "Dataflow/APA/Solver/Ordering/Policies/Baselines.h"
 #include "Dataflow/APA/Solver/Ordering/Policies/ExpressionAware.h"
 #include "Dataflow/APA/Solver/Ordering/Policies/Hybrid.h"
+#include "Dataflow/APA/Solver/Ordering/Policies/HybridNoStar.h"
 #include "Dataflow/APA/Solver/Ordering/Policies/StarRisk.h"
 #include "Dataflow/APA/Solver/Ordering/Policies/Structural.h"
 
@@ -24,6 +25,8 @@ inline PolicyRequirements requirements(OrderingPolicy Policy) {
     return {false, true, false};
   case OrderingPolicy::Hybrid:
     return {true, true, false};
+  case OrderingPolicy::HybridNoStar:
+    return {true, false, false};
   case OrderingPolicy::MinFill:
     return {false, false, true};
   case OrderingPolicy::Default:
@@ -38,8 +41,8 @@ inline PolicyRequirements requirements(OrderingPolicy Policy) {
   throw std::invalid_argument("unknown APA ordering policy");
 }
 
-inline void validateOrderOptions(const OrderPolicyOptions &Options,
-                                 OrderingPolicy Policy, std::size_t N) {
+inline void validateOrderConfiguration(const OrderPolicyOptions &Options,
+                                       OrderingPolicy Policy) {
   requirements(Policy); // Reject unknown policies; never select a substitute.
   for (double Cap :
        {Options.StructuralCap, Options.ExpressionCap, Options.StarCap}) {
@@ -48,6 +51,11 @@ inline void validateOrderOptions(const OrderPolicyOptions &Options,
           "APA ordering normalization caps must be finite and positive");
     }
   }
+}
+
+inline void validateOrderOptions(const OrderPolicyOptions &Options,
+                                 OrderingPolicy Policy, std::size_t N) {
+  validateOrderConfiguration(Options, Policy);
   if (Policy == OrderingPolicy::Explicit)
     ExplicitPolicy::validate(Options.ExplicitOrder, N);
 }
@@ -70,6 +78,8 @@ inline double policyScore(OrderingPolicy Policy, const OrderSignals &Signals,
     return StarRiskPolicy::score(Signals, Options);
   case OrderingPolicy::Hybrid:
     return HybridPolicy::score(Signals, Options);
+  case OrderingPolicy::HybridNoStar:
+    return HybridNoStarPolicy::score(Signals, Options);
   case OrderingPolicy::MinDegree:
     return MinDegreePolicy::score(Degree);
   case OrderingPolicy::MinFill:

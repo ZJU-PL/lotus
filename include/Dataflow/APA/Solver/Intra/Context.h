@@ -46,8 +46,10 @@ public:
       typename ADT::ReducibilityTy::ComputedReducibleView;
 
   explicit IntraEliminationSolverContext(const ProblemTy &Problem,
-                                         const EliminationOptions &Opts)
-      : Problem(Problem), Opts(Opts), Structure(Problem, Exprs, Diagnostics),
+                                         const EliminationOptions &Opts,
+                                         bool FastConstruction = false)
+      : Problem(Problem), Opts(Opts), Exprs(FastConstruction),
+        Structure(Problem, Exprs, Diagnostics),
         Interpreter(Problem, this->Opts, Diagnostics, StarNonConvergent) {
     if (!this->Opts.Order.IsStarResultCached) {
       this->Opts.Order.IsStarResultCached =

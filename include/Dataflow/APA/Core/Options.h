@@ -14,6 +14,11 @@
 
 namespace elimination {
 
+namespace detail {
+// Individual modes let research callers isolate the two construction changes.
+enum class FastConstructionStrategy { Baseline, PrefixOrder, SCC, SCCPrefix };
+} // namespace detail
+
 enum class EliminationMethod {
   // Generic O(n^3) state-elimination (Floyd–Warshall-style) over all nodes.
   StateElimination,
@@ -41,6 +46,8 @@ enum class OrderingPolicy {
   MinDegree,
   MinFill,
   Explicit,
+  // Append the research ablation to preserve existing policy enum values.
+  HybridNoStar,
 };
 
 inline bool usesOnlineElimination(OrderingPolicy Policy) {
@@ -127,6 +134,9 @@ struct OrderingDiagnostics final {
   std::uint64_t selection_time_ns = 0;
   std::vector<CandidateScoreSample> score_updates;
   std::vector<EliminationStepTrace> trace;
+  bool fast_construction = false;
+  bool scc_construction = false;
+  bool prefix_ordering = false;
 
   void append(const OrderingDiagnostics &Other) {
     for (auto Sample : Other.score_updates) {
@@ -138,6 +148,9 @@ struct OrderingDiagnostics final {
       trace.push_back(std::move(Step));
     }
     regions += Other.regions;
+    fast_construction |= Other.fast_construction;
+    scc_construction |= Other.scc_construction;
+    prefix_ordering |= Other.prefix_ordering;
     selected_nodes += Other.selected_nodes;
     score_refreshes += Other.score_refreshes;
     stale_heap_entries += Other.stale_heap_entries;
@@ -200,6 +213,29 @@ enum class ADTRejectionReason {
   BackEdgeMissesIntervalEntry,
 };
 
+enum class ContextPrefixEvaluation { Generic, Local, ReuseWorkspace };
+
+struct ContextPrefixDiagnostics final {
+  std::size_t Plans = 0;
+  std::size_t Epochs = 0;
+  std::size_t DelegatedOperations = 0;
+  std::size_t WorkspaceReuses = 0;
+  std::uint64_t PrepareNS = 0;
+  // First-time contexts served by a plan previously built for their function.
+  std::size_t SharedPlanHits = 0;
+  std::size_t PublishedSlotEpochs = 0;
+
+  void append(const ContextPrefixDiagnostics &Other) {
+    Plans += Other.Plans;
+    Epochs += Other.Epochs;
+    DelegatedOperations += Other.DelegatedOperations;
+    WorkspaceReuses += Other.WorkspaceReuses;
+    PrepareNS += Other.PrepareNS;
+    SharedPlanHits += Other.SharedPlanHits;
+    PublishedSlotEpochs += Other.PublishedSlotEpochs;
+  }
+};
+
 struct SolveDiagnostics final {
   bool used_adt = false;
   EliminationMethod requested_method = EliminationMethod::StateElimination;
@@ -230,6 +266,24 @@ struct SolveDiagnostics final {
   std::size_t procedure_context_count = 0;
   std::size_t procedure_summary_builds = 0;
   std::size_t procedure_summary_reuses = 0;
+  ContextPrefixDiagnostics context_prefix;
+  // Incremental context scheduling counters. The optimization is opt-in, and
+  // these counters distinguish skipped callsites from skipped caller wakes.
+  std::size_t procedure_boundary_checks = 0;
+  std::size_t procedure_out_changed_epochs = 0;
+  std::size_t procedure_schedule_dirty_callsites = 0;
+  std::size_t procedure_schedule_callsite_checks = 0;
+  std::size_t procedure_schedule_callsite_skips = 0;
+  std::size_t procedure_schedule_caller_checks = 0;
+  std::size_t procedure_schedule_caller_skips = 0;
+  std::size_t procedure_caller_relevant_out_changed_epochs = 0;
+  std::size_t procedure_call_edge_cache_evaluations = 0;
+  std::size_t procedure_call_edge_cache_reuses = 0;
+  std::size_t procedure_call_edge_cache_unchanged_skips = 0;
+  // Edge facts are only useful when the callee has a prior boundary and is
+  // not already waiting in the worklist. The schedule defers evaluations
+  // outside that state; this counter measures the avoided work.
+  std::size_t procedure_call_edge_cache_unready_deferrals = 0;
 };
 
 struct EliminationOptions final {
@@ -291,6 +345,28 @@ struct EliminationOptions final {
   // epoch when external call/return facts may have changed.
   bool MemoizeInterpretation = false;
   std::size_t InterpretationMemoBudget = 4096;
+  // Opt in through runIntraElimReachingDefinitions with state HybridNoStar.
+  bool EnableFastRDConstruction = false;
+  detail::FastConstructionStrategy RDFastConstruction =
+      detail::FastConstructionStrategy::Baseline;
+  // Opt in through the state-based interprocedural NonNull client.
+  ContextPrefixEvaluation NonNullPrefixMode = ContextPrefixEvaluation::Generic;
+  // Enable function-level sharing with Local prefixes and the built-in LLVM
+  // CFG for sparse HybridNoStar NonNull context solving.
+  bool ShareNonNullProcedurePlans = false;
+  // Publish successful Local epochs from query slots when plan sharing is enabled.
+  bool PublishNonNullPrefixQuerySlots = false;
+  // In forward analyses, inspect changed callsite OUT facts after the first
+  // solve of a context. The first solve still discovers every static edge.
+  // Backward analyses use conservative context scheduling.
+  bool InterCallsiteDeltaSchedule = false;
+  // Wake callers on changed exit OUT facts. Requires callsite delta scheduling.
+  bool InterExitDeltaWake = false;
+  // Cache the latest callFlow result for each forward call edge. Skip an
+  // unchanged edge and defer a changed edge's boundary reduction until the
+  // callee is dequeued, when it can reuse current edge facts. Requires
+  // callsite delta scheduling.
+  bool InterCallEdgeCache = false;
 };
 
 inline EliminationOptions defaultContextOptions() {

@@ -95,6 +95,40 @@ layout. Core strategies have separate ``Ordering/Policies/`` headers; signal
 collection and versioned selection are independent modules. Headers are grouped
 by responsibility, with no shared catch-all ``Detail`` layer.
 
+Opt-in construction and context optimizations
+---------------------------------------------
+
+Use fast sparse construction and SCC prefix construction for intraprocedural
+reaching definitions with the state solver and ``hybrid-no-star`` ordering.
+SCC prefix construction requires fast construction.
+
+.. code-block:: bash
+
+   lotus-dfa-apa input.bc --analysis=reaching_defs --interp=generic \
+     --elim-method=state --ordering=hybrid-no-star \
+     --order-fast-construction --order-scc-prefix-construction --stdout
+
+For interprocedural NonNull, the context solver can compile local evaluation
+plans, share them across contexts of the same procedure, and publish facts
+directly from query slots. Plan sharing requires sparse ``hybrid-no-star``
+ordering and local prefix evaluation. Query-slot publication requires plan
+sharing.
+
+.. code-block:: bash
+
+   lotus-dfa-apa input.bc --analysis=inter_nonnull --entry-function=main \
+     --inter-engine=context --interp=generic --elim-method=state \
+     --ordering=hybrid-no-star --order-sparse --inter-prefix-eval \
+     --inter-prefix-share-procedure-plans --inter-prefix-publish-query-slots \
+     --stdout
+
+For forward analyses, ``--inter-callsite-delta-schedule`` checks changed
+callsite OUT facts after the first solve of a context. With this flag enabled,
+``--inter-exit-delta-wake`` limits caller wakeups to changed exit facts, and
+``--inter-call-edge-cache`` reuses call-flow facts. Backward analyses use
+conservative context scheduling. These options are disabled by default and can
+be used independently of prefix evaluation.
+
 Interprocedural Forward Summary Solver
 --------------------------------------
 

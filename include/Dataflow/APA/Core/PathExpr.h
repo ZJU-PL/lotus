@@ -1,6 +1,8 @@
 #pragma once
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -17,20 +19,29 @@ public:
   enum class Kind { Zero, One, Atom, Union, Concat, Star };
 
   struct Expr final {
-    explicit Expr(Kind K) : K(K) {}
-    Expr(Kind K, TransferT Transfer)
-        : K(K), Transfer(std::make_shared<TransferT>(std::move(Transfer))) {}
-    Expr(Kind K, std::shared_ptr<const Expr> L, std::shared_ptr<const Expr> R)
-        : K(K), L(std::move(L)), R(std::move(R)) {}
-    Expr(Kind K, std::shared_ptr<const Expr> Sub) : K(K), L(std::move(Sub)) {}
+    explicit Expr(Kind K) : K(K), Id(K == Kind::One ? 1u : 0u) {}
+    Expr(Kind K, TransferT Transfer, std::uint32_t Id = 0)
+        : K(K), Id(Id),
+          Transfer(std::make_shared<TransferT>(std::move(Transfer))) {}
+    Expr(Kind K, std::shared_ptr<const Expr> L, std::shared_ptr<const Expr> R,
+         std::uint32_t Id = 0)
+        : K(K), Id(Id), L(std::move(L)), R(std::move(R)) {}
+    Expr(Kind K, std::shared_ptr<const Expr> Sub, std::uint32_t Id = 0)
+        : K(K), Id(Id), L(std::move(Sub)) {}
 
     Kind K;
+    std::uint32_t Id = 0;
     std::shared_ptr<const TransferT> Transfer;
     std::shared_ptr<const Expr> L;
     std::shared_ptr<const Expr> R;
   };
 
   using Ref = std::shared_ptr<const Expr>;
+
+  PathExprFactory() = default;
+  explicit PathExprFactory(bool FastConstruction) : FastMeta(FastConstruction) {}
+
+  bool fastConstructionEnabled() const { return FastMeta; }
 
   // Dynamic allocations only: static Zero/One singleton nodes are excluded.
   std::size_t allocationCount() const {
@@ -43,6 +54,16 @@ public:
   // warms this cache; order scoring only reads it and never traverses the DAG.
   std::optional<std::size_t>
   cachedReachableNodeCount(const Ref &E, std::size_t Cap = 0) const {
+    if (FastMeta && FastCapSet && E && Cap == FastCap) {
+      const auto Id = E->Id;
+      if (Id < FastCount.size() && NodesById[Id] == E.get() &&
+          FastCount[Id] != 0) {
+        return FastCount[Id] - 1u;
+      }
+    }
+    if (FastMeta && Sizes.empty()) {
+      return std::nullopt;
+    }
     auto It = Sizes.find(E.get());
     if (It == Sizes.end()) {
       return std::nullopt;
@@ -54,6 +75,45 @@ public:
   }
 
   std::size_t cacheReachableNodeCount(const Ref &E, std::size_t Cap = 0) const {
+    if (FastMeta && E) {
+      ensureFastBase();
+      if (!FastCapSet && Cap < 0xFFFFFFFFu) {
+        FastCap = Cap;
+        FastCapSet = true;
+      }
+      const auto Id = E->Id;
+      if (FastCapSet && Cap == FastCap && Id < NodesById.size() &&
+          NodesById[Id] == E.get()) {
+        if (Id >= FastCount.size()) {
+          FastCount.resize(NodesById.size(), 0);
+        }
+        if (FastCount[Id] != 0) {
+          return static_cast<std::size_t>(FastCount[Id] - 1u);
+        }
+        if (E->K == Kind::Zero) {
+          FastCount[Id] = 1u;
+          return 0u;
+        }
+        if (E->K == Kind::One || E->K == Kind::Atom) {
+          FastCount[Id] = 2u;
+          return 1u;
+        }
+        if (!Sizes.empty()) {
+          if (auto Count = cachedReachableNodeCount(E, Cap)) {
+            return *Count;
+          }
+        }
+        const std::size_t Total = traverseFast(E.get(), Cap);
+        if (Total < 0xFFFFFFFFu) {
+          FastCount[Id] = static_cast<std::uint32_t>(Total + 1u);
+        } else {
+          auto &Entry = Sizes[E.get()];
+          Entry.Root = E;
+          Entry.Counts[Cap] = Total;
+        }
+        return Total;
+      }
+    }
     if (auto Count = cachedReachableNodeCount(E, Cap)) {
       return *Count;
     }
@@ -95,11 +155,6 @@ public:
   Ref atom(TransferT T) const {
     if constexpr (is_equality_comparable<TransferT>::value &&
                   is_std_hashable<TransferT>::value) {
-      // Hash-consed dedup: O(1) amortized instead of the O(atoms) linear scan
-      // below. Returns the same unique node the scan would (atoms are unique by
-      // value), so the exported DAG is byte-identical — only faster. Enabled
-      // whenever TransferT is both hashable and comparable (e.g. Instruction*
-      // intraprocedurally, and the interprocedural summary atom).
       const std::size_t H = std::hash<TransferT>{}(T);
       const auto Range = AtomIndex.equal_range(H);
       for (auto It = Range.first; It != Range.second; ++It) {
@@ -107,7 +162,7 @@ public:
           return It->second;
         }
       }
-      auto Node = std::make_shared<Expr>(Kind::Atom, std::move(T));
+      auto Node = mintAtom(std::move(T));
       AtomIndex.emplace(H, Node);
       return Node;
     } else if constexpr (is_equality_comparable<TransferT>::value) {
@@ -116,12 +171,11 @@ public:
           return Existing;
         }
       }
-      auto Node = std::make_shared<Expr>(Kind::Atom, std::move(T));
+      auto Node = mintAtom(std::move(T));
       Atoms.push_back(Node);
       return Node;
     } else {
-      // Not comparable: cannot dedup, mint a fresh node each call.
-      auto Node = std::make_shared<Expr>(Kind::Atom, std::move(T));
+      auto Node = mintAtom(std::move(T));
       Atoms.push_back(Node);
       return Node;
     }
@@ -142,7 +196,7 @@ public:
     if (It != Unions.end()) {
       return It->second;
     }
-    auto Node = std::make_shared<Expr>(Kind::Union, A, B);
+    auto Node = mintBinary(Kind::Union, A, B);
     Unions.emplace(Key, Node);
     return Node;
   }
@@ -162,7 +216,7 @@ public:
     if (It != Concats.end()) {
       return It->second;
     }
-    auto Node = std::make_shared<Expr>(Kind::Concat, A, B);
+    auto Node = mintBinary(Kind::Concat, A, B);
     Concats.emplace(Key, Node);
     return Node;
   }
@@ -179,7 +233,7 @@ public:
     if (It != Stars.end()) {
       return It->second;
     }
-    auto Node = std::make_shared<Expr>(Kind::Star, A);
+    auto Node = mintStar(A);
     Stars.emplace(Key, Node);
     return Node;
   }
@@ -188,6 +242,88 @@ public:
   static bool isOne(const Ref &E) { return E && E->K == Kind::One; }
 
 private:
+  void ensureFastBase() const {
+    if (NodesById.empty()) {
+      NodesById.reserve(128);
+      NodesById.push_back(zero().get());
+      NodesById.push_back(one().get());
+    }
+  }
+
+  std::uint32_t nextFastId() const {
+    if (!FastMeta) {
+      return 0u;
+    }
+    ensureFastBase();
+    return static_cast<std::uint32_t>(NodesById.size());
+  }
+
+  Ref mintAtom(TransferT &&T) const {
+    const auto Id = nextFastId();
+    auto Node = std::make_shared<Expr>(Kind::Atom, std::move(T), Id);
+    if (FastMeta) {
+      NodesById.push_back(Node.get());
+    }
+    return Node;
+  }
+
+  Ref mintBinary(Kind K, const Ref &L, const Ref &R) const {
+    const auto Id = nextFastId();
+    auto Node = std::make_shared<Expr>(K, L, R, Id);
+    if (FastMeta) {
+      NodesById.push_back(Node.get());
+    }
+    return Node;
+  }
+
+  Ref mintStar(const Ref &Sub) const {
+    const auto Id = nextFastId();
+    auto Node = std::make_shared<Expr>(Kind::Star, Sub, Id);
+    if (FastMeta) {
+      NodesById.push_back(Node.get());
+    }
+    return Node;
+  }
+
+  std::size_t traverseFast(const Expr *Root, std::size_t Cap) const {
+    const auto TableSize = NodesById.size();
+    if (VisitStamp.size() < TableSize) {
+      VisitStamp.resize(TableSize, 0u);
+    }
+    if (++CurrentStamp == 0u) {
+      std::fill(VisitStamp.begin(), VisitStamp.end(), 0u);
+      CurrentStamp = 1u;
+    }
+    const auto Stamp = CurrentStamp;
+    PendingBuf.clear();
+    PendingBuf.push_back(Root);
+    std::unordered_set<const Expr *> ForeignSeen;
+    std::size_t Count = 0;
+    while (!PendingBuf.empty() && (Cap == 0 || Count < Cap)) {
+      const auto *Node = PendingBuf.back();
+      PendingBuf.pop_back();
+      const auto NId = Node->Id;
+      if (NId < TableSize && NodesById[NId] == Node) {
+        if (VisitStamp[NId] == Stamp) {
+          continue;
+        }
+        VisitStamp[NId] = Stamp;
+      } else {
+        if (!ForeignSeen.insert(Node).second) {
+          continue;
+        }
+      }
+      ++Count;
+      if (Node->L) {
+        PendingBuf.push_back(Node->L.get());
+      }
+      if (Node->R) {
+        PendingBuf.push_back(Node->R.get());
+      }
+    }
+    return Count;
+  }
+
   template <typename T, typename = void>
   struct is_equality_comparable : std::false_type {};
 
@@ -225,9 +361,17 @@ private:
     return L ^ (R + 0x9e3779b97f4a7c15ULL + (L << 6) + (L >> 2));
   }
 
+  bool FastMeta = false;
+  mutable bool FastCapSet = false;
+  mutable std::size_t FastCap = 0;
+  mutable std::uint32_t CurrentStamp = 0;
+  // IDs are local to the factory; check the pointer before using a slot.
+  mutable std::vector<const Expr *> NodesById;
+  mutable std::vector<std::uint32_t> FastCount;
+  mutable std::vector<std::uint32_t> VisitStamp;
+  mutable std::vector<const Expr *> PendingBuf;
+
   mutable std::vector<Ref> Atoms;
-  // Hash index over atom Transfer values (used when TransferT is hashable);
-  // buckets map hash(Transfer) -> atom node for O(1) amortized hash-consing.
   mutable std::unordered_multimap<std::size_t, Ref> AtomIndex;
   mutable std::unordered_map<BinaryKey, Ref, BinaryKeyHash> Unions;
   mutable std::unordered_map<BinaryKey, Ref, BinaryKeyHash> Concats;
@@ -240,4 +384,3 @@ private:
 };
 
 } // namespace elimination
-

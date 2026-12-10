@@ -156,10 +156,16 @@ TEST(EliminationTest, SolverReusesExpressionNodesAcrossEquivalentPaths) {
   ASSERT_TRUE(ExprTo1);
   ASSERT_TRUE(ExprTo2);
   ASSERT_TRUE(ExprTo3);
-  ASSERT_EQ(ExprTo1->K, elimination::PathExprFactory<int>::Kind::Atom);
-  ASSERT_EQ(ExprTo2->K, elimination::PathExprFactory<int>::Kind::Atom);
-  EXPECT_EQ(ExprTo1->Transfer, ExprTo3->L->L->Transfer);
-  EXPECT_EQ(ExprTo2->Transfer, ExprTo3->R->L->Transfer);
+  using Kind = elimination::PathExprFactory<int>::Kind;
+  ASSERT_EQ(ExprTo1->K, Kind::Atom);
+  ASSERT_EQ(ExprTo2->K, Kind::Atom);
+  ASSERT_EQ(ExprTo3->K, Kind::Union);
+  ASSERT_EQ(ExprTo3->L->K, Kind::Concat);
+  ASSERT_EQ(ExprTo3->R->K, Kind::Concat);
+  const auto &Left = ExprTo3->L->L->Transfer;
+  const auto &Right = ExprTo3->R->L->Transfer;
+  EXPECT_TRUE((Left == ExprTo1->Transfer && Right == ExprTo2->Transfer) ||
+              (Left == ExprTo2->Transfer && Right == ExprTo1->Transfer));
   EXPECT_EQ(ExprTo3->L->R, ExprTo3->R->R);
 }
 TEST(EliminationTest, LinearChain) {

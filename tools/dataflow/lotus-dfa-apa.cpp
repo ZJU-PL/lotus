@@ -56,7 +56,7 @@ static cl::opt<unsigned> AffineMaxTrackedOpt(
 static cl::opt<std::string> OrderingOpt(
     "ordering",
     cl::desc("Pivot order: "
-             "default|cost-aware|structural|expr-aware|star-risk|hybrid|"
+             "default|cost-aware|structural|expr-aware|star-risk|hybrid|hybrid-no-star|"
              "rpo|random|min-degree|min-fill|explicit"),
     cl::init("default"));
 static cl::opt<double>
@@ -80,6 +80,13 @@ static cl::opt<bool>
 static cl::opt<bool>
     OrderSparse("order-sparse", cl::init(false),
                 cl::desc("Use common sparse engine for baseline comparisons"));
+static cl::opt<bool> OrderFastConstruction(
+    "order-fast-construction", cl::init(false),
+    cl::desc("Use fast sparse construction for generic RD HybridNoStar"));
+static cl::opt<bool> OrderSCCPrefixConstruction(
+    "order-scc-prefix-construction", cl::init(false),
+    cl::desc("Use SCC prefix construction with --order-fast-construction "
+             "(falls back when tracing or measuring live nodes)"));
 static cl::opt<unsigned long long>
     OrderSeed("order-seed", cl::init(0),
               cl::desc("Seed for randomized pivot order"));
@@ -136,11 +143,48 @@ static cl::opt<std::string>
     InterEngineOpt("inter-engine",
                    cl::desc("Interprocedural model: context|expanded|modular"),
                    cl::init("context"));
+static cl::opt<bool> InterPrefixEvalOpt(
+    "inter-prefix-eval",
+    cl::desc("Locally compile prefixes for state-based inter_nonnull in the context engine"),
+    cl::init(false));
+static cl::opt<bool> InterPrefixReuseWorkspaceOpt(
+    "inter-prefix-reuse-workspace",
+    cl::desc("Reuse the slot array across context prefix evaluations"),
+    cl::init(false));
+static cl::opt<bool> InterPrefixShareProcedurePlansOpt(
+    "inter-prefix-share-procedure-plans",
+    cl::desc("Share immutable NonNull prefix plans per function in a context solve"),
+    cl::init(false));
+static cl::opt<bool> InterPrefixPublishQuerySlotsOpt(
+    "inter-prefix-publish-query-slots",
+    cl::desc("Publish NonNull facts from the query slots of shared Local prefix plans"),
+    cl::init(false));
+static cl::opt<bool> InterCallsiteDeltaScheduleOpt(
+    "inter-callsite-delta-schedule",
+    cl::desc("Schedule interprocedural work from changed callsite facts"),
+    cl::init(false));
+static cl::opt<bool> InterExitDeltaWakeOpt(
+    "inter-exit-delta-wake",
+    cl::desc("Wake callers only when an interprocedural exit fact changes"),
+    cl::init(false));
+static cl::opt<bool> InterCallEdgeCacheOpt(
+    "inter-call-edge-cache",
+    cl::desc("Cache call-flow facts for incremental interprocedural boundaries"),
+    cl::init(false));
 static cl::opt<bool> MemoInterpOpt(
     "memo-interp",
     cl::desc("Affine client only: memoizing transformer interpreter "
              "(eval cost proportional to unique DAG nodes, not tree size)"),
     cl::init(false));
+static cl::opt<bool> MemoizeInterpretationOpt(
+    "memoize-interpretation",
+    cl::desc("Memoize generic interpretation by expression and input fact"),
+    cl::init(false));
+static cl::opt<unsigned> InterpretationMemoBudgetOpt(
+    "interpretation-memo-budget",
+    cl::desc("Maximum generic interpretation memo entries "
+             "(>0 when memoization is enabled)"),
+    cl::init(4096));
 static cl::opt<std::string> InterpOpt(
     "interp",
     cl::desc(
@@ -171,6 +215,8 @@ int main(int argc, char **argv) {
   Opts.OrderFullRescore = OrderFullRescore;
   Opts.OrderTrace = OrderTrace;
   Opts.OrderSparse = OrderSparse;
+  Opts.OrderFastConstruction = OrderFastConstruction;
+  Opts.OrderSCCPrefixConstruction = OrderSCCPrefixConstruction;
   Opts.OrderSeed = OrderSeed;
   Opts.OrderExplicit = OrderExplicit;
   Opts.Ean = EanOpt;
@@ -186,7 +232,20 @@ int main(int argc, char **argv) {
   Opts.EanMinNodes = EanMinNodes;
   Opts.InterpRepeat = InterpRepeat;
   Opts.InterEngine = InterEngineOpt;
+  Opts.InterPrefixEval = InterPrefixEvalOpt;
+  Opts.InterPrefixReuseWorkspace = InterPrefixReuseWorkspaceOpt;
+  Opts.InterPrefixShareProcedurePlans = InterPrefixShareProcedurePlansOpt;
+  Opts.InterPrefixPublishQuerySlots = InterPrefixPublishQuerySlotsOpt;
+  Opts.InterCallsiteDeltaSchedule = InterCallsiteDeltaScheduleOpt;
+  Opts.InterExitDeltaWake = InterExitDeltaWakeOpt;
+  Opts.InterCallEdgeCache = InterCallEdgeCacheOpt;
   Opts.MemoInterp = MemoInterpOpt;
+  Opts.MemoizeInterpretation = MemoizeInterpretationOpt;
+  Opts.InterpretationMemoBudget = InterpretationMemoBudgetOpt;
+  Opts.MemoizeInterpretationSpecified =
+      MemoizeInterpretationOpt.getNumOccurrences() != 0;
+  Opts.InterpretationMemoBudgetSpecified =
+      InterpretationMemoBudgetOpt.getNumOccurrences() != 0;
   Opts.Interp = InterpOpt;
 
   try {

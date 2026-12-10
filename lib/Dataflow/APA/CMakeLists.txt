@@ -27,7 +27,14 @@ set(APA_SOURCES
   Analyses/Inter/AffineEqualities.cpp
 )
 
+llvm_map_components_to_libnames(apa_llvm_libs
+  Analysis
+  Core
+  Support
+)
+
 add_library(APADataFlow STATIC ${APA_SOURCES})
+target_link_libraries(APADataFlow PUBLIC ${apa_llvm_libs})
 
 add_library(APADataFlowDrivers STATIC
   Tooling/APAFormatting.cpp
