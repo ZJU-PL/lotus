@@ -10,9 +10,15 @@
 
 #include <algorithm>
 #include <functional>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/Constants.h>
@@ -61,11 +67,15 @@ public:
   explicit NullabilityInfo(llvm::Module &M, lotus::AliasAnalysisWrapper &aa)
       : module(M), aliasAnalysis(aa), dataLayout(M.getDataLayout()) {
     buildUniverse();
+    finalizeIndices();
   }
 
   unsigned getBitWidth() const { return nextBit == 0 ? 1u : nextBit; }
 
   unsigned getValueBit(const llvm::Value *V) const {
+    if (!V || (!llvm::isa<llvm::Instruction>(V) && !llvm::isa<llvm::Argument>(V) &&
+               !llvm::isa<llvm::GlobalValue>(V)))
+      return invalidBit();
     auto It = valueBits.find(V);
     if (It == valueBits.end())
       return invalidBit();
@@ -92,49 +102,79 @@ public:
     return true;
   }
 
-  std::vector<unsigned>
-  getDirectAccessMemBits(const llvm::Value *Pointer,
-                         const llvm::Function *FunctionScope = nullptr) const {
-    if (!Pointer || !Pointer->getType()->isPointerTy())
-      return {};
-
-    unsigned preciseBit = invalidBit();
-    if (getPreciseDirectMemBit(Pointer, preciseBit))
-      return {preciseBit};
-    return getAliasMemBits(Pointer, FunctionScope);
-  }
-
-  std::vector<unsigned>
+  llvm::ArrayRef<unsigned>
   getMemoryBitsForPointer(const llvm::Value *Pointer,
                           const llvm::Function *FunctionScope = nullptr) const {
-    std::vector<unsigned> out = getAliasMemBits(Pointer, FunctionScope);
+    if (!Pointer || !Pointer->getType()->isPointerTy())
+      return {};
+    auto key = std::make_pair(Pointer, FunctionScope);
+    auto cacheIt = ptrMemBitsCache.find(key);
+    if (cacheIt != ptrMemBitsCache.end())
+      return cacheIt->second;
+
+    llvm::SmallVector<unsigned, 8> out;
+    llvm::ArrayRef<unsigned> aliasBits = getAliasMemBits(Pointer, FunctionScope);
+    out.append(aliasBits.begin(), aliasBits.end());
     unsigned preciseBit = invalidBit();
     if (getPreciseDirectMemBit(Pointer, preciseBit))
       out.push_back(preciseBit);
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
+    return ptrMemBitsCache.insert(std::make_pair(key, std::move(out)))
+        .first->second;
   }
 
-  std::vector<unsigned>
+  llvm::ArrayRef<unsigned>
   getAliasMemBits(const llvm::Value *Pointer,
                   const llvm::Function *FunctionScope = nullptr) const {
-    std::vector<unsigned> out;
     if (!Pointer || !Pointer->getType()->isPointerTy())
-      return out;
+      return {};
+    auto cacheKey = std::make_pair(Pointer, FunctionScope);
+    auto cacheIt = aliasMemCache.find(cacheKey);
+    if (cacheIt != aliasMemCache.end())
+      return cacheIt->second;
 
+    llvm::SmallVector<unsigned, 8> out;
     MemKey key = buildMemKey(Pointer);
-    for (const auto &entry : memoryBits) {
-      const llvm::Function *owner = getOwningFunction(entry.first.ptr);
-      if (FunctionScope && owner && owner != FunctionScope)
-        continue;
-      if (mayAlias(key, entry.first))
-        out.push_back(entry.second);
+    const bool keyIdentified =
+        key.base && llvm::isIdentifiedObject(key.base);
+
+    auto collectFromScope = [&](const MemScope &scope) {
+      if (keyIdentified) {
+        auto idIt = scope.identifiedByBase.find(key.base);
+        if (idIt != scope.identifiedByBase.end()) {
+          for (const auto &entry : idIt->second) {
+            if (mayAlias(key, entry.key))
+              out.push_back(entry.bit);
+          }
+        }
+      } else {
+        for (const auto &kv : scope.identifiedByBase) {
+          for (const auto &entry : kv.second) {
+            if (mayAlias(key, entry.key))
+              out.push_back(entry.bit);
+          }
+        }
+      }
+      for (const auto &entry : scope.nonIdentified) {
+        if (mayAlias(key, entry.key))
+          out.push_back(entry.bit);
+      }
+    };
+
+    if (FunctionScope) {
+      auto fnIt = funcMemScopes.find(FunctionScope);
+      if (fnIt != funcMemScopes.end())
+        collectFromScope(fnIt->second);
+      collectFromScope(globalMemScope);
+    } else {
+      collectFromScope(allMemScope);
     }
 
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
+    return aliasMemCache.insert(std::make_pair(cacheKey, std::move(out)))
+        .first->second;
   }
 
   const std::unordered_map<const llvm::Value *, unsigned> &
@@ -157,9 +197,10 @@ public:
   buildPointerMemoryBits() const {
     std::unordered_map<const llvm::Value *, std::vector<unsigned>> out;
     for (const auto &entry : valueBits) {
-      auto bits = getMemoryBitsForPointer(entry.first);
+      llvm::ArrayRef<unsigned> bits = getMemoryBitsForPointer(entry.first);
       if (!bits.empty())
-        out.emplace(entry.first, std::move(bits));
+        out.emplace(entry.first,
+                    std::vector<unsigned>(bits.begin(), bits.end()));
     }
     return out;
   }
@@ -168,22 +209,34 @@ public:
     return memoryPointers;
   }
 
+  llvm::ArrayRef<const llvm::Value *>
+  getMemoryPointersForRoot(const llvm::Value *Root) const {
+    if (!Root)
+      return {};
+    auto It = rootToMemPointers.find(Root);
+    if (It == rootToMemPointers.end())
+      return {};
+    return It->second;
+  }
+
   bool getPreciseSingletonMemBit(const llvm::Value *Pointer,
                                  const llvm::Function *FunctionScope,
                                  unsigned &bit) const {
     if (!getPreciseDirectMemBit(Pointer, bit))
       return false;
 
-    auto bits = getMemoryBitsForPointer(Pointer, FunctionScope);
+    llvm::ArrayRef<unsigned> bits =
+        getMemoryBitsForPointer(Pointer, FunctionScope);
     return bits.size() == 1 && bits.front() == bit;
   }
 
   std::vector<unsigned> getReachableMemoryBitsFromRoot(
       const llvm::Value *Root,
       const llvm::Function *FunctionScope = nullptr) const {
-    std::vector<unsigned> out = getAliasMemBits(Root, FunctionScope);
+    llvm::ArrayRef<unsigned> aliasBits = getAliasMemBits(Root, FunctionScope);
+    std::vector<unsigned> out(aliasBits.begin(), aliasBits.end());
     if (Root && Root->getType()->isPointerTy()) {
-      for (const auto *candidate : memoryPointers) {
+      for (const auto *candidate : getMemoryPointersForRoot(Root)) {
         if (!candidate || !isValueInFunctionScope(candidate, FunctionScope))
           continue;
         auto candidateRelative = getRelativeOffsetInfo(candidate, Root);
@@ -202,47 +255,45 @@ public:
 
   RelativeOffsetInfo getRelativeOffsetInfo(const llvm::Value *Pointer,
                                            const llvm::Value *Root) const {
-    std::unordered_set<const llvm::Value *> visited;
+    llvm::SmallPtrSet<const llvm::Value *, 16> visited;
     return getRelativeOffsetInfoImpl(Pointer, Root, visited);
   }
 
-  std::vector<unsigned>
+  llvm::ArrayRef<unsigned>
   getCallerBitsForRelativeAccess(const llvm::Value *Actual,
                                  const RelativeOffsetInfo &relative,
                                  const llvm::Function *Caller) const {
-    std::vector<unsigned> out;
     if (!Actual || !Actual->getType()->isPointerTy())
-      return out;
+      return {};
+    CallerAccessCacheKey cacheKey{Actual, Caller, relative.offset,
+                                  relative.derived, relative.unknown};
+    auto cacheIt = callerAccessCache.find(cacheKey);
+    if (cacheIt != callerAccessCache.end())
+      return cacheIt->second;
 
+    llvm::SmallVector<unsigned, 8> out;
     MemKey actualKey = buildMemKey(Actual);
     if (actualKey.base && !actualKey.unknown && relative.derived &&
         !relative.unknown) {
       const int64_t wantedOffset = actualKey.offset + relative.offset;
-      for (const auto *candidate : memoryPointers) {
-        if (!candidate)
-          continue;
-        const llvm::Function *owner = getOwningFunction(candidate);
-        if (Caller && owner && owner != Caller)
-          continue;
-
-        MemKey candidateKey = buildMemKey(candidate);
-        if (candidateKey.base != actualKey.base || candidateKey.unknown ||
-            candidateKey.offset != wantedOffset) {
-          continue;
+      auto preciseIt =
+          preciseMemByBaseOffset.find(BaseOffsetKey{actualKey.base, wantedOffset});
+      if (preciseIt != preciseMemByBaseOffset.end()) {
+        for (const auto &entry : preciseIt->second) {
+          if (Caller && entry.owner && entry.owner != Caller)
+            continue;
+          out.push_back(entry.bit);
         }
-
-        unsigned bit = getMemoryBit(candidate);
-        if (bit != invalidBit())
-          out.push_back(bit);
       }
       if (!out.empty()) {
         std::sort(out.begin(), out.end());
         out.erase(std::unique(out.begin(), out.end()), out.end());
-        return out;
+        return callerAccessCache.emplace(cacheKey, std::move(out))
+            .first->second;
       }
     }
 
-    for (const auto *candidate : memoryPointers) {
+    for (const auto *candidate : getMemoryPointersForRoot(Actual)) {
       if (!candidate)
         continue;
       const llvm::Function *owner = getOwningFunction(candidate);
@@ -269,12 +320,13 @@ public:
 
     if (out.empty() && relative.derived &&
         (relative.unknown || relative.offset == 0)) {
-      out = getAliasMemBits(Actual, Caller);
+      llvm::ArrayRef<unsigned> aliasBits = getAliasMemBits(Actual, Caller);
+      out.append(aliasBits.begin(), aliasBits.end());
     }
 
     std::sort(out.begin(), out.end());
     out.erase(std::unique(out.begin(), out.end()), out.end());
-    return out;
+    return callerAccessCache.emplace(cacheKey, std::move(out)).first->second;
   }
 
   static const llvm::Function *getOwningFunction(const llvm::Value *value) {
@@ -288,6 +340,57 @@ public:
   static unsigned invalidBit() { return static_cast<unsigned>(-1); }
 
 private:
+  struct MemEntry {
+    MemKey key;
+    unsigned bit = 0;
+  };
+  struct MemScope {
+    llvm::DenseMap<const llvm::Value *, llvm::SmallVector<MemEntry, 4>>
+        identifiedByBase;
+    std::vector<MemEntry> nonIdentified;
+  };
+  struct BaseOffsetKey {
+    const llvm::Value *base = nullptr;
+    int64_t offset = 0;
+    bool operator==(const BaseOffsetKey &other) const {
+      return base == other.base && offset == other.offset;
+    }
+  };
+  struct BaseOffsetHash {
+    size_t operator()(const BaseOffsetKey &k) const {
+      size_t h = std::hash<const void *>{}(k.base);
+      h ^= std::hash<int64_t>{}(k.offset) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+  struct PrecisePtrBit {
+    const llvm::Function *owner = nullptr;
+    unsigned bit = 0;
+  };
+  struct CallerAccessCacheKey {
+    const llvm::Value *actual = nullptr;
+    const llvm::Function *caller = nullptr;
+    int64_t offset = 0;
+    bool derived = false;
+    bool unknown = false;
+    bool operator==(const CallerAccessCacheKey &other) const {
+      return actual == other.actual && caller == other.caller &&
+             offset == other.offset && derived == other.derived &&
+             unknown == other.unknown;
+    }
+  };
+  struct CallerAccessCacheHash {
+    size_t operator()(const CallerAccessCacheKey &k) const {
+      size_t h = std::hash<const void *>{}(k.actual);
+      h ^= std::hash<const void *>{}(k.caller) + 0x9e3779b9 + (h << 6) +
+           (h >> 2);
+      h ^= std::hash<int64_t>{}(k.offset) + 0x9e3779b9 + (h << 6) + (h >> 2);
+      h ^= static_cast<size_t>((k.derived ? 1 : 0) | (k.unknown ? 2 : 0)) +
+           0x9e3779b9 + (h << 6) + (h >> 2);
+      return h;
+    }
+  };
+
   llvm::Module &module;
   lotus::AliasAnalysisWrapper &aliasAnalysis;
   llvm::DataLayout dataLayout;
@@ -295,6 +398,111 @@ private:
   std::unordered_map<const llvm::Value *, unsigned> valueBits;
   std::unordered_map<MemKey, unsigned, MemKeyHash, MemKeyEq> memoryBits;
   std::unordered_set<const llvm::Value *> memoryPointers;
+
+  llvm::DenseMap<const llvm::Function *, MemScope> funcMemScopes;
+  MemScope globalMemScope;
+  MemScope allMemScope;
+  std::unordered_map<BaseOffsetKey, llvm::SmallVector<PrecisePtrBit, 2>,
+                     BaseOffsetHash>
+      preciseMemByBaseOffset;
+  llvm::DenseMap<const llvm::Value *, llvm::SmallVector<const llvm::Value *, 4>>
+      rootToMemPointers;
+  llvm::DenseMap<const llvm::Function *, std::vector<const llvm::Value *>>
+      funcValueRoots;
+  std::vector<const llvm::Value *> globalValueRoots;
+  std::vector<const llvm::Value *> allValueRoots;
+
+  mutable llvm::DenseMap<std::pair<const llvm::Value *, const llvm::Function *>,
+                         llvm::SmallVector<unsigned, 8>>
+      aliasMemCache;
+  mutable llvm::DenseMap<std::pair<const llvm::Value *, const llvm::Function *>,
+                         llvm::SmallVector<unsigned, 8>>
+      ptrMemBitsCache;
+  mutable std::unordered_map<CallerAccessCacheKey,
+                             llvm::SmallVector<unsigned, 8>,
+                             CallerAccessCacheHash>
+      callerAccessCache;
+
+  void finalizeIndices() {
+    auto addToScope = [](MemScope &scope, const MemKey &key, unsigned bit) {
+      MemEntry entry{key, bit};
+      if (key.base && llvm::isIdentifiedObject(key.base))
+        scope.identifiedByBase[key.base].push_back(entry);
+      else
+        scope.nonIdentified.push_back(entry);
+    };
+
+    for (const auto &entry : memoryBits) {
+      const llvm::Function *owner = getOwningFunction(entry.first.ptr);
+      if (owner)
+        addToScope(funcMemScopes[owner], entry.first, entry.second);
+      else
+        addToScope(globalMemScope, entry.first, entry.second);
+      addToScope(allMemScope, entry.first, entry.second);
+    }
+
+    for (const auto *Pointer : memoryPointers) {
+      if (!Pointer)
+        continue;
+
+      MemKey candidateKey = buildMemKey(Pointer);
+      if (candidateKey.base && !candidateKey.unknown) {
+        unsigned bit = getMemoryBit(Pointer);
+        if (bit != invalidBit()) {
+          preciseMemByBaseOffset[BaseOffsetKey{candidateKey.base,
+                                               candidateKey.offset}]
+              .push_back(PrecisePtrBit{getOwningFunction(Pointer), bit});
+        }
+      }
+
+      llvm::SmallPtrSet<const llvm::Value *, 16> visitedNodes;
+      llvm::SmallPtrSet<const llvm::Value *, 16> recordedRoots;
+      llvm::SmallVector<const llvm::Value *, 16> worklist;
+      auto enqueue = [&](const llvm::Value *V) {
+        if (V && visitedNodes.insert(V).second)
+          worklist.push_back(V);
+      };
+      auto recordRoot = [&](const llvm::Value *Root) {
+        if (Root && recordedRoots.insert(Root).second)
+          rootToMemPointers[Root].push_back(Pointer);
+      };
+
+      enqueue(Pointer);
+      while (!worklist.empty()) {
+        const llvm::Value *Cur = worklist.pop_back_val();
+        recordRoot(Cur);
+        const llvm::Value *Stripped = Cur->stripPointerCasts();
+        if (Stripped != Cur)
+          recordRoot(Stripped);
+
+        if (auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(Cur)) {
+          enqueue(GEP->getPointerOperand());
+        } else if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(Cur)) {
+          for (unsigned i = 0; i < Phi->getNumIncomingValues(); ++i)
+            enqueue(Phi->getIncomingValue(i));
+        } else if (auto *Op = llvm::dyn_cast<llvm::Operator>(Cur)) {
+          if (Op->getOpcode() == llvm::Instruction::BitCast ||
+              Op->getOpcode() == llvm::Instruction::AddrSpaceCast) {
+            enqueue(Op->getOperand(0));
+          } else if (Op->getOpcode() == llvm::Instruction::Select) {
+            enqueue(Op->getOperand(1));
+            enqueue(Op->getOperand(2));
+          }
+        }
+      }
+    }
+
+    for (const auto &entry : valueBits) {
+      const llvm::Value *V = entry.first;
+      if (!V || rootToMemPointers.find(V) == rootToMemPointers.end())
+        continue;
+      allValueRoots.push_back(V);
+      if (const llvm::Function *owner = getOwningFunction(V))
+        funcValueRoots[owner].push_back(V);
+      else
+        globalValueRoots.push_back(V);
+    }
+  }
 
   bool isValueInFunctionScope(const llvm::Value *value,
                               const llvm::Function *FunctionScope) const {
@@ -304,14 +512,14 @@ private:
     return owner == nullptr || owner == FunctionScope;
   }
 
-  void appendDerivedBitsForRoot(std::vector<unsigned> &out,
+  void appendDerivedBitsForRoot(llvm::SmallVectorImpl<unsigned> &out,
                                 const llvm::Value *Root,
                                 const RelativeOffsetInfo &relative,
                                 const llvm::Function *FunctionScope) const {
     if (!Root || !relative.derived)
       return;
 
-    for (const auto *candidate : memoryPointers) {
+    for (const auto *candidate : getMemoryPointersForRoot(Root)) {
       if (!candidate || !isValueInFunctionScope(candidate, FunctionScope))
         continue;
 
@@ -320,31 +528,40 @@ private:
         continue;
       if (relative.unknown || candidateRelative.unknown ||
           candidateRelative.offset == relative.offset) {
-        auto bits = getMemoryBitsForPointer(candidate, FunctionScope);
-        out.insert(out.end(), bits.begin(), bits.end());
+        llvm::ArrayRef<unsigned> bits =
+            getMemoryBitsForPointer(candidate, FunctionScope);
+        out.append(bits.begin(), bits.end());
       }
     }
   }
 
-  std::vector<const llvm::Value *>
+  llvm::SmallVector<const llvm::Value *, 8>
   getAliasingRootPointers(const llvm::Value *Pointer,
                           const llvm::Function *FunctionScope,
                           bool includeActual) const {
-    std::vector<const llvm::Value *> out;
+    llvm::SmallVector<const llvm::Value *, 8> out;
     if (!Pointer || !Pointer->getType()->isPointerTy())
       return out;
 
     if (includeActual)
       out.push_back(Pointer);
 
-    for (const auto &entry : valueBits) {
-      const llvm::Value *candidate = entry.first;
-      if (!candidate || candidate == Pointer ||
-          !isValueInFunctionScope(candidate, FunctionScope))
-        continue;
-      if (!aliasAnalysis.mayAlias(candidate, Pointer))
-        continue;
-      out.push_back(candidate);
+    auto checkRoots = [&](llvm::ArrayRef<const llvm::Value *> candidates) {
+      for (const llvm::Value *candidate : candidates) {
+        if (!candidate || candidate == Pointer)
+          continue;
+        if (aliasAnalysis.mayAlias(candidate, Pointer))
+          out.push_back(candidate);
+      }
+    };
+
+    if (FunctionScope) {
+      auto fnIt = funcValueRoots.find(FunctionScope);
+      if (fnIt != funcValueRoots.end())
+        checkRoots(fnIt->second);
+      checkRoots(globalValueRoots);
+    } else {
+      checkRoots(allValueRoots);
     }
 
     std::sort(out.begin(), out.end());
@@ -458,7 +675,7 @@ private:
 
   RelativeOffsetInfo getRelativeOffsetInfoImpl(
       const llvm::Value *Pointer, const llvm::Value *Root,
-      std::unordered_set<const llvm::Value *> &visited) const {
+      llvm::SmallPtrSetImpl<const llvm::Value *> &visited) const {
     RelativeOffsetInfo out;
     if (!Pointer || !Root)
       return out;
@@ -592,6 +809,10 @@ public:
     D::value_type transfer = D::one();
     if (!buildNormalTransfer(I, transfer))
       return currentPath;
+    if (currentPath && currentPath->k == Exp::Term)
+      return Exp::term(D::extend(transfer, currentPath->c));
+    if (currentPath && currentPath->k == Exp::Seq)
+      return Exp::seq(D::extend(transfer, currentPath->c), currentPath->t);
     return Exp::seq(transfer, currentPath);
   }
 
@@ -604,7 +825,7 @@ public:
       updated |= assignNonNull(transfer, info.getValueBit(Alloca));
     } else if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
       if (Store->getValueOperand()->getType()->isPointerTy()) {
-        auto targetBits = info.getMemoryBitsForPointer(
+        llvm::ArrayRef<unsigned> targetBits = info.getMemoryBitsForPointer(
             Store->getPointerOperand(), I.getFunction());
         auto source = sourceFromValue(Store->getValueOperand());
         unsigned preciseBit = NullabilityInfo::invalidBit();
@@ -622,8 +843,8 @@ public:
       }
     } else if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
       if (Load->getType()->isPointerTy()) {
-        auto srcBits = info.getMemoryBitsForPointer(Load->getPointerOperand(),
-                                                    I.getFunction());
+        llvm::ArrayRef<unsigned> srcBits = info.getMemoryBitsForPointer(
+            Load->getPointerOperand(), I.getFunction());
         updated |= assignFromSources(transfer, info.getValueBit(Load), srcBits,
                                      srcBits.empty());
       }
@@ -643,7 +864,7 @@ public:
       }
     } else if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
       if (Phi->getType()->isPointerTy()) {
-        std::vector<const llvm::Value *> incoming;
+        llvm::SmallVector<const llvm::Value *, 8> incoming;
         incoming.reserve(Phi->getNumIncomingValues());
         for (unsigned i = 0; i < Phi->getNumIncomingValues(); ++i)
           incoming.push_back(Phi->getIncomingValue(i));
@@ -685,27 +906,9 @@ public:
     bool updated = false;
 
     if (Call.getType()->isPointerTy()) {
-      std::vector<unsigned> retBits;
-      bool retMayBeNull = false;
-      for (const auto &BB : Callee) {
-        auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(BB.getTerminator());
-        if (!Ret)
-          continue;
-        const llvm::Value *RetVal = Ret->getReturnValue();
-        if (!RetVal || !RetVal->getType()->isPointerTy())
-          continue;
-        unsigned retBit = info.getValueBit(RetVal);
-        if (retBit != NullabilityInfo::invalidBit())
-          retBits.push_back(retBit);
-        NullKind kind = classifyPointerValue(RetVal);
-        if (kind == NullKind::KnownNull ||
-            (kind == NullKind::Unknown &&
-             retBit == NullabilityInfo::invalidBit())) {
-          retMayBeNull = true;
-        }
-      }
-      updated |= assignFromSources(transfer, info.getValueBit(&Call), retBits,
-                                   retMayBeNull);
+      const auto &retInfo = getCalleeReturnInfo(Callee);
+      updated |= assignFromSources(transfer, info.getValueBit(&Call),
+                                   retInfo.retBits, retInfo.retMayBeNull);
     }
 
     const size_t count = std::min<size_t>(
@@ -821,9 +1024,82 @@ private:
   FactType entryFacts;
 
   struct SourceInfo {
-    std::vector<unsigned> bits;
+    llvm::SmallVector<unsigned, 4> bits;
     bool gen = false;
   };
+  struct CalleeReturnInfo {
+    llvm::SmallVector<unsigned, 4> retBits;
+    bool retMayBeNull = false;
+  };
+  struct FormalMemEffect {
+    NullabilityInfo::RelativeOffsetInfo relative;
+    llvm::SmallVector<unsigned, 4> calleeBits;
+    bool preciseSingleton = false;
+  };
+
+  mutable llvm::DenseMap<const llvm::Function *, CalleeReturnInfo>
+      calleeReturnCache;
+  mutable llvm::DenseMap<const llvm::Argument *,
+                         llvm::SmallVector<FormalMemEffect, 4>>
+      formalEffectCache;
+
+  const CalleeReturnInfo &
+  getCalleeReturnInfo(const llvm::Function &Callee) const {
+    auto cacheIt = calleeReturnCache.find(&Callee);
+    if (cacheIt != calleeReturnCache.end())
+      return cacheIt->second;
+
+    CalleeReturnInfo out;
+    for (const auto &BB : Callee) {
+      auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(BB.getTerminator());
+      if (!Ret)
+        continue;
+      const llvm::Value *RetVal = Ret->getReturnValue();
+      if (!RetVal || !RetVal->getType()->isPointerTy())
+        continue;
+      unsigned retBit = info.getValueBit(RetVal);
+      if (retBit != NullabilityInfo::invalidBit())
+        out.retBits.push_back(retBit);
+      NullKind kind = classifyPointerValue(RetVal);
+      if (kind == NullKind::KnownNull ||
+          (kind == NullKind::Unknown &&
+           retBit == NullabilityInfo::invalidBit())) {
+        out.retMayBeNull = true;
+      }
+    }
+    return calleeReturnCache.insert(std::make_pair(&Callee, std::move(out)))
+        .first->second;
+  }
+
+  llvm::ArrayRef<FormalMemEffect>
+  getFormalMemEffects(const llvm::Function &Callee,
+                      const llvm::Argument *Formal) const {
+    auto cacheIt = formalEffectCache.find(Formal);
+    if (cacheIt != formalEffectCache.end())
+      return cacheIt->second;
+
+    llvm::SmallVector<FormalMemEffect, 4> effects;
+    for (const auto *Pointer : info.getMemoryPointersForRoot(Formal)) {
+      if (NullabilityInfo::getOwningFunction(Pointer) != &Callee)
+        continue;
+      auto relative = info.getRelativeOffsetInfo(Pointer, Formal);
+      if (!relative.derived)
+        continue;
+      llvm::ArrayRef<unsigned> calleeBits =
+          info.getMemoryBitsForPointer(Pointer, &Callee);
+      if (calleeBits.empty())
+        continue;
+      FormalMemEffect eff;
+      eff.relative = relative;
+      eff.calleeBits.append(calleeBits.begin(), calleeBits.end());
+      unsigned preciseSrcBit = NullabilityInfo::invalidBit();
+      eff.preciseSingleton =
+          info.getPreciseSingletonMemBit(Pointer, &Callee, preciseSrcBit);
+      effects.push_back(std::move(eff));
+    }
+    return formalEffectCache.insert(std::make_pair(Formal, std::move(effects)))
+        .first->second;
+  }
 
   static NullKind classifyPointerValue(const llvm::Value *V) {
     if (!V || !V->getType()->isPointerTy())
@@ -901,7 +1177,7 @@ private:
 
   void seedDerivedMemoryFromRoot(const llvm::Value *Root,
                                  const llvm::Function *Owner = nullptr) {
-    for (const auto *Pointer : info.getMemoryPointers()) {
+    for (const auto *Pointer : info.getMemoryPointersForRoot(Root)) {
       const llvm::Function *PointerOwner =
           NullabilityInfo::getOwningFunction(Pointer);
       if (Owner && PointerOwner != Owner)
@@ -932,6 +1208,11 @@ private:
     }
 
     for (auto &Global : module.globals()) {
+      llvm::ArrayRef<const llvm::Value *> candidates =
+          info.getMemoryPointersForRoot(&Global);
+      if (candidates.empty())
+        continue;
+
       std::unordered_map<int64_t, NullKind> initializerKinds;
       if (Global.hasInitializer()) {
         collectPointerInitializerKinds(Global.getInitializer(),
@@ -939,7 +1220,7 @@ private:
                                        initializerKinds);
       }
 
-      for (const auto *Pointer : info.getMemoryPointers()) {
+      for (const auto *Pointer : candidates) {
         auto relative = info.getRelativeOffsetInfo(Pointer, &Global);
         if (!relative.derived)
           continue;
@@ -968,8 +1249,7 @@ private:
   }
 
   bool assignFromSources(D::value_type &transfer, unsigned destBit,
-                         const std::vector<unsigned> &sourceBits,
-                         bool gen) const {
+                         llvm::ArrayRef<unsigned> sourceBits, bool gen) const {
     if (destBit == NullabilityInfo::invalidBit())
       return false;
     clearDestination(transfer, destBit);
@@ -983,7 +1263,7 @@ private:
   }
 
   bool assignFromSourcesWeak(D::value_type &transfer, unsigned destBit,
-                             const std::vector<unsigned> &sourceBits,
+                             llvm::ArrayRef<unsigned> sourceBits,
                              bool gen) const {
     if (destBit == NullabilityInfo::invalidBit())
       return false;
@@ -1029,16 +1309,17 @@ private:
   bool
   assignFromOperands(D::value_type &transfer, unsigned destBit,
                      std::initializer_list<const llvm::Value *> ops) const {
-    std::vector<const llvm::Value *> values(ops.begin(), ops.end());
-    return assignFromOperands(transfer, destBit, values);
+    return assignFromOperands(
+        transfer, destBit,
+        llvm::ArrayRef<const llvm::Value *>(ops.begin(), ops.end()));
   }
 
   bool assignFromOperands(D::value_type &transfer, unsigned destBit,
-                          const std::vector<const llvm::Value *> &ops) const {
+                          llvm::ArrayRef<const llvm::Value *> ops) const {
     if (destBit == NullabilityInfo::invalidBit())
       return false;
 
-    std::vector<unsigned> bits;
+    llvm::SmallVector<unsigned, 8> bits;
     bool gen = false;
     for (const llvm::Value *Op : ops) {
       if (!Op || !Op->getType()->isPointerTy())
@@ -1071,26 +1352,21 @@ private:
   bool seedFormalMemoryFromActual(D::value_type &transfer,
                                   const llvm::CallBase &Call,
                                   const llvm::Function &Callee,
-                                  const llvm::Value *Formal,
+                                  const llvm::Argument *Formal,
                                   const llvm::Value *Actual) const {
+    llvm::ArrayRef<FormalMemEffect> effects =
+        getFormalMemEffects(Callee, Formal);
+    if (effects.empty())
+      return false;
+
     const llvm::Function *Caller = Call.getFunction();
-    std::unordered_map<unsigned, SourceInfo> pending;
-    for (const auto *Pointer : info.getMemoryPointers()) {
-      if (NullabilityInfo::getOwningFunction(Pointer) != &Callee)
-        continue;
-      auto relative = info.getRelativeOffsetInfo(Pointer, Formal);
-      if (!relative.derived)
-        continue;
-
-      auto destBits = info.getMemoryBitsForPointer(Pointer, &Callee);
-      if (destBits.empty())
-        continue;
-
-      auto srcBits =
-          info.getCallerBitsForRelativeAccess(Actual, relative, Caller);
-      for (unsigned destBit : destBits) {
+    llvm::SmallDenseMap<unsigned, SourceInfo, 4> pending;
+    for (const auto &eff : effects) {
+      llvm::ArrayRef<unsigned> srcBits =
+          info.getCallerBitsForRelativeAccess(Actual, eff.relative, Caller);
+      for (unsigned destBit : eff.calleeBits) {
         auto &entry = pending[destBit];
-        entry.bits.insert(entry.bits.end(), srcBits.begin(), srcBits.end());
+        entry.bits.append(srcBits.begin(), srcBits.end());
         entry.gen = entry.gen || srcBits.empty();
       }
     }
@@ -1109,40 +1385,30 @@ private:
   bool projectFormalMemoryToActual(D::value_type &transfer,
                                    const llvm::CallBase &Call,
                                    const llvm::Function &Callee,
-                                   const llvm::Value *Formal,
+                                   const llvm::Argument *Formal,
                                    const llvm::Value *Actual) const {
+    llvm::ArrayRef<FormalMemEffect> effects =
+        getFormalMemEffects(Callee, Formal);
+    if (effects.empty())
+      return false;
+
     struct ProjectionInfo {
-      std::vector<unsigned> srcBits;
+      llvm::SmallVector<unsigned, 4> srcBits;
       bool weak = false;
     };
 
     const llvm::Function *Caller = Call.getFunction();
-    std::unordered_map<unsigned, ProjectionInfo> pending;
-    for (const auto *Pointer : info.getMemoryPointers()) {
-      if (NullabilityInfo::getOwningFunction(Pointer) != &Callee)
-        continue;
-      auto relative = info.getRelativeOffsetInfo(Pointer, Formal);
-      if (!relative.derived)
-        continue;
-
-      auto srcBits = info.getMemoryBitsForPointer(Pointer, &Callee);
-      if (srcBits.empty())
-        continue;
-
-      auto dstBits =
-          info.getCallerBitsForRelativeAccess(Actual, relative, Caller);
+    llvm::SmallDenseMap<unsigned, ProjectionInfo, 4> pending;
+    for (const auto &eff : effects) {
+      llvm::ArrayRef<unsigned> dstBits =
+          info.getCallerBitsForRelativeAccess(Actual, eff.relative, Caller);
       if (dstBits.empty())
         continue;
 
-      unsigned preciseSrcBit = NullabilityInfo::invalidBit();
-      const bool preciseSource =
-          info.getPreciseSingletonMemBit(Pointer, &Callee, preciseSrcBit);
-      const bool weakUpdate = dstBits.size() != 1 || !preciseSource;
-
+      const bool weakUpdate = dstBits.size() != 1 || !eff.preciseSingleton;
       for (unsigned dstBit : dstBits) {
         auto &entry = pending[dstBit];
-        entry.srcBits.insert(entry.srcBits.end(), srcBits.begin(),
-                             srcBits.end());
+        entry.srcBits.append(eff.calleeBits.begin(), eff.calleeBits.end());
         entry.weak = entry.weak || weakUpdate;
       }
     }

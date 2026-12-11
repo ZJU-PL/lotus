@@ -250,7 +250,7 @@ Interval refineDefaultSwitch(Interval current,
 }
 
 std::vector<llvm::APInt>
-constantCases(const std::vector<const llvm::Value *> &inputs) {
+constantCases(llvm::ArrayRef<const llvm::Value *> inputs) {
   std::vector<llvm::APInt> out;
   for (const llvm::Value *input : inputs) {
     llvm::APInt value(1, 0);
@@ -331,8 +331,10 @@ public:
         auto *Phi = llvm::dyn_cast<llvm::PHINode>(&Inst);
         if (!Phi)
           break;
-        transfer = D::extend(
-            buildAssign(Phi, Phi->getIncomingValueForBlock(Pred)), transfer);
+        if (!isTrackedScalar(Phi))
+          continue;
+        transfer = D::extendOp(
+            buildAssignOp(Phi, Phi->getIncomingValueForBlock(Pred)), transfer);
       }
       E branch = Exp::seq(transfer, Exp::hole(Engine::getBlockSymbol(Pred)));
       result = result ? Exp::ndet(result, branch) : branch;
@@ -348,7 +350,13 @@ public:
     IntervalOp op;
     if (!buildTransfer(I, op))
       return currentPath;
-    return Exp::seq(D::singleton(op), currentPath);
+    if (currentPath) {
+      if (currentPath->k == Exp0<D>::Term)
+        return Exp::term(D::extendOp(op, currentPath->c));
+      if (currentPath->k == Exp0<D>::Seq)
+        return Exp::seq(D::extendOp(op, currentPath->c), currentPath->t);
+    }
+    return Exp::seq(D::singleton(op), std::move(currentPath));
   }
 
   D::value_type getCallEntryTransfer(const llvm::CallBase &Call,
@@ -360,7 +368,7 @@ public:
       if (!isTrackedScalar(&*ParamIt))
         continue;
       transfer =
-          D::extend(buildAssign(&*ParamIt, Call.getArgOperand(i)), transfer);
+          D::extendOp(buildAssignOp(&*ParamIt, Call.getArgOperand(i)), transfer);
     }
     return transfer;
   }
@@ -399,33 +407,84 @@ public:
                         bool *used_summary_overflow) const {
     if (!fact.reachable)
       return {false, {}};
-    if (summary.overflow() && used_summary_overflow)
-      *used_summary_overflow = true;
+    if (summary.overflow()) {
+      if (used_summary_overflow)
+        *used_summary_overflow = true;
+      bool hasKeptTop = false;
+      FactType filtered;
+      filtered.reachable = fact.reachable;
+      filtered.values.reserve(fact.values.size());
+      for (const auto &entry : fact.values) {
+        if (summary.mayWrite(entry.first))
+          continue;
+        if (entry.second ==
+            topInterval(intervalBitWidth(entry.second), entry.second.ordering))
+          hasKeptTop = true;
+        filtered.values.insert(entry);
+      }
+      if (!hasKeptTop || filtered.values.empty())
+        return filtered;
+    }
+
+    if (summary.transformers().size() == 1 && !summary.overflow()) {
+      FactType current = fact;
+      current.reachable = true;
+      for (const auto &op : *summary.transformers().begin()) {
+        applyOp(current, op);
+        if (!current.reachable)
+          return {false, {}};
+      }
+      return current;
+    }
 
     bool first = true;
     FactType joined;
+    FactType current;
     for (const auto &transformer : summary.transformers()) {
-      FactType current = fact;
+      current = fact;
       current.reachable = true;
-      for (const auto &op : transformer)
+      for (const auto &op : transformer) {
         applyOp(current, op);
+        if (!current.reachable)
+          break;
+      }
       if (!current.reachable)
         continue;
       if (first) {
         joined = std::move(current);
         first = false;
       } else {
-        joined = joinFacts(joined, current);
+        joinFactsInPlace(joined, current);
       }
+      if (!first && joined.values.empty())
+        break;
     }
 
     if (!summary.overflow())
       return first ? FactType{false, {}} : joined;
 
-    FactType overflow = overflowFact(summary, fact);
     if (first)
-      return overflow;
-    return joinFacts(joined, overflow);
+      return overflowFact(summary, fact);
+    for (auto It = joined.values.begin(); It != joined.values.end();) {
+      if (summary.mayWrite(It->first)) {
+        It = joined.values.erase(It);
+        continue;
+      }
+      auto FactIt = fact.values.find(It->first);
+      if (FactIt == fact.values.end()) {
+        It = joined.values.erase(It);
+        continue;
+      }
+      Interval intersected = joinIntervals(It->second, FactIt->second);
+      if (intersected ==
+          topInterval(intervalBitWidth(intersected), intersected.ordering))
+        It = joined.values.erase(It);
+      else {
+        It->second = std::move(intersected);
+        ++It;
+      }
+    }
+    return joined;
   }
 
   FactType applySummary(const D::value_type &summary,
@@ -439,15 +498,21 @@ public:
     if (!rhs.reachable)
       return lhs;
 
+    const FactType *smaller = &lhs;
+    const FactType *larger = &rhs;
+    if (rhs.values.size() < lhs.values.size())
+      std::swap(smaller, larger);
+
     FactType out;
     out.reachable = true;
-    for (const auto &entry : lhs.values) {
-      auto It = rhs.values.find(entry.first);
-      if (It == rhs.values.end())
+    out.values.reserve(smaller->values.size());
+    for (const auto &entry : smaller->values) {
+      auto It = larger->values.find(entry.first);
+      if (It == larger->values.end())
         continue;
       Interval joined = joinIntervals(entry.second, It->second);
       if (!(joined == topInterval(intervalBitWidth(joined), joined.ordering)))
-        out.values[entry.first] = joined;
+        out.values.emplace(entry.first, std::move(joined));
     }
     return out;
   }
@@ -490,14 +555,56 @@ public:
   }
 
 private:
+  static void joinFactsInPlace(FactType &dst, const FactType &src) {
+    if (!src.reachable)
+      return;
+    if (!dst.reachable) {
+      dst = src;
+      return;
+    }
+    for (auto It = dst.values.begin(); It != dst.values.end();) {
+      auto SrcIt = src.values.find(It->first);
+      if (SrcIt == src.values.end()) {
+        It = dst.values.erase(It);
+        continue;
+      }
+      Interval joined = joinIntervals(It->second, SrcIt->second);
+      if (joined == topInterval(intervalBitWidth(joined), joined.ordering))
+        It = dst.values.erase(It);
+      else {
+        It->second = std::move(joined);
+        ++It;
+      }
+    }
+  }
+
   FactType overflowFact(const D::value_type &summary,
                         const FactType &fact) const {
     FactType out;
     out.reachable = fact.reachable;
+    out.values.reserve(fact.values.size());
     for (const auto &entry : fact.values)
       if (!summary.mayWrite(entry.first))
         out.values.insert(entry);
     return out;
+  }
+
+  IntervalOp buildAssignOp(const llvm::Value *dest,
+                           const llvm::Value *src) const {
+    IntervalOp op;
+    op.dest = dest;
+    op.bitWidth = getIntegerBitWidth(dest);
+    llvm::APInt value(1, 0);
+    if (getConstantAPInt(src, value)) {
+      op.kind = IntervalOp::Kind::AssignConst;
+      op.constant = value;
+    } else if (isTrackedScalar(src)) {
+      op.kind = IntervalOp::Kind::Copy;
+      op.lhs = src;
+    } else {
+      op.kind = IntervalOp::Kind::Forget;
+    }
+    return op;
   }
 
   D::value_type
@@ -514,28 +621,13 @@ private:
 
   D::value_type buildAssign(const llvm::Value *dest,
                             const llvm::Value *src) const {
-    IntervalOp op;
-    op.dest = dest;
-    op.bitWidth = getIntegerBitWidth(dest);
-    llvm::APInt value(1, 0);
-    if (getConstantAPInt(src, value)) {
-      op.kind = IntervalOp::Kind::AssignConst;
-      op.constant = value;
-    } else if (isTrackedScalar(src)) {
-      op.kind = IntervalOp::Kind::Copy;
-      op.lhs = src;
-    } else {
-      op.kind = IntervalOp::Kind::Forget;
-    }
-    return D::singleton(op);
+    return D::singleton(buildAssignOp(dest, src));
   }
 
   bool buildTransfer(llvm::Instruction &I, IntervalOp &op) const {
+    if (!isTrackedScalar(&I))
+      return false;
     op.dest = &I;
-    if (!isTrackedScalar(&I)) {
-      op.kind = IntervalOp::Kind::Forget;
-      return true;
-    }
 
     if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
       op.kind = IntervalOp::Kind::Phi;
@@ -573,13 +665,15 @@ private:
     }
 
     if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
+      if (!isTrackedScalar(Cast->getOperand(0))) {
+        op.kind = IntervalOp::Kind::Forget;
+        return true;
+      }
       op.kind = IntervalOp::Kind::Cast;
       op.lhs = Cast->getOperand(0);
       op.opcode = Cast->getOpcode();
       op.bitWidth = getIntegerBitWidth(&I);
       op.sourceBitWidth = getIntegerBitWidth(Cast->getOperand(0));
-      if (!isTrackedScalar(Cast->getOperand(0)))
-        op.kind = IntervalOp::Kind::Forget;
       return true;
     }
 
@@ -634,12 +728,12 @@ private:
       return std::array<llvm::APInt, 2>{I.lower, I.upper};
     };
 
-    auto chooseBounds = [&](const std::vector<llvm::APInt> &values) {
+    auto chooseBounds = [&](const std::array<llvm::APInt, 4> &values) {
       Interval out = topInterval(bitWidth, ordering);
       out.hasLower = true;
       out.hasUpper = true;
-      out.lower = values.front();
-      out.upper = values.front();
+      out.lower = values[0];
+      out.upper = values[0];
       for (const auto &value : values) {
         out.lower = orderedMin(out.lower, value, ordering);
         out.upper = orderedMax(out.upper, value, ordering);
@@ -651,7 +745,8 @@ private:
     case llvm::Instruction::Add:
     case llvm::Instruction::Sub:
     case llvm::Instruction::Mul: {
-      std::vector<llvm::APInt> values;
+      std::array<llvm::APInt, 4> values;
+      size_t idx = 0;
       for (const auto &l : endpoints(lhs)) {
         for (const auto &r : endpoints(rhs)) {
           llvm::APInt result(bitWidth, 0);
@@ -661,7 +756,7 @@ private:
             result = l - r;
           else
             result = l * r;
-          values.push_back(result);
+          values[idx++] = std::move(result);
         }
       }
       return chooseBounds(values);
@@ -669,24 +764,26 @@ private:
     case llvm::Instruction::SDiv: {
       if (containsZero(rhs))
         return topInterval(bitWidth, IntervalOrdering::Signed);
-      std::vector<llvm::APInt> values;
+      std::array<llvm::APInt, 4> values;
+      size_t idx = 0;
       for (const auto &l : endpoints(lhs))
         for (const auto &r : endpoints(rhs)) {
           if (r.isZero())
             return topInterval(bitWidth, IntervalOrdering::Signed);
-          values.push_back(l.sdiv(r));
+          values[idx++] = l.sdiv(r);
         }
       return chooseBounds(values);
     }
     case llvm::Instruction::UDiv: {
       if (containsZero(rhs))
         return topInterval(bitWidth, IntervalOrdering::Unsigned);
-      std::vector<llvm::APInt> values;
+      std::array<llvm::APInt, 4> values;
+      size_t idx = 0;
       for (const auto &l : endpoints(lhs))
         for (const auto &r : endpoints(rhs)) {
           if (r.isZero())
             return topInterval(bitWidth, IntervalOrdering::Unsigned);
-          values.push_back(l.udiv(r));
+          values[idx++] = l.udiv(r);
         }
       return chooseBounds(values);
     }

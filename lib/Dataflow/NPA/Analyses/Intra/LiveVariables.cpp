@@ -19,6 +19,7 @@ class LiveVariablesInfo : public BitVectorProblem {
 public:
   explicit LiveVariablesInfo(llvm::Function &F) {
     unsigned bit = 0;
+    valueToBit.reserve(F.arg_size() + F.getInstructionCount());
     for (auto &Arg : F.args())
       valueToBit[&Arg] = bit++;
     for (auto &BB : F) {
@@ -28,6 +29,8 @@ public:
       }
     }
     bitWidth = bit == 0 ? 1 : bit;
+    genMap.reserve(F.size());
+    killMap.reserve(F.size());
 
     for (auto &BB : F) {
       llvm::APInt gen(bitWidth, 0);
@@ -46,14 +49,17 @@ public:
 
         for (llvm::Use &Op : I.operands()) {
           llvm::Value *V = Op.get();
+          if (!llvm::isa<llvm::Instruction>(V) &&
+              !llvm::isa<llvm::Argument>(V))
+            continue;
           auto UseIt = valueToBit.find(V);
           if (UseIt != valueToBit.end() && !kill[UseIt->second])
             gen.setBit(UseIt->second);
         }
       }
 
-      genMap[&BB] = gen;
-      killMap[&BB] = kill;
+      genMap.emplace(&BB, std::move(gen));
+      killMap.emplace(&BB, std::move(kill));
     }
   }
 

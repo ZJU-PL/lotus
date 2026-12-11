@@ -2,7 +2,10 @@
 
 #include "CUDD/cudd.h"
 
+#include <llvm/ADT/DenseMap.h>
+
 #include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <mutex>
 #include <stdexcept>
@@ -83,6 +86,11 @@ unsigned &configuredLocalPredicateCountRef() {
   return count;
 }
 
+std::atomic<std::uint64_t> &configurationEpochRef() {
+  static std::atomic<std::uint64_t> epoch{1};
+  return epoch;
+}
+
 std::vector<bool> &configuredLocalPredicateMaskRef() {
   static std::vector<bool> mask;
   return mask;
@@ -132,56 +140,11 @@ unsigned tensorTotalVars(unsigned predicate_count) {
   return predicate_count * 6;
 }
 
-struct ManagerState {
-  DdManager *base_manager = nullptr;
-  DdManager *tensor_manager = nullptr;
-};
-
-ManagerState &managerState(unsigned predicate_count) {
-  static std::mutex mu;
-  static std::unordered_map<unsigned, ManagerState> states;
-  std::lock_guard<std::mutex> lock(mu);
-  return states[predicate_count];
-}
-
 template <typename Fn> DdNode *withRef(DdManager *manager, Fn &&fn) {
   (void)manager;
   DdNode *node = fn();
   Cudd_Ref(node);
   return node;
-}
-
-DdManager *getBaseManager(unsigned predicate_count) {
-  ManagerState &state = managerState(predicate_count);
-  static std::mutex mu;
-  std::lock_guard<std::mutex> lock(mu);
-  if (!state.base_manager) {
-    state.base_manager = Cudd_Init(baseTotalVars(predicate_count), 0,
-                                   CUDD_UNIQUE_SLOTS, CUDD_CACHE_SLOTS, 0);
-  }
-  return state.base_manager;
-}
-
-DdManager *getTensorManager(unsigned predicate_count) {
-  ManagerState &state = managerState(predicate_count);
-  static std::mutex mu;
-  std::lock_guard<std::mutex> lock(mu);
-  if (!state.tensor_manager) {
-    state.tensor_manager = Cudd_Init(tensorTotalVars(predicate_count), 0,
-                                     CUDD_UNIQUE_SLOTS, CUDD_CACHE_SLOTS, 0);
-  }
-  return state.tensor_manager;
-}
-
-DdNode *baseVarAt(unsigned predicate_count, BaseVarGroup group, unsigned idx) {
-  return Cudd_bddIthVar(getBaseManager(predicate_count),
-                        static_cast<int>(baseVarIndex(idx, group)));
-}
-
-DdNode *tensorVarAt(unsigned predicate_count, TensorVarGroup group,
-                    unsigned idx) {
-  return Cudd_bddIthVar(getTensorManager(predicate_count),
-                        static_cast<int>(tensorVarIndex(idx, group)));
 }
 
 DdNode *logicZero(DdManager *manager) { return Cudd_ReadLogicZero(manager); }
@@ -204,6 +167,219 @@ DdNode *bddXnor(DdManager *manager, DdNode *lhs, DdNode *rhs) {
   return xnor_node;
 }
 
+struct ManagerState {
+  DdManager *base_manager = nullptr;
+  DdManager *tensor_manager = nullptr;
+  DdNode *base_one_bdd = nullptr;
+  DdNode *base_mid_cube = nullptr;
+  std::vector<int> perm_next_to_mid;
+  std::vector<int> perm_cur_to_mid;
+  std::vector<int> perm_cur_next_swap;
+
+  std::uint64_t cached_local_base_epoch = 0;
+  DdNode *cached_base_local_cube = nullptr;
+  DdNode *cached_base_local_eq = nullptr;
+
+  DdNode *tensor_one_bdd = nullptr;
+  DdNode *tensor_tmp_cube = nullptr;
+  DdNode *tensor_readout_eq = nullptr;
+  DdNode *tensor_readout_cube = nullptr;
+  std::vector<int> perm_tensor_outer_to_tmp;
+  std::vector<int> perm_tensor_inner_to_tmp;
+
+  std::uint64_t cached_local_tensor_epoch = 0;
+  DdNode *cached_tensor_local_match_in = nullptr;
+  DdNode *cached_tensor_local_cube = nullptr;
+  DdNode *cached_tensor_local_eq_out = nullptr;
+};
+
+ManagerState &managerState(unsigned predicate_count) {
+  static constexpr unsigned kFastCap = 128;
+  static std::array<std::atomic<ManagerState *>, kFastCap> fast_states{};
+  if (predicate_count < kFastCap) {
+    ManagerState *ptr =
+        fast_states[predicate_count].load(std::memory_order_acquire);
+    if (ptr)
+      return *ptr;
+  }
+  static std::mutex mu;
+  static std::unordered_map<unsigned, std::unique_ptr<ManagerState>> states;
+  std::lock_guard<std::mutex> lock(mu);
+  if (predicate_count < kFastCap) {
+    ManagerState *ptr =
+        fast_states[predicate_count].load(std::memory_order_relaxed);
+    if (ptr)
+      return *ptr;
+    auto *owned = new ManagerState();
+    states[predicate_count].reset(owned);
+    fast_states[predicate_count].store(owned, std::memory_order_release);
+    return *owned;
+  }
+  auto &slot = states[predicate_count];
+  if (!slot)
+    slot = std::make_unique<ManagerState>();
+  return *slot;
+}
+
+DdManager *getBaseManager(unsigned predicate_count) {
+  ManagerState &state = managerState(predicate_count);
+  if (state.base_manager && state.base_mid_cube)
+    return state.base_manager;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!state.base_manager) {
+    state.base_manager = Cudd_Init(baseTotalVars(predicate_count), 0,
+                                   CUDD_UNIQUE_SLOTS, CUDD_CACHE_SLOTS, 0);
+    DdManager *mgr = state.base_manager;
+    const unsigned total = baseTotalVars(predicate_count);
+    state.perm_next_to_mid.resize(total);
+    state.perm_cur_to_mid.resize(total);
+    state.perm_cur_next_swap.resize(total);
+    for (unsigned i = 0; i < total; ++i) {
+      state.perm_next_to_mid[i] = static_cast<int>(i);
+      state.perm_cur_to_mid[i] = static_cast<int>(i);
+      state.perm_cur_next_swap[i] = static_cast<int>(i);
+    }
+    for (unsigned p = 0; p < predicate_count; ++p) {
+      const int cur = static_cast<int>(baseVarIndex(p, BaseVarGroup::Cur));
+      const int next = static_cast<int>(baseVarIndex(p, BaseVarGroup::Next));
+      const int mid = static_cast<int>(baseVarIndex(p, BaseVarGroup::Mid));
+      std::swap(state.perm_next_to_mid[next], state.perm_next_to_mid[mid]);
+      std::swap(state.perm_cur_to_mid[cur], state.perm_cur_to_mid[mid]);
+      std::swap(state.perm_cur_next_swap[cur], state.perm_cur_next_swap[next]);
+    }
+
+    DdNode *id = logicOne(mgr);
+    Cudd_Ref(id);
+    std::vector<DdNode *> midVars(predicate_count);
+    std::vector<int> phase(predicate_count, 1);
+    for (unsigned p = 0; p < predicate_count; ++p) {
+      DdNode *eq = bddXnor(
+          mgr, Cudd_bddIthVar(mgr, static_cast<int>(baseVarIndex(p, BaseVarGroup::Cur))),
+          Cudd_bddIthVar(mgr, static_cast<int>(baseVarIndex(p, BaseVarGroup::Next))));
+      DdNode *tmp = bddAnd(mgr, id, eq);
+      Cudd_RecursiveDeref(mgr, eq);
+      Cudd_RecursiveDeref(mgr, id);
+      id = tmp;
+      midVars[p] =
+          Cudd_bddIthVar(mgr, static_cast<int>(baseVarIndex(p, BaseVarGroup::Mid)));
+    }
+    state.base_one_bdd = id;
+    state.base_mid_cube = withRef(mgr, [&] {
+      return Cudd_bddComputeCube(mgr, midVars.data(), phase.data(),
+                                 static_cast<int>(midVars.size()));
+    });
+  }
+  return state.base_manager;
+}
+
+DdManager *getTensorManager(unsigned predicate_count) {
+  ManagerState &state = managerState(predicate_count);
+  if (state.tensor_manager && state.tensor_readout_cube)
+    return state.tensor_manager;
+  static std::mutex mu;
+  std::lock_guard<std::mutex> lock(mu);
+  if (!state.tensor_manager) {
+    state.tensor_manager = Cudd_Init(tensorTotalVars(predicate_count), 0,
+                                     CUDD_UNIQUE_SLOTS, CUDD_CACHE_SLOTS, 0);
+    DdManager *mgr = state.tensor_manager;
+    const unsigned total = tensorTotalVars(predicate_count);
+    state.perm_tensor_outer_to_tmp.resize(total);
+    state.perm_tensor_inner_to_tmp.resize(total);
+    for (unsigned i = 0; i < total; ++i) {
+      state.perm_tensor_outer_to_tmp[i] = static_cast<int>(i);
+      state.perm_tensor_inner_to_tmp[i] = static_cast<int>(i);
+    }
+    for (unsigned p = 0; p < predicate_count; ++p) {
+      const int a = static_cast<int>(tensorVarIndex(p, TensorVarGroup::A));
+      const int bp = static_cast<int>(tensorVarIndex(p, TensorVarGroup::BPrime));
+      const int ap = static_cast<int>(tensorVarIndex(p, TensorVarGroup::APrime));
+      const int b = static_cast<int>(tensorVarIndex(p, TensorVarGroup::B));
+      const int ta = static_cast<int>(tensorVarIndex(p, TensorVarGroup::TmpA));
+      const int tb = static_cast<int>(tensorVarIndex(p, TensorVarGroup::TmpB));
+      std::swap(state.perm_tensor_outer_to_tmp[a],
+                state.perm_tensor_outer_to_tmp[ta]);
+      std::swap(state.perm_tensor_outer_to_tmp[bp],
+                state.perm_tensor_outer_to_tmp[tb]);
+      std::swap(state.perm_tensor_inner_to_tmp[ap],
+                state.perm_tensor_inner_to_tmp[ta]);
+      std::swap(state.perm_tensor_inner_to_tmp[b],
+                state.perm_tensor_inner_to_tmp[tb]);
+    }
+
+    DdNode *id = logicOne(mgr);
+    Cudd_Ref(id);
+    DdNode *ro_eq = logicOne(mgr);
+    Cudd_Ref(ro_eq);
+    std::vector<DdNode *> tmpVars;
+    std::vector<DdNode *> roVars;
+    tmpVars.reserve(predicate_count * 2);
+    roVars.reserve(predicate_count * 2);
+    std::vector<int> phase(predicate_count * 2, 1);
+
+    for (unsigned p = 0; p < predicate_count; ++p) {
+      DdNode *v_ap = Cudd_bddIthVar(
+          mgr, static_cast<int>(tensorVarIndex(p, TensorVarGroup::APrime)));
+      DdNode *v_a = Cudd_bddIthVar(
+          mgr, static_cast<int>(tensorVarIndex(p, TensorVarGroup::A)));
+      DdNode *v_b = Cudd_bddIthVar(
+          mgr, static_cast<int>(tensorVarIndex(p, TensorVarGroup::B)));
+      DdNode *v_bp = Cudd_bddIthVar(
+          mgr, static_cast<int>(tensorVarIndex(p, TensorVarGroup::BPrime)));
+      DdNode *v_ta = Cudd_bddIthVar(
+          mgr, static_cast<int>(tensorVarIndex(p, TensorVarGroup::TmpA)));
+      DdNode *v_tb = Cudd_bddIthVar(
+          mgr, static_cast<int>(tensorVarIndex(p, TensorVarGroup::TmpB)));
+
+      DdNode *eq_left = bddXnor(mgr, v_ap, v_a);
+      DdNode *tmp = bddAnd(mgr, id, eq_left);
+      Cudd_RecursiveDeref(mgr, eq_left);
+      Cudd_RecursiveDeref(mgr, id);
+      id = tmp;
+
+      DdNode *eq_right = bddXnor(mgr, v_b, v_bp);
+      tmp = bddAnd(mgr, id, eq_right);
+      Cudd_RecursiveDeref(mgr, eq_right);
+      Cudd_RecursiveDeref(mgr, id);
+      id = tmp;
+
+      DdNode *eq_ro = bddXnor(mgr, v_ap, v_b);
+      tmp = bddAnd(mgr, ro_eq, eq_ro);
+      Cudd_RecursiveDeref(mgr, eq_ro);
+      Cudd_RecursiveDeref(mgr, ro_eq);
+      ro_eq = tmp;
+
+      tmpVars.push_back(v_ta);
+      tmpVars.push_back(v_tb);
+      roVars.push_back(v_ap);
+      roVars.push_back(v_b);
+    }
+
+    state.tensor_one_bdd = id;
+    state.tensor_readout_eq = ro_eq;
+    state.tensor_tmp_cube = withRef(mgr, [&] {
+      return Cudd_bddComputeCube(mgr, tmpVars.data(), phase.data(),
+                                 static_cast<int>(tmpVars.size()));
+    });
+    state.tensor_readout_cube = withRef(mgr, [&] {
+      return Cudd_bddComputeCube(mgr, roVars.data(), phase.data(),
+                                 static_cast<int>(roVars.size()));
+    });
+  }
+  return state.tensor_manager;
+}
+
+DdNode *baseVarAt(unsigned predicate_count, BaseVarGroup group, unsigned idx) {
+  return Cudd_bddIthVar(getBaseManager(predicate_count),
+                        static_cast<int>(baseVarIndex(idx, group)));
+}
+
+DdNode *tensorVarAt(unsigned predicate_count, TensorVarGroup group,
+                    unsigned idx) {
+  return Cudd_bddIthVar(getTensorManager(predicate_count),
+                        static_cast<int>(tensorVarIndex(idx, group)));
+}
+
 template <class VarFn>
 DdNode *cubeForVars(DdManager *manager, unsigned predicate_count,
                     VarFn &&var_fn) {
@@ -220,42 +396,16 @@ DdNode *cubeForVars(DdManager *manager, unsigned predicate_count,
 }
 
 DdNode *relationIdentityNode(unsigned predicate_count) {
-  DdManager *manager = getBaseManager(predicate_count);
-  DdNode *node = logicOne(manager);
+  getBaseManager(predicate_count);
+  DdNode *node = managerState(predicate_count).base_one_bdd;
   Cudd_Ref(node);
-  for (unsigned i = 0; i < predicate_count; ++i) {
-    DdNode *eq =
-        bddXnor(manager, baseVarAt(predicate_count, BaseVarGroup::Cur, i),
-                baseVarAt(predicate_count, BaseVarGroup::Next, i));
-    DdNode *tmp = bddAnd(manager, node, eq);
-    Cudd_RecursiveDeref(manager, eq);
-    Cudd_RecursiveDeref(manager, node);
-    node = tmp;
-  }
   return node;
 }
 
 DdNode *tensorIdentityNode(unsigned predicate_count) {
-  DdManager *manager = getTensorManager(predicate_count);
-  DdNode *node = logicOne(manager);
+  getTensorManager(predicate_count);
+  DdNode *node = managerState(predicate_count).tensor_one_bdd;
   Cudd_Ref(node);
-  for (unsigned i = 0; i < predicate_count; ++i) {
-    DdNode *eq_left = bddXnor(
-        manager, tensorVarAt(predicate_count, TensorVarGroup::APrime, i),
-        tensorVarAt(predicate_count, TensorVarGroup::A, i));
-    DdNode *tmp = bddAnd(manager, node, eq_left);
-    Cudd_RecursiveDeref(manager, eq_left);
-    Cudd_RecursiveDeref(manager, node);
-    node = tmp;
-
-    DdNode *eq_right =
-        bddXnor(manager, tensorVarAt(predicate_count, TensorVarGroup::B, i),
-                tensorVarAt(predicate_count, TensorVarGroup::BPrime, i));
-    tmp = bddAnd(manager, node, eq_right);
-    Cudd_RecursiveDeref(manager, eq_right);
-    Cudd_RecursiveDeref(manager, node);
-    node = tmp;
-  }
   return node;
 }
 
@@ -270,6 +420,8 @@ void setTensorAssignment(std::vector<int> &values, unsigned predicate_count,
 template <typename GroupFn>
 DdNode *transitionCubeGeneric(DdManager *manager, unsigned predicate_count,
                               GroupFn &&group_fn);
+DdNode *remapBddWithMap(DdManager *src_manager, DdManager *dst_manager,
+                        DdNode *node, const int *index_map);
 template <typename MapperFn>
 DdNode *remapBddBetweenManagers(DdManager *src_manager, DdManager *dst_manager,
                                 DdNode *node, unsigned src_var_count,
@@ -303,45 +455,62 @@ DdNode *remapTensorBddToBase(DdNode *node, unsigned predicate_count,
 DdNode *baseComposeNode(unsigned predicate_count, DdNode *outer,
                         DdNode *inner) {
   DdManager *manager = getBaseManager(predicate_count);
-  DdNode *outer_mid = swapVariableGroups<BaseVarGroup>(
-      manager, outer, predicate_count,
-      {{BaseVarGroup::Next, BaseVarGroup::Mid}});
-  DdNode *inner_mid = swapVariableGroups<BaseVarGroup>(
-      manager, inner, predicate_count,
-      {{BaseVarGroup::Cur, BaseVarGroup::Mid}});
+  ManagerState &state = managerState(predicate_count);
+  DdNode *zero_node = logicZero(manager);
+  if (outer == zero_node || inner == zero_node) {
+    Cudd_Ref(zero_node);
+    return zero_node;
+  }
+  if (outer == state.base_one_bdd) {
+    Cudd_Ref(inner);
+    return inner;
+  }
+  if (inner == state.base_one_bdd) {
+    Cudd_Ref(outer);
+    return outer;
+  }
+  DdNode *outer_mid = remapBddWithMap(
+      manager, manager, outer, state.perm_next_to_mid.data());
+  DdNode *inner_mid = remapBddWithMap(
+      manager, manager, inner, state.perm_cur_to_mid.data());
   DdNode *joined = bddAnd(manager, outer_mid, inner_mid);
-  DdNode *mid_cube = baseGroupCube(predicate_count, {BaseVarGroup::Mid});
   DdNode *result = withRef(manager, [&] {
-    return Cudd_bddExistAbstract(manager, joined, mid_cube);
+    return Cudd_bddExistAbstract(manager, joined, state.base_mid_cube);
   });
   Cudd_RecursiveDeref(manager, outer_mid);
   Cudd_RecursiveDeref(manager, inner_mid);
   Cudd_RecursiveDeref(manager, joined);
-  Cudd_RecursiveDeref(manager, mid_cube);
   return result;
 }
 
 DdNode *tensorComposeNode(unsigned predicate_count, DdNode *outer,
                           DdNode *inner) {
   DdManager *manager = getTensorManager(predicate_count);
-  DdNode *outer_tmp = swapVariableGroups<TensorVarGroup>(
-      manager, outer, predicate_count,
-      {{TensorVarGroup::A, TensorVarGroup::TmpA},
-       {TensorVarGroup::BPrime, TensorVarGroup::TmpB}});
-  DdNode *inner_tmp = swapVariableGroups<TensorVarGroup>(
-      manager, inner, predicate_count,
-      {{TensorVarGroup::APrime, TensorVarGroup::TmpA},
-       {TensorVarGroup::B, TensorVarGroup::TmpB}});
+  ManagerState &state = managerState(predicate_count);
+  DdNode *zero_node = logicZero(manager);
+  if (outer == zero_node || inner == zero_node) {
+    Cudd_Ref(zero_node);
+    return zero_node;
+  }
+  if (outer == state.tensor_one_bdd) {
+    Cudd_Ref(inner);
+    return inner;
+  }
+  if (inner == state.tensor_one_bdd) {
+    Cudd_Ref(outer);
+    return outer;
+  }
+  DdNode *outer_tmp = remapBddWithMap(
+      manager, manager, outer, state.perm_tensor_outer_to_tmp.data());
+  DdNode *inner_tmp = remapBddWithMap(
+      manager, manager, inner, state.perm_tensor_inner_to_tmp.data());
   DdNode *joined = bddAnd(manager, outer_tmp, inner_tmp);
-  DdNode *tmp_cube = tensorGroupCube(
-      predicate_count, {TensorVarGroup::TmpA, TensorVarGroup::TmpB});
   DdNode *result = withRef(manager, [&] {
-    return Cudd_bddExistAbstract(manager, joined, tmp_cube);
+    return Cudd_bddExistAbstract(manager, joined, state.tensor_tmp_cube);
   });
   Cudd_RecursiveDeref(manager, outer_tmp);
   Cudd_RecursiveDeref(manager, inner_tmp);
   Cudd_RecursiveDeref(manager, joined);
-  Cudd_RecursiveDeref(manager, tmp_cube);
   return result;
 }
 
@@ -583,14 +752,12 @@ swapVariableGroups(DdManager *manager, DdNode *node, unsigned predicate_count,
                 permutation[static_cast<std::size_t>(rhs)]);
     }
   }
-  return remapBddBetweenManagers(
-      manager, manager, node, static_cast<unsigned>(Cudd_ReadSize(manager)),
-      [&](unsigned src_index) { return permutation.at(src_index); });
+  return remapBddWithMap(manager, manager, node, permutation.data());
 }
 
 DdNode *remapBddRecursive(DdManager *src_manager, DdManager *dst_manager,
-                          DdNode *node, const std::vector<int> &index_map,
-                          std::unordered_map<DdNode *, DdNode *> &memo) {
+                          DdNode *node, const int *index_map,
+                          llvm::SmallDenseMap<DdNode *, DdNode *, 64> &memo) {
   const bool complemented = Cudd_IsComplement(node);
   DdNode *regular = Cudd_Regular(node);
   if (Cudd_IsConstant(regular)) {
@@ -610,8 +777,9 @@ DdNode *remapBddRecursive(DdManager *src_manager, DdManager *dst_manager,
   }
 
   const unsigned src_index = Cudd_NodeReadIndex(regular);
-  assert(src_index < index_map.size() && index_map[src_index] >= 0);
-  DdNode *var = Cudd_bddIthVar(dst_manager, index_map[src_index]);
+  const int dst_index = index_map[src_index];
+  assert(dst_index >= 0);
+  DdNode *var = Cudd_bddIthVar(dst_manager, dst_index);
   DdNode *then_branch = remapBddRecursive(src_manager, dst_manager,
                                           Cudd_T(regular), index_map, memo);
   DdNode *else_branch = remapBddRecursive(src_manager, dst_manager,
@@ -621,11 +789,21 @@ DdNode *remapBddRecursive(DdManager *src_manager, DdManager *dst_manager,
   });
   Cudd_RecursiveDeref(dst_manager, then_branch);
   Cudd_RecursiveDeref(dst_manager, else_branch);
-  memo.emplace(regular, rebuilt);
+  memo.insert(std::make_pair(regular, rebuilt));
 
   DdNode *out = complemented ? Cudd_Not(rebuilt) : rebuilt;
   Cudd_Ref(out);
   return out;
+}
+
+DdNode *remapBddWithMap(DdManager *src_manager, DdManager *dst_manager,
+                        DdNode *node, const int *index_map) {
+  llvm::SmallDenseMap<DdNode *, DdNode *, 64> memo;
+  DdNode *result =
+      remapBddRecursive(src_manager, dst_manager, node, index_map, memo);
+  for (const auto &entry : memo)
+    Cudd_RecursiveDeref(dst_manager, entry.second);
+  return result;
 }
 
 template <typename MapperFn>
@@ -635,12 +813,7 @@ DdNode *remapBddBetweenManagers(DdManager *src_manager, DdManager *dst_manager,
   std::vector<int> index_map(src_var_count, -1);
   for (unsigned i = 0; i < src_var_count; ++i)
     index_map[i] = mapper(i);
-  std::unordered_map<DdNode *, DdNode *> memo;
-  DdNode *result =
-      remapBddRecursive(src_manager, dst_manager, node, index_map, memo);
-  for (const auto &entry : memo)
-    Cudd_RecursiveDeref(dst_manager, entry.second);
-  return result;
+  return remapBddWithMap(src_manager, dst_manager, node, index_map.data());
 }
 
 DdNode *remapBaseBddToTensor(DdNode *node, unsigned predicate_count,
@@ -914,11 +1087,12 @@ materializeTensorImpl(const PredicateTensorRelation &relation) {
 
 PredicateRelation transposeRelationImpl(const PredicateRelation &relation) {
   const unsigned predicate_count = implOf(relation)->predicate_count;
-  return relationFromNode(predicate_count,
-                          swapVariableGroups<BaseVarGroup>(
-                              getBaseManager(predicate_count),
-                              implOf(relation)->bdd, predicate_count,
-                              {{BaseVarGroup::Cur, BaseVarGroup::Next}}));
+  DdManager *manager = getBaseManager(predicate_count);
+  ManagerState &state = managerState(predicate_count);
+  return relationFromNode(
+      predicate_count,
+      remapBddWithMap(manager, manager, implOf(relation)->bdd,
+                      state.perm_cur_next_swap.data()));
 }
 
 PredicateTensorRelation coupleRelationImpl(const PredicateRelation &lhs,
@@ -926,6 +1100,12 @@ PredicateTensorRelation coupleRelationImpl(const PredicateRelation &lhs,
   const unsigned predicate_count = implOf(lhs)->predicate_count;
   assert(predicate_count == implOf(rhs)->predicate_count);
   DdManager *manager = getTensorManager(predicate_count);
+  DdNode *base_zero = logicZero(getBaseManager(predicate_count));
+  if (implOf(lhs)->bdd == base_zero || implOf(rhs)->bdd == base_zero) {
+    DdNode *tz = logicZero(manager);
+    Cudd_Ref(tz);
+    return tensorFromNode(predicate_count, tz);
+  }
   DdNode *lhs_tensor = remapBaseBddToTensor(
       implOf(lhs)->bdd, predicate_count, BaseVarGroup::Next, BaseVarGroup::Cur,
       TensorVarGroup::APrime, TensorVarGroup::A);
@@ -941,17 +1121,21 @@ PredicateTensorRelation coupleRelationImpl(const PredicateRelation &lhs,
 PredicateRelation readoutTensorImpl(const PredicateTensorRelation &relation) {
   const unsigned predicate_count = implOf(relation)->predicate_count;
   DdManager *manager = getTensorManager(predicate_count);
-  DdNode *eq = tensorEqualityNode(predicate_count, TensorVarGroup::APrime,
-                                  TensorVarGroup::B);
-  DdNode *restricted = bddAnd(manager, implOf(relation)->bdd, eq);
-  DdNode *cube = tensorGroupCube(predicate_count,
-                                 {TensorVarGroup::APrime, TensorVarGroup::B});
+  ManagerState &state = managerState(predicate_count);
+  if (implOf(relation)->bdd == logicZero(manager)) {
+    DdNode *bz = logicZero(getBaseManager(predicate_count));
+    Cudd_Ref(bz);
+    return relationFromNode(predicate_count, bz);
+  }
+  if (implOf(relation)->bdd == state.tensor_one_bdd)
+    return PredicateRelationDomain::one();
+  DdNode *restricted = bddAnd(manager, implOf(relation)->bdd,
+                            state.tensor_readout_eq);
   DdNode *abstracted = withRef(manager, [&] {
-    return Cudd_bddExistAbstract(manager, restricted, cube);
+    return Cudd_bddExistAbstract(manager, restricted,
+                                 state.tensor_readout_cube);
   });
-  Cudd_RecursiveDeref(manager, eq);
   Cudd_RecursiveDeref(manager, restricted);
-  Cudd_RecursiveDeref(manager, cube);
   DdNode *base = remapTensorBddToBase(
       abstracted, predicate_count, TensorVarGroup::A, TensorVarGroup::BPrime);
   Cudd_RecursiveDeref(manager, abstracted);
@@ -974,19 +1158,34 @@ PredicateRelation projectRelationImpl(const PredicateRelation &relation) {
   const unsigned local_count = activeLocalPredicateCount();
   if (local_count == 0)
     return relation;
-  const auto local_indices = localPredicateIndices(predicate_count);
   DdManager *manager = getBaseManager(predicate_count);
-  DdNode *cube = baseGroupCubeForIndices(
-      predicate_count, {BaseVarGroup::Cur, BaseVarGroup::Next}, local_indices);
+  ManagerState &state = managerState(predicate_count);
+  if (implOf(relation)->bdd == logicZero(manager) ||
+      implOf(relation)->bdd == state.base_one_bdd)
+    return relation;
+
+  const std::uint64_t epoch =
+      configurationEpochRef().load(std::memory_order_acquire);
+  if (state.cached_local_base_epoch != epoch) {
+    const auto local_indices = localPredicateIndices(predicate_count);
+    if (state.cached_base_local_cube)
+      Cudd_RecursiveDeref(manager, state.cached_base_local_cube);
+    if (state.cached_base_local_eq)
+      Cudd_RecursiveDeref(manager, state.cached_base_local_eq);
+    state.cached_base_local_cube = baseGroupCubeForIndices(
+        predicate_count, {BaseVarGroup::Cur, BaseVarGroup::Next},
+        local_indices);
+    state.cached_base_local_eq = baseEqualityNodeForIndices(
+        predicate_count, BaseVarGroup::Cur, BaseVarGroup::Next, local_indices);
+    state.cached_local_base_epoch = epoch;
+  }
+
   DdNode *abstracted = withRef(manager, [&] {
-    return Cudd_bddExistAbstract(manager, implOf(relation)->bdd, cube);
+    return Cudd_bddExistAbstract(manager, implOf(relation)->bdd,
+                                 state.cached_base_local_cube);
   });
-  DdNode *eq = baseEqualityNodeForIndices(predicate_count, BaseVarGroup::Cur,
-                                          BaseVarGroup::Next, local_indices);
-  DdNode *projected = bddAnd(manager, abstracted, eq);
-  Cudd_RecursiveDeref(manager, cube);
+  DdNode *projected = bddAnd(manager, abstracted, state.cached_base_local_eq);
   Cudd_RecursiveDeref(manager, abstracted);
-  Cudd_RecursiveDeref(manager, eq);
   return relationFromNode(predicate_count, projected);
 }
 
@@ -1086,35 +1285,53 @@ projectTensorImpl(const PredicateTensorRelation &relation) {
   const unsigned local_count = activeLocalPredicateCount();
   if (local_count == 0)
     return relation;
-  const auto local_indices = localPredicateIndices(predicate_count);
   DdManager *manager = getTensorManager(predicate_count);
-  DdNode *match_in =
-      tensorEqualityNodeForIndices(predicate_count, TensorVarGroup::APrime,
-                                   TensorVarGroup::B, local_indices);
-  DdNode *restricted = bddAnd(manager, implOf(relation)->bdd, match_in);
-  DdNode *cube =
-      tensorGroupCubeForIndices(predicate_count,
-                                {TensorVarGroup::APrime, TensorVarGroup::B,
-                                 TensorVarGroup::A, TensorVarGroup::BPrime},
-                                local_indices);
+  ManagerState &state = managerState(predicate_count);
+  if (implOf(relation)->bdd == logicZero(manager) ||
+      implOf(relation)->bdd == state.tensor_one_bdd)
+    return relation;
+
+  const std::uint64_t epoch =
+      configurationEpochRef().load(std::memory_order_acquire);
+  if (state.cached_local_tensor_epoch != epoch) {
+    const auto local_indices = localPredicateIndices(predicate_count);
+    if (state.cached_tensor_local_match_in)
+      Cudd_RecursiveDeref(manager, state.cached_tensor_local_match_in);
+    if (state.cached_tensor_local_cube)
+      Cudd_RecursiveDeref(manager, state.cached_tensor_local_cube);
+    if (state.cached_tensor_local_eq_out)
+      Cudd_RecursiveDeref(manager, state.cached_tensor_local_eq_out);
+
+    state.cached_tensor_local_match_in = tensorEqualityNodeForIndices(
+        predicate_count, TensorVarGroup::APrime, TensorVarGroup::B,
+        local_indices);
+    state.cached_tensor_local_cube = tensorGroupCubeForIndices(
+        predicate_count,
+        {TensorVarGroup::APrime, TensorVarGroup::B, TensorVarGroup::A,
+         TensorVarGroup::BPrime},
+        local_indices);
+    DdNode *left_eq = tensorEqualityNodeForIndices(
+        predicate_count, TensorVarGroup::APrime, TensorVarGroup::A,
+        local_indices);
+    DdNode *right_eq = tensorEqualityNodeForIndices(
+        predicate_count, TensorVarGroup::B, TensorVarGroup::BPrime,
+        local_indices);
+    state.cached_tensor_local_eq_out = bddAnd(manager, left_eq, right_eq);
+    Cudd_RecursiveDeref(manager, left_eq);
+    Cudd_RecursiveDeref(manager, right_eq);
+    state.cached_local_tensor_epoch = epoch;
+  }
+
+  DdNode *restricted = bddAnd(manager, implOf(relation)->bdd,
+                            state.cached_tensor_local_match_in);
   DdNode *abstracted = withRef(manager, [&] {
-    return Cudd_bddExistAbstract(manager, restricted, cube);
+    return Cudd_bddExistAbstract(manager, restricted,
+                                 state.cached_tensor_local_cube);
   });
-  DdNode *left_eq =
-      tensorEqualityNodeForIndices(predicate_count, TensorVarGroup::APrime,
-                                   TensorVarGroup::A, local_indices);
-  DdNode *right_eq =
-      tensorEqualityNodeForIndices(predicate_count, TensorVarGroup::B,
-                                   TensorVarGroup::BPrime, local_indices);
-  DdNode *eq_out = bddAnd(manager, left_eq, right_eq);
-  DdNode *projected = bddAnd(manager, abstracted, eq_out);
-  Cudd_RecursiveDeref(manager, match_in);
   Cudd_RecursiveDeref(manager, restricted);
-  Cudd_RecursiveDeref(manager, cube);
+  DdNode *projected =
+      bddAnd(manager, abstracted, state.cached_tensor_local_eq_out);
   Cudd_RecursiveDeref(manager, abstracted);
-  Cudd_RecursiveDeref(manager, left_eq);
-  Cudd_RecursiveDeref(manager, right_eq);
-  Cudd_RecursiveDeref(manager, eq_out);
   return tensorFromNode(predicate_count, projected);
 }
 
@@ -1445,6 +1662,7 @@ void PredicateRelationDomain::configure(
     assert(!mask[predicate] && "local predicate indices must be unique");
     mask[predicate] = true;
   }
+  configurationEpochRef().fetch_add(1, std::memory_order_release);
 }
 
 bool PredicateRelationDomain::isConfigured() {
@@ -1489,10 +1707,18 @@ bool PredicateRelationDomain::equal(const value_type &a, const value_type &b) {
 PredicateRelationDomain::value_type
 PredicateRelationDomain::combine(const value_type &a, const value_type &b) {
   assert(implOf(a)->predicate_count == implOf(b)->predicate_count);
+  DdNode *abdd = implOf(a)->bdd;
+  DdNode *bbdd = implOf(b)->bdd;
+  if (abdd == bbdd)
+    return a;
   const unsigned predicate_count = implOf(a)->predicate_count;
-  return relationFromNode(
-      predicate_count,
-      bddOr(getBaseManager(predicate_count), implOf(a)->bdd, implOf(b)->bdd));
+  DdManager *mgr = getBaseManager(predicate_count);
+  DdNode *z = logicZero(mgr);
+  if (abdd == z)
+    return b;
+  if (bbdd == z)
+    return a;
+  return relationFromNode(predicate_count, bddOr(mgr, abdd, bbdd));
 }
 
 PredicateRelationDomain::value_type
@@ -1573,10 +1799,18 @@ PredicateRelationDomain::assignConst(unsigned predicate, bool value) {
 PredicateRelationDomain::value_type
 PredicateRelationDomain::intersect(const value_type &a, const value_type &b) {
   assert(implOf(a)->predicate_count == implOf(b)->predicate_count);
+  DdNode *abdd = implOf(a)->bdd;
+  DdNode *bbdd = implOf(b)->bdd;
+  if (abdd == bbdd)
+    return a;
   const unsigned predicate_count = implOf(a)->predicate_count;
-  return relationFromNode(predicate_count,
-                          bddAnd(getBaseManager(predicate_count), implOf(a)->bdd,
-                                 implOf(b)->bdd));
+  DdManager *mgr = getBaseManager(predicate_count);
+  DdNode *z = logicZero(mgr);
+  if (abdd == z)
+    return a;
+  if (bbdd == z)
+    return b;
+  return relationFromNode(predicate_count, bddAnd(mgr, abdd, bbdd));
 }
 
 PredicateRelationDomain::value_type
@@ -1641,10 +1875,18 @@ bool PredicateTensorDomain::equal(const value_type &a, const value_type &b) {
 PredicateTensorDomain::value_type
 PredicateTensorDomain::combine(const value_type &a, const value_type &b) {
   assert(implOf(a)->predicate_count == implOf(b)->predicate_count);
+  DdNode *abdd = implOf(a)->bdd;
+  DdNode *bbdd = implOf(b)->bdd;
+  if (abdd == bbdd)
+    return a;
   const unsigned predicate_count = implOf(a)->predicate_count;
-  return tensorFromNode(
-      predicate_count,
-      bddOr(getTensorManager(predicate_count), implOf(a)->bdd, implOf(b)->bdd));
+  DdManager *mgr = getTensorManager(predicate_count);
+  DdNode *z = logicZero(mgr);
+  if (abdd == z)
+    return b;
+  if (bbdd == z)
+    return a;
+  return tensorFromNode(predicate_count, bddOr(mgr, abdd, bbdd));
 }
 
 PredicateTensorDomain::value_type

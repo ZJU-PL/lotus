@@ -120,8 +120,10 @@ public:
         auto *Phi = llvm::dyn_cast<llvm::PHINode>(&Inst);
         if (!Phi)
           break;
-        transfer = D::extend(
-            buildAssign(Phi, Phi->getIncomingValueForBlock(Pred)), transfer);
+        if (!isTrackedScalar(Phi))
+          continue;
+        transfer = D::extendOp(
+            buildAssignOp(Phi, Phi->getIncomingValueForBlock(Pred)), transfer);
       }
       E branch = Exp::seq(transfer, Exp::hole(Engine::getBlockSymbol(Pred)));
       result = result ? Exp::ndet(result, branch) : branch;
@@ -137,7 +139,13 @@ public:
     ConstantPropagationOp op;
     if (!buildTransfer(I, op))
       return currentPath;
-    return Exp::seq(D::singleton(op), currentPath);
+    if (currentPath) {
+      if (currentPath->k == Exp0<D>::Term)
+        return Exp::term(D::extendOp(op, currentPath->c));
+      if (currentPath->k == Exp0<D>::Seq)
+        return Exp::seq(D::extendOp(op, currentPath->c), currentPath->t);
+    }
+    return Exp::seq(D::singleton(op), std::move(currentPath));
   }
 
   D::value_type getCallEntryTransfer(const llvm::CallBase &Call,
@@ -149,7 +157,7 @@ public:
       if (!isTrackedScalar(&*ParamIt))
         continue;
       transfer =
-          D::extend(buildAssign(&*ParamIt, Call.getArgOperand(i)), transfer);
+          D::extendOp(buildAssignOp(&*ParamIt, Call.getArgOperand(i)), transfer);
     }
     return transfer;
   }
@@ -187,33 +195,47 @@ public:
                         bool *used_summary_overflow) const {
     if (!fact.reachable)
       return {false, {}};
-    if (summary.overflow() && used_summary_overflow)
-      *used_summary_overflow = true;
+    if (summary.overflow()) {
+      if (used_summary_overflow)
+        *used_summary_overflow = true;
+      return overflowFact(summary, fact);
+    }
+
+    if (summary.transformers().size() == 1) {
+      FactType current = fact;
+      current.reachable = true;
+      for (const auto &op : *summary.transformers().begin()) {
+        applyOp(current, op);
+        if (!current.reachable)
+          return {false, {}};
+      }
+      return current;
+    }
 
     bool first = true;
     FactType joined;
+    FactType current;
     for (const auto &transformer : summary.transformers()) {
-      FactType current = fact;
+      current = fact;
       current.reachable = true;
-      for (const auto &op : transformer)
+      for (const auto &op : transformer) {
         applyOp(current, op);
+        if (!current.reachable)
+          break;
+      }
       if (!current.reachable)
         continue;
       if (first) {
         joined = std::move(current);
         first = false;
       } else {
-        joined = joinFacts(joined, current);
+        joinFactsInPlace(joined, current);
       }
+      if (!first && joined.values.empty())
+        return joined;
     }
 
-    if (!summary.overflow())
-      return first ? FactType{false, {}} : joined;
-
-    FactType overflow = overflowFact(summary, fact);
-    if (first)
-      return overflow;
-    return joinFacts(joined, overflow);
+    return first ? FactType{false, {}} : joined;
   }
 
   FactType applySummary(const D::value_type &summary,
@@ -227,14 +249,20 @@ public:
     if (!rhs.reachable)
       return lhs;
 
+    const FactType *smaller = &lhs;
+    const FactType *larger = &rhs;
+    if (rhs.values.size() < lhs.values.size())
+      std::swap(smaller, larger);
+
     FactType out;
     out.reachable = true;
-    for (const auto &entry : lhs.values) {
-      auto It = rhs.values.find(entry.first);
-      if (It == rhs.values.end())
+    out.values.reserve(smaller->values.size());
+    for (const auto &entry : smaller->values) {
+      auto It = larger->values.find(entry.first);
+      if (It == larger->values.end())
         continue;
       if (entry.second == It->second)
-        out.values[entry.first] = entry.second;
+        out.values.emplace(entry.first, entry.second);
     }
     return out;
   }
@@ -248,14 +276,49 @@ public:
   }
 
 private:
+  static void joinFactsInPlace(FactType &dst, const FactType &src) {
+    if (!src.reachable)
+      return;
+    if (!dst.reachable) {
+      dst = src;
+      return;
+    }
+    for (auto It = dst.values.begin(); It != dst.values.end();) {
+      auto SrcIt = src.values.find(It->first);
+      if (SrcIt == src.values.end() || !(It->second == SrcIt->second))
+        It = dst.values.erase(It);
+      else
+        ++It;
+    }
+  }
+
   FactType overflowFact(const D::value_type &summary,
                         const FactType &fact) const {
     FactType out;
     out.reachable = fact.reachable;
+    out.values.reserve(fact.values.size());
     for (const auto &entry : fact.values)
       if (!summary.mayWrite(entry.first))
         out.values.insert(entry);
     return out;
+  }
+
+  ConstantPropagationOp buildAssignOp(const llvm::Value *dest,
+                                      const llvm::Value *src) const {
+    ConstantPropagationOp op;
+    op.dest = dest;
+    op.bitWidth = getIntegerBitWidth(dest);
+    llvm::APInt value(1, 0);
+    if (getConstantAPInt(src, value)) {
+      op.kind = ConstantPropagationOp::Kind::AssignConst;
+      op.constant = value;
+    } else if (isTrackedScalar(src)) {
+      op.kind = ConstantPropagationOp::Kind::Copy;
+      op.lhs = src;
+    } else {
+      op.kind = ConstantPropagationOp::Kind::Forget;
+    }
+    return op;
   }
 
   D::value_type buildAssign(const llvm::Value *dest,
@@ -270,29 +333,15 @@ private:
 
   D::value_type buildAssign(const llvm::Value *dest,
                             const llvm::Value *src) const {
-    ConstantPropagationOp op;
-    op.dest = dest;
-    op.bitWidth = getIntegerBitWidth(dest);
-    llvm::APInt value(1, 0);
-    if (getConstantAPInt(src, value)) {
-      op.kind = ConstantPropagationOp::Kind::AssignConst;
-      op.constant = value;
-    } else if (isTrackedScalar(src)) {
-      op.kind = ConstantPropagationOp::Kind::Copy;
-      op.lhs = src;
-    } else {
-      op.kind = ConstantPropagationOp::Kind::Forget;
-    }
-    return D::singleton(op);
+    return D::singleton(buildAssignOp(dest, src));
   }
 
   bool buildTransfer(llvm::Instruction &I, ConstantPropagationOp &op) const {
+    if (!isTrackedScalar(&I))
+      return false;
+
     op.dest = &I;
     op.bitWidth = getIntegerBitWidth(&I);
-    if (!isTrackedScalar(&I)) {
-      op.kind = ConstantPropagationOp::Kind::Forget;
-      return true;
-    }
 
     if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
       op.kind = ConstantPropagationOp::Kind::Phi;
@@ -327,12 +376,14 @@ private:
     }
 
     if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
+      if (!isTrackedScalar(Cast->getOperand(0))) {
+        op.kind = ConstantPropagationOp::Kind::Forget;
+        return true;
+      }
       op.kind = ConstantPropagationOp::Kind::Cast;
       op.lhs = Cast->getOperand(0);
       op.opcode = Cast->getOpcode();
       op.sourceBitWidth = getIntegerBitWidth(Cast->getOperand(0));
-      if (!isTrackedScalar(Cast->getOperand(0)))
-        op.kind = ConstantPropagationOp::Kind::Forget;
       return true;
     }
 

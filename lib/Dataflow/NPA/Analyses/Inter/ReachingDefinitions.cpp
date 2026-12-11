@@ -40,10 +40,19 @@ public:
   FactType getEntryValue() const { return {}; }
 
   E getTransfer(llvm::Instruction &I, E currentPath) {
-    if (valToBit.count(&I)) {
-      return Exp::seq(D::generate(valToBit[&I]), currentPath);
+    if (I.getType()->isVoidTy())
+      return currentPath;
+    auto It = valToBit.find(&I);
+    if (It == valToBit.end())
+      return currentPath;
+    D::value_type gen = D::generate(It->second);
+    if (currentPath) {
+      if (currentPath->k == Exp::Term)
+        return Exp::term(D::extend(gen, currentPath->c));
+      if (currentPath->k == Exp::Seq)
+        return Exp::seq(D::extend(gen, currentPath->c), currentPath->t);
     }
-    return currentPath;
+    return Exp::seq(std::move(gen), std::move(currentPath));
   }
 
   FactType applySummary(const D::value_type &summary, const FactType &fact) {

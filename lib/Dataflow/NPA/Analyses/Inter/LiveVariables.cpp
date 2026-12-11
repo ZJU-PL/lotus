@@ -21,6 +21,9 @@ public:
   unsigned getBitWidth() const { return nextBit == 0 ? 1u : nextBit; }
 
   unsigned getBit(const llvm::Value *V) const {
+    if (!V || (!llvm::isa<llvm::Argument>(V) &&
+               !llvm::isa<llvm::Instruction>(V)))
+      return invalidBit();
     auto It = valueBits.find(V);
     if (It == valueBits.end())
       return invalidBit();
@@ -86,7 +89,7 @@ public:
     if (llvm::isa<llvm::CallBase>(&I)) {
       if (!updated)
         return currentPath;
-      return Exp::seq(transfer, currentPath);
+      return appendTransfer(transfer, std::move(currentPath));
     }
 
     for (const llvm::Use &Use : I.operands()) {
@@ -100,7 +103,7 @@ public:
 
     if (!updated)
       return currentPath;
-    return Exp::seq(transfer, currentPath);
+    return appendTransfer(transfer, std::move(currentPath));
   }
 
   D::value_type getCallReturnTransfer(const llvm::CallBase &Call,
@@ -179,6 +182,16 @@ private:
     if (inputBit == LiveVariablesInfo::invalidBit())
       return;
     D::clearInput(transfer, inputBit);
+  }
+
+  static E appendTransfer(const D::value_type &transfer, E currentPath) {
+    if (currentPath) {
+      if (currentPath->k == Exp::Term)
+        return Exp::term(D::extend(transfer, currentPath->c));
+      if (currentPath->k == Exp::Seq)
+        return Exp::seq(D::extend(transfer, currentPath->c), currentPath->t);
+    }
+    return Exp::seq(transfer, std::move(currentPath));
   }
 };
 

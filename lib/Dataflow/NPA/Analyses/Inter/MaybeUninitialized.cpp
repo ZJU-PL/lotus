@@ -7,6 +7,8 @@
 #include "Dataflow/NPA/LLVM/ForwardInterEngine.h"
 #include "Dataflow/NPA/LLVM/IntraEngine.h"
 
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/Constants.h>
@@ -23,6 +25,9 @@ public:
   unsigned getBitWidth() const { return nextBit == 0 ? 1 : nextBit; }
 
   unsigned getValueBit(const llvm::Value *V) const {
+    if (!V || (!llvm::isa<llvm::Argument>(V) &&
+               !llvm::isa<llvm::Instruction>(V)))
+      return invalidBit();
     auto It = valueBits.find(V);
     if (It == valueBits.end())
       return invalidBit();
@@ -127,31 +132,38 @@ public:
     } else if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
       unsigned srcBit = info.getMemoryBit(Load->getPointerOperand());
       unsigned dstBit = info.getValueBit(Load);
-      updated |= assignFromSources(transfer, dstBit, {srcBit}, false);
+      unsigned sources[1] = {srcBit};
+      updated |= assignFromSources(
+          transfer, dstBit,
+          srcBit != UninitializedInfo::invalidBit()
+              ? llvm::ArrayRef<unsigned>(sources, 1)
+              : llvm::ArrayRef<unsigned>(),
+          false);
     } else if (auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
+      const llvm::Value *op0 = Cast->getOperand(0);
       updated |= assignFromOperands(transfer, info.getValueBit(Cast),
-                                    {Cast->getOperand(0)});
+                                    llvm::ArrayRef<const llvm::Value *>(&op0, 1));
     } else if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
+      const llvm::Value *ptr = GEP->getPointerOperand();
       updated |= assignFromOperands(transfer, info.getValueBit(GEP),
-                                    {GEP->getPointerOperand()});
+                                    llvm::ArrayRef<const llvm::Value *>(&ptr, 1));
     } else if (auto *Select = llvm::dyn_cast<llvm::SelectInst>(&I)) {
-      updated |=
-          assignFromOperands(transfer, info.getValueBit(Select),
-                             {Select->getCondition(), Select->getTrueValue(),
-                              Select->getFalseValue()});
+      const llvm::Value *ops[3] = {Select->getCondition(),
+                                   Select->getTrueValue(),
+                                   Select->getFalseValue()};
+      updated |= assignFromOperands(transfer, info.getValueBit(Select), ops);
     } else if (auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
-      std::vector<const llvm::Value *> incoming;
+      llvm::SmallVector<const llvm::Value *, 4> incoming;
       incoming.reserve(Phi->getNumIncomingValues());
       for (unsigned i = 0; i < Phi->getNumIncomingValues(); ++i)
         incoming.push_back(Phi->getIncomingValue(i));
       updated |= assignFromOperands(transfer, info.getValueBit(Phi), incoming);
     } else if (auto *Cmp = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
-      updated |= assignFromOperands(transfer, info.getValueBit(Cmp),
-                                    {Cmp->getOperand(0), Cmp->getOperand(1)});
+      const llvm::Value *ops[2] = {Cmp->getOperand(0), Cmp->getOperand(1)};
+      updated |= assignFromOperands(transfer, info.getValueBit(Cmp), ops);
     } else if (auto *BinOp = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
-      updated |=
-          assignFromOperands(transfer, info.getValueBit(BinOp),
-                             {BinOp->getOperand(0), BinOp->getOperand(1)});
+      const llvm::Value *ops[2] = {BinOp->getOperand(0), BinOp->getOperand(1)};
+      updated |= assignFromOperands(transfer, info.getValueBit(BinOp), ops);
     } else if (!I.getType()->isVoidTy()) {
       unsigned dstBit = info.getValueBit(&I);
       if (dstBit != UninitializedInfo::invalidBit()) {
@@ -162,7 +174,13 @@ public:
 
     if (!updated)
       return currentPath;
-    return Exp::seq(transfer, currentPath);
+    if (currentPath) {
+      if (currentPath->k == Exp::Term)
+        return Exp::term(D::extend(transfer, currentPath->c));
+      if (currentPath->k == Exp::Seq)
+        return Exp::seq(D::extend(transfer, currentPath->c), currentPath->t);
+    }
+    return Exp::seq(transfer, std::move(currentPath));
   }
 
   D::value_type getCallEntryTransfer(const llvm::CallBase &Call,
@@ -185,7 +203,7 @@ public:
     D::value_type transfer = D::one();
 
     if (!Call.getType()->isVoidTy()) {
-      std::vector<unsigned> retBits;
+      llvm::SmallVector<unsigned, 4> retBits;
       bool gen = false;
       for (const auto &BB : Callee) {
         if (const auto *Ret =
@@ -255,8 +273,7 @@ private:
   }
 
   bool assignFromSources(D::value_type &transfer, unsigned destBit,
-                         const std::vector<unsigned> &sourceBits,
-                         bool gen) const {
+                         llvm::ArrayRef<unsigned> sourceBits, bool gen) const {
     if (destBit == UninitializedInfo::invalidBit())
       return false;
     clearDestination(transfer, destBit);
@@ -273,39 +290,26 @@ private:
                        const llvm::Value *V) const {
     bool gen = llvm::isa<llvm::UndefValue>(V);
     unsigned bit = info.getValueBit(V);
-    std::vector<unsigned> bits;
-    if (bit != UninitializedInfo::invalidBit())
-      bits.push_back(bit);
-    return assignFromSources(transfer, destBit, bits, gen);
+    return assignFromSources(
+        transfer, destBit,
+        bit != UninitializedInfo::invalidBit() ? llvm::ArrayRef<unsigned>(&bit, 1)
+                                             : llvm::ArrayRef<unsigned>(),
+        gen);
   }
 
   bool assignPointerMemory(D::value_type &transfer, unsigned destBit,
                            const llvm::Value *PtrLike) const {
     unsigned bit = info.getMemoryBit(PtrLike);
-    std::vector<unsigned> bits;
-    if (bit != UninitializedInfo::invalidBit())
-      bits.push_back(bit);
-    return assignFromSources(transfer, destBit, bits, false);
-  }
-
-  bool
-  assignFromOperands(D::value_type &transfer, unsigned destBit,
-                     std::initializer_list<const llvm::Value *> ops) const {
-    std::vector<unsigned> bits;
-    bool gen = false;
-    for (const llvm::Value *Op : ops) {
-      if (llvm::isa<llvm::UndefValue>(Op))
-        gen = true;
-      unsigned bit = info.getValueBit(Op);
-      if (bit != UninitializedInfo::invalidBit())
-        bits.push_back(bit);
-    }
-    return assignFromSources(transfer, destBit, bits, gen);
+    return assignFromSources(
+        transfer, destBit,
+        bit != UninitializedInfo::invalidBit() ? llvm::ArrayRef<unsigned>(&bit, 1)
+                                             : llvm::ArrayRef<unsigned>(),
+        false);
   }
 
   bool assignFromOperands(D::value_type &transfer, unsigned destBit,
-                          const std::vector<const llvm::Value *> &ops) const {
-    std::vector<unsigned> bits;
+                          llvm::ArrayRef<const llvm::Value *> ops) const {
+    llvm::SmallVector<unsigned, 4> bits;
     bool gen = false;
     for (const llvm::Value *Op : ops) {
       if (llvm::isa<llvm::UndefValue>(Op))

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/SmallVector.h>
 
 namespace llvm {
 class Value;
@@ -64,10 +65,11 @@ struct ConstantPropagationOp {
   unsigned bitWidth = 0;
   unsigned sourceBitWidth = 0;
   llvm::APInt constant = llvm::APInt(1, 0);
-  std::vector<const llvm::Value *> inputs;
+  llvm::SmallVector<const llvm::Value *, 4> inputs;
 
   bool operator<(const ConstantPropagationOp &Other) const;
   bool operator==(const ConstantPropagationOp &Other) const;
+  std::size_t summaryHash() const;
   bool summaryCanBeOverwritten() const;
   bool summaryCanOverwritePrevious() const;
 };

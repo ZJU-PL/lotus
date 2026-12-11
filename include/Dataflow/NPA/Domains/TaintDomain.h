@@ -100,26 +100,25 @@ private:
     return parts;
   }
 
-  static NodePtr insert(const NodePtr &root, unsigned key,
-                        const SparseFactSet &row) {
+  static NodePtr insert(const NodePtr &root, unsigned key, SparseFactSet row) {
     if (!root)
-      return makeNode(key, row);
+      return makeNode(key, std::move(row));
     if (key == root->key) {
       if (row == root->row)
         return root;
-      return makeNode(key, row, root->left, root->right);
+      return makeNode(key, std::move(row), root->left, root->right);
     }
     const std::uint64_t priority = priorityOf(key);
     if (higher(key, priority, root)) {
       SplitResult parts = split(root, key);
-      return makeNode(key, row, std::move(parts.less),
+      return makeNode(key, std::move(row), std::move(parts.less),
                       std::move(parts.greater));
     }
     if (key < root->key) {
-      NodePtr left = insert(root->left, key, row);
+      NodePtr left = insert(root->left, key, std::move(row));
       return rebuild(root, std::move(left), root->right);
     }
-    NodePtr right = insert(root->right, key, row);
+    NodePtr right = insert(root->right, key, std::move(row));
     return rebuild(root, root->left, std::move(right));
   }
 
@@ -169,8 +168,8 @@ public:
     return nullptr;
   }
 
-  bool set(unsigned key, const SparseFactSet &row) {
-    NodePtr updated = insert(root_, key, row);
+  bool set(unsigned key, SparseFactSet row) {
+    NodePtr updated = insert(root_, key, std::move(row));
     bool changed = updated != root_;
     root_ = std::move(updated);
     return changed;

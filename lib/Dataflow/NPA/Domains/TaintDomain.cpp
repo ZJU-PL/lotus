@@ -21,22 +21,20 @@ TaintTransformer::fact_type TaintTransformer::row(
     const value_type &transfer, unsigned input) {
   if (const fact_type *override = transfer.rows.find(input))
     return *override;
-  fact_type result;
   if (transfer.identity)
-    result.set(input);
-  return result;
+    return fact_type::singleton(input);
+  return {};
 }
 
 void TaintTransformer::setRow(value_type &transfer, unsigned input,
                               fact_type newRow) {
-  fact_type defaultRow;
-  if (transfer.identity)
-    defaultRow.set(input);
-  if (newRow == defaultRow) {
+  const bool isDefault =
+      transfer.identity ? newRow.isSingleton(input) : newRow.empty();
+  if (isDefault) {
     transfer.rows.erase(input);
     return;
   }
-  transfer.rows.set(input, newRow);
+  transfer.rows.set(input, std::move(newRow));
 }
 
 bool TaintTransformer::equal(const value_type &a, const value_type &b) {
@@ -54,26 +52,48 @@ TaintTransformer::combine(const value_type &a, const value_type &b) {
 
   const bool result_identity = a.identity || b.identity;
   const value_type *base = nullptr;
-  if (a.identity == result_identity && b.identity == result_identity)
-    base = a.rows.size() >= b.rows.size() ? &a : &b;
-  else
-    base = a.identity == result_identity ? &a : &b;
+  const value_type *other = nullptr;
+  if (a.identity == result_identity && b.identity == result_identity) {
+    if (a.rows.size() >= b.rows.size()) {
+      base = &a;
+      other = &b;
+    } else {
+      base = &b;
+      other = &a;
+    }
+  } else if (a.identity == result_identity) {
+    base = &a;
+    other = &b;
+  } else {
+    base = &b;
+    other = &a;
+  }
+
   value_type result = *base;
   result.identity = result_identity;
   result.gen = a.gen;
   result.gen |= b.gen;
 
-  auto combine_row = [&](unsigned input) {
-    fact_type joined = row(a, input);
-    joined |= row(b, input);
+  other->rows.forEach([&](unsigned input, const fact_type &otherRow) {
+    const fact_type *baseRow = base->rows.find(input);
+    fact_type joined =
+        baseRow ? *baseRow
+                : (base->identity ? fact_type::singleton(input) : fact_type{});
+    joined |= otherRow;
     setRow(result, input, std::move(joined));
-  };
-  a.rows.forEach(
-      [&](unsigned input, const fact_type &) { combine_row(input); });
-  b.rows.forEach([&](unsigned input, const fact_type &) {
-    if (!a.rows.find(input))
-      combine_row(input);
   });
+
+  if (other->identity) {
+    base->rows.forEach([&](unsigned input, const fact_type &baseRow) {
+      if (other->rows.find(input))
+        return;
+      if (baseRow.test(input))
+        return;
+      fact_type joined = baseRow;
+      joined.set(input);
+      setRow(result, input, std::move(joined));
+    });
+  }
   return result;
 }
 
@@ -90,17 +110,48 @@ TaintTransformer::condCombine(bool phi, const value_type &t,
 
 TaintTransformer::fact_type TaintTransformer::applyRelation(
     const value_type &transfer, const fact_type &input) {
-  fact_type result;
-  for (unsigned source : input) {
-    const fact_type *outputs = transfer.rows.find(source);
-    if (outputs) {
-      result |= *outputs;
-      continue;
+  if (input.empty())
+    return {};
+  if (transfer.rows.empty())
+    return transfer.identity ? input : fact_type{};
+
+  if (transfer.rows.size() * 2 < input.count()) {
+    if (transfer.identity) {
+      fact_type result = input;
+      fact_type::Accumulator added;
+      bool hasAdded = false;
+      transfer.rows.forEach([&](unsigned key, const fact_type &outputs) {
+        if (!input.test(key))
+          return;
+        if (!outputs.test(key))
+          result.reset(key);
+        if (!outputs.empty()) {
+          added.orSet(outputs);
+          hasAdded = true;
+        }
+      });
+      if (hasAdded)
+        result |= added.build();
+      return result;
+    }
+    fact_type::Accumulator acc;
+    transfer.rows.forEach([&](unsigned key, const fact_type &outputs) {
+      if (input.test(key))
+        acc.orSet(outputs);
+    });
+    return acc.build();
+  }
+
+  fact_type::Accumulator acc;
+  input.forEach([&](unsigned source) {
+    if (const fact_type *outputs = transfer.rows.find(source)) {
+      acc.orSet(*outputs);
+      return;
     }
     if (transfer.identity)
-      result.set(source);
-  }
-  return result;
+      acc.setBit(source);
+  });
+  return acc.build();
 }
 
 TaintTransformer::value_type
@@ -113,22 +164,42 @@ TaintTransformer::extend(const value_type &a, const value_type &b) {
   if (b.identity && b.rows.empty() && b.gen.empty())
     return a;
 
+  if (a.rows.empty()) {
+    value_type result;
+    if (!a.identity) {
+      result.gen = a.gen;
+      return result;
+    }
+    result.identity = b.identity;
+    result.rows = b.rows;
+    result.gen = b.gen;
+    result.gen |= a.gen;
+    return result;
+  }
+
+  if (b.rows.empty()) {
+    value_type result;
+    result.identity = a.identity && b.identity;
+    if (b.identity)
+      result.rows = a.rows;
+    result.gen = applyRelation(a, b.gen);
+    result.gen |= a.gen;
+    return result;
+  }
+
   const bool result_identity = a.identity && b.identity;
   value_type result;
   result.identity = result_identity;
   if (b.identity == result_identity)
     result.rows = b.rows;
 
-  auto compose_row = [&](unsigned input) {
-    fact_type composed = applyRelation(a, row(b, input));
-    setRow(result, input, std::move(composed));
-  };
-  b.rows.forEach(
-      [&](unsigned input, const fact_type &) { compose_row(input); });
+  b.rows.forEach([&](unsigned input, const fact_type &bRow) {
+    setRow(result, input, applyRelation(a, bRow));
+  });
   if (b.identity) {
-    a.rows.forEach([&](unsigned input, const fact_type &) {
+    a.rows.forEach([&](unsigned input, const fact_type &aRow) {
       if (!b.rows.find(input))
-        compose_row(input);
+        setRow(result, input, aRow);
     });
   }
 

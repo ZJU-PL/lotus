@@ -22,6 +22,7 @@ public:
   RDInfo(llvm::Function &F) {
     // 1. Map Definitions to Bits
     unsigned bit = 0;
+    valToBit.reserve(F.arg_size() + F.getInstructionCount());
     for (auto &Arg : F.args()) {
       valToBit[&Arg] = bit++;
     }
@@ -35,6 +36,8 @@ public:
     bitWidth = bit;
     if (bitWidth == 0)
       bitWidth = 1; // Handle empty function case
+    genMap.reserve(F.size());
+    killMap.reserve(F.size());
 
     // 2. Compute GEN/KILL Sets
     for (auto &BB : F) {
@@ -46,27 +49,31 @@ public:
       // KILL = Empty (SSA values are never redefined)
 
       for (auto &I : BB) {
-        if (valToBit.count(&I)) {
-          gen.setBit(valToBit[&I]);
-        }
+        if (I.getType()->isVoidTy())
+          continue;
+        auto It = valToBit.find(&I);
+        if (It != valToBit.end())
+          gen.setBit(It->second);
       }
 
-      genMap[&BB] = gen;
-      killMap[&BB] = kill;
+      genMap.emplace(&BB, std::move(gen));
+      killMap.emplace(&BB, std::move(kill));
     }
   }
 
   unsigned getBitWidth() const override { return bitWidth; }
 
   llvm::APInt getGen(const llvm::BasicBlock *BB) const override {
-    if (genMap.count(BB))
-      return genMap.at(BB);
+    auto It = genMap.find(BB);
+    if (It != genMap.end())
+      return It->second;
     return llvm::APInt(bitWidth, 0);
   }
 
   llvm::APInt getKill(const llvm::BasicBlock *BB) const override {
-    if (killMap.count(BB))
-      return killMap.at(BB);
+    auto It = killMap.find(BB);
+    if (It != killMap.end())
+      return It->second;
     return llvm::APInt(bitWidth, 0);
   }
 

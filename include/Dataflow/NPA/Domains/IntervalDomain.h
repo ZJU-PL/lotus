@@ -7,6 +7,7 @@
 #include <vector>
 
 #include <llvm/ADT/APInt.h>
+#include <llvm/ADT/SmallVector.h>
 
 namespace llvm {
 class Value;
@@ -94,10 +95,11 @@ struct IntervalOp {
   unsigned sourceBitWidth = 0;
   IntervalOrdering ordering = IntervalOrdering::Signed;
   llvm::APInt constant = llvm::APInt(1, 0);
-  std::vector<const llvm::Value *> inputs;
+  llvm::SmallVector<const llvm::Value *, 4> inputs;
 
   bool operator<(const IntervalOp &Other) const;
   bool operator==(const IntervalOp &Other) const;
+  std::size_t summaryHash() const;
   bool summaryCanBeOverwritten() const;
   bool summaryCanOverwritePrevious() const;
 };
