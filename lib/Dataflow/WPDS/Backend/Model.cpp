@@ -6,6 +6,12 @@ namespace wpds::backend {
 
 Model::Model() : stackSymbols{"<epsilon>"} {}
 
+void Model::reserveSymbolsAndRules(std::size_t numSymbols,
+                                   std::size_t numRules) {
+  stackSymbols.reserve(numSymbols + 1);
+  modelRules.reserve(numRules);
+}
+
 ControlStateId Model::addControlState(const std::string &name) {
   controlStates.push_back(name);
   return static_cast<ControlStateId>(controlStates.size() - 1);

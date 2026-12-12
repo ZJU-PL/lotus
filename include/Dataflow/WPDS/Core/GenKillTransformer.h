@@ -47,6 +47,8 @@ public:
       DataFlowFacts &&kill, DataFlowFacts &&gen,
       const std::pair<Value *, Value *> *edges, std::size_t numEdges);
 
+  static GenKillTransformer *makeGenKillTransformer(const GenKillValue &value);
+
   // Semiring operations required by WPDS
   static GenKillTransformer *one();
   static GenKillTransformer *zero();

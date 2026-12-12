@@ -5,6 +5,7 @@
 #include "Dataflow/WPDS/Core/GenKillTransformer.h"
 #include "Dataflow/WPDS/Core/MemoryObjectFact.h"
 #include "Dataflow/WPDS/PreparedAnalysis.h"
+#include "llvm/ADT/DenseMap.h"
 #include "WPDS/CA.h"
 #include "WPDS/WPDS.h"
 #include "WPDS/KeySource.h"
@@ -203,25 +204,25 @@ private:
                            std::unique_ptr<mono::DataFlowResult> &result);
 
   // Map program elements to WPDS keys and vice versa
-  std::map<Function *, wpds::wpds_key_t> functionToKey;
-  std::map<Function *, wpds::wpds_key_t> functionExitToKey;
-  std::map<Instruction *, wpds::wpds_key_t> instToKey;
-  std::map<Instruction *, wpds::wpds_key_t> instPrevKey;
-  std::map<BasicBlock *, wpds::wpds_key_t> bbToKey;
-  std::map<CallBase *, wpds::wpds_key_t> callReturnToKey;
-  std::map<wpds::wpds_key_t, Instruction *> keyToInst;
-  std::map<Instruction *, std::set<Value *>> localGenByInst;
-  std::map<Instruction *, std::set<Value *>> localKillByInst;
+  llvm::DenseMap<Function *, wpds::wpds_key_t> functionToKey;
+  llvm::DenseMap<Function *, wpds::wpds_key_t> functionExitToKey;
+  llvm::DenseMap<Instruction *, wpds::wpds_key_t> instToKey;
+  llvm::DenseMap<Instruction *, wpds::wpds_key_t> instPrevKey;
+  llvm::DenseMap<BasicBlock *, wpds::wpds_key_t> bbToKey;
+  llvm::DenseMap<CallBase *, wpds::wpds_key_t> callReturnToKey;
+  std::unordered_map<wpds::wpds_key_t, Instruction *> keyToInst;
+  llvm::DenseMap<Instruction *, DataFlowFacts> localGenByInst;
+  llvm::DenseMap<Instruction *, DataFlowFacts> localKillByInst;
 
-  std::map<Function *, std::uint32_t> modelFunctionEntry;
-  std::map<Function *, std::uint32_t> modelFunctionExit;
-  std::map<Instruction *, std::uint32_t> modelInstAfter;
-  std::map<Instruction *, std::uint32_t> modelInstBefore;
-  std::map<Instruction *, std::uint32_t> modelInstTransfer;
-  std::map<BasicBlock *, std::uint32_t> modelBasicBlock;
-  std::map<CallBase *, std::uint32_t> modelCallReturn;
-  std::map<Instruction *, GenKillValue> beforeSummaries;
-  std::map<Instruction *, GenKillValue> afterSummaries;
+  llvm::DenseMap<Function *, std::uint32_t> modelFunctionEntry;
+  llvm::DenseMap<Function *, std::uint32_t> modelFunctionExit;
+  llvm::DenseMap<Instruction *, std::uint32_t> modelInstAfter;
+  llvm::DenseMap<Instruction *, std::uint32_t> modelInstBefore;
+  llvm::DenseMap<Instruction *, std::uint32_t> modelInstTransfer;
+  llvm::DenseMap<BasicBlock *, std::uint32_t> modelBasicBlock;
+  llvm::DenseMap<CallBase *, std::uint32_t> modelCallReturn;
+  llvm::DenseMap<Instruction *, GenKillValue> beforeSummaries;
+  llvm::DenseMap<Instruction *, GenKillValue> afterSummaries;
 
   // Maintain the dataflow result for the most recent analysis
   std::unique_ptr<mono::DataFlowResult> currentResult;

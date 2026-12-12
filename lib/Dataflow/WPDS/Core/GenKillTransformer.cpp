@@ -63,6 +63,11 @@ GenKillTransformer *GenKillTransformer::makeGenKillTransformerFlowEdges(
       std::move(kill), std::move(gen), edges, numEdges));
 }
 
+GenKillTransformer *
+GenKillTransformer::makeGenKillTransformer(const GenKillValue &value) {
+  return fromNormalized(GenKillValue(value));
+}
+
 GenKillTransformer *GenKillTransformer::one() {
   static GenKillTransformer *ONE =
       new GenKillTransformer(GenKillValue::one(), 1);

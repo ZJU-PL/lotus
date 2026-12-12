@@ -32,6 +32,7 @@ class Model {
 public:
   Model();
 
+  void reserveSymbolsAndRules(std::size_t numSymbols, std::size_t numRules);
   ControlStateId addControlState(const std::string &name);
   StackSymbolId addStackSymbol(const std::string &name);
   void addPopRule(ControlStateId fromState, StackSymbolId fromStack,

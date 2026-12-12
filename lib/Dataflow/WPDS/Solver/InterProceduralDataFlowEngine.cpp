@@ -2,17 +2,19 @@
  *
  * Author: rainoftime
  */
-#include "Dataflow/ControlFlow/InterCFG.h"
 #include "Dataflow/WPDS/Backend/Model.h"
 #include "Dataflow/WPDS/Backend/PreparedAnalysisImpl.h"
 #include "Dataflow/WPDS/Backend/PreparedBackend.h"
 #include "Dataflow/WPDS/InterProceduralDataFlow.h"
+#include "Utils/LLVM/CallUtils.h"
 #include "WPDS/CA.h"
 #include "WPDS/SaturationProcess.h"
 #ifdef WITNESS_TRACE
 #include "WPDS/Witness.h"
 #endif
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <atomic>
@@ -61,34 +63,52 @@ static void filterFactsToInstructionScope(Instruction *inst,
   }
 }
 
-static GenKillTransformer *materializeLegacyWeight(const GenKillValue &value) {
-  switch (value.getKind()) {
-  case GenKillValue::Kind::One:
-    return GenKillTransformer::one();
-  case GenKillValue::Kind::Zero:
-    return GenKillTransformer::zero();
-  case GenKillValue::Kind::Bottom:
-    return GenKillTransformer::bottom();
-  case GenKillValue::Kind::Ordinary:
-    return GenKillTransformer::makeGenKillTransformer(
-        value.getKill(), value.getGen(), value.getFlow());
+static std::set<Value *> extractFilteredFacts(const DataFlowFacts &facts,
+                                              const Function *f) {
+  if (facts.isEmpty()) {
+    return {};
   }
-  return GenKillTransformer::zero();
+  const std::set<Value *> &raw = facts.getFacts();
+  if (f == nullptr) {
+    return raw;
+  }
+  bool allInScope = true;
+  for (Value *v : raw) {
+    if (!isValueInInstructionScope(v, f)) {
+      allInScope = false;
+      break;
+    }
+  }
+  if (allInScope) {
+    return raw;
+  }
+  std::set<Value *> filtered;
+  for (Value *v : raw) {
+    if (isValueInInstructionScope(v, f)) {
+      filtered.insert(filtered.end(), v);
+    }
+  }
+  return filtered;
+}
+
+static GenKillTransformer *materializeLegacyWeight(const GenKillValue &value) {
+  return GenKillTransformer::makeGenKillTransformer(value);
 }
 
 namespace {
 
 class EnginePreparedAnalysis final : public backend::PreparedAnalysisImpl {
 public:
-  EnginePreparedAnalysis(std::unique_ptr<backend::Model> model,
-                         std::unique_ptr<backend::PreparedBackend> selected,
-                         std::unique_ptr<backend::PreparedBackend> verification,
-                         std::vector<backend::StackSymbolId> roots,
-                         std::map<Instruction *, std::uint32_t> before,
-                         std::map<Instruction *, std::uint32_t> after,
-                         std::map<Instruction *, std::set<Value *>> localGen,
-                         std::map<Instruction *, std::set<Value *>> localKill,
-                         double loweringMilliseconds)
+  EnginePreparedAnalysis(
+      std::unique_ptr<backend::Model> model,
+      std::unique_ptr<backend::PreparedBackend> selected,
+      std::unique_ptr<backend::PreparedBackend> verification,
+      std::vector<backend::StackSymbolId> roots,
+      llvm::DenseMap<Instruction *, std::uint32_t> before,
+      llvm::DenseMap<Instruction *, std::uint32_t> after,
+      llvm::DenseMap<Instruction *, DataFlowFacts> localGen,
+      llvm::DenseMap<Instruction *, DataFlowFacts> localKill,
+      double loweringMilliseconds)
       : model(std::move(model)), selected(std::move(selected)),
         verification(std::move(verification)), roots(std::move(roots)),
         before(std::move(before)), after(std::move(after)),
@@ -169,38 +189,57 @@ public:
     }
 
     auto output = std::make_unique<mono::DataFlowResult>();
-    auto findObservation =
+    std::vector<const backend::Observation *> obsBySymbol(
+        model->stackSymbolNames().size(), nullptr);
+    for (const auto &entry : result.observations) {
+      if (entry.first < obsBySymbol.size()) {
+        obsBySymbol[entry.first] = &entry.second;
+      }
+    }
+    auto observationFor =
         [&](std::uint32_t symbol) -> const backend::Observation * {
-      auto it = result.observations.find(symbol);
-      return it == result.observations.end() ? nullptr : &it->second;
+      return symbol < obsBySymbol.size() ? obsBySymbol[symbol] : nullptr;
     };
     for (const auto &entry : after) {
       Instruction *instruction = entry.first;
-      const backend::Observation *out = findObservation(entry.second);
+      Function *fn = instruction->getFunction();
+      const backend::Observation *out = observationFor(entry.second);
       if (out != nullptr && out->reachable) {
-        output->OUT(instruction) =
-            out->summary.apply(DataFlowFacts::EmptySet()).getFacts();
+        DataFlowFacts outFacts = out->summary.apply(DataFlowFacts::EmptySet());
+        if (!outFacts.isEmpty()) {
+          std::set<Value *> filtered = extractFilteredFacts(outFacts, fn);
+          if (!filtered.empty()) {
+            output->OUT(instruction) = std::move(filtered);
+          }
+        }
       }
-      filterFactsToInstructionScope(instruction, output->OUT(instruction));
 
       auto beforeIt = before.find(instruction);
       if (beforeIt != before.end()) {
-        const backend::Observation *in = findObservation(beforeIt->second);
+        const backend::Observation *in = observationFor(beforeIt->second);
         if (in != nullptr && in->reachable) {
-          output->IN(instruction) =
-              in->summary.apply(DataFlowFacts::EmptySet()).getFacts();
+          DataFlowFacts inFacts = in->summary.apply(DataFlowFacts::EmptySet());
+          if (!inFacts.isEmpty()) {
+            std::set<Value *> filtered = extractFilteredFacts(inFacts, fn);
+            if (!filtered.empty()) {
+              output->IN(instruction) = std::move(filtered);
+            }
+          }
         }
-        filterFactsToInstructionScope(instruction, output->IN(instruction));
       }
       auto gen = localGen.find(instruction);
       if (gen != localGen.end()) {
-        output->GEN(instruction) = gen->second;
-        filterFactsToInstructionScope(instruction, output->GEN(instruction));
+        std::set<Value *> filtered = extractFilteredFacts(gen->second, fn);
+        if (!filtered.empty()) {
+          output->GEN(instruction) = std::move(filtered);
+        }
       }
       auto kill = localKill.find(instruction);
       if (kill != localKill.end()) {
-        output->KILL(instruction) = kill->second;
-        filterFactsToInstructionScope(instruction, output->KILL(instruction));
+        std::set<Value *> filtered = extractFilteredFacts(kill->second, fn);
+        if (!filtered.empty()) {
+          output->KILL(instruction) = std::move(filtered);
+        }
       }
     }
     sessionStatistics = selected->statistics();
@@ -219,10 +258,10 @@ private:
   std::unique_ptr<backend::PreparedBackend> selected;
   std::unique_ptr<backend::PreparedBackend> verification;
   std::vector<backend::StackSymbolId> roots;
-  std::map<Instruction *, std::uint32_t> before;
-  std::map<Instruction *, std::uint32_t> after;
-  std::map<Instruction *, std::set<Value *>> localGen;
-  std::map<Instruction *, std::set<Value *>> localKill;
+  llvm::DenseMap<Instruction *, std::uint32_t> before;
+  llvm::DenseMap<Instruction *, std::uint32_t> after;
+  llvm::DenseMap<Instruction *, DataFlowFacts> localGen;
+  llvm::DenseMap<Instruction *, DataFlowFacts> localKill;
   double loweringMilliseconds = 0.0;
   WPDSBackendStatistics sessionStatistics;
   std::string error;
@@ -337,7 +376,7 @@ InterProceduralDataFlowEngine::prepareForwardAnalysis(
   std::vector<backend::StackSymbolId> roots;
   Function *mainFunction = m.getFunction("main");
   if (mainFunction != nullptr && !mainFunction->isDeclaration()) {
-    roots.push_back(modelFunctionEntry.at(mainFunction));
+    roots.push_back(modelFunctionEntry.lookup(mainFunction));
   } else {
     for (const auto &entry : modelFunctionEntry) {
       roots.push_back(entry.second);
@@ -463,8 +502,9 @@ InterProceduralDataFlowEngine::runAnalysis(
   } else if (isForward) {
     Function *mainFunction = m.getFunction("main");
     if (mainFunction != nullptr && !mainFunction->isDeclaration()) {
-      query.roots.push_back(modelFunctionEntry.at(mainFunction));
-      preprocessEntries.push_back(modelFunctionEntry.at(mainFunction));
+      const auto mainEntry = modelFunctionEntry.lookup(mainFunction);
+      query.roots.push_back(mainEntry);
+      preprocessEntries.push_back(mainEntry);
     } else {
       for (const auto &entry : modelFunctionEntry) {
         query.roots.push_back(entry.second);
@@ -699,20 +739,6 @@ std::unique_ptr<backend::Model> InterProceduralDataFlowEngine::buildModel(
   using backend::ControlStateId;
   using backend::StackSymbolId;
 
-  ::dataflow::controlflow::LLVMIntraCFG intraCfg;
-  std::unique_ptr<::dataflow::controlflow::LLVMInterCFG> interCfgStorage;
-  if (calleeResolver) {
-    interCfgStorage = std::make_unique<::dataflow::controlflow::LLVMInterCFG>(
-        &m, [this](Instruction *instruction) -> std::vector<Function *> {
-          auto *call = dyn_cast<CallBase>(instruction);
-          return call ? calleeResolver(call) : std::vector<Function *>{};
-        });
-  } else {
-    interCfgStorage =
-        std::make_unique<::dataflow::controlflow::LLVMInterCFG>(&m);
-  }
-  auto &interCfg = *interCfgStorage;
-
   auto model = std::make_unique<backend::Model>();
   const ControlStateId control = model->addControlState("q");
 
@@ -733,56 +759,105 @@ std::unique_ptr<backend::Model> InterProceduralDataFlowEngine::buildModel(
   callReturnToKey.clear();
   keyToInst.clear();
 
-  std::map<Function *, std::size_t> functionNumbers;
-  std::size_t functionNumber = 0;
+  std::size_t numDefinedFuncs = 0;
+  std::size_t numBBs = 0;
+  std::size_t numInsts = 0;
+  std::size_t numCalls = 0;
   for (Function &function : m) {
-    if (!function.isDeclaration()) {
-      functionNumbers[&function] = functionNumber++;
+    if (function.isDeclaration()) {
+      continue;
+    }
+    ++numDefinedFuncs;
+    for (BasicBlock &bb : function) {
+      ++numBBs;
+      for (Instruction &inst : bb) {
+        ++numInsts;
+        if (isa<CallBase>(&inst)) {
+          ++numCalls;
+        }
+      }
     }
   }
 
-  auto functionTag = [&](Function &function) {
-    std::string name = function.getName().str();
+  model->reserveSymbolsAndRules(
+      numDefinedFuncs * 2 + numBBs + numInsts + numCalls * 2,
+      numDefinedFuncs * 2 + numInsts + numCalls * 4 + numBBs * 2);
+  modelFunctionEntry.reserve(numDefinedFuncs);
+  modelFunctionExit.reserve(numDefinedFuncs);
+  modelBasicBlock.reserve(numBBs);
+  modelInstAfter.reserve(numInsts);
+  modelInstBefore.reserve(numInsts);
+  modelInstTransfer.reserve(numInsts);
+  modelCallReturn.reserve(numCalls);
+
+  llvm::DenseMap<Function *, std::string> functionTags;
+  functionTags.reserve(numDefinedFuncs);
+  llvm::DenseMap<Function *, llvm::SmallVector<Value *, 4>> calleeReturns;
+  calleeReturns.reserve(numDefinedFuncs);
+
+  std::size_t functionNumber = 0;
+  std::string tagBuf;
+  for (Function &function : m) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+    llvm::StringRef name = function.getName();
     if (name.empty()) {
       name = "anonymous";
     }
-    return "f" + std::to_string(functionNumbers.at(&function)) + "_" + name;
-  };
+    tagBuf.clear();
+    tagBuf += 'f';
+    tagBuf += std::to_string(functionNumber++);
+    tagBuf += '_';
+    tagBuf.append(name.data(), name.size());
+    functionTags[&function] = tagBuf;
 
-  for (Function &function : m) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-    const std::string tag = functionTag(function);
-    StackSymbolId entry = model->addStackSymbol("entry_" + tag);
-    StackSymbolId exit = model->addStackSymbol("exit_" + tag);
+    StackSymbolId entry = model->addStackSymbol("entry_" + tagBuf);
+    StackSymbolId exit = model->addStackSymbol("exit_" + tagBuf);
     modelFunctionEntry[&function] = entry;
     modelFunctionExit[&function] = exit;
     model->addProcedureEntry(entry);
+
+    if (!function.getReturnType()->isVoidTy()) {
+      auto &retVals = calleeReturns[&function];
+      for (BasicBlock &block : function) {
+        if (auto *ret = dyn_cast_or_null<ReturnInst>(block.getTerminator())) {
+          if (Value *rv = ret->getReturnValue()) {
+            retVals.push_back(rv);
+          }
+        }
+      }
+    }
   }
 
+  std::string blockPrefix;
   for (Function &function : m) {
     if (function.isDeclaration()) {
       continue;
     }
+    const std::string &funcTag = functionTags[&function];
     std::size_t blockNumber = 0;
     for (BasicBlock &block : function) {
-      const std::string blockTag =
-          functionTag(function) + "_bb" + std::to_string(blockNumber++);
-      StackSymbolId blockSymbol = model->addStackSymbol(blockTag);
+      blockPrefix.clear();
+      blockPrefix += funcTag;
+      blockPrefix += "_bb";
+      blockPrefix += std::to_string(blockNumber++);
+      StackSymbolId blockSymbol = model->addStackSymbol(blockPrefix);
       modelBasicBlock[&block] = blockSymbol;
       StackSymbolId previous = blockSymbol;
       std::size_t instructionNumber = 0;
       for (Instruction &instruction : block) {
-        const std::string instructionTag =
-            blockTag + "_i" + std::to_string(instructionNumber++);
-        StackSymbolId instructionSymbol = model->addStackSymbol(instructionTag);
+        tagBuf.clear();
+        tagBuf += blockPrefix;
+        tagBuf += "_i";
+        tagBuf += std::to_string(instructionNumber++);
+        StackSymbolId instructionSymbol = model->addStackSymbol(tagBuf);
         modelInstTransfer[&instruction] = instructionSymbol;
         modelInstAfter[&instruction] = instructionSymbol;
         modelInstBefore[&instruction] = previous;
         if (auto *call = dyn_cast<CallBase>(&instruction)) {
-          StackSymbolId returnSymbol =
-              model->addStackSymbol(instructionTag + "_return");
+          tagBuf += "_return";
+          StackSymbolId returnSymbol = model->addStackSymbol(tagBuf);
           modelCallReturn[call] = returnSymbol;
           modelInstAfter[&instruction] = returnSymbol;
           previous = returnSymbol;
@@ -800,32 +875,39 @@ std::unique_ptr<backend::Model> InterProceduralDataFlowEngine::buildModel(
   auto popBoundary = [&](StackSymbolId symbol, const std::string &origin) {
     model->addPopRule(control, symbol, control, GenKillValue::one(), origin);
   };
-  auto instructionOrigin = [](Instruction &instruction) {
-    std::string text;
-    raw_string_ostream stream(text);
-    instruction.print(stream);
-    return stream.str();
-  };
+  const std::string fnEntryOrigin = "function entry";
+  const std::string fnEntryRevOrigin = "function entry (reverse)";
+  const std::string cfgEdgeOrigin = "CFG edge";
+  const std::string cfgEdgeRevOrigin = "CFG edge (reverse)";
+  const std::string fnRetOrigin = "function return";
+  const std::string fnRetRevOrigin = "function return (reverse)";
+  std::string originBuf;
+
+  llvm::SmallVector<std::pair<Value *, Value *>, 8> forwardArgEdges;
+  llvm::SmallVector<std::pair<Value *, Value *>, 8> reverseArgEdges;
+  llvm::SmallVector<std::pair<Value *, Value *>, 8> forwardRetEdges;
+  llvm::SmallVector<std::pair<Value *, Value *>, 8> reverseRetEdges;
+  llvm::SmallVector<Function *, 4> resolvedCallees;
 
   for (Function &function : m) {
     if (function.isDeclaration()) {
       continue;
     }
-    const StackSymbolId functionEntry = modelFunctionEntry.at(&function);
-    const StackSymbolId functionExit = modelFunctionExit.at(&function);
+    const StackSymbolId functionEntry = modelFunctionEntry.lookup(&function);
+    const StackSymbolId functionExit = modelFunctionExit.lookup(&function);
     BasicBlock &entryBlock = function.getEntryBlock();
-    const StackSymbolId entryBlockSymbol = modelBasicBlock.at(&entryBlock);
+    const StackSymbolId entryBlockSymbol = modelBasicBlock.lookup(&entryBlock);
 
     if (isForward) {
       model->addReplaceRule(control, functionEntry, control, entryBlockSymbol,
-                            GenKillValue::one(), "function entry");
+                            GenKillValue::one(), fnEntryOrigin);
     } else {
       model->addReplaceRule(control, entryBlockSymbol, control, functionEntry,
-                            GenKillValue::one(), "function entry (reverse)");
+                            GenKillValue::one(), fnEntryRevOrigin);
     }
 
     for (BasicBlock &block : function) {
-      const StackSymbolId blockSymbol = modelBasicBlock.at(&block);
+      const StackSymbolId blockSymbol = modelBasicBlock.lookup(&block);
       if (!isForward && &block != &entryBlock) {
         for (BasicBlock *predecessor : predecessors(&block)) {
           if (predecessor == nullptr ||
@@ -834,22 +916,27 @@ std::unique_ptr<backend::Model> InterProceduralDataFlowEngine::buildModel(
           }
           model->addReplaceRule(control, blockSymbol, control,
                                 afterSymbol(predecessor->getTerminator()),
-                                GenKillValue::one(), "CFG edge (reverse)");
+                                GenKillValue::one(), cfgEdgeRevOrigin);
         }
       }
 
       for (Instruction &instruction : block) {
-        const StackSymbolId before = modelInstBefore.at(&instruction);
-        const StackSymbolId transferAfter = modelInstTransfer.at(&instruction);
+        const StackSymbolId before = modelInstBefore.lookup(&instruction);
+        const StackSymbolId transferAfter =
+            modelInstTransfer.lookup(&instruction);
 
         ::ref_ptr<GenKillTransformer> transformer(
             createTransformer(&instruction));
         if (!transformer.get_ptr()) {
           transformer = GenKillTransformer::one();
         }
-        localGenByInst[&instruction] = transformer->getGen().getFacts();
-        localKillByInst[&instruction] = transformer->getKill().getFacts();
-        const std::string origin = instructionOrigin(instruction);
+        if (!transformer->getGen().isEmpty()) {
+          localGenByInst[&instruction] = transformer->getGen();
+        }
+        if (!transformer->getKill().isEmpty()) {
+          localKillByInst[&instruction] = transformer->getKill();
+        }
+        const std::string &origin = model->stackSymbolName(transferAfter);
 
         if (isForward) {
           model->addReplaceRule(control, before, control, transferAfter,
@@ -861,118 +948,155 @@ std::unique_ptr<backend::Model> InterProceduralDataFlowEngine::buildModel(
 
         auto *call = dyn_cast<CallBase>(&instruction);
         if (call != nullptr) {
-          const StackSymbolId after = modelCallReturn.at(call);
-          std::vector<Function *> callees =
-              calleeResolver ? calleeResolver(call)
-                             : interCfg.getCalleesOfCallAt(call);
+          const StackSymbolId after = modelCallReturn.lookup(call);
+          resolvedCallees.clear();
+          if (calleeResolver) {
+            for (Function *c : calleeResolver(call)) {
+              resolvedCallees.push_back(c);
+            }
+          } else if (auto *directCallee = dyn_cast<Function>(
+                         call->getCalledOperand()
+                             ->stripPointerCastsAndAliases())) {
+            resolvedCallees.push_back(directCallee);
+          }
+
           bool hasModeledCallee = false;
-          bool hasUnmodeledCallee = callees.empty();
+          bool hasUnmodeledCallee = resolvedCallees.empty();
           std::size_t calleeNumber = 0;
 
-          for (Function *callee : callees) {
-            if (callee == nullptr || callee->isDeclaration() ||
-                modelFunctionEntry.count(callee) == 0) {
+          for (Function *callee : resolvedCallees) {
+            if (callee == nullptr || callee->isDeclaration()) {
               hasUnmodeledCallee = true;
               continue;
             }
+            auto entryIt = modelFunctionEntry.find(callee);
+            if (entryIt == modelFunctionEntry.end()) {
+              hasUnmodeledCallee = true;
+              continue;
+            }
+            const StackSymbolId calleeEntry = entryIt->second;
+            const StackSymbolId calleeExit = modelFunctionExit.lookup(callee);
             hasModeledCallee = true;
-            std::map<Value *, DataFlowFacts> actualToFormal;
-            std::map<Value *, DataFlowFacts> formalToActual;
+
+            forwardArgEdges.clear();
+            reverseArgEdges.clear();
             unsigned argumentIndex = 0;
+            const unsigned numActuals = call->arg_size();
             for (Argument &formal : callee->args()) {
-              if (argumentIndex < call->arg_size()) {
-                Value *actual = call->getArgOperand(argumentIndex);
-                actualToFormal[actual].addFact(&formal);
-                formalToActual[&formal].addFact(actual);
+              if (argumentIndex >= numActuals) {
+                break;
+              }
+              Value *actual = call->getArgOperand(argumentIndex);
+              if (isForward) {
+                forwardArgEdges.emplace_back(actual, &formal);
+              } else {
+                reverseArgEdges.emplace_back(&formal, actual);
               }
               ++argumentIndex;
             }
 
-            std::map<Value *, DataFlowFacts> returnToCall;
-            std::map<Value *, DataFlowFacts> callToReturn;
+            forwardRetEdges.clear();
+            reverseRetEdges.clear();
             if (!call->getType()->isVoidTy()) {
-              for (BasicBlock &calleeBlock : *callee) {
-                auto *returnInstruction =
-                    dyn_cast<ReturnInst>(calleeBlock.getTerminator());
-                if (returnInstruction == nullptr ||
-                    returnInstruction->getReturnValue() == nullptr) {
-                  continue;
+              auto retIt = calleeReturns.find(callee);
+              if (retIt != calleeReturns.end()) {
+                for (Value *returnValue : retIt->second) {
+                  if (isForward) {
+                    forwardRetEdges.emplace_back(returnValue, call);
+                  } else {
+                    reverseRetEdges.emplace_back(call, returnValue);
+                  }
                 }
-                Value *returnValue = returnInstruction->getReturnValue();
-                returnToCall[returnValue].addFact(call);
-                callToReturn[call].addFact(returnValue);
               }
             }
 
-            StackSymbolId pathContinuation = model->addStackSymbol(
-                model->stackSymbolName(after) + "_callee" +
-                std::to_string(calleeNumber++));
+            tagBuf.assign(model->stackSymbolName(after));
+            tagBuf += "_callee";
+            tagBuf += std::to_string(calleeNumber++);
+            StackSymbolId pathContinuation = model->addStackSymbol(tagBuf);
             if (isForward) {
+              originBuf.assign(origin);
+              originBuf += " (call)";
               model->addPushRule(
-                  control, transferAfter, control,
-                  modelFunctionEntry.at(callee), pathContinuation,
-                  GenKillValue::normalized(DataFlowFacts::EmptySet(),
-                                           DataFlowFacts::EmptySet(),
-                                           actualToFormal),
-                  origin + " (call)");
-              popBoundary(modelFunctionExit.at(callee),
-                          origin + " (callee return)");
+                  control, transferAfter, control, calleeEntry,
+                  pathContinuation,
+                  GenKillValue::normalizedFlowEdges(
+                      DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(),
+                      forwardArgEdges.data(), forwardArgEdges.size()),
+                  originBuf);
+              originBuf.assign(origin);
+              originBuf += " (callee return)";
+              popBoundary(calleeExit, originBuf);
+              originBuf.assign(origin);
+              originBuf += " (return value)";
               model->addReplaceRule(
                   control, pathContinuation, control, after,
-                  GenKillValue::normalized(DataFlowFacts::EmptySet(),
-                                           DataFlowFacts::EmptySet(),
-                                           returnToCall),
-                  origin + " (return value)");
+                  GenKillValue::normalizedFlowEdges(
+                      DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(),
+                      forwardRetEdges.data(), forwardRetEdges.size()),
+                  originBuf);
             } else {
-              model->addPushRule(control, after, control,
-                                 modelFunctionExit.at(callee), pathContinuation,
-                                 GenKillValue::normalized(
-                                     DataFlowFacts::EmptySet(),
-                                     DataFlowFacts::EmptySet(), callToReturn),
-                                 origin + " (reverse call)");
-              popBoundary(modelFunctionEntry.at(callee),
-                          origin + " (reverse callee return)");
+              originBuf.assign(origin);
+              originBuf += " (reverse call)";
+              model->addPushRule(
+                  control, after, control, calleeExit, pathContinuation,
+                  GenKillValue::normalizedFlowEdges(
+                      DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(),
+                      reverseRetEdges.data(), reverseRetEdges.size()),
+                  originBuf);
+              originBuf.assign(origin);
+              originBuf += " (reverse callee return)";
+              popBoundary(calleeEntry, originBuf);
+              originBuf.assign(origin);
+              originBuf += " (reverse arguments)";
               model->addReplaceRule(
                   control, pathContinuation, control, transferAfter,
-                  GenKillValue::normalized(DataFlowFacts::EmptySet(),
-                                           DataFlowFacts::EmptySet(),
-                                           formalToActual),
-                  origin + " (reverse arguments)");
+                  GenKillValue::normalizedFlowEdges(
+                      DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(),
+                      reverseArgEdges.data(), reverseArgEdges.size()),
+                  originBuf);
             }
           }
 
           if (hasUnmodeledCallee) {
-            StackSymbolId unknown = model->addStackSymbol(
-                model->stackSymbolName(after) + "_unknown");
+            tagBuf.assign(model->stackSymbolName(after));
+            tagBuf += "_unknown";
+            StackSymbolId unknown = model->addStackSymbol(tagBuf);
             ::ref_ptr<GenKillTransformer> summary(
                 buildUnknownCallSummary(call, m, isForward));
             if (isForward) {
+              originBuf.assign(origin);
+              originBuf += " (external)";
               model->addReplaceRule(control, transferAfter, control, unknown,
-                                    summary->getValue(),
-                                    origin + " (external)");
+                                    summary->getValue(), originBuf);
+              originBuf.assign(origin);
+              originBuf += " (external return)";
               model->addReplaceRule(control, unknown, control, after,
-                                    GenKillValue::one(),
-                                    origin + " (external return)");
+                                    GenKillValue::one(), originBuf);
             } else {
+              originBuf.assign(origin);
+              originBuf += " (reverse external)";
               model->addReplaceRule(control, after, control, unknown,
-                                    summary->getValue(),
-                                    origin + " (reverse external)");
+                                    summary->getValue(), originBuf);
+              originBuf.assign(origin);
+              originBuf += " (reverse external return)";
               model->addReplaceRule(control, unknown, control, transferAfter,
-                                    GenKillValue::one(),
-                                    origin + " (reverse external return)");
+                                    GenKillValue::one(), originBuf);
             }
           }
 
           if (isForward && (hasModeledCallee || hasUnmodeledCallee) &&
               instruction.isTerminator()) {
+            originBuf.assign(origin);
+            originBuf += " (invoke return site)";
             for (Instruction *returnSite :
-                 interCfg.getReturnSitesOfCallAt(call)) {
-              if (returnSite != nullptr &&
-                  modelBasicBlock.count(returnSite->getParent()) != 0) {
-                model->addReplaceRule(
-                    control, after, control,
-                    modelBasicBlock.at(returnSite->getParent()),
-                    GenKillValue::one(), origin + " (invoke return site)");
+                 lotus::llvm_utils::getNormalCallContinuations(call)) {
+              if (returnSite != nullptr) {
+                auto bbIt = modelBasicBlock.find(returnSite->getParent());
+                if (bbIt != modelBasicBlock.end()) {
+                  model->addReplaceRule(control, after, control, bbIt->second,
+                                        GenKillValue::one(), originBuf);
+                }
               }
             }
           }
@@ -982,11 +1106,10 @@ std::unique_ptr<backend::Model> InterProceduralDataFlowEngine::buildModel(
         if (isa<ReturnInst>(&instruction)) {
           if (isForward) {
             model->addReplaceRule(control, transferAfter, control, functionExit,
-                                  GenKillValue::one(), "function return");
+                                  GenKillValue::one(), fnRetOrigin);
           } else {
             model->addReplaceRule(control, functionExit, control, transferAfter,
-                                  GenKillValue::one(),
-                                  "function return (reverse)");
+                                  GenKillValue::one(), fnRetRevOrigin);
           }
         }
       }
@@ -995,13 +1118,12 @@ std::unique_ptr<backend::Model> InterProceduralDataFlowEngine::buildModel(
         Instruction *terminator = block.getTerminator();
         if (terminator != nullptr && !isa<ReturnInst>(terminator) &&
             !isa<CallBase>(terminator)) {
-          for (Instruction *successor : intraCfg.getSuccsOf(
-                   terminator,
-                   ::dataflow::controlflow::FlowDirection::Forward)) {
-            if (successor != nullptr) {
-              model->addReplaceRule(control, afterSymbol(terminator), control,
-                                    modelBasicBlock.at(successor->getParent()),
-                                    GenKillValue::one(), "CFG edge");
+          const StackSymbolId afterTerm = afterSymbol(terminator);
+          for (BasicBlock *succ : llvm::successors(&block)) {
+            if (succ != nullptr && !succ->empty()) {
+              model->addReplaceRule(control, afterTerm, control,
+                                    modelBasicBlock.lookup(succ),
+                                    GenKillValue::one(), cfgEdgeOrigin);
             }
           }
         }
@@ -1219,14 +1341,16 @@ void InterProceduralDataFlowEngine::extractResults(
     }
 
     // Query the regular language consisting of the single stack symbol `sym`.
-    CA<GenKillTransformer> lang(resultCA.semiring());
-    wpds_key_t qf =
-        new_str2key(("query_final_" + std::to_string((uintptr_t)sym)).c_str());
-    lang.add_initial_state(queryInit);
-    lang.add_final_state(qf);
-    lang.add(queryInit, sym, qf, GenKillTransformer::one());
-
-    auto pathSummary = resultCA.reglang_query(lang);
+    ::ref_ptr<GenKillTransformer> pathSummary(GenKillTransformer::zero());
+    const auto &finals = resultCA.final_states();
+    auto tpair = resultCA.match(queryInit, sym);
+    for (auto tIt = tpair.first; tIt != tpair.second; ++tIt) {
+      const auto &trans = *tIt;
+      if (finals.find(trans->to_state()) != finals.end()) {
+        pathSummary = ::ref_ptr<GenKillTransformer>(
+            pathSummary->combine(trans->semiring_element().get_ptr()));
+      }
+    }
     KeyQueryResult res;
     // Treat zero (no path / empty intersection) explicitly so we don't rely on
     // zero()->apply semantics.
@@ -1251,29 +1375,40 @@ void InterProceduralDataFlowEngine::extractResults(
   // Compute IN/OUT directly from the saturated automaton.
   for (auto &kv : instToKey) {
     Instruction *inst = kv.first;
+    Function *fn = inst->getFunction();
     wpds_key_t afterKey = getProgramPointKeyAfterInstruction(inst);
 
     // OUT at instruction = value at the "after-inst" program-point symbol.
-    result->OUT(inst) = querySymbol(afterKey, /*wantGenKill=*/true).facts;
-    filterFactsToInstructionScope(inst, result->OUT(inst));
+    const auto &outRes = querySymbol(afterKey, /*wantGenKill=*/true);
+    if (!outRes.facts.empty()) {
+      result->OUT(inst) = outRes.facts;
+      filterFactsToInstructionScope(inst, result->OUT(inst));
+    }
 
     // IN at instruction = value at the program-point symbol that precedes the
     // instruction.
     auto pkIt = instPrevKey.find(inst);
     if (pkIt != instPrevKey.end()) {
-      result->IN(inst) = querySymbol(pkIt->second, /*wantGenKill=*/false).facts;
-      filterFactsToInstructionScope(inst, result->IN(inst));
+      const auto &inRes = querySymbol(pkIt->second, /*wantGenKill=*/false);
+      if (!inRes.facts.empty()) {
+        result->IN(inst) = inRes.facts;
+        filterFactsToInstructionScope(inst, result->IN(inst));
+      }
     }
 
     auto genIt = localGenByInst.find(inst);
     if (genIt != localGenByInst.end()) {
-      result->GEN(inst) = genIt->second;
-      filterFactsToInstructionScope(inst, result->GEN(inst));
+      std::set<Value *> filtered = extractFilteredFacts(genIt->second, fn);
+      if (!filtered.empty()) {
+        result->GEN(inst) = std::move(filtered);
+      }
     }
     auto killIt = localKillByInst.find(inst);
     if (killIt != localKillByInst.end()) {
-      result->KILL(inst) = killIt->second;
-      filterFactsToInstructionScope(inst, result->KILL(inst));
+      std::set<Value *> filtered = extractFilteredFacts(killIt->second, fn);
+      if (!filtered.empty()) {
+        result->KILL(inst) = std::move(filtered);
+      }
     }
   }
 }
@@ -1281,41 +1416,64 @@ void InterProceduralDataFlowEngine::extractResults(
 void InterProceduralDataFlowEngine::extractModelResults(
     const backend::QueryResult &backendResult,
     std::unique_ptr<mono::DataFlowResult> &result) {
+  std::size_t maxSym = 0;
+  for (const auto &entry : backendResult.observations) {
+    if (entry.first > maxSym) {
+      maxSym = entry.first;
+    }
+  }
+  std::vector<const backend::Observation *> obsBySymbol(maxSym + 1, nullptr);
+  for (const auto &entry : backendResult.observations) {
+    obsBySymbol[entry.first] = &entry.second;
+  }
   auto observation = [&](std::uint32_t symbol) -> const backend::Observation * {
-    auto it = backendResult.observations.find(symbol);
-    return it == backendResult.observations.end() ? nullptr : &it->second;
+    return symbol < obsBySymbol.size() ? obsBySymbol[symbol] : nullptr;
   };
 
   for (const auto &entry : modelInstAfter) {
     Instruction *instruction = entry.first;
+    Function *fn = instruction->getFunction();
     const backend::Observation *after = observation(entry.second);
     if (after != nullptr && after->reachable) {
-      result->OUT(instruction) =
-          after->summary.apply(DataFlowFacts::EmptySet()).getFacts();
       afterSummaries[instruction] = after->summary;
+      DataFlowFacts outFacts = after->summary.apply(DataFlowFacts::EmptySet());
+      if (!outFacts.isEmpty()) {
+        std::set<Value *> filtered = extractFilteredFacts(outFacts, fn);
+        if (!filtered.empty()) {
+          result->OUT(instruction) = std::move(filtered);
+        }
+      }
     }
-    filterFactsToInstructionScope(instruction, result->OUT(instruction));
 
     auto beforeSymbol = modelInstBefore.find(instruction);
     if (beforeSymbol != modelInstBefore.end()) {
       const backend::Observation *before = observation(beforeSymbol->second);
       if (before != nullptr && before->reachable) {
-        result->IN(instruction) =
-            before->summary.apply(DataFlowFacts::EmptySet()).getFacts();
         beforeSummaries[instruction] = before->summary;
+        DataFlowFacts inFacts =
+            before->summary.apply(DataFlowFacts::EmptySet());
+        if (!inFacts.isEmpty()) {
+          std::set<Value *> filtered = extractFilteredFacts(inFacts, fn);
+          if (!filtered.empty()) {
+            result->IN(instruction) = std::move(filtered);
+          }
+        }
       }
-      filterFactsToInstructionScope(instruction, result->IN(instruction));
     }
 
     auto gen = localGenByInst.find(instruction);
     if (gen != localGenByInst.end()) {
-      result->GEN(instruction) = gen->second;
-      filterFactsToInstructionScope(instruction, result->GEN(instruction));
+      std::set<Value *> filtered = extractFilteredFacts(gen->second, fn);
+      if (!filtered.empty()) {
+        result->GEN(instruction) = std::move(filtered);
+      }
     }
     auto kill = localKillByInst.find(instruction);
     if (kill != localKillByInst.end()) {
-      result->KILL(instruction) = kill->second;
-      filterFactsToInstructionScope(instruction, result->KILL(instruction));
+      std::set<Value *> filtered = extractFilteredFacts(kill->second, fn);
+      if (!filtered.empty()) {
+        result->KILL(instruction) = std::move(filtered);
+      }
     }
   }
 }
@@ -1337,13 +1495,17 @@ InterProceduralDataFlowEngine::querySummaryAtSymbol(
     queryInit = controlState;
   }
 
-  CA<GenKillTransformer> lang(lastResultCA->semiring());
-  wpds_key_t qf =
-      new_str2key(("query_final_" + std::to_string((uintptr_t)symbol)).c_str());
-  lang.add_initial_state(queryInit);
-  lang.add_final_state(qf);
-  lang.add(queryInit, symbol, qf, GenKillTransformer::one());
-  return lastResultCA->reglang_query(lang);
+  ::ref_ptr<GenKillTransformer> summary(GenKillTransformer::zero());
+  const auto &finals = lastResultCA->final_states();
+  auto tpair = lastResultCA->match(queryInit, symbol);
+  for (auto tIt = tpair.first; tIt != tpair.second; ++tIt) {
+    const auto &trans = *tIt;
+    if (finals.find(trans->to_state()) != finals.end()) {
+      summary = ::ref_ptr<GenKillTransformer>(
+          summary->combine(trans->semiring_element().get_ptr()));
+    }
+  }
+  return summary;
 }
 
 std::set<Value *> InterProceduralDataFlowEngine::queryFactsAtSymbol(
