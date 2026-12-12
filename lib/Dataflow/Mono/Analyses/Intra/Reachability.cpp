@@ -1,101 +1,110 @@
 #include "Dataflow/Mono/Analyses/Intra/Reachability.h"
 
-#include "Dataflow/Mono/Domains/ReachabilityDomain.h"
+#include "llvm/ADT/DenseMap.h"
+
+#include "../InternalHelpers.h"
 #include "Dataflow/Mono/LLVM/Problem.h"
 #include "Dataflow/Mono/Solver/IntraSolver.h"
+
+#include <vector>
 
 using namespace llvm;
 
 namespace mono {
 
-/**
- * Reachable Analysis - A client of the monotone dataflow framework
- *
- * This is a backward dataflow analysis that computes which instructions are
- * reachable (can be executed) forward from each program point.
- *
- * Semantics of IN[i] and OUT[i]:
- *   - OUT[i] = Set of instructions reachable AFTER executing instruction i
- *   - IN[i]  = Set of instructions reachable FROM (starting at) instruction i
- *
- * Dataflow equations:
- *   - GEN[i]  = {i} if filter(i) is true, otherwise empty
- *   - KILL[i] = {} (empty set, nothing is killed)
- *   - OUT[i]  = Union of IN[succ] for all successors succ of i
- *   - IN[i]   = GEN[i] ∪ OUT[i]
- *
- * The analysis runs backward through the CFG: information flows from successors
- * to predecessors, accumulating forward reachability information.
- *
- * Author: rainoftime
- */
-std::unique_ptr<DataFlowResult>
-runIntraMonoReachability(Function *f,
-                     const std::function<bool(Instruction *i)> &filter,
-                     const DebugConfig &DebugCfg) {
+namespace {
 
+class FastReachableProblem final
+    : public IntraMonoProblem<detail::IndexedBitSetAnalysisTypes> {
+public:
+  FastReachableProblem(Function *F, std::vector<Value *> SortedUniverse,
+                       llvm::DenseMap<Instruction *, uint32_t> GenIndex)
+      : IntraMonoProblem<detail::IndexedBitSetAnalysisTypes>(
+            {F}, nullptr,
+            detail::IndexedBitSetDomain(
+                static_cast<unsigned>(SortedUniverse.size()), false)),
+        Universe(std::move(SortedUniverse)), GenIndex(std::move(GenIndex)) {}
+
+  ::dataflow::controlflow::FlowDirection direction() const override {
+    return ::dataflow::controlflow::FlowDirection::Backward;
+  }
+
+  mono_container_t normalFlow(Instruction *Inst,
+                              const mono_container_t &In) override {
+    mono_container_t Out = In;
+    auto It = GenIndex.find(Inst);
+    if (It != GenIndex.end()) {
+      Out.set(It->second);
+    }
+    return Out;
+  }
+
+  std::unordered_map<Instruction *, mono_container_t> initialSeeds() override {
+    std::unordered_map<Instruction *, mono_container_t> Seeds;
+    auto *F = getEntryPoints().empty() ? nullptr : getEntryPoints().front();
+    if (F == nullptr) {
+      return Seeds;
+    }
+    const auto Bottom = bottom();
+    for (auto &BB : *F) {
+      if (auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator())) {
+        Seeds[Ret] = Bottom;
+      }
+    }
+    return Seeds;
+  }
+
+  const std::vector<Value *> &getUniverse() const { return Universe; }
+  const llvm::DenseMap<Instruction *, uint32_t> &getGenIndex() const {
+    return GenIndex;
+  }
+
+private:
+  std::vector<Value *> Universe;
+  llvm::DenseMap<Instruction *, uint32_t> GenIndex;
+};
+
+template <typename FilterFn>
+std::unique_ptr<DataFlowResult>
+runReachabilityImpl(Function *f, const FilterFn &Filter,
+                    const DebugConfig &DebugCfg) {
   if (f == nullptr || f->isDeclaration()) {
     return nullptr;
   }
 
-  class ReachableProblem : public IntraMonoProblem<ReachabilityAnalysisTypes> {
-  public:
-    ReachableProblem(Function *F, std::function<bool(Instruction *)> Filter)
-        : IntraMonoProblem<ReachabilityAnalysisTypes>({F}), Filter(std::move(Filter)) {}
-
-    ::dataflow::controlflow::FlowDirection direction() const override {
-      return ::dataflow::controlflow::FlowDirection::Backward;
-    }
-
-    mono_container_t normalFlow(Instruction *Inst,
-                                const mono_container_t &In) override {
-      mono_container_t Out = In;
-      if (Filter(Inst)) {
-        Out.insert(Inst);
+  std::vector<Value *> Universe;
+  Universe.reserve(detail::estimateInstructionCount(*f));
+  for (auto &BB : *f) {
+    for (auto &Inst : BB) {
+      if (Filter(&Inst)) {
+        Universe.push_back(&Inst);
       }
-      return Out;
     }
+  }
+  detail::sortAndUniqueValues(Universe);
 
-    // For a backward analysis, seeds must be placed at exit points so that
-    // the solver has starting facts to propagate backward.  Without seeds,
-    // bottom() = empty set is used for all nodes and normalFlow never fires
-    // because no predecessor OUT is ever non-empty — the analysis produces
-    // no results.
-    //
-    // We seed every ReturnInst with the empty set.  normalFlow will add the
-    // return instruction itself (if it passes the filter) and propagate
-    // backward from there.
-    std::unordered_map<Instruction *, mono_container_t>
-    initialSeeds() override {
-      std::unordered_map<Instruction *, mono_container_t> Seeds;
-      auto *F = getEntryPoints().empty() ? nullptr : getEntryPoints().front();
-      if (F == nullptr) {
-        return Seeds;
-      }
-      for (auto &BB : *F) {
-        if (auto *Ret = dyn_cast<ReturnInst>(BB.getTerminator())) {
-          Seeds[Ret] = mono_container_t{};
-        }
-      }
-      return Seeds;
-    }
+  llvm::DenseMap<Instruction *, uint32_t> GenIndex;
+  GenIndex.reserve(Universe.size());
+  for (uint32_t I = 0; I < static_cast<uint32_t>(Universe.size()); ++I) {
+    GenIndex.try_emplace(static_cast<Instruction *>(Universe[I]), I);
+  }
 
-  private:
-    std::function<bool(Instruction *)> Filter;
-  };
-
-  ReachableProblem Problem(f, filter);
-  IntraMonoSolver<ReachabilityAnalysisTypes> Solver(Problem);
+  FastReachableProblem Problem(f, std::move(Universe), std::move(GenIndex));
+  IntraMonoSolver<detail::IndexedBitSetAnalysisTypes> Solver(Problem);
   Solver.setDebugConfig(DebugCfg);
   Solver.solve();
 
+  const auto &SortedUniverse = Problem.getUniverse();
+  const auto &GenMap = Problem.getGenIndex();
   auto Result = std::make_unique<DataFlowResult>();
   for (auto &BB : *f) {
     for (auto &Inst : BB) {
       auto *I = &Inst;
-      Result->OUT(I) = Solver.getInResultsAt(I).getSet();
-      Result->IN(I) = Solver.getOutResultsAt(I).getSet();
-      if (filter(I)) {
+      detail::bitVectorToValueSet(Solver.getInResultsAt(I), SortedUniverse,
+                                  Result->OUT(I));
+      detail::bitVectorToValueSet(Solver.getOutResultsAt(I), SortedUniverse,
+                                  Result->IN(I));
+      if (GenMap.count(I) != 0) {
         Result->GEN(I).insert(I);
       }
     }
@@ -104,18 +113,18 @@ runIntraMonoReachability(Function *f,
   return Result;
 }
 
-std::unique_ptr<DataFlowResult> runIntraMonoReachability(Function *f,
-                                                     const DebugConfig &DebugCfg) {
+} // namespace
 
-  /*
-   * Create the function that doesn't filter out instructions.
-   */
-  auto noFilter = [](Instruction *) -> bool { return true; };
+std::unique_ptr<DataFlowResult>
+runIntraMonoReachability(Function *f,
+                         const std::function<bool(Instruction *i)> &filter,
+                         const DebugConfig &DebugCfg) {
+  return runReachabilityImpl(f, filter, DebugCfg);
+}
 
-  /*
-   * Run the analysis
-   */
-  return runIntraMonoReachability(f, noFilter, DebugCfg);
+std::unique_ptr<DataFlowResult>
+runIntraMonoReachability(Function *f, const DebugConfig &DebugCfg) {
+  return runReachabilityImpl(f, [](Instruction *) { return true; }, DebugCfg);
 }
 
 } // namespace mono

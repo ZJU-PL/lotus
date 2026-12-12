@@ -44,24 +44,33 @@ public:
       return Rhs;
     if (isMergeIdentity(Rhs))
       return Lhs;
+    if (&Lhs == &Rhs)
+      return Lhs;
 
-    value_type Out;
-    for (const auto &Entry : Lhs) {
+    value_type Out = Lhs;
+    Out.reserve(Lhs.size() + Rhs.size());
+    for (auto &Entry : Out) {
       if (Entry.first == nullptr)
         continue;
-      Out[Entry.first] =
-          joinValues(Entry.second, lookupOrTop(Rhs, Entry.first));
+      auto RIt = Rhs.find(Entry.first);
+      if (RIt == Rhs.end()) {
+        Entry.second = joinValues(Entry.second, makeTopValue());
+      } else {
+        Entry.second = joinValues(Entry.second, RIt->second);
+      }
     }
     for (const auto &Entry : Rhs) {
       if (Entry.first == nullptr)
         continue;
       if (Lhs.find(Entry.first) == Lhs.end())
-        Out[Entry.first] = joinValues(makeTopValue(), Entry.second);
+        Out.emplace(Entry.first, joinValues(makeTopValue(), Entry.second));
     }
     return Out;
   }
 
   bool equal(const value_type &Lhs, const value_type &Rhs) const {
+    if (&Lhs == &Rhs)
+      return true;
     if (isMergeIdentity(Lhs) || isMergeIdentity(Rhs))
       return isMergeIdentity(Lhs) && isMergeIdentity(Rhs);
     for (const auto &Entry : Lhs) {

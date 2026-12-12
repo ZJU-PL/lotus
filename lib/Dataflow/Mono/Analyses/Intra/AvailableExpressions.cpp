@@ -9,13 +9,17 @@
  */
 #include "Dataflow/Mono/Analyses/Intra/AvailableExpressions.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Instructions.h"
 
+#include "../InternalHelpers.h"
 #include "Dataflow/Mono/Domains/AvailableExpressionsDomain.h"
 #include "Dataflow/Mono/LLVM/Problem.h"
 #include "Dataflow/Mono/Solver/IntraSolver.h"
 
-#include <unordered_set>
+#include <map>
+#include <vector>
 
 using namespace llvm;
 
@@ -23,194 +27,161 @@ namespace mono {
 
 namespace {
 
-/**
- * @brief Extract expressions computed by an instruction
- *
- * Currently handles binary operators, casts, and comparisons.
- */
-static std::vector<AvailableExpression> getComputedExpressions(Instruction *Inst) {
-  std::vector<AvailableExpression> Exprs;
-
+static void collectComputedExpressions(Instruction *Inst,
+                                       SmallVectorImpl<AvailableExpression> &Out) {
+  Out.clear();
   if (auto *BinOp = dyn_cast<BinaryOperator>(Inst)) {
     SmallVector<Value *, 2> Ops{BinOp->getOperand(0), BinOp->getOperand(1)};
-    Exprs.emplace_back(BinOp->getOpcode(), Ops);
+    Out.emplace_back(BinOp->getOpcode(), Ops);
   } else if (auto *Cast = dyn_cast<CastInst>(Inst)) {
     SmallVector<Value *, 1> Ops{Cast->getOperand(0)};
-    Exprs.emplace_back(Cast->getOpcode(), Ops);
+    Out.emplace_back(Cast->getOpcode(), Ops);
   } else if (auto *Cmp = dyn_cast<CmpInst>(Inst)) {
     SmallVector<Value *, 2> Ops{Cmp->getOperand(0), Cmp->getOperand(1)};
-    Exprs.emplace_back(Cmp->getOpcode(), Ops);
+    Out.emplace_back(Cmp->getOpcode(), Ops);
   }
-  // Could extend to handle GEPs, calls to pure functions, etc.
-
-  return Exprs;
 }
 
-/**
- * @brief Find expressions that are killed (invalidated) by an instruction
- *
- * An expression is killed if the instruction redefines one of its operands.
- * In SSA form, this is straightforward: we kill all expressions that use
- * the value being defined.
- */
-static std::set<AvailableExpression>
-getKilledExpressions(Instruction *Inst, const std::set<AvailableExpression> &AllExprs) {
-  std::set<AvailableExpression> Killed;
+struct AvailInstEffects {
+  SmallVector<uint32_t, 1> GenExprs;
+  SmallVector<uint32_t, 4> KillExprs;
+};
 
-  // In SSA form, we kill expressions that use the value being redefined
-  if (!Inst->getType()->isVoidTy()) {
-    for (const auto &Expr : AllExprs) {
-      if (Expr.usesValue(Inst)) {
-        Killed.insert(Expr);
-      }
-    }
-  }
-
-  return Killed;
-}
-
-// ============================================================================
-// Available Expressions Problem (Forward, must-analysis)
-// ============================================================================
-
-class AvailableExprProblem : public IntraMonoProblem<AvailableExpressionsAnalysisTypes> {
+class FastAvailableExprProblem final
+    : public IntraMonoProblem<detail::IndexedBitSetAnalysisTypes> {
 public:
-  explicit AvailableExprProblem(Function *F)
-      : IntraMonoProblem<AvailableExpressionsAnalysisTypes>({F}) {
-    // Collect all expressions in the function for use as bottom().
-    for (auto &BB : *F) {
-      for (auto &Inst : BB) {
-        auto Exprs = getComputedExpressions(&Inst);
-        AllExpressions.insert(Exprs.begin(), Exprs.end());
-      }
-    }
-    getAbstractDomain().setUniverse(AllExpressions);
-  }
+  FastAvailableExprProblem(Function *F, unsigned NumExprs,
+                           llvm::DenseMap<Instruction *, AvailInstEffects> Effects)
+      : IntraMonoProblem<detail::IndexedBitSetAnalysisTypes>(
+            {F}, nullptr,
+            detail::IndexedBitSetDomain(NumExprs, /*FillBottom=*/true)),
+        NumExprs(NumExprs), Effects(std::move(Effects)) {}
 
-  // Available Expressions is a FORWARD analysis: facts flow from entry to exit.
   ::dataflow::controlflow::FlowDirection direction() const override {
     return ::dataflow::controlflow::FlowDirection::Forward;
   }
 
-  // Transfer function: OUT[n] = GEN[n] ∪ (IN[n] − KILL[n])
-  std::set<AvailableExpression> normalFlow(Instruction *Inst,
-                                  const std::set<AvailableExpression> &In) override {
-    std::set<AvailableExpression> Out = In;
-
-    // KILL: remove expressions that use the value defined by this instruction.
-    // In SSA form every value is defined exactly once, so KILL is non-empty
-    // only for instructions that produce a value used in some expression.
-    auto Killed = getKilledExpressions(Inst, Out);
-    for (const auto &Expr : Killed) {
-      Out.erase(Expr);
+  mono_container_t normalFlow(Instruction *Inst,
+                              const mono_container_t &In) override {
+    mono_container_t Out = In;
+    auto It = Effects.find(Inst);
+    if (It == Effects.end()) {
+      return Out;
     }
-
-    // GEN: add expressions computed by this instruction (after killing).
-    auto Generated = getComputedExpressions(Inst);
-    Out.insert(Generated.begin(), Generated.end());
-
+    const auto &Eff = It->second;
+    for (uint32_t EIdx : Eff.KillExprs) {
+      Out.reset(EIdx);
+    }
+    for (uint32_t EIdx : Eff.GenExprs) {
+      Out.set(EIdx);
+    }
     return Out;
   }
 
-  std::unordered_map<Instruction *, std::set<AvailableExpression>>
-  initialSeeds() override {
-    std::unordered_map<Instruction *, std::set<AvailableExpression>> Seeds;
+  std::unordered_map<Instruction *, mono_container_t> initialSeeds() override {
+    std::unordered_map<Instruction *, mono_container_t> Seeds;
     auto *F = getEntryPoints().empty() ? nullptr : getEntryPoints().front();
     if (F == nullptr || F->empty()) {
       return Seeds;
     }
-
-    // For a forward analysis, seed the function entry instruction with the
-    // empty set: no expressions are available before the first instruction.
-    Seeds[&F->getEntryBlock().front()] = {};
+    Seeds[&F->getEntryBlock().front()] = llvm::BitVector(NumExprs, false);
     return Seeds;
   }
 
+  const llvm::DenseMap<Instruction *, AvailInstEffects> &getEffects() const {
+    return Effects;
+  }
+
 private:
-  std::set<AvailableExpression> AllExpressions;
+  unsigned NumExprs;
+  llvm::DenseMap<Instruction *, AvailInstEffects> Effects;
 };
 
-// Build a map from AvailableExpression → the Instruction* that computes it.
-// When multiple instructions compute the same expression (same opcode +
-// operands), we keep the first one encountered in program order.
-static std::map<AvailableExpression, Instruction *> buildExprToInstMap(Function *F) {
-  std::map<AvailableExpression, Instruction *> Map;
-  for (auto &BB : *F) {
-    for (auto &Inst : BB) {
-      for (const auto &Expr : getComputedExpressions(&Inst)) {
-        Map.emplace(Expr, &Inst); // emplace keeps the first insertion
-      }
-    }
-  }
-  return Map;
-}
-
 } // namespace
-
-// ============================================================================
-// Public API
-// ============================================================================
 
 std::unique_ptr<DataFlowResult> runIntraMonoAvailableExpressions(Function *F) {
   if (F == nullptr || F->isDeclaration()) {
     return nullptr;
   }
 
-  AvailableExprProblem Problem(F);
-  IntraMonoSolver<AvailableExpressionsAnalysisTypes> Solver(Problem);
+  std::map<AvailableExpression, uint32_t> ExprToId;
+  std::vector<Instruction *> ExprRepInst;
+  llvm::DenseMap<Value *, SmallVector<uint32_t, 4>> ValueToUsingExprs;
+  llvm::DenseMap<Instruction *, AvailInstEffects> Effects;
+  Effects.reserve(F->getInstructionCount());
+
+  SmallVector<AvailableExpression, 2> TempExprs;
+  for (auto &BB : *F) {
+    for (auto &Inst : BB) {
+      collectComputedExpressions(&Inst, TempExprs);
+      if (!TempExprs.empty()) {
+        auto &Eff = Effects[&Inst];
+        for (const auto &Expr : TempExprs) {
+          auto Res = ExprToId.emplace(
+              Expr, static_cast<uint32_t>(ExprRepInst.size()));
+          uint32_t Id = Res.first->second;
+          if (Res.second) {
+            ExprRepInst.push_back(&Inst);
+            for (Value *Op : Expr.Operands) {
+              auto &List = ValueToUsingExprs[Op];
+              if (List.empty() || List.back() != Id) {
+                List.push_back(Id);
+              }
+            }
+          }
+          Eff.GenExprs.push_back(Id);
+        }
+      }
+    }
+  }
+
+  for (auto &BB : *F) {
+    for (auto &Inst : BB) {
+      if (Inst.getType()->isVoidTy()) {
+        continue;
+      }
+      auto It = ValueToUsingExprs.find(&Inst);
+      if (It != ValueToUsingExprs.end()) {
+        Effects[&Inst].KillExprs = It->second;
+      }
+    }
+  }
+
+  FastAvailableExprProblem Problem(
+      F, static_cast<unsigned>(ExprRepInst.size()), std::move(Effects));
+  IntraMonoSolver<detail::IndexedBitSetAnalysisTypes> Solver(Problem);
   Solver.solve();
 
-  // build a correct result by mapping each AvailableExpression back to the
-  // Instruction* that computes it.  DataFlowResult stores std::set<Value*>;
-  // we represent each available expression by the instruction that defines it.
-  //
-  // This is a FORWARD analysis, so the solver's IN/OUT maps directly to the
-  // analysis IN/OUT without any swap:
-  //   Solver IN[i]  = IN[i]  = expressions available BEFORE i executes
-  //   Solver OUT[i] = OUT[i] = expressions available AFTER  i executes
-  //                          = normalFlow(i, IN[i])
-  //                          = GEN[i] ∪ (IN[i] − KILL[i])
-
-  const auto ExprToInst = buildExprToInstMap(F);
-
+  const auto &EffectsMap = Problem.getEffects();
   auto Result = std::make_unique<DataFlowResult>();
   for (auto &BB : *F) {
     for (auto &Inst : BB) {
       auto *I = &Inst;
+      const auto &SolverIn = Solver.getInResultsAt(I);
+      const auto &SolverOut = Solver.getOutResultsAt(I);
 
-      // Forward analysis: SolverIn = IN[I], SolverOut = OUT[I].
-      const auto &SolverIn = Solver.getInResultsAt(I);   // std::set<AvailableExpression>
-      const auto &SolverOut = Solver.getOutResultsAt(I); // std::set<AvailableExpression>
+      auto &InSet = Result->IN(I);
+      for (int Id = SolverIn.find_first(); Id >= 0;
+           Id = SolverIn.find_next(Id)) {
+        InSet.insert(ExprRepInst[static_cast<size_t>(Id)]);
+      }
 
-      // Populate Result->IN(I): expressions available before I.
-      for (const auto &Expr : SolverIn) {
-        auto It = ExprToInst.find(Expr);
-        if (It != ExprToInst.end()) {
-          Result->IN(I).insert(It->second);
+      auto &OutSet = Result->OUT(I);
+      for (int Id = SolverOut.find_first(); Id >= 0;
+           Id = SolverOut.find_next(Id)) {
+        OutSet.insert(ExprRepInst[static_cast<size_t>(Id)]);
+      }
+
+      auto EffIt = EffectsMap.find(I);
+      if (EffIt != EffectsMap.end()) {
+        const auto &Eff = EffIt->second;
+        if (!Eff.GenExprs.empty()) {
+          Result->GEN(I).insert(I);
         }
-      }
-
-      // Populate Result->OUT(I): expressions available after I.
-      for (const auto &Expr : SolverOut) {
-        auto It = ExprToInst.find(Expr);
-        if (It != ExprToInst.end()) {
-          Result->OUT(I).insert(It->second);
-        }
-      }
-
-      // GEN[I]: expressions computed by I.
-      for (const auto &Expr : getComputedExpressions(I)) {
-        (void)Expr;
-        Result->GEN(I).insert(I);
-      }
-
-      // KILL[I]: expressions whose operands are redefined by I.
-      // In SSA form this is always empty (each value defined exactly once),
-      // but we compute it correctly for completeness / non-SSA IR.
-      for (const auto &Expr : getKilledExpressions(I, SolverIn)) {
-        auto It = ExprToInst.find(Expr);
-        if (It != ExprToInst.end()) {
-          Result->KILL(I).insert(It->second);
+        for (uint32_t KId : Eff.KillExprs) {
+          if (SolverIn.test(KId)) {
+            Result->KILL(I).insert(ExprRepInst[KId]);
+          }
         }
       }
     }

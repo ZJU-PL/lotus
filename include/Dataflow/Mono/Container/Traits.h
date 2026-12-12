@@ -99,20 +99,69 @@ public:
   void clear() { Data.clear(); }
 
   void unionWith(const SetContainer &Other) {
-    Data.insert(Other.Data.begin(), Other.Data.end());
+    if (this == &Other || Other.Data.empty()) {
+      return;
+    }
+    if (Data.empty()) {
+      Data = Other.Data;
+      return;
+    }
+    if (Other.Data.size() * 4 < Data.size()) {
+      Data.insert(Other.Data.begin(), Other.Data.end());
+      return;
+    }
+    auto Hint = Data.begin();
+    for (const auto &Elem : Other.Data) {
+      while (Hint != Data.end() && *Hint < Elem) {
+        ++Hint;
+      }
+      if (Hint == Data.end() || Elem < *Hint) {
+        Hint = Data.emplace_hint(Hint, Elem);
+        ++Hint;
+      }
+    }
   }
 
   void intersectWith(const SetContainer &Other) {
+    if (this == &Other || Data.empty()) {
+      return;
+    }
+    if (Other.Data.empty()) {
+      Data.clear();
+      return;
+    }
     SetContainer Result;
     std::set_intersection(Data.begin(), Data.end(), Other.Data.begin(),
                           Other.Data.end(),
-                          std::inserter(Result.Data, Result.Data.begin()));
+                          std::inserter(Result.Data, Result.Data.end()));
     Data = std::move(Result.Data);
   }
 
   void differenceWith(const SetContainer &Other) {
-    for (const auto &Elem : Other.Data) {
-      Data.erase(Elem);
+    if (Data.empty() || Other.Data.empty()) {
+      return;
+    }
+    if (this == &Other) {
+      Data.clear();
+      return;
+    }
+    if (Other.Data.size() * 4 < Data.size()) {
+      for (const auto &Elem : Other.Data) {
+        Data.erase(Elem);
+      }
+      return;
+    }
+    auto It1 = Data.begin();
+    auto It2 = Other.Data.begin();
+    while (It1 != Data.end() && It2 != Other.Data.end()) {
+      if (*It1 < *It2) {
+        ++It1;
+      } else if (*It2 < *It1) {
+        ++It2;
+      } else {
+        It1 = Data.erase(It1);
+        ++It2;
+      }
     }
   }
 
@@ -169,8 +218,10 @@ template <typename T> class BitVectorContainer {
 public:
   using value_type = T;
   using container_type = BitVectorSet<T>;
+  using UniversePtr = typename container_type::UniversePtr;
 
   BitVectorContainer() = default;
+  explicit BitVectorContainer(UniversePtr Univ) : Data(std::move(Univ)) {}
 
   // Copy and move semantics (defaulted, but explicit for clarity)
   BitVectorContainer(const BitVectorContainer &) = default;
@@ -178,6 +229,13 @@ public:
   BitVectorContainer &operator=(const BitVectorContainer &) = default;
   BitVectorContainer &operator=(BitVectorContainer &&) = default;
   ~BitVectorContainer() = default;
+
+  /**
+   * @brief Builds an immutable shared universe descriptor.
+   */
+  static UniversePtr createUniverse(const std::vector<T> &Universe) {
+    return container_type::createUniverse(Universe);
+  }
 
   /**
    * @brief Set the universe for this container
@@ -188,6 +246,10 @@ public:
   void setUniverse(const std::vector<T> &Universe) {
     Data.setUniverse(Universe);
   }
+
+  void setUniverse(UniversePtr Univ) { Data.setUniverse(std::move(Univ)); }
+  const UniversePtr &getUniverse() const { return Data.getUniverse(); }
+  size_t universeSize() const { return Data.universeSize(); }
 
   // Iterator types must be declared before methods that use them
   using iterator = typename container_type::iterator;

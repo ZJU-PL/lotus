@@ -7,9 +7,13 @@
  */
 #include "Dataflow/Mono/Analyses/Intra/ReachingDefinitions.h"
 
-#include "Dataflow/Mono/Domains/ReachingDefinitionsDomain.h"
+#include "llvm/ADT/DenseMap.h"
+
+#include "../InternalHelpers.h"
 #include "Dataflow/Mono/LLVM/Problem.h"
 #include "Dataflow/Mono/Solver/IntraSolver.h"
+
+#include <vector>
 
 using namespace llvm;
 
@@ -17,15 +21,16 @@ namespace mono {
 
 namespace {
 
-// ============================================================================
-// Simple analysis implementation - uses SetContainer, can be switched to
-// BitVectorContainer
-// ============================================================================
-
-class ReachingDefsProblem : public IntraMonoProblem<ReachingDefinitionsAnalysisTypes> {
+class FastReachingDefsProblem final
+    : public IntraMonoProblem<detail::IndexedBitSetAnalysisTypes> {
 public:
-  explicit ReachingDefsProblem(Function *F)
-      : IntraMonoProblem<ReachingDefinitionsAnalysisTypes>({F}) {}
+  FastReachingDefsProblem(Function *F, std::vector<Value *> SortedUniverse,
+                          llvm::DenseMap<Instruction *, uint32_t> DefIndex)
+      : IntraMonoProblem<detail::IndexedBitSetAnalysisTypes>(
+            {F}, nullptr,
+            detail::IndexedBitSetDomain(
+                static_cast<unsigned>(SortedUniverse.size()), false)),
+        Universe(std::move(SortedUniverse)), DefIndex(std::move(DefIndex)) {}
 
   ::dataflow::controlflow::FlowDirection direction() const override {
     return ::dataflow::controlflow::FlowDirection::Forward;
@@ -34,13 +39,10 @@ public:
   mono_container_t normalFlow(Instruction *Inst,
                               const mono_container_t &In) override {
     mono_container_t Out = In;
-
-    // GEN: Add this instruction if it produces a value
-    if (!Inst->getType()->isVoidTy()) {
-      Out.insert(Inst);
+    auto It = DefIndex.find(Inst);
+    if (It != DefIndex.end()) {
+      Out.set(It->second);
     }
-
-    // KILL: In SSA form, definitions never kill each other
     return Out;
   }
 
@@ -50,12 +52,18 @@ public:
     if (F == nullptr || F->empty()) {
       return Seeds;
     }
-
-    // Seed the entry block's first instruction with empty set
-    Seeds[&*F->getEntryBlock().begin()] = {};
-
+    Seeds[&*F->getEntryBlock().begin()] = bottom();
     return Seeds;
   }
+
+  const std::vector<Value *> &getUniverse() const { return Universe; }
+  const llvm::DenseMap<Instruction *, uint32_t> &getDefIndex() const {
+    return DefIndex;
+  }
+
+private:
+  std::vector<Value *> Universe;
+  llvm::DenseMap<Instruction *, uint32_t> DefIndex;
 };
 
 } // namespace
@@ -69,38 +77,40 @@ std::unique_ptr<DataFlowResult> runIntraMonoReachingDefinitions(Function *F) {
     return nullptr;
   }
 
-  // Analysis writer just creates problem and solver - framework handles
-  // optimization
-  ReachingDefsProblem Problem(F);
-  IntraMonoSolver<ReachingDefinitionsAnalysisTypes> Solver(Problem);
+  std::vector<Value *> Universe;
+  Universe.reserve(F->getInstructionCount());
+  for (auto &BB : *F) {
+    for (auto &Inst : BB) {
+      if (!Inst.getType()->isVoidTy()) {
+        Universe.push_back(&Inst);
+      }
+    }
+  }
+  detail::sortAndUniqueValues(Universe);
+
+  llvm::DenseMap<Instruction *, uint32_t> DefIndex;
+  DefIndex.reserve(Universe.size());
+  for (uint32_t I = 0; I < static_cast<uint32_t>(Universe.size()); ++I) {
+    DefIndex.try_emplace(static_cast<Instruction *>(Universe[I]), I);
+  }
+
+  FastReachingDefsProblem Problem(F, std::move(Universe), std::move(DefIndex));
+  IntraMonoSolver<detail::IndexedBitSetAnalysisTypes> Solver(Problem);
   Solver.solve();
 
+  const auto &SortedUniverse = Problem.getUniverse();
+  const auto &DefMap = Problem.getDefIndex();
   auto Result = std::make_unique<DataFlowResult>();
   for (auto &BB : *F) {
     for (auto &Inst : BB) {
       auto *I = &Inst;
-      const auto &InSet = Solver.getInResultsAt(I);
-      const auto &OutSet = Solver.getOutResultsAt(I);
-
-      // Convert SetContainer<Instruction*> to std::set<Value*> (Instruction* ->
-      // Value*)
-      auto &InVal = Result->IN(I);
-      InVal.clear();
-      for (auto *Def : InSet.getSet()) {
-        InVal.insert(Def);
-      }
-      auto &OutVal = Result->OUT(I);
-      OutVal.clear();
-      for (auto *Def : OutSet.getSet()) {
-        OutVal.insert(Def);
-      }
-
-      // GEN[n] = {n} if n produces a value
-      if (!I->getType()->isVoidTy()) {
+      detail::bitVectorToValueSet(Solver.getInResultsAt(I), SortedUniverse,
+                                  Result->IN(I));
+      detail::bitVectorToValueSet(Solver.getOutResultsAt(I), SortedUniverse,
+                                  Result->OUT(I));
+      if (DefMap.count(I) != 0) {
         Result->GEN(I).insert(I);
       }
-
-      // KILL[n] = ∅ (SSA property)
     }
   }
 
@@ -109,8 +119,6 @@ std::unique_ptr<DataFlowResult> runIntraMonoReachingDefinitions(Function *F) {
 
 std::unique_ptr<DataFlowResult>
 runIntraMonoReachingDefinitionsBitVector(Function *F) {
-  // For now, same as regular version - framework can optimize internally
-  // In the future, this could use BitVectorContainer explicitly if needed
   return runIntraMonoReachingDefinitions(F);
 }
 

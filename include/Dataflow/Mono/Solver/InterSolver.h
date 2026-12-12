@@ -1,10 +1,14 @@
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/IR/CFG.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include "Dataflow/ControlFlow/InterCFG.h"
+#include "Dataflow/ControlFlow/IntraCFG.h"
 #include "Dataflow/Mono/LLVM/Problem.h"
 #include "Dataflow/Mono/Solver/CallStringSolver.h"
 #include "Utils/LLVM/CallUtils.h"
@@ -41,12 +45,9 @@ public:
     dataflow::CallStringInterProceduralDataFlowEngine<K, mono_container_t>
         Engine;
 
-    auto ComputeGEN = [this](llvm::Instruction *Inst, ResultTy *DF) {
-      computeGEN(Inst, DF);
-    };
-    auto ComputeKILL = [this](llvm::Instruction *Inst, ResultTy *DF) {
-      computeKILL(Inst, DF);
-    };
+    mono_container_t IncomingScratch;
+    auto ComputeGEN = [](llvm::Instruction *, ResultTy *) {};
+    auto ComputeKILL = [](llvm::Instruction *, ResultTy *) {};
     auto InitializeIN = [this](llvm::Instruction *Inst, mono_container_t &IN) {
       initializeIN(Inst, IN);
     };
@@ -54,15 +55,19 @@ public:
                                 mono_container_t &OUT) {
       initializeOUT(Inst, OUT);
     };
-    auto ComputeIN = [this](llvm::Instruction *Inst,
-                            llvm::Instruction *PredInst, const Context &PredCtx,
-                            const Context &CurrentCtx, mono_container_t &IN,
-                            ResultTy *DF) {
-      computeIN(Inst, PredInst, PredCtx, CurrentCtx, IN, DF);
+    auto MergePred = [this, &IncomingScratch](
+                         llvm::Instruction *Inst, llvm::Instruction *PredInst,
+                         const Context &PredCtx, const Context &CurrentCtx,
+                         const mono_container_t &PredOut, mono_container_t &IN,
+                         bool FirstPred, ResultTy *) {
+      mergePred(Inst, PredInst, PredCtx, CurrentCtx, PredOut, IN, FirstPred,
+                IncomingScratch);
     };
-    auto ComputeOUT = [this](llvm::Instruction *Inst, const Context &Ctx,
-                             mono_container_t &OUT,
-                             ResultTy *DF) { computeOUT(Inst, Ctx, OUT, DF); };
+    auto ComputeOUT = [this](llvm::Instruction *Inst, const Context &,
+                             const mono_container_t &CurIn,
+                             mono_container_t &OUT, ResultTy *) {
+      Problem.normalFlowInPlace(Inst, CurIn, OUT);
+    };
     auto Equal = [this](const mono_container_t &Lhs,
                         const mono_container_t &Rhs) {
       return Problem.equal(Lhs, Rhs);
@@ -77,22 +82,15 @@ public:
       SeedIns[ContextKey{Seed.first, EmptyCtx}] = Seed.second;
     }
 
+    const auto Dir = Problem.direction();
     if (RootKeys.empty()) {
       for (auto *Entry : Entries) {
         if (Entry == nullptr || Entry->isDeclaration() || Entry->empty()) {
           continue;
         }
-        if (Problem.direction() ==
-            ::dataflow::controlflow::FlowDirection::Backward) {
-          for (auto *Exit :
-               Entry->getBasicBlockList().back().getTerminator()
-                   ? std::vector<llvm::Instruction *>{Entry->getBasicBlockList()
-                                                          .back()
-                                                          .getTerminator()}
-                   : std::vector<llvm::Instruction *>{}) {
-            if (Exit != nullptr) {
-              RootKeys.push_back(ContextKey{Exit, EmptyCtx});
-            }
+        if (Dir == ::dataflow::controlflow::FlowDirection::Backward) {
+          if (auto *BackTerm = Entry->getBasicBlockList().back().getTerminator()) {
+            RootKeys.push_back(ContextKey{BackTerm, EmptyCtx});
           }
           for (auto &BB : *Entry) {
             if (auto *Ret =
@@ -112,30 +110,20 @@ public:
       M = RootKeys.front().Inst->getModule();
     }
 
-    // Select ICFG (provided by the problem or LLVM fallback).
+    CachedCallees.clear();
     OwnedICF.reset();
     ICF = nullptr;
     if (auto *Provided = Problem.getICFG()) {
       ICF = Provided;
     } else {
-      auto GetCallees = [this](llvm::Instruction *Inst) {
-        return Problem.getCalleesOfCallAt(Inst);
-      };
-      OwnedICF = std::make_unique<::dataflow::controlflow::LLVMInterCFG>(
-          M, GetCallees);
+      OwnedICF = std::make_unique<LazyProblemInterCFG>(M, Problem);
       ICF = OwnedICF.get();
     }
 
-    if (Problem.direction() ==
-        ::dataflow::controlflow::FlowDirection::Backward) {
-      Result = Engine.applyBackwardFromSeeds(
-          M, RootKeys, ICF, SeedIns, ComputeGEN, ComputeKILL, InitializeIN,
-          InitializeOUT, ComputeIN, ComputeOUT, Equal);
-    } else {
-      Result = Engine.applyForwardFromSeeds(
-          M, RootKeys, ICF, SeedIns, ComputeGEN, ComputeKILL, InitializeIN,
-          InitializeOUT, ComputeIN, ComputeOUT, Equal);
-    }
+    Result = Engine.applyFromSeedsImpl(
+        M, RootKeys, ICF, SeedIns, Dir, ComputeGEN, ComputeKILL, InitializeIN,
+        InitializeOUT, MergePred, ComputeOUT, Equal, /*RunGenKill=*/false,
+        /*PureComputeOut=*/true);
 
     if (Result) {
       Result->setMissingFactFallback(Problem.bottom());
@@ -143,6 +131,8 @@ public:
   }
 
   const ResultTy *getResults() const { return Result.get(); }
+
+  std::unique_ptr<ResultTy> takeResults() { return std::move(Result); }
 
   /// Returns the IN facts at \p Stmt merged across all call-string contexts.
   /// This is a convenience query; use the raw IN/OUT maps below when checking
@@ -153,23 +143,16 @@ public:
     if (!Result) {
       return Problem.bottom();
     }
-    mono_container_t merged;
-    bool first = true;
-    for (const auto &Cell : Result->getINMap()) {
-      if (Cell.first.Inst != Stmt) {
-        continue;
-      }
-      if (first) {
-        merged = Cell.second;
-        first = false;
-      } else {
-        merged = Problem.join(merged, Cell.second);
-      }
-    }
-    if (first) {
+    const auto &INMap = Result->getINMap();
+    auto It = INMap.lower_bound(ContextKey{Stmt, Context{}});
+    if (It == INMap.end() || It->first.Inst != Stmt) {
       return Problem.bottom();
     }
-    return merged;
+    mono_container_t Merged = It->second;
+    for (++It; It != INMap.end() && It->first.Inst == Stmt; ++It) {
+      Merged = Problem.join(Merged, It->second);
+    }
+    return Merged;
   }
 
   /// Raw IN map: (Instruction, Context) -> facts. Null if solve() not run or
@@ -215,15 +198,188 @@ public:
   void emitGraphicalReport(llvm::raw_ostream & /*OS*/ = llvm::outs()) const {}
 
 private:
-  static bool isContinuationOfCall(llvm::Instruction *Inst,
-                                   llvm::Instruction *CallInst) {
-    auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallInst);
-    for (auto *Cont : lotus::llvm_utils::getNormalCallContinuations(Call)) {
-      if (Cont == Inst) {
-        return true;
+  class LazyProblemInterCFG final : public ICFG {
+  public:
+    LazyProblemInterCFG(llvm::Module *M, const ProblemTy &Problem)
+        : Mod(M), Problem(Problem) {}
+
+    bool isCallSite(n_t Inst) const override {
+      return Inst != nullptr && llvm::isa<llvm::CallBase>(Inst);
+    }
+
+    bool isExitInst(n_t Inst) const override {
+      return Inst != nullptr && llvm::isa<llvm::ReturnInst>(Inst);
+    }
+
+    std::vector<n_t>
+    getSuccsOf(n_t Inst,
+               ::dataflow::controlflow::FlowDirection Dir) const override {
+      return Intra.getSuccsOf(Inst, Dir);
+    }
+
+    std::vector<n_t>
+    getPredsOf(n_t Inst,
+               ::dataflow::controlflow::FlowDirection Dir) const override {
+      return Intra.getPredsOf(Inst, Dir);
+    }
+
+    std::vector<n_t> getAllInstructionsOf(f_t Function) const override {
+      return Intra.getAllInstructionsOf(Function);
+    }
+
+    std::vector<std::pair<n_t, n_t>> getAllControlFlowEdges(
+        f_t Function,
+        ::dataflow::controlflow::FlowDirection Dir) const override {
+      return Intra.getAllControlFlowEdges(Function, Dir);
+    }
+
+    f_t getFunctionOf(n_t Inst) const override {
+      return Intra.getFunctionOf(Inst);
+    }
+
+    std::vector<n_t> getStartPointsOf(
+        f_t Function,
+        ::dataflow::controlflow::FlowDirection Dir) const override {
+      return Intra.getStartPointsOf(Function, Dir);
+    }
+
+    std::vector<n_t> getExitPointsOf(
+        f_t Function,
+        ::dataflow::controlflow::FlowDirection Dir) const override {
+      return Intra.getExitPointsOf(Function, Dir);
+    }
+
+    bool
+    isStartPoint(n_t Inst,
+                 ::dataflow::controlflow::FlowDirection Dir) const override {
+      if (Inst == nullptr) {
+        return false;
+      }
+      if (Dir == ::dataflow::controlflow::FlowDirection::Forward) {
+        return lotus::llvm_utils::isFunctionEntryInstruction(Inst);
+      }
+      return Inst->isTerminator() &&
+             llvm::succ_empty(Inst->getParent());
+    }
+
+    bool isExitInst(n_t Inst,
+                    ::dataflow::controlflow::FlowDirection Dir) const override {
+      if (Inst == nullptr) {
+        return false;
+      }
+      if (Dir == ::dataflow::controlflow::FlowDirection::Forward) {
+        return Inst->isTerminator() &&
+               llvm::succ_empty(Inst->getParent());
+      }
+      return lotus::llvm_utils::isFunctionEntryInstruction(Inst);
+    }
+
+    std::vector<n_t> getStartPointsOf(f_t Callee) const override {
+      std::vector<n_t> Starts;
+      if (auto *Entry = lotus::llvm_utils::getFunctionEntryInstruction(Callee)) {
+        Starts.push_back(Entry);
+      }
+      return Starts;
+    }
+
+    std::vector<n_t> getExitPointsOf(f_t Callee) const override {
+      std::vector<n_t> Exits;
+      if (Callee == nullptr || Callee->isDeclaration()) {
+        return Exits;
+      }
+      for (auto &BB : *Callee) {
+        if (auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(BB.getTerminator())) {
+          Exits.push_back(Ret);
+        }
+      }
+      return Exits;
+    }
+
+    std::vector<n_t> getReturnSitesOfCallAt(n_t CallSite) const override {
+      return lotus::llvm_utils::getNormalCallContinuations(
+          llvm::dyn_cast_or_null<llvm::CallBase>(CallSite));
+    }
+
+    std::vector<f_t> getCalleesOfCallAt(n_t CallSite) const override {
+      if (CallSite == nullptr) {
+        return {};
+      }
+      auto It = CalleeCache.find(CallSite);
+      if (It != CalleeCache.end()) {
+        return It->second;
+      }
+      auto &Cached = CalleeCache[CallSite];
+      Cached = Problem.getCalleesOfCallAt(CallSite);
+      return Cached;
+    }
+
+    std::vector<n_t> getCallersOf(f_t Callee) const override {
+      if (Callee == nullptr) {
+        return {};
+      }
+      if (!CallersBuilt) {
+        buildCallerIndex();
+      }
+      auto It = CallerIndex.find(Callee);
+      return It == CallerIndex.end() ? std::vector<n_t>{} : It->second;
+    }
+
+    llvm::Module *getModule() const override { return Mod; }
+
+  private:
+    void buildCallerIndex() const {
+      CallersBuilt = true;
+      if (Mod == nullptr) {
+        return;
+      }
+      for (auto &F : *Mod) {
+        if (F.isDeclaration()) {
+          continue;
+        }
+        for (auto &BB : F) {
+          for (auto &I : BB) {
+            if (!llvm::isa<llvm::CallBase>(&I)) {
+              continue;
+            }
+            for (auto *Callee : getCalleesOfCallAt(&I)) {
+              if (Callee != nullptr) {
+                CallerIndex[Callee].push_back(&I);
+              }
+            }
+          }
+        }
       }
     }
-    return false;
+
+    llvm::Module *Mod = nullptr;
+    const ProblemTy &Problem;
+    ::dataflow::controlflow::LLVMIntraCFG Intra;
+    mutable llvm::DenseMap<const llvm::Instruction *, std::vector<f_t>>
+        CalleeCache;
+    mutable bool CallersBuilt = false;
+    mutable llvm::DenseMap<const llvm::Function *, std::vector<n_t>> CallerIndex;
+  };
+
+  static bool isContinuationOfCall(const llvm::Instruction *Inst,
+                                   const llvm::Instruction *CallInst) {
+    auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallInst);
+    if (Call == nullptr || Inst == nullptr) {
+      return false;
+    }
+    if (const auto *Invoke = llvm::dyn_cast<llvm::InvokeInst>(Call)) {
+      const auto *NormalDest = Invoke->getNormalDest();
+      return !NormalDest->empty() && &NormalDest->front() == Inst;
+    }
+    if (const auto *CallBr = llvm::dyn_cast<llvm::CallBrInst>(Call)) {
+      for (unsigned I = 0, E = CallBr->getNumSuccessors(); I < E; ++I) {
+        const auto *Succ = CallBr->getSuccessor(I);
+        if (!Succ->empty() && &Succ->front() == Inst) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return Call->getNextNode() == Inst;
   }
 
   void initializeIN(llvm::Instruction *, mono_container_t &IN) {
@@ -234,15 +390,11 @@ private:
     OUT = Problem.bottom();
   }
 
-  void computeGEN(llvm::Instruction * /*Inst*/, ResultTy * /*DF*/) {}
-  void computeKILL(llvm::Instruction * /*Inst*/, ResultTy * /*DF*/) {}
-
-  void computeIN(llvm::Instruction *Inst, llvm::Instruction *PredInst,
+  void mergePred(llvm::Instruction *Inst, llvm::Instruction *PredInst,
                  const Context &PredCtx, const Context &CurrentCtx,
-                 mono_container_t &IN, ResultTy *DF) {
-    mono_container_t Incoming;
-
-    const auto &PredOut = DF->OUT(PredInst, PredCtx);
+                 const mono_container_t &PredOut, mono_container_t &IN,
+                 bool FirstPred, mono_container_t &Incoming) {
+    bool HasIncoming = false;
 
     if (Problem.direction() ==
         ::dataflow::controlflow::FlowDirection::Backward) {
@@ -259,10 +411,12 @@ private:
         Incoming =
             Matches ? Problem.callFlow(Inst, PredInst->getFunction(), PredOut)
                     : Problem.bottom();
+        HasIncoming = true;
       } else if (llvm::isa<llvm::CallBase>(Inst) &&
                  isContinuationOfCall(PredInst, Inst)) {
         const auto Callees = getCalleesForCall(Inst);
         Incoming = Problem.callToRetFlow(Inst, PredInst, Callees, PredOut);
+        HasIncoming = true;
       } else if (llvm::isa<llvm::ReturnInst>(Inst)) {
         if (!CurrentCtx.empty()) {
           auto ExitCtx = CurrentCtx;
@@ -273,34 +427,24 @@ private:
           Incoming = Problem.bottom();
           if (ICF != nullptr) {
             bool FirstCaller = true;
-            mono_container_t Merged;
             for (auto *Caller : ICF->getCallersOf(Inst->getFunction())) {
               auto RetFacts = Problem.returnFlow(Caller, Inst->getFunction(),
                                                  Inst, PredInst, PredOut);
               if (FirstCaller) {
-                Merged = RetFacts;
+                Incoming = std::move(RetFacts);
                 FirstCaller = false;
               } else {
-                Merged = Problem.join(Merged, RetFacts);
+                Problem.joinInPlace(Incoming, RetFacts);
               }
-            }
-            if (!FirstCaller) {
-              Incoming = Merged;
             }
           }
         } else {
-          // For K>0, [] is the ordinary root call string. Only K=0 collapses
-          // caller histories into the empty context, so there is no return-flow
-          // edge here unless the current context names the matching call site.
           Incoming = Problem.bottom();
         }
-      } else {
-        Incoming = PredOut;
+        HasIncoming = true;
       }
     } else if (lotus::llvm_utils::isFunctionEntryInstruction(Inst) &&
                llvm::isa<llvm::CallBase>(PredInst)) {
-      // Call edge: PredInst is the call site, Inst is the callee entry.
-      // Use callFlow to map caller facts to callee entry facts.
       const auto Callees = getCalleesForCall(PredInst);
       bool Matches = false;
       for (auto *Callee : Callees) {
@@ -310,84 +454,92 @@ private:
         }
       }
       if (Matches) {
-        // Pass PredOut (= OUT[call site]) as the "In" to callFlow.
         Incoming = Problem.callFlow(PredInst, Inst->getFunction(), PredOut);
       } else {
         Incoming = Problem.bottom();
       }
+      HasIncoming = true;
     } else if (llvm::isa<llvm::ReturnInst>(PredInst)) {
-      // Return edge: PredInst is a return instruction, Inst is the return site.
       if (!PredCtx.empty()) {
         Context CallerCtx = PredCtx;
         auto *CallSite = CallerCtx.pop_back();
         Incoming = Problem.returnFlow(CallSite, PredInst->getFunction(),
                                       PredInst, Inst, PredOut);
       } else if (K == 0) {
-        // In K=0 mode the empty call string intentionally collapses all caller
-        // contexts, so return-flow merges across every caller.
         Incoming = Problem.bottom();
         if (ICF != nullptr) {
           bool FirstCaller = true;
-          mono_container_t Merged;
           for (auto *Caller : ICF->getCallersOf(PredInst->getFunction())) {
             auto RetFacts = Problem.returnFlow(Caller, PredInst->getFunction(),
                                                PredInst, Inst, PredOut);
             if (FirstCaller) {
-              Merged = RetFacts;
+              Incoming = std::move(RetFacts);
               FirstCaller = false;
             } else {
-              Merged = Problem.join(Merged, RetFacts);
+              Problem.joinInPlace(Incoming, RetFacts);
             }
-          }
-          if (!FirstCaller) {
-            Incoming = Merged;
           }
         }
       } else {
-        // For K>0, [] is the ordinary root call string. Return-flow only
-        // happens when the predecessor context still names the matching call
-        // site exactly; only K=0 treats [] as a collapsed caller summary.
         Incoming = Problem.bottom();
       }
+      HasIncoming = true;
     } else if (llvm::isa<llvm::CallBase>(PredInst) &&
                isContinuationOfCall(Inst, PredInst)) {
-      // Call-to-return edge: facts that bypass the callee.
       const auto Callees = getCalleesForCall(PredInst);
       Incoming = Problem.callToRetFlow(PredInst, Inst, Callees, PredOut);
+      HasIncoming = true;
+    }
+
+    if (!HasIncoming) {
+      if (FirstPred) {
+        IN = PredOut;
+      } else {
+        Problem.joinInPlace(IN, PredOut);
+      }
+      return;
+    }
+
+    if (FirstPred) {
+      std::swap(IN, Incoming);
     } else {
-      Incoming = PredOut;
+      Problem.joinInPlace(IN, Incoming);
     }
-
-    IN = Problem.join(IN, Incoming);
   }
 
-  void computeOUT(llvm::Instruction *Inst, const Context &Ctx,
-                  mono_container_t &OUT, ResultTy *DF) {
-    // Apply the transfer function to produce OUT[Inst, Ctx] from IN[Inst, Ctx].
-    // For call instructions the transfer function is still normalFlow (which
-    // typically passes through facts unchanged); the call/return flow functions
-    // are applied in computeIN at the callee entry / return site.
-    OUT = Problem.normalFlow(Inst, DF->IN(Inst, Ctx));
-  }
-
-  std::vector<llvm::Function *>
+  llvm::ArrayRef<llvm::Function *>
   getCalleesForCall(llvm::Instruction *Inst) const {
-    if (ICF == nullptr) {
-      return Problem.getCalleesOfCallAt(Inst);
+    if (Inst == nullptr) {
+      return {};
     }
-    std::vector<llvm::Function *> Callees;
-    for (auto *Callee : ICF->getCalleesOfCallAt(Inst)) {
-      if (Callee != nullptr) {
-        Callees.push_back(Callee);
+    auto It = CachedCallees.find(Inst);
+    if (It != CachedCallees.end()) {
+      return It->second;
+    }
+    auto &Entry = CachedCallees[Inst];
+    if (ICF == nullptr) {
+      for (auto *Callee : Problem.getCalleesOfCallAt(Inst)) {
+        if (Callee != nullptr) {
+          Entry.push_back(Callee);
+        }
+      }
+    } else {
+      for (auto *Callee : ICF->getCalleesOfCallAt(Inst)) {
+        if (Callee != nullptr) {
+          Entry.push_back(Callee);
+        }
       }
     }
-    return Callees;
+    return Entry;
   }
 
   ProblemTy &Problem;
   std::unique_ptr<ResultTy> Result;
-  std::unique_ptr<::dataflow::controlflow::LLVMInterCFG> OwnedICF;
+  std::unique_ptr<LazyProblemInterCFG> OwnedICF;
   const ICFG *ICF = nullptr;
+  mutable llvm::DenseMap<const llvm::Instruction *,
+                         llvm::SmallVector<llvm::Function *, 2>>
+      CachedCallees;
 };
 
 template <typename Problem, unsigned K>

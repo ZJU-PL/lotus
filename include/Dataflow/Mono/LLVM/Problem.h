@@ -102,6 +102,11 @@ public:
    */
   virtual mono_container_t normalFlow(n_t Inst, const mono_container_t &In) = 0;
 
+  virtual void normalFlowInPlace(n_t Inst, const mono_container_t &In,
+                                 mono_container_t &Out) {
+    Out = normalFlow(Inst, In);
+  }
+
   /**
    * @brief Join facts from multiple predecessors
    *
@@ -115,6 +120,11 @@ public:
   virtual mono_container_t join(const mono_container_t &Lhs,
                                  const mono_container_t &Rhs) {
     return AbstractDomainState.join(Lhs, Rhs);
+  }
+
+  virtual void joinInPlace(mono_container_t &Lhs,
+                           const mono_container_t &Rhs) {
+    Lhs = join(Lhs, Rhs);
   }
 
   /**

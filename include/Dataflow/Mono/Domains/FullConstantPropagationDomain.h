@@ -51,27 +51,31 @@ public:
       return Rhs;
     if (Rhs.Unreachable)
       return Lhs;
+    if (&Lhs == &Rhs)
+      return Lhs;
 
     value_type Out;
     Out.Unreachable = false;
     Out.Values = Lhs.Values;
-    for (const auto &Entry : Rhs.Values) {
-      auto It = Out.Values.find(Entry.first);
-      if (It == Out.Values.end())
-        Out.Values[Entry.first] =
-            joinValues(FullConstantValue::top(), Entry.second);
+    Out.Values.reserve(Lhs.Values.size() + Rhs.Values.size());
+    for (auto &Entry : Out.Values) {
+      auto It = Rhs.Values.find(Entry.first);
+      if (It == Rhs.Values.end())
+        Entry.second = joinValues(Entry.second, FullConstantValue::top());
       else
-        It->second = joinValues(It->second, Entry.second);
+        Entry.second = joinValues(Entry.second, It->second);
     }
-    for (const auto &Entry : Lhs.Values) {
-      if (Rhs.Values.find(Entry.first) == Rhs.Values.end())
-        Out.Values[Entry.first] =
-            joinValues(Entry.second, FullConstantValue::top());
+    for (const auto &Entry : Rhs.Values) {
+      if (Lhs.Values.find(Entry.first) == Lhs.Values.end())
+        Out.Values.emplace(Entry.first,
+                           joinValues(FullConstantValue::top(), Entry.second));
     }
     return Out;
   }
 
   bool equal(const value_type &Lhs, const value_type &Rhs) const {
+    if (&Lhs == &Rhs)
+      return true;
     if (Lhs.Unreachable != Rhs.Unreachable)
       return false;
     if (Lhs.Unreachable)

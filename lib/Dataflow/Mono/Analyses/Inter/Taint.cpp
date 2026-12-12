@@ -3,40 +3,21 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "../InternalHelpers.h"
 #include "Dataflow/Mono/Domains/TaintDomain.h"
 #include "Dataflow/Mono/Solver/InterSolver.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
+
 #include <algorithm>
+#include <cstdint>
 #include <memory>
 
 using namespace llvm;
 
 namespace mono {
 namespace {
-
-std::vector<Function *>
-resolveIndirectCalleesWithAA(Instruction *CallSite,
-                             lotus::AliasAnalysisWrapper *AA) {
-  std::vector<Function *> Callees;
-  auto *Call = dyn_cast_or_null<CallBase>(CallSite);
-  if (Call == nullptr || AA == nullptr || !AA->isInitialized()) {
-    return Callees;
-  }
-
-  std::vector<const Function *> Targets;
-  AA->getIndirectCallTargets(Call, Targets);
-  for (const auto *Target : Targets) {
-    if (Target == nullptr) {
-      continue;
-    }
-    auto *MutableTarget = const_cast<Function *>(Target);
-    if (std::find(Callees.begin(), Callees.end(), MutableTarget) ==
-        Callees.end()) {
-      Callees.push_back(MutableTarget);
-    }
-  }
-  return Callees;
-}
 
 class InterMonoTaintProblem : public InterMonoProblem<TaintAnalysisTypes> {
 public:
@@ -45,7 +26,7 @@ public:
   InterMonoTaintProblem(Function *Entry, const MonoTaintConfig &Config,
                         lotus::AliasAnalysisWrapper *AA)
       : InterMonoProblem<TaintAnalysisTypes>({Entry}, AA), Config(Config),
-        AA(AA) {}
+        AA(AA), Memo(AA) {}
 
   mono_container_t normalFlow(Instruction *Inst,
                               const mono_container_t &In) override {
@@ -154,7 +135,7 @@ public:
 
   std::vector<Function *>
   resolve_indirect_callees(Instruction *CallSite) const override {
-    auto Callees = resolveIndirectCalleesWithAA(CallSite, AA);
+    auto Callees = detail::resolveIndirectCalleesWithAA(CallSite, AA);
     if (!Callees.empty()) {
       return Callees;
     }
@@ -165,55 +146,38 @@ public:
   const InterMonoTaintReport &getReport() const { return Report; }
 
 private:
-  struct AliasPartition {
-    std::vector<Value *> MustAliases;
-    std::vector<Value *> MayAliases;
+  enum FunctionFlags : uint8_t {
+    FF_None = 0,
+    FF_Source = 1 << 0,
+    FF_Sink = 1 << 1,
+    FF_Sanitizer = 1 << 2,
   };
 
-  AliasPartition classifyAliases(const Value *Ptr,
-                                 const mono_container_t &Facts) const {
-    AliasPartition AP;
-    if (Ptr == nullptr) {
-      return AP;
+  uint8_t getFunctionFlags(const Function *F) const {
+    if (F == nullptr) {
+      return FF_None;
     }
-    const bool HaveAA = AA != nullptr && AA->isInitialized();
-    const Value *PtrBase = Ptr->stripPointerCasts();
-
-    auto Add = [&](Value *Candidate) {
-      if (Candidate == nullptr || !Candidate->getType()->isPointerTy()) {
-        return;
-      }
-      const Value *CandidateBase = Candidate->stripPointerCasts();
-      if (PtrBase != nullptr && CandidateBase != nullptr &&
-          PtrBase == CandidateBase) {
-        AP.MustAliases.push_back(Candidate);
-        return;
-      }
-      if (Candidate == Ptr) {
-        AP.MustAliases.push_back(Candidate);
-        return;
-      }
-      if (!HaveAA || !Ptr->getType()->isPointerTy()) {
-        AP.MayAliases.push_back(Candidate);
-        return;
-      }
-      auto Res = AA->query(Ptr, Candidate);
-      if (Res == AliasResult::MustAlias) {
-        AP.MustAliases.push_back(Candidate);
-      } else if (Res != AliasResult::NoAlias) {
-        AP.MayAliases.push_back(Candidate);
-      }
-    };
-
-    Add(const_cast<Value *>(Ptr));
-    for (auto *V : Facts) {
-      Add(V);
+    auto It = FunctionFlagsCache.find(F);
+    if (It != FunctionFlagsCache.end()) {
+      return It->second;
     }
-    return AP;
+    uint8_t Flags = FF_None;
+    const std::string Name = F->getName().str();
+    if (Config.SourceFunctions.count(Name) > 0) {
+      Flags |= FF_Source;
+    }
+    if (Config.SinkFunctions.count(Name) > 0) {
+      Flags |= FF_Sink;
+    }
+    if (Config.SanitizerFunctions.count(Name) > 0) {
+      Flags |= FF_Sanitizer;
+    }
+    FunctionFlagsCache.try_emplace(F, Flags);
+    return Flags;
   }
 
   bool isTaintedValue(const Value *V, const mono_container_t &In) const {
-    if (V == nullptr) {
+    if (V == nullptr || In.empty()) {
       return false;
     }
     if (In.count(const_cast<Value *>(V))) {
@@ -222,22 +186,16 @@ private:
     if (!V->getType()->isPointerTy()) {
       return false;
     }
-    const bool HaveAA = AA != nullptr && AA->isInitialized();
-    const Value *VBase = V->stripPointerCasts();
-
+    const bool HaveAA = Memo.hasAA();
     for (auto *Candidate : In) {
       if (Candidate == nullptr || !Candidate->getType()->isPointerTy()) {
         continue;
       }
-      const Value *CandidateBase = Candidate->stripPointerCasts();
-      if (VBase != nullptr && CandidateBase != nullptr &&
-          VBase == CandidateBase) {
-        return true;
-      }
       if (!HaveAA) {
         return true;
       }
-      if (AA->query(V, Candidate) != AliasResult::NoAlias) {
+      if (Memo.classifyPair(V, Candidate) !=
+          detail::AliasMemoizer::AliasClass::NoAlias) {
         return true;
       }
     }
@@ -245,57 +203,57 @@ private:
   }
 
   void taintAliases(Value *Ptr, mono_container_t &Out) const {
-    if (Ptr == nullptr) {
-      return;
-    }
-    auto AP = classifyAliases(Ptr, Out);
-    for (auto *Alias : AP.MustAliases) {
-      Out.insert(Alias);
-    }
-    for (auto *Alias : AP.MayAliases) {
-      Out.insert(Alias);
+    // classifyAliases(Ptr, Out) only adds Ptr itself plus candidates already
+    // present in Out; inserting elements already in Out is a no-op.
+    if (Ptr != nullptr && Ptr->getType()->isPointerTy()) {
+      Out.insert(Ptr);
     }
   }
 
   void untaintMustAliases(Value *Ptr, mono_container_t &Out) const {
-    if (Ptr == nullptr) {
+    if (Ptr == nullptr || !Ptr->getType()->isPointerTy() || Out.empty()) {
       return;
     }
-    auto AP = classifyAliases(Ptr, Out);
-    for (auto *Alias : AP.MustAliases) {
-      Out.erase(Alias);
+    for (auto It = Out.begin(); It != Out.end();) {
+      Value *Cand = *It;
+      if (Cand != nullptr && Cand->getType()->isPointerTy() &&
+          Memo.classifyPair(Ptr, Cand) ==
+              detail::AliasMemoizer::AliasClass::MustAlias) {
+        It = Out.erase(It);
+      } else {
+        ++It;
+      }
     }
   }
 
   bool isSourceFunction(const Function *F) const {
-    if (F == nullptr) {
-      return false;
-    }
-    return Config.SourceFunctions.count(F->getName().str()) > 0;
+    return (getFunctionFlags(F) & FF_Source) != 0;
   }
 
   bool isSinkFunction(const Function *F) const {
-    if (F == nullptr) {
-      return false;
-    }
-    return Config.SinkFunctions.count(F->getName().str()) > 0;
+    return (getFunctionFlags(F) & FF_Sink) != 0;
   }
 
   bool isSanitizerFunction(const Function *F) const {
-    if (F == nullptr) {
-      return false;
-    }
-    return Config.SanitizerFunctions.count(F->getName().str()) > 0;
+    return (getFunctionFlags(F) & FF_Sanitizer) != 0;
   }
 
-  std::vector<Function *> resolveCallTargets(CallBase *Call) const {
+  llvm::ArrayRef<Function *> resolveCallTargets(CallBase *Call) const {
     if (Call == nullptr) {
       return {};
     }
-    if (auto *Direct = Call->getCalledFunction()) {
-      return {Direct};
+    auto It = CallTargetsCache.find(Call);
+    if (It != CallTargetsCache.end()) {
+      return It->second;
     }
-    return resolve_indirect_callees(Call);
+    auto &Cached = CallTargetsCache[Call];
+    if (auto *Direct = Call->getCalledFunction()) {
+      Cached.push_back(Direct);
+    } else {
+      auto Resolved = resolve_indirect_callees(Call);
+      Cached.append(Resolved.begin(), Resolved.end());
+    }
+    return Cached;
   }
 
   void recordSinkLeak(CallBase *Call, ArrayRef<Function *> Callees,
@@ -388,6 +346,10 @@ private:
   const MonoTaintConfig &Config;
   InterMonoTaintReport Report;
   lotus::AliasAnalysisWrapper *AA;
+  mutable detail::AliasMemoizer Memo;
+  mutable llvm::DenseMap<const Function *, uint8_t> FunctionFlagsCache;
+  mutable llvm::DenseMap<const CallBase *, llvm::SmallVector<Function *, 2>>
+      CallTargetsCache;
 };
 
 } // namespace
@@ -399,19 +361,13 @@ runInterMonoTaint(Function *Entry, const MonoTaintConfig &Config) {
     return Result;
   }
 
-  auto AA = std::make_unique<lotus::AliasAnalysisWrapper>(
-      *Entry->getParent(),
-      lotus::AAConfig(lotus::AAConfig::Implementation::DyckAA,
-                      lotus::AAConfig::ContextSensitivity::None, 0, true,
-                      lotus::AAConfig::Solver::Default));
+  auto AA = detail::getOrCreateSharedDyckAA(Entry);
   InterMonoTaintProblem Problem(Entry, Config, AA.get());
   InterMonoSolver<TaintAnalysisTypes, kDefaultTaintCallStringLength> Solver(
       Problem);
   Solver.solve();
 
-  if (auto *Raw = Solver.getResults()) {
-    Result.Results = std::make_unique<InterMonoTaintResult>(*Raw);
-  }
+  Result.Results = Solver.takeResults();
   Result.Report = Problem.getReport();
   return Result;
 }

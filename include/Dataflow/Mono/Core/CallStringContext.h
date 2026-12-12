@@ -1,10 +1,11 @@
 #pragma once
 
 #include "llvm/ADT/Hashing.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Value.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <deque>
+#include <algorithm>
 #include <functional>
 #include <initializer_list>
 #include <stdexcept>
@@ -14,8 +15,10 @@ namespace mono {
 
 template <typename N, unsigned K> class CallStringCTX {
 protected:
-  std::deque<N> CallString;
   static constexpr unsigned KLimit = K;
+  static constexpr unsigned InlineCapacity =
+      (K == 0) ? 1u : (K <= 16u ? K : 8u);
+  llvm::SmallVector<N, InlineCapacity> CallString;
   friend struct std::hash<mono::CallStringCTX<N, K>>;
 
 public:
@@ -31,15 +34,19 @@ public:
   void push_back(N Stmt) { // NOLINT
     // when K == 0 the expression (KLimit - 1) underflows to SIZE_MAX
     // (unsigned arithmetic), making the condition always false and allowing
-    // the deque to grow without bound.  Guard explicitly for K == 0 (which
+    // the vector to grow without bound.  Guard explicitly for K == 0 (which
     // means context-insensitive: never store any call-site) and for the
-    // general case where the deque is already at capacity.
+    // general case where the call string is already at capacity.
     if (KLimit == 0) {
       // K=0 → context-insensitive: discard the call site immediately.
       return;
     }
     if (CallString.size() >= KLimit) {
-      CallString.pop_front();
+      if (KLimit == 1) {
+        CallString.back() = Stmt;
+        return;
+      }
+      CallString.erase(CallString.begin());
     }
     CallString.push_back(Stmt);
   }
@@ -71,7 +78,9 @@ public:
   }
 
   friend bool operator<(const CallStringCTX &Lhs, const CallStringCTX &Rhs) {
-    return Lhs.CallString < Rhs.CallString;
+    return std::lexicographical_compare(
+        Lhs.CallString.begin(), Lhs.CallString.end(), Rhs.CallString.begin(),
+        Rhs.CallString.end());
   }
 
   llvm::raw_ostream &print(llvm::raw_ostream &OS) const {
@@ -123,9 +132,15 @@ namespace std {
 
 template <typename N, unsigned K> struct hash<mono::CallStringCTX<N, K>> {
   size_t operator()(const mono::CallStringCTX<N, K> &CS) const noexcept {
-    llvm::hash_code CallStringHash =
-        llvm::hash_combine_range(CS.CallString.begin(), CS.CallString.end());
-    return static_cast<size_t>(llvm::hash_combine(K, CallStringHash));
+    size_t H = static_cast<size_t>(K) * 0x9e3779b97f4a7c15ULL;
+    for (const auto &Elem : CS.CallString) {
+      size_t V = std::hash<N>{}(Elem);
+      V ^= (V >> 30);
+      V *= 0xbf58476d1ce4e5b9ULL;
+      V ^= (V >> 27);
+      H ^= V + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2);
+    }
+    return H;
   }
 };
 

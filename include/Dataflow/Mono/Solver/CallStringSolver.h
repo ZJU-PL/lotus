@@ -279,6 +279,9 @@
 
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
@@ -289,14 +292,21 @@
 #include "Dataflow/Mono/Core/CallStringContext.h"
 #include "Utils/LLVM/FunctionUtils.h"
 
+#include <cstdint>
 #include <deque>
 #include <functional>
 #include <map>
+#include <memory>
 #include <queue>
 #include <set>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 #include <vector>
+
+namespace mono {
+template <typename AnalysisTypesT, unsigned K> class InterMonoSolver;
+} // namespace mono
 
 namespace dataflow {
 
@@ -364,11 +374,27 @@ public:
     n_t Inst;
     Context Ctx;
 
+    bool operator==(const ContextKey &Rhs) const {
+      return Inst == Rhs.Inst && Ctx == Rhs.Ctx;
+    }
+
+    bool operator!=(const ContextKey &Rhs) const { return !(*this == Rhs); }
+
     bool operator<(const ContextKey &Rhs) const {
       if (Inst != Rhs.Inst) {
         return Inst < Rhs.Inst;
       }
       return Ctx < Rhs.Ctx;
+    }
+  };
+
+  struct ContextKeyHash {
+    size_t operator()(const ContextKey &Key) const noexcept {
+      size_t H = std::hash<n_t>{}(Key.Inst);
+      H ^= (H >> 30);
+      H *= 0xbf58476d1ce4e5b9ULL;
+      const size_t CH = std::hash<Context>{}(Key.Ctx);
+      return H ^ (CH + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2));
     }
   };
 
@@ -421,6 +447,14 @@ public:
 
   bool hasContext(const ContextKey &Key) const {
     return Ins.find(Key) != Ins.end() || Outs.find(Key) != Outs.end();
+  }
+
+  std::pair<ContainerT *, ContainerT *>
+  ensureStoragePair(const ContextKey &Key, bool &NewlyInserted) {
+    auto InRes = Ins.try_emplace(Key);
+    auto OutRes = Outs.try_emplace(Key);
+    NewlyInserted = InRes.second && OutRes.second;
+    return {&InRes.first->second, &OutRes.first->second};
   }
 
   const std::map<ContextKey, ContainerT> &getINMap() const { return Ins; }
@@ -624,9 +658,295 @@ public:
   }
 
 private:
-  using WorkQueue = std::deque<ContextKey>;
+  template <typename AnalysisTypesT, unsigned SolverK>
+  friend class mono::InterMonoSolver;
 
-  static bool isCallToDefinedFunction(llvm::Instruction *Inst, const ICFG *ICF);
+  using ContextKeyHash = typename ResultTy::ContextKeyHash;
+
+  struct CachedICFData {
+    const ICFG *ICF = nullptr;
+    dataflow::controlflow::FlowDirection Dir =
+        dataflow::controlflow::FlowDirection::Forward;
+    llvm::DenseMap<const llvm::Instruction *,
+                   llvm::SmallVector<llvm::Instruction *, 4>>
+        ReturnSitesCache;
+    llvm::DenseMap<const llvm::Instruction *,
+                   llvm::SmallVector<llvm::Function *, 2>>
+        CalleesCache;
+    llvm::DenseMap<const llvm::Instruction *,
+                   llvm::SmallVector<llvm::Instruction *, 2>>
+        IntraSuccsCache;
+    llvm::DenseMap<const llvm::Instruction *,
+                   llvm::SmallVector<llvm::Instruction *, 2>>
+        IntraPredsCache;
+    llvm::DenseMap<const llvm::Function *,
+                   llvm::SmallVector<llvm::Instruction *, 2>>
+        StartPointsCache;
+    llvm::DenseMap<const llvm::Function *,
+                   llvm::SmallVector<llvm::Instruction *, 4>>
+        ExitPointsCache;
+    llvm::DenseMap<const llvm::Function *,
+                   llvm::SmallVector<llvm::Instruction *, 4>>
+        CallersCache;
+    llvm::DenseMap<const llvm::Instruction *,
+                   llvm::SmallVector<llvm::Instruction *, 4>>
+        CallToReturns;
+    llvm::DenseMap<const llvm::Instruction *,
+                   llvm::SmallVector<llvm::Instruction *, 4>>
+        ContinuationToCalls;
+    llvm::DenseSet<const llvm::Function *> IndexedContFunctions;
+    llvm::DenseMap<const llvm::Instruction *, uint32_t> InstRPO;
+    llvm::DenseSet<const llvm::Function *> IndexedRPOFunctions;
+
+    void computeFunctionRPO(llvm::Function &Fn) {
+      if (Fn.empty()) {
+        return;
+      }
+      std::vector<llvm::BasicBlock *> PostOrder;
+      llvm::DenseSet<const llvm::BasicBlock *> Visited;
+      if (Dir == dataflow::controlflow::FlowDirection::Forward) {
+        struct Frame {
+          llvm::BasicBlock *BB;
+          llvm::succ_iterator It;
+          llvm::succ_iterator End;
+        };
+        std::vector<Frame> Stack;
+        auto VisitFrom = [&](llvm::BasicBlock *Root) {
+          if (!Visited.insert(Root).second) {
+            return;
+          }
+          Stack.push_back({Root, llvm::succ_begin(Root), llvm::succ_end(Root)});
+          while (!Stack.empty()) {
+            auto &Top = Stack.back();
+            if (Top.It != Top.End) {
+              llvm::BasicBlock *Succ = *Top.It++;
+              if (Visited.insert(Succ).second) {
+                Stack.push_back(
+                    {Succ, llvm::succ_begin(Succ), llvm::succ_end(Succ)});
+              }
+            } else {
+              PostOrder.push_back(Top.BB);
+              Stack.pop_back();
+            }
+          }
+        };
+        VisitFrom(&Fn.getEntryBlock());
+        for (auto &BB : Fn) {
+          VisitFrom(&BB);
+        }
+        uint32_t Seq = 0;
+        for (auto It = PostOrder.rbegin(); It != PostOrder.rend(); ++It) {
+          for (auto &I : **It) {
+            InstRPO.try_emplace(&I, Seq++);
+          }
+        }
+      } else {
+        struct BFrame {
+          llvm::BasicBlock *BB;
+          llvm::pred_iterator It;
+          llvm::pred_iterator End;
+        };
+        std::vector<BFrame> BStack;
+        auto BVisitFrom = [&](llvm::BasicBlock *Root) {
+          if (!Visited.insert(Root).second) {
+            return;
+          }
+          BStack.push_back(
+              {Root, llvm::pred_begin(Root), llvm::pred_end(Root)});
+          while (!BStack.empty()) {
+            auto &Top = BStack.back();
+            if (Top.It != Top.End) {
+              llvm::BasicBlock *Pred = *Top.It++;
+              if (Visited.insert(Pred).second) {
+                BStack.push_back(
+                    {Pred, llvm::pred_begin(Pred), llvm::pred_end(Pred)});
+              }
+            } else {
+              PostOrder.push_back(Top.BB);
+              BStack.pop_back();
+            }
+          }
+        };
+        for (auto &BB : Fn) {
+          if (llvm::succ_empty(&BB) ||
+              llvm::isa<llvm::ReturnInst>(BB.getTerminator())) {
+            BVisitFrom(&BB);
+          }
+        }
+        for (auto &BB : Fn) {
+          BVisitFrom(&BB);
+        }
+        uint32_t Seq = 0;
+        for (auto It = PostOrder.rbegin(); It != PostOrder.rend(); ++It) {
+          for (auto IIt = (*It)->rbegin(); IIt != (*It)->rend(); ++IIt) {
+            InstRPO.try_emplace(&*IIt, Seq++);
+          }
+        }
+      }
+    }
+
+    uint32_t getInstRPO(const llvm::Instruction *Inst) {
+      if (Inst == nullptr) {
+        return 0;
+      }
+      auto *Fn = const_cast<llvm::Function *>(Inst->getFunction());
+      if (Fn == nullptr) {
+        return 0;
+      }
+      if (IndexedRPOFunctions.insert(Fn).second) {
+        computeFunctionRPO(*Fn);
+      }
+      auto It = InstRPO.find(Inst);
+      return It == InstRPO.end() ? 0u : It->second;
+    }
+
+    llvm::ArrayRef<llvm::Instruction *>
+    getReturnSites(llvm::Instruction *Call) {
+      auto It = ReturnSitesCache.find(Call);
+      if (It != ReturnSitesCache.end()) {
+        return It->second;
+      }
+      auto &Entry = ReturnSitesCache[Call];
+      for (auto *Cont : ICF->getReturnSitesOfCallAt(Call)) {
+        if (Cont != nullptr) {
+          Entry.push_back(Cont);
+        }
+      }
+      return Entry;
+    }
+
+    llvm::ArrayRef<llvm::Function *> getCallees(llvm::Instruction *Call) {
+      auto It = CalleesCache.find(Call);
+      if (It != CalleesCache.end()) {
+        return It->second;
+      }
+      auto &Entry = CalleesCache[Call];
+      if (ICF != nullptr && Call != nullptr && ICF->isCallSite(Call)) {
+        for (auto *Callee : ICF->getCalleesOfCallAt(Call)) {
+          if (Callee != nullptr && !Callee->isDeclaration() &&
+              !Callee->empty()) {
+            Entry.push_back(Callee);
+          }
+        }
+      }
+      return Entry;
+    }
+
+    llvm::ArrayRef<llvm::Instruction *>
+    getStartPoints(llvm::Function *F) {
+      auto It = StartPointsCache.find(F);
+      if (It != StartPointsCache.end()) {
+        return It->second;
+      }
+      auto &Entry = StartPointsCache[F];
+      for (auto *Start : ICF->getStartPointsOf(F)) {
+        if (Start != nullptr) {
+          Entry.push_back(Start);
+        }
+      }
+      return Entry;
+    }
+
+    llvm::ArrayRef<llvm::Instruction *> getExitPoints(llvm::Function *F) {
+      auto It = ExitPointsCache.find(F);
+      if (It != ExitPointsCache.end()) {
+        return It->second;
+      }
+      auto &Entry = ExitPointsCache[F];
+      for (auto *Exit : ICF->getExitPointsOf(F)) {
+        if (Exit != nullptr) {
+          Entry.push_back(Exit);
+        }
+      }
+      return Entry;
+    }
+
+    llvm::ArrayRef<llvm::Instruction *> getCallers(llvm::Function *F) {
+      auto It = CallersCache.find(F);
+      if (It != CallersCache.end()) {
+        return It->second;
+      }
+      auto &Entry = CallersCache[F];
+      if (ICF != nullptr && F != nullptr) {
+        for (auto *Caller : ICF->getCallersOf(F)) {
+          if (Caller != nullptr) {
+            Entry.push_back(Caller);
+          }
+        }
+      }
+      return Entry;
+    }
+
+    llvm::ArrayRef<llvm::Instruction *>
+    getForwardPreds(llvm::Instruction *Inst) {
+      auto It = IntraPredsCache.find(Inst);
+      if (It != IntraPredsCache.end()) {
+        return It->second;
+      }
+      auto &Entry = IntraPredsCache[Inst];
+      for (auto *Pred :
+           ICF->getPredsOf(Inst, dataflow::controlflow::FlowDirection::Forward)) {
+        if (Pred != nullptr) {
+          Entry.push_back(Pred);
+        }
+      }
+      return Entry;
+    }
+
+    llvm::ArrayRef<llvm::Instruction *>
+    getForwardSuccs(llvm::Instruction *Inst) {
+      auto It = IntraSuccsCache.find(Inst);
+      if (It != IntraSuccsCache.end()) {
+        return It->second;
+      }
+      auto &Entry = IntraSuccsCache[Inst];
+      for (auto *Succ :
+           ICF->getSuccsOf(Inst, dataflow::controlflow::FlowDirection::Forward)) {
+        if (Succ != nullptr) {
+          Entry.push_back(Succ);
+        }
+      }
+      return Entry;
+    }
+
+    llvm::ArrayRef<llvm::Instruction *>
+    getCallsReturningTo(llvm::Instruction *Inst) {
+      if (Inst != nullptr) {
+        if (auto *Fn = Inst->getFunction()) {
+          if (IndexedContFunctions.insert(Fn).second) {
+            for (auto &BB : *Fn) {
+              for (auto &I : BB) {
+                if (ICF->isCallSite(&I)) {
+                  for (auto *Cont : getReturnSites(&I)) {
+                    ContinuationToCalls[Cont].push_back(&I);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+      auto It = ContinuationToCalls.find(Inst);
+      return It == ContinuationToCalls.end()
+                 ? llvm::ArrayRef<llvm::Instruction *>{}
+                 : llvm::ArrayRef<llvm::Instruction *>{It->second};
+    }
+
+    llvm::ArrayRef<llvm::Instruction *>
+    getReturnsForCall(llvm::Instruction *CallInst) {
+      auto It = CallToReturns.find(CallInst);
+      if (It != CallToReturns.end()) {
+        return It->second;
+      }
+      auto &Returns = CallToReturns[CallInst];
+      for (auto *Callee : getCallees(CallInst)) {
+        for (auto *RetInst : getExitPoints(Callee)) {
+          Returns.push_back(RetInst);
+        }
+      }
+      return Returns;
+    }
+  };
 
   void computeGenKill(
       llvm::Module *M,
@@ -634,58 +954,28 @@ private:
       std::function<void(llvm::Instruction *, ResultTy *)> computeKILL,
       ResultTy *DF);
 
-  void ensureInitialized(
-      const ContextKey &Key,
-      std::function<void(llvm::Instruction *, ContainerT &)> initializeIN,
-      std::function<void(llvm::Instruction *, ContainerT &)> initializeOUT,
-      ResultTy *DF);
+  void computePredecessors(const ContextKey &Key, CachedICFData &Cache,
+                           dataflow::controlflow::FlowDirection Dir,
+                           std::vector<ContextKey> &Out);
 
-  std::vector<ContextKey> predecessors(
-      const ContextKey &Key,
-      const std::map<llvm::Instruction *, std::vector<llvm::Instruction *>>
-          &CallToReturns,
-      const std::map<llvm::Instruction *, std::vector<llvm::Instruction *>>
-          &ContinuationToCalls,
-      const ICFG *ICF, dataflow::controlflow::FlowDirection Dir);
+  void computeSuccessors(const ContextKey &Key, CachedICFData &Cache,
+                         dataflow::controlflow::FlowDirection Dir,
+                         std::vector<ContextKey> &Out);
 
-  std::vector<ContextKey> successors(const ContextKey &Key, const ICFG *ICF,
-                                     dataflow::controlflow::FlowDirection Dir);
-
-  std::unique_ptr<ResultTy> applyFromSeeds(
+  template <typename GenFn, typename KillFn, typename InitInFn,
+            typename InitOutFn, typename MergePredFn, typename CompOutFn,
+            typename EqualFn>
+  std::unique_ptr<ResultTy> applyFromSeedsImpl(
       llvm::Module *M, const std::vector<ContextKey> &Seeds, const ICFG *ICF,
       const std::map<ContextKey, ContainerT> &SeedIns,
-      dataflow::controlflow::FlowDirection Dir,
-      std::function<void(llvm::Instruction *, ResultTy *)> computeGEN,
-      std::function<void(llvm::Instruction *, ResultTy *)> computeKILL,
-      std::function<void(llvm::Instruction *Inst, ContainerT &IN)> initializeIN,
-      std::function<void(llvm::Instruction *Inst, ContainerT &OUT)>
-          initializeOUT,
-      std::function<void(llvm::Instruction *Inst, llvm::Instruction *PredInst,
-                         const Context &PredCtx, const Context &CurrentCtx,
-                         ContainerT &IN, ResultTy *DF)>
-          computeIN,
-      std::function<void(llvm::Instruction *Inst, const Context &Ctx,
-                         ContainerT &OUT, ResultTy *DF)>
-          computeOUT,
-      std::function<bool(const ContainerT &, const ContainerT &)> equal);
+      dataflow::controlflow::FlowDirection Dir, GenFn &&computeGEN,
+      KillFn &&computeKILL, InitInFn &&initializeIN,
+      InitOutFn &&initializeOUT, MergePredFn &&mergePred,
+      CompOutFn &&computeOUT, EqualFn &&equal, bool RunGenKill,
+      bool PureComputeOut);
 };
 
 // ---- Header-only template implementation ----
-
-template <unsigned K, typename ContainerT>
-bool CallStringInterProceduralDataFlowEngine<
-    K, ContainerT>::isCallToDefinedFunction(llvm::Instruction *Inst,
-                                            const ICFG *ICF) {
-  if (ICF == nullptr || Inst == nullptr || !ICF->isCallSite(Inst)) {
-    return false;
-  }
-  for (auto *Callee : ICF->getCalleesOfCallAt(Inst)) {
-    if (Callee != nullptr && !Callee->isDeclaration() && !Callee->empty()) {
-      return true;
-    }
-  }
-  return false;
-}
 
 template <unsigned K, typename ContainerT>
 void CallStringInterProceduralDataFlowEngine<K, ContainerT>::computeGenKill(
@@ -707,59 +997,35 @@ void CallStringInterProceduralDataFlowEngine<K, ContainerT>::computeGenKill(
 }
 
 template <unsigned K, typename ContainerT>
-void CallStringInterProceduralDataFlowEngine<K, ContainerT>::ensureInitialized(
-    const ContextKey &Key,
-    std::function<void(llvm::Instruction *, ContainerT &)> initializeIN,
-    std::function<void(llvm::Instruction *, ContainerT &)> initializeOUT,
-    ResultTy *DF) {
-  if (DF->hasContext(Key)) {
-    return;
-  }
-  auto &INSet = DF->IN(Key);
-  auto &OUTSet = DF->OUT(Key);
-  initializeIN(Key.Inst, INSet);
-  initializeOUT(Key.Inst, OUTSet);
-}
-
-template <unsigned K, typename ContainerT>
-std::vector<
-    typename CallStringInterProceduralDataFlowEngine<K, ContainerT>::ContextKey>
-CallStringInterProceduralDataFlowEngine<K, ContainerT>::successors(
-    const ContextKey &Key, const ICFG *ICF,
-    dataflow::controlflow::FlowDirection Dir) {
-  std::vector<ContextKey> Result;
+void CallStringInterProceduralDataFlowEngine<K, ContainerT>::computeSuccessors(
+    const ContextKey &Key, CachedICFData &Cache,
+    dataflow::controlflow::FlowDirection Dir, std::vector<ContextKey> &Result) {
+  Result.clear();
   auto *Inst = Key.Inst;
-  auto Ctx = Key.Ctx;
+  const auto &Ctx = Key.Ctx;
 
   if (Dir == dataflow::controlflow::FlowDirection::Backward) {
-    if (ICF->isStartPoint(Inst,
-                          dataflow::controlflow::FlowDirection::Forward)) {
+    if (Cache.ICF->isStartPoint(
+            Inst, dataflow::controlflow::FlowDirection::Forward)) {
       if (!Ctx.empty()) {
         auto CallerCtx = Ctx;
         auto *CallInst = CallerCtx.pop_back();
         if (CallInst != nullptr) {
-          Result.push_back({CallInst, CallerCtx});
+          Result.push_back({CallInst, std::move(CallerCtx)});
         }
-      } else if (K == 0 && ICF != nullptr) {
-        // K=0 is the only context-insensitive mode: entry facts may come from
-        // any caller because the empty call string intentionally identifies the
-        // collapsed caller summary.
-        for (auto *CallInst : ICF->getCallersOf(Inst->getFunction())) {
-          if (CallInst != nullptr) {
-            Result.push_back({CallInst, Ctx});
-          }
+      } else if (K == 0 && Cache.ICF != nullptr) {
+        for (auto *CallInst : Cache.getCallers(Inst->getFunction())) {
+          Result.push_back({CallInst, Ctx});
         }
       }
-      return Result;
+      return;
     }
 
     if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
-      for (auto *Cont : ICF->getReturnSitesOfCallAt(Call)) {
-        if (Cont != nullptr) {
-          Result.push_back({Cont, Ctx});
-        }
+      for (auto *Cont : Cache.getReturnSites(Call)) {
+        Result.push_back({Cont, Ctx});
       }
-      return Result;
+      return;
     }
 
     auto ContCtx = Ctx;
@@ -768,14 +1034,13 @@ CallStringInterProceduralDataFlowEngine<K, ContainerT>::successors(
       CallInstFromCtx = ContCtx.pop_back();
     }
 
-    std::vector<llvm::Instruction *> CallSites;
+    llvm::SmallVector<llvm::Instruction *, 4> CallSites;
     if (CallInstFromCtx != nullptr) {
       CallSites.push_back(CallInstFromCtx);
     } else {
-      for (auto *PredInst : ICF->getPredsOf(
-               Inst, dataflow::controlflow::FlowDirection::Forward)) {
-        if (PredInst != nullptr && llvm::isa<llvm::CallBase>(PredInst)) {
-          for (auto *RetSite : ICF->getReturnSitesOfCallAt(PredInst)) {
+      for (auto *PredInst : Cache.getForwardPreds(Inst)) {
+        if (llvm::isa<llvm::CallBase>(PredInst)) {
+          for (auto *RetSite : Cache.getReturnSites(PredInst)) {
             if (RetSite == Inst) {
               CallSites.push_back(PredInst);
               break;
@@ -790,162 +1055,111 @@ CallStringInterProceduralDataFlowEngine<K, ContainerT>::successors(
       if (CallInstFromCtx == nullptr) {
         ExitCtx.push_back(CallSite);
       }
-      for (auto *Callee : ICF->getCalleesOfCallAt(CallSite)) {
-        if (Callee == nullptr || Callee->isDeclaration() || Callee->empty()) {
-          continue;
-        }
-        for (auto *Exit : ICF->getExitPointsOf(Callee)) {
-          if (Exit != nullptr) {
-            Result.push_back({Exit, ExitCtx});
-          }
+      for (auto *Callee : Cache.getCallees(CallSite)) {
+        for (auto *Exit : Cache.getExitPoints(Callee)) {
+          Result.push_back({Exit, ExitCtx});
         }
       }
     }
 
     if (CallInstFromCtx != nullptr) {
-      for (auto *PredInst : ICF->getPredsOf(
-               Inst, dataflow::controlflow::FlowDirection::Forward)) {
-        if (PredInst != nullptr && PredInst != CallInstFromCtx) {
-          // Stay in the current callee context while moving backward within the
-          // function. The caller frame is only popped when we cross the callee
-          // entry/start-point boundary.
+      for (auto *PredInst : Cache.getForwardPreds(Inst)) {
+        if (PredInst != CallInstFromCtx) {
           Result.push_back({PredInst, Ctx});
         }
       }
-      return Result;
+      return;
     }
 
-    for (auto *PredInst :
-         ICF->getPredsOf(Inst, dataflow::controlflow::FlowDirection::Forward)) {
-      if (PredInst != nullptr) {
-        Result.push_back({PredInst, Ctx});
-      }
+    for (auto *PredInst : Cache.getForwardPreds(Inst)) {
+      Result.push_back({PredInst, Ctx});
     }
-    return Result;
+    return;
   }
 
   if (auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(Inst)) {
     if (!Ctx.empty()) {
       auto CallerCtx = Ctx;
       auto *CallInst = CallerCtx.pop_back();
-      for (auto *Cont : ICF->getReturnSitesOfCallAt(CallInst)) {
-        if (Cont != nullptr) {
-          Result.push_back({Cont, CallerCtx});
-        }
+      for (auto *Cont : Cache.getReturnSites(CallInst)) {
+        Result.push_back({Cont, CallerCtx});
       }
-    } else if (K == 0 && ICF != nullptr) {
-      // K=0 is context-insensitive, so a callee exit flows to all callers.
-      for (auto *CallInst : ICF->getCallersOf(Ret->getFunction())) {
-        for (auto *Cont : ICF->getReturnSitesOfCallAt(CallInst)) {
-          if (Cont != nullptr) {
-            Result.push_back({Cont, Ctx});
-          }
+    } else if (K == 0 && Cache.ICF != nullptr) {
+      for (auto *CallInst : Cache.getCallers(Ret->getFunction())) {
+        for (auto *Cont : Cache.getReturnSites(CallInst)) {
+          Result.push_back({Cont, Ctx});
         }
       }
     }
-    return Result;
+    return;
   }
 
-  if (isCallToDefinedFunction(Inst, ICF)) {
-    // Call-to-return successors always exist (even for defined callees).
-    for (auto *SuccInst : ICF->getReturnSitesOfCallAt(Inst)) {
-      if (SuccInst != nullptr) {
-        Result.push_back({SuccInst, Ctx});
-      }
-    }
-
-    // Call edges to all defined callees.
-    for (auto *Callee : ICF->getCalleesOfCallAt(Inst)) {
-      if (Callee == nullptr || Callee->isDeclaration() || Callee->empty()) {
-        continue;
-      }
-      Context CalleeCtx = Ctx;
-      CalleeCtx.push_back(Inst);
-      for (auto *Start : ICF->getStartPointsOf(Callee)) {
-        if (Start != nullptr) {
-          Result.push_back({Start, CalleeCtx});
-        }
-      }
-    }
-    return Result;
-  }
-
-  for (auto *SuccInst :
-       ICF->getSuccsOf(Inst, dataflow::controlflow::FlowDirection::Forward)) {
-    if (SuccInst != nullptr) {
+  auto Callees = Cache.getCallees(Inst);
+  if (!Callees.empty()) {
+    for (auto *SuccInst : Cache.getReturnSites(Inst)) {
       Result.push_back({SuccInst, Ctx});
     }
+
+    Context CalleeCtx = Ctx;
+    CalleeCtx.push_back(Inst);
+    for (auto *Callee : Callees) {
+      for (auto *Start : Cache.getStartPoints(Callee)) {
+        Result.push_back({Start, CalleeCtx});
+      }
+    }
+    return;
   }
-  return Result;
+
+  for (auto *SuccInst : Cache.getForwardSuccs(Inst)) {
+    Result.push_back({SuccInst, Ctx});
+  }
 }
 
 template <unsigned K, typename ContainerT>
-std::vector<
-    typename CallStringInterProceduralDataFlowEngine<K, ContainerT>::ContextKey>
-CallStringInterProceduralDataFlowEngine<K, ContainerT>::predecessors(
-    const ContextKey &Key,
-    const std::map<llvm::Instruction *, std::vector<llvm::Instruction *>>
-        &CallToReturns,
-    const std::map<llvm::Instruction *, std::vector<llvm::Instruction *>>
-        &ContinuationToCalls,
-    const ICFG *ICF, dataflow::controlflow::FlowDirection Dir) {
-  std::vector<ContextKey> Result;
+void CallStringInterProceduralDataFlowEngine<K, ContainerT>::computePredecessors(
+    const ContextKey &Key, CachedICFData &Cache,
+    dataflow::controlflow::FlowDirection Dir, std::vector<ContextKey> &Result) {
+  Result.clear();
   auto *Inst = Key.Inst;
-  auto Ctx = Key.Ctx;
+  const auto &Ctx = Key.Ctx;
 
   if (Dir == dataflow::controlflow::FlowDirection::Backward) {
     if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Inst)) {
       Context CalleeCtx = Ctx;
       CalleeCtx.push_back(Call);
-      for (auto *Callee : ICF->getCalleesOfCallAt(Call)) {
-        if (Callee == nullptr || Callee->isDeclaration() || Callee->empty()) {
-          continue;
-        }
-        for (auto *Start : ICF->getStartPointsOf(Callee)) {
-          if (Start != nullptr) {
-            Result.push_back({Start, CalleeCtx});
-          }
+      for (auto *Callee : Cache.getCallees(Call)) {
+        for (auto *Start : Cache.getStartPoints(Callee)) {
+          Result.push_back({Start, CalleeCtx});
         }
       }
-      for (auto *Cont : ICF->getReturnSitesOfCallAt(Call)) {
-        if (Cont != nullptr) {
-          Result.push_back({Cont, Ctx});
-        }
+      for (auto *Cont : Cache.getReturnSites(Call)) {
+        Result.push_back({Cont, Ctx});
       }
-      return Result;
+      return;
     }
 
-    if (ICF->isExitInst(Inst, dataflow::controlflow::FlowDirection::Forward)) {
+    if (Cache.ICF->isExitInst(
+            Inst, dataflow::controlflow::FlowDirection::Forward)) {
       if (!Ctx.empty()) {
         auto CallerCtx = Ctx;
         auto *CallInst = CallerCtx.pop_back();
-        for (auto *Cont : ICF->getReturnSitesOfCallAt(CallInst)) {
-          if (Cont != nullptr) {
-            Result.push_back({Cont, CallerCtx});
-          }
+        for (auto *Cont : Cache.getReturnSites(CallInst)) {
+          Result.push_back({Cont, CallerCtx});
         }
-      } else if (K == 0 && ICF != nullptr) {
-        // Only K=0 collapses caller histories into the empty context. For
-        // positive K, [] is the ordinary root call string and does not
-        // enumerate caller continuations at callee exits.
-        for (auto *CallInst : ICF->getCallersOf(Inst->getFunction())) {
-          for (auto *Cont : ICF->getReturnSitesOfCallAt(CallInst)) {
-            if (Cont != nullptr) {
-              Result.push_back({Cont, Ctx});
-            }
+      } else if (K == 0 && Cache.ICF != nullptr) {
+        for (auto *CallInst : Cache.getCallers(Inst->getFunction())) {
+          for (auto *Cont : Cache.getReturnSites(CallInst)) {
+            Result.push_back({Cont, Ctx});
           }
         }
       }
-      return Result;
+      return;
     }
 
-    for (auto *PredInst :
-         ICF->getSuccsOf(Inst, dataflow::controlflow::FlowDirection::Forward)) {
-      if (PredInst != nullptr) {
-        Result.push_back({PredInst, Ctx});
-      }
+    for (auto *PredInst : Cache.getForwardSuccs(Inst)) {
+      Result.push_back({PredInst, Ctx});
     }
-    return Result;
+    return;
   }
 
   if (lotus::llvm_utils::isFunctionEntryInstruction(Inst)) {
@@ -953,45 +1167,31 @@ CallStringInterProceduralDataFlowEngine<K, ContainerT>::predecessors(
       auto CallerCtx = Ctx;
       auto *CallInst = CallerCtx.pop_back();
       if (CallInst != nullptr) {
-        Result.push_back({CallInst, CallerCtx});
+        Result.push_back({CallInst, std::move(CallerCtx)});
       }
-    } else if (K == 0 && ICF != nullptr) {
-      // K=0 is context-insensitive, so the empty call string summarizes all
-      // callers at the callee entry.
-      for (auto *CallInst : ICF->getCallersOf(Inst->getFunction())) {
-        if (CallInst != nullptr) {
-          Result.push_back({CallInst, Ctx});
-        }
+    } else if (K == 0 && Cache.ICF != nullptr) {
+      for (auto *CallInst : Cache.getCallers(Inst->getFunction())) {
+        Result.push_back({CallInst, Ctx});
       }
     }
-    return Result;
+    return;
   }
 
-  auto ContIt = ContinuationToCalls.find(Inst);
-  if (ContIt != ContinuationToCalls.end()) {
-    for (auto *CallInst : ContIt->second) {
-      auto CallToRetIt = CallToReturns.find(CallInst);
-      if (CallToRetIt == CallToReturns.end()) {
-        continue;
-      }
-      Context RetCtx = Ctx;
-      RetCtx.push_back(CallInst);
-      for (auto *RetInst : CallToRetIt->second) {
-        if (RetInst == nullptr) {
-          continue;
-        }
-        Result.push_back({RetInst, RetCtx});
-      }
+  for (auto *CallInst : Cache.getCallsReturningTo(Inst)) {
+    auto Returns = Cache.getReturnsForCall(CallInst);
+    if (Returns.empty()) {
+      continue;
+    }
+    Context RetCtx = Ctx;
+    RetCtx.push_back(CallInst);
+    for (auto *RetInst : Returns) {
+      Result.push_back({RetInst, RetCtx});
     }
   }
 
-  for (auto *PredInst :
-       ICF->getPredsOf(Inst, dataflow::controlflow::FlowDirection::Forward)) {
-    if (PredInst != nullptr) {
-      Result.push_back({PredInst, Ctx});
-    }
+  for (auto *PredInst : Cache.getForwardPreds(Inst)) {
+    Result.push_back({PredInst, Ctx});
   }
-  return Result;
 }
 
 template <unsigned K, typename ContainerT>
@@ -1011,7 +1211,6 @@ CallStringInterProceduralDataFlowEngine<K, ContainerT>::applyForward(
                        ContainerT &OUT, ResultTy *DF)>
         computeOUT,
     std::function<bool(const ContainerT &, const ContainerT &)> equal) {
-  // Assert ICF is non-null rather than silently returning nullptr.
   assert(ICF != nullptr &&
          "CallStringInterProceduralDataFlowEngine::applyForward: "
          "ICF must not be null");
@@ -1070,6 +1269,181 @@ CallStringInterProceduralDataFlowEngine<K, ContainerT>::applyBackward(
 }
 
 template <unsigned K, typename ContainerT>
+template <typename GenFn, typename KillFn, typename InitInFn,
+          typename InitOutFn, typename MergePredFn, typename CompOutFn,
+          typename EqualFn>
+std::unique_ptr<
+    typename CallStringInterProceduralDataFlowEngine<K, ContainerT>::ResultTy>
+CallStringInterProceduralDataFlowEngine<K, ContainerT>::applyFromSeedsImpl(
+    llvm::Module *M, const std::vector<ContextKey> &Seeds, const ICFG *ICF,
+    const std::map<ContextKey, ContainerT> &SeedIns,
+    dataflow::controlflow::FlowDirection Dir, GenFn &&computeGEN,
+    KillFn &&computeKILL, InitInFn &&initializeIN, InitOutFn &&initializeOUT,
+    MergePredFn &&mergePred, CompOutFn &&computeOUT, EqualFn &&equal,
+    bool RunGenKill, bool PureComputeOut) {
+  assert(ICF != nullptr && "CallStringInterProceduralDataFlowEngine::"
+                           "applyFromSeedsImpl: ICF must not be null");
+  if (M == nullptr || (Seeds.empty() && SeedIns.empty())) {
+    return {};
+  }
+
+  auto DF = std::make_unique<ResultTy>();
+  if (RunGenKill) {
+    computeGenKill(M, computeGEN, computeKILL, DF.get());
+  }
+
+  CachedICFData Cache;
+  Cache.ICF = ICF;
+  Cache.Dir = Dir;
+
+  struct NodeSlot {
+    ContextKey Key;
+    ContainerT *InPtr = nullptr;
+    ContainerT *OutPtr = nullptr;
+    uint32_t Depth = 0;
+    uint32_t CtxId = 0;
+    uint32_t InstRPO = 0;
+    bool InQueue = false;
+    bool Processed = false;
+    bool HasSeed = false;
+  };
+
+  struct WorkItem {
+    uint32_t Depth;
+    uint32_t CtxId;
+    uint32_t InstRPO;
+    uint32_t SlotId;
+
+    bool operator<(const WorkItem &Other) const {
+      if (Depth != Other.Depth) {
+        return Depth < Other.Depth;
+      }
+      if (CtxId != Other.CtxId) {
+        return CtxId < Other.CtxId;
+      }
+      if (InstRPO != Other.InstRPO) {
+        return InstRPO > Other.InstRPO;
+      }
+      return SlotId > Other.SlotId;
+    }
+  };
+
+  std::deque<NodeSlot> Slots;
+  std::unordered_map<ContextKey, uint32_t, ContextKeyHash> KeyToSlot;
+  std::unordered_map<Context, uint32_t> CtxToId;
+  uint32_t NextCtxId = 0;
+  std::unordered_map<uint32_t, const ContainerT *> SeedValBySlot;
+  std::priority_queue<WorkItem> Queue;
+
+  auto GetOrInitSlot = [&](const ContextKey &Key) -> uint32_t {
+    auto Res = KeyToSlot.emplace(Key, static_cast<uint32_t>(Slots.size()));
+    if (Res.second) {
+      bool NewlyInserted = false;
+      auto Pair = DF->ensureStoragePair(Key, NewlyInserted);
+      if (NewlyInserted) {
+        initializeIN(Key.Inst, *Pair.first);
+        initializeOUT(Key.Inst, *Pair.second);
+      }
+      auto CIt = CtxToId.try_emplace(Key.Ctx, NextCtxId);
+      if (CIt.second) {
+        ++NextCtxId;
+      }
+      Slots.push_back(NodeSlot{Key, Pair.first, Pair.second,
+                               static_cast<uint32_t>(Key.Ctx.size()),
+                               CIt.first->second, Cache.getInstRPO(Key.Inst),
+                               false, false, false});
+    }
+    return Res.first->second;
+  };
+
+  auto EnqueueSlot = [&](uint32_t SlotId) {
+    NodeSlot &Slot = Slots[SlotId];
+    if (!Slot.InQueue) {
+      Slot.InQueue = true;
+      Queue.push(WorkItem{Slot.Depth, Slot.CtxId, Slot.InstRPO, SlotId});
+    }
+  };
+
+  for (const auto &Seed : Seeds) {
+    EnqueueSlot(GetOrInitSlot(Seed));
+  }
+  for (const auto &Seed : SeedIns) {
+    uint32_t SlotId = GetOrInitSlot(Seed.first);
+    Slots[SlotId].HasSeed = true;
+    SeedValBySlot[SlotId] = &Seed.second;
+    *Slots[SlotId].InPtr = Seed.second;
+    EnqueueSlot(SlotId);
+  }
+
+  std::vector<ContextKey> NeighborKeys;
+  std::vector<uint32_t> NeighborSlots;
+  ContainerT NewIn;
+  ContainerT OldOut;
+
+  while (!Queue.empty()) {
+    const uint32_t CurId = Queue.top().SlotId;
+    Queue.pop();
+    NodeSlot &CurSlot = Slots[CurId];
+    CurSlot.InQueue = false;
+
+    const bool FirstProcess = !CurSlot.Processed;
+    CurSlot.Processed = true;
+
+    const ContextKey CurrentKey = CurSlot.Key;
+    ContainerT *InPtr = CurSlot.InPtr;
+    ContainerT *OutPtr = CurSlot.OutPtr;
+
+    computePredecessors(CurrentKey, Cache, Dir, NeighborKeys);
+    NeighborSlots.clear();
+    NeighborSlots.reserve(NeighborKeys.size());
+    for (const auto &PredKey : NeighborKeys) {
+      NeighborSlots.push_back(GetOrInitSlot(PredKey));
+    }
+
+    if (CurSlot.HasSeed) {
+      NewIn = *SeedValBySlot[CurId];
+      for (size_t I = 0; I < NeighborKeys.size(); ++I) {
+        mergePred(CurrentKey.Inst, NeighborKeys[I].Inst, NeighborKeys[I].Ctx,
+                  CurrentKey.Ctx, *Slots[NeighborSlots[I]].OutPtr, NewIn,
+                  /*FirstPred=*/false, DF.get());
+      }
+    } else if (NeighborKeys.empty()) {
+      initializeIN(CurrentKey.Inst, NewIn);
+    } else {
+      for (size_t I = 0; I < NeighborKeys.size(); ++I) {
+        mergePred(CurrentKey.Inst, NeighborKeys[I].Inst, NeighborKeys[I].Ctx,
+                  CurrentKey.Ctx, *Slots[NeighborSlots[I]].OutPtr, NewIn,
+                  /*FirstPred=*/(I == 0), DF.get());
+      }
+    }
+
+    const bool InChanged = !equal(NewIn, *InPtr);
+    if (InChanged) {
+      std::swap(*InPtr, NewIn);
+    }
+
+    bool OutChanged = false;
+    if (FirstProcess) {
+      computeOUT(CurrentKey.Inst, CurrentKey.Ctx, *InPtr, *OutPtr, DF.get());
+      OutChanged = true;
+    } else if (!PureComputeOut || InChanged) {
+      OldOut = *OutPtr;
+      computeOUT(CurrentKey.Inst, CurrentKey.Ctx, *InPtr, *OutPtr, DF.get());
+      OutChanged = !equal(*OutPtr, OldOut);
+    }
+
+    if (FirstProcess || OutChanged || InChanged) {
+      computeSuccessors(CurrentKey, Cache, Dir, NeighborKeys);
+      for (const auto &SuccKey : NeighborKeys) {
+        EnqueueSlot(GetOrInitSlot(SuccKey));
+      }
+    }
+  }
+
+  return DF;
+}
+
+template <unsigned K, typename ContainerT>
 std::unique_ptr<
     typename CallStringInterProceduralDataFlowEngine<K, ContainerT>::ResultTy>
 CallStringInterProceduralDataFlowEngine<K, ContainerT>::applyForwardFromSeeds(
@@ -1087,119 +1461,23 @@ CallStringInterProceduralDataFlowEngine<K, ContainerT>::applyForwardFromSeeds(
                        ContainerT &OUT, ResultTy *DF)>
         computeOUT,
     std::function<bool(const ContainerT &, const ContainerT &)> equal) {
-  // Assert ICF is non-null.
-  assert(ICF != nullptr && "CallStringInterProceduralDataFlowEngine::"
-                           "applyForwardFromSeeds: ICF must not be null");
-  if (M == nullptr || (Seeds.empty() && SeedIns.empty())) {
-    return {};
-  }
-
-  auto DF = std::make_unique<ResultTy>();
-  computeGenKill(M, computeGEN, computeKILL, DF.get());
-
-  std::map<llvm::Instruction *, std::vector<llvm::Instruction *>> CallToReturns;
-  std::map<llvm::Instruction *, std::vector<llvm::Instruction *>>
-      ContinuationToCalls;
-  for (auto &F : *M) {
-    if (F.isDeclaration()) {
-      continue;
+  auto MergeAdapter = [&](llvm::Instruction *Inst,
+                          llvm::Instruction *PredInst, const Context &PredCtx,
+                          const Context &CurrentCtx, const ContainerT &,
+                          ContainerT &IN, bool FirstPred, ResultTy *DF) {
+    if (FirstPred) {
+      initializeIN(Inst, IN);
     }
-    for (auto &BB : F) {
-      for (auto &I : BB) {
-        if (ICF->isCallSite(&I)) {
-          for (auto *Cont : ICF->getReturnSitesOfCallAt(&I)) {
-            if (Cont != nullptr) {
-              ContinuationToCalls[Cont].push_back(&I);
-            }
-          }
-        }
-
-        if (isCallToDefinedFunction(&I, ICF)) {
-          std::vector<llvm::Instruction *> Returns;
-          for (auto *Callee : ICF->getCalleesOfCallAt(&I)) {
-            if (Callee == nullptr) {
-              continue;
-            }
-            auto CalleeReturns = ICF->getExitPointsOf(Callee);
-            for (auto *RetInst : CalleeReturns) {
-              if (RetInst != nullptr) {
-                Returns.push_back(RetInst);
-              }
-            }
-          }
-          CallToReturns[&I] = std::move(Returns);
-        }
-      }
-    }
-  }
-
-  WorkQueue Queue;
-  std::set<ContextKey> InQueue;
-  std::set<ContextKey> Processed;
-
-  auto Enqueue = [&](const ContextKey &Key) {
-    if (InQueue.insert(Key).second) {
-      Queue.push_back(Key);
-    }
+    computeIN(Inst, PredInst, PredCtx, CurrentCtx, IN, DF);
   };
-
-  for (const auto &Seed : Seeds) {
-    Enqueue(Seed);
-  }
-  for (const auto &Seed : SeedIns) {
-    Enqueue(Seed.first);
-  }
-
-  // Inject explicit boundary facts for the exact seeded (instruction, context)
-  // pairs before fixpoint iteration starts.
-  for (const auto &Seed : SeedIns) {
-    ensureInitialized(Seed.first, initializeIN, initializeOUT, DF.get());
-    DF->IN(Seed.first) = Seed.second;
-  }
-
-  while (!Queue.empty()) {
-    ContextKey Current = Queue.front();
-    Queue.pop_front();
-    InQueue.erase(Current);
-
-    const bool FirstProcess = Processed.insert(Current).second;
-    ensureInitialized(Current, initializeIN, initializeOUT, DF.get());
-
-    auto &InSet = DF->IN(Current);
-    ContainerT OldIn = InSet;
-    ContainerT NewIn;
-    initializeIN(Current.Inst, NewIn);
-    {
-      auto SeedIt = SeedIns.find(Current);
-      if (SeedIt != SeedIns.end()) {
-        // Preserve explicit boundary facts while still recomputing predecessor
-        // contributions from scratch.
-        NewIn = SeedIt->second;
-      }
-    }
-
-    for (const auto &PredKey :
-         predecessors(Current, CallToReturns, ContinuationToCalls, ICF,
-                      dataflow::controlflow::FlowDirection::Forward)) {
-      ensureInitialized(PredKey, initializeIN, initializeOUT, DF.get());
-      computeIN(Current.Inst, PredKey.Inst, PredKey.Ctx, Current.Ctx, NewIn,
-                DF.get());
-    }
-    InSet = std::move(NewIn);
-
-    auto &OutSet = DF->OUT(Current);
-    ContainerT OldOut = OutSet;
-    computeOUT(Current.Inst, Current.Ctx, OutSet, DF.get());
-
-    if (FirstProcess || !equal(OutSet, OldOut) || !equal(InSet, OldIn)) {
-      for (const auto &SuccKey : successors(
-               Current, ICF, dataflow::controlflow::FlowDirection::Forward)) {
-        Enqueue(SuccKey);
-      }
-    }
-  }
-
-  return DF;
+  auto OutAdapter = [&](llvm::Instruction *Inst, const Context &Ctx,
+                        const ContainerT &, ContainerT &OUT, ResultTy *DF) {
+    computeOUT(Inst, Ctx, OUT, DF);
+  };
+  return applyFromSeedsImpl(
+      M, Seeds, ICF, SeedIns, dataflow::controlflow::FlowDirection::Forward,
+      computeGEN, computeKILL, initializeIN, initializeOUT, MergeAdapter,
+      OutAdapter, equal, /*RunGenKill=*/true, /*PureComputeOut=*/false);
 }
 
 template <unsigned K, typename ContainerT>
@@ -1220,114 +1498,23 @@ CallStringInterProceduralDataFlowEngine<K, ContainerT>::applyBackwardFromSeeds(
                        ContainerT &OUT, ResultTy *DF)>
         computeOUT,
     std::function<bool(const ContainerT &, const ContainerT &)> equal) {
-  assert(ICF != nullptr && "CallStringInterProceduralDataFlowEngine::"
-                           "applyBackwardFromSeeds: ICF must not be null");
-  if (M == nullptr || (Seeds.empty() && SeedIns.empty())) {
-    return {};
-  }
-
-  auto DF = std::make_unique<ResultTy>();
-  computeGenKill(M, computeGEN, computeKILL, DF.get());
-
-  std::map<llvm::Instruction *, std::vector<llvm::Instruction *>> CallToReturns;
-  std::map<llvm::Instruction *, std::vector<llvm::Instruction *>>
-      ContinuationToCalls;
-  for (auto &F : *M) {
-    if (F.isDeclaration()) {
-      continue;
+  auto MergeAdapter = [&](llvm::Instruction *Inst,
+                          llvm::Instruction *PredInst, const Context &PredCtx,
+                          const Context &CurrentCtx, const ContainerT &,
+                          ContainerT &IN, bool FirstPred, ResultTy *DF) {
+    if (FirstPred) {
+      initializeIN(Inst, IN);
     }
-    for (auto &BB : F) {
-      for (auto &I : BB) {
-        if (ICF->isCallSite(&I)) {
-          for (auto *Cont : ICF->getReturnSitesOfCallAt(&I)) {
-            if (Cont != nullptr) {
-              ContinuationToCalls[Cont].push_back(&I);
-            }
-          }
-        }
-
-        if (isCallToDefinedFunction(&I, ICF)) {
-          std::vector<llvm::Instruction *> Returns;
-          for (auto *Callee : ICF->getCalleesOfCallAt(&I)) {
-            if (Callee == nullptr) {
-              continue;
-            }
-            auto CalleeReturns = ICF->getExitPointsOf(Callee);
-            for (auto *RetInst : CalleeReturns) {
-              if (RetInst != nullptr) {
-                Returns.push_back(RetInst);
-              }
-            }
-          }
-          CallToReturns[&I] = std::move(Returns);
-        }
-      }
-    }
-  }
-
-  WorkQueue Queue;
-  std::set<ContextKey> InQueue;
-  std::set<ContextKey> Processed;
-
-  auto Enqueue = [&](const ContextKey &Key) {
-    if (InQueue.insert(Key).second) {
-      Queue.push_back(Key);
-    }
+    computeIN(Inst, PredInst, PredCtx, CurrentCtx, IN, DF);
   };
-
-  for (const auto &Seed : Seeds) {
-    Enqueue(Seed);
-  }
-  for (const auto &Seed : SeedIns) {
-    Enqueue(Seed.first);
-  }
-
-  for (const auto &Seed : SeedIns) {
-    ensureInitialized(Seed.first, initializeIN, initializeOUT, DF.get());
-    DF->IN(Seed.first) = Seed.second;
-  }
-
-  while (!Queue.empty()) {
-    ContextKey Current = Queue.front();
-    Queue.pop_front();
-    InQueue.erase(Current);
-
-    const bool FirstProcess = Processed.insert(Current).second;
-    ensureInitialized(Current, initializeIN, initializeOUT, DF.get());
-
-    auto &InSet = DF->IN(Current);
-    ContainerT OldIn = InSet;
-    ContainerT NewIn;
-    initializeIN(Current.Inst, NewIn);
-    {
-      auto SeedIt = SeedIns.find(Current);
-      if (SeedIt != SeedIns.end()) {
-        NewIn = SeedIt->second;
-      }
-    }
-
-    for (const auto &PredKey :
-         predecessors(Current, CallToReturns, ContinuationToCalls, ICF,
-                      dataflow::controlflow::FlowDirection::Backward)) {
-      ensureInitialized(PredKey, initializeIN, initializeOUT, DF.get());
-      computeIN(Current.Inst, PredKey.Inst, PredKey.Ctx, Current.Ctx, NewIn,
-                DF.get());
-    }
-    InSet = std::move(NewIn);
-
-    auto &OutSet = DF->OUT(Current);
-    ContainerT OldOut = OutSet;
-    computeOUT(Current.Inst, Current.Ctx, OutSet, DF.get());
-
-    if (FirstProcess || !equal(OutSet, OldOut) || !equal(InSet, OldIn)) {
-      for (const auto &SuccKey : successors(
-               Current, ICF, dataflow::controlflow::FlowDirection::Backward)) {
-        Enqueue(SuccKey);
-      }
-    }
-  }
-
-  return DF;
+  auto OutAdapter = [&](llvm::Instruction *Inst, const Context &Ctx,
+                        const ContainerT &, ContainerT &OUT, ResultTy *DF) {
+    computeOUT(Inst, Ctx, OUT, DF);
+  };
+  return applyFromSeedsImpl(
+      M, Seeds, ICF, SeedIns, dataflow::controlflow::FlowDirection::Backward,
+      computeGEN, computeKILL, initializeIN, initializeOUT, MergeAdapter,
+      OutAdapter, equal, /*RunGenKill=*/true, /*PureComputeOut=*/false);
 }
 
 } // namespace dataflow

@@ -4,6 +4,7 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "../InternalHelpers.h"
 #include "Dataflow/Mono/LLVM/Problem.h"
 #include "Dataflow/Mono/Solver/InterSolver.h"
 
@@ -52,30 +53,6 @@ ConstantPropagationValue resolveValue(const ConstantPropagationMap &In,
   }
 
   return makeTop();
-}
-
-std::vector<Function *>
-resolveIndirectCalleesWithAA(Instruction *CallSite,
-                             lotus::AliasAnalysisWrapper *AA) {
-  std::vector<Function *> Callees;
-  auto *Call = dyn_cast_or_null<CallBase>(CallSite);
-  if (Call == nullptr || AA == nullptr || !AA->isInitialized()) {
-    return Callees;
-  }
-
-  std::vector<const Function *> Targets;
-  AA->getIndirectCallTargets(Call, Targets);
-  for (const auto *Target : Targets) {
-    if (Target == nullptr) {
-      continue;
-    }
-    auto *MutableTarget = const_cast<Function *>(Target);
-    if (std::find(Callees.begin(), Callees.end(), MutableTarget) ==
-        Callees.end()) {
-      Callees.push_back(MutableTarget);
-    }
-  }
-  return Callees;
 }
 
 ConstantPropagationValue evalBinaryOp(unsigned Opcode,
@@ -133,7 +110,7 @@ public:
                                         lotus::AliasAnalysisWrapper *AA)
       : InterMonoProblem<ConstantPropagationAnalysisTypes>(
             std::vector<Function *>{Entry}, AA),
-        AA(AA) {}
+        AA(AA), Memo(AA) {}
 
   ConstantPropagationMap normalFlow(Instruction *Inst,
                                     const ConstantPropagationMap &In) override {
@@ -308,7 +285,7 @@ public:
 
   std::vector<Function *>
   resolve_indirect_callees(Instruction *CallSite) const override {
-    auto Callees = resolveIndirectCalleesWithAA(CallSite, AA);
+    auto Callees = detail::resolveIndirectCalleesWithAA(CallSite, AA);
     if (!Callees.empty()) {
       return Callees;
     }
@@ -318,6 +295,7 @@ public:
 
 private:
   lotus::AliasAnalysisWrapper *AA;
+  mutable detail::AliasMemoizer Memo;
 
   // weakJoin: for may-aliased pointers, conflicting values → Top (unknown),
   // not Bottom (unreachable).
@@ -330,52 +308,9 @@ private:
     return makeTop();
   }
 
-  void collectAliasedPointers(const Value *Ptr,
-                              const ConstantPropagationMap &State,
-                              std::vector<const Value *> &MustAliases,
-                              std::vector<const Value *> &MayAliases) const {
-    if (Ptr == nullptr || !Ptr->getType()->isPointerTy()) {
-      return;
-    }
-
-    const bool HaveAA = AA != nullptr && AA->isInitialized();
-    const Value *PtrBase = Ptr->stripPointerCasts();
-    auto Add = [&](const Value *Candidate) {
-      if (Candidate == nullptr || !Candidate->getType()->isPointerTy()) {
-        return;
-      }
-      const Value *CandidateBase = Candidate->stripPointerCasts();
-      if (PtrBase != nullptr && CandidateBase != nullptr &&
-          PtrBase == CandidateBase) {
-        MustAliases.push_back(Candidate);
-        return;
-      }
-      if (Candidate == Ptr) {
-        MustAliases.push_back(Candidate);
-        return;
-      }
-      if (!HaveAA) {
-        MayAliases.push_back(Candidate);
-        return;
-      }
-      auto Res = AA->query(Ptr, Candidate);
-      if (Res == AliasResult::MustAlias) {
-        MustAliases.push_back(Candidate);
-      } else if (Res != AliasResult::NoAlias) {
-        MayAliases.push_back(Candidate);
-      }
-    };
-
-    Add(Ptr);
-    for (const auto &Entry : State) {
-      Add(Entry.first);
-    }
-  }
-
   ConstantPropagationValue
   resolveAliasValue(const Value *Ptr, const ConstantPropagationMap &In) const {
-    if (AA == nullptr || !AA->isInitialized() || Ptr == nullptr ||
-        !Ptr->getType()->isPointerTy()) {
+    if (!Memo.hasAA() || Ptr == nullptr || !Ptr->getType()->isPointerTy()) {
       return makeTop();
     }
 
@@ -386,17 +321,13 @@ private:
       if (Alias == nullptr || !Alias->getType()->isPointerTy()) {
         continue;
       }
-      if (AA->query(Ptr, Alias) == AliasResult::NoAlias) {
-        continue;
-      }
-      auto It = In.find(Alias);
-      if (It == In.end()) {
+      if (Memo.queryCached(Ptr, Alias) == AliasResult::NoAlias) {
         continue;
       }
       if (!Found) {
-        Val = It->second;
+        Val = Entry.second;
         Found = true;
-      } else if (!equalValue(Val, It->second)) {
+      } else if (!equalValue(Val, Entry.second)) {
         // Multiple aliases disagree → unknown (Top), not unreachable (Bottom).
         return makeTop();
       }
@@ -406,23 +337,21 @@ private:
 
   void writeAliases(const Value *Ptr, const ConstantPropagationValue &Val,
                     ConstantPropagationMap &Out) const {
-    std::vector<const Value *> MustAliases;
-    std::vector<const Value *> MayAliases;
-    collectAliasedPointers(Ptr, Out, MustAliases, MayAliases);
-
-    for (const auto *Alias : MustAliases) {
-      if (Alias != nullptr) {
-        Out[Alias] = Val;
-      }
+    if (Ptr == nullptr || !Ptr->getType()->isPointerTy()) {
+      return;
     }
-
-    for (const auto *Alias : MayAliases) {
-      if (Alias == nullptr) {
+    for (auto &Entry : Out) {
+      const Value *Candidate = Entry.first;
+      if (Candidate == nullptr || Candidate == Ptr ||
+          !Candidate->getType()->isPointerTy()) {
         continue;
       }
-      auto It = Out.find(Alias);
-      auto OldVal = It != Out.end() ? It->second : makeTop();
-      Out[Alias] = weakJoin(OldVal, Val);
+      auto Cls = Memo.classifyPair(Ptr, Candidate);
+      if (Cls == detail::AliasMemoizer::AliasClass::MustAlias) {
+        Entry.second = Val;
+      } else if (Cls == detail::AliasMemoizer::AliasClass::MayAlias) {
+        Entry.second = weakJoin(Entry.second, Val);
+      }
     }
   }
 };
@@ -436,20 +365,14 @@ runInterMonoConstantPropagation(Function *Entry) {
     return Result;
   }
 
-  auto AA = std::make_unique<lotus::AliasAnalysisWrapper>(
-      *Entry->getParent(),
-      lotus::AAConfig(lotus::AAConfig::Implementation::DyckAA,
-                      lotus::AAConfig::ContextSensitivity::None, 0, true,
-                      lotus::AAConfig::Solver::Default));
+  auto AA = detail::getOrCreateSharedDyckAA(Entry);
   InterMonoConstantPropagation Problem(Entry, AA.get());
   InterMonoSolver<ConstantPropagationAnalysisTypes,
                   kDefaultConstantPropagationCallStringLength>
       Solver(Problem);
   Solver.solve();
 
-  if (const auto *Raw = Solver.getResults()) {
-    Result.Results = std::make_unique<InterMonoConstantPropagationResult>(*Raw);
-  }
+  Result.Results = Solver.takeResults();
   return Result;
 }
 

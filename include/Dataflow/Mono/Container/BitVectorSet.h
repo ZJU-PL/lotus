@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <memory>
 #include <vector>
 
 namespace mono {
@@ -42,6 +43,27 @@ namespace mono {
  */
 template <typename T> class BitVectorSet {
 public:
+  static constexpr size_t npos = static_cast<size_t>(-1);
+
+  struct Universe {
+    llvm::DenseMap<T, size_t> ElementToIndex;
+    std::vector<T> IndexToElement;
+  };
+  using UniversePtr = std::shared_ptr<const Universe>;
+
+  /**
+   * @brief Builds an immutable shared universe descriptor.
+   */
+  static UniversePtr createUniverse(const std::vector<T> &UniverseElements) {
+    auto U = std::make_shared<Universe>();
+    U->ElementToIndex.reserve(UniverseElements.size());
+    U->IndexToElement = UniverseElements;
+    for (size_t I = 0; I < UniverseElements.size(); ++I) {
+      U->ElementToIndex[UniverseElements[I]] = I;
+    }
+    return U;
+  }
+
   /**
    * @brief Constructs an empty bit-vector set with no universe
    *
@@ -52,10 +74,17 @@ public:
   /**
    * @brief Constructs a bit-vector set with the given universe
    *
-   * @param Universe The complete set of possible elements
+   * @param UniverseElements The complete set of possible elements
    */
-  explicit BitVectorSet(const std::vector<T> &Universe) {
-    setUniverse(Universe);
+  explicit BitVectorSet(const std::vector<T> &UniverseElements) {
+    setUniverse(UniverseElements);
+  }
+
+  /**
+   * @brief Constructs an empty bit-vector set sharing an immutable universe
+   */
+  explicit BitVectorSet(UniversePtr SharedUniverse) {
+    setUniverse(std::move(SharedUniverse));
   }
 
   /**
@@ -65,17 +94,49 @@ public:
    * BitVectorSets in a dataflow analysis should share the same universe for
    * correctness.
    *
-   * @param Universe The complete set of possible elements
+   * @param UniverseElements The complete set of possible elements
    */
-  void setUniverse(const std::vector<T> &Universe) {
-    ElementToIndex.clear();
-    IndexToElement.clear();
-    for (size_t I = 0; I < Universe.size(); ++I) {
-      ElementToIndex[Universe[I]] = I;
-      IndexToElement.push_back(Universe[I]);
-    }
-    Bits.resize(Universe.size());
+  void setUniverse(const std::vector<T> &UniverseElements) {
+    setUniverse(createUniverse(UniverseElements));
   }
+
+  /**
+   * @brief Shares a pre-built immutable universe descriptor
+   */
+  void setUniverse(UniversePtr SharedUniverse) {
+    Univ = std::move(SharedUniverse);
+    Bits.clear();
+    Bits.resize(Univ ? Univ->IndexToElement.size() : 0);
+  }
+
+  const UniversePtr &getUniverse() const { return Univ; }
+
+  size_t getIndex(const T &Elem) const {
+    if (!Univ) {
+      return npos;
+    }
+    auto It = Univ->ElementToIndex.find(Elem);
+    return It == Univ->ElementToIndex.end() ? npos : It->second;
+  }
+
+  const T &elementAt(size_t Idx) const { return Univ->IndexToElement[Idx]; }
+
+  bool insertIndex(size_t Idx) {
+    bool WasPresent = Bits.test(Idx);
+    Bits.set(Idx);
+    return !WasPresent;
+  }
+
+  bool eraseIndex(size_t Idx) {
+    bool WasPresent = Bits.test(Idx);
+    Bits.reset(Idx);
+    return WasPresent;
+  }
+
+  bool containsIndex(size_t Idx) const { return Bits.test(Idx); }
+
+  int findFirst() const { return Bits.find_first(); }
+  int findNext(int Idx) const { return Bits.find_next(Idx); }
 
   /**
    * @brief Inserts an element into the set
@@ -84,8 +145,11 @@ public:
    * @return true if the element was inserted, false if already present
    */
   bool insert(const T &Elem) {
-    auto It = ElementToIndex.find(Elem);
-    if (It == ElementToIndex.end()) {
+    if (!Univ) {
+      return false;
+    }
+    auto It = Univ->ElementToIndex.find(Elem);
+    if (It == Univ->ElementToIndex.end()) {
       // Element not in universe - silently ignore (matches std::set behavior
       // for invalid elements in a bounded domain)
       return false;
@@ -103,8 +167,11 @@ public:
    * @return true if the element was removed, false if not present
    */
   bool erase(const T &Elem) {
-    auto It = ElementToIndex.find(Elem);
-    if (It == ElementToIndex.end()) {
+    if (!Univ) {
+      return false;
+    }
+    auto It = Univ->ElementToIndex.find(Elem);
+    if (It == Univ->ElementToIndex.end()) {
       return false;
     }
     size_t Idx = It->second;
@@ -120,8 +187,11 @@ public:
    * @return true if the element is present
    */
   bool contains(const T &Elem) const {
-    auto It = ElementToIndex.find(Elem);
-    if (It == ElementToIndex.end()) {
+    if (!Univ) {
+      return false;
+    }
+    auto It = Univ->ElementToIndex.find(Elem);
+    if (It == Univ->ElementToIndex.end()) {
       return false;
     }
     return Bits.test(It->second);
@@ -216,13 +286,14 @@ public:
       advance();
     }
 
-    reference operator*() const { return Parent->IndexToElement[CurrentIdx]; }
+    reference operator*() const { return Parent->Univ->IndexToElement[CurrentIdx]; }
 
-    pointer operator->() const { return &Parent->IndexToElement[CurrentIdx]; }
+    pointer operator->() const { return &Parent->Univ->IndexToElement[CurrentIdx]; }
 
     iterator &operator++() {
-      ++CurrentIdx;
-      advance();
+      const int Limit = static_cast<int>(Parent->Bits.size());
+      int Next = Parent->Bits.find_next(CurrentIdx);
+      CurrentIdx = (Next < 0) ? Limit : Next;
       return *this;
     }
 
@@ -239,35 +310,47 @@ public:
     bool operator!=(const iterator &Other) const { return !(*this == Other); }
 
   private:
+    iterator(const BitVectorSet *Parent, int Idx, bool /*Aligned*/)
+        : Parent(Parent), CurrentIdx(Idx) {}
+
     void advance() {
-      while (CurrentIdx < static_cast<int>(Parent->Bits.size()) &&
-             !Parent->Bits.test(CurrentIdx)) {
-        ++CurrentIdx;
+      const int Limit = static_cast<int>(Parent->Bits.size());
+      if (CurrentIdx < 0) {
+        CurrentIdx = 0;
+      }
+      if (CurrentIdx < Limit && !Parent->Bits.test(CurrentIdx)) {
+        int Next = Parent->Bits.find_next(CurrentIdx);
+        CurrentIdx = (Next < 0) ? Limit : Next;
       }
     }
 
+    friend class BitVectorSet;
     const BitVectorSet *Parent;
     int CurrentIdx;
   };
 
-  iterator begin() const { return iterator(this, 0); }
+  iterator begin() const {
+    int First = Bits.find_first();
+    int Limit = static_cast<int>(Bits.size());
+    return iterator(this, First < 0 ? Limit : First, true);
+  }
 
-  iterator end() const { return iterator(this, Bits.size()); }
+  iterator end() const { return iterator(this, static_cast<int>(Bits.size()), true); }
 
   /**
    * @brief Returns the underlying bit-vector (for advanced use cases)
    */
   const llvm::BitVector &getBits() const { return Bits; }
+  llvm::BitVector &getBits() { return Bits; }
 
   /**
    * @brief Returns the universe size
    */
-  size_t universeSize() const { return IndexToElement.size(); }
+  size_t universeSize() const { return Univ ? Univ->IndexToElement.size() : 0; }
 
 private:
   llvm::BitVector Bits;
-  llvm::DenseMap<T, size_t> ElementToIndex;
-  std::vector<T> IndexToElement;
+  UniversePtr Univ;
 };
 
 /**
