@@ -2,7 +2,6 @@
 
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
-#include "Dataflow/APA/Solver/Inter/Modular/Solver.h"
 
 namespace elimination {
 namespace {
@@ -107,32 +106,6 @@ runInterSummaryElimReachability(llvm::Function *Entry,
   }
   Out.setSolveStatus(Status);
   Out.setSummarySolveDiagnostics(Solver.resultDiagnostics());
-  return Out;
-}
-
-InterReachabilityResult
-runModularInterReachability(llvm::Function *Entry,
-                            const dataflow::controlflow::InterCFG *ICF,
-                            PathSummaryEquationOptions Options) {
-  InterReachabilityResult Out;
-  if (Entry == nullptr || Entry->isDeclaration()) {
-    return Out;
-  }
-
-  std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
-  if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
-    ICF = OwnedICF.get();
-  }
-
-  InterElimReachableProblem Problem(Entry, ICF);
-  ModularInterSummaryDriver<InterReachabilityAnalysisTypes,
-                            kDefaultInterElimReachabilityCallStringLength>
-      Driver(Problem, *ICF, Options);
-  // Reachability seed: the entry procedure starts reachable (fact = true).
-  Out =
-      Driver.solve(std::vector<llvm::Function *>{Entry}, /*InitialFact=*/true);
   return Out;
 }
 

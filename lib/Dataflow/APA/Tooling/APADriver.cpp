@@ -199,8 +199,7 @@ void validateDriverOptions(APADriverOptions &Opts) {
         "hybrid-no-star");
   }
   elimination::order::validateOrderConfiguration(buildOrderOpts(Opts), Policy);
-  if (Opts.InterEngine != "context" && Opts.InterEngine != "expanded" &&
-      Opts.InterEngine != "modular") {
+  if (Opts.InterEngine != "context" && Opts.InterEngine != "expanded") {
     throw std::invalid_argument("unknown interprocedural engine: " +
                                 Opts.InterEngine);
   }
@@ -236,10 +235,6 @@ void validateDriverOptions(APADriverOptions &Opts) {
   if (Opts.InterCallEdgeCache && !Opts.InterCallsiteDeltaSchedule) {
     throw std::invalid_argument(
         "--inter-call-edge-cache requires --inter-callsite-delta-schedule");
-  }
-  if (Opts.InterEngine == "modular" && Opts.Analysis != "inter_reachable") {
-    throw std::invalid_argument(
-        "the modular CLI currently supports inter_reachable only");
   }
   if (Opts.MemoInterp) {
     std::stringstream Names(Opts.Analysis);
@@ -800,18 +795,6 @@ void runInterSign(raw_ostream &OS, Module &M, Function &Entry,
 
 void runInterReachable(raw_ostream &OS, Module &M, Function &Entry,
                        const APADriverOptions &Opts, APADriverState &State) {
-  if (Opts.InterEngine == "modular") {
-    auto SummaryOpts = buildInterSummaryOpts(Opts);
-    runInterSummaryAnalysis(
-        OS, M, Entry, Opts, State,
-        [&](Function &F) {
-          return elimination::runModularInterReachability(&F, nullptr, SummaryOpts);
-        },
-        [&](const auto &Key, const auto &Result, const auto &) {
-          OS << (Result.IN(Key) ? "true" : "false");
-        });
-    return;
-  }
   if (Opts.InterEngine == "expanded") {
     runInterSummaryReachable(OS, M, Entry, Opts, State);
     return;

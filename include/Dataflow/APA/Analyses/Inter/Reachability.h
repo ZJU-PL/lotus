@@ -23,11 +23,4 @@ InterReachabilityResult runInterSummaryElimReachability(
     llvm::Function *Entry, const dataflow::controlflow::InterCFG *ICF = nullptr,
     PathSummaryEquationOptions Options = {});
 
-// Modular (E6) variant: builds per-procedure summaries and interprets them with
-// a context-insensitive (functional) fixpoint. Opt-in alternative to the
-// whole-program ForwardInterSummarySolver above.
-InterReachabilityResult runModularInterReachability(
-    llvm::Function *Entry, const dataflow::controlflow::InterCFG *ICF = nullptr,
-    PathSummaryEquationOptions Options = {});
-
 } // namespace elimination

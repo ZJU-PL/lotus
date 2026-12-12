@@ -14,9 +14,6 @@ lotus_collect_test_sources(dataflow_tests
   InterAffineCastAndArithmeticTest.cpp
   InterAffineBitwiseCongruenceTest.cpp
   InterSummaryTransferTest.cpp
-  CallGraphSCCTest.cpp
-  ModularInterSummarySolverTest.cpp
-  ModularInterSummaryDriverTest.cpp
   PathSummaryEquationSolverTest.cpp
   OrderTest.cpp
   OnlineOrderTest.cpp

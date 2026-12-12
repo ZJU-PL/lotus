@@ -141,7 +141,7 @@ static cl::opt<unsigned>
                  cl::init(1));
 static cl::opt<std::string>
     InterEngineOpt("inter-engine",
-                   cl::desc("Interprocedural model: context|expanded|modular"),
+                   cl::desc("Interprocedural model: context|expanded"),
                    cl::init("context"));
 static cl::opt<bool> InterPrefixEvalOpt(
     "inter-prefix-eval",

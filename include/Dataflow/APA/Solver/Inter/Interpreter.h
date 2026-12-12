@@ -36,13 +36,6 @@ public:
                              Atom.RetSite, In);
     case atom_t::Kind::CallToRet:
       return applyCallToRet(Atom.CallSite, Atom.RetSite, Atom.Callees, In);
-    case atom_t::Kind::SummaryCall:
-      // Unreachable here: SummaryCall atoms are produced only by the modular
-      // interprocedural solver (E6), whose evaluator carries the summary table
-      // needed to evaluate them. This whole-program evaluator never sees one.
-      // Return the same neutral value as the fallback below (bottom()); allTop()
-      // is not part of every inter client's problem interface.
-      return Problem.bottom();
     }
     return Problem.bottom();
   }

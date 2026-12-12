@@ -261,12 +261,6 @@ TEST_F(APATest, OnlinePoliciesPreserveInterproceduralLoopFactsAndDiagnostics) {
     EXPECT_GT(R.summarySolveDiagnostics().ordering.selected_nodes, 0u);
     EXPECT_GT(R.summarySolveDiagnostics().semantic_star_time_ns, 0u);
     EXPECT_GT(R.summarySolveDiagnostics().star_iterations_total, 0u);
-
-    const auto Modular =
-        elimination::runModularInterReachability(Entry, nullptr, Opts);
-    ASSERT_TRUE(Modular.hasSummarySolveDiagnostics());
-    EXPECT_GT(Modular.summarySolveDiagnostics().ordering.selected_nodes, 0u);
-    EXPECT_GE(Modular.summarySolveDiagnostics().semantic_star_time_ns, 0u);
   }
 }
 

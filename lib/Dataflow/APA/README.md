@@ -49,7 +49,7 @@ The solver tree is grouped by responsibility:
 ```text
 Solver/
 ├── Intra/          # IntraSolver, run state, post-processing, ADT components
-├── Inter/          # Context-cached and expanded-ICFG solvers; Modular/ components
+├── Inter/          # Context-cached and expanded-ICFG solvers
 ├── Equations/      # Equation graph, options, results, and SCC scheduling
 ├── Elimination/    # Shared dense/sparse kernels and reachable-DAG metrics
 ├── Interpretation/ # Input-sensitive interpretation and semantic memoization
@@ -204,8 +204,8 @@ each pivot from the live graph and back-substitutes its recorded equation to
 recover entry-to-node summaries at **every** program point. Online ordering requires
 `StateElimination`; incompatible ADT/ordering requests are rejected rather than
 silently changing engines. `PathSummaryEquationOptions`
-exposes the same `Ordering` and `Order` settings for both equation directions,
-the whole-program forward-summary solver, and the modular per-procedure builder.
+exposes the same `Ordering` and `Order` settings for both equation directions
+and the whole-program forward-summary solver.
 The separate interprocedural affine module driver exposes equivalent `ordering`
 and `order` fields in `InterAffineEqualitiesOptions`, forwarding them to its
 per-procedure solver while keeping ADT as its default.
@@ -243,12 +243,11 @@ build/bin/lotus-dfa-apa input.bc --analysis=inter_reachable \
   --ordering=hybrid --measure-peak --order-trace --stdout
 ```
 
-The CLI uses `--inter-engine=context|expanded|modular` (default: `context`).
+The CLI uses `--inter-engine=context|expanded` (default: `context`).
 The context solver builds expressions once per procedure/call-string pair and
 reinterprets them with a fresh input-sensitive memo whenever call/return facts
 change. Diagnostics expose pair/build/reuse counts and per-pair node/trace mappings.
-`expanded` retains the global instruction/context equation graph; `modular` is
-the functional/context-insensitive alternative, currently exposed for reachability.
+`expanded` retains the global instruction/context equation graph.
 Other controls are `--order-{struct,expr,star}-cap`, `--order-size-cap`
 (0 means exact), `--order-full-rescore`, and `--order-seed`. Explicit permutations use
 `--ordering=explicit --order-explicit=0,1,...`; indices are local to the

@@ -54,8 +54,8 @@ and ``Order`` settings. The policies ``Structural``, ``ExpressionAware``,
 information, cached operand DAG sizes, and a dirty-candidate/versioned-heap
 selector. Removed equations are
 back-substituted so summaries remain available at every program point. These
-policies are supported in both equation directions, the forward-summary solver,
-and the modular summary builder. Module-scoped interprocedural affine equalities
+policies are supported in both equation directions and the forward-summary
+solver. Module-scoped interprocedural affine equalities
 forwards ``InterAffineEqualitiesOptions::ordering`` and ``order`` to its
 per-procedure solver.
 
@@ -69,7 +69,7 @@ per-procedure solver.
 
 Use ``lotus-dfa-apa --ordering=hybrid --measure-peak --order-trace --stdout``
 to emit candidate scores, pivot traces, live-DAG statistics, allocations, and
-ranking costs. ``--inter-engine=context|expanded|modular`` selects the model.
+ranking costs. ``--inter-engine=context|expanded`` selects the model.
 Context mode caches construction per procedure/call-string pair and reinterprets
 after external fact updates. ``--order-full-rescore`` checks incremental selection.
 The ordering signal set is fixed: every policy scores the same signals, and
@@ -304,8 +304,7 @@ The tool defaults to the context-cached ``InterEliminationSolver``. Each
 procedure/call-string pair's expressions are built once, then reinterpreted
 with a fresh input-sensitive memo when external facts change. Select the global
 equation model using ``--inter-engine=expanded``, or call
-``runInterSummaryElim*`` directly. ``--inter-engine=modular`` selects the
-functional/context-insensitive alternative for reachability.
+``runInterSummaryElim*`` directly.
 
 EAN equality saturation
 -----------------------
@@ -356,8 +355,7 @@ objective weights; presets are ``uniform()``, ``profiled()``, and ``dag()``.
 EAN is fail-safe. If anything throws, the result shape is wrong, or the
 optional monotone guard detects a larger output, ``ean()`` returns the original
 root batch unchanged. An invocation gate skips saturation entirely below a
-minimum unique-node threshold. The modular interprocedural solver uses EAN as
-an optional per-procedure post-pass (see below).
+minimum unique-node threshold.
 
 TranslAPA baseline
 ------------------
@@ -392,45 +390,6 @@ The fold interpreter (``FoldInterpreter.h``) memoizes on the ``Expr`` pointer,
 so cost is O(#unique DAG nodes) rather than a recursion over the expanded tree.
 Same path expression, different semantic function: that is the apples-to-apples
 comparison this baseline exists for.
-
-Modular interprocedural summary solver
---------------------------------------
-
-The ``ModularInterSummaryBuilder`` is the modular counterpart
-of the monolithic ``ForwardInterSummarySolver`` described above. Instead of
-encoding the whole program as one global equation graph, it builds ONE
-entry-to-exit path-expression summary per reachable non-opaque procedure over
-that procedure's own CFG. Call sites become symbolic
-``SummaryCall(callsite, callee, retsite)`` atoms rather than inlined callee
-bodies, which keeps construction linear in program size: each summary is solved
-on a bounded per-procedure graph, never on the whole-program x context product
-that makes the monolithic solver blow up.
-
-Per-procedure summaries are solved with ``PathSummaryEquationSolver`` over
-``InterSummaryTransferAtom`` labels, which already handles intraprocedural loops
-via ``Star``. Each ``ProcSummary`` carries the entry-to-exit expression (a union
-over the procedure's exit points) plus an entry-to-node expression for every
-instruction. The builder reports aggregate ``DagStats`` before and after an
-optional per-procedure EAN or Greedy post-pass, mirroring the monolithic
-solver's diagnostic output.
-
-Recursion is deliberately deferred. A ``SummaryCall`` to a same-team procedure
-is an opaque placeholder during construction; closing recursive teams is an
-interpretation-time fixpoint guided by the reverse-topological
-order and ``recursive`` flags in the returned ``CallGraphSCCResult``.
-
-The ``ModularInterSummaryDriver`` interprets the summaries into
-IN/OUT facts with a context-insensitive, functional fixpoint over procedure
-entry facts: entry procedures start at the initial fact, callee entry facts
-accumulate via ``callFlow`` at their call sites, and the outer loop iterates
-until neither the entry facts nor the interpreter's recursion memo changes.
-Results use the empty context key, one IN per instruction. The interpreter
-evaluates a ``SummaryCall`` as ``In -> callFlow -> callee entry-to-exit ->
-returnFlow``, closing recursion with a memoized fixpoint that evaluates each
-``(callee, exit, input-fact)`` at most once per pass.
-
-The tool exposes this model using ``--inter-engine=modular`` and the expanded
-equation model using ``--inter-engine=expanded``. Context-cached mode is the default.
 
 Related engines
 ^^^^^^^^^^^^^^^

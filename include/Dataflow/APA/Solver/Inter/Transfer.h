@@ -30,13 +30,6 @@ template <typename AnalysisTypesT> struct InterSummaryTransferAtom final {
     CallEntry,
     ReturnExit,
     CallToRet,
-    // Symbolic reference to a callee's entry->exit path-expression summary at a
-    // call site (E6 modular interprocedural solver). NOT inlined: evaluation
-    // means In -> callFlow(CallSite,Callee) -> evaluate S_Callee ->
-    // returnFlow(...,RetSite) -> Out, performed by ModularInterSummarySolver's
-    // evaluator, which carries the {callee -> summary} table. The whole-program
-    // ForwardInterSummarySolver never produces this kind.
-    SummaryCall,
   };
 
   static InterSummaryTransferAtom rawNormal(transfer_t Transfer) {
@@ -79,19 +72,6 @@ template <typename AnalysisTypesT> struct InterSummaryTransferAtom final {
     Atom.CallSite = CallSite;
     Atom.RetSite = RetSite;
     Atom.Callees = std::move(Callees);
-    return Atom;
-  }
-
-  // E6: symbolic reference to Callee's entry->exit summary at CallSite, returning
-  // to RetSite. Reuses the CallSite/Callee/RetSite fields; evaluated by the
-  // modular solver (milestone 3/4), not by InterSummaryTransferEvaluator.
-  static InterSummaryTransferAtom summaryCall(n_t CallSite, f_t Callee,
-                                              n_t RetSite) {
-    InterSummaryTransferAtom Atom;
-    Atom.K = Kind::SummaryCall;
-    Atom.CallSite = CallSite;
-    Atom.Callee = Callee;
-    Atom.RetSite = RetSite;
     return Atom;
   }
 

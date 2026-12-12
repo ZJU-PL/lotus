@@ -97,15 +97,6 @@ if(TARGET lotus-dfa-apa)
         LABELS "lotus;integration;dataflow;apa-cli" TIMEOUT 60)
     endforeach()
   endforeach()
-  foreach(policy structural expr-aware star-risk hybrid hybrid-no-star)
-    set(test_name "apa_cli.modular.${policy}")
-    add_test(NAME "${test_name}" COMMAND $<TARGET_FILE:lotus-dfa-apa>
-      "${APA_ORDER_CLI_INPUT}" --analysis=inter_reachable "--ordering=${policy}"
-      --inter-engine=modular --stdout --measure-peak --order-trace)
-    set_tests_properties("${test_name}" PROPERTIES
-      PASS_REGULAR_EXPRESSION "\\[order-step\\]"
-      LABELS "lotus;integration;dataflow;apa-cli" TIMEOUT 60)
-  endforeach()
   foreach(error_case unknown_policy invalid_cap invalid_permutation)
     if(error_case STREQUAL "unknown_policy")
       set(error_args --ordering=unknown)
