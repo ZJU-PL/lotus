@@ -28,11 +28,15 @@
 // number of classes that actually gained a new representation, so a caller can
 // iterate to a fixpoint.
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <unordered_map>
+#include <limits>
 #include <utility>
 #include <vector>
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include "Dataflow/APA/EAN/Canonical.h"
 #include "Dataflow/APA/EAN/LawProfile.h"
@@ -42,128 +46,156 @@ namespace elimination {
 namespace ean {
 namespace detail {
 
-// If `member`'s e-class contains a SEQ e-node, copy its (canonicalized) element
-// ids into `out` and return true. SEQ nodes always have >= 2 elements (canon
-// collapses shorter ones), so a SEQ member has a well-defined first and last.
-inline bool seqElems(Graph &g, Id member, std::vector<Id> &out) {
-  return withSmallestNode(g, member, isSeq, [&](const PathLang &n) {
-    out.clear();
-    out.reserve(n.children().size());
-    for (Id e : n.children()) {
-      out.push_back(g.find(e));
-    }
-  });
-}
-
-// A recorded factoring opportunity, resolved into concrete e-nodes in Phase B.
 struct FactorAction {
-  Id classId;                            // the JOIN e-class to add a form to
-  bool prefix;                           // true: P·(⊕r);  false: (⊕r)·P
-  std::vector<Id> fixedSide;             // the shared factor P (in order)
-  std::vector<std::vector<Id>> residuals; // varying part per participating member
-  std::vector<Id> passthrough;           // non-participating members, kept as-is
+  Id classId{};
+  bool prefix = true;
+  std::uint32_t fixedOff = 0;
+  std::uint32_t fixedLen = 0;
+  std::uint32_t resFirst = 0;
+  std::uint32_t resCount = 0;
+  std::uint32_t passOff = 0;
+  std::uint32_t passLen = 0;
 };
 
-inline void scanPrefix(Id classId, const std::vector<Id> &members,
-                       const std::vector<char> &isSeqMember,
-                       const std::vector<std::vector<Id>> &elems,
-                       std::vector<FactorAction> &out) {
-  std::unordered_map<std::uint32_t, std::vector<std::size_t>> groups;
-  for (std::size_t i = 0; i < members.size(); ++i) {
-    if (isSeqMember[i]) {
-      groups[elems[i].front().value()].push_back(i);
-    }
-  }
-  for (auto &kv : groups) {
-    const auto &idxs = kv.second;
-    if (idxs.size() < 2) {
-      continue;
-    }
-    std::size_t minLen = SIZE_MAX;
-    for (std::size_t i : idxs) {
-      minLen = std::min(minLen, elems[i].size());
-    }
-    std::size_t lcp = 0; // longest common prefix length (>= 1, shared first elem)
-    for (; lcp < minLen; ++lcp) {
-      Id ref = elems[idxs[0]][lcp];
-      bool allEq = true;
-      for (std::size_t i : idxs) {
-        if (!(elems[i][lcp] == ref)) {
-          allEq = false;
-          break;
-        }
-      }
-      if (!allEq) {
-        break;
-      }
-    }
-    FactorAction a;
-    a.classId = classId;
-    a.prefix = true;
-    a.fixedSide.assign(elems[idxs[0]].begin(), elems[idxs[0]].begin() + lcp);
-    std::vector<char> inGroup(members.size(), 0);
-    for (std::size_t i : idxs) {
-      inGroup[i] = 1;
-      a.residuals.emplace_back(elems[i].begin() + lcp, elems[i].end());
-    }
-    for (std::size_t i = 0; i < members.size(); ++i) {
-      if (!inGroup[i]) {
-        a.passthrough.push_back(members[i]);
-      }
-    }
-    out.push_back(std::move(a));
-  }
-}
+struct FactorBuffers {
+  llvm::SmallVector<std::uint64_t, 16> groupKeys;
+  llvm::SmallVector<std::uint32_t, 16> inGroupStamp;
+  std::uint32_t stamp = 0;
+  std::vector<Id> actionPool;
+  std::vector<CachedClassSlice> residualSlices;
+  std::vector<FactorAction> actions;
+};
 
-inline void scanSuffix(Id classId, const std::vector<Id> &members,
-                       const std::vector<char> &isSeqMember,
-                       const std::vector<std::vector<Id>> &elems,
-                       std::vector<FactorAction> &out) {
-  std::unordered_map<std::uint32_t, std::vector<std::size_t>> groups;
-  for (std::size_t i = 0; i < members.size(); ++i) {
-    if (isSeqMember[i]) {
-      groups[elems[i].back().value()].push_back(i);
+// Group SEQ members of a JOIN by their first (prefix) or last (suffix) element
+// without per-node hash maps, compute longest common factor, and append flat
+// actions to `buf`.
+inline void scanFactorGroups(bool is_prefix, Id classId,
+                             llvm::ArrayRef<Id> members,
+                             llvm::ArrayRef<CachedClassSlice> slices,
+                             const std::vector<Id> &seq_pool,
+                             FactorBuffers &buf) {
+  buf.groupKeys.clear();
+  for (std::uint32_t i = 0; i < members.size(); ++i) {
+    const CachedClassSlice s = slices[i];
+    if (s.len > 0) {
+      const Id edge =
+          is_prefix ? seq_pool[s.offset] : seq_pool[s.offset + s.len - 1];
+      buf.groupKeys.push_back((static_cast<std::uint64_t>(edge.value()) << 32) |
+                              static_cast<std::uint64_t>(i));
     }
   }
-  for (auto &kv : groups) {
-    const auto &idxs = kv.second;
-    if (idxs.size() < 2) {
-      continue;
+  const std::size_t nkeys = buf.groupKeys.size();
+  if (nkeys < 2) {
+    return;
+  }
+  if (nkeys == 2) {
+    if ((buf.groupKeys[0] >> 32) != (buf.groupKeys[1] >> 32)) {
+      return;
     }
-    std::size_t minLen = SIZE_MAX;
-    for (std::size_t i : idxs) {
-      minLen = std::min(minLen, elems[i].size());
+    if (buf.groupKeys[1] < buf.groupKeys[0]) {
+      std::swap(buf.groupKeys[0], buf.groupKeys[1]);
     }
-    std::size_t lcs = 0; // longest common suffix length (>= 1, shared last elem)
-    for (; lcs < minLen; ++lcs) {
-      Id ref = elems[idxs[0]][elems[idxs[0]].size() - 1 - lcs];
-      bool allEq = true;
-      for (std::size_t i : idxs) {
-        if (!(elems[i][elems[i].size() - 1 - lcs] == ref)) {
-          allEq = false;
+  } else if (nkeys <= 8) {
+    for (std::size_t i = 1; i < nkeys; ++i) {
+      const std::uint64_t v = buf.groupKeys[i];
+      std::size_t j = i;
+      while (j > 0 && v < buf.groupKeys[j - 1]) {
+        buf.groupKeys[j] = buf.groupKeys[j - 1];
+        --j;
+      }
+      buf.groupKeys[j] = v;
+    }
+  } else {
+    std::sort(buf.groupKeys.begin(), buf.groupKeys.end());
+  }
+
+  for (std::size_t run_start = 0; run_start < nkeys;) {
+    const std::uint32_t key =
+        static_cast<std::uint32_t>(buf.groupKeys[run_start] >> 32);
+    std::size_t run_end = run_start + 1;
+    while (run_end < nkeys &&
+           static_cast<std::uint32_t>(buf.groupKeys[run_end] >> 32) == key) {
+      ++run_end;
+    }
+    if (run_end - run_start >= 2) {
+      std::uint32_t minLen = std::numeric_limits<std::uint32_t>::max();
+      for (std::size_t k = run_start; k < run_end; ++k) {
+        const std::uint32_t idx =
+            static_cast<std::uint32_t>(buf.groupKeys[k] & 0xffffffffu);
+        minLen = std::min(minLen, slices[idx].len);
+      }
+      const std::uint32_t firstIdx =
+          static_cast<std::uint32_t>(buf.groupKeys[run_start] & 0xffffffffu);
+      const CachedClassSlice firstSlice = slices[firstIdx];
+      std::uint32_t lcf = 1; // first/last element already matches across run
+      for (; lcf < minLen; ++lcf) {
+        const Id ref =
+            is_prefix ? seq_pool[firstSlice.offset + lcf]
+                      : seq_pool[firstSlice.offset + firstSlice.len - 1 - lcf];
+        bool allEq = true;
+        for (std::size_t k = run_start + 1; k < run_end; ++k) {
+          const std::uint32_t idx =
+              static_cast<std::uint32_t>(buf.groupKeys[k] & 0xffffffffu);
+          const CachedClassSlice s = slices[idx];
+          const Id cur =
+              is_prefix ? seq_pool[s.offset + lcf]
+                        : seq_pool[s.offset + s.len - 1 - lcf];
+          if (!(cur == ref)) {
+            allEq = false;
+            break;
+          }
+        }
+        if (!allEq) {
           break;
         }
       }
-      if (!allEq) {
-        break;
+
+      FactorAction a;
+      a.classId = classId;
+      a.prefix = is_prefix;
+      a.fixedOff = is_prefix ? firstSlice.offset
+                             : (firstSlice.offset + firstSlice.len - lcf);
+      a.fixedLen = lcf;
+
+      const bool allMembersGrouped = (run_end - run_start) == members.size();
+      std::uint32_t curStamp = 0;
+      if (!allMembersGrouped) {
+        if (buf.inGroupStamp.size() < members.size()) {
+          buf.inGroupStamp.resize(members.size(), 0);
+        }
+        if (++buf.stamp == 0) {
+          std::fill(buf.inGroupStamp.begin(), buf.inGroupStamp.end(), 0);
+          buf.stamp = 1;
+        }
+        curStamp = buf.stamp;
       }
-    }
-    FactorAction a;
-    a.classId = classId;
-    a.prefix = false;
-    const auto &sample = elems[idxs[0]];
-    a.fixedSide.assign(sample.end() - lcs, sample.end());
-    std::vector<char> inGroup(members.size(), 0);
-    for (std::size_t i : idxs) {
-      inGroup[i] = 1;
-      a.residuals.emplace_back(elems[i].begin(), elems[i].end() - lcs);
-    }
-    for (std::size_t i = 0; i < members.size(); ++i) {
-      if (!inGroup[i]) {
-        a.passthrough.push_back(members[i]);
+
+      a.resFirst = static_cast<std::uint32_t>(buf.residualSlices.size());
+      a.resCount = static_cast<std::uint32_t>(run_end - run_start);
+      for (std::size_t k = run_start; k < run_end; ++k) {
+        const std::uint32_t idx =
+            static_cast<std::uint32_t>(buf.groupKeys[k] & 0xffffffffu);
+        if (!allMembersGrouped) {
+          buf.inGroupStamp[idx] = curStamp;
+        }
+        const CachedClassSlice s = slices[idx];
+        const std::uint32_t rOff = is_prefix ? (s.offset + lcf) : s.offset;
+        const std::uint32_t rLen = s.len - lcf;
+        buf.residualSlices.push_back(CachedClassSlice{rOff, rLen});
       }
+
+      a.passOff = static_cast<std::uint32_t>(buf.actionPool.size());
+      if (!allMembersGrouped) {
+        for (std::size_t i = 0; i < members.size(); ++i) {
+          if (buf.inGroupStamp[i] != curStamp) {
+            buf.actionPool.push_back(members[i]);
+          }
+        }
+      }
+      a.passLen = static_cast<std::uint32_t>(buf.actionPool.size()) - a.passOff;
+      buf.actions.push_back(a);
     }
-    out.push_back(std::move(a));
+    run_start = run_end;
   }
 }
 
@@ -179,60 +211,87 @@ inline std::size_t factorizeRound(Graph &g, const LawProfile &L) {
   }
 
   // Phase A: scan (read-only w.r.t. e-graph structure — no add / no unite).
-  std::vector<detail::FactorAction> actions;
+  std::vector<detail::CachedClassSlice> seq_cache(g.idSpaceSize());
+  std::vector<Id> seq_pool;
+  detail::FactorBuffers buf;
+  llvm::SmallVector<Id, 16> members;
+  llvm::SmallVector<detail::CachedClassSlice, 16> slices;
+
   for (Id c : g.classIds()) {
-    c = g.find(c);
-    detail::forEachNodeInOrder(g, c, [&](uint32_t, const PathLang &node) {
-      if (!isJoin(node)) {
-        return;
-      }
-      std::vector<Id> members;
-      members.reserve(node.children().size());
-      for (Id m : node.children()) {
-        members.push_back(g.find(m));
-      }
-      std::vector<char> isSeqM(members.size(), 0);
-      std::vector<std::vector<Id>> elems(members.size());
-      for (std::size_t i = 0; i < members.size(); ++i) {
-        isSeqM[i] = detail::seqElems(g, members[i], elems[i]) ? 1 : 0;
-      }
-      if (doPrefix) {
-        detail::scanPrefix(c, members, isSeqM, elems, actions);
-      }
-      if (doSuffix) {
-        detail::scanSuffix(c, members, isSeqM, elems, actions);
-      }
-    });
+    detail::forEachMatchingNodeInOrder(
+        g, c,
+        [](const PathLang &n) { return isJoin(n) && n.children().size() >= 2; },
+        [&](uint32_t, const PathLang &node) {
+          members.clear();
+          members.reserve(node.children().size());
+          for (Id m : node.children()) {
+            members.push_back(g.find(m));
+          }
+          slices.clear();
+          slices.reserve(members.size());
+          std::size_t seqCount = 0;
+          for (Id m : members) {
+            const detail::CachedClassSlice s = detail::cachedClassChildren(
+                g, m,
+                [](const PathLang &n) {
+                  return isSeq(n) && !n.children().empty();
+                },
+                seq_cache, seq_pool);
+            if (s.len > 0) {
+              ++seqCount;
+            }
+            slices.push_back(s);
+          }
+          if (seqCount < 2) {
+            return;
+          }
+          if (doPrefix) {
+            detail::scanFactorGroups(true, c, members, slices, seq_pool, buf);
+          }
+          if (doSuffix) {
+            detail::scanFactorGroups(false, c, members, slices, seq_pool, buf);
+          }
+        });
   }
 
   // Phase B: materialize factored forms and unite them into their classes.
+  detail::CanonCache canon(g);
+  llvm::SmallVector<Id, 16> resids;
+  llvm::SmallVector<Id, 16> factoredElems;
+  llvm::SmallVector<Id, 16> newMembers;
   std::size_t changes = 0;
-  for (auto &a : actions) {
-    std::vector<Id> resids;
-    resids.reserve(a.residuals.size());
-    for (auto &r : a.residuals) {
-      resids.push_back(canon::seq(g, r)); // empty tail/head -> one
+  for (const auto &a : buf.actions) {
+    resids.clear();
+    resids.reserve(a.resCount);
+    for (std::uint32_t i = 0; i < a.resCount; ++i) {
+      const detail::CachedClassSlice r = buf.residualSlices[a.resFirst + i];
+      const llvm::ArrayRef<Id> rRef =
+          r.len > 0 ? llvm::ArrayRef<Id>(seq_pool.data() + r.offset, r.len)
+                    : llvm::ArrayRef<Id>();
+      resids.push_back(canon::seq(canon, rRef)); // empty tail/head -> one
     }
-    const Id residualJoin = canon::join(g, std::move(resids));
+    const Id residualJoin = canon::join(canon, resids);
 
-    std::vector<Id> factoredElems;
+    factoredElems.clear();
+    factoredElems.reserve(a.fixedLen + 1);
+    const Id *fixedPtr = seq_pool.data() + a.fixedOff;
     if (a.prefix) {
-      factoredElems = a.fixedSide;
+      factoredElems.append(fixedPtr, fixedPtr + a.fixedLen);
       factoredElems.push_back(residualJoin);
     } else {
       factoredElems.push_back(residualJoin);
-      factoredElems.insert(factoredElems.end(), a.fixedSide.begin(),
-                           a.fixedSide.end());
+      factoredElems.append(fixedPtr, fixedPtr + a.fixedLen);
     }
-    const Id factoredSeq = canon::seq(g, std::move(factoredElems));
+    const Id factoredSeq = canon::seq(canon, factoredElems);
 
-    std::vector<Id> newMembers;
-    newMembers.reserve(1 + a.passthrough.size());
+    newMembers.clear();
+    newMembers.reserve(1 + a.passLen);
     newMembers.push_back(factoredSeq);
-    for (Id p : a.passthrough) {
-      newMembers.push_back(p);
+    if (a.passLen > 0) {
+      const Id *passPtr = buf.actionPool.data() + a.passOff;
+      newMembers.append(passPtr, passPtr + a.passLen);
     }
-    const Id newJoin = canon::join(g, std::move(newMembers));
+    const Id newJoin = canon::join(canon, newMembers);
 
     if (g.uniteChecked(a.classId, newJoin).second) {
       ++changes;

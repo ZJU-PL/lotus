@@ -15,8 +15,9 @@
 // factory outlives an EAN run.
 
 #include <cstdint>
-#include <unordered_map>
 #include <vector>
+
+#include "llvm/ADT/DenseMap.h"
 
 #include "Dataflow/APA/Core/PathExpr.h"
 
@@ -38,7 +39,7 @@ public:
       return it->second;
     }
     const auto id = static_cast<std::uint32_t>(id_to_atom_.size());
-    ptr_to_id_.emplace(key, id);
+    ptr_to_id_.try_emplace(key, id);
     id_to_atom_.push_back(e);
     return id;
   }
@@ -50,7 +51,7 @@ public:
   std::size_t size() const { return id_to_atom_.size(); }
 
 private:
-  std::unordered_map<const Expr *, std::uint32_t> ptr_to_id_;
+  llvm::DenseMap<const Expr *, std::uint32_t> ptr_to_id_;
   std::vector<Ref> id_to_atom_;
 };
 

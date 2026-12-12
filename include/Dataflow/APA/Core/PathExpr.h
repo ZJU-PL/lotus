@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "llvm/ADT/DenseMap.h"
+
 namespace elimination {
 
 template <typename TransferT> class PathExprFactory {
@@ -192,13 +194,11 @@ public:
       return A;
     }
     const BinaryKey Key{A.get(), B.get()};
-    auto It = Unions.find(Key);
-    if (It != Unions.end()) {
-      return It->second;
+    auto [It, Inserted] = Unions.try_emplace(Key);
+    if (Inserted) {
+      It->second = mintBinary(Kind::Union, A, B);
     }
-    auto Node = mintBinary(Kind::Union, A, B);
-    Unions.emplace(Key, Node);
-    return Node;
+    return It->second;
   }
 
   Ref concat(const Ref &A, const Ref &B) const {
@@ -212,13 +212,11 @@ public:
       return A;
     }
     const BinaryKey Key{A.get(), B.get()};
-    auto It = Concats.find(Key);
-    if (It != Concats.end()) {
-      return It->second;
+    auto [It, Inserted] = Concats.try_emplace(Key);
+    if (Inserted) {
+      It->second = mintBinary(Kind::Concat, A, B);
     }
-    auto Node = mintBinary(Kind::Concat, A, B);
-    Concats.emplace(Key, Node);
-    return Node;
+    return It->second;
   }
 
   Ref star(const Ref &A) const {
@@ -228,14 +226,11 @@ public:
     if (A->K == Kind::Star) {
       return A;
     }
-    const auto *Key = A.get();
-    auto It = Stars.find(Key);
-    if (It != Stars.end()) {
-      return It->second;
+    auto [It, Inserted] = Stars.try_emplace(A.get());
+    if (Inserted) {
+      It->second = mintStar(A);
     }
-    auto Node = mintStar(A);
-    Stars.emplace(Key, Node);
-    return Node;
+    return It->second;
   }
 
   static bool isZero(const Ref &E) { return E && E->K == Kind::Zero; }
@@ -349,17 +344,24 @@ private:
     }
   };
 
-  struct BinaryKeyHash final {
-    std::size_t operator()(const BinaryKey &Key) const {
-      const auto LH = std::hash<const Expr *>{}(Key.L);
-      const auto RH = std::hash<const Expr *>{}(Key.R);
-      return hashCombine(LH, RH);
+  struct BinaryKeyInfo final {
+    static BinaryKey getEmptyKey() {
+      return {reinterpret_cast<const Expr *>(-1), nullptr};
+    }
+    static BinaryKey getTombstoneKey() {
+      return {reinterpret_cast<const Expr *>(-2), nullptr};
+    }
+    static unsigned getHashValue(const BinaryKey &Key) {
+      const auto L = reinterpret_cast<std::uintptr_t>(Key.L) >> 4;
+      const auto R = reinterpret_cast<std::uintptr_t>(Key.R) >> 4;
+      const std::size_t H =
+          L ^ (R + 0x9e3779b97f4a7c15ULL + (L << 6) + (L >> 2));
+      return static_cast<unsigned>(H ^ (H >> 32));
+    }
+    static bool isEqual(const BinaryKey &LHS, const BinaryKey &RHS) {
+      return LHS.L == RHS.L && LHS.R == RHS.R;
     }
   };
-
-  static std::size_t hashCombine(std::size_t L, std::size_t R) {
-    return L ^ (R + 0x9e3779b97f4a7c15ULL + (L << 6) + (L >> 2));
-  }
 
   bool FastMeta = false;
   mutable bool FastCapSet = false;
@@ -373,9 +375,9 @@ private:
 
   mutable std::vector<Ref> Atoms;
   mutable std::unordered_multimap<std::size_t, Ref> AtomIndex;
-  mutable std::unordered_map<BinaryKey, Ref, BinaryKeyHash> Unions;
-  mutable std::unordered_map<BinaryKey, Ref, BinaryKeyHash> Concats;
-  mutable std::unordered_map<const Expr *, Ref> Stars;
+  mutable llvm::DenseMap<BinaryKey, Ref, BinaryKeyInfo> Unions;
+  mutable llvm::DenseMap<BinaryKey, Ref, BinaryKeyInfo> Concats;
+  mutable llvm::DenseMap<const Expr *, Ref> Stars;
   struct SizeEntry final {
     Ref Root;
     std::unordered_map<std::size_t, std::size_t> Counts;

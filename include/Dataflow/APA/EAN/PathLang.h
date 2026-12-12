@@ -26,10 +26,13 @@
 // the is*/make*/parseAtomId helpers below, so it is agnostic to this typed
 // representation.
 
+#include <algorithm>
 #include <cstdint>
 #include <string>
 #include <utility>
-#include <vector>
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include "Solvers/EGraph/Id.h"
 #include "Solvers/EGraph/Language.h"
@@ -62,28 +65,40 @@ struct PathDiscriminant {
 class PathNode {
 public:
   using Discriminant = PathDiscriminant;
+  using Children = llvm::SmallVector<Id, 4>;
 
   PathNode() = default;
 
   // Named constructors (mirror the previous make* free functions).
-  static PathNode zero() { return PathNode(PathKind::Zero, 0, {}); }
-  static PathNode one() { return PathNode(PathKind::One, 0, {}); }
-  static PathNode atom(std::uint32_t id) { return PathNode(PathKind::Atom, id, {}); }
-  static PathNode seq(std::vector<Id> children) {
+  static PathNode zero() { return PathNode(PathKind::Zero, 0, Children{}); }
+  static PathNode one() { return PathNode(PathKind::One, 0, Children{}); }
+  static PathNode atom(std::uint32_t id) {
+    return PathNode(PathKind::Atom, id, Children{});
+  }
+  static PathNode seq(llvm::ArrayRef<Id> children) {
+    return PathNode(PathKind::Seq, 0, Children(children.begin(), children.end()));
+  }
+  static PathNode seqMoved(Children &&children) {
     return PathNode(PathKind::Seq, 0, std::move(children));
   }
-  static PathNode join(std::vector<Id> children) {
+  static PathNode join(llvm::ArrayRef<Id> children) {
+    return PathNode(PathKind::Join, 0,
+                    Children(children.begin(), children.end()));
+  }
+  static PathNode joinMoved(Children &&children) {
     return PathNode(PathKind::Join, 0, std::move(children));
   }
   static PathNode star(Id body) {
-    return PathNode(PathKind::Star, 0, std::vector<Id>{body});
+    Children ch;
+    ch.push_back(body);
+    return PathNode(PathKind::Star, 0, std::move(ch));
   }
 
   PathKind kind() const { return kind_; }
   std::uint32_t atomId() const { return atom_; }
 
-  const std::vector<Id> &children() const { return children_; }
-  std::vector<Id> &childrenMut() { return children_; }
+  const Children &children() const { return children_; }
+  Children &childrenMut() { return children_; }
 
   Discriminant discriminant() const {
     return Discriminant{kind_, atom_,
@@ -93,6 +108,15 @@ public:
   bool matches(const PathNode &other) const {
     return kind_ == other.kind_ && atom_ == other.atom_ &&
            children_.size() == other.children_.size();
+  }
+
+  std::size_t hash() const noexcept {
+    std::size_t seed = static_cast<std::size_t>(kind_);
+    ::lotus::egraph::hashCombine(seed, atom_);
+    for (Id child : children_) {
+      ::lotus::egraph::hashCombine(seed, child);
+    }
+    return seed;
   }
 
   template <typename F> void forEach(F &&fn) const {
@@ -125,17 +149,24 @@ public:
   }
   // Numeric atom ordering (atom 2 < atom 10), unlike the old string order.
   friend bool operator<(const PathNode &lhs, const PathNode &rhs) {
-    return std::tie(lhs.kind_, lhs.atom_, lhs.children_) <
-           std::tie(rhs.kind_, rhs.atom_, rhs.children_);
+    if (lhs.kind_ != rhs.kind_) {
+      return lhs.kind_ < rhs.kind_;
+    }
+    if (lhs.atom_ != rhs.atom_) {
+      return lhs.atom_ < rhs.atom_;
+    }
+    return std::lexicographical_compare(
+        lhs.children_.begin(), lhs.children_.end(), rhs.children_.begin(),
+        rhs.children_.end());
   }
 
 private:
-  PathNode(PathKind kind, std::uint32_t atom, std::vector<Id> children)
+  PathNode(PathKind kind, std::uint32_t atom, Children &&children)
       : kind_(kind), atom_(atom), children_(std::move(children)) {}
 
   PathKind kind_ = PathKind::Zero;
   std::uint32_t atom_ = 0;
-  std::vector<Id> children_;
+  Children children_;
 };
 
 // The e-graph language EAN operates on.
@@ -158,11 +189,17 @@ inline std::uint32_t parseAtomId(const PathLang &n) { return n.atomId(); }
 inline PathLang makeZero() { return PathLang::zero(); }
 inline PathLang makeOne() { return PathLang::one(); }
 inline PathLang makeAtom(std::uint32_t id) { return PathLang::atom(id); }
-inline PathLang makeJoin(std::vector<Id> children) {
-  return PathLang::join(std::move(children));
+inline PathLang makeJoin(llvm::ArrayRef<Id> children) {
+  return PathLang::join(children);
 }
-inline PathLang makeSeq(std::vector<Id> children) {
-  return PathLang::seq(std::move(children));
+inline PathLang makeJoinMoved(PathLang::Children &&children) {
+  return PathLang::joinMoved(std::move(children));
+}
+inline PathLang makeSeq(llvm::ArrayRef<Id> children) {
+  return PathLang::seq(children);
+}
+inline PathLang makeSeqMoved(PathLang::Children &&children) {
+  return PathLang::seqMoved(std::move(children));
 }
 inline PathLang makeStar(Id body) { return PathLang::star(body); }
 
@@ -212,12 +249,7 @@ template <> struct std::hash<::elimination::ean::PathDiscriminant> {
 
 template <> struct std::hash<::elimination::ean::PathNode> {
   size_t operator()(const ::elimination::ean::PathNode &value) const noexcept {
-    size_t seed = static_cast<size_t>(value.kind());
-    ::lotus::egraph::hashCombine(seed, value.atomId());
-    for (::lotus::egraph::Id child : value.children()) {
-      ::lotus::egraph::hashCombine(seed, child);
-    }
-    return seed;
+    return value.hash();
   }
 };
 

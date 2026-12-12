@@ -15,7 +15,8 @@
 // Atoms are re-exported by reusing their original Ref verbatim (opaque to EAN).
 
 #include <functional>
-#include <unordered_map>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include "Dataflow/APA/Core/PathExpr.h"
@@ -32,48 +33,43 @@ using PickFn = std::function<const PathLang &(Id)>;
 
 namespace detail {
 
-template <typename TransferT> class Exporter {
+template <typename TransferT, typename VisitFnT> class VisitorExporter {
 public:
   using Factory = PathExprFactory<TransferT>;
   using Ref = typename Factory::Ref;
 
-  Exporter(const Graph &g, const AtomTable<TransferT> &atoms, Factory &f,
-           PickFn pick = {})
-      : g_(g), atoms_(atoms), f_(f), pick_(std::move(pick)) {}
+  VisitorExporter(const Graph &g, const AtomTable<TransferT> &atoms, Factory &f,
+                  VisitFnT visit_chosen)
+      : g_(g), atoms_(atoms), f_(f), visit_chosen_(std::move(visit_chosen)),
+        memo_(g.idSpaceSize()) {}
 
   Ref exportId(Id c) {
     c = g_.find(c);
-    auto it = memo_.find(c);
-    if (it != memo_.end()) {
-      return it->second;
+    const std::size_t idx = c.index();
+    if (idx < memo_.size() && memo_[idx]) {
+      return memo_[idx];
     }
     Ref result;
-    if (pick_) {
-      result = build(pick_(c));
-    } else {
-      withSmallestNode(
-          g_, c, [](const PathLang &) { return true; },
-          [&](const PathLang &n) { result = build(n); });
+    visit_chosen_(c, [&](const PathLang &n) { result = build(n); });
+    if (idx >= memo_.size()) {
+      memo_.resize(idx + 1);
     }
-    memo_.emplace(c, result);
+    memo_[idx] = result;
     return result;
   }
 
 private:
   Ref build(const PathLang &n) {
-    if (isZero(n)) {
+    switch (n.kind()) {
+    case PathKind::Zero:
       return f_.zero();
-    }
-    if (isOne(n)) {
+    case PathKind::One:
       return f_.one();
-    }
-    if (isAtom(n)) {
-      return atoms_.atom(parseAtomId(n));
-    }
-    if (isStar(n)) {
+    case PathKind::Atom:
+      return atoms_.atom(n.atomId());
+    case PathKind::Star:
       return f_.star(exportId(n.children().front()));
-    }
-    if (isJoin(n)) {
+    case PathKind::Join: {
       const auto &kids = n.children();
       Ref acc = exportId(kids.front());
       for (std::size_t i = 1; i < kids.size(); ++i) {
@@ -81,23 +77,69 @@ private:
       }
       return acc;
     }
-    // isSeq
-    const auto &kids = n.children();
-    Ref acc = exportId(kids.front());
-    for (std::size_t i = 1; i < kids.size(); ++i) {
-      acc = f_.concat(acc, exportId(kids[i]));
+    case PathKind::Seq: {
+      const auto &kids = n.children();
+      Ref acc = exportId(kids.front());
+      for (std::size_t i = 1; i < kids.size(); ++i) {
+        acc = f_.concat(acc, exportId(kids[i]));
+      }
+      return acc;
     }
-    return acc;
+    }
+    return f_.zero();
   }
 
   const Graph &g_;
   const AtomTable<TransferT> &atoms_;
   Factory &f_;
-  PickFn pick_;
-  std::unordered_map<Id, Ref> memo_;
+  VisitFnT visit_chosen_;
+  std::vector<Ref> memo_;
+};
+
+template <typename TransferT> class Exporter {
+public:
+  using Factory = PathExprFactory<TransferT>;
+  using Ref = typename Factory::Ref;
+
+  Exporter(const Graph &g, const AtomTable<TransferT> &atoms, Factory &f,
+           PickFn pick = {})
+      : impl_(g, atoms, f, Dispatch{std::move(pick), g}) {}
+
+  Ref exportId(Id c) { return impl_.exportId(c); }
+
+private:
+  struct Dispatch {
+    PickFn p;
+    const Graph &g;
+    template <typename EmitFn> void operator()(Id c, EmitFn &&emit) const {
+      if (p) {
+        emit(p(c));
+      } else {
+        withSmallestNode(
+            g, c, [](const PathLang &) { return true; },
+            std::forward<EmitFn>(emit));
+      }
+    }
+  };
+  VisitorExporter<TransferT, Dispatch> impl_;
 };
 
 } // namespace detail
+
+// Batch export using a zero-allocation callback `visitChosen(canon_id, emit)`.
+template <typename TransferT, typename VisitFnT>
+std::vector<typename PathExprFactory<TransferT>::Ref>
+exportBatchWithVisitor(const ImportResult<TransferT> &imp,
+                       PathExprFactory<TransferT> &F, VisitFnT &&visit_chosen) {
+  detail::VisitorExporter<TransferT, std::decay_t<VisitFnT>> exp(
+      imp.g, imp.atoms, F, std::forward<VisitFnT>(visit_chosen));
+  std::vector<typename PathExprFactory<TransferT>::Ref> out;
+  out.reserve(imp.roots.size());
+  for (Id r : imp.roots) {
+    out.push_back(exp.exportId(r));
+  }
+  return out;
+}
 
 // Export one e-class `root` back into factory `F`, returning an equivalent
 // path-expression Ref. `pick` defaults to nodes.front().

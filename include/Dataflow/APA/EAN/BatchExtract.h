@@ -24,8 +24,8 @@
 #include "Dataflow/APA/EAN/ExtractOptions.h"
 #include "Dataflow/APA/EAN/PathLang.h"
 
+#include <algorithm>
 #include <cstdint>
-#include <deque>
 #include <functional>
 #include <limits>
 #include <stdexcept>
@@ -86,7 +86,8 @@ public:
       slots_[ids_[i].value()] = i;
     classNodes_.reserve(ids_.size() + 1);
     nodes_.reserve(g.totalSize());
-    parentOffsets_.assign(ids_.size() + 1, 0);
+    children_.reserve(g.totalSize() * 2);
+    parentOffsets_.assign(ids_.size() + 2, 0);
     for (Id c : ids_) {
       classNodes_.push_back(nodes_.size());
       forEachNodeInOrder(g, c, [&](std::uint32_t enode, const PathLang &n) {
@@ -94,7 +95,7 @@ public:
         for (Id child : n.children()) {
           auto slot = slots_[g.find(child).value()];
           children_.push_back(slot);
-          ++parentOffsets_[slot + 1];
+          ++parentOffsets_[slot + 2];
         }
         nodes_.push_back({enode, begin, children_.size(), weight(n)});
       });
@@ -103,32 +104,46 @@ public:
     for (std::size_t i = 1; i < parentOffsets_.size(); ++i)
       parentOffsets_[i] += parentOffsets_[i - 1];
     parents_.resize(parentOffsets_.back());
-    auto cursor = parentOffsets_;
     for (std::uint32_t owner = 0; owner < ids_.size(); ++owner)
       for (auto n = classNodes_[owner]; n < classNodes_[owner + 1]; ++n)
         for (auto e = nodes_[n].begin; e < nodes_[n].end; ++e)
-          parents_[cursor[children_[e]]++] = owner;
+          parents_[parentOffsets_[children_[e] + 1]++] = owner;
 
     // Parent notifications must retain the previous sorted, unique order: it
-    // determines tie-breaking in the bounded work queue.
-    std::vector<std::size_t> compactOffsets;
-    compactOffsets.reserve(parentOffsets_.size());
+    // determines tie-breaking in the bounded work queue. Compact in place
+    // after the prefix-cursor shift (`parentOffsets_[c] .. parentOffsets_[c+1]`).
+    // Because `owner` iterated `0 .. ids_.size()-1` monotonically, every slice
+    // is already sorted and only needs linear deduplication.
     std::size_t write = 0;
+    std::size_t range_begin = parentOffsets_[0];
     for (std::size_t c = 0; c < ids_.size(); ++c) {
-      compactOffsets.push_back(write);
-      auto begin = parents_.begin() + parentOffsets_[c];
-      auto end = parents_.begin() + parentOffsets_[c + 1];
-      std::sort(begin, end);
-      end = std::unique(begin, end);
-      for (auto it = begin; it != end; ++it)
-        parents_[write++] = *it;
+      const std::size_t range_end = parentOffsets_[c + 1];
+      parentOffsets_[c] = write;
+      if (range_end > range_begin) {
+        std::uint32_t prev = parents_[range_begin];
+        parents_[write++] = prev;
+        for (std::size_t idx = range_begin + 1; idx < range_end; ++idx) {
+          const std::uint32_t cur = parents_[idx];
+          if (cur != prev) {
+            parents_[write++] = cur;
+            prev = cur;
+          }
+        }
+      }
+      range_begin = range_end;
     }
-    compactOffsets.push_back(write);
+    parentOffsets_[ids_.size()] = write;
+    parentOffsets_.resize(ids_.size() + 1);
     parents_.resize(write);
-    parentOffsets_ = std::move(compactOffsets);
   }
 
   const std::vector<Id> &ids() const { return ids_; }
+  std::uint32_t slotOf(Id canon) const noexcept { return slots_[canon.value()]; }
+
+  template <typename Fn>
+  void visitNode(std::uint32_t node_idx, Fn &&fn) const {
+    graph_.visitEnode(nodes_[node_idx].enode, std::forward<Fn>(fn));
+  }
 
   template <typename DiscountFn>
   std::vector<double> discounts(DiscountFn disc) const {
@@ -139,30 +154,54 @@ public:
     return values;
   }
 
+  struct RelaxScratch {
+    std::vector<std::uint32_t> ring;
+    std::vector<std::uint8_t> queued;
+  };
+  struct EvalScratch {
+    struct Frame {
+      std::uint32_t c;
+      std::size_t next;
+    };
+    std::vector<std::uint8_t> visited;
+    std::vector<std::uint32_t> post;
+    std::vector<Frame> stack;
+    std::vector<double> mult;
+  };
+
   // Preserve the existing work-queue schedule, strict cost comparison, child
-  // summation order, and step budget. Only the storage and repeated lookups
-  // change; selected e-nodes are materialized once, after refinement ends.
-  Relaxation relax(const std::vector<double> &discount,
-                   std::size_t passes) const {
-    Relaxation st{std::vector<double>(ids_.size(), kInf),
-                  std::vector<std::uint32_t>(ids_.size(), None)};
-    std::deque<std::uint32_t> worklist;
-    std::vector<std::uint8_t> queued(ids_.size(), 1);
-    for (std::uint32_t c = 0; c < ids_.size(); ++c)
-      worklist.push_back(c);
-    const auto nclasses = ids_.size() + 1;
+  // summation order, and step budget using a flat circular worklist buffer.
+  void relaxInto(const std::vector<double> &discount, std::size_t passes,
+                 Relaxation &st, RelaxScratch &ws) const {
+    const std::size_t numClasses = ids_.size();
+    st.costs.assign(numClasses, kInf);
+    st.chosen.assign(numClasses, None);
+    if (numClasses == 0) {
+      return;
+    }
+    ws.ring.resize(numClasses);
+    ws.queued.assign(numClasses, 1);
+    for (std::uint32_t c = 0; c < numClasses; ++c) {
+      ws.ring[c] = c;
+    }
+    std::size_t head = 0;
+    std::size_t tail = 0;
+    std::size_t qcount = numClasses;
+    const auto nclasses = numClasses + 1;
     const auto cap =
         passes == 0 ||
                 passes > std::numeric_limits<std::size_t>::max() / nclasses
             ? std::numeric_limits<std::size_t>::max()
             : passes * nclasses;
     std::size_t steps = 0;
-    while (!worklist.empty()) {
+    while (qcount > 0) {
       if (++steps > cap)
         break;
-      const auto c = worklist.front();
-      worklist.pop_front();
-      queued[c] = 0;
+      const auto c = ws.ring[head];
+      if (++head == numClasses)
+        head = 0;
+      --qcount;
+      ws.queued[c] = 0;
       bool improved = false;
       for (auto n = classNodes_[c]; n < classNodes_[c + 1]; ++n) {
         const auto &node = nodes_[n];
@@ -186,79 +225,96 @@ public:
       if (improved)
         for (auto e = parentOffsets_[c]; e < parentOffsets_[c + 1]; ++e) {
           const auto parent = parents_[e];
-          if (!queued[parent]) {
-            queued[parent] = 1;
-            worklist.push_back(parent);
+          if (!ws.queued[parent]) {
+            ws.queued[parent] = 1;
+            ws.ring[tail] = parent;
+            if (++tail == numClasses)
+              tail = 0;
+            ++qcount;
           }
         }
     }
+  }
+
+  Relaxation relax(const std::vector<double> &discount,
+                   std::size_t passes) const {
+    Relaxation st;
+    RelaxScratch ws;
+    relaxInto(discount, passes, st, ws);
     return st;
   }
 
-  Evaluation evaluate(const std::vector<std::uint32_t> &chosen,
-                      const std::vector<Id> &roots, const CostModel &cm) const {
-    std::vector<std::size_t> references(ids_.size(), 0);
-    std::vector<std::uint8_t> visited(ids_.size(), 0);
-    std::vector<std::uint32_t> post;
-    post.reserve(ids_.size());
-    struct Frame {
-      std::uint32_t c;
-      std::size_t next;
-    };
-    std::vector<Frame> stack;
+  void evaluateInto(const std::vector<std::uint32_t> &chosen,
+                    const std::vector<Id> &roots, const CostModel &cm,
+                    Evaluation &ev, EvalScratch &ws) const {
+    ev.references.assign(ids_.size(), 0);
+    ws.visited.assign(ids_.size(), 0);
+    ws.post.clear();
+    ws.post.reserve(ids_.size());
+    ws.stack.clear();
     auto visit = [&](std::uint32_t c) {
       if (chosen[c] == None)
         throw std::out_of_range("EAN extraction has no finite representative");
-      visited[c] = 1;
-      stack.push_back({c, nodes_[chosen[c]].begin});
+      ws.visited[c] = 1;
+      ws.stack.push_back({c, nodes_[chosen[c]].begin});
     };
     for (Id root : roots) {
       const auto c = slots_[graph_.find(root).value()];
-      ++references[c];
-      if (visited[c])
+      ++ev.references[c];
+      if (ws.visited[c])
         continue;
       visit(c);
-      while (!stack.empty()) {
-        auto &frame = stack.back();
+      while (!ws.stack.empty()) {
+        auto &frame = ws.stack.back();
         const auto &node = nodes_[chosen[frame.c]];
         if (frame.next == node.end) {
-          post.push_back(frame.c);
-          stack.pop_back();
+          ws.post.push_back(frame.c);
+          ws.stack.pop_back();
         } else {
           const auto child = children_[frame.next++];
-          ++references[child];
-          if (!visited[child])
+          ++ev.references[child];
+          if (!ws.visited[child])
             visit(child);
         }
       }
     }
     std::size_t edges = 0;
     double opTerm = 0.0;
-    for (auto c : post) {
+    for (auto c : ws.post) {
       const auto &node = nodes_[chosen[c]];
       edges += node.end - node.begin;
       opTerm += node.weight;
     }
-    const double structural = cm.alpha * static_cast<double>(post.size()) +
+    const double structural = cm.alpha * static_cast<double>(ws.post.size()) +
                               cm.beta * static_cast<double>(edges) + opTerm;
     // The normal structural objectives have gamma==0. Do not propagate huge
     // expanded-tree multiplicities only to multiply their sum by zero.
-    if (cm.gamma == 0.0)
-      return {structural, std::move(references)};
-    std::vector<double> mult(ids_.size(), 0.0);
+    if (cm.gamma == 0.0) {
+      ev.cost = structural;
+      return;
+    }
+    ws.mult.assign(ids_.size(), 0.0);
     for (Id root : roots)
-      mult[slots_[graph_.find(root).value()]] += 1.0;
-    for (auto it = post.rbegin(); it != post.rend(); ++it) {
+      ws.mult[slots_[graph_.find(root).value()]] += 1.0;
+    for (auto it = ws.post.rbegin(); it != ws.post.rend(); ++it) {
       const auto c = *it;
       const auto &node = nodes_[chosen[c]];
       for (auto e = node.begin; e < node.end; ++e)
-        mult[children_[e]] += mult[c];
+        ws.mult[children_[e]] += ws.mult[c];
     }
     double repeated = 0.0;
-    for (auto c : post)
+    for (auto c : ws.post)
       repeated +=
-          (mult[c] > 1.0 ? mult[c] - 1.0 : 0.0) * nodes_[chosen[c]].weight;
-    return {structural + cm.gamma * repeated, std::move(references)};
+          (ws.mult[c] > 1.0 ? ws.mult[c] - 1.0 : 0.0) * nodes_[chosen[c]].weight;
+    ev.cost = structural + cm.gamma * repeated;
+  }
+
+  Evaluation evaluate(const std::vector<std::uint32_t> &chosen,
+                      const std::vector<Id> &roots, const CostModel &cm) const {
+    Evaluation ev;
+    EvalScratch ws;
+    evaluateInto(chosen, roots, cm, ev, ws);
+    return ev;
   }
 
   Selection materialize(const std::vector<std::uint32_t> &chosen) const {
@@ -395,35 +451,69 @@ inline bool sameSelection(const Selection &a, const Selection &b) {
 
 } // namespace detail
 
-// Extract a reuse-aware batch selection from the (clean) e-graph.
-inline ExtractResult reuseAwareExtract(Graph &g, const std::vector<Id> &roots,
-                                       const CostModel &cm,
-                                       const ExtractOptions &opts) {
+// Run reuse-aware batch selection and invoke `on_best(graph, best_slots,
+// dag_cost)` before releasing the compact ExtractionGraph.
+template <typename OnBestFn>
+inline void reuseAwareExtractWith(Graph &g, const std::vector<Id> &roots,
+                                  const CostModel &cm,
+                                  const ExtractOptions &opts,
+                                  OnBestFn &&on_best) {
   PathCostFn wf(cm);
   detail::ExtractionGraph graph(
       g, [&](const PathLang &n) { return wf.opWeight(n); });
   const auto passes =
       opts.relaxPasses ? opts.relaxPasses : g.numberOfClasses() + 1;
   auto discount = graph.discounts([](std::uint32_t) { return 1.0; });
-  auto best = graph.relax(discount, passes).chosen;
-  auto bestEval = graph.evaluate(best, roots, cm);
-  for (std::size_t k = 0; k < opts.reuseIters; ++k) {
-    for (std::size_t c = 0; c < discount.size(); ++c) {
-      const double f = static_cast<double>(bestEval.references[c]);
-      discount[c] =
-          1.0 / (1.0 + opts.discountLambda * (f > 1.0 ? f - 1.0 : 0.0));
+  detail::ExtractionGraph::RelaxScratch relaxWs;
+  detail::ExtractionGraph::EvalScratch evalWs;
+  detail::ExtractionGraph::Relaxation bestRelax;
+  detail::ExtractionGraph::Evaluation bestEval;
+  graph.relaxInto(discount, passes, bestRelax, relaxWs);
+  graph.evaluateInto(bestRelax.chosen, roots, cm, bestEval, evalWs);
+  if (opts.reuseIters > 0) {
+    detail::ExtractionGraph::Relaxation candRelax;
+    detail::ExtractionGraph::Evaluation candEval;
+    for (std::size_t k = 0; k < opts.reuseIters; ++k) {
+      bool anyShared = false;
+      for (std::size_t c = 0; c < discount.size(); ++c) {
+        const std::size_t f = bestEval.references[c];
+        if (f > 1) {
+          anyShared = true;
+          discount[c] =
+              1.0 / (1.0 + opts.discountLambda * static_cast<double>(f - 1));
+        } else {
+          discount[c] = 1.0;
+        }
+      }
+      if (!anyShared)
+        break;
+      graph.relaxInto(discount, passes, candRelax, relaxWs);
+      graph.evaluateInto(candRelax.chosen, roots, cm, candEval, evalWs);
+      // A rejected candidate leaves both the best selection and its reference
+      // counts unchanged. Every remaining iteration would repeat exactly the
+      // same deterministic relaxation, so stop at the first non-improvement.
+      if (!(candEval.cost < bestEval.cost))
+        break;
+      std::swap(bestRelax, candRelax);
+      std::swap(bestEval, candEval);
     }
-    auto candidate = graph.relax(discount, passes).chosen;
-    auto evaluation = graph.evaluate(candidate, roots, cm);
-    // A rejected candidate leaves both the best selection and its reference
-    // counts unchanged. Every remaining iteration would repeat exactly the
-    // same deterministic relaxation, so stop at the first non-improvement.
-    if (!(evaluation.cost < bestEval.cost))
-      break;
-    best = std::move(candidate);
-    bestEval = std::move(evaluation);
   }
-  return ExtractResult{graph.materialize(best), bestEval.cost};
+  on_best(graph, bestRelax.chosen, bestEval.cost);
+}
+
+// Extract a reuse-aware batch selection from the (clean) e-graph.
+inline ExtractResult reuseAwareExtract(Graph &g, const std::vector<Id> &roots,
+                                       const CostModel &cm,
+                                       const ExtractOptions &opts) {
+  ExtractResult result;
+  reuseAwareExtractWith(
+      g, roots, cm, opts,
+      [&](const detail::ExtractionGraph &graph,
+          const std::vector<std::uint32_t> &best, double cost) {
+        result.chosen = graph.materialize(best);
+        result.dagCost = cost;
+      });
+  return result;
 }
 
 // Scalar Eq. 5 cost of the reuse-aware best selection (plateau signal in DAG

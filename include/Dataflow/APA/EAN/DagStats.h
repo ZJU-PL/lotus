@@ -13,10 +13,12 @@
 
 #include <algorithm>
 #include <cstddef>
-#include <functional>
-#include <unordered_map>
-#include <unordered_set>
+#include <cstdint>
+#include <utility>
 #include <vector>
+
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include "Dataflow/APA/Core/PathExpr.h"
 
@@ -47,78 +49,110 @@ DagStats computeDagStats(
   using Expr = typename Factory::Expr;
   using Kind = typename Factory::Kind;
 
-  DagStats st;
-  std::unordered_set<const Expr *> seen;
-  std::vector<const Expr *> post; // post-order (children before parents)
-  std::unordered_map<const Expr *, std::size_t> depth;
-
-  std::function<void(const Expr *)> dfs = [&](const Expr *e) {
-    if (!e || !seen.insert(e).second) {
-      return;
-    }
-    std::size_t childEdges = 0;
-    std::size_t childDepth = 0;
-    auto visit = [&](const Expr *c) {
-      if (c) {
-        ++childEdges;
-        dfs(c);
-        childDepth = std::max(childDepth, depth[c]);
-      }
-    };
-    switch (e->K) {
-    case Kind::Zero: ++st.zeros; break;
-    case Kind::One: ++st.ones; break;
-    case Kind::Atom: ++st.atoms; break;
-    case Kind::Union: ++st.unions; visit(e->L.get()); visit(e->R.get()); break;
-    case Kind::Concat: ++st.concats; visit(e->L.get()); visit(e->R.get()); break;
-    case Kind::Star: ++st.stars; visit(e->L.get()); break;
-    }
-    st.uniqueEdges += childEdges;
-    depth[e] = 1 + childDepth;
-    post.push_back(e);
+  struct NodeInfo {
+    std::size_t depth = 0;
+    double mult = 0.0;
+    std::uint8_t state = 0; // 1 = active/queued, 2 = done
   };
+
+  DagStats st;
+  llvm::DenseMap<const Expr *, NodeInfo> info;
+  std::vector<const Expr *> post; // post-order (children before parents)
+  llvm::SmallVector<std::pair<const Expr *, bool>, 64> stack;
+
   for (const auto &r : roots) {
-    dfs(r.get());
+    const Expr *root = r.get();
+    if (!root) {
+      continue;
+    }
+    auto [it, inserted] = info.try_emplace(root, NodeInfo{0, 0.0, 1});
+    if (!inserted) {
+      continue;
+    }
+    stack.emplace_back(root, false);
+    while (!stack.empty()) {
+      auto [e, expanded] = stack.back();
+      stack.pop_back();
+      if (!expanded) {
+        if (info[e].state == 2) {
+          continue;
+        }
+        stack.emplace_back(e, true);
+        auto pushChild = [&](const Expr *c) {
+          if (!c) {
+            return;
+          }
+          auto [cit, cinserted] = info.try_emplace(c, NodeInfo{0, 0.0, 1});
+          if (cinserted || cit->second.state != 2) {
+            stack.emplace_back(c, false);
+          }
+        };
+        if (e->K == Kind::Union || e->K == Kind::Concat) {
+          pushChild(e->R.get());
+          pushChild(e->L.get());
+        } else if (e->K == Kind::Star) {
+          pushChild(e->L.get());
+        }
+        continue;
+      }
+      auto &self = info[e];
+      if (self.state == 2) {
+        continue;
+      }
+      std::size_t childEdges = 0;
+      std::size_t childDepth = 0;
+      auto accChild = [&](const Expr *c) {
+        if (c) {
+          ++childEdges;
+          childDepth = std::max(childDepth, info[c].depth);
+        }
+      };
+      switch (e->K) {
+      case Kind::Zero: ++st.zeros; break;
+      case Kind::One: ++st.ones; break;
+      case Kind::Atom: ++st.atoms; break;
+      case Kind::Union: ++st.unions; accChild(e->L.get()); accChild(e->R.get()); break;
+      case Kind::Concat: ++st.concats; accChild(e->L.get()); accChild(e->R.get()); break;
+      case Kind::Star: ++st.stars; accChild(e->L.get()); break;
+      }
+      st.uniqueEdges += childEdges;
+      self.depth = 1 + childDepth;
+      self.state = 2;
+      post.push_back(e);
+    }
   }
 
   st.uniqueNodes = post.size();
   for (const auto &r : roots) {
     if (r) {
-      st.maxDepth = std::max(st.maxDepth, depth[r.get()]);
+      auto it = info.find(r.get());
+      if (it != info.end()) {
+        st.maxDepth = std::max(st.maxDepth, it->second.depth);
+        it->second.mult += 1.0;
+      }
     }
   }
 
   // Expanded tree size = sum of occurrence multiplicities (top-down path counts;
   // reverse post-order = parents before children).
-  std::unordered_map<const Expr *, double> mult;
-  for (const auto &r : roots) {
-    if (r) {
-      mult[r.get()] += 1.0;
-    }
-  }
   for (auto it = post.rbegin(); it != post.rend(); ++it) {
     const Expr *e = *it;
-    const double m = mult.count(e) ? mult[e] : 0.0;
-    auto push = [&](const Expr *c) {
-      if (c) {
-        mult[c] += m;
+    const double m = info[e].mult;
+    if (e->K == Kind::Union || e->K == Kind::Concat) {
+      if (const Expr *l = e->L.get()) {
+        info[l].mult += m;
       }
-    };
-    switch (e->K) {
-    case Kind::Union:
-    case Kind::Concat:
-      push(e->L.get());
-      push(e->R.get());
-      break;
-    case Kind::Star:
-      push(e->L.get());
-      break;
-    default:
-      break;
+      if (const Expr *r = e->R.get()) {
+        info[r].mult += m;
+      }
+    } else if (e->K == Kind::Star) {
+      if (const Expr *l = e->L.get()) {
+        info[l].mult += m;
+      }
     }
   }
   for (const Expr *e : post) {
-    st.expandedTree += mult.count(e) ? mult[e] : 0.0;
+    st.expandedTree += info[e].mult;
   }
 
   return st;

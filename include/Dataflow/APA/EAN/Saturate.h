@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <chrono>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 
 #include "Dataflow/APA/EAN/Budget.h"
@@ -86,10 +87,11 @@ double extractCost(const Graph &g, const std::vector<Id> &roots,
 template <typename CostEval>
 SaturationStats saturate(Graph &g, const std::vector<Id> &roots,
                          const LawProfile &L, const Budget &B,
-                         const ExtractOptions &opts, CostEval &&costEval) {
+                         const ExtractOptions &opts, CostEval &&costEval,
+                         bool trackCost = true) {
   SaturationStats st;
   st.peakNodes = g.totalSize();
-  st.initCost = costEval(g, roots);
+  st.initCost = trackCost ? costEval(g, roots) : 0.0;
   double best = st.initCost;
   std::size_t plateau = 0;
   const auto start = std::chrono::steady_clock::now();
@@ -99,12 +101,14 @@ SaturationStats saturate(Graph &g, const std::vector<Id> &roots,
   auto accountAndCheck = [&]() -> bool {
     ++st.rounds;
     st.peakNodes = std::max(st.peakNodes, g.totalSize());
-    const double c = costEval(g, roots);
-    if (c < best) {
-      best = c;
-      plateau = 0;
-    } else {
-      ++plateau;
+    if (trackCost) {
+      const double c = costEval(g, roots);
+      if (c < best) {
+        best = c;
+        plateau = 0;
+      } else {
+        ++plateau;
+      }
     }
     const double elapsed =
         std::chrono::duration<double>(std::chrono::steady_clock::now() - start)

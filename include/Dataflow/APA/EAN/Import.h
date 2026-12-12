@@ -14,10 +14,15 @@
 // than post-hoc flattening inside the e-graph and needs no e-graph state. The
 // per-node canonical form is then produced by the shared canon:: builders.
 
+#include <algorithm>
 #include <cstdint>
-#include <unordered_map>
+#include <limits>
 #include <utility>
 #include <vector>
+
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include "Dataflow/APA/Core/PathExpr.h"
 #include "Dataflow/APA/EAN/AtomTable.h"
@@ -44,62 +49,90 @@ public:
   Graph g;
   std::vector<Id> roots;
   AtomTable<TransferT> atoms;
+  CanonCache canon{g};
 
   Id importExpr(const Ref &e) {
     auto it = memo_.find(e.get());
     if (it != memo_.end()) {
-      return g.find(it->second);
+      return it->second;
     }
-    Id result = importFresh(e);
-    memo_.emplace(e.get(), result);
+    const Id result = importFresh(e);
+    memo_.try_emplace(e.get(), result);
     return result;
   }
 
+  void reserveHint(std::size_t rootCount) {
+    memo_.reserve(std::max<std::size_t>(64, rootCount * 4));
+  }
+
 private:
+  static constexpr std::uint32_t kMissingClass =
+      std::numeric_limits<std::uint32_t>::max();
+
   Id importFresh(const Ref &e) {
     switch (e->K) {
     case Kind::Zero:
-      return canon::zeroId(g);
+      return canon.zeroId();
     case Kind::One:
-      return canon::oneId(g);
-    case Kind::Atom:
-      return g.add(makeAtom(atoms.intern(e)));
+      return canon.oneId();
+    case Kind::Atom: {
+      const std::uint32_t atomId = atoms.intern(e);
+      if (atomId < atomClassIds_.size() &&
+          atomClassIds_[atomId] != kMissingClass) {
+        return Id(atomClassIds_[atomId]);
+      }
+      const Id id = g.add(makeAtom(atomId));
+      if (atomId >= atomClassIds_.size()) {
+        atomClassIds_.resize(atomId + 1, kMissingClass);
+      }
+      atomClassIds_[atomId] = id.value();
+      return id;
+    }
     case Kind::Union: {
-      std::vector<Id> members;
-      collectJoin(e, members);
-      return canon::join(g, std::move(members));
+      const std::size_t base = leafPool_.size();
+      collectGroup(e, Kind::Union);
+      const Id id = canon::join(
+          canon, llvm::ArrayRef<Id>(leafPool_.data() + base,
+                                    leafPool_.size() - base));
+      leafPool_.resize(base);
+      return id;
     }
     case Kind::Concat: {
-      std::vector<Id> members;
-      collectSeq(e, members);
-      return canon::seq(g, std::move(members));
+      const std::size_t base = leafPool_.size();
+      collectGroup(e, Kind::Concat);
+      const Id id = canon::seq(
+          canon, llvm::ArrayRef<Id>(leafPool_.data() + base,
+                                    leafPool_.size() - base));
+      leafPool_.resize(base);
+      return id;
     }
     case Kind::Star:
-      return canon::star(g, importExpr(e->L));
+      return canon::star(canon, importExpr(e->L));
     }
-    return canon::zeroId(g); // unreachable; silences -Wreturn-type
+    return canon.zeroId(); // unreachable; silences -Wreturn-type
   }
 
-  // Flatten nested Union at the Ref level; leaves (non-Union) get imported.
-  void collectJoin(const Ref &e, std::vector<Id> &out) {
-    if (e->K == Kind::Union) {
-      collectJoin(e->L, out);
-      collectJoin(e->R, out);
-    } else {
-      out.push_back(importExpr(e));
-    }
-  }
-
-  void collectSeq(const Ref &e, std::vector<Id> &out) {
-    if (e->K == Kind::Concat) {
-      collectSeq(e->L, out);
-      collectSeq(e->R, out);
-    } else {
-      out.push_back(importExpr(e));
+  // Flatten nested Union/Concat iteratively at the Ref level using persistent
+  // pools so deep binary chains never allocate per-node SmallVectors or stack.
+  void collectGroup(const Ref &root, Kind targetKind) {
+    const std::size_t stackBase = flattenStack_.size();
+    flattenStack_.push_back(&root);
+    while (flattenStack_.size() > stackBase) {
+      const Ref *cur = flattenStack_.back();
+      flattenStack_.pop_back();
+      if ((*cur)->K == targetKind) {
+        flattenStack_.push_back(&(*cur)->R);
+        flattenStack_.push_back(&(*cur)->L);
+      } else {
+        leafPool_.push_back(importExpr(*cur));
+      }
     }
   }
 
-  std::unordered_map<const typename Factory::Expr *, Id> memo_;
+  llvm::DenseMap<const typename Factory::Expr *, Id> memo_;
+  std::vector<std::uint32_t> atomClassIds_;
+  std::vector<Id> leafPool_;
+  llvm::SmallVector<const Ref *, 32> flattenStack_;
 };
 
 } // namespace detail
@@ -109,6 +142,7 @@ template <typename TransferT>
 ImportResult<TransferT>
 importCanonical(const std::vector<typename PathExprFactory<TransferT>::Ref> &R) {
   detail::Importer<TransferT> imp;
+  imp.reserveHint(R.size());
   imp.roots.reserve(R.size());
   for (const auto &r : R) {
     imp.roots.push_back(imp.importExpr(r));
