@@ -9,6 +9,7 @@
 #include "Dataflow/Mono/Support/Result.h"
 #include "Dataflow/WPDS/InterProceduralDataFlow.h"
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/raw_ostream.h>
@@ -19,69 +20,102 @@ using wpds::GenKillTransformer;
 using wpds::InterProceduralDataFlowEngine;
 using wpds::MemoryObjectFact;
 
-static GenKillTransformer *createUninitTransformer(Instruction *I) {
+namespace {
 
-  std::set<Value *> genSet;
-  std::set<Value *> killSet;
-  std::map<Value *, DataFlowFacts> flowMap;
-
-  // Helper to add flow x -> y
-  auto addFlow = [&](Value *src, Value *dst) {
-    if (!flowMap.count(src)) {
-      flowMap[src] = DataFlowFacts::EmptySet();
-    }
-    flowMap[src].addFact(dst);
-  };
-
-  if (auto *AI = dyn_cast<AllocaInst>(I)) {
-    // Newly allocated local is uninitialized until stored
-    MemoryObjectFact::addRepresentativeFact(genSet, AI);
-  } else if (auto *SI = dyn_cast<StoreInst>(I)) {
-    // Store initializes the destination memory
-    MemoryObjectFact::addRepresentativeFact(killSet, SI->getPointerOperand());
-
-    // The memory abstraction is field-insensitive and only tracks canonical
-    // base objects, so distinct subobjects may still collapse together.
-
-  } else if (auto *LI = dyn_cast<LoadInst>(I)) {
-    // If the source memory object may be uninitialized, the loaded SSA value is
-    // uninitialized as well.
-    if (Value *rep =
-            MemoryObjectFact::getRepresentative(LI->getPointerOperand())) {
-      addFlow(rep, LI);
-    }
-
-  } else if (auto *BC = dyn_cast<BitCastInst>(I)) {
-    // p2 = bitcast p1
-    // If p1 uninit, p2 uninit
-    if (Value *rep = MemoryObjectFact::getRepresentative(BC->getOperand(0))) {
-      addFlow(rep, BC);
-    }
-  } else if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
-    // p2 = gep p1
-    if (Value *rep =
-            MemoryObjectFact::getRepresentative(GEP->getPointerOperand())) {
-      addFlow(rep, GEP);
-    }
-  } else if (auto *PHI = dyn_cast<PHINode>(I)) {
-    for (Value *inc : PHI->incoming_values()) {
-      addFlow(inc, PHI);
-    }
-  } else if (auto *SEL = dyn_cast<SelectInst>(I)) {
-    addFlow(SEL->getTrueValue(), SEL);
-    addFlow(SEL->getFalseValue(), SEL);
-  }
-
-  DataFlowFacts gen(genSet);
-  DataFlowFacts kill(killSet);
-  return GenKillTransformer::makeGenKillTransformer(kill, gen, flowMap);
+bool canBeUninitializedValue(Value *v) {
+  return v != nullptr &&
+         (isa<Instruction>(v) || isa<Argument>(v) || isa<GlobalValue>(v));
 }
 
+GenKillTransformer *createUninitTransformer(Instruction *I) {
+  if (auto *AI = dyn_cast<AllocaInst>(I)) {
+    DataFlowFacts gen;
+    gen.addFact(AI);
+    return GenKillTransformer::makeGenKillTransformer(
+        DataFlowFacts::EmptySet(), std::move(gen));
+  }
+
+  if (auto *SI = dyn_cast<StoreInst>(I)) {
+    if (Value *rep =
+            MemoryObjectFact::getRepresentative(SI->getPointerOperand())) {
+      DataFlowFacts kill;
+      kill.addFact(rep);
+      return GenKillTransformer::makeGenKillTransformer(
+          std::move(kill), DataFlowFacts::EmptySet());
+    }
+    return GenKillTransformer::one();
+  }
+
+  if (auto *LI = dyn_cast<LoadInst>(I)) {
+    Value *rep = MemoryObjectFact::getRepresentative(LI->getPointerOperand());
+    if (!canBeUninitializedValue(rep)) {
+      return GenKillTransformer::one();
+    }
+    std::pair<Value *, Value *> edge{rep, LI};
+    return GenKillTransformer::makeGenKillTransformerFlowEdges(
+        DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), &edge, 1);
+  }
+
+  if (auto *BC = dyn_cast<BitCastInst>(I)) {
+    Value *rep = MemoryObjectFact::getRepresentative(BC->getOperand(0));
+    if (!canBeUninitializedValue(rep)) {
+      return GenKillTransformer::one();
+    }
+    std::pair<Value *, Value *> edge{rep, BC};
+    return GenKillTransformer::makeGenKillTransformerFlowEdges(
+        DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), &edge, 1);
+  }
+
+  if (auto *GEP = dyn_cast<GetElementPtrInst>(I)) {
+    Value *rep = MemoryObjectFact::getRepresentative(GEP->getPointerOperand());
+    if (!canBeUninitializedValue(rep)) {
+      return GenKillTransformer::one();
+    }
+    std::pair<Value *, Value *> edge{rep, GEP};
+    return GenKillTransformer::makeGenKillTransformerFlowEdges(
+        DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), &edge, 1);
+  }
+
+  if (auto *PHI = dyn_cast<PHINode>(I)) {
+    SmallVector<std::pair<Value *, Value *>, 8> edges;
+    for (Value *inc : PHI->incoming_values()) {
+      if (canBeUninitializedValue(inc)) {
+        edges.emplace_back(inc, PHI);
+      }
+    }
+    if (edges.empty()) {
+      return GenKillTransformer::one();
+    }
+    return GenKillTransformer::makeGenKillTransformerFlowEdges(
+        DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), edges.data(),
+        edges.size());
+  }
+
+  if (auto *SEL = dyn_cast<SelectInst>(I)) {
+    SmallVector<std::pair<Value *, Value *>, 2> edges;
+    Value *tv = SEL->getTrueValue();
+    Value *fv = SEL->getFalseValue();
+    if (canBeUninitializedValue(tv)) {
+      edges.emplace_back(tv, SEL);
+    }
+    if (fv != tv && canBeUninitializedValue(fv)) {
+      edges.emplace_back(fv, SEL);
+    }
+    if (edges.empty()) {
+      return GenKillTransformer::one();
+    }
+    return GenKillTransformer::makeGenKillTransformerFlowEdges(
+        DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), edges.data(),
+        edges.size());
+  }
+
+  return GenKillTransformer::one();
+}
+
+} // namespace
+
 void demoUninitializedVariablesAnalysis(Module &module) {
-  InterProceduralDataFlowEngine engine;
-  std::set<Value *> initial; // start with empty fact set
-  auto result =
-      engine.runForwardAnalysis(module, createUninitTransformer, initial);
+  auto result = runUninitializedVariablesAnalysis(module);
 
   // Report: a load of a possibly uninitialized location
   for (auto &F : module) {

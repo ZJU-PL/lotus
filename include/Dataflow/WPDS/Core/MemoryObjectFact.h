@@ -2,6 +2,7 @@
 
 #include "Dataflow/WPDS/Core/DataFlowFacts.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Operator.h"
@@ -9,6 +10,7 @@
 
 #include <map>
 #include <set>
+#include <utility>
 #include <vector>
 
 namespace wpds {
@@ -31,20 +33,16 @@ public:
 
     llvm::Value *base = v->stripPointerCasts();
     while (true) {
-      if (auto *gep = llvm::dyn_cast<llvm::GetElementPtrInst>(base)) {
-        base = gep->getPointerOperand()->stripPointerCasts();
-        continue;
+      if (llvm::isa<llvm::AllocaInst>(base) ||
+          llvm::isa<llvm::GlobalValue>(base) ||
+          llvm::isa<llvm::Argument>(base)) {
+        return base;
       }
       if (auto *gep = llvm::dyn_cast<llvm::GEPOperator>(base)) {
         base = gep->getPointerOperand()->stripPointerCasts();
         continue;
       }
       break;
-    }
-
-    if (llvm::isa<llvm::AllocaInst>(base) || llvm::isa<llvm::GlobalValue>(base) ||
-        llvm::isa<llvm::Argument>(base)) {
-      return base;
     }
 
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(base)) {
@@ -59,7 +57,8 @@ public:
   static bool isMemoryObject(llvm::Value *v) {
     llvm::Value *rep = getRepresentative(v);
     return rep != nullptr &&
-           (llvm::isa<llvm::AllocaInst>(rep) || llvm::isa<llvm::GlobalValue>(rep) ||
+           (llvm::isa<llvm::AllocaInst>(rep) ||
+            llvm::isa<llvm::GlobalValue>(rep) ||
             llvm::isa<llvm::Argument>(rep) || llvm::isa<llvm::CallBase>(rep));
   }
 
@@ -83,13 +82,22 @@ public:
     if (srcRep == nullptr || dstRep == nullptr) {
       return;
     }
-    if (!flow.count(srcRep)) {
-      flow[srcRep] = DataFlowFacts::EmptySet();
-    }
     flow[srcRep].addFact(dstRep);
   }
 
-  static std::vector<llvm::Value *> pointerArgumentObjects(llvm::CallBase *call) {
+  static void
+  addFlowEdge(llvm::SmallVectorImpl<std::pair<llvm::Value *, llvm::Value *>>
+                  &edges,
+              llvm::Value *src, llvm::Value *dst) {
+    llvm::Value *srcRep = getRepresentative(src);
+    llvm::Value *dstRep = getRepresentative(dst);
+    if (srcRep != nullptr && dstRep != nullptr) {
+      edges.emplace_back(srcRep, dstRep);
+    }
+  }
+
+  static std::vector<llvm::Value *>
+  pointerArgumentObjects(llvm::CallBase *call) {
     std::vector<llvm::Value *> objects;
     if (call == nullptr) {
       return objects;
@@ -115,4 +123,3 @@ public:
 };
 
 } // namespace wpds
-

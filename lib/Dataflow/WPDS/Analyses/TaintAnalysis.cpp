@@ -9,6 +9,9 @@
 #include "Dataflow/Mono/Support/Result.h"
 #include "Dataflow/WPDS/InterProceduralDataFlow.h"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
@@ -24,122 +27,234 @@ using wpds::MemoryObjectFact;
 // demonstration over Value* facts: external calls are approximated
 // conservatively and memory/aliasing updates are not modeled precisely.
 
-static bool isTaintSource(Instruction *I) {
-  if (auto *CI = dyn_cast<CallBase>(I)) {
-    if (Function *F = CI->getCalledFunction()) {
-      StringRef name = F->getName();
-      // Expanded list of taint sources
-      if (name.contains("input") || name.contains("read") ||
-          name.contains("recv") || name.contains("scanf") ||
-          name.contains("getenv") || name.contains("gets") ||
-          name.contains("fgets") || name.contains("fread") ||
-          name.contains("socket") || name.contains("listen") ||
-          name.contains("accept")) {
-        return true;
-      }
-    }
-  }
-  return false;
+namespace {
+
+bool isAlwaysTrackableValue(const Value *v) {
+  return isa<Instruction>(v) || isa<Argument>(v) || isa<GlobalValue>(v);
 }
 
-static bool isSanitizer(Instruction *I) {
-  if (auto *CI = dyn_cast<CallBase>(I)) {
-    if (Function *F = CI->getCalledFunction()) {
-      StringRef name = F->getName();
-      // Common sanitizers
-      if (name.contains("sanitize") || name.contains("escape") ||
-          name.contains("validate") || name.contains("check_") ||
-          name.contains("auth")) {
-        return true;
-      }
-    }
+enum CallFlags : std::uint8_t {
+  kFlagSource = 1u << 0,
+  kFlagSanitizer = 1u << 1,
+};
+
+std::uint8_t classifyFunctionName(const Function *F) {
+  if (F == nullptr) {
+    return 0;
   }
-  return false;
+  StringRef name = F->getName();
+  std::uint8_t flags = 0;
+  if (name.contains("input") || name.contains("read") ||
+      name.contains("recv") || name.contains("scanf") ||
+      name.contains("getenv") || name.contains("gets") ||
+      name.contains("fgets") || name.contains("fread") ||
+      name.contains("socket") || name.contains("listen") ||
+      name.contains("accept")) {
+    flags |= kFlagSource;
+  }
+  if (name.contains("sanitize") || name.contains("escape") ||
+      name.contains("validate") || name.contains("check_") ||
+      name.contains("auth")) {
+    flags |= kFlagSanitizer;
+  }
+  return flags;
 }
 
-static GenKillTransformer *createTaintTransformer(Instruction *I) {
-  std::set<Value *> genSet;
-  std::set<Value *> killSet;
-  std::map<Value *, DataFlowFacts> flowMap;
-
-  // 1. Taint Generation (Sources)
-  if (isTaintSource(I)) {
-    if (!I->getType()->isVoidTy()) {
-      genSet.insert(I);
-    }
-  }
-
-  // 2. Taint Sanitization (Sinks/Cleaners)
-  // If a value is passed to a sanitizer, does it untaint the value?
-  // Usually sanitizers return a clean value or clean the buffer.
-  // Model: Output of sanitizer is clean (implicitly not in gen).
-  // If sanitizer modifies memory (e.g. sanitize(buf)), we might want to kill
-  // 'buf'.
-  if (isSanitizer(I)) {
-    for (Use &U : I->operands()) {
-      Value *V = U.get();
-      if (isa<Instruction>(V) || isa<Argument>(V)) {
-        killSet.insert(V);
-        if (V->getType()->isPointerTy()) {
-          MemoryObjectFact::addRepresentativeFact(killSet, V);
+class TaintContext {
+public:
+  explicit TaintContext(Module &module) {
+    for (Function &F : module) {
+      if (F.isDeclaration()) {
+        continue;
+      }
+      for (BasicBlock &BB : F) {
+        for (Instruction &I : BB) {
+          Value *target = nullptr;
+          if (auto *SI = dyn_cast<StoreInst>(&I)) {
+            target = MemoryObjectFact::getRepresentative(SI->getPointerOperand());
+          } else if (auto *MI = dyn_cast<MemCpyInst>(&I)) {
+            target = MemoryObjectFact::getRepresentative(MI->getDest());
+          } else if (auto *MMI = dyn_cast<MemMoveInst>(&I)) {
+            target = MemoryObjectFact::getRepresentative(MMI->getDest());
+          }
+          if (target != nullptr && !isAlwaysTrackableValue(target)) {
+            nonObjectWriteTargets.insert(target);
+          }
         }
       }
     }
   }
 
-  // 3. Taint Propagation (Flow)
-
-  // Helper to add flow x -> y
-  auto addFlow = [&](Value *src, Value *dst) {
-    if (!flowMap.count(src)) {
-      flowMap[src] = DataFlowFacts::EmptySet();
+  bool canBeTainted(Value *v) const {
+    if (v == nullptr) {
+      return false;
     }
-    flowMap[src].addFact(dst);
-  };
-
-  if (auto *SI = dyn_cast<StoreInst>(I)) {
-    // store val, ptr
-    // val flows to the canonical memory object
-    Value *val = SI->getValueOperand();
-    MemoryObjectFact::addFlow(flowMap, val, SI->getPointerOperand());
-  } else if (auto *LI = dyn_cast<LoadInst>(I)) {
-    // val = load ptr; the canonical memory object flows to val.
-    MemoryObjectFact::addFlow(flowMap, LI->getPointerOperand(), I);
-  } else if (auto *PHI = dyn_cast<PHINode>(I)) {
-    // phi(v1, v2)
-    // v1 -> phi, v2 -> phi
-    for (Value *inc : PHI->incoming_values()) {
-      addFlow(inc, I);
+    if (isAlwaysTrackableValue(v)) {
+      return true;
     }
-  } else if (auto *BI = dyn_cast<BinaryOperator>(I)) {
-    // res = op(v1, v2)
-    // v1 -> res, v2 -> res
-    addFlow(BI->getOperand(0), I);
-    addFlow(BI->getOperand(1), I);
-  } else if (auto *CI = dyn_cast<CastInst>(I)) {
-    addFlow(CI->getOperand(0), I);
-  } else if (auto *GEPI = dyn_cast<GetElementPtrInst>(I)) {
-    addFlow(GEPI->getPointerOperand(), I);
-    MemoryObjectFact::addFlow(flowMap, GEPI->getPointerOperand(), I);
-  } else if (auto *SI = dyn_cast<SelectInst>(I)) {
-    // select(c, v1, v2)
-    // v1 -> res, v2 -> res. (ignoring cond taint for now)
-    addFlow(SI->getTrueValue(), I);
-    addFlow(SI->getFalseValue(), I);
-  } else if (auto *CI = dyn_cast<CallBase>(I)) {
-    // Handle intrinsic calls like memcpy?
-    if (auto *MI = dyn_cast<MemCpyInst>(I)) {
-      // memcpy(dest, src, len)
-      MemoryObjectFact::addFlow(flowMap, MI->getSource(), MI->getDest());
-    } else if (auto *MMI = dyn_cast<MemMoveInst>(I)) {
-      MemoryObjectFact::addFlow(flowMap, MMI->getSource(), MMI->getDest());
-    }
+    return !nonObjectWriteTargets.empty() && nonObjectWriteTargets.count(v) != 0;
   }
 
-  DataFlowFacts gen(genSet);
-  DataFlowFacts kill(killSet);
-  return GenKillTransformer::makeGenKillTransformer(kill, gen, flowMap);
-}
+  std::uint8_t getCallFlags(const Function *F) {
+    if (F == nullptr) {
+      return 0;
+    }
+    auto it = callFlagCache.find(F);
+    if (it != callFlagCache.end()) {
+      return it->second;
+    }
+    const std::uint8_t flags = classifyFunctionName(F);
+    callFlagCache.try_emplace(F, flags);
+    return flags;
+  }
+
+  GenKillTransformer *createTransformer(Instruction *I) {
+    if (auto *SI = dyn_cast<StoreInst>(I)) {
+      Value *val = SI->getValueOperand();
+      Value *srcRep = MemoryObjectFact::getRepresentative(val);
+      if (!canBeTainted(srcRep)) {
+        return GenKillTransformer::one();
+      }
+      Value *dstRep = MemoryObjectFact::getRepresentative(SI->getPointerOperand());
+      if (dstRep == nullptr || srcRep == dstRep) {
+        return GenKillTransformer::one();
+      }
+      std::pair<Value *, Value *> edge{srcRep, dstRep};
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), &edge, 1);
+    }
+
+    if (auto *LI = dyn_cast<LoadInst>(I)) {
+      Value *srcRep = MemoryObjectFact::getRepresentative(LI->getPointerOperand());
+      if (!canBeTainted(srcRep)) {
+        return GenKillTransformer::one();
+      }
+      std::pair<Value *, Value *> edge{srcRep, LI};
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), &edge, 1);
+    }
+
+    if (auto *PHI = dyn_cast<PHINode>(I)) {
+      SmallVector<std::pair<Value *, Value *>, 8> edges;
+      for (Value *inc : PHI->incoming_values()) {
+        if (canBeTainted(inc)) {
+          edges.emplace_back(inc, I);
+        }
+      }
+      if (edges.empty()) {
+        return GenKillTransformer::one();
+      }
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), edges.data(),
+          edges.size());
+    }
+
+    if (auto *BI = dyn_cast<BinaryOperator>(I)) {
+      SmallVector<std::pair<Value *, Value *>, 2> edges;
+      Value *op0 = BI->getOperand(0);
+      Value *op1 = BI->getOperand(1);
+      if (canBeTainted(op0)) {
+        edges.emplace_back(op0, I);
+      }
+      if (op1 != op0 && canBeTainted(op1)) {
+        edges.emplace_back(op1, I);
+      }
+      if (edges.empty()) {
+        return GenKillTransformer::one();
+      }
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), edges.data(),
+          edges.size());
+    }
+
+    if (auto *CI = dyn_cast<CastInst>(I)) {
+      Value *op0 = CI->getOperand(0);
+      if (!canBeTainted(op0)) {
+        return GenKillTransformer::one();
+      }
+      std::pair<Value *, Value *> edge{op0, I};
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), &edge, 1);
+    }
+
+    if (auto *GEPI = dyn_cast<GetElementPtrInst>(I)) {
+      Value *ptrOp = GEPI->getPointerOperand();
+      if (!canBeTainted(ptrOp)) {
+        return GenKillTransformer::one();
+      }
+      std::pair<Value *, Value *> edge{ptrOp, I};
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), &edge, 1);
+    }
+
+    if (auto *SI = dyn_cast<SelectInst>(I)) {
+      SmallVector<std::pair<Value *, Value *>, 2> edges;
+      Value *tv = SI->getTrueValue();
+      Value *fv = SI->getFalseValue();
+      if (canBeTainted(tv)) {
+        edges.emplace_back(tv, I);
+      }
+      if (fv != tv && canBeTainted(fv)) {
+        edges.emplace_back(fv, I);
+      }
+      if (edges.empty()) {
+        return GenKillTransformer::one();
+      }
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          DataFlowFacts::EmptySet(), DataFlowFacts::EmptySet(), edges.data(),
+          edges.size());
+    }
+
+    if (auto *CI = dyn_cast<CallBase>(I)) {
+      const std::uint8_t flags = getCallFlags(CI->getCalledFunction());
+      DataFlowFacts gen;
+      DataFlowFacts kill;
+      SmallVector<std::pair<Value *, Value *>, 2> edges;
+
+      if ((flags & kFlagSource) != 0 && !CI->getType()->isVoidTy()) {
+        gen.addFact(CI);
+      }
+      if ((flags & kFlagSanitizer) != 0) {
+        for (Use &U : CI->operands()) {
+          Value *V = U.get();
+          if (isa<Instruction>(V) || isa<Argument>(V)) {
+            kill.addFact(V);
+            if (V->getType()->isPointerTy()) {
+              MemoryObjectFact::addRepresentativeFact(kill, V);
+            }
+          }
+        }
+      }
+      if (auto *MI = dyn_cast<MemCpyInst>(CI)) {
+        Value *srcRep = MemoryObjectFact::getRepresentative(MI->getSource());
+        Value *dstRep = MemoryObjectFact::getRepresentative(MI->getDest());
+        if (canBeTainted(srcRep) && dstRep != nullptr && srcRep != dstRep) {
+          edges.emplace_back(srcRep, dstRep);
+        }
+      } else if (auto *MMI = dyn_cast<MemMoveInst>(CI)) {
+        Value *srcRep = MemoryObjectFact::getRepresentative(MMI->getSource());
+        Value *dstRep = MemoryObjectFact::getRepresentative(MMI->getDest());
+        if (canBeTainted(srcRep) && dstRep != nullptr && srcRep != dstRep) {
+          edges.emplace_back(srcRep, dstRep);
+        }
+      }
+
+      if (gen.isEmpty() && kill.isEmpty() && edges.empty()) {
+        return GenKillTransformer::one();
+      }
+      return GenKillTransformer::makeGenKillTransformerFlowEdges(
+          std::move(kill), std::move(gen), edges.data(), edges.size());
+    }
+
+    return GenKillTransformer::one();
+  }
+
+private:
+  DenseSet<Value *> nonObjectWriteTargets;
+  DenseMap<const Function *, std::uint8_t> callFlagCache;
+};
+
+} // namespace
 
 std::unique_ptr<mono::DataFlowResult> runTaintAnalysis(Module &module) {
   return runTaintAnalysis(module, {});
@@ -157,16 +272,17 @@ runTaintAnalysis(Module &module, wpds::WPDSBackendOptions options,
   std::set<Value *> initial;
 
   // Mark main arguments as tainted (common assumption for CLI/CGI apps)
-  for (auto &F : module) {
-    if (F.getName() == "main") {
-      for (auto &Arg : F.args()) {
-        initial.insert(&Arg);
-      }
+  if (Function *mainFn = module.getFunction("main")) {
+    for (auto &Arg : mainFn->args()) {
+      initial.insert(&Arg);
     }
   }
 
-  auto result =
-      engine.runForwardAnalysis(module, createTaintTransformer, initial);
+  TaintContext context(module);
+  auto result = engine.runForwardAnalysis(
+      module,
+      [&context](Instruction *I) { return context.createTransformer(I); },
+      initial);
   if (statistics != nullptr) {
     *statistics = engine.getLastBackendStatistics();
   }

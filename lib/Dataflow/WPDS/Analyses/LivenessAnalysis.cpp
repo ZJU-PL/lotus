@@ -23,55 +23,27 @@ using wpds::InterProceduralDataFlowEngine;
 // KILL: variables defined (written) by instruction
 
 static GenKillTransformer *createLivenessTransformer(Instruction *I) {
-  std::set<Value *> genSet;  // Variables used
-  std::set<Value *> killSet; // Variables defined
+  DataFlowFacts gen;
+  DataFlowFacts kill;
 
-  // Definitions kill liveness
+  // Definitions kill liveness (covers LoadInst results too).
   if (!I->getType()->isVoidTy()) {
-    // This instruction defines a value
-    killSet.insert(I);
+    kill.addFact(I);
   }
 
-  // Uses generate liveness
+  // Uses generate liveness (covers StoreInst val/ptr and LoadInst ptr too).
   for (Use &U : I->operands()) {
     Value *V = U.get();
     if (isa<Instruction>(V) || isa<Argument>(V)) {
-      genSet.insert(V);
+      gen.addFact(V);
     }
   }
 
-  // Special handling for stores
-  if (auto *SI = dyn_cast<StoreInst>(I)) {
-    Value *ptr = SI->getPointerOperand();
-    Value *val = SI->getValueOperand();
-
-    // Store uses the value being stored
-    if (isa<Instruction>(val) || isa<Argument>(val)) {
-      genSet.insert(val);
-    }
-
-    // The store address is read to determine where the write goes.
-    if (isa<Instruction>(ptr) || isa<Argument>(ptr)) {
-      genSet.insert(ptr);
-    }
+  if (gen.isEmpty() && kill.isEmpty()) {
+    return GenKillTransformer::one();
   }
-
-  // Special handling for loads
-  if (auto *LI = dyn_cast<LoadInst>(I)) {
-    Value *ptr = LI->getPointerOperand();
-
-    // Load uses the memory location
-    if (isa<Instruction>(ptr) || isa<Argument>(ptr)) {
-      genSet.insert(ptr);
-    }
-
-    // Load defines its result
-    killSet.insert(LI);
-  }
-
-  DataFlowFacts gen(genSet);
-  DataFlowFacts kill(killSet);
-  return GenKillTransformer::makeGenKillTransformer(kill, gen);
+  return GenKillTransformer::makeGenKillTransformer(std::move(kill),
+                                                    std::move(gen));
 }
 
 std::unique_ptr<mono::DataFlowResult> runLivenessAnalysis(Module &module) {

@@ -16,8 +16,26 @@ GenKillTransformer::GenKillTransformer(
 GenKillTransformer::GenKillTransformer(const GenKillValue &value)
     : count(0), value(value) {}
 
+GenKillTransformer::GenKillTransformer(GenKillValue &&value)
+    : count(0), value(std::move(value)) {}
+
 GenKillTransformer::GenKillTransformer(const GenKillValue &value, int)
     : count(1), value(value) {}
+
+GenKillTransformer *
+GenKillTransformer::fromNormalized(GenKillValue &&normalized) {
+  switch (normalized.getKind()) {
+  case GenKillValue::Kind::One:
+    return GenKillTransformer::one();
+  case GenKillValue::Kind::Bottom:
+    return GenKillTransformer::bottom();
+  case GenKillValue::Kind::Zero:
+    return GenKillTransformer::zero();
+  case GenKillValue::Kind::Ordinary:
+    return new GenKillTransformer(std::move(normalized));
+  }
+  return nullptr;
+}
 
 GenKillTransformer *
 GenKillTransformer::makeGenKillTransformer(const DataFlowFacts &kill,
@@ -28,18 +46,21 @@ GenKillTransformer::makeGenKillTransformer(const DataFlowFacts &kill,
 GenKillTransformer *GenKillTransformer::makeGenKillTransformer(
     const DataFlowFacts &kill, const DataFlowFacts &gen,
     const std::map<Value *, DataFlowFacts> &flow) {
-  GenKillValue normalized = GenKillValue::normalized(kill, gen, flow);
-  switch (normalized.getKind()) {
-  case GenKillValue::Kind::One:
-    return one();
-  case GenKillValue::Kind::Bottom:
-    return bottom();
-  case GenKillValue::Kind::Zero:
-    return zero();
-  case GenKillValue::Kind::Ordinary:
-    return new GenKillTransformer(normalized);
-  }
-  return nullptr;
+  return fromNormalized(GenKillValue::normalized(kill, gen, flow));
+}
+
+GenKillTransformer *
+GenKillTransformer::makeGenKillTransformer(DataFlowFacts &&kill,
+                                           DataFlowFacts &&gen) {
+  return fromNormalized(
+      GenKillValue::normalized(std::move(kill), std::move(gen)));
+}
+
+GenKillTransformer *GenKillTransformer::makeGenKillTransformerFlowEdges(
+    DataFlowFacts &&kill, DataFlowFacts &&gen,
+    const std::pair<Value *, Value *> *edges, std::size_t numEdges) {
+  return fromNormalized(GenKillValue::normalizedFlowEdges(
+      std::move(kill), std::move(gen), edges, numEdges));
 }
 
 GenKillTransformer *GenKillTransformer::one() {
@@ -60,15 +81,10 @@ GenKillTransformer *GenKillTransformer::bottom() {
   return BOTTOM;
 }
 
-static GenKillTransformer *materialize(const GenKillValue &result,
-                                       GenKillTransformer *lhs,
-                                       GenKillTransformer *rhs) {
-  if (lhs != nullptr && result.equal(lhs->getValue())) {
-    return lhs;
-  }
-  if (rhs != nullptr && result.equal(rhs->getValue())) {
-    return rhs;
-  }
+GenKillTransformer *
+GenKillTransformer::materializeNormalized(GenKillValue &&result,
+                                          GenKillTransformer *lhs,
+                                          GenKillTransformer *rhs) {
   switch (result.getKind()) {
   case GenKillValue::Kind::One:
     return GenKillTransformer::one();
@@ -77,18 +93,54 @@ static GenKillTransformer *materialize(const GenKillValue &result,
   case GenKillValue::Kind::Bottom:
     return GenKillTransformer::bottom();
   case GenKillValue::Kind::Ordinary:
-    return GenKillTransformer::makeGenKillTransformer(
-        result.getKill(), result.getGen(), result.getFlow());
+    if (lhs != nullptr && result.equal(lhs->getValue())) {
+      return lhs;
+    }
+    if (rhs != nullptr && result.equal(rhs->getValue())) {
+      return rhs;
+    }
+    return new GenKillTransformer(std::move(result));
   }
   return nullptr;
 }
 
 GenKillTransformer *GenKillTransformer::extend(GenKillTransformer *other) {
-  return materialize(value.extend(other->value), this, other);
+  if (this == zero() || other == zero() ||
+      value.getKind() == GenKillValue::Kind::Zero ||
+      other->value.getKind() == GenKillValue::Kind::Zero) {
+    return zero();
+  }
+  if (this == one() || value.getKind() == GenKillValue::Kind::One) {
+    return other->value.getKind() == GenKillValue::Kind::One ? one() : other;
+  }
+  if (other == one() || other->value.getKind() == GenKillValue::Kind::One) {
+    return this;
+  }
+  return materializeNormalized(value.extend(other->value), this, other);
 }
 
 GenKillTransformer *GenKillTransformer::combine(GenKillTransformer *other) {
-  return materialize(value.combine(other->value), this, other);
+  if (this == other) {
+    return this;
+  }
+  if (this == zero() || value.getKind() == GenKillValue::Kind::Zero) {
+    return other->value.getKind() == GenKillValue::Kind::Zero ? zero() : other;
+  }
+  if (other == zero() || other->value.getKind() == GenKillValue::Kind::Zero) {
+    return this;
+  }
+  if (this == bottom() || other == bottom() ||
+      value.getKind() == GenKillValue::Kind::Bottom ||
+      other->value.getKind() == GenKillValue::Kind::Bottom) {
+    return bottom();
+  }
+  if (value.subsumes(other->value)) {
+    return this;
+  }
+  if (other->value.subsumes(value)) {
+    return other;
+  }
+  return materializeNormalized(value.combine(other->value), this, other);
 }
 
 GenKillTransformer *GenKillTransformer::diff(GenKillTransformer *other) {
@@ -98,6 +150,9 @@ GenKillTransformer *GenKillTransformer::diff(GenKillTransformer *other) {
 GenKillTransformer *GenKillTransformer::quasiOne() const { return one(); }
 
 bool GenKillTransformer::equal(GenKillTransformer *other) const {
+  if (this == other) {
+    return true;
+  }
   return other != nullptr && value.equal(other->value);
 }
 

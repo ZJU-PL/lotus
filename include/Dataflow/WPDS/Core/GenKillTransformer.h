@@ -2,8 +2,10 @@
 
 #include "Dataflow/WPDS/Core/GenKillValue.h"
 
+#include <cstddef>
 #include <map>
 #include <ostream>
+#include <utility>
 
 namespace wpds {
 
@@ -38,6 +40,13 @@ public:
   makeGenKillTransformer(const DataFlowFacts &kill, const DataFlowFacts &gen,
                          const std::map<Value *, DataFlowFacts> &flow);
 
+  static GenKillTransformer *makeGenKillTransformer(DataFlowFacts &&kill,
+                                                    DataFlowFacts &&gen);
+
+  static GenKillTransformer *makeGenKillTransformerFlowEdges(
+      DataFlowFacts &&kill, DataFlowFacts &&gen,
+      const std::pair<Value *, Value *> *edges, std::size_t numEdges);
+
   // Semiring operations required by WPDS
   static GenKillTransformer *one();
   static GenKillTransformer *zero();
@@ -68,10 +77,15 @@ public:
 private:
   GenKillValue value;
 
+  static GenKillTransformer *fromNormalized(GenKillValue &&normalized);
+  static GenKillTransformer *materializeNormalized(GenKillValue &&result,
+                                                   GenKillTransformer *lhs,
+                                                   GenKillTransformer *rhs);
+
   // Special constructor for one/zero/bottom
   explicit GenKillTransformer(const GenKillValue &value, int);
   explicit GenKillTransformer(const GenKillValue &value);
+  explicit GenKillTransformer(GenKillValue &&value);
 };
 
 } // namespace wpds
-
