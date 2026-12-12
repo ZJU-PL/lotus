@@ -19,9 +19,20 @@ public:
   using expr_factory_t = PathExprFactory<atom_t>;
   using expr_ref_t = typename expr_factory_t::Ref;
 
+  struct FastLookup {
+    const void *Host = nullptr;
+    const std::vector<f_t> &(*GetCallees)(const void *, n_t) = nullptr;
+    const std::vector<n_t> &(*GetReturnSites)(const void *, n_t) = nullptr;
+    void (*ForEachCalleeExit)(
+        const void *, f_t, const Context &,
+        void (*Visitor)(void *, n_t, const fact_t &),
+        void *VisitorCtx) = nullptr;
+  };
+
   InterSummaryTransferEvaluator(ProblemTy &Problem, const i_t &ICF,
-                                const result_t &Result, const Context &Ctx)
-      : Problem(Problem), ICF(ICF), Result(Result), Ctx(Ctx) {}
+                                const result_t &Result, const Context &Ctx,
+                                const FastLookup *Lookup = nullptr)
+      : Problem(Problem), ICF(ICF), Result(Result), Ctx(Ctx), Lookup(Lookup) {}
 
   fact_t apply(const atom_t &Atom, const fact_t &In) const {
     switch (Atom.K) {
@@ -85,6 +96,50 @@ public:
                                  const fact_t &BeforeCall,
                                  const fact_t &AfterNormal) const {
     fact_t Out = AfterNormal;
+    if (Lookup != nullptr) {
+      const auto &Callees = Lookup->GetCallees(Lookup->Host, CallSite);
+      if (RetSite != n_t{}) {
+        Out = applyCallToRet(CallSite, RetSite, Callees, Out);
+      }
+      if (Callees.empty()) {
+        return Out;
+      }
+      const auto &RetSites = Lookup->GetReturnSites(Lookup->Host, CallSite);
+      Context CalleeCtx = Ctx;
+      CalleeCtx.push_back(CallSite);
+      struct ReturnVisitorCtx {
+        const InterSummaryTransferEvaluator *Self;
+        const std::vector<n_t> *RetSites;
+        n_t CallSite;
+        f_t Callee;
+        n_t RetSite;
+        const fact_t *BeforeCall;
+        fact_t *Out;
+      } VCtx{this, &RetSites, CallSite, f_t{}, RetSite, &BeforeCall, &Out};
+      for (auto Callee : Callees) {
+        VCtx.Callee = Callee;
+        Lookup->ForEachCalleeExit(
+            Lookup->Host, Callee, CalleeCtx,
+            [](void *Raw, n_t Exit, const fact_t &ExitFacts) {
+              if (Exit == n_t{})
+                return;
+              auto *C = static_cast<ReturnVisitorCtx *>(Raw);
+              for (auto CandidateRetSite : *C->RetSites) {
+                if (CandidateRetSite == n_t{})
+                  continue;
+                if (C->RetSite != n_t{} && CandidateRetSite != C->RetSite)
+                  continue;
+                auto Returned = C->Self->applyReturnExitWithCallerFact(
+                    C->CallSite, C->Callee, Exit, CandidateRetSite, ExitFacts,
+                    *C->BeforeCall);
+                *C->Out = C->Self->Problem.join(*C->Out, Returned);
+              }
+            },
+            &VCtx);
+      }
+      return Out;
+    }
+
     if (RetSite != n_t{}) {
       Out = applyCallToRet(CallSite, RetSite, ICF.getCalleesOfCallAt(CallSite),
                            Out);
@@ -170,6 +225,7 @@ private:
   const i_t &ICF;
   const result_t &Result;
   Context Ctx;
+  const FastLookup *Lookup = nullptr;
   mutable std::uint64_t SemanticStarTimeNs = 0;
   mutable std::size_t StarIterations = 0;
   mutable std::size_t StarDepth = 0;

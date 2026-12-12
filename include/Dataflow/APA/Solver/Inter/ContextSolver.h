@@ -11,11 +11,13 @@
 #include <algorithm>
 #include <deque>
 #include <functional>
+#include <limits>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 namespace elimination {
@@ -35,10 +37,16 @@ public:
   using i_t = typename AnalysisTypesT::i_t;
   using result_t = InterDataFlowResultT<K, fact_t, transfer_t, n_t>;
   using Context = mono::CallStringCTX<n_t, K>;
+  using expr_ref_t =
+      typename DataFlowResultT<n_t, fact_t, transfer_t>::expr_ref_t;
 
   struct ProcedureContextKey final {
     f_t Function{};
     Context Ctx;
+
+    bool operator==(const ProcedureContextKey &Other) const {
+      return Function == Other.Function && Ctx == Other.Ctx;
+    }
 
     bool operator<(const ProcedureContextKey &Other) const {
       if (Function != Other.Function) {
@@ -48,9 +56,24 @@ public:
     }
   };
 
+  struct ProcedureContextKeyHash final {
+    std::size_t operator()(const ProcedureContextKey &Key) const noexcept {
+      std::size_t H = std::hash<f_t>{}(Key.Function);
+      H ^= (H >> 30);
+      H *= 0xbf58476d1ce4e5b9ULL;
+      const std::size_t CH = std::hash<Context>{}(Key.Ctx);
+      return H ^ (CH + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2));
+    }
+  };
+
   struct CallLink final {
     ProcedureContextKey Caller;
     n_t CallSite{};
+    std::size_t CallNodeIdx = 0;
+
+    bool operator==(const CallLink &Other) const {
+      return Caller == Other.Caller && CallSite == Other.CallSite;
+    }
 
     bool operator<(const CallLink &Other) const {
       if (Caller < Other.Caller)
@@ -58,6 +81,14 @@ public:
       if (Other.Caller < Caller)
         return false;
       return std::less<n_t>{}(CallSite, Other.CallSite);
+    }
+  };
+
+  struct CallLinkHash final {
+    std::size_t operator()(const CallLink &Link) const noexcept {
+      std::size_t H = ProcedureContextKeyHash{}(Link.Caller);
+      const std::size_t NH = std::hash<n_t>{}(Link.CallSite);
+      return H ^ (NH + 0x9e3779b97f4a7c15ULL + (H << 6) + (H >> 2));
     }
   };
 
@@ -85,12 +116,19 @@ public:
     CallEdgeFacts.clear();
     DeferredCallEdgeFacts.clear();
     LastBoundaries.clear();
-    ActiveCalls.clear();
     SolvedContexts.clear();
     SharedPlans.clear();
+    InternalSharedPlans.clear();
     SummaryCache.clear();
+    FuncMetaCache.clear();
+    CallMetaCache.clear();
+    EvalInWorkspace.clear();
+    DirtyCallMask.clear();
+    ActiveICF = ICF;
+    EvaluatorLookup = makeFastLookup();
+
     std::deque<ProcedureContextKey> Worklist;
-    std::set<ProcedureContextKey> InQueue;
+    std::unordered_set<ProcedureContextKey, ProcedureContextKeyHash> InQueue;
 
     auto Enqueue = [&](ProcedureContextKey Key) {
       if (InQueue.insert(Key).second) {
@@ -100,7 +138,6 @@ public:
 
     Context EmptyCtx;
     for (const auto &Seed : SeedFacts) {
-      Result.IN(Seed.first, EmptyCtx) = Seed.second;
       auto Function = ICF->getFunctionOf(Seed.first);
       if (Function != f_t{})
         Enqueue({Function, EmptyCtx});
@@ -113,36 +150,34 @@ public:
         }
         if (Problem.direction() ==
             ::dataflow::controlflow::FlowDirection::Backward) {
-          if (!ICF->getExitPointsOf(Entry).empty())
+          if (!getFunctionMeta(Entry).Exits.empty())
             Enqueue({Entry, EmptyCtx});
         } else {
-          auto Starts = ICF->getStartPointsOf(Entry);
+          const auto &Starts = getFunctionMeta(Entry).Starts;
           if (!Starts.empty() && Starts.front() != n_t{})
             Enqueue({Entry, EmptyCtx});
         }
       }
     }
 
-    const bool DeltaSchedule = useForwardCallsiteDelta();
+    const bool IsForward = isForwardDirection();
     while (!Worklist.empty()) {
-      auto Key = Worklist.front();
+      auto Key = std::move(Worklist.front());
       Worklist.pop_front();
       InQueue.erase(Key);
 
       const bool FirstSolve = SolvedContexts.insert(Key).second;
       bool OutChanged = false;
       bool CallerRelevantOutChanged = false;
-      std::set<n_t> DirtyCallSites;
-      auto *DirtyCallSitesPtr = DeltaSchedule ? &DirtyCallSites : nullptr;
-      auto *OutChangedPtr = DeltaSchedule ? &OutChanged : nullptr;
-      auto *CallerRelevantOutChangedPtr =
-          DeltaSchedule ? &CallerRelevantOutChanged : nullptr;
       const bool Changed = solveProcedureForContext(
-          Key, *ICF, FirstSolve, DirtyCallSitesPtr, OutChangedPtr,
-          CallerRelevantOutChangedPtr);
+          Key, *ICF, FirstSolve, IsForward ? &DirtyCallMask : nullptr,
+          IsForward ? &OutChanged : nullptr,
+          IsForward ? &CallerRelevantOutChanged : nullptr);
       if (LastStatus == SolveStatus::InvalidProblem ||
           LastStatus == SolveStatus::NonConvergentStar) {
         HaveResult = LastStatus != SolveStatus::InvalidProblem;
+        if (HaveResult)
+          populateResultsFromCache();
         Result.setSolveStatus(LastStatus);
         Result.setContextSolveDiagnostics(Diagnostics);
         publishProcedureDiagnostics();
@@ -152,11 +187,13 @@ public:
         return InQueue.count(Candidate) != 0;
       };
       if (Changed || FirstSolve)
-        scheduleAdjacentProcedures(Key, *ICF, Enqueue, DirtyCallSitesPtr,
+        scheduleAdjacentProcedures(Key, *ICF, Enqueue,
+                                   IsForward ? &DirtyCallMask : nullptr,
                                    FirstSolve, OutChanged,
                                    CallerRelevantOutChanged, IsQueued);
     }
 
+    populateResultsFromCache();
     Result.setSolveStatus(SolveStatus::Ok);
     Diagnostics.procedure_context_count = SummaryCache.size();
     Result.setContextSolveDiagnostics(Diagnostics);
@@ -179,11 +216,14 @@ private:
       : Problem(Problem), ProcedureOptions(ProcedureOptions),
         PrefixMode(PrefixMode), ShareProcedurePlans(ShareProcedurePlans) {}
 
+  bool isForwardDirection() const {
+    return Problem.direction() == dataflow::controlflow::FlowDirection::Forward;
+  }
+
   // Backward call boundaries depend on return-site OUT, which can change
   // independently of the callsite OUT tracked by incremental scheduling.
   bool useForwardCallsiteDelta() const {
-    return ProcedureOptions.InterCallsiteDeltaSchedule &&
-           Problem.direction() == dataflow::controlflow::FlowDirection::Forward;
+    return ProcedureOptions.InterCallsiteDeltaSchedule && isForwardDirection();
   }
 
   bool useForwardExitDeltaWake() const {
@@ -194,14 +234,31 @@ private:
     return ProcedureOptions.InterCallEdgeCache && useForwardCallsiteDelta();
   }
 
+  bool useInternalExitDeltaWake() const {
+    return isForwardDirection() &&
+           (!ProcedureOptions.InterCallsiteDeltaSchedule ||
+            ProcedureOptions.InterExitDeltaWake);
+  }
+
+  bool useInternalCallEdgeCache() const {
+    return isForwardDirection() &&
+           (!ProcedureOptions.InterCallsiteDeltaSchedule ||
+            ProcedureOptions.InterCallEdgeCache);
+  }
+
   class ProcedureProblemAdapter final
       : public IntraEliminationProblem<AnalysisTypesT> {
   public:
+    using FastLookup =
+        typename InterSummaryTransferEvaluator<AnalysisTypesT, K>::FastLookup;
+
     ProcedureProblemAdapter(ProblemTy &Problem, f_t Function,
                             const Context &Ctx, const result_t &Result,
-                            const i_t &ICF, const fact_t &EntryFact)
+                            const i_t &ICF, const fact_t &EntryFact,
+                            n_t CachedEntry, const FastLookup *Lookup)
         : Problem(Problem), Function(Function), Ctx(Ctx), Result(Result),
-          ICF(ICF), EntryFact(EntryFact) {}
+          ICF(ICF), EntryFact(EntryFact), CachedEntry(CachedEntry),
+          Lookup(Lookup) {}
 
     std::vector<n_t> nodes() const override {
       if (Function == f_t{}) {
@@ -210,18 +267,7 @@ private:
       return ICF.getAllInstructionsOf(Function);
     }
 
-    n_t entry() const override {
-      if (Function == f_t{}) {
-        return n_t{};
-      }
-      if (Problem.direction() ==
-          ::dataflow::controlflow::FlowDirection::Backward) {
-        auto Exits = ICF.getExitPointsOf(Function);
-        return Exits.empty() ? n_t{} : Exits.front();
-      }
-      auto Starts = ICF.getStartPointsOf(Function);
-      return Starts.empty() ? n_t{} : Starts.front();
-    }
+    n_t entry() const override { return CachedEntry; }
 
     std::vector<n_t> succs(n_t Node) const override {
       return ICF.getSuccsOf(Node, Problem.direction());
@@ -232,8 +278,8 @@ private:
     }
 
     fact_t applyTransfer(const transfer_t &T, const fact_t &In) const override {
-      InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(Problem, ICF,
-                                                                 Result, Ctx);
+      InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
+          Problem, ICF, Result, Ctx, Lookup);
       return Evaluator.applyNormalEdge(T, In);
     }
 
@@ -255,47 +301,71 @@ private:
     const result_t &Result;
     const i_t &ICF;
     fact_t EntryFact;
+    n_t CachedEntry{};
+    const FastLookup *Lookup = nullptr;
   };
 
   void loadSeedFacts() { SeedFacts = Problem.initialSeeds(); }
 
-  bool solveProcedureForContext(const ProcedureContextKey &Key, const i_t &ICF,
-                                bool FirstSolve,
-                                std::set<n_t> *DirtyCallSites = nullptr,
-                                bool *AnyOutChanged = nullptr,
-                                bool *AnyCallerRelevantOutChanged = nullptr) {
-    if (DirtyCallSites != nullptr)
-      DirtyCallSites->clear();
+  bool solveProcedureForContext(
+      const ProcedureContextKey &Key, const i_t &ICF, bool FirstSolve,
+      std::vector<std::uint8_t> *DirtyCallMaskOut = nullptr,
+      bool *AnyOutChanged = nullptr,
+      bool *AnyCallerRelevantOutChanged = nullptr) {
+    if (DirtyCallMaskOut != nullptr)
+      DirtyCallMaskOut->clear();
     if (AnyOutChanged != nullptr)
       *AnyOutChanged = false;
     if (AnyCallerRelevantOutChanged != nullptr)
       *AnyCallerRelevantOutChanged = false;
     auto Function = Key.Function;
-    if (Function == f_t{} || ICF.getStartPointsOf(Function).empty()) {
+    if (Function == f_t{}) {
+      return false;
+    }
+    const auto &Meta = getFunctionMeta(Function);
+    if (Meta.Starts.empty()) {
       return false;
     }
 
-    const bool DeltaSchedule = useForwardCallsiteDelta();
-    if (DeltaSchedule)
+    const bool IsForward = isForwardDirection();
+    const bool ReportDelta = useForwardCallsiteDelta();
+    const bool ExitDeltaWake = useInternalExitDeltaWake();
+    if (ReportDelta)
       ++Diagnostics.procedure_boundary_checks;
     auto EntryFact = boundaryFactForContext(Function, Key.Ctx, ICF);
-    LastBoundaries[Key] = EntryFact;
-    const bool ExitDeltaWake = useForwardExitDeltaWake();
-    std::vector<n_t> ExitPoints;
-    if (ExitDeltaWake)
-      ExitPoints = ICF.getExitPointsOf(Function);
+    LastBoundaries.insert_or_assign(Key, EntryFact);
+    const n_t CachedEntry =
+        Problem.direction() == ::dataflow::controlflow::FlowDirection::Backward
+            ? (Meta.Exits.empty() ? n_t{} : Meta.Exits.front())
+            : Meta.Starts.front();
     ProcedureProblemAdapter Adapter(Problem, Function, Key.Ctx, Result, ICF,
-                                    EntryFact);
+                                    EntryFact, CachedEntry, &EvaluatorLookup);
+    const bool AllowInternalPlanShare =
+        !ShareProcedurePlans && !usesOnlineElimination(ProcedureOptions.Ordering) &&
+        !ProcedureOptions.Order.UseSparseElimination &&
+        !ProcedureOptions.Order.RecordTrace &&
+        !ProcedureOptions.MeasurePeakNodes &&
+        !ProcedureOptions.Order.MeasureLiveNodes;
+
     auto Cached = SummaryCache.find(Key);
     if (Cached == SummaryCache.end()) {
-      auto Shared = ShareProcedurePlans ? SharedPlans.find(Function)
-                                        : SharedPlans.end();
+      auto Shared =
+          ShareProcedurePlans ? SharedPlans.find(Function) : SharedPlans.end();
+      auto InternalShared = AllowInternalPlanShare
+                                ? InternalSharedPlans.find(Function)
+                                : InternalSharedPlans.end();
       if (Shared != SharedPlans.end()) {
-        Cached =
-            SummaryCache.emplace(Key, CachedProcedure{{}, {}, Shared->second})
-                .first;
+        CachedProcedure EntryProc;
+        EntryProc.Shared = Shared->second;
+        initCachedProcedureFacts(EntryProc, Key.Ctx);
+        Cached = SummaryCache.emplace(Key, std::move(EntryProc)).first;
         ++Diagnostics.context_prefix.SharedPlanHits;
         ++Cached->second.Diagnostics.context_prefix.SharedPlanHits;
+      } else if (InternalShared != InternalSharedPlans.end()) {
+        CachedProcedure EntryProc;
+        EntryProc.Shared = InternalShared->second;
+        initCachedProcedureFacts(EntryProc, Key.Ctx);
+        Cached = SummaryCache.emplace(Key, std::move(EntryProc)).first;
       } else {
         auto BuildOptions = ProcedureOptions;
         BuildOptions.InterpMemo =
@@ -312,35 +382,43 @@ private:
           LastStatus = Status;
           return false;
         }
-        Cached = SummaryCache
-                     .emplace(Key, CachedProcedure{{Builder.getResults(),
-                                                    Adapter.nodes(),
-                                                    Adapter.entry(), {}},
-                                                   D})
-                     .first;
-        auto &Procedure = Cached->second.Owned;
+        CachedProcedure EntryProc;
+        EntryProc.Owned.Expressions = Builder.getResults();
+        EntryProc.Owned.Nodes = Adapter.nodes();
+        EntryProc.Owned.Boundary = CachedEntry;
+        finalizeProcedurePlan(EntryProc.Owned, Function, ICF);
+        EntryProc.Diagnostics = D;
         if (PrefixMode != ContextPrefixEvaluation::Generic) {
-          auto &Prefix = Cached->second.Diagnostics.context_prefix;
+          auto &Prefix = EntryProc.Diagnostics.context_prefix;
           const auto PrepareStart = std::chrono::steady_clock::now();
           std::vector<typename PrefixPlan::Ref> Roots;
-          Roots.reserve(Procedure.Nodes.size());
-          for (auto Node : Procedure.Nodes)
-            Roots.push_back(Procedure.Expressions.ExprTo(Node));
-          Procedure.Prefix = PrefixPlan::prepare(Roots);
+          Roots.reserve(EntryProc.Owned.Nodes.size());
+          for (const auto &Expr : EntryProc.Owned.NodeExprs)
+            Roots.push_back(Expr);
+          EntryProc.Owned.Prefix = PrefixPlan::prepare(Roots);
           Prefix.PrepareNS = std::chrono::duration_cast<std::chrono::nanoseconds>(
                                  std::chrono::steady_clock::now() - PrepareStart)
                                  .count();
-          if (Procedure.Prefix) {
+          if (EntryProc.Owned.Prefix) {
             Prefix.Plans = 1;
-            Prefix.DelegatedOperations = Procedure.Prefix->delegatedOperations();
+            Prefix.DelegatedOperations =
+                EntryProc.Owned.Prefix->delegatedOperations();
           }
           Diagnostics.context_prefix.append(Prefix);
         }
         if (ShareProcedurePlans) {
-          auto Plan = std::make_shared<const ProcedurePlan>(std::move(Procedure));
+          auto Plan =
+              std::make_shared<const ProcedurePlan>(std::move(EntryProc.Owned));
           SharedPlans.emplace(Function, Plan);
-          Cached->second.Shared = std::move(Plan);
+          EntryProc.Shared = std::move(Plan);
+        } else if (AllowInternalPlanShare) {
+          auto Plan =
+              std::make_shared<const ProcedurePlan>(std::move(EntryProc.Owned));
+          InternalSharedPlans.emplace(Function, Plan);
+          EntryProc.Shared = std::move(Plan);
         }
+        initCachedProcedureFacts(EntryProc, Key.Ctx);
+        Cached = SummaryCache.emplace(Key, std::move(EntryProc)).first;
       }
       ++Diagnostics.procedure_summary_builds;
     } else {
@@ -359,18 +437,21 @@ private:
     SolveDiagnostics Epoch;
     detail::FactInterpreter<ProcedureProblemAdapter> Interpreter(
         Adapter, InterpretOptions, Epoch, Failed);
-    const auto &Procedure = Cached->second.plan();
+    auto &CachedProc = Cached->second;
+    const auto &Procedure = CachedProc.plan();
     const auto *PublicationPlan =
         ShareProcedurePlans && ProcedureOptions.PublishNonNullPrefixQuerySlots &&
                 Procedure.Prefix
             ? &*Procedure.Prefix
             : nullptr;
-    std::optional<decltype(Procedure.Expressions)> ProcRes;
-    if (!PublicationPlan)
-      ProcRes.emplace(Procedure.Expressions);
     std::vector<std::optional<fact_t>> QuerySlots;
     const auto InterpStart = std::chrono::steady_clock::now();
     const auto &Nodes = Procedure.Nodes;
+    const std::size_t NumNodes = Nodes.size();
+    if (!PublicationPlan) {
+      EvalInWorkspace.clear();
+      EvalInWorkspace.reserve(NumNodes);
+    }
     if (const auto &Plan = Procedure.Prefix) {
       const bool Reuse = PrefixMode == ContextPrefixEvaluation::ReuseWorkspace;
       std::vector<std::optional<fact_t>> Slots;
@@ -386,18 +467,24 @@ private:
       if (PublicationPlan) {
         Plan->compute(EntryFact, Eval, Join, QuerySlots);
       } else {
-        std::size_t Next = 0;
-        Plan->evaluate(EntryFact, Eval, Join,
-                       [&](const auto &Fact) { ProcRes->IN(Nodes[Next++]) = Fact; },
-                       Slots);
+        Plan->evaluate(
+            EntryFact, Eval, Join,
+            [&](const auto &Fact) { EvalInWorkspace.emplace_back(Fact); },
+            Slots);
       }
       if (Reuse) {
         Slots.clear();
         Slots.swap(PrefixWorkspace);
       }
     } else {
-      for (auto Node : Nodes)
-        ProcRes->IN(Node) = Interpreter.eval(ProcRes->ExprTo(Node), EntryFact);
+      for (std::size_t I = 0; I < NumNodes; ++I) {
+        const auto &Expr = Procedure.NodeExprs[I];
+        if (Expr) {
+          EvalInWorkspace.emplace_back(Interpreter.eval(Expr, EntryFact));
+        } else {
+          EvalInWorkspace.emplace_back(Problem.bottom());
+        }
+      }
     }
     Epoch.interp_time_us =
         std::chrono::duration_cast<std::chrono::microseconds>(
@@ -409,7 +496,7 @@ private:
     Diagnostics.max_star_hit |= Epoch.max_star_hit;
     Epoch.context_prefix.PublishedSlotEpochs = PublicationPlan && !Failed;
     Diagnostics.context_prefix.append(Epoch.context_prefix);
-    auto &PerPair = Cached->second.Diagnostics;
+    auto &PerPair = CachedProc.Diagnostics;
     PerPair.interp_time_us += Epoch.interp_time_us;
     PerPair.star_iterations_total += Epoch.star_iterations_total;
     PerPair.semantic_star_time_ns += Epoch.semantic_star_time_ns;
@@ -424,57 +511,61 @@ private:
     bool Changed = false;
     bool EpochOutChanged = false;
     bool EpochCallerRelevantOutChanged = false;
-    auto &Calls = ActiveCalls[Key];
-    Calls.clear();
-    const auto &Expressions = PublicationPlan ? Procedure.Expressions : *ProcRes;
+    if (DirtyCallMaskOut != nullptr) {
+      DirtyCallMaskOut->assign(Procedure.ActiveCallSites.size(), 0);
+    }
+
+    const auto kInvalid = (std::numeric_limits<std::size_t>::max)();
+    auto &InFacts = CachedProc.InFacts;
+    auto &OutFacts = CachedProc.OutFacts;
     std::size_t NextQuery = 0;
-    for (auto Inst : Nodes) {
-      auto Expr = Expressions.ExprTo(Inst);
-      if (ICF.isCallSite(Inst) && Expr &&
-          !PathExprFactory<transfer_t>::isZero(Expr))
-        Calls.insert(Inst);
-      // Nodes were also used to prepare the plan's Roots, in this order.
-      const auto *In = PublicationPlan
-                           ? std::addressof(PublicationPlan->queryValue(NextQuery++, QuerySlots))
-                           : ProcRes->tryIN(Inst);
-      if (In == nullptr) {
+    for (std::size_t I = 0; I < NumNodes; ++I) {
+      if (!PublicationPlan && !Procedure.NodeExprs[I]) {
         continue;
       }
-      auto &InSlot = Result.IN(Inst, Key.Ctx);
-      const bool InputChanged = !Problem.equal(InSlot, *In);
-      if (InputChanged) {
-        InSlot = *In;
+      const fact_t *In =
+          PublicationPlan
+              ? std::addressof(
+                    PublicationPlan->queryValue(NextQuery++, QuerySlots))
+              : &EvalInWorkspace[I].Val;
+      bool InputChanged = false;
+      if (!Problem.equal(InFacts[I].Val, *In)) {
+        if (PublicationPlan) {
+          InFacts[I].Val = *In;
+        } else {
+          InFacts[I].Val = std::move(EvalInWorkspace[I].Val);
+        }
         Changed = true;
+        InputChanged = true;
       }
 
-      if (DeltaSchedule && !FirstSolve && !InputChanged)
+      if (IsForward && !FirstSolve && !InputChanged)
         continue;
 
-      auto OutTransfer =
-          Problem.direction() == dataflow::controlflow::FlowDirection::Backward
-              ? Problem.edgeTransfer(n_t{}, Inst)
-              : Problem.edgeTransfer(Inst, n_t{});
-      auto Out = Problem.applyTransfer(OutTransfer, *In);
-      auto &OutSlot = Result.OUT(Inst, Key.Ctx);
-      if (!Problem.equal(OutSlot, Out)) {
-        OutSlot = std::move(Out);
+      auto Out = Problem.applyTransfer(Procedure.OutTransfers[I], InFacts[I].Val);
+      if (!Problem.equal(OutFacts[I].Val, Out)) {
+        OutFacts[I].Val = std::move(Out);
         Changed = true;
         EpochOutChanged = true;
-        if (!ExitDeltaWake ||
-            std::find(ExitPoints.begin(), ExitPoints.end(), Inst) !=
-                ExitPoints.end()) {
+        if (!ExitDeltaWake || Procedure.IsExitNode[I]) {
           EpochCallerRelevantOutChanged = true;
         }
-        if (DirtyCallSites != nullptr && Calls.count(Inst) != 0 &&
-            DirtyCallSites->insert(Inst).second) {
-          ++Diagnostics.procedure_schedule_dirty_callsites;
+        if (DirtyCallMaskOut != nullptr) {
+          const std::size_t ActiveOrd = Procedure.ActiveCallOrdinalOfNode[I];
+          if (ActiveOrd != kInvalid && !(*DirtyCallMaskOut)[ActiveOrd]) {
+            (*DirtyCallMaskOut)[ActiveOrd] = 1;
+            if (ReportDelta)
+              ++Diagnostics.procedure_schedule_dirty_callsites;
+          }
         }
       }
     }
 
-    if (DeltaSchedule && EpochOutChanged)
+    CachedProc.OutFactsReady = true;
+
+    if (ReportDelta && EpochOutChanged)
       ++Diagnostics.procedure_out_changed_epochs;
-    if (DeltaSchedule && EpochCallerRelevantOutChanged)
+    if (ReportDelta && EpochCallerRelevantOutChanged)
       ++Diagnostics.procedure_caller_relevant_out_changed_epochs;
     if (AnyOutChanged != nullptr)
       *AnyOutChanged = EpochOutChanged;
@@ -488,8 +579,9 @@ private:
     if (Function == f_t{})
       return Problem.bottom();
 
-    auto Starts = ICF.getStartPointsOf(Function);
-    auto Exits = ICF.getExitPointsOf(Function);
+    const auto &Meta = getFunctionMeta(Function);
+    const auto &Starts = Meta.Starts;
+    const auto &Exits = Meta.Exits;
     if (Starts.empty() && Exits.empty())
       return Problem.bottom();
 
@@ -519,10 +611,10 @@ private:
 
       if (LinksIt != IncomingCalls.end()) {
         for (const auto &Link : LinksIt->second) {
-          for (auto RetSite : ICF.getReturnSitesOfCallAt(Link.CallSite)) {
+          for (auto RetSite : getCallSiteMeta(Link.CallSite).ReturnSites) {
             if (RetSite == n_t{})
               continue;
-            auto *RetFacts = Result.tryOUT(RetSite, Link.Caller.Ctx);
+            const auto *RetFacts = tryCachedOUT(Link.Caller, RetSite);
             if (RetFacts == nullptr)
               continue;
             for (auto Exit : Exits) {
@@ -543,7 +635,8 @@ private:
         MergeBoundary(It->second);
     }
 
-    const bool UseEdgeCache = useForwardCallEdgeCache();
+    const bool UseEdgeCache = useInternalCallEdgeCache();
+    const bool ReportEdgeCache = useForwardCallEdgeCache();
     auto CachedFactsIt =
         UseEdgeCache ? CallEdgeFacts.find(CalleeKey) : CallEdgeFacts.end();
     auto DeferredFactsIt =
@@ -559,17 +652,18 @@ private:
           auto CachedFactIt = CachedFactsIt->second.find(Link);
           if (CachedFactIt != CachedFactsIt->second.end()) {
             MergeBoundary(CachedFactIt->second);
-            ++Diagnostics.procedure_call_edge_cache_reuses;
+            if (ReportEdgeCache)
+              ++Diagnostics.procedure_call_edge_cache_reuses;
             continue;
           }
         }
-        auto *CallerFacts = Result.tryOUT(Link.CallSite, Link.Caller.Ctx);
+        const auto *CallerFacts = tryCachedCallSiteOUT(Link);
         if (CallerFacts == nullptr)
           continue;
-        if (UseEdgeCache)
+        if (ReportEdgeCache)
           ++Diagnostics.procedure_call_edge_cache_evaluations;
         InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
-            Problem, ICF, Result, Link.Caller.Ctx);
+            Problem, ICF, Result, Link.Caller.Ctx, &EvaluatorLookup);
         auto Fact =
             Evaluator.applyCallEntry(Link.CallSite, Function, *CallerFacts);
         if (UseEdgeCache) {
@@ -595,19 +689,20 @@ private:
   CallEdgeRefresh refreshCallEdgeFact(const ProcedureContextKey &CalleeKey,
                                       f_t Callee, const CallLink &Link,
                                       const i_t &ICF) {
-    if (!useForwardCallEdgeCache())
+    if (!useInternalCallEdgeCache())
       return CallEdgeRefresh::Unavailable;
 
-    auto *CallerFacts = Result.tryOUT(Link.CallSite, Link.Caller.Ctx);
+    const auto *CallerFacts = tryCachedCallSiteOUT(Link);
     if (CallerFacts == nullptr) {
       CallEdgeFacts[CalleeKey].erase(Link);
       return CallEdgeRefresh::Unavailable;
     }
 
     InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
-        Problem, ICF, Result, Link.Caller.Ctx);
+        Problem, ICF, Result, Link.Caller.Ctx, &EvaluatorLookup);
     auto Fact = Evaluator.applyCallEntry(Link.CallSite, Callee, *CallerFacts);
-    ++Diagnostics.procedure_call_edge_cache_evaluations;
+    if (useForwardCallEdgeCache())
+      ++Diagnostics.procedure_call_edge_cache_evaluations;
     auto &Facts = CallEdgeFacts[CalleeKey];
     auto Existing = Facts.find(Link);
     if (Existing != Facts.end() && Problem.equal(Existing->second, Fact))
@@ -619,37 +714,47 @@ private:
   template <typename EnqueueT, typename IsQueuedT>
   void scheduleAdjacentProcedures(const ProcedureContextKey &Key,
                                   const i_t &ICF, EnqueueT &&Enqueue,
-                                  const std::set<n_t> *DirtyCallSites,
+                                  const std::vector<std::uint8_t> *DirtyCallMask,
                                   bool FirstSolve, bool AnyOutChanged,
                                   bool CallerRelevantOutChanged,
                                   IsQueuedT &&IsQueued) {
-    const bool DeltaSchedule = useForwardCallsiteDelta();
-    const bool UseEdgeCache = useForwardCallEdgeCache();
-    auto CallsIt = ActiveCalls.find(Key);
-    if (CallsIt != ActiveCalls.end()) {
-      for (auto Inst : CallsIt->second) {
-        if (DeltaSchedule && !FirstSolve &&
-            (DirtyCallSites == nullptr || DirtyCallSites->count(Inst) == 0)) {
-          ++Diagnostics.procedure_schedule_callsite_skips;
+    const bool IsForward = isForwardDirection();
+    const bool ReportDelta = useForwardCallsiteDelta();
+    const bool UseEdgeCache = useInternalCallEdgeCache();
+    const bool ReportEdgeCache = useForwardCallEdgeCache();
+    auto SummaryIt = SummaryCache.find(Key);
+    if (SummaryIt != SummaryCache.end()) {
+      const auto &Plan = SummaryIt->second.plan();
+      for (std::size_t ActiveOrd = 0; ActiveOrd < Plan.ActiveCallSites.size();
+           ++ActiveOrd) {
+        const auto Inst = Plan.ActiveCallSites[ActiveOrd];
+        const std::size_t NodeIdx = Plan.ActiveCallSiteIndices[ActiveOrd];
+        if (IsForward && !FirstSolve &&
+            (DirtyCallMask == nullptr || ActiveOrd >= DirtyCallMask->size() ||
+             !(*DirtyCallMask)[ActiveOrd])) {
+          if (ReportDelta)
+            ++Diagnostics.procedure_schedule_callsite_skips;
           continue;
         }
-        if (DeltaSchedule)
+        if (ReportDelta)
           ++Diagnostics.procedure_schedule_callsite_checks;
         Context CalleeCtx = Key.Ctx;
         CalleeCtx.push_back(Inst);
-        for (auto Callee : ICF.getCalleesOfCallAt(Inst)) {
-          if (Callee == f_t{} || ICF.getStartPointsOf(Callee).empty() ||
-              ICF.getExitPointsOf(Callee).empty())
+        for (auto Callee : getCallSiteMeta(Inst).Callees) {
+          if (Callee == f_t{})
+            continue;
+          const auto &CMeta = getFunctionMeta(Callee);
+          if (CMeta.Starts.empty() || CMeta.Exits.empty())
             continue;
           ProcedureContextKey CalleeKey{Callee, CalleeCtx};
-          CallLink Link{Key, Inst};
+          CallLink Link{Key, Inst, NodeIdx};
           IncomingCalls[CalleeKey].insert(Link);
           const bool AlreadyQueued = IsQueued(CalleeKey);
           auto LastIt = LastBoundaries.find(CalleeKey);
-          if (DeltaSchedule &&
-              (AlreadyQueued || LastIt == LastBoundaries.end())) {
+          if (IsForward && (AlreadyQueued || LastIt == LastBoundaries.end())) {
             if (UseEdgeCache) {
-              ++Diagnostics.procedure_call_edge_cache_unready_deferrals;
+              if (ReportEdgeCache)
+                ++Diagnostics.procedure_call_edge_cache_unready_deferrals;
               // Refresh the deferred edge when the callee is dequeued.
               DeferredCallEdgeFacts[CalleeKey].insert(Link);
             }
@@ -659,7 +764,8 @@ private:
           if (UseEdgeCache) {
             const auto Refresh = refreshCallEdgeFact(CalleeKey, Callee, Link, ICF);
             if (Refresh == CallEdgeRefresh::Unchanged) {
-              ++Diagnostics.procedure_call_edge_cache_unchanged_skips;
+              if (ReportEdgeCache)
+                ++Diagnostics.procedure_call_edge_cache_unchanged_skips;
               continue;
             }
             if (Refresh == CallEdgeRefresh::Changed) {
@@ -669,7 +775,7 @@ private:
               continue;
             }
           }
-          if (DeltaSchedule)
+          if (ReportDelta)
             ++Diagnostics.procedure_boundary_checks;
           auto Boundary = boundaryFactForContext(Callee, CalleeCtx, ICF);
           if (LastIt == LastBoundaries.end() ||
@@ -682,13 +788,14 @@ private:
     auto LinksIt = IncomingCalls.find(Key);
     if (LinksIt != IncomingCalls.end()) {
       const bool WakeForOut =
-          useForwardExitDeltaWake() ? CallerRelevantOutChanged : AnyOutChanged;
+          useInternalExitDeltaWake() ? CallerRelevantOutChanged : AnyOutChanged;
       for (const auto &Link : LinksIt->second) {
-        if (DeltaSchedule && !FirstSolve && !WakeForOut) {
-          ++Diagnostics.procedure_schedule_caller_skips;
+        if (IsForward && !FirstSolve && !WakeForOut) {
+          if (ReportDelta)
+            ++Diagnostics.procedure_schedule_caller_skips;
           continue;
         }
-        if (DeltaSchedule)
+        if (ReportDelta)
           ++Diagnostics.procedure_schedule_caller_checks;
         Enqueue(Link.Caller);
       }
@@ -697,21 +804,207 @@ private:
 
   ProblemTy &Problem;
   using PrefixPlan = detail::PartialPrefixPlan<transfer_t>;
+  struct FunctionMeta {
+    std::vector<n_t> Starts;
+    std::vector<n_t> Exits;
+  };
+  struct CallSiteMeta {
+    std::vector<f_t> Callees;
+    std::vector<n_t> ReturnSites;
+  };
   struct ProcedurePlan {
     DataFlowResultT<n_t, fact_t, transfer_t> Expressions;
     std::vector<n_t> Nodes;
     n_t Boundary{};
     std::optional<PrefixPlan> Prefix;
+    std::vector<expr_ref_t> NodeExprs;
+    std::vector<transfer_t> OutTransfers;
+    std::vector<std::uint8_t> IsExitNode;
+    std::vector<std::size_t> ActiveCallOrdinalOfNode;
+    std::vector<n_t> ActiveCallSites;
+    std::vector<std::size_t> ActiveCallSiteIndices;
+    std::vector<std::size_t> ExitIndices;
+    std::unordered_map<n_t, std::size_t> NodeIndex;
+  };
+  struct FactBox {
+    fact_t Val{};
+    FactBox() = default;
+    FactBox(const fact_t &V) : Val(V) {}
+    FactBox(fact_t &&V) : Val(std::move(V)) {}
   };
   struct CachedProcedure {
     ProcedurePlan Owned;
     SolveDiagnostics Diagnostics;
     std::shared_ptr<const ProcedurePlan> Shared = {};
+    std::vector<FactBox> InFacts;
+    std::vector<FactBox> OutFacts;
+    bool OutFactsReady = false;
 
     const ProcedurePlan &plan() const { return Shared ? *Shared : Owned; }
   };
+
+  const FunctionMeta &getFunctionMeta(f_t Function) const {
+    auto It = FuncMetaCache.find(Function);
+    if (It != FuncMetaCache.end())
+      return It->second;
+    FunctionMeta Meta;
+    if (Function != f_t{} && ActiveICF != nullptr) {
+      Meta.Starts = ActiveICF->getStartPointsOf(Function);
+      Meta.Exits = ActiveICF->getExitPointsOf(Function);
+    }
+    return FuncMetaCache.emplace(Function, std::move(Meta)).first->second;
+  }
+
+  const CallSiteMeta &getCallSiteMeta(n_t CallSite) const {
+    auto It = CallMetaCache.find(CallSite);
+    if (It != CallMetaCache.end())
+      return It->second;
+    CallSiteMeta Meta;
+    if (CallSite != n_t{} && ActiveICF != nullptr) {
+      Meta.Callees = ActiveICF->getCalleesOfCallAt(CallSite);
+      Meta.ReturnSites = ActiveICF->getReturnSitesOfCallAt(CallSite);
+    }
+    return CallMetaCache.emplace(CallSite, std::move(Meta)).first->second;
+  }
+
+  void finalizeProcedurePlan(ProcedurePlan &Plan, f_t Function,
+                             const i_t &ICF) const {
+    const auto &Meta = getFunctionMeta(Function);
+    const std::size_t N = Plan.Nodes.size();
+    const bool IsBackward =
+        Problem.direction() == ::dataflow::controlflow::FlowDirection::Backward;
+    const auto kInvalid = (std::numeric_limits<std::size_t>::max)();
+    Plan.NodeExprs.resize(N);
+    Plan.OutTransfers.reserve(N);
+    Plan.IsExitNode.assign(N, 0);
+    Plan.ActiveCallOrdinalOfNode.assign(N, kInvalid);
+    Plan.NodeIndex.reserve(N);
+    for (std::size_t I = 0; I < N; ++I) {
+      const auto Inst = Plan.Nodes[I];
+      Plan.NodeIndex.emplace(Inst, I);
+      Plan.NodeExprs[I] = Plan.Expressions.ExprTo(Inst);
+      Plan.OutTransfers.push_back(
+          IsBackward ? Problem.edgeTransfer(n_t{}, Inst)
+                     : Problem.edgeTransfer(Inst, n_t{}));
+      if (ICF.isCallSite(Inst)) {
+        (void)getCallSiteMeta(Inst);
+        if (Plan.NodeExprs[I] &&
+            !PathExprFactory<transfer_t>::isZero(Plan.NodeExprs[I])) {
+          Plan.ActiveCallOrdinalOfNode[I] = Plan.ActiveCallSites.size();
+          Plan.ActiveCallSites.push_back(Inst);
+          Plan.ActiveCallSiteIndices.push_back(I);
+        }
+      }
+    }
+    for (const auto Exit : Meta.Exits) {
+      auto It = Plan.NodeIndex.find(Exit);
+      if (It != Plan.NodeIndex.end()) {
+        Plan.ExitIndices.push_back(It->second);
+        Plan.IsExitNode[It->second] = 1;
+      }
+    }
+  }
+
+  void initCachedProcedureFacts(CachedProcedure &Proc, const Context &Ctx) const {
+    const auto &Plan = Proc.plan();
+    const std::size_t N = Plan.Nodes.size();
+    const FactBox BottomBox(Problem.bottom());
+    Proc.InFacts.assign(N, BottomBox);
+    Proc.OutFacts.assign(N, BottomBox);
+    if (Ctx.empty() && !SeedFacts.empty()) {
+      for (const auto &Seed : SeedFacts) {
+        auto It = Plan.NodeIndex.find(Seed.first);
+        if (It != Plan.NodeIndex.end())
+          Proc.InFacts[It->second].Val = Seed.second;
+      }
+    }
+  }
+
+  const fact_t *tryCachedCallSiteOUT(const CallLink &Link) const {
+    auto It = SummaryCache.find(Link.Caller);
+    if (It == SummaryCache.end() || !It->second.OutFactsReady)
+      return nullptr;
+    if (Link.CallNodeIdx >= It->second.OutFacts.size())
+      return nullptr;
+    return &It->second.OutFacts[Link.CallNodeIdx].Val;
+  }
+
+  const fact_t *tryCachedOUT(const ProcedureContextKey &Key, n_t Node) const {
+    auto It = SummaryCache.find(Key);
+    if (It == SummaryCache.end() || !It->second.OutFactsReady)
+      return nullptr;
+    const auto &IndexMap = It->second.plan().NodeIndex;
+    auto NodeIt = IndexMap.find(Node);
+    if (NodeIt == IndexMap.end() ||
+        NodeIt->second >= It->second.OutFacts.size())
+      return nullptr;
+    return &It->second.OutFacts[NodeIt->second].Val;
+  }
+
+  typename InterSummaryTransferEvaluator<AnalysisTypesT, K>::FastLookup
+  makeFastLookup() const {
+    using FastLookup =
+        typename InterSummaryTransferEvaluator<AnalysisTypesT, K>::FastLookup;
+    FastLookup L;
+    L.Host = this;
+    L.GetCallees = [](const void *Host, n_t CallSite) -> const std::vector<f_t> & {
+      return static_cast<const InterEliminationSolver *>(Host)
+          ->getCallSiteMeta(CallSite)
+          .Callees;
+    };
+    L.GetReturnSites = [](const void *Host,
+                          n_t CallSite) -> const std::vector<n_t> & {
+      return static_cast<const InterEliminationSolver *>(Host)
+          ->getCallSiteMeta(CallSite)
+          .ReturnSites;
+    };
+    L.ForEachCalleeExit = [](const void *Host, f_t Callee,
+                             const Context &CalleeCtx,
+                             void (*Visitor)(void *, n_t, const fact_t &),
+                             void *VisitorCtx) {
+      const auto *Self = static_cast<const InterEliminationSolver *>(Host);
+      const auto &Meta = Self->getFunctionMeta(Callee);
+      if (Meta.Starts.empty() || Meta.Exits.empty())
+        return;
+      auto It = Self->SummaryCache.find(ProcedureContextKey{Callee, CalleeCtx});
+      if (It == Self->SummaryCache.end() || !It->second.OutFactsReady)
+        return;
+      const auto &Plan = It->second.plan();
+      const auto &OutFacts = It->second.OutFacts;
+      for (std::size_t ExitIdx : Plan.ExitIndices)
+        Visitor(VisitorCtx, Plan.Nodes[ExitIdx], OutFacts[ExitIdx].Val);
+    };
+    return L;
+  }
+
+  void populateResultsFromCache() {
+    Context EmptyCtx;
+    for (const auto &Seed : SeedFacts) {
+      Result.setIN(Seed.first, EmptyCtx, Seed.second);
+    }
+    const bool PublicationActive =
+        ShareProcedurePlans && ProcedureOptions.PublishNonNullPrefixQuerySlots;
+    for (auto &Entry : SummaryCache) {
+      const auto &Ctx = Entry.first.Ctx;
+      const auto &Plan = Entry.second.plan();
+      const auto &Nodes = Plan.Nodes;
+      auto &InFacts = Entry.second.InFacts;
+      auto &OutFacts = Entry.second.OutFacts;
+      if (InFacts.size() != Nodes.size() || OutFacts.size() != Nodes.size())
+        continue;
+      const bool CheckExpr = !(PublicationActive && Plan.Prefix);
+      for (std::size_t I = 0; I < Nodes.size(); ++I) {
+        if (CheckExpr && !Plan.NodeExprs[I])
+          continue;
+        Result.setIN(Nodes[I], Ctx, std::move(InFacts[I].Val));
+        Result.setOUT(Nodes[I], Ctx, std::move(OutFacts[I].Val));
+      }
+    }
+  }
+
   void publishProcedureDiagnostics() {
     std::vector<ProcedureContextDiagnostics<K, n_t>> Records;
+    Records.reserve(SummaryCache.size());
     for (const auto &Pair : SummaryCache) {
       const auto &Plan = Pair.second.plan();
       Records.push_back({Plan.Boundary, Pair.first.Ctx, Plan.Nodes,
@@ -719,9 +1012,20 @@ private:
     }
     Result.setProcedureContextDiagnostics(std::move(Records));
   }
-  std::map<ProcedureContextKey, CachedProcedure> SummaryCache;
+  std::unordered_map<ProcedureContextKey, CachedProcedure,
+                     ProcedureContextKeyHash>
+      SummaryCache;
   // Only the finalized plan is shared. Diagnostics and facts are per context.
-  std::map<f_t, std::shared_ptr<const ProcedurePlan>> SharedPlans;
+  std::unordered_map<f_t, std::shared_ptr<const ProcedurePlan>> SharedPlans;
+  std::unordered_map<f_t, std::shared_ptr<const ProcedurePlan>>
+      InternalSharedPlans;
+  mutable std::unordered_map<f_t, FunctionMeta> FuncMetaCache;
+  mutable std::unordered_map<n_t, CallSiteMeta> CallMetaCache;
+  const i_t *ActiveICF = nullptr;
+  typename InterSummaryTransferEvaluator<AnalysisTypesT, K>::FastLookup
+      EvaluatorLookup;
+  std::vector<FactBox> EvalInWorkspace;
+  std::vector<std::uint8_t> DirtyCallMask;
   EliminationOptions ProcedureOptions;
   ContextPrefixEvaluation PrefixMode;
   bool ShareProcedurePlans;
@@ -732,12 +1036,23 @@ private:
   SolveStatus LastStatus = SolveStatus::Ok;
   SolveDiagnostics Diagnostics;
   std::unordered_map<n_t, fact_t> SeedFacts;
-  std::map<ProcedureContextKey, std::set<CallLink>> IncomingCalls;
-  std::map<ProcedureContextKey, std::map<CallLink, fact_t>> CallEdgeFacts;
-  std::map<ProcedureContextKey, std::set<CallLink>> DeferredCallEdgeFacts;
-  std::map<ProcedureContextKey, fact_t> LastBoundaries;
-  std::map<ProcedureContextKey, std::set<n_t>> ActiveCalls;
-  std::set<ProcedureContextKey> SolvedContexts;
+  std::unordered_map<ProcedureContextKey,
+                     std::unordered_set<CallLink, CallLinkHash>,
+                     ProcedureContextKeyHash>
+      IncomingCalls;
+  std::unordered_map<
+      ProcedureContextKey,
+      std::unordered_map<CallLink, fact_t, CallLinkHash>,
+      ProcedureContextKeyHash>
+      CallEdgeFacts;
+  std::unordered_map<ProcedureContextKey,
+                     std::unordered_set<CallLink, CallLinkHash>,
+                     ProcedureContextKeyHash>
+      DeferredCallEdgeFacts;
+  std::unordered_map<ProcedureContextKey, fact_t, ProcedureContextKeyHash>
+      LastBoundaries;
+  std::unordered_set<ProcedureContextKey, ProcedureContextKeyHash>
+      SolvedContexts;
 
   static EliminationOptions defaultProcedureOptions() {
     EliminationOptions Options;

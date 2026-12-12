@@ -67,18 +67,25 @@ ConstantPropagationValue resolveValue(const ConstantPropagationMap &In,
   return makeUnknown();
 }
 
+void markMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
+  const std::size_t PageIdx = Idx / ConstantPropagationMap::PAGE_SIZE;
+  if (PageIdx >= Mask.size())
+    Mask.resize(PageIdx + 1, 0);
+  Mask[PageIdx] |= static_cast<std::uint16_t>(
+      std::uint16_t{1} << (Idx % ConstantPropagationMap::PAGE_SIZE));
+}
+
 void clobberMemoryByCall(
     const llvm::CallBase *Call, ConstantPropagationMap &Out,
     llvm::AAResults *AA,
     const std::vector<std::uint16_t> &PointerMaskPages,
-    const ConstantPropagationMap::universe_ptr &U,
-    std::size_t PreInternedCount) {
+    const ConstantPropagationMap::universe_ptr &U) {
   if (Call == nullptr || Out.empty()) {
     return;
   }
   const auto Overdefined = makeOverdefined();
   if (AA == nullptr) {
-    if (Out.universe() == U && Out.universe()->size() == PreInternedCount) {
+    if (Out.universe() == U) {
       Out.setMatchingPresent(PointerMaskPages, Overdefined);
       return;
     }
@@ -281,8 +288,10 @@ public:
     case TransferKind::CallOrGeneric: {
       fact_t Out = In;
       if (Act.MayWriteMemory) {
+        if (SameUniverse && AA == nullptr)
+          syncUniverseMasks();
         clobberMemoryByCall(llvm::cast<llvm::CallBase>(Inst), Out, AA,
-                            PointerMaskPages, U, PreInternedCount);
+                            PointerMaskPages, U);
       }
       if (Act.NeedsGenericFold) {
         llvm::SmallVector<llvm::Constant *, 4> Ops;
@@ -577,16 +586,35 @@ private:
   llvm::DenseMap<const llvm::CallBase *, DirectCallInfo> DirectCalls;
   llvm::DenseMap<const llvm::CallBase *, std::size_t> CallSiteIndices;
   llvm::DenseMap<const llvm::ReturnInst *, OperandRef> ReturnInfos;
-  std::vector<std::uint16_t> PointerMaskPages;
-  std::vector<std::uint16_t> GlobalMaskPages;
-  std::size_t PreInternedCount = 0;
+  mutable std::vector<std::uint16_t> PointerMaskPages;
+  mutable std::vector<std::uint16_t> GlobalMaskPages;
+  mutable std::size_t SyncedUniverseCount = 0;
+
+  void syncUniverseMasks() const {
+    const auto U = this->getAbstractDomain().universe();
+    const std::size_t CurSize = U->size();
+    if (SyncedUniverseCount == CurSize)
+      return;
+    for (std::size_t Idx = SyncedUniverseCount; Idx < CurSize; ++Idx) {
+      const llvm::Value *V = U->Keys[Idx];
+      if (V == nullptr)
+        continue;
+      if (V->getType()->isPointerTy())
+        markMaskBit(PointerMaskPages, Idx);
+      if (llvm::isa<llvm::GlobalValue>(V))
+        markMaskBit(GlobalMaskPages, Idx);
+    }
+    SyncedUniverseCount = CurSize;
+  }
 
   fact_t filterGlobals(const fact_t &In) const {
     if (In.empty())
       return this->bottom();
     const auto U = this->getAbstractDomain().universe();
-    if (In.universe() == U && In.universe()->size() == PreInternedCount)
+    if (In.universe() == U) {
+      syncUniverseMasks();
       return fact_t::filterByMask(In, GlobalMaskPages);
+    }
     fact_t Out = this->bottom();
     llvm_inter::copyGlobalValueFacts(In, Out);
     return Out;
@@ -596,20 +624,13 @@ private:
     if (M == nullptr)
       return;
     const auto U = this->getAbstractDomain().universe();
-    auto MarkPageBit = [](std::vector<std::uint16_t> &Mask, std::size_t Idx) {
-      const std::size_t PageIdx = Idx / ConstantPropagationMap::PAGE_SIZE;
-      if (PageIdx >= Mask.size())
-        Mask.resize(PageIdx + 1, 0);
-      Mask[PageIdx] |= static_cast<std::uint16_t>(
-          std::uint16_t{1} << (Idx % ConstantPropagationMap::PAGE_SIZE));
-    };
     auto InternKey = [&](const llvm::Value *V) -> std::size_t {
       const std::size_t Idx = U->intern(V);
       if (V != nullptr) {
         if (V->getType()->isPointerTy())
-          MarkPageBit(PointerMaskPages, Idx);
+          markMaskBit(PointerMaskPages, Idx);
         if (llvm::isa<llvm::GlobalValue>(V))
-          MarkPageBit(GlobalMaskPages, Idx);
+          markMaskBit(GlobalMaskPages, Idx);
       }
       return Idx;
     };
@@ -633,8 +654,9 @@ private:
       return Ref;
     };
 
-    for (auto &G : M->globals())
-      InternKey(&G);
+    for (auto &GV : M->global_values())
+      InternKey(&GV);
+    U->padToPageBoundary();
     for (auto &F : *M) {
       for (auto &Arg : F.args())
         InternKey(&Arg);
@@ -774,7 +796,7 @@ private:
         }
       }
     }
-    PreInternedCount = U->size();
+    SyncedUniverseCount = U->size();
   }
 };
 

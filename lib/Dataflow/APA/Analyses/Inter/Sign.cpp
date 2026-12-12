@@ -151,12 +151,20 @@ SignValue evalCast(unsigned Opcode, bool IsI1, SignValue Src) {
   }
 }
 
+void markMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
+  const std::size_t PageIdx = Idx / SignMap::PAGE_SIZE;
+  if (PageIdx >= Mask.size())
+    Mask.resize(PageIdx + 1, 0);
+  Mask[PageIdx] |=
+      static_cast<std::uint16_t>(std::uint16_t{1} << (Idx % SignMap::PAGE_SIZE));
+}
+
 void clobberMemoryByCall(const SignMap::universe_ptr &U,
                          const std::vector<std::uint16_t> &PointerMaskPages,
-                         std::size_t PreInternedCount, SignMap &Out) {
+                         SignMap &Out) {
   if (Out.empty())
     return;
-  if (Out.universe() == U && Out.universe()->size() == PreInternedCount) {
+  if (Out.universe() == U) {
     Out.setMatchingPresent(PointerMaskPages, SignValue::top());
     return;
   }
@@ -276,7 +284,9 @@ public:
       if (In.empty())
         return In;
       fact_t Out = In;
-      clobberMemoryByCall(U, PointerMaskPages, PreInternedCount, Out);
+      if (SameUniverse)
+        syncUniverseMasks();
+      clobberMemoryByCall(U, PointerMaskPages, Out);
       return Out;
     }
     }
@@ -512,16 +522,35 @@ private:
   llvm::DenseMap<const llvm::CallBase *, DirectCallInfo> DirectCalls;
   llvm::DenseMap<const llvm::CallBase *, std::size_t> CallSiteIndices;
   llvm::DenseMap<const llvm::ReturnInst *, OperandRef> ReturnInfos;
-  std::vector<std::uint16_t> PointerMaskPages;
-  std::vector<std::uint16_t> GlobalMaskPages;
-  std::size_t PreInternedCount = 0;
+  mutable std::vector<std::uint16_t> PointerMaskPages;
+  mutable std::vector<std::uint16_t> GlobalMaskPages;
+  mutable std::size_t SyncedUniverseCount = 0;
+
+  void syncUniverseMasks() const {
+    const auto U = this->getAbstractDomain().universe();
+    const std::size_t CurSize = U->size();
+    if (SyncedUniverseCount == CurSize)
+      return;
+    for (std::size_t Idx = SyncedUniverseCount; Idx < CurSize; ++Idx) {
+      const llvm::Value *V = U->Keys[Idx];
+      if (V == nullptr)
+        continue;
+      if (V->getType()->isPointerTy())
+        markMaskBit(PointerMaskPages, Idx);
+      if (llvm::isa<llvm::GlobalValue>(V))
+        markMaskBit(GlobalMaskPages, Idx);
+    }
+    SyncedUniverseCount = CurSize;
+  }
 
   fact_t filterGlobals(const fact_t &In) const {
     if (In.empty())
       return this->bottom();
     const auto U = this->getAbstractDomain().universe();
-    if (In.universe() == U && In.universe()->size() == PreInternedCount)
+    if (In.universe() == U) {
+      syncUniverseMasks();
       return fact_t::filterByMask(In, GlobalMaskPages);
+    }
     fact_t Out = this->bottom();
     llvm_inter::copyGlobalValueFacts(In, Out);
     return Out;
@@ -531,20 +560,13 @@ private:
     if (M == nullptr)
       return;
     const auto U = this->getAbstractDomain().universe();
-    auto MarkPageBit = [](std::vector<std::uint16_t> &Mask, std::size_t Idx) {
-      const std::size_t PageIdx = Idx / SignMap::PAGE_SIZE;
-      if (PageIdx >= Mask.size())
-        Mask.resize(PageIdx + 1, 0);
-      Mask[PageIdx] |= static_cast<std::uint16_t>(
-          std::uint16_t{1} << (Idx % SignMap::PAGE_SIZE));
-    };
     auto InternKey = [&](const llvm::Value *V) -> std::size_t {
       const std::size_t Idx = U->intern(V);
       if (V != nullptr) {
         if (V->getType()->isPointerTy())
-          MarkPageBit(PointerMaskPages, Idx);
+          markMaskBit(PointerMaskPages, Idx);
         if (llvm::isa<llvm::GlobalValue>(V))
-          MarkPageBit(GlobalMaskPages, Idx);
+          markMaskBit(GlobalMaskPages, Idx);
       }
       return Idx;
     };
@@ -569,8 +591,9 @@ private:
       return Ref;
     };
 
-    for (auto &G : M->globals())
-      InternKey(&G);
+    for (auto &GV : M->global_values())
+      InternKey(&GV);
+    U->padToPageBoundary();
     for (auto &F : *M) {
       for (auto &Arg : F.args())
         InternKey(&Arg);
@@ -731,7 +754,7 @@ private:
         }
       }
     }
-    PreInternedCount = U->size();
+    SyncedUniverseCount = U->size();
   }
 };
 

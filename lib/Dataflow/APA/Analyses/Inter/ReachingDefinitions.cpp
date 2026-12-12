@@ -110,22 +110,39 @@ private:
   llvm::DenseMap<f_t, fact_t> CalleeArgs;
   llvm::DenseMap<n_t, std::size_t> CallIndices;
   fact_t AllStores;
-  std::size_t PreInternedCount = 0;
+  mutable fact_t RetainMask;
+  mutable std::size_t SyncedUniverseCount = 0;
+
+  void syncRetainMask() const {
+    const auto U = RetainMask.universe();
+    const std::size_t CurSize = U->size();
+    if (SyncedUniverseCount == CurSize)
+      return;
+    for (std::size_t Idx = SyncedUniverseCount; Idx < CurSize; ++Idx) {
+      const llvm::Value *V = U->Values[Idx];
+      if (V != nullptr && llvm::isa<llvm::GlobalValue>(V))
+        RetainMask.setIndex(Idx);
+    }
+    SyncedUniverseCount = CurSize;
+  }
 
   fact_t retainGlobalsAndStores(const fact_t &In) const {
     if (In.empty())
       return this->bottom();
-    fact_t Out = fact_t::filter(In, AllStores);
-    if (In.universe() != AllStores.universe() ||
-        In.universe()->size() != PreInternedCount) {
-      llvm_inter::copyGlobalValueFacts(In, Out);
+    if (In.universe() == RetainMask.universe()) {
+      syncRetainMask();
+      return fact_t::filter(In, RetainMask);
     }
+    fact_t Out = fact_t::filter(In, AllStores);
+    llvm_inter::copyGlobalValueFacts(In, Out);
     return Out;
   }
 
   void buildTransferCache(llvm::Module *M) {
     const auto Empty = this->bottom();
     AllStores = Empty;
+    RetainMask = Empty;
+    SyncedUniverseCount = 0;
     if (M == nullptr)
       return;
 
@@ -158,7 +175,8 @@ private:
         }
       }
     }
-    PreInternedCount = AllStores.universe()->size();
+    RetainMask = AllStores;
+    syncRetainMask();
 
     auto *Walker = MSSA != nullptr ? MSSA->getWalker() : nullptr;
 

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 
@@ -7,7 +8,6 @@
 #include "Utils/LLVM/CallUtils.h"
 
 #include <functional>
-#include <map>
 #include <vector>
 
 namespace dataflow {
@@ -83,15 +83,20 @@ public:
   m_t getModule() const override { return Mod; }
 
 private:
-  /// Build the caller index: Callee → list of call-site instructions.
-  /// Called once in the constructor so getCallersOf() is O(1).
-  void buildCallerIndex();
+  /// Build the caller index lazily on first getCallersOf() query.
+  void buildCallerIndex() const;
+  void ensureCallerIndex() const {
+    if (!CallerIndexBuilt) {
+      buildCallerIndex();
+      CallerIndexBuilt = true;
+    }
+  }
 
   m_t Mod = nullptr;
   GetCalleesFn GetCallees;
   LLVMIntraCFG Intra;
-  /// Pre-built caller index for O(1) getCallersOf() queries.
-  std::map<f_t, std::vector<n_t>> CallerIndex;
+  mutable bool CallerIndexBuilt = false;
+  mutable llvm::DenseMap<f_t, std::vector<n_t>> CallerIndex;
 };
 
 } // namespace controlflow
@@ -111,6 +116,10 @@ inline LLVMInterCFG::LLVMInterCFG(m_t M, GetCalleesFn GetCallees)
       if (Call == nullptr) {
         return Callees;
       }
+      if (auto *Callee = Call->getCalledFunction()) {
+        Callees.push_back(Callee);
+        return Callees;
+      }
       if (auto *Callee = llvm::dyn_cast<llvm::Function>(
               Call->getCalledOperand()->stripPointerCastsAndAliases())) {
         Callees.push_back(Callee);
@@ -118,11 +127,9 @@ inline LLVMInterCFG::LLVMInterCFG(m_t M, GetCalleesFn GetCallees)
       return Callees;
     };
   }
-  // build the caller index once at construction time.
-  buildCallerIndex();
 }
 
-inline void LLVMInterCFG::buildCallerIndex() {
+inline void LLVMInterCFG::buildCallerIndex() const {
   CallerIndex.clear();
   if (Mod == nullptr) {
     return;
@@ -232,10 +239,11 @@ LLVMInterCFG::getCalleesOfCallAt(n_t CallSite) const {
 
 inline std::vector<LLVMInterCFG::n_t>
 LLVMInterCFG::getCallersOf(f_t Callee) const {
-  // O(1) lookup via pre-built index instead of O(N) scan.
+  // O(1) lookup via lazily built index instead of O(N) scan.
   if (Callee == nullptr) {
     return {};
   }
+  ensureCallerIndex();
   auto It = CallerIndex.find(Callee);
   if (It == CallerIndex.end()) {
     return {};

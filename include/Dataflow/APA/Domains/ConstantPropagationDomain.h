@@ -127,16 +127,7 @@ private:
 
   static bool valueEqual(const ConstantPropagationValue &Lhs,
                          const ConstantPropagationValue &Rhs) {
-    if (Lhs.isUnknown() || Rhs.isUnknown())
-      return Lhs.isUnknown() && Rhs.isUnknown();
-    if (Lhs.isUndef() || Rhs.isUndef())
-      return Lhs.isUndef() && Rhs.isUndef();
-    if (Lhs.isOverdefined() || Rhs.isOverdefined())
-      return Lhs.isOverdefined() && Rhs.isOverdefined();
-    if (Lhs.isConstant() || Rhs.isConstant())
-      return Lhs.isConstant() && Rhs.isConstant() &&
-             Lhs.getConstant() == Rhs.getConstant();
-    return false;
+    return Lhs == Rhs;
   }
 };
 

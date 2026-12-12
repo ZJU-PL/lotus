@@ -120,6 +120,77 @@ TEST(APADomain, IndexedFactsKeepCopiesIndependentAfterMutation) {
   EXPECT_EQ(ConstantsCopy.count(First), 0u);
 }
 
+TEST(StandardDomainTest, IndexedSetSparseChunkTransitionsAndOps) {
+  auto U = elimination::IndexedSet<const llvm::Value *>::makeUniverse();
+  std::vector<const llvm::Value *> Vals;
+  for (std::uintptr_t I = 1; I <= 4096; ++I) {
+    auto *V = reinterpret_cast<const llvm::Value *>(I);
+    Vals.push_back(V);
+    U->intern(V);
+  }
+
+  elimination::IndexedSet<const llvm::Value *> S(U);
+  const std::size_t SparseIdxs[] = {5, 300, 600, 900, 1200, 1500, 3500, 4090};
+  for (std::size_t Idx : SparseIdxs)
+    S.setIndex(Idx);
+  EXPECT_EQ(S.size(), 8u);
+  for (std::size_t Idx : SparseIdxs)
+    EXPECT_TRUE(S.testIndex(Idx));
+
+  // Mutate a shared copy to add another high chunk (forces COW + reallocation).
+  auto SharedCopy = S;
+  SharedCopy.setIndex(2500);
+  EXPECT_EQ(S.size(), 8u);
+  EXPECT_FALSE(S.testIndex(2500));
+  EXPECT_EQ(SharedCopy.size(), 9u);
+  for (std::size_t Idx : SparseIdxs)
+    EXPECT_TRUE(SharedCopy.testIndex(Idx));
+  EXPECT_TRUE(SharedCopy.testIndex(2500));
+
+  // Erase all chunks except chunk 0 -> demotes back to inline chunk 0.
+  for (std::size_t Idx : {300, 600, 900, 1200, 1500, 2500, 3500, 4090})
+    SharedCopy.resetIndex(Idx);
+  EXPECT_EQ(SharedCopy.size(), 1u);
+  EXPECT_TRUE(SharedCopy.testIndex(5));
+
+  elimination::IndexedSet<const llvm::Value *> InlineExpected(U);
+  InlineExpected.setIndex(5);
+  EXPECT_EQ(SharedCopy, InlineExpected);
+  EXPECT_EQ(*SharedCopy.begin(), Vals[5]);
+
+  // applyGenKill / filter / joinUnion / joinIntersection / subtract /
+  // IndexedIntersectionDomain bottom cache across sparse and dense sets.
+  elimination::IndexedIntersectionDomain<const llvm::Value *> InterDom(U);
+  auto Full = InterDom.bottom();
+  EXPECT_EQ(Full.size(), 4096u);
+  auto Full2 = InterDom.bottom();
+  EXPECT_EQ(Full, Full2);
+
+  elimination::IndexedSet<const llvm::Value *> Kill(U);
+  Kill.setIndex(300);
+  Kill.setIndex(3500);
+  elimination::IndexedSet<const llvm::Value *> Gen(U);
+  Gen.setIndex(2000);
+  auto AfterGK =
+      elimination::IndexedSet<const llvm::Value *>::applyGenKill(S, Kill, Gen);
+  EXPECT_EQ(AfterGK.size(), 7u);
+  EXPECT_FALSE(AfterGK.testIndex(300));
+  EXPECT_FALSE(AfterGK.testIndex(3500));
+  EXPECT_TRUE(AfterGK.testIndex(2000));
+  EXPECT_TRUE(AfterGK.testIndex(4090));
+
+  EXPECT_EQ(InterDom.join(Full, AfterGK), AfterGK);
+  EXPECT_EQ(InterDom.join(AfterGK, Full), AfterGK);
+
+  auto Filtered =
+      elimination::IndexedSet<const llvm::Value *>::filter(Full, AfterGK);
+  EXPECT_EQ(Filtered, AfterGK);
+
+  auto Unchanged = elimination::IndexedSet<const llvm::Value *>::applyGenKill(
+      AfterGK, Kill, Gen);
+  EXPECT_EQ(Unchanged, AfterGK);
+}
+
 static_assert(
     elimination::IsAPAAbstractDomain<elimination::ReachabilityDomain>::value,
     "reachability must satisfy the APA domain contract");

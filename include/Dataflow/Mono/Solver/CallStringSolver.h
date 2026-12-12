@@ -412,6 +412,13 @@ public:
     return OUT(ContextKey{Inst, Ctx});
   }
 
+  void setIN(n_t Inst, const Context &Ctx, ContainerT Value) {
+    Ins.insert_or_assign(ContextKey{Inst, Ctx}, std::move(Value));
+  }
+  void setOUT(n_t Inst, const Context &Ctx, ContainerT Value) {
+    Outs.insert_or_assign(ContextKey{Inst, Ctx}, std::move(Value));
+  }
+
   void setMissingFactFallback(const ContainerT &Fallback) {
     MissingFactFallback = Fallback;
   }

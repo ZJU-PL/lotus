@@ -287,8 +287,8 @@ private:
   llvm::DenseMap<const llvm::Value *, std::size_t> ValIndices;
   llvm::DenseMap<const llvm::Value *, const llvm::Value *> BaseCache;
   llvm::DenseMap<const llvm::Instruction *, TransferAction> Transfers;
-  fact_t GlobalMask;
-  std::size_t PreInternedCount = 0;
+  mutable fact_t GlobalMask;
+  mutable std::size_t SyncedUniverseCount = 0;
 
   std::size_t IndexOf(const llvm::Value *V) const {
     if (V == nullptr)
@@ -297,9 +297,24 @@ private:
     return It != ValIndices.end() ? It->second : kInvalidIdx;
   }
 
+  void syncGlobalMask() const {
+    const auto U = GlobalMask.universe();
+    const std::size_t CurSize = U->size();
+    if (SyncedUniverseCount == CurSize)
+      return;
+    for (std::size_t Idx = SyncedUniverseCount; Idx < CurSize; ++Idx) {
+      const llvm::Value *V = U->Values[Idx];
+      if (V != nullptr && llvm::isa<llvm::GlobalValue>(V))
+        GlobalMask.setIndex(Idx);
+    }
+    SyncedUniverseCount = CurSize;
+  }
+
   fact_t retainGlobals(const fact_t &In) const {
-    if (In.universe() == GlobalMask.universe() &&
-        In.universe()->size() == PreInternedCount) {
+    if (In.empty())
+      return this->bottom();
+    if (In.universe() == GlobalMask.universe()) {
+      syncGlobalMask();
       return fact_t::filter(In, GlobalMask);
     }
     fact_t Out = this->bottom();
@@ -310,6 +325,7 @@ private:
   void buildTransferCache(llvm::Module *M) {
     const auto Empty = this->bottom();
     GlobalMask = Empty;
+    SyncedUniverseCount = 0;
     if (M == nullptr)
       return;
     (void)DL;
@@ -340,6 +356,8 @@ private:
       return Idx;
     };
 
+    for (auto &GV : M->global_values())
+      Intern(&GV);
     for (auto &F : *M) {
       if (F.isDeclaration())
         continue;
@@ -353,7 +371,7 @@ private:
         }
       }
     }
-    PreInternedCount = GlobalMask.universe()->size();
+    SyncedUniverseCount = GlobalMask.universe()->size();
 
     llvm::DenseMap<const llvm::Value *, fact_t> BaseClear;
     for (llvm::Value *Candidate : PointerValues) {

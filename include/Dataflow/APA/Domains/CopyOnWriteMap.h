@@ -1,6 +1,7 @@
 #pragma once
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <algorithm>
 #include <array>
@@ -42,6 +43,7 @@ public:
   using mapped_type = ValueT;
   using value_type = std::pair<KeyT, ValueT>;
   static constexpr std::size_t PAGE_SIZE = 16;
+  static constexpr std::size_t CHUNK_PAGES = 32;
 
   struct Universe {
     using IndexMapT =
@@ -68,6 +70,13 @@ public:
 
     std::size_t size() const { return Keys.size(); }
 
+    void padToPageBoundary() {
+      static constexpr std::size_t ChunkStride = PAGE_SIZE * CHUNK_PAGES;
+      const std::size_t Rem = Keys.size() % ChunkStride;
+      if (Rem != 0)
+        Keys.resize(Keys.size() + (ChunkStride - Rem), key_type{});
+    }
+
     static constexpr std::size_t npos = static_cast<std::size_t>(-1);
   };
 
@@ -80,24 +89,95 @@ private:
     std::array<mapped_type, PAGE_SIZE> Values{};
   };
 
-  struct PageTable {
+  struct Chunk {
     mutable std::atomic<std::uint32_t> RefCount{1};
-    std::vector<Page *> Pages;
+    std::uint32_t NonNullMask = 0;
+    std::array<Page *, CHUNK_PAGES> Pages{};
 
-    PageTable() = default;
-    PageTable(const PageTable &Other) : Pages(Other.Pages) {
-      for (Page *P : Pages) {
-        if (P != nullptr)
-          P->RefCount.fetch_add(1, std::memory_order_relaxed);
+    Chunk() = default;
+    Chunk(const Chunk &Other)
+        : NonNullMask(Other.NonNullMask), Pages(Other.Pages) {
+      unsigned M = NonNullMask;
+      while (M != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(M));
+        M &= (M - 1);
+        Pages[Sub]->RefCount.fetch_add(1, std::memory_order_relaxed);
       }
     }
-    ~PageTable() {
-      for (Page *P : Pages) {
+    ~Chunk() {
+      unsigned M = NonNullMask;
+      while (M != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(M));
+        M &= (M - 1);
+        Page *P = Pages[Sub];
         if (P != nullptr &&
             P->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
           delete P;
         }
       }
+    }
+  };
+
+  struct ChunkSlot {
+    std::uint32_t ChunkIdx = 0;
+    Chunk *Ptr = nullptr;
+  };
+
+  struct PageTable {
+    mutable std::atomic<std::uint32_t> RefCount{1};
+    llvm::SmallVector<ChunkSlot, 4> Chunks;
+
+    PageTable() = default;
+    PageTable(const PageTable &Other) : Chunks(Other.Chunks) {
+      for (const ChunkSlot &S : Chunks) {
+        if (S.Ptr != nullptr)
+          S.Ptr->RefCount.fetch_add(1, std::memory_order_relaxed);
+      }
+    }
+    ~PageTable() {
+      for (const ChunkSlot &S : Chunks) {
+        if (S.Ptr != nullptr &&
+            S.Ptr->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1) {
+          delete S.Ptr;
+        }
+      }
+    }
+
+    const Chunk *findChunk(std::uint32_t ChunkIdx) const noexcept {
+      const std::size_t N = Chunks.size();
+      if (N <= 8) {
+        for (std::size_t I = 0; I < N; ++I) {
+          if (Chunks[I].ChunkIdx >= ChunkIdx)
+            return Chunks[I].ChunkIdx == ChunkIdx ? Chunks[I].Ptr : nullptr;
+        }
+        return nullptr;
+      }
+      auto It = std::lower_bound(
+          Chunks.begin(), Chunks.end(), ChunkIdx,
+          [](const ChunkSlot &S, std::uint32_t Idx) { return S.ChunkIdx < Idx; });
+      return (It != Chunks.end() && It->ChunkIdx == ChunkIdx) ? It->Ptr
+                                                              : nullptr;
+    }
+
+    Chunk *findChunkMut(std::uint32_t ChunkIdx,
+                        std::size_t &PosOut) noexcept {
+      const std::size_t N = Chunks.size();
+      if (N <= 8) {
+        for (std::size_t I = 0; I < N; ++I) {
+          if (Chunks[I].ChunkIdx >= ChunkIdx) {
+            PosOut = I;
+            return Chunks[I].ChunkIdx == ChunkIdx ? Chunks[I].Ptr : nullptr;
+          }
+        }
+        PosOut = N;
+        return nullptr;
+      }
+      auto It = std::lower_bound(
+          Chunks.begin(), Chunks.end(), ChunkIdx,
+          [](const ChunkSlot &S, std::uint32_t Idx) { return S.ChunkIdx < Idx; });
+      PosOut = static_cast<std::size_t>(It - Chunks.begin());
+      return (It != Chunks.end() && It->ChunkIdx == ChunkIdx) ? It->Ptr
+                                                              : nullptr;
     }
   };
 
@@ -147,33 +227,55 @@ public:
       if (!Owner)
         return;
       const std::size_t EndIndex = Owner->U->Keys.size();
-      if (!Owner->Table) {
+      if (!Owner->Table || Owner->Table->Chunks.empty() || Index >= EndIndex) {
         Index = EndIndex;
         return;
       }
-      const std::size_t Limit =
-          std::min(EndIndex, Owner->Table->Pages.size() * PAGE_SIZE);
-      if (Index >= Limit) {
-        Index = EndIndex;
-        return;
+      const std::size_t StartPageIdx = Index / PAGE_SIZE;
+      const std::uint32_t StartChunkIdx =
+          static_cast<std::uint32_t>(StartPageIdx / CHUNK_PAGES);
+      std::size_t StartSub = StartPageIdx % CHUNK_PAGES;
+      unsigned StartBit = static_cast<unsigned>(Index % PAGE_SIZE);
+      const auto &Chunks = Owner->Table->Chunks;
+      std::size_t Pos = 0;
+      if (Chunks.size() <= 8) {
+        while (Pos < Chunks.size() && Chunks[Pos].ChunkIdx < StartChunkIdx)
+          ++Pos;
+      } else {
+        auto It = std::lower_bound(
+            Chunks.begin(), Chunks.end(), StartChunkIdx,
+            [](const ChunkSlot &S, std::uint32_t Idx) {
+              return S.ChunkIdx < Idx;
+            });
+        Pos = static_cast<std::size_t>(It - Chunks.begin());
       }
-      std::size_t PageIdx = Index / PAGE_SIZE;
-      unsigned Bit = static_cast<unsigned>(Index % PAGE_SIZE);
-      const auto &Pages = Owner->Table->Pages;
-      while (PageIdx < Pages.size()) {
-        const Page *P = Pages[PageIdx];
-        if (P != nullptr) {
+      for (; Pos < Chunks.size(); ++Pos) {
+        const auto &Slot = Chunks[Pos];
+        if (Slot.ChunkIdx > StartChunkIdx) {
+          StartSub = 0;
+          StartBit = 0;
+        }
+        std::uint32_t SubMask =
+            Slot.Ptr->NonNullMask & (~std::uint32_t{0} << StartSub);
+        while (SubMask != 0) {
+          const unsigned Sub = static_cast<unsigned>(__builtin_ctz(SubMask));
+          SubMask &= (SubMask - 1);
+          const Page *P = Slot.Ptr->Pages[Sub];
+          const unsigned BitShift =
+              (Slot.ChunkIdx == StartChunkIdx && Sub == StartSub) ? StartBit
+                                                                  : 0u;
           const unsigned Mask =
-              static_cast<unsigned>(P->Present) & (~0u << Bit);
+              static_cast<unsigned>(P->Present) & (~0u << BitShift);
           if (Mask != 0) {
             const std::size_t Next =
-                PageIdx * PAGE_SIZE + static_cast<std::size_t>(__builtin_ctz(Mask));
-            Index = Next < Limit ? Next : EndIndex;
+                ((static_cast<std::size_t>(Slot.ChunkIdx) * CHUNK_PAGES + Sub) *
+                 PAGE_SIZE) +
+                static_cast<std::size_t>(__builtin_ctz(Mask));
+            Index = Next < EndIndex ? Next : EndIndex;
             return;
           }
         }
-        ++PageIdx;
-        Bit = 0;
+        StartBit = 0;
       }
       Index = EndIndex;
     }
@@ -256,11 +358,16 @@ public:
   std::size_t findIndex(const key_type &Key) const { return U->find(Key); }
 
   bool empty() const {
-    if (Table == nullptr)
+    if (Table == nullptr || Table->Chunks.empty())
       return true;
-    for (const Page *P : Table->Pages) {
-      if (P != nullptr && P->Present != 0)
-        return false;
+    for (const ChunkSlot &S : Table->Chunks) {
+      unsigned CM = S.Ptr->NonNullMask;
+      while (CM != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+        CM &= (CM - 1);
+        if (S.Ptr->Pages[Sub]->Present != 0)
+          return false;
+      }
     }
     return true;
   }
@@ -269,10 +376,14 @@ public:
     if (Table == nullptr)
       return 0;
     std::size_t Count = 0;
-    for (const Page *P : Table->Pages) {
-      if (P != nullptr)
+    for (const ChunkSlot &S : Table->Chunks) {
+      unsigned CM = S.Ptr->NonNullMask;
+      while (CM != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+        CM &= (CM - 1);
         Count += static_cast<std::size_t>(
-            __builtin_popcount(static_cast<unsigned>(P->Present)));
+            __builtin_popcount(static_cast<unsigned>(S.Ptr->Pages[Sub]->Present)));
+      }
     }
     return Count;
   }
@@ -300,10 +411,12 @@ public:
   const mapped_type *lookupByIndex(std::size_t Index) const {
     if (Table == nullptr)
       return nullptr;
-    const auto PageIndex = Index / PAGE_SIZE;
-    if (PageIndex >= Table->Pages.size())
+    const std::size_t PageIndex = Index / PAGE_SIZE;
+    const Chunk *C =
+        Table->findChunk(static_cast<std::uint32_t>(PageIndex / CHUNK_PAGES));
+    if (C == nullptr)
       return nullptr;
-    const Page *P = Table->Pages[PageIndex];
+    const Page *P = C->Pages[PageIndex % CHUNK_PAGES];
     const auto Bit = Index % PAGE_SIZE;
     if (P == nullptr || ((P->Present >> Bit) & 1u) == 0)
       return nullptr;
@@ -352,8 +465,31 @@ public:
   std::size_t eraseByIndex(std::size_t Index) {
     if (!presentAt(Index))
       return 0;
-    Page *P = mutablePage(Index / PAGE_SIZE);
-    P->Present &= static_cast<std::uint16_t>(~(std::uint16_t{1} << (Index % PAGE_SIZE)));
+    const std::size_t PageIndex = Index / PAGE_SIZE;
+    const std::uint32_t ChunkIdx =
+        static_cast<std::uint32_t>(PageIndex / CHUNK_PAGES);
+    const std::size_t SubIdx = PageIndex % CHUNK_PAGES;
+    ensureMutableTable();
+    std::size_t Pos = 0;
+    Chunk *ExistingC = Table->findChunkMut(ChunkIdx, Pos);
+    Chunk *C = mutableChunkAtPos(Pos);
+    (void)ExistingC;
+    Page *P = mutablePageInChunk(C, SubIdx);
+    P->Present &=
+        static_cast<std::uint16_t>(~(std::uint16_t{1} << (Index % PAGE_SIZE)));
+    if (P->Present == 0) {
+      if (P->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        delete P;
+      C->Pages[SubIdx] = nullptr;
+      C->NonNullMask &= ~(std::uint32_t{1} << SubIdx);
+      if (C->NonNullMask == 0) {
+        if (C->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+          delete C;
+        Table->Chunks.erase(Table->Chunks.begin() + Pos);
+        if (Table->Chunks.empty())
+          releaseTable();
+      }
+    }
     return 1;
   }
 
@@ -370,23 +506,46 @@ public:
                           const mapped_type &NewVal) {
     if (Table == nullptr || MaskPages.empty())
       return;
-    const std::size_t Limit = std::min(Table->Pages.size(), MaskPages.size());
-    for (std::size_t PageIdx = 0; PageIdx < Limit; ++PageIdx) {
-      const Page *P = Table->Pages[PageIdx];
-      if (P == nullptr)
-        continue;
-      unsigned M = static_cast<unsigned>(P->Present) & MaskPages[PageIdx];
-      if (M == 0)
-        continue;
-      Page *MutP = nullptr;
-      while (M != 0) {
-        const unsigned Bit = static_cast<unsigned>(__builtin_ctz(M));
-        M &= (M - 1);
-        const Page *CurP = MutP != nullptr ? MutP : P;
-        if (!(CurP->Values[Bit] == NewVal)) {
-          if (MutP == nullptr)
-            MutP = mutablePage(PageIdx);
-          MutP->Values[Bit] = NewVal;
+    const std::size_t MaskSize = MaskPages.size();
+    const std::uint32_t MaxChunkIdx =
+        static_cast<std::uint32_t>((MaskSize - 1) / CHUNK_PAGES);
+    for (std::size_t SlotPos = 0; SlotPos < Table->Chunks.size(); ++SlotPos) {
+      const std::uint32_t CIdx = Table->Chunks[SlotPos].ChunkIdx;
+      if (CIdx > MaxChunkIdx)
+        break;
+      const Chunk *C = Table->Chunks[SlotPos].Ptr;
+      unsigned CM = C->NonNullMask;
+      const std::size_t BasePageIdx =
+          static_cast<std::size_t>(CIdx) * CHUNK_PAGES;
+      Chunk *MutC = nullptr;
+      while (CM != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+        CM &= (CM - 1);
+        const std::size_t PageIdx = BasePageIdx + Sub;
+        if (PageIdx >= MaskSize)
+          break;
+        const std::uint16_t Mask = MaskPages[PageIdx];
+        if (Mask == 0)
+          continue;
+        const Page *P = MutC != nullptr ? MutC->Pages[Sub] : C->Pages[Sub];
+        unsigned M = static_cast<unsigned>(P->Present) & Mask;
+        if (M == 0)
+          continue;
+        Page *MutP = nullptr;
+        while (M != 0) {
+          const unsigned Bit = static_cast<unsigned>(__builtin_ctz(M));
+          M &= (M - 1);
+          const Page *CurP = MutP != nullptr ? MutP : P;
+          if (!(CurP->Values[Bit] == NewVal)) {
+            if (MutP == nullptr) {
+              if (MutC == nullptr) {
+                MutC = mutableChunkAtPos(SlotPos);
+                C = MutC;
+              }
+              MutP = mutablePageInChunk(MutC, Sub);
+            }
+            MutP->Values[Bit] = NewVal;
+          }
         }
       }
     }
@@ -395,32 +554,101 @@ public:
   static CopyOnWriteMap
   filterByMask(const CopyOnWriteMap &In,
                const std::vector<std::uint16_t> &MaskPages) {
-    CopyOnWriteMap Out(In.U);
     if (In.Table == nullptr || MaskPages.empty())
+      return CopyOnWriteMap(In.U);
+    std::size_t MaskSize = MaskPages.size();
+    while (MaskSize > 0 && MaskPages[MaskSize - 1] == 0)
+      --MaskSize;
+    if (MaskSize == 0)
+      return CopyOnWriteMap(In.U);
+    const std::uint32_t MaxChunkIdx =
+        static_cast<std::uint32_t>((MaskSize - 1) / CHUNK_PAGES);
+    const auto &InChunks = In.Table->Chunks;
+    bool AllKept = true;
+    bool AnyKept = false;
+    for (const ChunkSlot &S : InChunks) {
+      if (S.ChunkIdx > MaxChunkIdx) {
+        AllKept = false;
+        break;
+      }
+      const std::size_t BasePageIdx =
+          static_cast<std::size_t>(S.ChunkIdx) * CHUNK_PAGES;
+      unsigned CM = S.Ptr->NonNullMask;
+      while (CM != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+        CM &= (CM - 1);
+        const Page *P = S.Ptr->Pages[Sub];
+        const std::size_t PageIdx = BasePageIdx + Sub;
+        const std::uint16_t Mask =
+            PageIdx < MaskSize ? MaskPages[PageIdx] : 0;
+        const std::uint16_t KeptMask =
+            static_cast<std::uint16_t>(P->Present & Mask);
+        if (KeptMask != P->Present)
+          AllKept = false;
+        if (KeptMask != 0)
+          AnyKept = true;
+      }
+    }
+    if (AllKept)
+      return In;
+    CopyOnWriteMap Out(In.U);
+    if (!AnyKept)
       return Out;
-    const std::size_t Limit = std::min(In.Table->Pages.size(), MaskPages.size());
-    for (std::size_t PageIdx = 0; PageIdx < Limit; ++PageIdx) {
-      Page *P = In.Table->Pages[PageIdx];
-      if (P == nullptr)
+    Out.ensureMutableTable();
+    for (const ChunkSlot &S : InChunks) {
+      if (S.ChunkIdx > MaxChunkIdx)
+        break;
+      const std::size_t BasePageIdx =
+          static_cast<std::size_t>(S.ChunkIdx) * CHUNK_PAGES;
+      bool ChunkAllKept = true;
+      std::uint32_t KeptSubMask = 0;
+      unsigned CM = S.Ptr->NonNullMask;
+      while (CM != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+        CM &= (CM - 1);
+        const Page *P = S.Ptr->Pages[Sub];
+        const std::size_t PageIdx = BasePageIdx + Sub;
+        const std::uint16_t Mask =
+            PageIdx < MaskSize ? MaskPages[PageIdx] : 0;
+        const std::uint16_t KeptMask =
+            static_cast<std::uint16_t>(P->Present & Mask);
+        if (KeptMask != P->Present)
+          ChunkAllKept = false;
+        if (KeptMask != 0)
+          KeptSubMask |= (std::uint32_t{1} << Sub);
+      }
+      if (KeptSubMask == 0)
         continue;
-      const std::uint16_t KeptMask =
-          static_cast<std::uint16_t>(P->Present & MaskPages[PageIdx]);
-      if (KeptMask == 0)
-        continue;
-      Out.ensureMutableTable(Limit);
-      if (KeptMask == P->Present) {
-        P->RefCount.fetch_add(1, std::memory_order_relaxed);
-        Out.Table->Pages[PageIdx] = const_cast<Page *>(P);
+      if (ChunkAllKept) {
+        S.Ptr->RefCount.fetch_add(1, std::memory_order_relaxed);
+        Out.Table->Chunks.push_back(S);
       } else {
-        Page *NewP = new Page();
-        NewP->Present = KeptMask;
-        unsigned M = KeptMask;
-        while (M != 0) {
-          const unsigned Bit = static_cast<unsigned>(__builtin_ctz(M));
-          M &= (M - 1);
-          NewP->Values[Bit] = P->Values[Bit];
+        Chunk *NewC = new Chunk();
+        NewC->NonNullMask = KeptSubMask;
+        unsigned KM = KeptSubMask;
+        while (KM != 0) {
+          const unsigned Sub = static_cast<unsigned>(__builtin_ctz(KM));
+          KM &= (KM - 1);
+          Page *P = S.Ptr->Pages[Sub];
+          const std::size_t PageIdx = BasePageIdx + Sub;
+          const std::uint16_t KeptMask =
+              static_cast<std::uint16_t>(P->Present & MaskPages[PageIdx]);
+          if (KeptMask == P->Present) {
+            P->RefCount.fetch_add(1, std::memory_order_relaxed);
+            NewC->Pages[Sub] = P;
+          } else {
+            Page *NewP = new Page();
+            NewP->Present = KeptMask;
+            unsigned M = KeptMask;
+            while (M != 0) {
+              const unsigned Bit = static_cast<unsigned>(__builtin_ctz(M));
+              M &= (M - 1);
+              NewP->Values[Bit] = P->Values[Bit];
+            }
+            NewC->Pages[Sub] = NewP;
+          }
         }
-        Out.Table->Pages[PageIdx] = NewP;
+        Out.Table->Chunks.push_back(ChunkSlot{S.ChunkIdx, NewC});
       }
     }
     return Out;
@@ -462,45 +690,87 @@ public:
       return Lhs;
 
     CopyOnWriteMap Out = Lhs;
-    const std::size_t RPages = Rhs.Table->Pages.size();
-    const std::size_t LPages = Lhs.Table->Pages.size();
-    const std::size_t MaxPages = std::max(LPages, RPages);
-
-    for (std::size_t PageIdx = 0; PageIdx < RPages; ++PageIdx) {
-      Page *RP = Rhs.Table->Pages[PageIdx];
-      if (RP == nullptr || RP->Present == 0)
-        continue;
-      const Page *LP = PageIdx < LPages ? Lhs.Table->Pages[PageIdx] : nullptr;
-      if (LP == RP)
-        continue;
-      if (LP == nullptr || LP->Present == 0) {
-        Out.ensureMutableTable(MaxPages);
-        if (Out.Table->Pages[PageIdx] != nullptr &&
-            Out.Table->Pages[PageIdx]->RefCount.fetch_sub(
-                1, std::memory_order_acq_rel) == 1) {
-          delete Out.Table->Pages[PageIdx];
-        }
-        RP->RefCount.fetch_add(1, std::memory_order_relaxed);
-        Out.Table->Pages[PageIdx] = RP;
-        continue;
-      }
-
-      Page *MutP = nullptr;
-      unsigned M = RP->Present;
-      while (M != 0) {
-        const unsigned Bit = static_cast<unsigned>(__builtin_ctz(M));
-        M &= (M - 1);
-        const bool InL = ((LP->Present >> Bit) & 1u) != 0;
-        mapped_type Joined =
-            InL ? JoinValue(LP->Values[Bit], RP->Values[Bit]) : RP->Values[Bit];
-        if (!InL || !(LP->Values[Bit] == Joined)) {
-          if (MutP == nullptr) {
-            Out.ensureMutableTable(MaxPages);
-            MutP = Out.mutablePage(PageIdx);
+    const auto &LChunks = Lhs.Table->Chunks;
+    const auto &RChunks = Rhs.Table->Chunks;
+    const std::size_t LSize = LChunks.size();
+    const std::size_t RSize = RChunks.size();
+    std::size_t I = 0;
+    std::size_t J = 0;
+    std::size_t OutPos = 0;
+    while (I < LSize && J < RSize) {
+      const std::uint32_t LCIdx = LChunks[I].ChunkIdx;
+      const std::uint32_t RCIdx = RChunks[J].ChunkIdx;
+      if (LCIdx < RCIdx) {
+        ++I;
+        ++OutPos;
+      } else if (RCIdx < LCIdx) {
+        Out.ensureMutableTable();
+        Chunk *RC = RChunks[J].Ptr;
+        RC->RefCount.fetch_add(1, std::memory_order_relaxed);
+        Out.Table->Chunks.insert(Out.Table->Chunks.begin() + OutPos,
+                                 ChunkSlot{RCIdx, RC});
+        ++J;
+        ++OutPos;
+      } else {
+        const Chunk *LC = LChunks[I].Ptr;
+        Chunk *RC = RChunks[J].Ptr;
+        if (LC != RC) {
+          Chunk *MutC = nullptr;
+          unsigned CM = RC->NonNullMask;
+          while (CM != 0) {
+            const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+            CM &= (CM - 1);
+            Page *RP = RC->Pages[Sub];
+            const Page *LP = LC->Pages[Sub];
+            if (LP == RP)
+              continue;
+            if (LP == nullptr || LP->Present == 0) {
+              if (MutC == nullptr) {
+                MutC = Out.mutableChunkAtPos(OutPos);
+              }
+              if (MutC->Pages[Sub] != nullptr &&
+                  MutC->Pages[Sub]->RefCount.fetch_sub(
+                      1, std::memory_order_acq_rel) == 1) {
+                delete MutC->Pages[Sub];
+              }
+              RP->RefCount.fetch_add(1, std::memory_order_relaxed);
+              MutC->Pages[Sub] = RP;
+              MutC->NonNullMask |= (std::uint32_t{1} << Sub);
+              continue;
+            }
+            Page *MutP = nullptr;
+            unsigned M = RP->Present;
+            while (M != 0) {
+              const unsigned Bit = static_cast<unsigned>(__builtin_ctz(M));
+              M &= (M - 1);
+              const bool InL = ((LP->Present >> Bit) & 1u) != 0;
+              mapped_type Joined = InL ? JoinValue(LP->Values[Bit], RP->Values[Bit])
+                                       : RP->Values[Bit];
+              if (!InL || !(LP->Values[Bit] == Joined)) {
+                if (MutP == nullptr) {
+                  if (MutC == nullptr) {
+                    MutC = Out.mutableChunkAtPos(OutPos);
+                  }
+                  MutP = Out.mutablePageInChunk(MutC, Sub);
+                }
+                MutP->Values[Bit] = std::move(Joined);
+                MutP->Present |=
+                    static_cast<std::uint16_t>(std::uint16_t{1} << Bit);
+              }
+            }
           }
-          MutP->Values[Bit] = std::move(Joined);
-          MutP->Present |= static_cast<std::uint16_t>(std::uint16_t{1} << Bit);
         }
+        ++I;
+        ++J;
+        ++OutPos;
+      }
+    }
+    if (J < RSize) {
+      Out.ensureMutableTable();
+      for (; J < RSize; ++J) {
+        Chunk *RC = RChunks[J].Ptr;
+        RC->RefCount.fetch_add(1, std::memory_order_relaxed);
+        Out.Table->Chunks.push_back(ChunkSlot{RChunks[J].ChunkIdx, RC});
       }
     }
     return Out;
@@ -548,27 +818,108 @@ public:
 
     if (Lhs.Table == Rhs.Table)
       return true;
-    const std::size_t LPages = Lhs.Table != nullptr ? Lhs.Table->Pages.size() : 0;
-    const std::size_t RPages = Rhs.Table != nullptr ? Rhs.Table->Pages.size() : 0;
-    const std::size_t MaxPages = std::max(LPages, RPages);
-    for (std::size_t PageIdx = 0; PageIdx < MaxPages; ++PageIdx) {
-      const Page *LP = PageIdx < LPages ? Lhs.Table->Pages[PageIdx] : nullptr;
-      const Page *RP = PageIdx < RPages ? Rhs.Table->Pages[PageIdx] : nullptr;
+    auto pageEq = [&](const Page *LP, const Page *RP) -> bool {
       if (LP == RP)
-        continue;
+        return true;
       const unsigned LM = LP != nullptr ? LP->Present : 0;
       const unsigned RM = RP != nullptr ? RP->Present : 0;
-      unsigned All = LM | RM;
-      while (All != 0) {
-        const unsigned Bit = static_cast<unsigned>(__builtin_ctz(All));
-        All &= (All - 1);
-        const mapped_type &LV =
-            ((LM >> Bit) & 1u) != 0 ? LP->Values[Bit] : DefaultVal;
-        const mapped_type &RV =
-            ((RM >> Bit) & 1u) != 0 ? RP->Values[Bit] : DefaultVal;
-        if (!ValEq(LV, RV))
+      unsigned Both = LM & RM;
+      while (Both != 0) {
+        const unsigned Bit = static_cast<unsigned>(__builtin_ctz(Both));
+        Both &= (Both - 1);
+        if (!ValEq(LP->Values[Bit], RP->Values[Bit]))
           return false;
       }
+      unsigned OnlyL = LM & ~RM;
+      while (OnlyL != 0) {
+        const unsigned Bit = static_cast<unsigned>(__builtin_ctz(OnlyL));
+        OnlyL &= (OnlyL - 1);
+        if (!ValEq(LP->Values[Bit], DefaultVal))
+          return false;
+      }
+      unsigned OnlyR = RM & ~LM;
+      while (OnlyR != 0) {
+        const unsigned Bit = static_cast<unsigned>(__builtin_ctz(OnlyR));
+        OnlyR &= (OnlyR - 1);
+        if (!ValEq(DefaultVal, RP->Values[Bit]))
+          return false;
+      }
+      return true;
+    };
+    auto chunkEqDefault = [&](const Chunk *C, bool LhsIsChunk) -> bool {
+      unsigned CM = C->NonNullMask;
+      while (CM != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+        CM &= (CM - 1);
+        const Page *P = C->Pages[Sub];
+        unsigned M = P->Present;
+        while (M != 0) {
+          const unsigned Bit = static_cast<unsigned>(__builtin_ctz(M));
+          M &= (M - 1);
+          const bool Match = LhsIsChunk ? ValEq(P->Values[Bit], DefaultVal)
+                                        : ValEq(DefaultVal, P->Values[Bit]);
+          if (!Match)
+            return false;
+        }
+      }
+      return true;
+    };
+
+    static const llvm::SmallVector<ChunkSlot, 4> EmptyChunks;
+    const auto &LChunks = Lhs.Table != nullptr ? Lhs.Table->Chunks : EmptyChunks;
+    const auto &RChunks = Rhs.Table != nullptr ? Rhs.Table->Chunks : EmptyChunks;
+    const std::size_t LSize = LChunks.size();
+    const std::size_t RSize = RChunks.size();
+    std::size_t I = 0;
+    std::size_t J = 0;
+    while (I < LSize && J < RSize) {
+      const std::uint32_t LIdx = LChunks[I].ChunkIdx;
+      const std::uint32_t RIdx = RChunks[J].ChunkIdx;
+      if (LIdx < RIdx) {
+        if (!chunkEqDefault(LChunks[I].Ptr, true))
+          return false;
+        ++I;
+      } else if (RIdx < LIdx) {
+        if (!chunkEqDefault(RChunks[J].Ptr, false))
+          return false;
+        ++J;
+      } else {
+        const Chunk *LC = LChunks[I].Ptr;
+        const Chunk *RC = RChunks[J].Ptr;
+        if (LC != RC) {
+          unsigned BothC = LC->NonNullMask & RC->NonNullMask;
+          while (BothC != 0) {
+            const unsigned Sub = static_cast<unsigned>(__builtin_ctz(BothC));
+            BothC &= (BothC - 1);
+            if (!pageEq(LC->Pages[Sub], RC->Pages[Sub]))
+              return false;
+          }
+          unsigned OnlyLC = LC->NonNullMask & ~RC->NonNullMask;
+          while (OnlyLC != 0) {
+            const unsigned Sub = static_cast<unsigned>(__builtin_ctz(OnlyLC));
+            OnlyLC &= (OnlyLC - 1);
+            if (!pageEq(LC->Pages[Sub], nullptr))
+              return false;
+          }
+          unsigned OnlyRC = RC->NonNullMask & ~LC->NonNullMask;
+          while (OnlyRC != 0) {
+            const unsigned Sub = static_cast<unsigned>(__builtin_ctz(OnlyRC));
+            OnlyRC &= (OnlyRC - 1);
+            if (!pageEq(nullptr, RC->Pages[Sub]))
+              return false;
+          }
+        }
+        ++I;
+        ++J;
+      }
+    }
+    for (; I < LSize; ++I) {
+      if (!chunkEqDefault(LChunks[I].Ptr, true))
+        return false;
+    }
+    for (; J < RSize; ++J) {
+      if (!chunkEqDefault(RChunks[J].Ptr, false))
+        return false;
     }
     return true;
   }
@@ -583,7 +934,7 @@ private:
     }
   }
 
-  void ensureMutableTable(std::size_t MinPages) {
+  void ensureMutableTable() {
     if (Table == nullptr) {
       Table = new PageTable();
     } else if (Table->RefCount.load(std::memory_order_acquire) != 1) {
@@ -591,26 +942,46 @@ private:
       releaseTable();
       Table = NewT;
     }
-    if (Table->Pages.size() < MinPages)
-      Table->Pages.resize(MinPages, nullptr);
   }
 
-  bool presentAt(std::size_t Index) const {
-    if (Table == nullptr)
-      return false;
-    const auto PageIndex = Index / PAGE_SIZE;
-    return PageIndex < Table->Pages.size() && Table->Pages[PageIndex] != nullptr &&
-           ((Table->Pages[PageIndex]->Present >> (Index % PAGE_SIZE)) & 1u) != 0;
-  }
-  const mapped_type &valueAt(std::size_t Index) const {
-    return Table->Pages[Index / PAGE_SIZE]->Values[Index % PAGE_SIZE];
+  Chunk *mutableChunkAtPos(std::size_t SlotPos) {
+    ensureMutableTable();
+    Chunk *C = Table->Chunks[SlotPos].Ptr;
+    if (C->RefCount.load(std::memory_order_acquire) != 1) {
+      Chunk *NewC = new Chunk(*C);
+      if (C->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        delete C;
+      Table->Chunks[SlotPos].Ptr = NewC;
+      return NewC;
+    }
+    return C;
   }
 
-  Page *mutablePage(std::size_t PageIndex) {
-    ensureMutableTable(PageIndex + 1);
-    Page *&P = Table->Pages[PageIndex];
+  Chunk *mutableChunk(std::uint32_t ChunkIdx) {
+    ensureMutableTable();
+    std::size_t Pos = 0;
+    Chunk *Existing = Table->findChunkMut(ChunkIdx, Pos);
+    if (Existing == nullptr) {
+      Chunk *NewC = new Chunk();
+      Table->Chunks.insert(Table->Chunks.begin() + Pos,
+                           ChunkSlot{ChunkIdx, NewC});
+      return NewC;
+    }
+    if (Existing->RefCount.load(std::memory_order_acquire) != 1) {
+      Chunk *NewC = new Chunk(*Existing);
+      if (Existing->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+        delete Existing;
+      Table->Chunks[Pos].Ptr = NewC;
+      return NewC;
+    }
+    return Existing;
+  }
+
+  Page *mutablePageInChunk(Chunk *C, std::size_t SubIdx) {
+    Page *&P = C->Pages[SubIdx];
     if (P == nullptr) {
       P = new Page();
+      C->NonNullMask |= (std::uint32_t{1} << SubIdx);
     } else if (P->RefCount.load(std::memory_order_acquire) != 1) {
       Page *NewP = new Page();
       NewP->Present = P->Present;
@@ -620,6 +991,30 @@ private:
       P = NewP;
     }
     return P;
+  }
+
+  bool presentAt(std::size_t Index) const {
+    if (Table == nullptr)
+      return false;
+    const std::size_t PageIndex = Index / PAGE_SIZE;
+    const Chunk *C =
+        Table->findChunk(static_cast<std::uint32_t>(PageIndex / CHUNK_PAGES));
+    if (C == nullptr)
+      return false;
+    const Page *P = C->Pages[PageIndex % CHUNK_PAGES];
+    return P != nullptr &&
+           ((P->Present >> (Index % PAGE_SIZE)) & 1u) != 0;
+  }
+  const mapped_type &valueAt(std::size_t Index) const {
+    const std::size_t PageIndex = Index / PAGE_SIZE;
+    const Chunk *C =
+        Table->findChunk(static_cast<std::uint32_t>(PageIndex / CHUNK_PAGES));
+    return C->Pages[PageIndex % CHUNK_PAGES]->Values[Index % PAGE_SIZE];
+  }
+
+  Page *mutablePage(std::size_t PageIndex) {
+    Chunk *C = mutableChunk(static_cast<std::uint32_t>(PageIndex / CHUNK_PAGES));
+    return mutablePageInChunk(C, PageIndex % CHUNK_PAGES);
   }
 
   template <typename V>

@@ -3,9 +3,10 @@
 #include "Dataflow/APA/Core/Options.h"
 #include "Dataflow/APA/Core/PathExpr.h"
 #include "Dataflow/APA/Core/Timing.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <cassert>
-#include <unordered_map>
 #include <unordered_set>
 
 namespace elimination::detail {
@@ -29,6 +30,10 @@ public:
         Options.NonConvergentStarPolicy == OnNonConvergentStar::Fail) {
       return Problem.bottom();
     }
+    if (Root->K == Factory::Kind::Zero)
+      return Problem.bottom();
+    if (Root->K == Factory::Kind::One)
+      return Input;
     if (Options.MemoizeInterpretation) {
       auto Found = Memo.find(Root.get());
       if (Found != Memo.end()) {
@@ -43,7 +48,8 @@ public:
     if (Options.MemoizeInterpretation && !Failed && !Diagnostics.max_star_hit &&
         Entries < Options.InterpretationMemoBudget) {
       auto &Slot = Memo[Root.get()];
-      Slot.Root = Root;
+      if (!Slot.Root)
+        Slot.Root = Root;
       Slot.Values.emplace_back(Input, Result);
       ++Entries;
     }
@@ -130,14 +136,14 @@ private:
   }
   struct Slot {
     Ref Root;
-    std::vector<std::pair<Fact, Fact>> Values;
+    llvm::SmallVector<std::pair<Fact, Fact>, 2> Values;
   };
   const ProblemT &Problem;
   const EliminationOptions &Options;
   SolveDiagnostics &Diagnostics;
   bool &Failed;
   std::size_t Entries = 0, StarDepth = 0;
-  std::unordered_map<const typename Factory::Expr *, Slot> Memo;
+  llvm::DenseMap<const typename Factory::Expr *, Slot> Memo;
 };
 
 } // namespace elimination::detail
