@@ -31,6 +31,9 @@ namespace lotus {
 namespace analysis {
 namespace loop {
 
+class InductionVariableManager;
+class InvariantManager;
+class LoopEnvironment;
 class MemoryCloningAnalysis;
 
 class LoopDependenceRefinementPass {
@@ -66,6 +69,9 @@ public:
     std::unique_ptr<MemoryCloningAnalysis> memoryCloningAnalysis;
     std::unique_ptr<LoopDependenceGraph> ivGraph;
     std::unique_ptr<LoopSCCDAG> ivSCCDAG;
+    std::unique_ptr<InvariantManager> invariantManager;
+    std::unique_ptr<LoopEnvironment> environment;
+    std::unique_ptr<InductionVariableManager> inductionVariables;
     std::vector<std::pair<std::string, std::string>> debugSnapshots;
 
     GraphBundle() = default;
@@ -73,6 +79,10 @@ public:
     GraphBundle &operator=(GraphBundle &&) noexcept = default;
     ~GraphBundle();
   };
+
+  static void populateBaseLoopDependenceGraph(LoopDependenceGraph &graph,
+                                              LoopTree *loopNode,
+                                              pdg::ProgramGraph &pdg);
 
   static GraphBundle buildBaseLoopDependenceGraph(LoopTree *loopNode,
                                                   pdg::ProgramGraph &pdg);
@@ -86,6 +96,12 @@ public:
 
   static std::unique_ptr<LoopDependenceGraph>
   createInternalSubgraph(const LoopDependenceGraph &graph);
+
+  static std::unique_ptr<LoopDependenceGraph>
+  createInternalSubgraph(const LoopDependenceGraph &graph,
+                         bool includeControl,
+                         bool includeVariable,
+                         bool includeMemory);
 
   static std::unique_ptr<LoopSCCDAG>
   computeSCCDAGWithOnlyVariableAndControlDependences(

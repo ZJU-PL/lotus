@@ -102,45 +102,27 @@ MetadataManager::MetadataManager(Module &M) : program{M} {
     return nullptr;
   };
 
+  // Inspect only direct uses of annotation intrinsic declarations instead of
+  // scanning every instruction in the module.
   for (auto &F : M) {
-    for (auto &inst : instructions(F)) {
-      auto *call = dyn_cast<CallInst>(&inst);
-      if (call == nullptr) {
+    StringRef calleeName = F.getName();
+    if (calleeName != "llvm.var.annotation" &&
+        !calleeName.startswith("llvm.ptr.annotation")) {
+      continue;
+    }
+    for (auto *U : F.users()) {
+      auto *call = dyn_cast<CallInst>(U);
+      if (call == nullptr || call->getCalledFunction() != &F ||
+          call->arg_size() < 2) {
         continue;
       }
-      auto *callee = call->getCalledFunction();
-      if (callee == nullptr) {
+      auto *var = stripCastsToAlloca(call->getArgOperand(0));
+      if (!var) {
         continue;
       }
-
-      StringRef calleeName = callee->getName();
-
-      // Handle llvm.var.annotation (operand 0 = ptr, operand 1 = annotation)
-      if (calleeName == "llvm.var.annotation") {
-        auto *var = stripCastsToAlloca(call->getArgOperand(0));
-        if (!var) {
-          continue;
-        }
-        std::string annot = extractAnnotationString(call, 1);
-        if (!annot.empty()) {
-          this->varMetadata[var].insert(annot);
-        }
-        continue;
-      }
-
-      // Handle llvm.ptr.annotation.* (LLVM 14+ replacement for var.annotation)
-      // Signature: i8* @llvm.ptr.annotation.p0i8(i8* %ptr, i8* %annot, ...)
-      if (calleeName.startswith("llvm.ptr.annotation")) {
-        // The first operand is the pointer being annotated; strip casts.
-        auto *var = stripCastsToAlloca(call->getArgOperand(0));
-        if (!var) {
-          continue;
-        }
-        std::string annot = extractAnnotationString(call, 1);
-        if (!annot.empty()) {
-          this->varMetadata[var].insert(annot);
-        }
-        continue;
+      std::string annot = extractAnnotationString(call, 1);
+      if (!annot.empty()) {
+        this->varMetadata[var].insert(std::move(annot));
       }
     }
   }
@@ -218,8 +200,7 @@ bool MetadataManager::doesHaveMetadata(LoopStructure *loop,
    */
   auto loopEntriesIt = this->metadata.find(loop);
   if (loopEntriesIt != this->metadata.end()) {
-    auto *const loopEntriesPair = &*loopEntriesIt;
-    const auto &loopEntries = loopEntriesPair->second;
+    const auto &loopEntries = loopEntriesIt->second;
     if (loopEntries.find(metadataName) != loopEntries.end()) {
 
       /*
@@ -249,8 +230,7 @@ bool MetadataManager::doesHaveMetadata(LoopStructure *loop,
    * Cache the metadata since it exists.
    */
   auto metaString = cast<MDString>(metaNode->getOperand(0))->getString();
-  this->metadata[loop][metadataName] =
-      new MetadataEntry(metadataName, metaString.str());
+  this->metadata[loop][metadataName] = metaString.str();
 
   return true;
 }
@@ -265,9 +245,8 @@ std::string MetadataManager::getMetadata(LoopStructure *loop,
     return "";
   }
 
-  auto loopEntries = this->metadata.at(loop);
-  auto *metadataEntry = loopEntries.at(metadataName);
-  return metadataEntry->getValue();
+  const auto &loopEntries = this->metadata[loop];
+  return loopEntries.lookup(metadataName);
 }
 
 void MetadataManager::setMetadata(LoopStructure *loop,
@@ -335,11 +314,7 @@ void MetadataManager::deleteMetadata(LoopStructure *loop,
    */
   auto loopIt = this->metadata.find(loop);
   if (loopIt != this->metadata.end()) {
-    auto entryIt = loopIt->second.find(metadataName);
-    if (entryIt != loopIt->second.end()) {
-      delete entryIt->second;
-      loopIt->second.erase(entryIt);
-    }
+    loopIt->second.erase(metadataName);
   }
 
   return;
@@ -403,19 +378,9 @@ void MetadataManager::addMetadata(LoopStructure *loop,
   auto metaString = cast<MDString>(metaNode->getOperand(0))->getString();
 
   /*
-   * Add the metadata to the actual map (use reference, not a copy).
-   * If an entry already exists for this key, delete the old one first to
-   * avoid a memory leak.
+   * Add or update the cached metadata value.
    */
-  auto &loopEntries = this->metadata[loop];
-  auto it = loopEntries.find(metadataName);
-  if (it != loopEntries.end()) {
-    delete it->second;
-    it->second = new MetadataEntry(metadataName, metaString.str());
-  } else {
-    loopEntries[metadataName] =
-        new MetadataEntry(metadataName, metaString.str());
-  }
+  this->metadata[loop][metadataName] = metaString.str();
 
   return;
 }

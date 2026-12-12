@@ -2,39 +2,46 @@
 
 #include "Alias/Infrastructure/Spec/AliasSpecManager.h"
 
+#include "llvm/ADT/STLExtras.h"
+
 namespace lotus::analysis::parametersummary {
 
 using lotus::alias::FunctionCategory;
 
-ResourceTable::ResourceTable() { populateBuiltins(); }
+namespace {
 
-ResourceTable ResourceTable::empty() {
-  ResourceTable table;
-  table.entries_.clear();
-  return table;
+constexpr uint16_t roleBit(ResourceRole role) {
+  return static_cast<uint16_t>(1u << static_cast<unsigned>(role));
 }
 
+} // namespace
+
+ResourceTable::ResourceTable() { populateBuiltins(); }
+
+ResourceTable ResourceTable::empty() { return ResourceTable(EmptyTag{}); }
+
 ResourceTable ResourceTable::fromModuleSpecs(llvm::Module &module) {
-  ResourceTable table = ResourceTable::empty();
+  ResourceTable table(EmptyTag{});
   table.populateFromModuleSpecs(module);
   table.populateBuiltins();
   return table;
 }
 
 void ResourceTable::add(llvm::StringRef name, ResourceRole role) {
-  entries_[name.str()].insert(role);
+  entries_[name] |= roleBit(role);
 }
 
 bool ResourceTable::hasRole(llvm::StringRef name, ResourceRole role) const {
-  auto it = entries_.find(name.str());
-  return it != entries_.end() && it->second.count(role) != 0;
+  auto it = entries_.find(name);
+  return it != entries_.end() && (it->second & roleBit(role)) != 0;
 }
 
 std::vector<std::string> ResourceTable::functionNames() const {
   std::vector<std::string> names;
   names.reserve(entries_.size());
   for (const auto &entry : entries_)
-    names.push_back(entry.first);
+    names.push_back(entry.getKey().str());
+  llvm::sort(names);
   return names;
 }
 

@@ -21,33 +21,47 @@
 #include <llvm/IR/Instructions.h>
 
 NullEquivalenceAnalysis::NullEquivalenceAnalysis(Function *F) {
-  // init
-  for (unsigned K = 0; K < F->arg_size(); ++K) {
-    auto *Arg = F->getArg(K);
-    DisSet.makeSet(Arg);
-  }
-  for (auto &B : *F) {
-    for (auto &I : B) {
-      for (unsigned K = 0; K < I.getNumOperands(); ++K) {
-        auto *Op = I.getOperand(K);
-        DisSet.makeSet(Op);
-      }
-      DisSet.makeSet(&I);
-    }
-  }
-
-  // merge
   for (auto &B : *F) {
     for (auto &I : B) {
       if (auto *Cast = dyn_cast<CastInst>(&I)) {
-        DisSet.doUnion(&I, Cast->getOperand(0));
+        unite(&I, Cast->getOperand(0));
       } else if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
-        DisSet.doUnion(&I, GEP->getPointerOperand());
+        unite(&I, GEP->getPointerOperand());
       } else if (isa<PHINode>(&I) && I.getNumOperands() == 1) {
-        DisSet.doUnion(&I, I.getOperand(0));
+        unite(&I, I.getOperand(0));
       }
     }
   }
 }
 
-Value *NullEquivalenceAnalysis::get(Value *V) { return DisSet.findSet(V); }
+void NullEquivalenceAnalysis::unite(Value *A, Value *B) {
+  Value *RA = get(A);
+  Value *RB = get(B);
+  if (RA != RB) {
+    Parent[RA] = RB;
+  }
+}
+
+Value *NullEquivalenceAnalysis::get(Value *V) {
+  auto It = Parent.find(V);
+  if (It == Parent.end()) {
+    return V;
+  }
+  Value *Root = It->second;
+  while (true) {
+    auto NextIt = Parent.find(Root);
+    if (NextIt == Parent.end() || NextIt->second == Root) {
+      break;
+    }
+    Root = NextIt->second;
+  }
+  // Path compression
+  Value *Curr = V;
+  while (Curr != Root) {
+    auto CurrIt = Parent.find(Curr);
+    Value *Next = CurrIt->second;
+    CurrIt->second = Root;
+    Curr = Next;
+  }
+  return Root;
+}

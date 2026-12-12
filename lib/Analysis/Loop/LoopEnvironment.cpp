@@ -32,8 +32,7 @@ LoopEnvironment::LoopEnvironment(
       continue;
     }
 
-    bool isProducer = false;
-    std::unordered_set<llvm::Instruction *> consumersOfLiveInValue;
+    std::set<llvm::Value *> *liveInConsumers = nullptr;
     for (auto *edge : externalNode->getOutgoingEdges()) {
       if (edge->getKind() != LoopDependenceEdgeKind::Variable) {
         continue;
@@ -43,11 +42,11 @@ LoopEnvironment::LoopEnvironment(
       if (consumer == nullptr) {
         continue;
       }
-      isProducer = true;
-      consumersOfLiveInValue.insert(consumer);
-    }
-    if (isProducer) {
-      this->addLiveInValue(externalValue, consumersOfLiveInValue);
+      if (liveInConsumers == nullptr) {
+        this->addLiveInProducer(externalValue);
+        liveInConsumers = &this->prodConsumers[externalValue];
+      }
+      liveInConsumers->insert(consumer);
     }
 
     for (auto *edge : externalNode->getIncomingEdges()) {
@@ -125,7 +124,8 @@ bool LoopEnvironment::isLiveIn(llvm::Value *val) const {
   if (it == this->producerIDMap.end()) {
     return false;
   }
-  return this->liveInIDs.find(it->second) != this->liveInIDs.end();
+  const unsigned id = static_cast<unsigned>(it->second);
+  return id < this->isLiveInByID.size() && this->isLiveInByID.test(id);
 }
 
 bool LoopEnvironment::isProducer(llvm::Value *producer) const {
@@ -154,6 +154,7 @@ uint64_t LoopEnvironment::addProducer(llvm::Value *producer, bool liveIn) {
   auto nextID = static_cast<uint64_t>(this->envProducers.size());
   this->envProducers.push_back(producer);
   this->producerIDMap[producer] = static_cast<int>(nextID);
+  this->isLiveInByID.push_back(liveIn);
   if (liveIn) {
     this->liveInIDs.insert(static_cast<int>(nextID));
   } else {
@@ -168,16 +169,6 @@ uint64_t LoopEnvironment::addLiveInProducer(llvm::Value *producer) {
 
 void LoopEnvironment::addLiveOutProducer(llvm::Value *producer) {
   (void)this->addProducer(producer, false);
-}
-
-uint64_t LoopEnvironment::addLiveInValue(
-    llvm::Value *newLiveInValue,
-    const std::unordered_set<llvm::Instruction *> &consumers) {
-  auto newID = this->addLiveInProducer(newLiveInValue);
-  for (auto *consumer : consumers) {
-    this->prodConsumers[newLiveInValue].insert(consumer);
-  }
-  return newID;
 }
 
 } // namespace loop

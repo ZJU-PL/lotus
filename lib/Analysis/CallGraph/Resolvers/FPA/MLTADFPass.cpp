@@ -17,6 +17,12 @@ void MLTADFPass::typeConfineInStore(StoreInst *SI) {
   // 被store的是个function
   Function *CF = getBaseFunction(VO->stripPointerCasts());
   if (!CF) {
+    // Only pointer or ptrtoint values can resolve to function pointers.
+    if (isa<ConstantData>(VO) ||
+        (!VO->getType()->isPointerTy() && !isa<PtrToIntInst>(VO) &&
+         !isa<PtrToIntOperator>(VO))) {
+      return;
+    }
     set<Function *> Callees;
     set<Value *> UseSites;
     set<Function *> VisitedFuncs;
@@ -59,6 +65,8 @@ bool MLTADFPass::resolveSFP(Value *User, Value *V, set<Function *> &callees,
   }
 
   else if (PHINode *PN = dyn_cast<PHINode>(V)) {
+    if (!defUseSites.insert(PN).second)
+      return true;
     for (unsigned i = 0; i < PN->getNumIncomingValues(); ++i) {
       Value *IV = PN->getIncomingValue(i);
       bool flag = resolveSFP(PN, IV, callees, defUseSites, visitedFuncs);
@@ -69,53 +77,43 @@ bool MLTADFPass::resolveSFP(Value *User, Value *V, set<Function *> &callees,
   }
 
   else if (Argument *arg = dyn_cast<Argument>(V)) {
-    // if current function is address-taken-function,
-    // which means the function pointer may be passed throught indirect-call.
-    // Hence its hard to find all targets, we conservatively deem it as
-    // non-simple indirect call.
     Function *F = arg->getParent();
     visitedFuncs.insert(F);
     if (F->hasAddressTaken())
       return false;
-    unsigned argIdx;
-    for (argIdx = 0; argIdx < F->arg_size(); ++argIdx)
-      if (F->getArg(argIdx) == arg)
-        break;
-    if (argIdx == F->arg_size())
+    const unsigned argIdx = arg->getArgNo();
+    if (argIdx >= F->arg_size())
       return false;
 
     // Note: recursive call
-    for (CallInst *Caller : Ctx->Callers[F]) {
-      Function *PF = Caller->getFunction();
-      if (visitedFuncs.count(PF))
-        continue;
-      if (!resolveSFP(Caller, Caller->getArgOperand(argIdx), callees,
-                      defUseSites, visitedFuncs))
-        return false;
+    auto CallerIt = Ctx->Callers.find(F);
+    if (CallerIt != Ctx->Callers.end()) {
+      for (CallInst *Caller : CallerIt->second) {
+        Function *PF = Caller->getFunction();
+        if (visitedFuncs.count(PF))
+          continue;
+        if (!resolveSFP(Caller, Caller->getArgOperand(argIdx), callees,
+                        defUseSites, visitedFuncs))
+          return false;
+      }
     }
     return true;
   }
 
   // function pointer: f = getF(...), where getF return function pointer.
   else if (CallInst *CI = dyn_cast<CallInst>(V)) {
-    // if function pointer is retrived by indirect call, we conservatively deem
-    // it as non-simple function pointer
     if (CI->isIndirectCall())
       return false;
-    // handle recursive call
     Function *curF = CI->getFunction();
     visitedFuncs.insert(curF);
     Function *CF = dyn_cast<Function>(CI->getCalledOperand());
-    if (!CF)
-      return false;
-    if (CF->isDeclaration())
+    if (!CF || CF->isDeclaration())
       return false;
     if (visitedFuncs.count(CF))
       return true;
-    // back traverse from every return inst of CF
-    for (inst_iterator i = inst_begin(CF), e = inst_end(CF); i != e; ++i) {
-      Instruction *I = &*i;
-      if (ReturnInst *RI = dyn_cast<ReturnInst>(I)) {
+    // Only block terminators can be ReturnInsts.
+    for (BasicBlock &BB : *CF) {
+      if (ReturnInst *RI = dyn_cast_or_null<ReturnInst>(BB.getTerminator())) {
         if (!resolveSFP(RI, RI->getReturnValue(), callees, defUseSites,
                         visitedFuncs))
           return false;

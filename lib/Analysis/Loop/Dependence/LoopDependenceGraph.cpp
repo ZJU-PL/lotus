@@ -5,11 +5,15 @@
 #include "Analysis/Loop/Dependence/LoopDependenceBuilder.h"
 
 #include "IR/PDG/Core/Graph.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Metadata.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
@@ -125,9 +129,9 @@ template <typename T> void eraseFirst(std::vector<T *> &values, T *needle) {
   }
 }
 
-} // namespace
-
-std::string LoopDependenceGraph::describeValue(const llvm::Value *value) {
+std::string describeValueWithTracker(const llvm::Value *value,
+                                     llvm::ModuleSlotTracker *MST,
+                                     const llvm::Function *incorporatedFunc) {
   if (value == nullptr) {
     return "null";
   }
@@ -139,8 +143,29 @@ std::string LoopDependenceGraph::describeValue(const llvm::Value *value) {
   }
   std::string text;
   llvm::raw_string_ostream stream(text);
-  value->printAsOperand(stream, false);
+  bool canUseMST = false;
+  if (MST != nullptr) {
+    if (const auto *inst = llvm::dyn_cast<llvm::Instruction>(value)) {
+      canUseMST = (inst->getParent() != nullptr &&
+                   inst->getFunction() == incorporatedFunc);
+    } else if (const auto *arg = llvm::dyn_cast<llvm::Argument>(value)) {
+      canUseMST = (arg->getParent() == incorporatedFunc);
+    } else if (llvm::isa<llvm::Constant>(value)) {
+      canUseMST = true;
+    }
+  }
+  if (canUseMST) {
+    value->printAsOperand(stream, false, *MST);
+  } else {
+    value->printAsOperand(stream, false);
+  }
   return stream.str();
+}
+
+} // namespace
+
+std::string LoopDependenceGraph::describeValue(const llvm::Value *value) {
+  return describeValueWithTracker(value, nullptr, nullptr);
 }
 
 bool LoopDependenceGraph::shouldIgnoreInstruction(
@@ -251,9 +276,7 @@ void LoopDependenceEdge::setLoopCarried(bool isLoopCarried) {
 
 LoopDependenceGraph::LoopDependenceGraph(LoopTree *loopNode,
                                          pdg::ProgramGraph &pdg) {
-  auto bundle =
-      LoopDependenceBuilder::buildBaseLoopDependenceGraph(loopNode, pdg);
-  *this = std::move(*bundle.graph);
+  LoopDependenceBuilder::populateBaseLoopDependenceGraph(*this, loopNode, pdg);
 }
 
 LoopTree *LoopDependenceGraph::getLoopHierarchyStructures(void) const {
@@ -463,7 +486,13 @@ std::unique_ptr<LoopDependenceGraph> LoopDependenceGraph::createSubgraph(
   subgraph->loop = this->loop;
   subgraph->pdg = this->pdg;
 
-  std::unordered_map<LoopDependenceNode *, LoopDependenceNode *> clonedNodes;
+  subgraph->ownedNodes.reserve(this->ownedNodes.size());
+  subgraph->internalNodes.reserve(this->internalNodes.size());
+  subgraph->externalNodes.reserve(this->externalNodes.size());
+  subgraph->nodesByValue.reserve(this->nodesByValue.size());
+  subgraph->nodesByPDGNode.reserve(this->nodesByPDGNode.size());
+
+  std::vector<LoopDependenceNode *> clonedByID(this->ownedNodes.size(), nullptr);
   for (const auto &owned : this->ownedNodes) {
     auto *node = owned.get();
     auto cloned = std::unique_ptr<LoopDependenceNode>(new LoopDependenceNode(
@@ -481,7 +510,7 @@ std::unique_ptr<LoopDependenceGraph> LoopDependenceGraph::createSubgraph(
     if (rawCloned->getPDGNode() != nullptr) {
       subgraph->nodesByPDGNode[rawCloned->getPDGNode()] = rawCloned;
     }
-    clonedNodes[node] = rawCloned;
+    clonedByID[node->getID()] = rawCloned;
   }
 
   for (const auto &owned : this->ownedEdges) {
@@ -502,8 +531,8 @@ std::unique_ptr<LoopDependenceGraph> LoopDependenceGraph::createSubgraph(
       continue;
     }
 
-    auto *src = clonedNodes.at(edge->getSrc());
-    auto *dst = clonedNodes.at(edge->getDst());
+    auto *src = clonedByID[edge->getSrc()->getID()];
+    auto *dst = clonedByID[edge->getDst()->getID()];
     subgraph->addEdge(src, dst, edge->getKind(), edge->getMemoryKind(),
                       edge->getOrigin(), edge->getOriginalEdgeType(),
                       edge->isLoopCarried());
@@ -529,7 +558,8 @@ LoopDependenceGraph::createSubgraphFromValues(
   subgraph->loop = this->loop;
   subgraph->pdg = this->pdg;
 
-  std::unordered_set<llvm::Value *> internalValues;
+  llvm::DenseSet<llvm::Value *> internalValues;
+  internalValues.reserve(values.size());
   for (auto *value : values) {
     if (value == nullptr || shouldIgnoreValue(value)) {
       continue;
@@ -546,7 +576,7 @@ LoopDependenceGraph::createSubgraphFromValues(
 
   for (const auto &owned : this->ownedEdges) {
     auto *edge = owned.get();
-    if (edgesToIgnore.count(edge) != 0) {
+    if (!edgesToIgnore.empty() && edgesToIgnore.count(edge) != 0) {
       continue;
     }
 
@@ -614,6 +644,52 @@ void LoopDependenceGraph::removeEdge(LoopDependenceEdge *edge) {
   if (it != this->ownedEdges.end()) {
     this->ownedEdges.erase(it);
   }
+}
+
+void LoopDependenceGraph::removeEdges(
+    const llvm::DenseSet<LoopDependenceEdge *> &edgesToRemove) {
+  if (edgesToRemove.empty()) {
+    return;
+  }
+
+  llvm::SmallPtrSet<LoopDependenceNode *, 32> affectedSrcs;
+  llvm::SmallPtrSet<LoopDependenceNode *, 32> affectedDsts;
+  for (auto *edge : edgesToRemove) {
+    if (edge == nullptr) {
+      continue;
+    }
+    if (auto *src = edge->getSrc()) {
+      affectedSrcs.insert(src);
+    }
+    if (auto *dst = edge->getDst()) {
+      affectedDsts.insert(dst);
+    }
+  }
+
+  for (auto *src : affectedSrcs) {
+    src->outgoingEdges.erase(
+        std::remove_if(src->outgoingEdges.begin(), src->outgoingEdges.end(),
+                       [&](LoopDependenceEdge *edge) {
+                         return edgesToRemove.contains(edge);
+                       }),
+        src->outgoingEdges.end());
+  }
+  for (auto *dst : affectedDsts) {
+    dst->incomingEdges.erase(
+        std::remove_if(dst->incomingEdges.begin(), dst->incomingEdges.end(),
+                       [&](LoopDependenceEdge *edge) {
+                         return edgesToRemove.contains(edge);
+                       }),
+        dst->incomingEdges.end());
+  }
+
+  this->ownedEdges.erase(
+      std::remove_if(
+          this->ownedEdges.begin(), this->ownedEdges.end(),
+          [&](const std::unique_ptr<LoopDependenceEdge> &owned) {
+            return edgesToRemove.contains(owned.get());
+          }),
+      this->ownedEdges.end());
 }
 
 void LoopDependenceGraph::addVariableDependence(llvm::Value *srcValue,
@@ -698,8 +774,8 @@ LoopDependenceNode *LoopDependenceGraph::fetchOrCreateNode(llvm::Value *value,
 void LoopDependenceGraph::importEdgeIfIncluded(
     pdg::Edge *edge,
     bool linkToExternal,
-    const std::unordered_set<llvm::Value *> &internalValues,
-    std::unordered_set<pdg::Edge *> &seenEdges) {
+    const llvm::DenseSet<llvm::Value *> &internalValues,
+    llvm::DenseSet<pdg::Edge *> &seenEdges) {
   if (edge == nullptr) {
     return;
   }
@@ -756,20 +832,28 @@ void LoopDependenceGraph::addEdge(LoopDependenceNode *src,
 }
 
 std::string LoopDependenceGraph::renderStable(void) const {
-  auto orderedNodes = this->getNodes();
-  std::sort(orderedNodes.begin(), orderedNodes.end(),
-            [](LoopDependenceNode *lhs, LoopDependenceNode *rhs) {
-              return lhs->getID() < rhs->getID();
-            });
   auto orderedEdges = this->getSortedDependences();
+
+  const llvm::Function *func =
+      this->getLoopStructure() ? this->getLoopStructure()->getFunction()
+                               : nullptr;
+  const llvm::Module *mod = func ? func->getParent() : nullptr;
+  std::unique_ptr<llvm::ModuleSlotTracker> tracker;
+  if (mod != nullptr && func != nullptr) {
+    tracker = std::make_unique<llvm::ModuleSlotTracker>(mod, false);
+    tracker->incorporateFunction(*func);
+  }
 
   std::string text;
   llvm::raw_string_ostream stream(text);
   stream << "nodes\n";
-  for (auto *node : orderedNodes) {
+  // ownedNodes are assigned monotonically increasing IDs 0, 1, ..., N-1.
+  for (const auto &owned : this->ownedNodes) {
+    auto *node = owned.get();
     stream << "  [" << node->getID() << "] "
            << (node->isInternal() ? "internal " : "external ")
-           << describeValue(node->getValue()) << "\n";
+           << describeValueWithTracker(node->getValue(), tracker.get(), func)
+           << "\n";
   }
   stream << "edges\n";
   for (auto *edge : orderedEdges) {

@@ -14,28 +14,38 @@ UniqueIRMarker::UniqueIRMarker(UniqueIRMarkerMode mode) : mode_(mode) {}
 
 bool UniqueIRMarker::mark(llvm::Module &module, LoopInfoProvider get_loop_info) {
   bool changed = false;
+  auto &context = module.getContext();
+  const unsigned fnKind = context.getMDKindID(UniqueIRConstants::FunctionID);
+  const unsigned bbKind = context.getMDKindID(UniqueIRConstants::BasicBlockID);
+  const unsigned instKind =
+      context.getMDKindID(UniqueIRConstants::InstructionID);
+  auto *idType = llvm::IntegerType::get(context, IDSize);
+  const bool alwaysWrite = mode_ == UniqueIRMarkerMode::Reinstrument;
+
+  auto makeIDNode = [&](UniqueIRID id) {
+    return llvm::MDNode::get(
+        context,
+        llvm::ConstantAsMetadata::get(llvm::ConstantInt::get(idType, id, false)));
+  };
 
   auto *module_meta = module.getOrInsertNamedMetadata(
       UniqueIRConstants::ModuleID);
   if (mode_ != UniqueIRMarkerMode::Renumber || module_meta->getNumOperands() == 1) {
     module_meta->clearOperands();
-    module_meta->addOperand(buildIDNode(module.getContext(), nextModuleID()));
+    module_meta->addOperand(makeIDNode(nextModuleID()));
     changed = true;
   }
 
   for (auto &function : module) {
-    auto *function_meta = function.getMetadata(UniqueIRConstants::FunctionID);
-    if (shouldWrite(function_meta)) {
-      function.setMetadata(
-          UniqueIRConstants::FunctionID,
-          buildIDNode(function.getContext(), function_counter_++));
+    if (alwaysWrite || shouldWrite(function.getMetadata(fnKind))) {
+      function.setMetadata(fnKind, makeIDNode(function_counter_++));
       changed = true;
     }
 
     if (get_loop_info && !function.empty()) {
       if (auto *loop_info = get_loop_info(function)) {
         for (auto *loop : loop_info->getLoopsInPreorder()) {
-          if (loop && shouldWriteLoop(*loop)) {
+          if (loop && (alwaysWrite || shouldWriteLoop(*loop))) {
             loop->setLoopID(buildLoopIDNode(*loop, loop_counter_++));
             changed = true;
           }
@@ -45,23 +55,16 @@ bool UniqueIRMarker::mark(llvm::Module &module, LoopInfoProvider get_loop_info) 
 
     for (auto &basic_block : function) {
       if (!basic_block.empty()) {
-        auto *bb_meta = basic_block.front().getMetadata(
-            UniqueIRConstants::BasicBlockID);
-        if (shouldWrite(bb_meta)) {
-          basic_block.front().setMetadata(
-              UniqueIRConstants::BasicBlockID,
-              buildIDNode(basic_block.getContext(), basic_block_counter_++));
+        auto &first_inst = basic_block.front();
+        if (alwaysWrite || shouldWrite(first_inst.getMetadata(bbKind))) {
+          first_inst.setMetadata(bbKind, makeIDNode(basic_block_counter_++));
           changed = true;
         }
       }
 
       for (auto &instruction : basic_block) {
-        auto *instruction_meta = instruction.getMetadata(
-            UniqueIRConstants::InstructionID);
-        if (shouldWrite(instruction_meta)) {
-          instruction.setMetadata(UniqueIRConstants::InstructionID,
-                                  buildIDNode(instruction.getContext(),
-                                              nextInstructionID()));
+        if (alwaysWrite || shouldWrite(instruction.getMetadata(instKind))) {
+          instruction.setMetadata(instKind, makeIDNode(nextInstructionID()));
           changed = true;
         }
       }

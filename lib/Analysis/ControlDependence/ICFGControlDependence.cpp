@@ -59,10 +59,15 @@ public:
     }
     NodeSet closure = detail::computeStrongControlClosure(
         const_cast<Graph &>(m_graph), initial);
+    std::vector<unsigned> ids;
+    ids.reserve(closure.size());
+    for (const GraphNode *node : closure)
+      ids.push_back(node->getID());
+    std::sort(ids.begin(), ids.end());
     NodeVector result;
-    for (const ICFGNode *node : m_nodes)
-      if (closure.count(m_icfgToGraph.lookup(node)))
-        result.push_back(node);
+    result.reserve(ids.size());
+    for (unsigned id : ids)
+      result.push_back(m_nodes[id - 1]);
     return result;
   }
 
@@ -104,24 +109,84 @@ public:
   NodeVector getDependencyClosure(llvm::ArrayRef<const ICFGNode *> seed) const {
     if (m_options.algorithm != Algorithm::DODNTSCDCompact)
       return {};
-    NodeSet initial;
+    ensureClosureIncidence();
+
+    const size_t nodeCount = m_graph.size();
+    std::vector<uint8_t> inClosure(nodeCount + 1, 0);
+    std::vector<uint8_t> leftHit(nodeCount + 1, 0);
+    std::vector<uint8_t> rightHit(nodeCount + 1, 0);
+    std::vector<unsigned> worklist;
+    std::vector<unsigned> closureIDs;
+
+    auto add = [&](unsigned id) {
+      if (!inClosure[id]) {
+        inClosure[id] = 1;
+        worklist.push_back(id);
+        closureIDs.push_back(id);
+      }
+    };
+
     for (const ICFGNode *node : seed) {
       auto it = m_icfgToGraph.find(node);
       if (it != m_icfgToGraph.end())
-        initial.insert(it->second);
+        add(it->second->getID());
     }
-    NodeSet closure = detail::computeCompactDependencyClosure(
-        const_cast<Graph &>(m_graph), initial, m_compactNTSCD, m_bicliques);
+
+    size_t head = 0;
+    while (head < worklist.size()) {
+      const unsigned id = worklist[head++];
+      for (unsigned decisionID : m_ntscdByTarget[id])
+        add(decisionID);
+      for (unsigned decisionID : m_leftOf[id]) {
+        if (!leftHit[decisionID]) {
+          leftHit[decisionID] = 1;
+          if (rightHit[decisionID])
+            add(decisionID);
+        }
+      }
+      for (unsigned decisionID : m_rightOf[id]) {
+        if (!rightHit[decisionID]) {
+          rightHit[decisionID] = 1;
+          if (leftHit[decisionID])
+            add(decisionID);
+        }
+      }
+    }
+
+    std::sort(closureIDs.begin(), closureIDs.end());
     NodeVector result;
-    for (const ICFGNode *node : m_nodes)
-      if (closure.count(m_icfgToGraph.lookup(node)))
-        result.push_back(node);
+    result.reserve(closureIDs.size());
+    for (unsigned id : closureIDs)
+      result.push_back(m_nodes[id - 1]);
     return result;
   }
 
   ControlDependenceOptions m_options;
 
 private:
+  void ensureClosureIncidence() const {
+    if (m_closureIncidenceBuilt)
+      return;
+    const size_t nodeCount = m_graph.size();
+    m_ntscdByTarget.assign(nodeCount + 1, {});
+    m_leftOf.assign(nodeCount + 1, {});
+    m_rightOf.assign(nodeCount + 1, {});
+    for (const auto &entry : m_compactNTSCD.first) {
+      auto &targets = m_ntscdByTarget[entry.first->getID()];
+      targets.reserve(entry.second.size());
+      for (GraphNode *decision : entry.second)
+        targets.push_back(decision->getID());
+    }
+    for (const auto &entry : m_bicliques) {
+      const unsigned decisionID = entry.first->getID();
+      for (unsigned id : entry.second.left)
+        m_leftOf[id].push_back(decisionID);
+      for (unsigned id : entry.second.right)
+        m_rightOf[id].push_back(decisionID);
+    }
+    m_closureIncidenceBuilt = true;
+  }
+
   void collectNodes(const ICFG &icfg) {
     m_nodes.reserve(icfg.getTotalNodeNum());
     for (const auto &entry : icfg)
@@ -133,6 +198,7 @@ private:
   }
 
   void buildGraph() {
+    m_icfgToGraph.reserve(m_nodes.size());
     for (const ICFGNode *node : m_nodes)
       m_icfgToGraph[node] = &m_graph.createNode();
     for (const ICFGNode *node : m_nodes) {
@@ -190,8 +256,7 @@ private:
       detail::Inevitability inevitability =
           detail::computeInevitability(m_graph);
       m_bicliques = detail::computeCompactDOD(m_graph, inevitability);
-      materialize(
-          detail::materializeCompactDODDependencies(m_graph, m_bicliques));
+      materializeCompactDODOnly(m_bicliques);
       return;
     }
     case Algorithm::DODNTSCDCompact: {
@@ -199,38 +264,92 @@ private:
           detail::computeInevitability(m_graph);
       m_compactNTSCD = detail::computeCompactNTSCD(m_graph, inevitability);
       m_bicliques = detail::computeCompactDOD(m_graph, inevitability);
-      DependenceResult combined = m_compactNTSCD;
-      mergeInto(combined, detail::materializeCompactDODDependencies(
-                              m_graph, m_bicliques));
-      materialize(std::move(combined));
+      materializeCombined(m_compactNTSCD, m_bicliques);
       return;
     }
     }
   }
 
-  static void mergeInto(DependenceResult &destination,
-                        const DependenceResult &source) {
-    for (const auto &entry : source.first)
-      destination.first[entry.first].insert(entry.second.begin(),
-                                            entry.second.end());
-    for (const auto &entry : source.second)
-      destination.second[entry.first].insert(entry.second.begin(),
-                                             entry.second.end());
+  void materializeCompactDODOnly(const detail::DODBicliqueMap &bicliques) {
+    const size_t nodeCount = m_graph.size();
+    std::vector<std::vector<unsigned>> depIDs(nodeCount + 1);
+    std::vector<std::vector<unsigned>> revIDs(nodeCount + 1);
+    for (const auto &entry : bicliques) {
+      const unsigned decisionID = entry.first->getID();
+      llvm::SparseBitVector<> endpoints = entry.second.left;
+      endpoints |= entry.second.right;
+      auto &rev = revIDs[decisionID];
+      for (unsigned id : endpoints) {
+        depIDs[id].push_back(decisionID);
+        rev.push_back(id);
+      }
+    }
+    finalizeMaterializedIDs(depIDs, m_dependencies);
+    finalizeMaterializedIDs(revIDs, m_dependents);
   }
 
-  void materialize(DependenceResult result) {
+  void materializeCombined(const DependenceResult &ntscd,
+                           const detail::DODBicliqueMap &bicliques) {
+    const size_t nodeCount = m_graph.size();
+    std::vector<std::vector<unsigned>> depIDs(nodeCount + 1);
+    std::vector<std::vector<unsigned>> revIDs(nodeCount + 1);
+    for (const auto &entry : ntscd.first) {
+      auto &dst = depIDs[entry.first->getID()];
+      dst.reserve(entry.second.size());
+      for (GraphNode *related : entry.second)
+        dst.push_back(related->getID());
+    }
+    for (const auto &entry : ntscd.second) {
+      auto &dst = revIDs[entry.first->getID()];
+      dst.reserve(entry.second.size());
+      for (GraphNode *related : entry.second)
+        dst.push_back(related->getID());
+    }
+    for (const auto &entry : bicliques) {
+      const unsigned decisionID = entry.first->getID();
+      llvm::SparseBitVector<> endpoints = entry.second.left;
+      endpoints |= entry.second.right;
+      auto &rev = revIDs[decisionID];
+      for (unsigned id : endpoints) {
+        depIDs[id].push_back(decisionID);
+        rev.push_back(id);
+      }
+    }
+    finalizeMaterializedIDs(depIDs, m_dependencies);
+    finalizeMaterializedIDs(revIDs, m_dependents);
+  }
+
+  void finalizeMaterializedIDs(
+      std::vector<std::vector<unsigned>> &idLists,
+      llvm::DenseMap<const ICFGNode *, NodeVector> &destination) {
+    for (unsigned id = 1; id < idLists.size(); ++id) {
+      auto &ids = idLists[id];
+      if (ids.empty())
+        continue;
+      std::sort(ids.begin(), ids.end());
+      ids.erase(std::unique(ids.begin(), ids.end()), ids.end());
+      NodeVector &relatedNodes = destination[m_nodes[id - 1]];
+      relatedNodes.reserve(ids.size());
+      for (unsigned relID : ids)
+        relatedNodes.push_back(m_nodes[relID - 1]);
+    }
+  }
+
+  void materialize(const DependenceResult &result) {
+    std::vector<unsigned> ids;
     auto materializeMap = [&](const detail::DependenceMap &source,
                               auto &destination) {
       for (const auto &entry : source) {
+        ids.clear();
+        ids.reserve(entry.second.size());
+        for (GraphNode *related : entry.second)
+          ids.push_back(related->getID());
+        std::sort(ids.begin(), ids.end());
         const ICFGNode *node = icfgNodeFor(entry.first);
         NodeVector &relatedNodes = destination[node];
-        relatedNodes.reserve(entry.second.size());
-        for (GraphNode *related : entry.second)
-          relatedNodes.push_back(icfgNodeFor(related));
-        std::sort(relatedNodes.begin(), relatedNodes.end(),
-                  [](const ICFGNode *left, const ICFGNode *right) {
-                    return left->getId() < right->getId();
-                  });
+        relatedNodes.reserve(ids.size());
+        for (unsigned id : ids)
+          relatedNodes.push_back(m_nodes[id - 1]);
       }
     };
     materializeMap(result.first, m_dependencies);
@@ -249,6 +368,10 @@ private:
   llvm::DenseMap<const ICFGNode *, NodeVector> m_dependents;
   DependenceResult m_compactNTSCD;
   detail::DODBicliqueMap m_bicliques;
+  mutable bool m_closureIncidenceBuilt{false};
+  mutable std::vector<std::vector<unsigned>> m_ntscdByTarget;
+  mutable std::vector<std::vector<unsigned>> m_leftOf;
+  mutable std::vector<std::vector<unsigned>> m_rightOf;
 };
 
 ICFGControlDependenceAnalysis::ICFGControlDependenceAnalysis(
@@ -279,9 +402,14 @@ ICFGControlDependenceAnalysis::getDependents(const ICFGNode *node) const {
 
 bool ICFGControlDependenceAnalysis::dependsOn(const ICFGNode *node,
                                               const ICFGNode *predicate) const {
+  if (!predicate)
+    return false;
   llvm::ArrayRef<const ICFGNode *> dependencies = getDependencies(node);
-  return std::find(dependencies.begin(), dependencies.end(), predicate) !=
-         dependencies.end();
+  const auto targetID = predicate->getId();
+  auto it = std::lower_bound(
+      dependencies.begin(), dependencies.end(), targetID,
+      [](const ICFGNode *lhs, auto id) { return lhs->getId() < id; });
+  return it != dependencies.end() && *it == predicate;
 }
 
 ICFGControlDependenceAnalysis::NodeVector

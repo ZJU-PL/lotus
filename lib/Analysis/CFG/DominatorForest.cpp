@@ -21,40 +21,61 @@
  */
 #include "Analysis/CFG/DominatorForest.h"
 
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
+
+#include <algorithm>
+
 namespace noelle {
 
 DominatorForest::DominatorForest(llvm::DominatorTree &DT)
-    : DominatorForest{collectNodesOfTree<llvm::DominatorTree>(DT)} {
-  this->post = false;
-  return;
+    : nodes{}, bbNodeMap{}, post{false} {
+  buildFromLLVMTree(DT);
 }
 
 DominatorForest::DominatorForest(llvm::PostDominatorTree &PDT)
-    : DominatorForest{collectNodesOfTree<PostDominatorTree>(PDT)} {
-  this->post = true;
-  return;
-}
-
-DominatorForest::DominatorForest(std::set<DTAliases::Node *> nodeSubset)
-    : nodes{}, bbNodeMap{}, post{false} {
-  this->cloneLLVMNodes(nodeSubset);
-  return;
+    : nodes{}, bbNodeMap{}, post{true} {
+  buildFromLLVMTree(PDT);
 }
 
 DominatorForest::DominatorForest(DominatorForest &DTS,
                                  std::set<BasicBlock *> &bbSubset)
-    : DominatorForest{filterNodes(DTS.nodes, bbSubset)} {
-  // propagate the post flag from the source forest so that
-  // dominates(Instruction*, Instruction*) uses the correct direction
-  // for subset forests built from a PostDominatorTree.
-  this->post = DTS.post;
-  return;
-}
+    : nodes{}, bbNodeMap{}, post{DTS.post} {
+  if (bbSubset.empty() || DTS.nodes.empty())
+    return;
 
-DominatorForest::DominatorForest(std::set<DominatorNode *> nodeSubset)
-    : nodes{}, bbNodeMap{}, post{false} {
-  this->cloneNodes<DominatorNode>(nodeSubset);
-  return;
+  llvm::SmallPtrSet<BasicBlock *, 32> retained(bbSubset.begin(),
+                                               bbSubset.end());
+  nodes.reserve(std::min(DTS.nodes.size(), bbSubset.size()));
+  bbNodeMap.reserve(bbSubset.size());
+
+  // Top-down DFS over DTS carrying the nearest retained ancestor clone.
+  llvm::SmallVector<std::pair<DominatorNode *, DominatorNode *>, 64> stack;
+  for (auto *root : DTS.nodes) {
+    if (root->parent != nullptr)
+      continue;
+    stack.push_back({root, nullptr});
+    while (!stack.empty()) {
+      auto [src, nearestParent] = stack.pop_back_val();
+      DominatorNode *nextParent = nearestParent;
+      if (retained.count(src->B)) {
+        auto *clone = new DominatorNode(*src);
+        clone->parent = nearestParent;
+        if (nearestParent)
+          nearestParent->children.push_back(clone);
+        nodes.push_back(clone);
+        if (clone->B)
+          bbNodeMap[clone->B] = clone;
+        nextParent = clone;
+      }
+      for (auto it = src->children.rbegin(); it != src->children.rend(); ++it) {
+        stack.push_back({*it, nextParent});
+      }
+    }
+  }
+
+  recomputeLevels();
 }
 
 DominatorForest::~DominatorForest() { destroyNodes(); }
@@ -68,35 +89,35 @@ void DominatorForest::destroyNodes() {
   bbNodeMap.clear();
 }
 
-// Dep-copy helper.  Clones every DominatorNode, rebuilds the
+// Deep-copy helper. Clones every DominatorNode, rebuilds the
 // bbNodeMap, and re-wires parent/child pointers so the copy is fully
 // independent of the source.
 void DominatorForest::copyFrom(const DominatorForest &other) {
   post = other.post;
+  nodes.reserve(other.nodes.size());
+  bbNodeMap.reserve(other.bbNodeMap.size());
 
   // First pass: clone every node (parent/children not yet wired).
-  std::unordered_map<const DominatorNode *, DominatorNode *> nodeMap;
+  llvm::DenseMap<const DominatorNode *, DominatorNode *> nodeMap;
+  nodeMap.reserve(other.nodes.size());
   for (auto *src : other.nodes) {
-    auto *copy =
-        new DominatorNode(*src); // copies B and level; parent/children reset
+    auto *copy = new DominatorNode(*src);
     nodeMap[src] = copy;
-    nodes.insert(copy);
+    nodes.push_back(copy);
     if (copy->B)
       bbNodeMap[copy->B] = copy;
   }
 
   // Second pass: wire parent and children using the clone map.
   for (auto *src : other.nodes) {
-    auto *copy = nodeMap[src];
+    auto *copy = nodeMap.lookup(src);
     if (src->parent) {
-      auto it = nodeMap.find(src->parent);
-      copy->parent = (it != nodeMap.end()) ? it->second : nullptr;
+      copy->parent = nodeMap.lookup(src->parent);
     }
-    copy->children.clear();
+    copy->children.reserve(src->children.size());
     for (auto *child : src->children) {
-      auto it = nodeMap.find(child);
-      if (it != nodeMap.end())
-        copy->children.push_back(it->second);
+      if (auto *clonedChild = nodeMap.lookup(child))
+        copy->children.push_back(clonedChild);
     }
   }
 }
@@ -139,6 +160,7 @@ DominatorForest &DominatorForest::operator=(DominatorForest &&other) noexcept {
 void DominatorForest::transferToClones(
     std::unordered_map<BasicBlock *, BasicBlock *> &bbCloneMap) {
   bbNodeMap.clear();
+  bbNodeMap.reserve(nodes.size());
 
   for (auto *node : nodes) {
     // A post-dominator tree may contain a virtual root with no basic block.
@@ -153,98 +175,41 @@ void DominatorForest::transferToClones(
 }
 
 template <typename TreeType>
-std::set<DTAliases::Node *> DominatorForest::collectNodesOfTree(TreeType &T) {
-  std::set<DTAliases::Node *> nodes;
-  std::vector<DTAliases::Node *> worklist;
-  for (BasicBlock *b : T.roots())
-    worklist.push_back(T.getNode(b));
-
-  /*
-   * Workaround: An empty "exit node" exists for PostDominatorForest that isn't
-   * accessible via getRoots()
-   */
-  worklist.push_back(T.getRootNode());
-
-  while (worklist.size() != 0) {
-    auto *node = worklist.back();
-    worklist.pop_back();
-    nodes.insert(node);
-    for (auto *child : *node)
-      worklist.push_back(child);
+void DominatorForest::buildFromLLVMTree(TreeType &T) {
+  llvm::SmallVector<DTAliases::Node *, 8> roots;
+  if (auto *rootNode = T.getRootNode())
+    roots.push_back(rootNode);
+  for (BasicBlock *b : T.roots()) {
+    if (auto *node = T.getNode(b))
+      roots.push_back(node);
   }
 
-  return nodes;
-}
+  llvm::DenseMap<DTAliases::Node *, DominatorNode *> nodeMap;
+  llvm::SmallVector<std::pair<DTAliases::Node *, DominatorNode *>, 64> stack;
 
-std::set<DominatorNode *>
-DominatorForest::filterNodes(std::set<DominatorNode *> &nodes,
-                             std::set<BasicBlock *> &bbSubset) {
-  std::set<DominatorNode *> nodesSubset;
-  for (auto *node : nodes) {
-    if (bbSubset.find(node->B) != bbSubset.end()) {
-      nodesSubset.insert(node);
-    }
-  }
-  return nodesSubset;
-}
+  for (auto *root : roots) {
+    if (!root || nodeMap.count(root))
+      continue;
+    stack.push_back({root, nullptr});
+    while (!stack.empty()) {
+      auto [llvmNode, parentSummary] = stack.pop_back_val();
+      auto *summary = new DominatorNode(*llvmNode);
+      nodeMap[llvmNode] = summary;
+      nodes.push_back(summary);
+      if (summary->B)
+        bbNodeMap[summary->B] = summary;
 
-void DominatorForest::cloneLLVMNodes(
-    std::set<DTAliases::Node *> &nodesToClone) {
+      if (parentSummary) {
+        summary->parent = parentSummary;
+        parentSummary->children.push_back(summary);
+      }
 
-  /*
-   * Clone nodes using DomNodeSummary constructors. Track cloned pairs in map
-   */
-  std::unordered_map<DTAliases::Node *, DominatorNode *> nodeMap;
-  for (auto *node : nodesToClone) {
-    auto *summary = new DominatorNode(*node);
-    nodeMap[node] = summary;
-    this->nodes.insert(summary);
-    this->bbNodeMap[summary->B] = summary;
-  }
-
-  // Preserve dominance between retained nodes by linking each clone to its
-  // nearest retained ancestor, even when intermediate nodes were omitted.
-  for (auto *node : nodesToClone) {
-    auto *summary = nodeMap[node];
-    auto *parent = node->getIDom();
-    while (parent && nodeMap.find(parent) == nodeMap.end())
-      parent = parent->getIDom();
-    if (parent) {
-      auto *parentSummary = nodeMap[parent];
-      summary->parent = parentSummary;
-      parentSummary->children.push_back(summary);
-    }
-  }
-
-  recomputeLevels();
-  return;
-}
-
-template <typename NodeType>
-void DominatorForest::cloneNodes(std::set<NodeType *> &nodesToClone) {
-
-  /*
-   * Clone nodes using DominatorNode constructors. Track cloned pairs in map
-   */
-  std::unordered_map<NodeType *, DominatorNode *> nodeMap;
-  for (auto *node : nodesToClone) {
-    auto *summary = new DominatorNode(*node);
-    nodeMap[node] = summary;
-    this->nodes.insert(summary);
-    this->bbNodeMap[summary->B] = summary;
-  }
-
-  // Preserve dominance between retained nodes by linking each clone to its
-  // nearest retained ancestor, even when intermediate nodes were omitted.
-  for (auto *node : nodesToClone) {
-    auto *summary = nodeMap[node];
-    auto *parent = node->getParent();
-    while (parent && nodeMap.find(parent) == nodeMap.end())
-      parent = parent->getParent();
-    if (parent) {
-      auto *parentSummary = nodeMap[parent];
-      summary->parent = parentSummary;
-      parentSummary->children.push_back(summary);
+      summary->children.reserve(llvmNode->getNumChildren());
+      // Push children in reverse order so summary->children preserves order.
+      for (auto *child : llvm::reverse(llvmNode->children())) {
+        if (child && !nodeMap.count(child))
+          stack.push_back({child, summary});
+      }
     }
   }
 
@@ -252,17 +217,34 @@ void DominatorForest::cloneNodes(std::set<NodeType *> &nodesToClone) {
 }
 
 void DominatorForest::recomputeLevels() {
-  for (auto *node : nodes) {
-    uint32_t level = 0;
-    for (auto *parent = node->parent; parent; parent = parent->parent)
-      ++level;
-    node->level = level;
+  uint32_t timer = 0;
+  llvm::SmallVector<std::pair<DominatorNode *, size_t>, 64> stack;
+  for (auto *root : nodes) {
+    if (root->parent != nullptr)
+      continue;
+    root->level = 0;
+    root->dfsIn = ++timer;
+    stack.push_back({root, 0});
+    while (!stack.empty()) {
+      auto &frame = stack.back();
+      DominatorNode *cur = frame.first;
+      if (frame.second < cur->children.size()) {
+        DominatorNode *child = cur->children[frame.second++];
+        child->level = cur->level + 1;
+        child->dfsIn = ++timer;
+        stack.push_back({child, 0});
+      } else {
+        cur->dfsOut = timer;
+        stack.pop_back();
+      }
+    }
   }
 }
 
 DominatorNode *DominatorForest::getNode(BasicBlock *B) const {
-  auto nodeIter = bbNodeMap.find(B);
-  return nodeIter == bbNodeMap.end() ? nullptr : nodeIter->second;
+  if (!B)
+    return nullptr;
+  return bbNodeMap.lookup(B);
 }
 
 bool DominatorForest::dominates(Instruction *I, Instruction *J) const {
@@ -276,21 +258,8 @@ bool DominatorForest::dominates(Instruction *I, Instruction *J) const {
    * Check if the instructions belong to the same basic block.
    */
   if (B1 == B2) {
-
-    // I and J are distinct here. Scan forward to determine textual order.
-    for (auto *cur = I; cur != nullptr; cur = cur->getNextNode()) {
-      if (cur == J) {
-        // J is found at or after I in the block.
-        // For a dominator tree:      I dominates J → true.
-        // For a post-dominator tree: I does NOT post-dominate J → false.
-        return !this->post;
-      }
-    }
-
-    // J was not found at or after I, so J precedes I in the block.
-    // For a dominator tree:      I does NOT dominate J → false.
-    // For a post-dominator tree: I post-dominates J → true.
-    return this->post;
+    bool iBeforeJ = I->comesBefore(J);
+    return this->post ? !iBeforeJ : iBeforeJ;
   }
 
   /*
@@ -298,9 +267,7 @@ bool DominatorForest::dominates(Instruction *I, Instruction *J) const {
    *
    * Check if B1 dominates B2.
    */
-  auto d = this->dominates(B1, B2);
-
-  return d;
+  return this->dominates(B1, B2);
 }
 
 bool DominatorForest::dominates(BasicBlock *B1, BasicBlock *B2) const {
@@ -333,12 +300,9 @@ bool DominatorForest::strictlyDominates(BasicBlock *B1, BasicBlock *B2) const {
 
 bool DominatorForest::dominates(DominatorNode *node1,
                                 DominatorNode *node2) const {
-  if (!node1 || !node2 || node1->level > node2->level)
+  if (!node1 || !node2)
     return false;
-
-  while (node2 && node2->level > node1->level)
-    node2 = node2->parent;
-  return node1 == node2;
+  return node1->dfsIn <= node2->dfsIn && node2->dfsOut <= node1->dfsOut;
 }
 
 std::set<DominatorNode *>
@@ -355,18 +319,18 @@ std::set<Instruction *>
 DominatorForest::getDominatorsOf(const std::set<Instruction *> &s,
                                  BasicBlock *dominatedBB) const {
   std::set<Instruction *> r{};
+  auto *dominatedNode = this->getNode(dominatedBB);
+  if (!dominatedNode)
+    return r;
 
   /*
    * Consider all elements of the set.
    */
   for (auto *value : s) {
-
-    /*
-     * Check if @value dominates @dominatedBB
-     */
-    auto *valueBB = value->getParent();
-    if (this->dominates(valueBB, dominatedBB)) {
-      r.insert(value);
+    if (auto *valueNode = this->getNode(value->getParent())) {
+      if (this->dominates(valueNode, dominatedNode)) {
+        r.insert(value);
+      }
     }
   }
 
@@ -408,35 +372,51 @@ void DominatorForest::addDescendants(DominatorNode *n,
 std::set<Instruction *>
 DominatorForest::getInstructionsThatDoNotDominateAnyOther(
     const std::set<Instruction *> &s) const {
+  if (s.size() <= 1)
+    return s;
+
+  // Keep only the extremal instruction per basic block:
+  // for DT (post == false), the last instruction in BB order;
+  // for PDT (post == true), the first instruction in BB order.
+  llvm::DenseMap<BasicBlock *, Instruction *> extremalByBB;
+  extremalByBB.reserve(s.size());
+  for (auto *inst : s) {
+    auto *bb = inst->getParent();
+    auto [it, inserted] = extremalByBB.try_emplace(bb, inst);
+    if (!inserted) {
+      bool replace = this->post ? inst->comesBefore(it->second)
+                                : it->second->comesBefore(inst);
+      if (replace)
+        it->second = inst;
+    }
+  }
+
   std::set<Instruction *> r{};
+  llvm::SmallVector<std::pair<DominatorNode *, Instruction *>, 32> presentNodes;
+  presentNodes.reserve(extremalByBB.size());
 
-  /*
-   * Consider all elements of the set.
-   */
-  for (auto *value : s) {
-
-    /*
-     * Check if @value dominates any other
-     */
-    auto isDominatingOthers = false;
-    for (auto *otherValue : s) {
-      if (value == otherValue) {
-        continue;
-      }
-      if (!this->dominates(value, otherValue)) {
-        continue;
-      }
-      isDominatingOthers = true;
-      break;
+  for (const auto &entry : extremalByBB) {
+    if (auto *node = this->getNode(entry.first)) {
+      presentNodes.push_back({node, entry.second});
+    } else {
+      // Blocks absent from the forest cannot dominate other blocks.
+      r.insert(entry.second);
     }
-    if (isDominatingOthers) {
-      continue;
-    }
+  }
 
-    /*
-     * Value does not dominate anyone
-     */
-    r.insert(value);
+  std::sort(presentNodes.begin(), presentNodes.end(),
+            [](const auto &lhs, const auto &rhs) {
+              return lhs.first->dfsIn < rhs.first->dfsIn;
+            });
+
+  // In a forest sorted by dfsIn, a node has a proper descendant in the set iff
+  // the immediately following node lies within its [dfsIn, dfsOut] interval.
+  for (size_t i = 0; i < presentNodes.size(); ++i) {
+    auto *node = presentNodes[i].first;
+    bool hasDescendant = (i + 1 < presentNodes.size()) &&
+                         presentNodes[i + 1].first->dfsIn <= node->dfsOut;
+    if (!hasDescendant)
+      r.insert(presentNodes[i].second);
   }
 
   return r;
@@ -465,22 +445,18 @@ BasicBlock *DominatorForest::findNearestCommonDominator(BasicBlock *B1,
 DominatorNode *
 DominatorForest::findNearestCommonDominator(DominatorNode *node1,
                                             DominatorNode *node2) const {
+  if (!node1 || !node2)
+    return nullptr;
 
-  /*
-   * Helpers to determine whether a node n dominates node2
-   */
-  auto dominatorsOf2 = this->dominates(node2);
-  auto dominates2 = [&](DominatorNode *node) -> bool {
-    return dominatorsOf2.find(node) != dominatorsOf2.end();
-  };
-
-  /*
-   * Traversal of parents of node1 to find common dominator
-   */
-  DominatorNode *node = node1;
-  while (node && !dominates2(node))
-    node = node->parent;
-  return node;
+  while (node1->level > node2->level)
+    node1 = node1->parent;
+  while (node2->level > node1->level)
+    node2 = node2->parent;
+  while (node1 != node2) {
+    node1 = node1->parent;
+    node2 = node2->parent;
+  }
+  return node1;
 }
 
 raw_ostream &DominatorForest::print(raw_ostream &stream,

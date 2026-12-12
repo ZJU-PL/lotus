@@ -46,6 +46,9 @@
 #include "Analysis/DebugInfo/MetadataManager/MetadataEntry.h"
 #include "Utils/LLVM/SystemHeaders.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/StringMap.h"
+
 namespace noelle {
 
 /**
@@ -260,10 +263,8 @@ public:
 private:
   Module &program; ///< Reference to the managed module
 
-  /// Map of loop metadata: loop -> (metadata name -> entry)
-  std::unordered_map<LoopStructure *,
-                     std::unordered_map<std::string, MetadataEntry *>>
-      metadata;
+  /// Map of loop metadata: loop -> (metadata name -> metadata value)
+  llvm::DenseMap<LoopStructure *, llvm::StringMap<std::string>> metadata;
 
   /**
    * @brief Internal method to add loop metadata entry
@@ -272,11 +273,11 @@ private:
    */
   void addMetadata(LoopStructure *loop, const std::string &metadataName);
 
-  std::map<Function *, std::set<std::string>>
+  llvm::DenseMap<Function *, std::set<std::string>>
       functionMetadata; ///< Function-level annotations
-  std::map<AllocaInst *, std::set<std::string>>
+  llvm::DenseMap<AllocaInst *, std::set<std::string>>
       varMetadata; ///< Variable annotations
-  std::map<GlobalVariable *, std::set<std::string>>
+  llvm::DenseMap<GlobalVariable *, std::set<std::string>>
       globalMetadata; ///< Global variable annotations
 };
 

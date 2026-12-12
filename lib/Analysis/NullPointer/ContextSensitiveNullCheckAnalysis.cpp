@@ -31,17 +31,7 @@ bool ContextSensitiveNullCheckAnalysis::mayNull(Value *Ptr, Instruction *Inst) {
     return true;
   }
 
-  auto Contexts = NFA->getReachableContexts(Inst);
-  if (Contexts.empty()) {
-    return true;
-  }
-
-  for (const auto &Ctx : Contexts) {
-    if (!NFA->notNull(Ptr, Inst, Ctx)) {
-      return true;
-    }
-  }
-  return false;
+  return NFA->mayNullAcrossAllContexts(Ptr, Inst);
 }
 
 bool ContextSensitiveNullCheckAnalysis::mayNull(Value *Ptr, Instruction *Inst,

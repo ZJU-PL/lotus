@@ -1,15 +1,17 @@
 #include "Analysis/Summary/ParameterSummary/ParameterEffectSummary.h"
 #include "Analysis/Summary/ParameterSummary/ResourceTable.h"
 
-#include "IR/ICFG/CallGraph.h"
-
-#include <queue>
+#include <cstdint>
 #include <vector>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Module.h>
 
 namespace lotus::analysis::parametersummary {
 namespace {
@@ -38,8 +40,8 @@ buildParamIndexMap(const llvm::Function &function) {
 llvm::SmallPtrSet<const llvm::Value *, 8>
 collectReturnedValues(const llvm::Function &function) {
   llvm::SmallPtrSet<const llvm::Value *, 8> returned_values;
-  for (const llvm::Instruction &instruction : llvm::instructions(function)) {
-    auto *ret = llvm::dyn_cast<llvm::ReturnInst>(&instruction);
+  for (const llvm::BasicBlock &bb : function) {
+    const auto *ret = llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator());
     if (!ret)
       continue;
     if (const llvm::Value *value = normalizeValue(ret->getReturnValue()))
@@ -68,61 +70,71 @@ ParameterEffectSummary buildDeclarationSummary(
 }
 
 bool hasTopologicalOrdering(llvm::Module &module) {
-  LTCallGraph call_graph(module);
-  llvm::DenseMap<const llvm::Function *, unsigned> indegree;
-  llvm::DenseMap<const llvm::Function *, std::vector<const llvm::Function *>>
-      outgoing;
-
+  // Only defined non-intrinsic functions can have outgoing direct-call edges
+  // and thus participate in a cycle.
+  llvm::DenseMap<const llvm::Function *, uint32_t> func_ids;
+  llvm::SmallVector<const llvm::Function *, 32> defined_funcs;
   for (const llvm::Function &function : module) {
-    if (function.isIntrinsic())
+    if (function.isIntrinsic() || function.isDeclaration())
       continue;
-    indegree[&function] = 0;
+    uint32_t id = static_cast<uint32_t>(defined_funcs.size());
+    func_ids[&function] = id;
+    defined_funcs.push_back(&function);
   }
 
-  for (const llvm::Function &function : module) {
-    if (function.isIntrinsic())
-      continue;
+  const size_t n = defined_funcs.size();
+  if (n == 0)
+    return true;
 
-    auto *node = call_graph[&function];
-    if (!node)
-      continue;
-
-    for (const auto &call_record : *node) {
-      const llvm::Function *callee = call_record.second->getFunction();
-      if (!callee || callee->isIntrinsic())
+  std::vector<llvm::SmallVector<uint32_t, 4>> adj(n);
+  llvm::SmallPtrSet<const llvm::Function *, 8> seen_callees;
+  for (size_t id = 0; id < n; ++id) {
+    seen_callees.clear();
+    const llvm::Function *function = defined_funcs[id];
+    for (const llvm::Instruction &instruction : llvm::instructions(*function)) {
+      const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (!call)
         continue;
-      if (!indegree.count(callee))
+      const llvm::Function *callee = call->getCalledFunction();
+      if (!callee || callee->isIntrinsic() || callee->isDeclaration())
         continue;
-      outgoing[&function].push_back(callee);
-      ++indegree[callee];
+      if (callee == function)
+        return false; // Immediate self-cycle.
+      if (!seen_callees.insert(callee).second)
+        continue;
+      auto it = func_ids.find(callee);
+      if (it != func_ids.end())
+        adj[id].push_back(it->second);
     }
   }
 
-  std::queue<const llvm::Function *> ready;
-  for (const auto &entry : indegree) {
-    if (entry.second == 0)
-      ready.push(entry.first);
-  }
-
-  size_t visited = 0;
-
-  while (!ready.empty()) {
-    const llvm::Function *function = ready.front();
-    ready.pop();
-    ++visited;
-
-    auto out_it = outgoing.find(function);
-    if (out_it == outgoing.end())
+  // Iterative 3-color DFS: 0 = unvisited, 1 = on stack, 2 = done.
+  std::vector<uint8_t> color(n, 0);
+  llvm::SmallVector<std::pair<uint32_t, size_t>, 32> stack;
+  for (uint32_t start = 0; start < n; ++start) {
+    if (color[start] != 0)
       continue;
-
-    for (const llvm::Function *callee : out_it->second) {
-      unsigned &count = indegree[callee];
-      if (--count == 0)
-        ready.push(callee);
+    color[start] = 1;
+    stack.push_back({start, 0});
+    while (!stack.empty()) {
+      auto &top = stack.back();
+      const auto &neighbors = adj[top.first];
+      if (top.second < neighbors.size()) {
+        uint32_t next = neighbors[top.second++];
+        if (color[next] == 1)
+          return false;
+        if (color[next] == 0) {
+          color[next] = 1;
+          stack.push_back({next, 0});
+        }
+      } else {
+        color[top.first] = 2;
+        stack.pop_back();
+      }
     }
   }
 
-  return visited == indegree.size();
+  return true;
 }
 
 ParameterEffectSummary computeDefinedFunctionSummary(
@@ -132,7 +144,9 @@ ParameterEffectSummary computeDefinedFunctionSummary(
   summary.func = &function;
 
   auto params = buildParamIndexMap(function);
-  auto returned_values = collectReturnedValues(function);
+  llvm::SmallPtrSet<const llvm::Value *, 8> returned_values;
+  if (compose_transitively)
+    returned_values = collectReturnedValues(function);
 
   for (const llvm::Instruction &instruction : llvm::instructions(function)) {
     if (const auto *load = llvm::dyn_cast<llvm::LoadInst>(&instruction)) {

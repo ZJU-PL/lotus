@@ -101,29 +101,65 @@ bool isKnownMemoryIntrinsic(const CallBase *CB) {
          ID <= Intrinsic::memset_element_unordered_atomic;
 }
 
-struct ReturnProvenanceKey {
-  Function *Callee = nullptr;
-  lotus::nullpointer::CallStringContext Ctx;
-
-  bool operator<(const ReturnProvenanceKey &Other) const {
-    if (Callee != Other.Callee) {
-      return Callee < Other.Callee;
-    }
-    return Ctx < Other.Ctx;
+const Function *ownerFunctionOf(const Value *V) {
+  if (const auto *Arg = dyn_cast<Argument>(V)) {
+    return Arg->getParent();
   }
-};
-
-struct CallerContinuation {
-  CallBase *Call = nullptr;
-  lotus::nullpointer::CallStringContext CallerCtx;
-
-  bool operator<(const CallerContinuation &Other) const {
-    if (Call != Other.Call) {
-      return Call < Other.Call;
-    }
-    return CallerCtx < Other.CallerCtx;
+  if (const auto *I = dyn_cast<Instruction>(V)) {
+    return I->getFunction();
   }
-};
+  return nullptr;
+}
+
+bool intersectBitVectorInPlace(BitVector &Dst, const BitVector &Src) {
+  const unsigned Before = Dst.count();
+  Dst &= Src;
+  return Dst.count() != Before;
+}
+
+void collectReturnSites(CallBase *CB, SmallVectorImpl<Instruction *> &Out) {
+  if (auto *Invoke = dyn_cast<InvokeInst>(CB)) {
+    if (auto *Normal = Invoke->getNormalDest()) {
+      Out.push_back(&Normal->front());
+    }
+    if (auto *Unwind = Invoke->getUnwindDest()) {
+      Out.push_back(&Unwind->front());
+    }
+    return;
+  }
+  if (auto *CBR = dyn_cast<CallBrInst>(CB)) {
+    if (auto *Def = CBR->getDefaultDest()) {
+      Out.push_back(&Def->front());
+    }
+    for (unsigned I = 0; I < CBR->getNumIndirectDests(); ++I) {
+      if (auto *Dest = CBR->getIndirectDest(I)) {
+        Out.push_back(&Dest->front());
+      }
+    }
+    return;
+  }
+  if (auto *Next = CB->getNextNode()) {
+    Out.push_back(Next);
+  }
+}
+
+void collectNormalSuccs(Instruction *Inst,
+                        SmallVectorImpl<Instruction *> &Out) {
+  if (!Inst) {
+    return;
+  }
+  if (Inst->isTerminator()) {
+    for (unsigned I = 0; I < Inst->getNumSuccessors(); ++I) {
+      if (auto *SuccBB = Inst->getSuccessor(I)) {
+        Out.push_back(&SuccBB->front());
+      }
+    }
+    return;
+  }
+  if (auto *Next = Inst->getNextNode()) {
+    Out.push_back(Next);
+  }
+}
 
 } // namespace
 
@@ -134,81 +170,61 @@ static RegisterPass<ContextSensitiveNullFlowAnalysis>
 ContextSensitiveNullFlowAnalysis::ContextSensitiveNullFlowAnalysis()
     : ModulePass(ID) {}
 
-ContextSensitiveNullFlowAnalysis::~ContextSensitiveNullFlowAnalysis() {
-  if (OwnsAliasAnalysisAdapter && AAA) {
-    delete AAA;
-  }
-}
+ContextSensitiveNullFlowAnalysis::~ContextSensitiveNullFlowAnalysis() = default;
 
 void ContextSensitiveNullFlowAnalysis::getAnalysisUsage(AnalysisUsage &AU) const {
   AU.setPreservesAll();
   AU.addRequired<DyckAliasAnalysis>();
 }
 
+Value *ContextSensitiveNullFlowAnalysis::canonicalizeValue(Value *V) const {
+  if (!V || !V->getType()->isPointerTy()) {
+    return nullptr;
+  }
+  V = V->stripPointerCastsAndAliases();
+  if (isa<ConstantPointerNull>(V)) {
+    return nullptr;
+  }
+  if (isa<GlobalValue>(V)) {
+    return V;
+  }
+  if (auto *Arg = dyn_cast<Argument>(V)) {
+    auto It = Equivalence.find(Arg->getParent());
+    return It == Equivalence.end() ? V : It->second->get(V);
+  }
+  if (auto *I = dyn_cast<Instruction>(V)) {
+    auto It = Equivalence.find(I->getFunction());
+    return It == Equivalence.end() ? V : It->second->get(V);
+  }
+  return V;
+}
+
 bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
   RecursiveTimer Timer("Running Context-Sensitive NFA");
 
   EntryFunctions.clear();
+  ContextPool.clear();
+  ContextToId.clear();
   InFacts.clear();
   ReachableContexts.clear();
   Equivalence.clear();
   FactIds.clear();
-  FactValues.clear();
+  FuncBitWidths.clear();
+  NumGlobalFacts = 0;
+  NumSharedFacts = 0;
   MaxContextDepth = configuredContextDepth();
 
-  if (OwnsAliasAnalysisAdapter && AAA) {
-    delete AAA;
-    AAA = nullptr;
-    OwnsAliasAnalysisAdapter = false;
-  }
-
   DAA = &getAnalysis<DyckAliasAnalysis>();
-  AAA = AliasAnalysisAdapter::createAdapter(&M, DAA);
-  OwnsAliasAnalysisAdapter = true;
 
   for (auto &F : M) {
     if (!F.empty()) {
-      Equivalence[&F] = std::make_unique<NullEquivalenceAnalysis>(&F);
+      Equivalence.try_emplace(&F, std::make_unique<NullEquivalenceAnalysis>(&F));
     }
   }
 
-  auto Canonicalize = [this](Value *V) -> Value * {
-    if (!V || !V->getType()->isPointerTy()) {
-      return nullptr;
-    }
-    V = V->stripPointerCastsAndAliases();
-    if (isa<ConstantPointerNull>(V)) {
-      return nullptr;
-    }
-    if (isa<GlobalValue>(V)) {
-      return V;
-    }
-    if (auto *Arg = dyn_cast<Argument>(V)) {
-      auto It = Equivalence.find(Arg->getParent());
-      return It == Equivalence.end() ? V : It->second->get(V);
-    }
-    if (auto *I = dyn_cast<Instruction>(V)) {
-      auto It = Equivalence.find(I->getFunction());
-      return It == Equivalence.end() ? V : It->second->get(V);
-    }
-    return V;
-  };
-
-  auto RegisterFactValue = [this, &Canonicalize](Value *V) {
-    auto *Canonical = Canonicalize(V);
-    if (!Canonical) {
-      return;
-    }
-    if (FactIds.count(Canonical)) {
-      return;
-    }
-    FactIds[Canonical] = FactValues.size();
-    FactValues.push_back(Canonical);
-  };
-
   auto *DCG = DAA->getDyckCallGraph();
-  std::set<Function *> FunctionsWithInternalCallers;
-  std::set<Function *> ExternalEntryFunctions;
+  DenseSet<const Function *> FunctionsWithInternalCallers;
+  DenseSet<const Function *> ExternalEntryFunctions;
   if (DCG) {
     if (auto *ExternalNode = DCG->getFunction(nullptr)) {
       for (auto It = ExternalNode->child_begin(), End = ExternalNode->child_end();
@@ -262,9 +278,89 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
     }
   }
 
+  // Partition fact IDs:
+  //   [0, NumGlobalFacts): GlobalValue pointers (propagate across calls)
+  //   [NumGlobalFacts, NumSharedFacts): other module-level non-function Values
+  //   [NumSharedFacts, FuncBitWidths[F]): function-local Arguments/Instructions
   for (auto &G : M.globals()) {
     if (G.getType()->isPointerTy()) {
-      RegisterFactValue(&G);
+      if (auto *Canonical = canonicalizeValue(&G)) {
+        if (FactIds.try_emplace(Canonical, NumGlobalFacts).second) {
+          ++NumGlobalFacts;
+        }
+      }
+    }
+  }
+
+  // Collect any additional GlobalValue or module-level Constant pointer operands
+  // and build per-function exit & call-callee tables in one linear module pass.
+  DenseMap<const Function *, SmallVector<ReturnInst *, 4>> FunctionExits;
+  DenseMap<CallBase *, SmallVector<Function *, 4>> CallCallees;
+  DenseMap<const Function *, SmallVector<CallBase *, 4>> FunctionCallers;
+  SmallVector<Value *, 32> SharedNonGlobals;
+
+  auto RegisterGlobalOrShared = [&](Value *V) {
+    auto *Canonical = canonicalizeValue(V);
+    if (!Canonical || ownerFunctionOf(Canonical) != nullptr) {
+      return;
+    }
+    if (isa<GlobalValue>(Canonical)) {
+      if (FactIds.try_emplace(Canonical, NumGlobalFacts).second) {
+        ++NumGlobalFacts;
+      }
+    } else {
+      SharedNonGlobals.push_back(Canonical);
+    }
+  };
+
+  for (auto &F : M) {
+    if (F.empty()) {
+      continue;
+    }
+    auto *CallerNode = DCG ? DCG->getFunction(&F) : nullptr;
+    for (auto &BB : F) {
+      if (auto *Ret = dyn_cast_or_null<ReturnInst>(BB.getTerminator())) {
+        FunctionExits[&F].push_back(Ret);
+      }
+      for (auto &I : BB) {
+        if (auto *CB = dyn_cast<CallBase>(&I)) {
+          auto &Callees = CallCallees[CB];
+          auto AddCallee = [&](Function *Callee) {
+            if (!Callee) {
+              return;
+            }
+            if (!llvm::is_contained(Callees, Callee)) {
+              Callees.push_back(Callee);
+              FunctionCallers[Callee].push_back(CB);
+            }
+          };
+          if (CallerNode) {
+            auto *Resolved = CallerNode->getCall(CB);
+            if (auto *CC = dyn_cast_or_null<CommonCall>(Resolved)) {
+              AddCallee(CC->getCalledFunction());
+            } else if (auto *PC = dyn_cast_or_null<PointerCall>(Resolved)) {
+              for (auto *Callee : *PC) {
+                AddCallee(Callee);
+              }
+            }
+          }
+          if (Callees.empty()) {
+            AddCallee(CB->getCalledFunction());
+          }
+        }
+        for (auto &Use : I.operands()) {
+          if (Use->getType()->isPointerTy()) {
+            RegisterGlobalOrShared(Use.get());
+          }
+        }
+      }
+    }
+  }
+
+  NumSharedFacts = NumGlobalFacts;
+  for (Value *Canonical : SharedNonGlobals) {
+    if (FactIds.try_emplace(Canonical, NumSharedFacts).second) {
+      ++NumSharedFacts;
     }
   }
 
@@ -272,66 +368,70 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
     if (F.empty()) {
       continue;
     }
+    unsigned NextLocalId = NumSharedFacts;
+    auto RegisterLocal = [&](Value *V) {
+      auto *Canonical = canonicalizeValue(V);
+      if (!Canonical || ownerFunctionOf(Canonical) != &F) {
+        return;
+      }
+      if (FactIds.try_emplace(Canonical, NextLocalId).second) {
+        ++NextLocalId;
+      }
+    };
     for (auto &Arg : F.args()) {
       if (Arg.getType()->isPointerTy()) {
-        RegisterFactValue(&Arg);
+        RegisterLocal(&Arg);
       }
     }
     for (auto &BB : F) {
       for (auto &I : BB) {
         if (I.getType()->isPointerTy()) {
-          RegisterFactValue(&I);
+          RegisterLocal(&I);
         }
         for (auto &Use : I.operands()) {
           if (Use->getType()->isPointerTy()) {
-            RegisterFactValue(Use.get());
+            RegisterLocal(Use.get());
           }
         }
       }
     }
+    FuncBitWidths[&F] = NextLocalId;
   }
 
-  dataflow::controlflow::LLVMInterCFG ICFG(
-      &M, [this](Instruction *Inst) -> std::vector<Function *> {
-        std::vector<Function *> Callees;
-        auto *Call = dyn_cast<CallBase>(Inst);
-        if (!Call) {
-          return Callees;
-        }
+  auto InternContext = [&](const Context &Ctx) -> uint32_t {
+    auto [It, Inserted] =
+        ContextToId.try_emplace(Ctx, static_cast<uint32_t>(ContextPool.size()));
+    if (Inserted) {
+      ContextPool.push_back(Ctx);
+    }
+    return It->second;
+  };
+  const uint32_t EmptyCtxId = InternContext(Context());
+  DenseMap<std::pair<uint32_t, CallBase *>, uint32_t> AppendContextCache;
 
-        auto AddCallee = [&Callees](Function *F) {
-          if (!F) {
-            return;
-          }
-          if (std::find(Callees.begin(), Callees.end(), F) == Callees.end()) {
-            Callees.push_back(F);
-          }
-        };
+  auto AppendContextId = [&](uint32_t BaseCtxId, CallBase *CB) -> uint32_t {
+    if (MaxContextDepth == 0) {
+      return EmptyCtxId;
+    }
+    auto Key = std::make_pair(BaseCtxId, CB);
+    auto It = AppendContextCache.find(Key);
+    if (It != AppendContextCache.end()) {
+      return It->second;
+    }
+    Context NextCtx = ContextPool[BaseCtxId];
+    NextCtx.append(CB, MaxContextDepth);
+    uint32_t NextId = InternContext(NextCtx);
+    AppendContextCache[Key] = NextId;
+    return NextId;
+  };
 
-        if (DAA) {
-          auto *Graph = DAA->getDyckCallGraph();
-          auto *CallerNode = Graph ? Graph->getFunction(Call->getFunction()) : nullptr;
-          auto *Resolved = CallerNode ? CallerNode->getCall(Call) : nullptr;
-          if (auto *CC = dyn_cast_or_null<CommonCall>(Resolved)) {
-            AddCallee(CC->getCalledFunction());
-          } else if (auto *PC = dyn_cast_or_null<PointerCall>(Resolved)) {
-            for (auto *Callee : *PC) {
-              AddCallee(Callee);
-            }
-          }
-        }
-
-        if (Callees.empty()) {
-          AddCallee(Call->getCalledFunction());
-        }
-        return Callees;
-      });
-
-  auto EmptyFacts = [this]() { return BitVector(FactValues.size()); };
-
-  auto SetFact = [this, &Canonicalize](BitVector &Facts, Value *V) {
-    auto *Canonical = Canonicalize(V);
+  auto SetFact = [this](BitVector &Facts, const Function *CurF, Value *V) {
+    auto *Canonical = canonicalizeValue(V);
     if (!Canonical) {
+      return;
+    }
+    const Function *Owner = ownerFunctionOf(Canonical);
+    if (Owner && Owner != CurF) {
       return;
     }
     auto It = FactIds.find(Canonical);
@@ -340,12 +440,17 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
     }
   };
 
-  auto TestFact = [this, &Canonicalize](const BitVector &Facts, Value *V) {
+  auto TestFact = [this](const BitVector &Facts, const Function *CurF,
+                         Value *V) {
     if (isGuaranteedNonNullValue(V)) {
       return true;
     }
-    auto *Canonical = Canonicalize(V);
+    auto *Canonical = canonicalizeValue(V);
     if (!Canonical) {
+      return false;
+    }
+    const Function *Owner = ownerFunctionOf(Canonical);
+    if (Owner && Owner != CurF) {
       return false;
     }
     auto It = FactIds.find(Canonical);
@@ -353,45 +458,44 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
            Facts.test(It->second);
   };
 
-  auto FilterGlobals = [this](const BitVector &Facts) {
-    BitVector Filtered(FactValues.size());
-    for (unsigned I = 0; I < Facts.size(); ++I) {
-      if (!Facts.test(I)) {
-        continue;
-      }
-      if (isa<GlobalValue>(FactValues[I])) {
-        Filtered.set(I);
-      }
+  auto FilterGlobals = [this](const BitVector &Facts, unsigned TargetWidth) {
+    BitVector Filtered(TargetWidth, false);
+    if (NumGlobalFacts == 0) {
+      return Filtered;
+    }
+    for (int B = Facts.find_first();
+         B >= 0 && static_cast<unsigned>(B) < NumGlobalFacts;
+         B = Facts.find_next(B)) {
+      Filtered.set(static_cast<unsigned>(B));
     }
     return Filtered;
   };
 
-  auto ApplyLocalTransfer =
-      [&, this](Instruction *Inst, const Context &Ctx,
-                const BitVector &In) -> BitVector {
-    (void)Ctx;
-    BitVector Out = In;
+  auto ApplyLocalTransfer = [&](Instruction *Inst, const BitVector &In,
+                                BitVector &Out) {
+    Out = In;
     if (!Inst) {
-      return Out;
+      return;
     }
+    const Function *CurF = Inst->getFunction();
 
     switch (Inst->getOpcode()) {
     case Instruction::Load:
-      SetFact(Out, cast<LoadInst>(Inst)->getPointerOperand());
+      SetFact(Out, CurF, cast<LoadInst>(Inst)->getPointerOperand());
       break;
     case Instruction::Store:
-      SetFact(Out, cast<StoreInst>(Inst)->getPointerOperand());
+      SetFact(Out, CurF, cast<StoreInst>(Inst)->getPointerOperand());
       break;
     case Instruction::GetElementPtr:
-      SetFact(Out, cast<GetElementPtrInst>(Inst)->getPointerOperand());
+      SetFact(Out, CurF, cast<GetElementPtrInst>(Inst)->getPointerOperand());
       break;
     case Instruction::Alloca:
-      SetFact(Out, Inst);
+      SetFact(Out, CurF, Inst);
       break;
     case Instruction::AddrSpaceCast:
     case Instruction::BitCast:
-      if (TestFact(In, Inst->getOperand(0))) {
-        SetFact(Out, Inst);
+      if (TestFact(In, CurF, Inst->getOperand(0))) {
+        SetFact(Out, CurF, Inst);
       }
       break;
     case Instruction::PHI:
@@ -402,13 +506,13 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
           if (!Op->getType()->isPointerTy()) {
             continue;
           }
-          if (!TestFact(In, Op)) {
+          if (!TestFact(In, CurF, Op)) {
             AllNonNull = false;
             break;
           }
         }
         if (AllNonNull) {
-          SetFact(Out, Inst);
+          SetFact(Out, CurF, Inst);
         }
       }
       break;
@@ -417,44 +521,41 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
     case Instruction::CallBr: {
       auto *CB = cast<CallBase>(Inst);
       if (CB->getType()->isPointerTy() && CB->hasRetAttr(Attribute::NonNull)) {
-        SetFact(Out, CB);
+        SetFact(Out, CurF, CB);
       }
       if (isKnownMemoryIntrinsic(CB)) {
         for (Value *Arg : CB->args()) {
           if (Arg->getType()->isPointerTy()) {
-            SetFact(Out, Arg);
+            SetFact(Out, CurF, Arg);
           }
         }
       }
       if (!CB->getCalledFunction() &&
           CB->getCalledOperand()->getType()->isPointerTy()) {
-        SetFact(Out, CB->getCalledOperand());
+        SetFact(Out, CurF, CB->getCalledOperand());
       }
       break;
     }
     default:
       break;
     }
-    return Out;
   };
 
-  auto ApplyNormalEdgeTransfer = [&, this](Instruction *Inst, Instruction *Succ,
-                                           BitVector Facts) {
+  auto GetBranchNonNullCandidate = [&](Instruction *Inst,
+                                       Instruction *Succ) -> Value * {
     auto *Br = dyn_cast<BranchInst>(Inst);
     if (!Br || !Br->isConditional()) {
-      return Facts;
+      return nullptr;
     }
-
     auto *Cmp = dyn_cast<ICmpInst>(Br->getCondition());
     if (!Cmp || !Cmp->isEquality()) {
-      return Facts;
+      return nullptr;
     }
     auto *Op0 = Cmp->getOperand(0);
     auto *Op1 = Cmp->getOperand(1);
     if (!Op0->getType()->isPointerTy() || !Op1->getType()->isPointerTy()) {
-      return Facts;
+      return nullptr;
     }
-
     auto *NullOp = dyn_cast<ConstantPointerNull>(Op0);
     Value *Candidate = Op1;
     if (!NullOp) {
@@ -462,7 +563,7 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
       Candidate = Op0;
     }
     if (!NullOp) {
-      return Facts;
+      return nullptr;
     }
 
     int SuccIndex = -1;
@@ -473,95 +574,82 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
       }
     }
     if (SuccIndex < 0) {
-      return Facts;
+      return nullptr;
     }
 
     bool NonNullBranch =
         (Cmp->getPredicate() == ICmpInst::ICMP_EQ && SuccIndex == 1) ||
         (Cmp->getPredicate() == ICmpInst::ICMP_NE && SuccIndex == 0);
-    if (NonNullBranch) {
-      SetFact(Facts, Candidate);
-    }
-    return Facts;
+    return NonNullBranch ? Candidate : nullptr;
   };
 
-  std::deque<ContextKey> Queue;
-  std::set<ContextKey> InQueue;
-  std::map<ReturnProvenanceKey, std::set<CallerContinuation>> ReturnProvenance;
+  std::deque<InstCtxKey> Queue;
+  DenseSet<InstCtxKey> InQueue;
+  using FuncCtxKey = std::pair<const Function *, uint32_t>;
+  using CallerContKey = std::pair<CallBase *, uint32_t>;
+  DenseMap<FuncCtxKey, SmallVector<CallerContKey, 4>> ReturnProvenance;
+  DenseSet<std::pair<FuncCtxKey, CallerContKey>> ReturnProvenanceSeen;
 
-  auto MergeState = [&](const ContextKey &Key, const BitVector &Incoming) {
-    auto It = InFacts.find(Key);
-    bool Changed = false;
-    if (It == InFacts.end()) {
-      InFacts.emplace(Key, Incoming);
-      Changed = true;
+  auto MergeState = [&](const InstCtxKey &Key, const BitVector &Incoming) {
+    auto [It, Inserted] = InFacts.try_emplace(Key, Incoming);
+    bool Changed = Inserted;
+    if (Inserted) {
+      ReachableContexts[Key.first].push_back(Key.second);
     } else {
-      BitVector Merged = It->second;
-      Merged &= Incoming;
-      if (Merged != It->second) {
-        It->second = Merged;
-        Changed = true;
-      }
+      Changed = intersectBitVectorInPlace(It->second, Incoming);
     }
 
-    ReachableContexts[Key.Inst].insert(Key.Ctx);
-    if (Changed && !InQueue.count(Key)) {
+    if (Changed && InQueue.insert(Key).second) {
       Queue.push_back(Key);
-      InQueue.insert(Key);
     }
   };
 
-  auto RecordReturnProvenance = [&](Function *Callee, const Context &CalleeCtx,
-                                    CallBase *Call,
-                                    const Context &CallerCtx) -> bool {
+  auto RecordReturnProvenance = [&](Function *Callee, uint32_t CalleeCtxId,
+                                    CallBase *Call, uint32_t CallerCtxId) {
     if (!Callee || !Call) {
-      return false;
+      return;
     }
-
-    auto &Continuations = ReturnProvenance[{Callee, CalleeCtx}];
-    bool Inserted =
-        Continuations.insert(CallerContinuation{Call, CallerCtx}).second;
-    if (!Inserted) {
-      return false;
+    FuncCtxKey ProvKey{Callee, CalleeCtxId};
+    CallerContKey Cont{Call, CallerCtxId};
+    if (!ReturnProvenanceSeen.insert(std::make_pair(ProvKey, Cont)).second) {
+      return;
     }
+    ReturnProvenance[ProvKey].push_back(Cont);
 
-    for (auto *Exit : ICFG.getExitPointsOf(Callee)) {
-      if (!Exit) {
-        continue;
-      }
-
-      auto ReachableIt = ReachableContexts.find(Exit);
-      if (ReachableIt == ReachableContexts.end() ||
-          !ReachableIt->second.count(CalleeCtx)) {
-        continue;
-      }
-
-      ContextKey ExitKey{Exit, CalleeCtx};
-      if (!InQueue.count(ExitKey)) {
+    auto ExitsIt = FunctionExits.find(Callee);
+    if (ExitsIt == FunctionExits.end()) {
+      return;
+    }
+    for (ReturnInst *Exit : ExitsIt->second) {
+      InstCtxKey ExitKey{Exit, CalleeCtxId};
+      if (InFacts.count(ExitKey) && InQueue.insert(ExitKey).second) {
         Queue.push_back(ExitKey);
-        InQueue.insert(ExitKey);
       }
     }
-
-    return true;
   };
 
-  for (auto *Entry : EntryFunctions) {
-    auto Starts = ICFG.getStartPointsOf(Entry);
-    if (Starts.empty()) {
+  for (const auto *EntryConst : EntryFunctions) {
+    auto *Entry = const_cast<Function *>(EntryConst);
+    if (Entry->empty()) {
       continue;
     }
-    BitVector Seed = EmptyFacts();
+    Instruction *StartInst = &Entry->getEntryBlock().front();
+    BitVector Seed(FuncBitWidths.lookup(Entry), false);
     for (auto &Arg : Entry->args()) {
       if (Arg.getType()->isPointerTy() && Arg.hasNonNullAttr()) {
-        SetFact(Seed, &Arg);
+        SetFact(Seed, Entry, &Arg);
       }
     }
-    MergeState({Starts.front(), Context()}, Seed);
+    MergeState({StartInst, EmptyCtxId}, Seed);
   }
 
+  BitVector LocalOut;
+  BitVector ReturnFacts;
+  BitVector EdgeFacts;
+  SmallVector<Instruction *, 4> Succs;
+
   while (!Queue.empty()) {
-    ContextKey Key = Queue.front();
+    InstCtxKey Key = Queue.front();
     Queue.pop_front();
     InQueue.erase(Key);
 
@@ -570,96 +658,113 @@ bool ContextSensitiveNullFlowAnalysis::runOnModule(Module &M) {
       continue;
     }
 
+    Instruction *Inst = Key.first;
+    const uint32_t CtxId = Key.second;
+    const Function *CurF = Inst->getFunction();
     const BitVector In = FactsIt->second;
-    BitVector LocalOut = ApplyLocalTransfer(Key.Inst, Key.Ctx, In);
+    ApplyLocalTransfer(Inst, In, LocalOut);
+
     auto PropagateReturnToCall = [&](ReturnInst *Ret, CallBase *Call,
-                                     const Context &CallerCtx) {
+                                     uint32_t CallerCtxId) {
       if (!Call) {
         return;
       }
 
-      auto CallIt = InFacts.find({Call, CallerCtx});
+      auto CallIt = InFacts.find({Call, CallerCtxId});
       if (CallIt == InFacts.end()) {
         return;
       }
 
-      BitVector ReturnFacts =
-          ApplyLocalTransfer(Call, CallerCtx, CallIt->second);
+      ApplyLocalTransfer(Call, CallIt->second, ReturnFacts);
       if (auto *RetVal = Ret->getReturnValue()) {
-        if (Call->getType()->isPointerTy() && TestFact(In, RetVal)) {
-          SetFact(ReturnFacts, Call);
+        if (Call->getType()->isPointerTy() && TestFact(In, CurF, RetVal)) {
+          SetFact(ReturnFacts, Call->getFunction(), Call);
         }
       }
 
-      for (auto *RetSite : ICFG.getReturnSitesOfCallAt(Call)) {
-        MergeState({RetSite, CallerCtx}, ReturnFacts);
+      Succs.clear();
+      collectReturnSites(Call, Succs);
+      for (Instruction *RetSite : Succs) {
+        MergeState({RetSite, CallerCtxId}, ReturnFacts);
       }
     };
 
-    if (auto *CB = dyn_cast<CallBase>(Key.Inst)) {
-      auto Callees = ICFG.getCalleesOfCallAt(CB);
+    if (auto *CB = dyn_cast<CallBase>(Inst)) {
+      auto CalleesIt = CallCallees.find(CB);
+      const bool HasAnyCallee =
+          CalleesIt != CallCallees.end() && !CalleesIt->second.empty();
       bool HasDefinedCallee = false;
-      bool HasExternalPath = Callees.empty();
+      bool HasExternalPath = !HasAnyCallee;
 
-      for (auto *Callee : Callees) {
-        if (!Callee || Callee->isDeclaration() || Callee->empty()) {
-          HasExternalPath = true;
-          continue;
-        }
-
-        HasDefinedCallee = true;
-        Context CalleeCtx = Key.Ctx;
-        CalleeCtx.append(CB, MaxContextDepth);
-        RecordReturnProvenance(Callee, CalleeCtx, CB, Key.Ctx);
-        BitVector CalleeFacts = FilterGlobals(LocalOut);
-        for (unsigned I = 0; I < CB->arg_size() && I < Callee->arg_size(); ++I) {
-          auto *Actual = CB->getArgOperand(I);
-          auto *Formal = Callee->getArg(I);
-          if (!Formal->getType()->isPointerTy()) {
+      if (HasAnyCallee) {
+        for (Function *Callee : CalleesIt->second) {
+          if (!Callee || Callee->isDeclaration() || Callee->empty()) {
+            HasExternalPath = true;
             continue;
           }
-          if (Formal->hasNonNullAttr() || TestFact(LocalOut, Actual)) {
-            SetFact(CalleeFacts, Formal);
-          }
-        }
 
-        for (auto *Start : ICFG.getStartPointsOf(Callee)) {
-          MergeState({Start, CalleeCtx}, CalleeFacts);
+          HasDefinedCallee = true;
+          const uint32_t CalleeCtxId = AppendContextId(CtxId, CB);
+          RecordReturnProvenance(Callee, CalleeCtxId, CB, CtxId);
+          BitVector CalleeFacts =
+              FilterGlobals(LocalOut, FuncBitWidths.lookup(Callee));
+          const unsigned ArgCount = std::min<unsigned>(
+              CB->arg_size(), static_cast<unsigned>(Callee->arg_size()));
+          for (unsigned I = 0; I < ArgCount; ++I) {
+            auto *Actual = CB->getArgOperand(I);
+            auto *Formal = Callee->getArg(I);
+            if (!Formal->getType()->isPointerTy()) {
+              continue;
+            }
+            if (Formal->hasNonNullAttr() || TestFact(LocalOut, CurF, Actual)) {
+              SetFact(CalleeFacts, Callee, Formal);
+            }
+          }
+
+          MergeState({&Callee->getEntryBlock().front(), CalleeCtxId},
+                     CalleeFacts);
         }
       }
 
       if (!HasDefinedCallee || HasExternalPath) {
-        for (auto *RetSite : ICFG.getReturnSitesOfCallAt(CB)) {
-          MergeState({RetSite, Key.Ctx}, LocalOut);
+        Succs.clear();
+        collectReturnSites(CB, Succs);
+        for (Instruction *RetSite : Succs) {
+          MergeState({RetSite, CtxId}, LocalOut);
         }
       }
       continue;
     }
 
-    if (auto *Ret = dyn_cast<ReturnInst>(Key.Inst)) {
-      auto ProvIt = ReturnProvenance.find({Ret->getFunction(), Key.Ctx});
+    if (auto *Ret = dyn_cast<ReturnInst>(Inst)) {
+      auto ProvIt = ReturnProvenance.find({CurF, CtxId});
       if (ProvIt != ReturnProvenance.end()) {
+        // Copy small list in case MergeState does not invalidate, or iterate by
+        // index (ReturnProvenance is not mutated inside PropagateReturnToCall).
         for (const auto &Continuation : ProvIt->second) {
-          PropagateReturnToCall(Ret, Continuation.Call,
-                                Continuation.CallerCtx);
+          PropagateReturnToCall(Ret, Continuation.first, Continuation.second);
         }
-      } else if (Key.Ctx.empty()) {
-        // Empty-context returns without recorded caller provenance correspond
-        // to top-level or externally initiated execution.
-        for (auto *CallerInst : ICFG.getCallersOf(Ret->getFunction())) {
-          auto *Caller = dyn_cast<CallBase>(CallerInst);
-          if (Caller == nullptr) {
-            continue;
+      } else if (CtxId == EmptyCtxId) {
+        auto CallersIt = FunctionCallers.find(CurF);
+        if (CallersIt != FunctionCallers.end()) {
+          for (CallBase *Caller : CallersIt->second) {
+            PropagateReturnToCall(Ret, Caller, EmptyCtxId);
           }
-          PropagateReturnToCall(Ret, Caller, Context());
         }
       }
       continue;
     }
 
-    for (auto *Succ : ICFG.getSuccsOf(Key.Inst,
-                                      dataflow::controlflow::FlowDirection::Forward)) {
-      MergeState({Succ, Key.Ctx}, ApplyNormalEdgeTransfer(Key.Inst, Succ, LocalOut));
+    Succs.clear();
+    collectNormalSuccs(Inst, Succs);
+    for (Instruction *Succ : Succs) {
+      if (Value *Candidate = GetBranchNonNullCandidate(Inst, Succ)) {
+        EdgeFacts = LocalOut;
+        SetFact(EdgeFacts, CurF, Candidate);
+        MergeState({Succ, CtxId}, EdgeFacts);
+      } else {
+        MergeState({Succ, CtxId}, LocalOut);
+      }
     }
   }
 
@@ -675,40 +780,66 @@ bool ContextSensitiveNullFlowAnalysis::notNull(Value *Ptr, Instruction *Inst,
     return true;
   }
 
-  auto Canonicalize = [this](Value *V) -> Value * {
-    if (!V || !V->getType()->isPointerTy()) {
-      return nullptr;
-    }
-    V = V->stripPointerCastsAndAliases();
-    if (isa<ConstantPointerNull>(V)) {
-      return nullptr;
-    }
-    if (isa<GlobalValue>(V)) {
-      return V;
-    }
-    if (auto *Arg = dyn_cast<Argument>(V)) {
-      auto It = Equivalence.find(Arg->getParent());
-      return It == Equivalence.end() ? V : It->second->get(V);
-    }
-    if (auto *I = dyn_cast<Instruction>(V)) {
-      auto It = Equivalence.find(I->getFunction());
-      return It == Equivalence.end() ? V : It->second->get(V);
-    }
-    return V;
-  };
+  auto CtxIt = ContextToId.find(Ctx);
+  if (CtxIt == ContextToId.end()) {
+    return false;
+  }
 
-  auto It = InFacts.find({Inst, Ctx});
+  auto It = InFacts.find({Inst, CtxIt->second});
   if (It == InFacts.end()) {
     return false;
   }
 
-  auto *Canonical = Canonicalize(Ptr);
+  auto *Canonical = canonicalizeValue(Ptr);
   if (!Canonical) {
+    return false;
+  }
+  const Function *Owner = ownerFunctionOf(Canonical);
+  if (Owner && Owner != Inst->getFunction()) {
     return false;
   }
   auto IdIt = FactIds.find(Canonical);
   return IdIt != FactIds.end() && IdIt->second < It->second.size() &&
          It->second.test(IdIt->second);
+}
+
+bool ContextSensitiveNullFlowAnalysis::mayNullAcrossAllContexts(
+    Value *Ptr, Instruction *Inst) const {
+  if (!Ptr || !Inst || !Ptr->getType()->isPointerTy()) {
+    return true;
+  }
+
+  auto ReachIt = ReachableContexts.find(Inst);
+  if (ReachIt == ReachableContexts.end() || ReachIt->second.empty()) {
+    return true;
+  }
+
+  if (isGuaranteedNonNullValue(Ptr)) {
+    return false;
+  }
+
+  auto *Canonical = canonicalizeValue(Ptr);
+  if (!Canonical) {
+    return true;
+  }
+  const Function *Owner = ownerFunctionOf(Canonical);
+  if (Owner && Owner != Inst->getFunction()) {
+    return true;
+  }
+  auto IdIt = FactIds.find(Canonical);
+  if (IdIt == FactIds.end()) {
+    return true;
+  }
+  const unsigned FactId = IdIt->second;
+
+  for (uint32_t CtxId : ReachIt->second) {
+    auto FactIt = InFacts.find({Inst, CtxId});
+    if (FactIt == InFacts.end() || FactId >= FactIt->second.size() ||
+        !FactIt->second.test(FactId)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::vector<ContextSensitiveNullFlowAnalysis::Context>
@@ -718,7 +849,11 @@ ContextSensitiveNullFlowAnalysis::getReachableContexts(Instruction *Inst) const 
   if (It == ReachableContexts.end()) {
     return Result;
   }
-  Result.insert(Result.end(), It->second.begin(), It->second.end());
+  Result.reserve(It->second.size());
+  for (uint32_t CtxId : It->second) {
+    Result.push_back(ContextPool[CtxId]);
+  }
+  std::sort(Result.begin(), Result.end());
   return Result;
 }
 
@@ -728,5 +863,5 @@ ContextSensitiveNullFlowAnalysis::getContextString(const Context &Ctx) const {
 }
 
 bool ContextSensitiveNullFlowAnalysis::isEntryFunction(const Function *F) const {
-  return F && EntryFunctions.count(const_cast<Function *>(F));
+  return F && EntryFunctions.count(F);
 }

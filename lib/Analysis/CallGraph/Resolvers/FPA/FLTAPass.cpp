@@ -23,7 +23,9 @@ bool FLTAPass::doInitialization(Module *M) {
     // Collect address-taken functions.
     // NOTE: declaration functions can also have address taken
     if (F.hasAddressTaken() && !isVirtualFunction(&F)) {
-      Ctx->AddressTakenFuncs.insert(&F);
+      if (Ctx->AddressTakenFuncs.insert(&F).second) {
+        AddrTakenIndexBuilt = false;
+      }
       size_t FuncHash = Ctx->util.funcHash(&F, false);
       // 添加FLTA的结果
       // function的hash，用来进行FLTA，后面可能会修改
@@ -86,43 +88,49 @@ void FLTAPass::findCalleesWithType(CallInst *CI, FuncSet &S) {
     return;
   // Performance improvement: cache results for types
   size_t CIH = Ctx->util.callHash(CI);
-  if (MatchedFuncsMap.find(CIH) != MatchedFuncsMap.end()) {
-    if (!MatchedFuncsMap[CIH].empty())
-      S.insert(MatchedFuncsMap[CIH].begin(), MatchedFuncsMap[CIH].end());
+  auto CacheIt = MatchedFuncsMap.find(CIH);
+  if (CacheIt != MatchedFuncsMap.end()) {
+    if (!CacheIt->second.empty())
+      S.insert(CacheIt->second.begin(), CacheIt->second.end());
     return;
   }
 
-  CallBase *CB = dyn_cast<CallBase>(CI);
-  for (Function *F : Ctx->AddressTakenFuncs) {
-    // VarArg （可变参数）
-    if (F->getFunctionType()->isVarArg()) {
-      // Compare only known args in VarArg.
+  if (!AddrTakenIndexBuilt) {
+    NonVarArgAddrTakenByArity.clear();
+    VarArgAddrTakenFuncs.clear();
+    for (Function *F : Ctx->AddressTakenFuncs) {
+      if (F->isIntrinsic())
+        continue;
+      if (F->getFunctionType()->isVarArg()) {
+        VarArgAddrTakenFuncs.push_back(F);
+      } else {
+        NonVarArgAddrTakenByArity[F->arg_size()].push_back(F);
+      }
     }
-    // otherwise, the numbers of args should be equal.
-    else if (F->arg_size() != CB->arg_size())
-      continue;
+    AddrTakenIndexBuilt = true;
+  }
 
-    if (F->isIntrinsic())
-      continue;
-
+  CallBase *CB = dyn_cast<CallBase>(CI);
+  Module *CallerM = CI->getFunction()->getParent();
+  auto CheckCandidate = [&](Function *F) {
     // Types completely match
-    if (Ctx->util.callHash(CI) == Ctx->util.funcHash(F)) {
+    if (CIH == Ctx->util.funcHash(F)) {
       S.insert(F);
-      continue;
+      return;
     }
 
     Module *CalleeM = F->getParent();
-    Module *CallerM = CI->getFunction()->getParent();
 
     // Type matching on args.
     bool Matched = true;
     User::op_iterator AI = CB->arg_begin();
     for (Function::arg_iterator FI = F->arg_begin(), FE = F->arg_end();
          FI != FE; ++FI, ++AI) {
-      // Check type mis-matches.
-      // Get defined type on callee side.
+      if (AI == CB->arg_end()) {
+        Matched = false;
+        break;
+      }
       Type *DefinedTy = FI->getType();
-      // Get actual type on caller side.
       Type *ActualTy = (*AI)->getType();
 
       if (!fuzzyTypeMatch(DefinedTy, ActualTy, CalleeM, CallerM)) {
@@ -131,8 +139,6 @@ void FLTAPass::findCalleesWithType(CallInst *CI, FuncSet &S) {
       }
     }
 
-    // If args are matched, further check return types
-    // ToDo: Check whether return type check is needed
     if (Matched) {
       Type *RTy1 = F->getReturnType();
       Type *RTy2 = CI->getType();
@@ -142,7 +148,18 @@ void FLTAPass::findCalleesWithType(CallInst *CI, FuncSet &S) {
 
     if (Matched)
       S.insert(F);
+  };
+
+  auto ArityIt = NonVarArgAddrTakenByArity.find(CB->arg_size());
+  if (ArityIt != NonVarArgAddrTakenByArity.end()) {
+    for (Function *F : ArityIt->second) {
+      CheckCandidate(F);
+    }
   }
+  for (Function *F : VarArgAddrTakenFuncs) {
+    CheckCandidate(F);
+  }
+
   MatchedFuncsMap[CIH] = S;
 }
 

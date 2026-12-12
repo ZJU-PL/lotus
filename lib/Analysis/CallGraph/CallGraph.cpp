@@ -67,12 +67,9 @@ void CallGraph::addCallEdge(const llvm::Instruction *CS,
   }
 
   auto &Callees = CalleesOf[CS];
-  for (const auto *Existing : Callees) {
-    if (Existing == Callee) {
-      return;
-    }
+  if (!Callees.insert(Callee)) {
+    return;
   }
-  Callees.push_back(Callee);
   CallersOf[Callee].push_back(CS);
 }
 
@@ -80,7 +77,7 @@ llvm::ArrayRef<const llvm::Function *>
 CallGraph::getCalleesOfCallAt(const llvm::Instruction *CS) const {
   auto It = CalleesOf.find(CS);
   if (It != CalleesOf.end()) {
-    return It->second;
+    return It->second.getArrayRef();
   }
   return {};
 }

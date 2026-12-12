@@ -2,6 +2,8 @@
 
 #include "Analysis/CallGraph/Resolvers/CHAResolver.h"
 
+#include "llvm/ADT/DenseSet.h"
+
 #include <vector>
 
 namespace llvm {
@@ -31,6 +33,7 @@ private:
   void resolveAllocatedCompositeTypes();
 
   std::vector<const llvm::DICompositeType *> AllocatedCompositeTypes;
+  llvm::DenseSet<const llvm::DIType *> AllocatedTypeSet;
 };
 
 } // namespace lotus

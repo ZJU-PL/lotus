@@ -24,13 +24,15 @@
 namespace noelle {
 
 DominatorNode::DominatorNode(const DTAliases::Node &node)
-    : B{node.getBlock()}, level{node.getLevel()}, parent{nullptr}, children{} {
+    : B{node.getBlock()}, level{node.getLevel()}, dfsIn{0}, dfsOut{0},
+      parent{nullptr}, children{} {
 
   return;
 }
 
 DominatorNode::DominatorNode(const DominatorNode &node)
-    : B{node.getBlock()}, level{node.getLevel()}, parent{nullptr}, children{} {
+    : B{node.getBlock()}, level{node.getLevel()}, dfsIn{node.dfsIn},
+      dfsOut{node.dfsOut}, parent{nullptr}, children{} {
 
   return;
 }

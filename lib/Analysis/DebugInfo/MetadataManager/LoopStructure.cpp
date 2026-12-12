@@ -49,22 +49,12 @@ LoopStructure::LoopStructure(Loop *l) {
   /*
    * Set the basic blocks and latches of the loop.
    */
+  this->bbs.reserve(l->getNumBlocks());
   for (auto *bb : l->blocks()) {
     // NOTE: Unsure if this is program forward order
     this->bbs.insert(bb);
     if (l->isLoopLatch(bb)) {
       latchBBs.insert(bb);
-    }
-
-    for (auto &inst : *bb) {
-
-      /*
-       * NOTE: Loop implementation of isLoopInvariant simply checks if the value
-       * is in the loop, not if it changes between iterations.
-       */
-      if (l->isLoopInvariant(&inst)) {
-        this->invariants.insert(&inst);
-      }
     }
   }
 
@@ -79,6 +69,13 @@ LoopStructure::LoopStructure(Loop *l) {
   l->getExitEdges(exitEdges);
   this->exitEdges = std::vector<std::pair<BasicBlock *, BasicBlock *>>(
       exitEdges.begin(), exitEdges.end());
+  for (const auto &edge : this->exitEdges) {
+    if (edge.first) {
+      if (auto *term = edge.first->getTerminator()) {
+        this->exitTerminators.insert(term);
+      }
+    }
+  }
 
   return;
 }
@@ -148,15 +145,7 @@ std::vector<BasicBlock *> LoopStructure::getLoopExitBasicBlocks(void) const {
 }
 
 bool LoopStructure::isALoopExit(Instruction *i) const {
-  for (auto p : this->getLoopExitEdges()) {
-    auto *exitingBB = p.first;
-    auto *e = exitingBB->getTerminator();
-    if (e == i) {
-      return true;
-    }
-  }
-
-  return false;
+  return this->exitTerminators.contains(i);
 }
 
 std::vector<std::pair<BasicBlock *, BasicBlock *>>

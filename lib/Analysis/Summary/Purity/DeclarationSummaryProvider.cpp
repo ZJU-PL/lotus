@@ -177,7 +177,7 @@ ExternalPuritySummaryProvider::getSummary(const Function &function,
                                           const CallBase *callSite) const {
   (void)callSite;
 
-  auto it = summaries_.find(function.getName().str());
+  auto it = summaries_.find(function.getName());
   if (it == summaries_.end()) {
     return std::nullopt;
   }
@@ -191,7 +191,7 @@ void ExternalPuritySummaryProvider::setSummary(llvm::StringRef functionName,
     summary.confidence = SummaryConfidence::Medium;
   }
   summary.addDependency(functionName);
-  summaries_[functionName.str()] = std::move(summary);
+  summaries_.insert_or_assign(functionName, std::move(summary));
 }
 
 std::vector<std::shared_ptr<const DeclarationSummaryProvider>>

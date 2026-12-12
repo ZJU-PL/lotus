@@ -78,6 +78,10 @@ LLVMVFTable::getVFVectorFromIRVTable(const llvm::ConstantStruct &VT,
   const auto *Op = VT.getOperand(Index);
 
   if (const auto *CA = llvm::dyn_cast<llvm::ConstantArray>(Op)) {
+    if (CA->getNumOperands() <= 2) {
+      return VFS;
+    }
+    VFS.reserve(CA->getNumOperands() - 2);
     // Start iterating at offset 2, because offset 0 is vbase offset, offset 1
     // is RTTI
     for (const auto *It = std::next(CA->operands().begin(), 2);

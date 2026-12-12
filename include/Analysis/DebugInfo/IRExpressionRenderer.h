@@ -13,6 +13,9 @@
 #include <unordered_set>
 #include <utility>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
@@ -79,10 +82,22 @@ private:
   DebugInfoAnalysis *DIA;
 
   // The cache for the computed offset for every GEP instruction
-  std::unordered_map<Value *, std::pair<int64_t, int64_t>> gep_offs_cache;
+  llvm::DenseMap<Value *, std::pair<int64_t, int64_t>> gep_offs_cache;
 
   std::mutex gep_offs_cache_mtx;
-  std::unordered_set<const Value *> active_restore_expr_;
+  std::mutex layout_cache_mtx_;
+  llvm::SmallPtrSet<const Value *, 16> active_restore_expr_;
+  llvm::DenseMap<std::pair<const Value *, unsigned>, std::string>
+      restore_expr_memo_;
+  llvm::DenseMap<const Type *, uint64_t> type_size_cache_;
+  llvm::DenseMap<const StructType *, llvm::SmallVector<uint64_t, 8>>
+      struct_offsets_cache_;
+
+  uint64_t getTypeSizeBitsLocked(Type *ty);
+  const llvm::SmallVector<uint64_t, 8> &
+  getStructPrefixOffsetsLocked(StructType *st);
+  uint64_t getTypeSizeBitsCached(Type *ty);
+  uint64_t getStructElementOffsetBitsCached(StructType *st, unsigned fieldIdx);
 
 public:
   IRExpressionRenderer(PackedTypeLayout &layout, DebugInfoAnalysis &debug);

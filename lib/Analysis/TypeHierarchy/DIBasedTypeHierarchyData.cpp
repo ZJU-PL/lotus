@@ -38,7 +38,7 @@ static llvm::Expected<uint32_t> getUInt32(const llvm::json::Value &Value,
 }
 
 static llvm::Expected<DIBasedTypeHierarchyData>
-getDataFromJson(const std::string &JsonStr) {
+getDataFromJson(llvm::StringRef JsonStr) {
   DIBasedTypeHierarchyData Data;
   auto Parsed = llvm::json::parse(JsonStr);
   if (!Parsed) {
@@ -197,7 +197,7 @@ DIBasedTypeHierarchyData::deserializeJson(const llvm::Twine &Path) {
 
 llvm::Expected<DIBasedTypeHierarchyData>
 DIBasedTypeHierarchyData::loadJsonString(llvm::StringRef JsonAsString) {
-  return getDataFromJson(JsonAsString.str());
+  return getDataFromJson(JsonAsString);
 }
 
 } // namespace lotus

@@ -1,13 +1,13 @@
 /** @file CFGReachability.h @brief CFG reachability analysis utilities. */
 #pragma once
 
-#include <map>
 #include <memory>
-#include <mutex>
 #include <optional>
+#include <shared_mutex>
 #include <vector>
 
 #include <llvm/ADT/BitVector.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instruction.h>
 
@@ -42,10 +42,10 @@ private:
 
   /// ID mapping
   std::vector<llvm::BasicBlock *> ID2BB;
-  std::map<llvm::BasicBlock *, unsigned> BB2ID;
+  llvm::DenseMap<const llvm::BasicBlock *, unsigned> BB2ID;
 
   /// Protects lazy row creation and cached reachability results.
-  mutable std::mutex CacheMutex;
+  mutable std::shared_mutex CacheMutex;
 
 public:
   explicit CFGReachability(llvm::Function &F);
@@ -86,8 +86,8 @@ public:
 
 private:
   /// Backward BFS from \p ToBB: marks every block that has a path to ToBB.
-  /// Must be called with CacheMutex held.
-  void analyze(llvm::BasicBlock *ToBB);
+  /// Must be called with CacheMutex uniquely held.
+  void analyze(llvm::BasicBlock *ToBB, unsigned ToBBID);
 
   /// Returns true iff \p BB can reach itself through at least one CFG edge.
   /// Unlike reachable(BB, BB), this query is non-reflexive and therefore

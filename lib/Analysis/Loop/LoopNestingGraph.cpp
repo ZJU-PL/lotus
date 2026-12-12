@@ -79,17 +79,15 @@ void LoopNestingGraphLoopNode::addIncomingEdge(LoopNestingGraphEdge *edge) {
 
 void LoopNestingGraphLoopNode::addOutgoingEdge(LoopNestingGraphEdge *edge) {
   this->outgoingEdges.insert(edge);
+  if (auto *loopEdge = dynamic_cast<LoopNestingGraphLoopLoopEdge *>(edge)) {
+    this->outgoingLoopEdges[loopEdge->getDst()] = loopEdge;
+  }
 }
 
 LoopNestingGraphLoopLoopEdge *LoopNestingGraphLoopNode::getNestingEdgeTo(
     LoopNestingGraphLoopNode *target) const {
-  for (auto *edge : this->outgoingEdges) {
-    auto *loopEdge = dynamic_cast<LoopNestingGraphLoopLoopEdge *>(edge);
-    if (loopEdge != nullptr && loopEdge->getDst() == target) {
-      return loopEdge;
-    }
-  }
-  return nullptr;
+  auto it = this->outgoingLoopEdges.find(target);
+  return it == this->outgoingLoopEdges.end() ? nullptr : it->second;
 }
 
 void LoopNestingGraphLoopLoopEdge::addSubEdge(
@@ -147,7 +145,7 @@ LoopNestingGraphLoopNode *LoopNestingGraph::getEntryNode(
     if (pair.first->getFunction() != entryFunction) {
       continue;
     }
-    if (pair.second->getIncomingEdges().empty()) {
+    if (!pair.second->hasIncomingEdges()) {
       return pair.second;
     }
   }
@@ -258,17 +256,17 @@ std::unique_ptr<LoopNestingGraph> LoopNestingGraph::buildFromAnalyses(
     }
 
     for (auto &bb : *callerFunction) {
+      auto *loopNode = callerForest->getInnermostLoopThatContains(&bb);
+      if (loopNode == nullptr) {
+        continue;
+      }
+      auto *parentLoop = loopNode->getLoop();
+
       for (auto &inst : bb) {
         auto *callBase = llvm::dyn_cast<llvm::CallBase>(&inst);
         if (callBase == nullptr) {
           continue;
         }
-
-        auto *loopNode = callerForest->getInnermostLoopThatContains(callBase);
-        if (loopNode == nullptr) {
-          continue;
-        }
-        auto *parentLoop = loopNode->getLoop();
 
         if (auto *callee = callBase->getCalledFunction()) {
           if (entryFunction != nullptr &&

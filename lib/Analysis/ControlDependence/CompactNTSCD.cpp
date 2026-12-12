@@ -3,7 +3,8 @@
 #include "Analysis/ControlDependence/CompactControlDependence.h"
 
 #include <cassert>
-#include <deque>
+#include <cstdint>
+#include <vector>
 
 namespace lotus::cd::detail {
 
@@ -22,35 +23,42 @@ Inevitability::row(const GraphNode *source) const {
 }
 
 Inevitability computeInevitability(Graph &graph) {
-  Inevitability result(graph.size());
-  std::vector<bool> marked(graph.size());
-  std::vector<size_t> remaining(graph.size());
-  std::deque<GraphNode *> worklist;
+  const size_t nodeCount = graph.size();
+  Inevitability result(nodeCount);
+  std::vector<size_t> baseRemaining(nodeCount, 0);
+  for (GraphNode *node : graph.nodes())
+    baseRemaining[node->getID() - 1] = node->successors().size();
+
+  std::vector<uint32_t> markedStamp(nodeCount, 0);
+  std::vector<size_t> remaining(nodeCount, 0);
+  std::vector<GraphNode *> worklist;
+  worklist.reserve(nodeCount);
+  uint32_t stamp = 0;
 
   for (GraphNode *target : graph.nodes()) {
-    std::fill(marked.begin(), marked.end(), false);
-    for (GraphNode *node : graph.nodes())
-      remaining[node->getID() - 1] = node->successors().size();
+    const uint32_t curStamp = ++stamp;
+    remaining = baseRemaining;
     worklist.clear();
 
-    marked[target->getID() - 1] = true;
-    result.m_rows[target->getID() - 1].set(target->getID());
+    const unsigned targetID = target->getID();
+    markedStamp[targetID - 1] = curStamp;
+    result.m_rows[targetID - 1].set(targetID);
     worklist.push_back(target);
 
     while (!worklist.empty()) {
-      GraphNode *current = worklist.front();
-      worklist.pop_front();
+      GraphNode *current = worklist.back();
+      worklist.pop_back();
       for (GraphNode *predecessor : current->predecessors()) {
         const size_t index = predecessor->getID() - 1;
         // This guard is part of the counter invariant: a marked source must
         // never be counted or propagated a second time.
-        if (marked[index])
+        if (markedStamp[index] == curStamp)
           continue;
         assert(remaining[index] > 0);
         --remaining[index];
-        if (remaining[index] == 0 && !predecessor->successors().empty()) {
-          marked[index] = true;
-          result.m_rows[index].set(target->getID());
+        if (remaining[index] == 0 && baseRemaining[index] != 0) {
+          markedStamp[index] = curStamp;
+          result.m_rows[index].set(targetID);
           worklist.push_back(predecessor);
         }
       }
@@ -66,17 +74,27 @@ DependenceResult computeCompactNTSCD(Graph &graph,
   DependenceMap dependents;
 
   for (GraphNode *decision : graph.predicates()) {
-    const size_t successorCount = decision->successors().size();
+    const auto &succs = decision->successors();
+    const size_t successorCount = succs.size();
     if (successorCount < 2)
       continue;
-    for (GraphNode *target : graph.nodes()) {
-      size_t inevitableSuccessors = 0;
-      for (GraphNode *successor : decision->successors())
-        inevitableSuccessors += inevitability.contains(successor, target);
-      if (inevitableSuccessors > 0 && inevitableSuccessors < successorCount) {
-        dependencies[target].insert(decision);
-        dependents[decision].insert(target);
-      }
+
+    llvm::SparseBitVector<> unionSet = inevitability.row(succs[0]);
+    llvm::SparseBitVector<> interSet = unionSet;
+    for (size_t i = 1; i < successorCount; ++i) {
+      const auto &row = inevitability.row(succs[i]);
+      unionSet |= row;
+      interSet &= row;
+    }
+    unionSet.intersectWithComplement(interSet);
+
+    if (unionSet.empty())
+      continue;
+    auto &decisionDependents = dependents[decision];
+    for (unsigned targetID : unionSet) {
+      GraphNode *target = graph.getNode(targetID);
+      dependencies[target].insert(decision);
+      decisionDependents.insert(target);
     }
   }
   return {std::move(dependencies), std::move(dependents)};

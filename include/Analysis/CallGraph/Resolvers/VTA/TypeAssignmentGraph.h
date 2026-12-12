@@ -18,6 +18,7 @@
 #include <vector>
 
 namespace llvm {
+class CallBase;
 class Value;
 class Module;
 } // namespace llvm
@@ -137,12 +138,30 @@ struct TypeAssignmentGraph {
     }
   }
 
+  void addEdgeRaw(TAGNodeId From, TAGNodeId To) {
+    if (From < Adj.size()) {
+      Adj[From].push_back(To);
+    }
+  }
+
+  void deduplicateEdges() {
+    for (auto &List : Adj) {
+      if (List.size() > 1) {
+        std::sort(List.begin(), List.end());
+        List.erase(std::unique(List.begin(), List.end()), List.end());
+      }
+    }
+  }
+
   void print(llvm::raw_ostream &OS) const;
 };
 
 void printNode(llvm::raw_ostream &OS, const TAGNode &TN);
 
 TypeAssignmentGraph computeTypeAssignmentGraph(
-    const llvm::Module &M, const LLVMVFTableProvider &VTP, Resolver &BaseRes);
+    const llvm::Module &M, const LLVMVFTableProvider &VTP, Resolver &BaseRes,
+    llvm::DenseMap<const llvm::CallBase *,
+                   llvm::SmallDenseSet<const llvm::Function *, 4>>
+        *BaseCallCache = nullptr);
 
 } // namespace lotus::vta

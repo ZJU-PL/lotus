@@ -105,15 +105,28 @@ static void initializeWithFun(const llvm::Function *Fun, TypeAssignmentGraph &TA
   TAG.getOrInsert({Return{Fun}});
 
   for (const auto &I : llvm::instructions(Fun)) {
-    if (!I.getType()->isVoidTy()) {
+    if (I.getType()->isVoidTy() || llvm::isa<llvm::DbgInfoIntrinsic>(&I)) {
+      continue;
+    }
+    if (I.getType()->isPointerTy() || I.getType()->isAggregateType() ||
+        llvm::isa<llvm::CastInst>(&I) || llvm::isa<llvm::LoadInst>(&I) ||
+        llvm::isa<llvm::PHINode>(&I) || llvm::isa<llvm::CallBase>(&I)) {
       TAG.getOrInsert({Variable{&I}});
     }
   }
 }
 
+using GEPCacheTy =
+    llvm::DenseMap<const llvm::GetElementPtrInst *, std::optional<TAGNodeId>>;
+
 static std::optional<TAGNodeId>
 getGEPNode(const llvm::GetElementPtrInst *GEP, TypeAssignmentGraph &TAG,
-           const llvm::DataLayout &DL) {
+           const llvm::DataLayout &DL, GEPCacheTy &GEPCache) {
+  auto It = GEPCache.find(GEP);
+  if (It != GEPCache.end()) {
+    return It->second;
+  }
+
   auto Offs = [&]() -> size_t {
     llvm::APInt Offs(64, 0);
     if (GEP->accumulateConstantOffset(DL, Offs)) {
@@ -122,15 +135,16 @@ getGEPNode(const llvm::GetElementPtrInst *GEP, TypeAssignmentGraph &TAG,
     return SIZE_MAX;
   }();
 
-  auto *VarTy = getVarTypeFromIR(GEP);
-  if (!VarTy) {
-    return std::nullopt;
+  std::optional<TAGNodeId> Result = std::nullopt;
+  if (auto *VarTy = getVarTypeFromIR(GEP)) {
+    if (auto Direct = TAG.get({Field{VarTy, Offs}})) {
+      Result = Direct;
+    } else {
+      Result = TAG.get({Field{VarTy, SIZE_MAX}});
+    }
   }
-
-  if (auto Direct = TAG.get({Field{VarTy, Offs}})) {
-    return Direct;
-  }
-  return TAG.get({Field{VarTy, SIZE_MAX}});
+  GEPCache[GEP] = Result;
+  return Result;
 }
 
 static void handleAlloca(const llvm::AllocaInst *Alloca, TypeAssignmentGraph &TAG,
@@ -151,7 +165,7 @@ static void handleAlloca(const llvm::AllocaInst *Alloca, TypeAssignmentGraph &TA
 }
 
 static void handleLoad(const llvm::LoadInst *Load, TypeAssignmentGraph &TAG,
-                       const llvm::DataLayout &DL) {
+                       const llvm::DataLayout &DL, GEPCacheTy &GEPCache) {
   auto To = TAG.get({Variable{Load}});
   if (!To) {
     return;
@@ -159,47 +173,48 @@ static void handleLoad(const llvm::LoadInst *Load, TypeAssignmentGraph &TAG,
 
   auto From = TAG.get({Variable{Load->getPointerOperand()}});
   if (From) {
-    TAG.addEdge(*From, *To);
+    TAG.addEdgeRaw(*From, *To);
   }
 
   if (const auto *GEP =
           llvm::dyn_cast<llvm::GetElementPtrInst>(Load->getPointerOperand())) {
-    if (auto GEPNodeId = getGEPNode(GEP, TAG, DL)) {
-      TAG.addEdge(*GEPNodeId, *To);
+    if (auto GEPNodeId = getGEPNode(GEP, TAG, DL, GEPCache)) {
+      TAG.addEdgeRaw(*GEPNodeId, *To);
     }
   }
 }
 
 static void handleGEP(const llvm::GetElementPtrInst *GEP,
-                      TypeAssignmentGraph &TAG, const llvm::DataLayout &DL) {
+                      TypeAssignmentGraph &TAG, const llvm::DataLayout &DL,
+                      GEPCacheTy &GEPCache) {
   auto To = TAG.get({Variable{GEP}});
   if (!To) {
     return;
   }
   auto From = TAG.get({Variable{GEP->getPointerOperand()}});
   if (From) {
-    TAG.addEdge(*From, *To);
+    TAG.addEdgeRaw(*From, *To);
   }
 
-  if (auto GEPNodeId = getGEPNode(GEP, TAG, DL)) {
-    TAG.addEdge(*GEPNodeId, *To);
+  if (auto GEPNodeId = getGEPNode(GEP, TAG, DL, GEPCache)) {
+    TAG.addEdgeRaw(*GEPNodeId, *To);
   }
 }
 
 static void handleStore(const llvm::StoreInst *Store, TypeAssignmentGraph &TAG,
-                        const llvm::DataLayout &DL) {
+                        const llvm::DataLayout &DL, GEPCacheTy &GEPCache) {
   const auto *BaseFn = llvm::dyn_cast_or_null<llvm::Function>(
       Store->getValueOperand()->stripPointerCastsAndAliases());
 
   if (const auto *GEPDest =
           llvm::dyn_cast<llvm::GetElementPtrInst>(Store->getPointerOperand())) {
-    if (auto GEPNodeId = getGEPNode(GEPDest, TAG, DL)) {
+    if (auto GEPNodeId = getGEPNode(GEPDest, TAG, DL, GEPCache)) {
       if (BaseFn) {
         TAG.TypeEntryPoints[*GEPNodeId].insert(BaseFn);
       } else {
         auto From = TAG.get({Variable{Store->getValueOperand()}});
         if (From) {
-          TAG.addEdge(*From, *GEPNodeId);
+          TAG.addEdgeRaw(*From, *GEPNodeId);
         }
       }
     }
@@ -212,7 +227,7 @@ static void handleStore(const llvm::StoreInst *Store, TypeAssignmentGraph &TAG,
     } else {
       auto From = TAG.get({Variable{Store->getValueOperand()}});
       if (From) {
-        TAG.addEdge(*From, *DestId);
+        TAG.addEdgeRaw(*From, *DestId);
       }
     }
   }
@@ -226,13 +241,16 @@ static void handlePhi(const llvm::PHINode *Phi, TypeAssignmentGraph &TAG) {
   for (const auto &Inc : Phi->incoming_values()) {
     auto From = TAG.get({Variable{Inc.get()}});
     if (From) {
-      TAG.addEdge(*From, *To);
+      TAG.addEdgeRaw(*From, *To);
     }
   }
 }
 
-static void handleCall(const llvm::CallBase *Call, TypeAssignmentGraph &TAG,
-                       Resolver &BaseRes, const LLVMVFTableProvider &VTP) {
+static void handleCall(
+    const llvm::CallBase *Call, TypeAssignmentGraph &TAG, Resolver &BaseRes,
+    const LLVMVFTableProvider &VTP,
+    llvm::DenseMap<const llvm::CallBase *, Resolver::FunctionSetTy>
+        *BaseCallCache) {
   auto CSNod = TAG.get({Variable{Call}});
 
   if (const auto *MDNode = Call->getMetadata("heapallocsite")) {
@@ -245,14 +263,14 @@ static void handleCall(const llvm::CallBase *Call, TypeAssignmentGraph &TAG,
   }
 
   llvm::SmallVector<std::optional<TAGNodeId>, 4> Args;
-  llvm::SmallVector<bool, 4> EntryArgs;
+  llvm::SmallVector<const llvm::Function *, 4> EntryFnArgs;
+  Args.reserve(Call->arg_size());
+  EntryFnArgs.reserve(Call->arg_size());
 
   for (const auto &Arg : Call->args()) {
-    auto TN = TAG.get({Variable{Arg.get()}});
-    Args.push_back(TN);
-    bool IsEntry =
-        llvm::isa<llvm::Function>(Arg.get()->stripPointerCastsAndAliases());
-    EntryArgs.push_back(IsEntry);
+    Args.push_back(TAG.get({Variable{Arg.get()}}));
+    EntryFnArgs.push_back(llvm::dyn_cast<llvm::Function>(
+        Arg.get()->stripPointerCastsAndAliases()));
   }
 
   const auto HandleCallTarget = [&](const llvm::Function *Callee) {
@@ -266,22 +284,20 @@ static void handleCall(const llvm::CallBase *Call, TypeAssignmentGraph &TAG,
         continue;
       }
 
-      if (Param.getArgNo() < EntryArgs.size() && EntryArgs[Param.getArgNo()]) {
-        if (const auto *FnArg = llvm::dyn_cast<llvm::Function>(
-                Call->getArgOperand(Param.getArgNo())->stripPointerCastsAndAliases())) {
-          TAG.TypeEntryPoints[*ParamNodId].insert(FnArg);
-        }
+      if (Param.getArgNo() < EntryFnArgs.size() &&
+          EntryFnArgs[Param.getArgNo()]) {
+        TAG.TypeEntryPoints[*ParamNodId].insert(EntryFnArgs[Param.getArgNo()]);
       }
 
       if (Arg.has_value()) {
-        TAG.addEdge(*Arg, *ParamNodId);
+        TAG.addEdgeRaw(*Arg, *ParamNodId);
       }
     }
 
     if (CSNod) {
       auto RetNod = TAG.get({Return{Callee}});
       if (RetNod) {
-        TAG.addEdge(*RetNod, *CSNod);
+        TAG.addEdgeRaw(*RetNod, *CSNod);
       }
     }
   };
@@ -290,8 +306,12 @@ static void handleCall(const llvm::CallBase *Call, TypeAssignmentGraph &TAG,
           Call->getCalledOperand()->stripPointerCastsAndAliases())) {
     HandleCallTarget(StaticCallee);
   } else {
-    for (const auto *Callee : BaseRes.resolveIndirectCall(Call)) {
+    auto Callees = BaseRes.resolveIndirectCall(Call);
+    for (const auto *Callee : Callees) {
       HandleCallTarget(Callee);
+    }
+    if (BaseCallCache) {
+      (*BaseCallCache)[Call] = std::move(Callees);
     }
   }
 }
@@ -312,13 +332,15 @@ static void handleReturn(const llvm::ReturnInst *Ret,
 
     auto From = TAG.get({Variable{Base}});
     if (From) {
-      TAG.addEdge(*From, *TNId);
+      TAG.addEdgeRaw(*From, *TNId);
     }
   }
 }
 
 TypeAssignmentGraph computeTypeAssignmentGraph(
-    const llvm::Module &M, const LLVMVFTableProvider &VTP, Resolver &BaseRes) {
+    const llvm::Module &M, const LLVMVFTableProvider &VTP, Resolver &BaseRes,
+    llvm::DenseMap<const llvm::CallBase *, Resolver::FunctionSetTy>
+        *BaseCallCache) {
   TypeAssignmentGraph TAG;
   const auto &DL = M.getDataLayout();
 
@@ -331,6 +353,7 @@ TypeAssignmentGraph computeTypeAssignmentGraph(
     }
   }
 
+  GEPCacheTy GEPCache;
   for (const auto &F : M) {
     if (F.isDeclaration()) {
       continue;
@@ -342,27 +365,28 @@ TypeAssignmentGraph computeTypeAssignmentGraph(
       if (const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
         handleAlloca(Alloca, TAG, VTP);
       } else if (const auto *Load = llvm::dyn_cast<llvm::LoadInst>(&I)) {
-        handleLoad(Load, TAG, DL);
+        handleLoad(Load, TAG, DL, GEPCache);
       } else if (const auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {
-        handleGEP(GEP, TAG, DL);
+        handleGEP(GEP, TAG, DL, GEPCache);
       } else if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-        handleStore(Store, TAG, DL);
+        handleStore(Store, TAG, DL, GEPCache);
       } else if (const auto *Phi = llvm::dyn_cast<llvm::PHINode>(&I)) {
         handlePhi(Phi, TAG);
       } else if (const auto *Cast = llvm::dyn_cast<llvm::CastInst>(&I)) {
         auto From = TAG.get({Variable{Cast->getOperand(0)}});
         auto To = TAG.get({Variable{Cast}});
         if (From && To) {
-          TAG.addEdge(*From, *To);
+          TAG.addEdgeRaw(*From, *To);
         }
       } else if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
-        handleCall(Call, TAG, BaseRes, VTP);
+        handleCall(Call, TAG, BaseRes, VTP, BaseCallCache);
       } else if (const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
         handleReturn(Ret, TAG);
       }
     }
   }
 
+  TAG.deduplicateEdges();
   return TAG;
 }
 

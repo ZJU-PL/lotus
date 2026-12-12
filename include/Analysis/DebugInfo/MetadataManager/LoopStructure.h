@@ -23,6 +23,8 @@
 #pragma once
  
  #include "Utils/LLVM/SystemHeaders.h"
+
+ #include "llvm/ADT/SmallPtrSet.h"
  
  namespace noelle {
  
@@ -103,6 +105,7 @@
     */
    std::vector<BasicBlock *> exitBlocks;
    std::vector<std::pair<BasicBlock *, BasicBlock *>> exitEdges;
+   llvm::SmallPtrSet<Instruction *, 8> exitTerminators;
  
   static const std::string metadataKeyID;
  

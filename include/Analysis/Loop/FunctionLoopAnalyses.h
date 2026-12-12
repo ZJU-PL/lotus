@@ -24,12 +24,16 @@
 
 #include "Analysis/Loop/LoopContent.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Pass.h"
 
 #include <memory>
-#include <unordered_map>
 #include <vector>
+
+namespace noelle {
+class DominatorSummary;
+} // namespace noelle
 
 namespace llvm {
 class AnalysisUsage;
@@ -55,8 +59,8 @@ public:
                        llvm::PostDominatorTree &PDT);
   ~FunctionLoopAnalyses();
 
-  FunctionLoopAnalyses(FunctionLoopAnalyses &&) noexcept = default;
-  FunctionLoopAnalyses &operator=(FunctionLoopAnalyses &&) noexcept = default;
+  FunctionLoopAnalyses(FunctionLoopAnalyses &&) noexcept;
+  FunctionLoopAnalyses &operator=(FunctionLoopAnalyses &&) noexcept;
 
   FunctionLoopAnalyses(const FunctionLoopAnalyses &) = delete;
   FunctionLoopAnalyses &operator=(const FunctionLoopAnalyses &) = delete;
@@ -89,11 +93,12 @@ private:
   llvm::Function *function{nullptr};
   llvm::DominatorTree *dominatorTree{nullptr};
   llvm::PostDominatorTree *postDominatorTree{nullptr};
+  std::unique_ptr<noelle::DominatorSummary> cachedDomSummary;
   std::vector<std::unique_ptr<LoopStructure>> ownedLoopStructures;
-  std::unordered_map<llvm::BasicBlock *, LoopStructure *> loopByHeader;
+  llvm::DenseMap<llvm::BasicBlock *, LoopStructure *> loopByHeader;
   std::unique_ptr<LoopForest> forest;
   std::vector<std::unique_ptr<LoopContent>> loopContents;
-  std::unordered_map<llvm::BasicBlock *, LoopContent *> contentByHeader;
+  llvm::DenseMap<llvm::BasicBlock *, LoopContent *> contentByHeader;
 };
 
 class FunctionLoopAnalysesPass

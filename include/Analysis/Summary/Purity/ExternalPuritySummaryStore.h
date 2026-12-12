@@ -3,11 +3,11 @@
 
 #include "Analysis/Summary/Purity/DeclarationSummaryProvider.h"
 
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace lotus {
@@ -50,7 +50,7 @@ public:
                  bool includeValidated = true) const;
 
 private:
-  std::unordered_map<std::string, ExternalPuritySummaryRecord> records_;
+  llvm::StringMap<ExternalPuritySummaryRecord> records_;
 };
 
 } // namespace purity

@@ -19,21 +19,17 @@
 /** @file NullEquivalenceAnalysis.h @brief Null equivalence analysis for determining when values are equal to null. */
 #pragma once
 
-#include <llvm/ADT/BitVector.h>
-#include <llvm/IR/Dominators.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Function.h>
-#include <llvm/Pass.h>
-// #include <set>
-// #include <unordered_map>
-
-#include "Utils/ADT/DisjointSet.h"
 
 using namespace llvm;
 
 /// a ptr in a group is nonnull, then all ptrs in the group are nonnull
 class NullEquivalenceAnalysis {
 private:
-  DisjointSet<Value *> DisSet;
+  llvm::DenseMap<Value *, Value *> Parent;
+
+  void unite(Value *A, Value *B);
 
 public:
   explicit NullEquivalenceAnalysis(Function *);

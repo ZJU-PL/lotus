@@ -77,6 +77,12 @@ public:
                       LoopSCCDAG &sccdag,
                       LoopSCC &variableSCC,
                       llvm::PHINode *declarationPHI);
+  LoopCarriedVariable(
+      const LoopStructure &loop,
+      LoopDependenceGraph &loopDG,
+      LoopSCC &variableSCC,
+      llvm::PHINode *declarationPHI,
+      const std::set<LoopDependenceEdge *> &loopCarriedDependencies);
 
   bool isEvolutionReducibleAcrossLoopIterations(void) const;
   llvm::PHINode *getLoopEntryPHIForValueOfVariable(llvm::Value *value) const;

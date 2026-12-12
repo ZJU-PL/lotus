@@ -4,122 +4,69 @@
 
 #include "Analysis/ControlDependence/NTSCD.h"
 
+#include "llvm/ADT/SmallBitVector.h"
+
 #include <cassert>
+#include <cstdint>
 #include <deque>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
 
 namespace lotus::cd::detail {
-namespace {
-
-template <typename T> class SetQueue {
-public:
-  void push(T value) {
-    if (m_present.insert(value).second)
-      m_queue.push_back(value);
-  }
-  bool empty() const { return m_queue.empty(); }
-  T popFront() {
-    T value = m_queue.front();
-    m_queue.pop_front();
-    return value;
-  }
-
-private:
-  std::deque<T> m_queue;
-  std::unordered_set<T> m_present;
-};
-
-} // namespace
-
-DependenceResult computeNTSCD(Graph &graph) {
-  DependenceMap dependencies;
-  DependenceMap dependents;
-  std::unordered_map<GraphNode *, unsigned> colors;
-
-  for (GraphNode *target : graph.nodes()) {
-    const unsigned color = target->getID();
-    colors[target] = color;
-    NodeSet frontier;
-    for (GraphNode *pred : target->predecessors())
-      if (colors[pred] != color)
-        frontier.insert(pred);
-
-    bool progress;
-    do {
-      progress = false;
-      NodeSet next;
-      for (GraphNode *node : frontier) {
-        bool allColored = !node->successors().empty();
-        for (GraphNode *succ : node->successors())
-          allColored &= colors[succ] == color;
-        if (allColored) {
-          colors[node] = color;
-          for (GraphNode *pred : node->predecessors())
-            if (colors[pred] != color)
-              next.insert(pred);
-          progress = true;
-        } else {
-          next.insert(node);
-        }
-      }
-      frontier.swap(next);
-    } while (progress);
-
-    for (GraphNode *predicate : frontier) {
-      if (!graph.isPredicate(*predicate))
-        continue;
-      bool hasColored = false;
-      bool hasUncolored = false;
-      for (GraphNode *succ : predicate->successors()) {
-        hasColored |= colors[succ] == color;
-        hasUncolored |= colors[succ] != color;
-      }
-      if (hasColored && hasUncolored) {
-        dependencies[target].insert(predicate);
-        dependents[predicate].insert(target);
-      }
-    }
-  }
-  return {std::move(dependencies), std::move(dependents)};
-}
 
 DependenceResult computeNTSCD2(Graph &graph) {
   DependenceMap dependencies;
   DependenceMap dependents;
-  std::unordered_map<GraphNode *, bool> colored;
-  std::unordered_map<GraphNode *, size_t> counters;
+  const size_t nodeCount = graph.size();
+  if (nodeCount == 0)
+    return {std::move(dependencies), std::move(dependents)};
+
+  std::vector<size_t> baseCounters(nodeCount + 1, 0);
+  std::vector<uint8_t> isPredicate(nodeCount + 1, 0);
+  for (GraphNode *node : graph.nodes()) {
+    const unsigned id = node->getID();
+    baseCounters[id] = node->successors().size();
+    isPredicate[id] = baseCounters[id] > 1 ? 1 : 0;
+  }
+
+  std::vector<uint32_t> coloredStamp(nodeCount + 1, 0);
+  std::vector<size_t> counters(nodeCount + 1, 0);
+  std::vector<GraphNode *> worklist;
+  std::vector<GraphNode *> touchedPredicates;
+  worklist.reserve(nodeCount);
+  touchedPredicates.reserve(graph.predicates().size());
+  uint32_t stamp = 0;
 
   for (GraphNode *target : graph.nodes()) {
-    for (GraphNode *node : graph.nodes()) {
-      colored[node] = false;
-      counters[node] = node->successors().size();
-    }
-    colored[target] = true;
-    std::vector<GraphNode *> worklist{target};
+    const uint32_t curStamp = ++stamp;
+    counters = baseCounters;
+    worklist.clear();
+    touchedPredicates.clear();
+
+    coloredStamp[target->getID()] = curStamp;
+    worklist.push_back(target);
     while (!worklist.empty()) {
       GraphNode *node = worklist.back();
       worklist.pop_back();
       for (GraphNode *pred : node->predecessors()) {
-        size_t &counter = counters[pred];
+        const unsigned predID = pred->getID();
+        size_t &counter = counters[predID];
         assert(counter > 0);
+        if (counter == baseCounters[predID] && isPredicate[predID])
+          touchedPredicates.push_back(pred);
         --counter;
-        if (counter == 0 && !colored[pred]) {
-          colored[pred] = true;
+        if (counter == 0 && coloredStamp[predID] != curStamp) {
+          coloredStamp[predID] = curStamp;
           worklist.push_back(pred);
         }
       }
     }
 
-    for (GraphNode *predicate : graph.predicates()) {
-      bool hasColored = false;
-      bool hasUncolored = false;
-      for (GraphNode *succ : predicate->successors()) {
-        hasColored |= colored[succ];
-        hasUncolored |= !colored[succ];
-      }
-      if (hasColored && hasUncolored) {
+    // Because Graph deduplicates edges and each colored node is pushed once,
+    // baseCounters[p] - counters[p] equals the exact count of colored
+    // successors of p.
+    for (GraphNode *predicate : touchedPredicates) {
+      const unsigned predID = predicate->getID();
+      if (counters[predID] > 0 && counters[predID] < baseCounters[predID]) {
         dependencies[target].insert(predicate);
         dependents[predicate].insert(target);
       }
@@ -128,48 +75,100 @@ DependenceResult computeNTSCD2(Graph &graph) {
   return {std::move(dependencies), std::move(dependents)};
 }
 
+DependenceResult computeNTSCD(Graph &graph) { return computeNTSCD2(graph); }
+
 DependenceResult computeNTSCDRanganath(Graph &graph, bool fixed) {
-  using Symbol = std::pair<GraphNode *, GraphNode *>;
-  using Symbols = std::set<Symbol>;
-  std::unordered_map<GraphNode *, std::unordered_map<GraphNode *, Symbols>>
-      symbols;
-  SetQueue<GraphNode *> workbag;
+  const size_t nodeCount = graph.size();
+  const auto &predicates = graph.predicates();
+  const size_t predCount = predicates.size();
+  DependenceMap dependencies;
+  DependenceMap dependents;
+  if (nodeCount == 0 || predCount == 0)
+    return {std::move(dependencies), std::move(dependents)};
+
+  std::vector<int> predIndexOf(nodeCount + 1, -1);
+  std::vector<size_t> predDegree(predCount, 0);
+  for (size_t i = 0; i < predCount; ++i) {
+    predIndexOf[predicates[i]->getID()] = static_cast<int>(i);
+    predDegree[i] = predicates[i]->successors().size();
+  }
+
+  // symbols[nodeID * predCount + predIdx] is a bitset over predicate's
+  // successor indices [0, predDegree[predIdx]).
+  std::vector<llvm::SmallBitVector> symbols((nodeCount + 1) * predCount);
+  auto getSym = [&](unsigned nodeID, size_t predIdx) -> llvm::SmallBitVector & {
+    return symbols[static_cast<size_t>(nodeID) * predCount + predIdx];
+  };
+
+  std::deque<GraphNode *> workbag;
+  std::vector<uint8_t> inWorkbag(nodeCount + 1, 0);
+  auto pushWorkbag = [&](GraphNode *node) {
+    const unsigned id = node->getID();
+    if (!inWorkbag[id]) {
+      inWorkbag[id] = 1;
+      workbag.push_back(node);
+    }
+  };
+
+  auto mergeBits = [&](unsigned dstID, unsigned srcID, size_t predIdx,
+                       GraphNode *dstNode) -> bool {
+    const auto &srcBits = getSym(srcID, predIdx);
+    if (srcBits.empty())
+      return false;
+    auto &dstBits = getSym(dstID, predIdx);
+    if (dstBits.empty()) {
+      dstBits = srcBits;
+      pushWorkbag(dstNode);
+      return true;
+    }
+    const size_t before = dstBits.count();
+    dstBits |= srcBits;
+    if (dstBits.count() != before) {
+      pushWorkbag(dstNode);
+      return true;
+    }
+    return false;
+  };
 
   auto processNode = [&](GraphNode *node) {
     bool changed = false;
+    const unsigned nodeID = node->getID();
     if (node->successors().size() == 1 && node->successors().front() != node) {
       GraphNode *successor = node->successors().front();
-      for (GraphNode *predicate : graph.predicates()) {
-        for (const Symbol &symbol : symbols[node][predicate]) {
-          if (symbols[successor][predicate].insert(symbol).second) {
-            changed = true;
-            workbag.push(successor);
-          }
-        }
+      const unsigned succID = successor->getID();
+      for (size_t pIdx = 0; pIdx < predCount; ++pIdx) {
+        if (mergeBits(succID, nodeID, pIdx, successor))
+          changed = true;
       }
     } else if (node->successors().size() > 1) {
+      const size_t nodePredIdx = static_cast<size_t>(predIndexOf[nodeID]);
+      const size_t fullDeg = predDegree[nodePredIdx];
       for (GraphNode *candidate : graph.nodes()) {
-        if (symbols[candidate][node].size() != node->successors().size())
+        const unsigned candID = candidate->getID();
+        const auto &candNodeBits = getSym(candID, nodePredIdx);
+        if (candNodeBits.count() != fullDeg)
           continue;
-        for (GraphNode *predicate : graph.predicates()) {
-          if (predicate == node)
+        for (size_t pIdx = 0; pIdx < predCount; ++pIdx) {
+          if (pIdx == nodePredIdx)
             continue;
-          for (const Symbol &symbol : symbols[node][predicate]) {
-            if (symbols[candidate][predicate].insert(symbol).second) {
-              changed = true;
-              workbag.push(candidate);
-            }
-          }
+          if (mergeBits(candID, nodeID, pIdx, candidate))
+            changed = true;
         }
       }
     }
     return changed;
   };
 
-  for (GraphNode *predicate : graph.predicates()) {
-    for (GraphNode *succ : predicate->successors()) {
-      symbols[succ][predicate].insert({predicate, succ});
-      workbag.push(succ);
+  for (size_t pIdx = 0; pIdx < predCount; ++pIdx) {
+    GraphNode *predicate = predicates[pIdx];
+    const auto &succs = predicate->successors();
+    for (size_t sIdx = 0; sIdx < succs.size(); ++sIdx) {
+      GraphNode *succ = succs[sIdx];
+      auto &bits = getSym(succ->getID(), pIdx);
+      if (bits.empty())
+        bits.resize(static_cast<unsigned>(succs.size()));
+      bits.set(static_cast<unsigned>(sIdx));
+      pushWorkbag(succ);
     }
   }
 
@@ -181,16 +180,19 @@ DependenceResult computeNTSCDRanganath(Graph &graph, bool fixed) {
         changed |= processNode(node);
     } while (changed);
   } else {
-    while (!workbag.empty())
-      processNode(workbag.popFront());
+    while (!workbag.empty()) {
+      GraphNode *node = workbag.front();
+      workbag.pop_front();
+      processNode(node);
+    }
   }
 
-  DependenceMap dependencies;
-  DependenceMap dependents;
   for (GraphNode *node : graph.nodes()) {
-    for (GraphNode *predicate : graph.predicates()) {
-      const Symbols &set = symbols[node][predicate];
-      if (!set.empty() && set.size() < predicate->successors().size()) {
+    const unsigned nodeID = node->getID();
+    for (size_t pIdx = 0; pIdx < predCount; ++pIdx) {
+      const size_t count = getSym(nodeID, pIdx).count();
+      if (count > 0 && count < predDegree[pIdx]) {
+        GraphNode *predicate = predicates[pIdx];
         dependencies[node].insert(predicate);
         dependents[predicate].insert(node);
       }

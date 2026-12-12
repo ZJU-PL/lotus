@@ -5,6 +5,7 @@
 #include "Utils/LLVM/PackedTypeLayout.h"
 #include "Utils/LLVM/StringUtils.h"
 
+#include <algorithm>
 #include <cinttypes>
 #include <functional>
 #include <limits>
@@ -30,6 +31,53 @@ IRExpressionRenderer::IRExpressionRenderer(PackedTypeLayout &layout,
                                            DebugInfoAnalysis &debug)
     : TSDL(&layout), DIA(&debug) {}
 IRExpressionRenderer::~IRExpressionRenderer() = default;
+
+uint64_t IRExpressionRenderer::getTypeSizeBitsLocked(Type *ty) {
+  if (!ty)
+    return 0;
+  if (auto *st = dyn_cast<StructType>(ty)) {
+    const auto &offsets = getStructPrefixOffsetsLocked(st);
+    return offsets.empty() ? 0 : offsets.back();
+  }
+  if (auto *at = dyn_cast<ArrayType>(ty)) {
+    auto it = type_size_cache_.find(ty);
+    if (it != type_size_cache_.end())
+      return it->second;
+    uint64_t sz = at->getNumElements() * getTypeSizeBitsLocked(at->getElementType());
+    type_size_cache_.try_emplace(ty, sz);
+    return sz;
+  }
+  return TSDL->getTypeSizeInBits(ty);
+}
+
+const llvm::SmallVector<uint64_t, 8> &
+IRExpressionRenderer::getStructPrefixOffsetsLocked(StructType *st) {
+  auto it = struct_offsets_cache_.find(st);
+  if (it != struct_offsets_cache_.end())
+    return it->second;
+  llvm::SmallVector<uint64_t, 8> offsets;
+  const unsigned numElems = st->getNumElements();
+  offsets.reserve(numElems + 1);
+  uint64_t cur = 0;
+  offsets.push_back(0);
+  for (unsigned i = 0; i < numElems; ++i) {
+    cur += getTypeSizeBitsLocked(st->getElementType(i));
+    offsets.push_back(cur);
+  }
+  auto [insertedIt, _] = struct_offsets_cache_.try_emplace(st, std::move(offsets));
+  return insertedIt->second;
+}
+
+uint64_t IRExpressionRenderer::getTypeSizeBitsCached(Type *ty) {
+  std::lock_guard<std::mutex> lock(layout_cache_mtx_);
+  return getTypeSizeBitsLocked(ty);
+}
+
+uint64_t IRExpressionRenderer::getStructElementOffsetBitsCached(
+    StructType *st, unsigned fieldIdx) {
+  std::lock_guard<std::mutex> lock(layout_cache_mtx_);
+  return getStructPrefixOffsetsLocked(st)[fieldIdx];
+}
 
 /*
  * start_id: start operand,
@@ -57,18 +105,15 @@ int64_t IRExpressionRenderer::get_inbound_offset(UserTy *inst, int start_id,
         // TODO: currently, we collapse all the array fields, can be improved
         // later
         type = sequentialElement(sequential_type);
-        offset += fieldIdx * static_cast<int64_t>(TSDL->getTypeSizeInBits(type));
+        offset += fieldIdx * static_cast<int64_t>(getTypeSizeBitsCached(type));
       } else if (StructType *struct_type = dyn_cast<StructType>(type)) {
         if (fieldIdx < 0 ||
             static_cast<unsigned>(fieldIdx) >= struct_type->getNumElements()) {
           offset = UnknownOffset;
           break;
         }
-        // getElementOffset works in O(1), it is fast enough and we do not need
-        // to cache the result
-        int64_t curr_offset =
-            static_cast<int64_t>(TSDL->getElementOffsetInBits(struct_type,
-                                                              fieldIdx));
+        int64_t curr_offset = static_cast<int64_t>(
+            getStructElementOffsetBitsCached(struct_type, fieldIdx));
         offset += curr_offset;
         type = struct_type->getElementType(fieldIdx);
       } else {
@@ -150,7 +195,7 @@ IRExpressionRenderer::get_gep_offset(GEPOperator *gep_inst,
   // We first collect the pointer offset
   int64_t pointer_offset = get_gep_offset_at(gep_inst, 1, CVA);
   if (pointer_offset != UnknownOffset)
-    pointer_offset *= static_cast<int64_t>(TSDL->getTypeSizeInBits(base_type));
+    pointer_offset *= static_cast<int64_t>(getTypeSizeBitsCached(base_type));
   else
     // Suggested again by Andy, we treat symbolic array offsets as offset 0
     pointer_offset = 0;
@@ -185,7 +230,7 @@ IRExpressionRenderer::get_gep_offset(GEPOperator *gep_inst,
       inbound_offset = get_gep_offset_at(gep_inst, 2, CVA);
       if (inbound_offset != UnknownOffset)
         inbound_offset *=
-            static_cast<int64_t>(TSDL->getTypeSizeInBits(elem_type));
+            static_cast<int64_t>(getTypeSizeBitsCached(elem_type));
       else
         // Suggested by Andy, we treat symbolic array offsets as offset 0
         inbound_offset = 0;
@@ -389,10 +434,8 @@ string IRExpressionRenderer::construct_gep_expr(GEPOperator *gep_inst) {
             static_cast<unsigned>(fieldIdx) >= struct_type->getNumElements()) {
           break;
         }
-        // getElementOffset works in O(1), it is fast enough and we do not need
-        // to cache the result
         int64_t curr_offset = static_cast<int64_t>(
-            TSDL->getElementOffsetInBits(struct_type, fieldIdx));
+            getStructElementOffsetBitsCached(struct_type, fieldIdx));
 
         if (!gep_expr.empty())
           gep_expr += ".";
@@ -722,6 +765,24 @@ string IRExpressionRenderer::restore_expr(Value *an_expr, int depth) {
     return "PseudoArg";
   }
 
+  constexpr int kMaxRestoreExprDepth = 32;
+  if (depth > kMaxRestoreExprDepth) {
+    return DIA->getVariableName(an_expr);
+  }
+
+  const bool isTopLevel = active_restore_expr_.empty();
+  auto memo_guard = make_scope_exit([&] {
+    if (isTopLevel) {
+      restore_expr_memo_.clear();
+    }
+  });
+
+  const std::pair<const Value *, unsigned> memoKey{an_expr, depth > 0 ? 1u : 0u};
+  auto memoIt = restore_expr_memo_.find(memoKey);
+  if (memoIt != restore_expr_memo_.end()) {
+    return memoIt->second;
+  }
+
   if (!active_restore_expr_.insert(an_expr).second) {
     return DIA->getVariableName(an_expr);
   }
@@ -841,6 +902,7 @@ string IRExpressionRenderer::restore_expr(Value *an_expr, int depth) {
       expr_str += ")";
   }
 
+  restore_expr_memo_.try_emplace(memoKey, expr_str);
   return expr_str;
 }
 
@@ -1140,11 +1202,11 @@ Type *IRExpressionRenderer::get_field_type(Type *ty, int64_t offset) {
   }
 
   Type *aggregate_type = dyn_cast<Type>(ty);
-  uint64_t size = TSDL->getTypeSizeInBits(aggregate_type);
+  uint64_t size = getTypeSizeBitsCached(aggregate_type);
 
   if (aggregate_type->isArrayTy()) {
     Type *result_type = aggregate_type->getArrayElementType();
-    int64_t result_type_size = (int64_t)TSDL->getTypeSizeInBits(result_type);
+    int64_t result_type_size = (int64_t)getTypeSizeBitsCached(result_type);
     if (result_type_size) {
       offset = offset % result_type_size;
       result_type = get_field_type(result_type, offset);
@@ -1161,14 +1223,42 @@ Type *IRExpressionRenderer::get_field_type(Type *ty, int64_t offset) {
 
   int64_t type_offset = static_cast<int64_t>(offset % size);
 
-  unsigned num_fields = aggregate_type->getNumContainedTypes();
-  for (unsigned i = 0; i < num_fields; i++) {
-    Type *field_type = aggregate_type->getContainedType(i);
-    int64_t field_size = (int64_t)TSDL->getTypeSizeInBits(field_type);
-    if (type_offset >= field_size) {
-      type_offset = type_offset - field_size;
-    } else {
-      return get_field_type(field_type, type_offset);
+  if (auto *st = dyn_cast<StructType>(aggregate_type)) {
+    const unsigned num_fields = st->getNumElements();
+    if (num_fields > 0) {
+      if (type_offset < 0) {
+        return get_field_type(st->getElementType(0), type_offset);
+      }
+      Type *field_type = nullptr;
+      int64_t field_rel_offset = 0;
+      {
+        std::lock_guard<std::mutex> lock(layout_cache_mtx_);
+        const auto &offsets = getStructPrefixOffsetsLocked(st);
+        const uint64_t uoff = static_cast<uint64_t>(type_offset);
+        auto ub = std::upper_bound(offsets.begin(), offsets.end(), uoff);
+        if (ub != offsets.begin() && ub != offsets.end()) {
+          unsigned field_idx = static_cast<unsigned>((ub - offsets.begin()) - 1);
+          if (field_idx < num_fields) {
+            field_type = st->getElementType(field_idx);
+            field_rel_offset =
+                type_offset - static_cast<int64_t>(offsets[field_idx]);
+          }
+        }
+      }
+      if (field_type) {
+        return get_field_type(field_type, field_rel_offset);
+      }
+    }
+  } else {
+    unsigned num_fields = aggregate_type->getNumContainedTypes();
+    for (unsigned i = 0; i < num_fields; i++) {
+      Type *field_type = aggregate_type->getContainedType(i);
+      int64_t field_size = (int64_t)getTypeSizeBitsCached(field_type);
+      if (type_offset >= field_size) {
+        type_offset = type_offset - field_size;
+      } else {
+        return get_field_type(field_type, type_offset);
+      }
     }
   }
 

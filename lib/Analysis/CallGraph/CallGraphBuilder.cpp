@@ -7,11 +7,34 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/IR/DebugInfo.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 
 namespace lotus {
+
+namespace {
+
+bool needsTypeHierarchyAndVTables(CallGraphAnalysisType CGType) {
+  switch (CGType) {
+  case CallGraphAnalysisType::CHA:
+  case CallGraphAnalysisType::RTA:
+  case CallGraphAnalysisType::VTA:
+  case CallGraphAnalysisType::OTF:
+    return true;
+  case CallGraphAnalysisType::NORESOLVE:
+  case CallGraphAnalysisType::FLTA:
+  case CallGraphAnalysisType::MLTA:
+  case CallGraphAnalysisType::MLTADF:
+  case CallGraphAnalysisType::KELP:
+  case CallGraphAnalysisType::Invalid:
+    return false;
+  }
+  return false;
+}
+
+} // namespace
 
 std::vector<const llvm::Function *>
 getEntryPoints(const llvm::Module &M,
@@ -89,8 +112,10 @@ CallGraph buildCallGraph(const llvm::Module &M, Resolver &Res,
 
         if (DirectCallee) {
           CG.addCallEdge(Call, DirectCallee);
-          Resolver::FunctionSetTy DirectSet{DirectCallee};
-          Res.handlePossibleTargets(Call, DirectSet);
+          if (RequiresFixpoint) {
+            Resolver::FunctionSetTy DirectSet{DirectCallee};
+            Res.handlePossibleTargets(Call, DirectSet);
+          }
           if (!DirectCallee->isDeclaration() &&
               VisitedFunctions.insert(DirectCallee).second) {
             Worklist.push_back(DirectCallee);
@@ -127,15 +152,27 @@ CallGraph buildCallGraph(const llvm::Module &M, CallGraphAnalysisType CGType,
                          const DIBasedTypeHierarchy *TH,
                          const LLVMVFTableProvider *VTP) {
   std::unique_ptr<LLVMVFTableProvider> OwnedVTP;
-  if (!VTP) {
-    OwnedVTP = std::make_unique<LLVMVFTableProvider>(M);
-    VTP = OwnedVTP.get();
-  }
-
   std::unique_ptr<DIBasedTypeHierarchy> OwnedTH;
-  if (!TH) {
-    OwnedTH = std::make_unique<DIBasedTypeHierarchy>(M);
-    TH = OwnedTH.get();
+  if (needsTypeHierarchyAndVTables(CGType)) {
+    std::unique_ptr<llvm::DebugInfoFinder> SharedDIF;
+    if (!VTP || !TH) {
+      SharedDIF = std::make_unique<llvm::DebugInfoFinder>();
+      SharedDIF->processModule(M);
+    }
+    if (!VTP) {
+      OwnedVTP = std::make_unique<LLVMVFTableProvider>(M, *SharedDIF);
+      VTP = OwnedVTP.get();
+    }
+    if (!TH) {
+      OwnedTH = std::make_unique<DIBasedTypeHierarchy>(M, *SharedDIF);
+      TH = OwnedTH.get();
+    }
+  } else {
+    // NORESOLVE and FPA algorithms do not require DIBasedTypeHierarchy or
+    // LLVMVFTableProvider; passing nullptr avoids unnecessary DebugInfoFinder
+    // scans and virtual-call debug-info extraction.
+    VTP = nullptr;
+    TH = nullptr;
   }
 
   auto Res = Resolver::create(CGType, &M, VTP, TH);
@@ -163,9 +200,15 @@ CallGraph buildCallGraphWithModels(
     Roots = getEntryPoints(M, EntryPointNames);
   }
 
-  LLVMVFTableProvider VTP(M);
-  DIBasedTypeHierarchy TH(M);
-  auto Res = Resolver::create(CGType, &M, &VTP, &TH);
+  std::unique_ptr<LLVMVFTableProvider> OwnedVTP;
+  std::unique_ptr<DIBasedTypeHierarchy> OwnedTH;
+  if (needsTypeHierarchyAndVTables(CGType)) {
+    llvm::DebugInfoFinder SharedDIF;
+    SharedDIF.processModule(M);
+    OwnedVTP = std::make_unique<LLVMVFTableProvider>(M, SharedDIF);
+    OwnedTH = std::make_unique<DIBasedTypeHierarchy>(M, SharedDIF);
+  }
+  auto Res = Resolver::create(CGType, &M, OwnedVTP.get(), OwnedTH.get());
   return buildCallGraph(M, *Res, Roots);
 }
 

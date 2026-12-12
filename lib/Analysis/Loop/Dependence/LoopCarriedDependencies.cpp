@@ -4,13 +4,14 @@
 #include "Analysis/Loop/Dependence/LoopCarriedDependencies.h"
 
 #include "Analysis/CFG/Dominator.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
 #include "llvm/IR/Instructions.h"
 
 #include <cassert>
-#include <queue>
-#include <unordered_set>
 
 namespace lotus {
 namespace analysis {
@@ -20,14 +21,9 @@ void LoopCarriedDependencies::setLoopCarriedDependencies(
     LoopTree *loopNode,
     const noelle::DominatorSummary &DS,
     LoopDependenceGraph &loopDG) {
-  for (auto *edge : loopDG.getEdges()) {
-    edge->setLoopCarried(false);
-  }
-
-  for (auto *edge : loopDG.getEdges()) {
-    if (isALoopCarriedDependence(loopNode, DS, edge)) {
-      edge->setLoopCarried(true);
-    }
+  for (const auto &ownedEdge : loopDG.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
+    edge->setLoopCarried(isALoopCarriedDependence(loopNode, DS, edge));
   }
 }
 
@@ -122,7 +118,8 @@ LoopCarriedDependencies::getLoopCarriedDependenciesForLoop(
     LoopTree *loopNode,
     LoopDependenceGraph &loopDG) {
   std::set<LoopDependenceEdge *> edges;
-  for (auto *edge : loopDG.getEdges()) {
+  for (const auto &ownedEdge : loopDG.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
     if (!edge->isLoopCarried()) {
       continue;
     }
@@ -145,26 +142,26 @@ LoopCarriedDependencies::getLoopCarriedDependenciesForLoop(
     LoopTree *loopNode,
     LoopSCCDAG &sccdag) {
   std::set<LoopDependenceEdge *> edges;
-  assert(sccdag.getLoopDependenceGraph() != nullptr);
-  for (auto *scc : sccdag.getSCCs()) {
-    for (auto *edge : scc->getEdges()) {
-      if (!edge->isLoopCarried()) {
-        continue;
-      }
-      auto *consumerI =
-          llvm::dyn_cast_or_null<llvm::Instruction>(edge->getDst()->getValue());
-      if (consumerI == nullptr ||
-          loopNode->getInnermostLoopThatContains(consumerI) != &loop) {
-        continue;
-      }
-      auto *producerI =
-          llvm::dyn_cast_or_null<llvm::Instruction>(edge->getSrc()->getValue());
-      if (producerI == nullptr ||
-          loopNode->getInnermostLoopThatContains(producerI) == nullptr) {
-        continue;
-      }
-      edges.insert(edge);
+  auto *loopDG = sccdag.getLoopDependenceGraph();
+  assert(loopDG != nullptr);
+  for (const auto &ownedEdge : loopDG->getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
+    if (!edge->isLoopCarried()) {
+      continue;
     }
+    auto *consumerI =
+        llvm::dyn_cast_or_null<llvm::Instruction>(edge->getDst()->getValue());
+    if (consumerI == nullptr ||
+        loopNode->getInnermostLoopThatContains(consumerI) != &loop) {
+      continue;
+    }
+    auto *producerI =
+        llvm::dyn_cast_or_null<llvm::Instruction>(edge->getSrc()->getValue());
+    if (producerI == nullptr ||
+        loopNode->getInnermostLoopThatContains(producerI) == nullptr) {
+      continue;
+    }
+    edges.insert(edge);
   }
   return edges;
 }
@@ -179,32 +176,33 @@ bool LoopCarriedDependencies::canBasicBlockReachHeaderBeforeOther(
   }
 
   auto *header = loop.getHeader();
-  const auto &exitsVector = loop.getLoopExitBasicBlocks();
-  std::set<llvm::BasicBlock *> exits(exitsVector.begin(), exitsVector.end());
-  std::queue<llvm::BasicBlock *> queue;
-  std::unordered_set<llvm::BasicBlock *> enqueued;
-  queue.push(from);
+  if (from == header) {
+    return true;
+  }
+
+  llvm::SmallVector<llvm::BasicBlock *, 16> worklist;
+  llvm::SmallPtrSet<llvm::BasicBlock *, 16> enqueued;
+  worklist.push_back(from);
   enqueued.insert(from);
   bool reachedOther = false;
 
-  while (!queue.empty()) {
-    auto *current = queue.front();
-    queue.pop();
+  while (!worklist.empty()) {
+    auto *current = worklist.pop_back_val();
     if (current == header) {
       return true;
-    }
-    if (exits.count(current) != 0) {
-      continue;
     }
     if (current == other) {
       reachedOther = true;
       continue;
     }
     for (auto *succ : llvm::successors(current)) {
+      if (!loop.isIncluded(succ)) {
+        continue;
+      }
       if (!enqueued.insert(succ).second) {
         continue;
       }
-      queue.push(succ);
+      worklist.push_back(succ);
     }
   }
 

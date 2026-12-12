@@ -2,6 +2,7 @@
 
 #include "Analysis/CallGraph/Resolvers/VTA/TypeAssignmentGraph.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 
@@ -92,7 +93,7 @@ computeSCCDependencies(const TypeAssignmentGraph &TAG, const SCCHolder &SCCs) {
   SCCDependencyGraph Deps;
   Deps.ChildrenOfSCC.resize(SCCs.size());
 
-  llvm::DenseSet<uint32_t> NonRoots;
+  llvm::BitVector NonRoots(static_cast<unsigned>(SCCs.size()), false);
 
   for (uint32_t U = 0; U < TAG.Nodes.size(); ++U) {
     uint32_t SrcSCC = SCCs.SCCOfNode[U];
@@ -103,14 +104,14 @@ computeSCCDependencies(const TypeAssignmentGraph &TAG, const SCCHolder &SCCs) {
       uint32_t DstSCC = SCCs.SCCOfNode[V];
       if (SrcSCC != DstSCC) {
         if (Deps.ChildrenOfSCC[SrcSCC].insert(DstSCC).second) {
-          NonRoots.insert(DstSCC);
+          NonRoots.set(DstSCC);
         }
       }
     }
   }
 
   for (uint32_t I = 0; I < SCCs.size(); ++I) {
-    if (!NonRoots.count(I)) {
+    if (!NonRoots.test(I)) {
       Deps.SCCRoots.push_back(I);
     }
   }

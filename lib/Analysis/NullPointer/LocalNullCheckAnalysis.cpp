@@ -20,6 +20,8 @@
 
 #include "Analysis/NullPointer/API.h"
 
+#include <deque>
+
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
@@ -143,38 +145,55 @@ bool LocalNullCheckAnalysis::mayNull(Value *Ptr, Instruction *Inst) {
 }
 
 void LocalNullCheckAnalysis::run() {
-  // outs() << "Running on " << F->getName() << " (# Ptrs: " << PtrIDMap.size()
-  // << "; # Blocks: " << F->size() << ")\n";
+  if (!PtrIDMap.empty()) {
+    // 1. init dense edge-indexed dataflow facts
+    init();
 
-  // 1. init a map from each instruction to a set of nonnull pointers
-  init();
+    // 2. fixed-point algorithm for null check analysis
+    nca();
 
-  // 2. fixed-point algorithm for null check analysis
-  nca();
-
-  // 3. tag possible null pointers at each instruction
-  tag();
+    // 3. tag possible null pointers at each instruction
+    tag();
+  }
 
   // 4. label unreachable edges
   label();
 }
 
+void LocalNullCheckAnalysis::releaseTemporaryState() {
+  std::vector<BitVector>().swap(DataflowFacts);
+  std::vector<Edge>().swap(IDToEdge);
+  EdgeToID.clear();
+  PtrIDMap.clear();
+  DT.reset();
+}
+
 void LocalNullCheckAnalysis::init() {
-  for (auto &I : instructions(*F)) {
-    if (I.isTerminator()) {
-      for (unsigned K = 0; K < I.getNumSuccessors(); ++K) {
-        DataflowFacts[{&I, K}] = BitVector(PtrIDMap.size());
+  if (IDToEdge.empty()) {
+    // Index 0 is the synthetic entry edge {nullptr, 0}.
+    IDToEdge.emplace_back(nullptr, 0);
+    EdgeToID[{nullptr, 0}] = 0;
+    for (auto &I : instructions(*F)) {
+      if (I.isTerminator()) {
+        for (unsigned K = 0; K < I.getNumSuccessors(); ++K) {
+          unsigned Id = static_cast<unsigned>(IDToEdge.size());
+          IDToEdge.emplace_back(&I, K);
+          EdgeToID[{&I, K}] = Id;
+        }
+      } else {
+        unsigned Id = static_cast<unsigned>(IDToEdge.size());
+        IDToEdge.emplace_back(&I, 0);
+        EdgeToID[{&I, 0}] = Id;
       }
-    } else {
-      DataflowFacts[{&I, 0}] = BitVector(PtrIDMap.size());
     }
   }
-  DataflowFacts[{nullptr, 0}] = BitVector(PtrIDMap.size());
+  const unsigned NumPtrs = static_cast<unsigned>(PtrIDMap.size());
+  DataflowFacts.assign(IDToEdge.size(), BitVector(NumPtrs, false));
 }
 
 void LocalNullCheckAnalysis::tag() {
   BitVector ResultOfMerging;
-  std::vector<Edge> IncomingEdges;
+  SmallVector<unsigned, 4> IncomingEdges;
   for (auto &I : instructions(*F)) {
     auto &B = *I.getParent();
     IncomingEdges.clear();
@@ -183,31 +202,32 @@ void LocalNullCheckAnalysis::tag() {
         auto *Term = (*PIt)->getTerminator();
         for (unsigned K = 0; K < Term->getNumSuccessors(); ++K) {
           if (Term->getSuccessor(K) == I.getParent()) {
-            IncomingEdges.emplace_back(Term, K);
+            IncomingEdges.push_back(EdgeToID.lookup({Term, K}));
           }
         }
       }
     } else {
-      IncomingEdges.emplace_back(I.getPrevNode(), 0);
+      IncomingEdges.push_back(EdgeToID.lookup({I.getPrevNode(), 0}));
     }
-    BitVector *NonNulls;
+    const BitVector *NonNulls;
     if (IncomingEdges.empty()) {
-      NonNulls = &DataflowFacts.at({nullptr, 0});
+      NonNulls = &DataflowFacts[0];
     } else if (IncomingEdges.size() == 1) {
-      NonNulls = &DataflowFacts.at(IncomingEdges[0]);
+      NonNulls = &DataflowFacts[IncomingEdges[0]];
     } else {
       merge(IncomingEdges, ResultOfMerging);
       NonNulls = &ResultOfMerging;
     }
     auto &Orig = InstNonNullMap[&I];
-    for (auto K = 0; K < I.getNumOperands(); ++K) {
+    for (unsigned K = 0; K < I.getNumOperands(); ++K) {
       auto *OpK = I.getOperand(K);
       auto It = PtrIDMap.find(NEA.get(OpK));
       if (It == PtrIDMap.end())
         continue;
       auto OpKMustNonNull = NonNulls->test(It->second);
       if (OpKMustNonNull) {
-        Orig = Orig | (1 << K);
+        if (K < 32)
+          Orig = Orig | (1 << K);
         if (isa<ReturnInst>(&I)) {
           NFA->add(F, OpK);
         } else if (auto *CI = dyn_cast<CallInst>(&I)) {
@@ -221,14 +241,11 @@ void LocalNullCheckAnalysis::tag() {
   }
 }
 
-void LocalNullCheckAnalysis::merge(std::vector<Edge> &IncomingEdges,
+void LocalNullCheckAnalysis::merge(llvm::ArrayRef<unsigned> IncomingEdgeIDs,
                                    BitVector &Result) {
-  auto It = IncomingEdges.begin();
-  Result = DataflowFacts.at(*It++);
-  while (It != IncomingEdges.end()) {
-    auto &NextSet = DataflowFacts.at(*It);
-    Result &= NextSet;
-    It++;
+  Result = DataflowFacts[IncomingEdgeIDs[0]];
+  for (size_t I = 1; I < IncomingEdgeIDs.size(); ++I) {
+    Result &= DataflowFacts[IncomingEdgeIDs[I]];
   }
 }
 
@@ -337,73 +354,91 @@ void LocalNullCheckAnalysis::transfer(Edge E, const BitVector &In,
 }
 
 void LocalNullCheckAnalysis::nca() {
-  std::vector<Edge> WorkList;
-  for (auto &I : instructions(*F)) {
-    if (I.isTerminator()) {
-      for (unsigned K = 0; K < I.getNumSuccessors(); ++K)
-        WorkList.emplace_back(&I, K);
-    } else {
-      WorkList.emplace_back(&I, 0);
+  const unsigned NumEdges = static_cast<unsigned>(IDToEdge.size());
+  if (NumEdges <= 1)
+    return;
+
+  BitVector UnreachableBits(NumEdges, false);
+  for (const auto &UE : UnreachableEdges) {
+    auto It = EdgeToID.find(UE);
+    if (It != EdgeToID.end())
+      UnreachableBits.set(It->second);
+  }
+
+  // Precompute incoming edge IDs for basic-block entry instructions.
+  llvm::DenseMap<BasicBlock *, SmallVector<unsigned, 4>> BlockIncomingEdges;
+  BlockIncomingEdges.reserve(F->size());
+  for (auto &B : *F) {
+    auto &In = BlockIncomingEdges[&B];
+    for (auto *Pred : predecessors(&B)) {
+      auto *Term = Pred->getTerminator();
+      for (unsigned K = 0; K < Term->getNumSuccessors(); ++K) {
+        if (Term->getSuccessor(K) == &B) {
+          In.push_back(EdgeToID.lookup({Term, K}));
+        }
+      }
     }
   }
-  std::reverse(WorkList.begin(), WorkList.end());
 
-  std::vector<Edge> IncomingEdges;
+  std::deque<unsigned> WorkList;
+  BitVector InWorkList(NumEdges, false);
+  for (unsigned Id = 1; Id < NumEdges; ++Id) {
+    if (!UnreachableBits.test(Id)) {
+      WorkList.push_back(Id);
+      InWorkList.set(Id);
+    }
+  }
+
   BitVector ResultOfMerging;
   BitVector ResultOfTransfer;
   while (!WorkList.empty()) {
-    auto Edge = WorkList.back();
-    WorkList.pop_back();
-    if (UnreachableEdges.count(Edge))
-      continue;
+    const unsigned EdgeId = WorkList.front();
+    WorkList.pop_front();
+    InWorkList.reset(EdgeId);
 
-    auto *EdgeInst = Edge.first;
-    auto &EdgeFact =
-        DataflowFacts.at(Edge); // this loop iteration re-compute EdgeFact
+    const Edge E = IDToEdge[EdgeId];
+    auto *EdgeInst = E.first;
+    auto &EdgeFact = DataflowFacts[EdgeId];
 
     // 1. merge
-    IncomingEdges.clear();
+    const BitVector *NonNulls = nullptr;
     if (EdgeInst == &(EdgeInst->getParent()->front())) {
-      auto *B = EdgeInst->getParent();
-      for (auto PIt = pred_begin(B), PE = pred_end(B); PIt != PE; ++PIt) {
-        auto *Term = (*PIt)->getTerminator();
-        for (unsigned K = 0; K < Term->getNumSuccessors(); ++K) {
-          if (Term->getSuccessor(K) == B) {
-            IncomingEdges.emplace_back(Term, K);
-          }
-        }
+      const auto &Incoming = BlockIncomingEdges[EdgeInst->getParent()];
+      if (Incoming.empty()) {
+        NonNulls = &DataflowFacts[0];
+      } else if (Incoming.size() == 1) {
+        NonNulls = &DataflowFacts[Incoming[0]];
+      } else {
+        merge(Incoming, ResultOfMerging);
+        NonNulls = &ResultOfMerging;
       }
     } else {
-      IncomingEdges.emplace_back(EdgeInst->getPrevNode(), 0);
-    }
-    BitVector *NonNulls;
-    if (IncomingEdges.empty()) {
-      NonNulls = &DataflowFacts.at({nullptr, 0});
-    } else if (IncomingEdges.size() == 1) {
-      NonNulls = &DataflowFacts.at(IncomingEdges[0]);
-    } else {
-      merge(IncomingEdges, ResultOfMerging);
-      NonNulls = &ResultOfMerging;
+      NonNulls = &DataflowFacts[EdgeId - 1];
     }
 
     // 2. transfer
-    ResultOfTransfer.clear();
-    transfer(Edge, *NonNulls, ResultOfTransfer);
+    transfer(E, *NonNulls, ResultOfTransfer);
 
-    // 3. add necessary ones to worklist
+    // 3. enqueue changed successors with deduplication
     if (ResultOfTransfer != EdgeFact) {
       EdgeFact.swap(ResultOfTransfer);
       auto *NextInst = EdgeInst->isTerminator()
-                           ? &EdgeInst->getSuccessor(Edge.second)->front()
+                           ? &EdgeInst->getSuccessor(E.second)->front()
                            : EdgeInst->getNextNode();
       if (NextInst->isTerminator()) {
         for (unsigned K = 0; K < NextInst->getNumSuccessors(); ++K) {
-          if (UnreachableEdges.count({NextInst, K}))
-            continue;
-          WorkList.emplace_back(NextInst, K);
+          const unsigned NextId = EdgeToID.lookup({NextInst, K});
+          if (!UnreachableBits.test(NextId) && !InWorkList.test(NextId)) {
+            InWorkList.set(NextId);
+            WorkList.push_back(NextId);
+          }
         }
-      } else if (!UnreachableEdges.count({NextInst, 0})) {
-        WorkList.emplace_back(NextInst, 0);
+      } else {
+        const unsigned NextId = EdgeToID.lookup({NextInst, 0});
+        if (!UnreachableBits.test(NextId) && !InWorkList.test(NextId)) {
+          InWorkList.set(NextId);
+          WorkList.push_back(NextId);
+        }
       }
     }
   }

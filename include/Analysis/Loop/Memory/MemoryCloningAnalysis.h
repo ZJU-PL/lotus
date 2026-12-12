@@ -5,6 +5,8 @@
 #pragma once
 
 #include "Analysis/Loop/Dependence/LoopDependenceGraph.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 #include <memory>
@@ -115,7 +117,10 @@ private:
   std::unordered_set<llvm::Instruction *> storingInstructions;
   std::unordered_set<llvm::Instruction *> loadInstructions;
   std::unordered_set<llvm::Instruction *> nonStoringInstructions;
+  llvm::SmallVector<llvm::Instruction *, 4> lifetimeStarts;
+  llvm::SmallVector<llvm::Instruction *, 4> lifetimeEnds;
   std::vector<std::unique_ptr<OverrideSet>> overrideSets;
+  friend class MemoryCloningAnalysis;
 };
 
 class MemoryCloningAnalysis {
@@ -131,6 +136,9 @@ public:
 
 private:
   std::vector<std::unique_ptr<ClonableMemoryObject>> clonableMemoryLocations;
+  llvm::DenseMap<llvm::Instruction *,
+                 llvm::SmallVector<ClonableMemoryObject *, 2>>
+      objectsByInstruction;
 };
 
 } // namespace loop

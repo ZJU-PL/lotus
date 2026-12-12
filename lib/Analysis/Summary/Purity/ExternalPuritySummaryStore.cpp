@@ -275,7 +275,8 @@ bool ExternalPuritySummaryStore::loadFromFile(StringRef path,
       return false;
     }
 
-    records_[record.functionName] = std::move(record);
+    const std::string key = record.functionName;
+    records_.insert_or_assign(key, std::move(record));
   }
 
   return true;
@@ -290,9 +291,20 @@ bool ExternalPuritySummaryStore::saveToFile(StringRef path,
     return false;
   }
 
+  std::vector<const ExternalPuritySummaryRecord *> sorted;
+  sorted.reserve(records_.size());
+  for (const auto &entry : records_) {
+    sorted.push_back(&entry.second);
+  }
+  llvm::sort(sorted, [](const ExternalPuritySummaryRecord *lhs,
+                        const ExternalPuritySummaryRecord *rhs) {
+    return lhs->functionName < rhs->functionName;
+  });
+
   json::Array summaries;
-  for (const auto &record : records()) {
-    summaries.push_back(toJsonRecord(record));
+  summaries.reserve(sorted.size());
+  for (const auto *record : sorted) {
+    summaries.push_back(toJsonRecord(*record));
   }
 
   json::Object root;
@@ -304,16 +316,17 @@ bool ExternalPuritySummaryStore::saveToFile(StringRef path,
 }
 
 void ExternalPuritySummaryStore::upsert(ExternalPuritySummaryRecord record) {
-  records_[record.functionName] = std::move(record);
+  const std::string key = record.functionName;
+  records_.insert_or_assign(key, std::move(record));
 }
 
 bool ExternalPuritySummaryStore::contains(StringRef functionName) const {
-  return records_.find(functionName.str()) != records_.end();
+  return records_.find(functionName) != records_.end();
 }
 
 const ExternalPuritySummaryRecord *
 ExternalPuritySummaryStore::find(StringRef functionName) const {
-  auto it = records_.find(functionName.str());
+  auto it = records_.find(functionName);
   return it == records_.end() ? nullptr : &it->second;
 }
 
@@ -334,18 +347,22 @@ ExternalPuritySummaryStore::records() const {
 std::vector<ExternalPuritySummaryRecord>
 ExternalPuritySummaryStore::recordsForState(ExternalSummaryState state) const {
   std::vector<ExternalPuritySummaryRecord> result;
-  for (const auto &record : records()) {
-    if (record.state == state) {
-      result.push_back(record);
+  for (const auto &entry : records_) {
+    if (entry.second.state == state) {
+      result.push_back(entry.second);
     }
   }
+  llvm::sort(result, [](const ExternalPuritySummaryRecord &lhs,
+                        const ExternalPuritySummaryRecord &rhs) {
+    return lhs.functionName < rhs.functionName;
+  });
   return result;
 }
 
 bool ExternalPuritySummaryStore::updateState(StringRef functionName,
                                              ExternalSummaryState state,
                                              StringRef note) {
-  auto it = records_.find(functionName.str());
+  auto it = records_.find(functionName);
   if (it == records_.end()) {
     return false;
   }
@@ -361,7 +378,8 @@ std::shared_ptr<ExternalPuritySummaryProvider>
 ExternalPuritySummaryStore::createProvider(bool includeSuggested,
                                            bool includeValidated) const {
   auto provider = std::make_shared<ExternalPuritySummaryProvider>();
-  for (const auto &record : records()) {
+  for (const auto &entry : records_) {
+    const auto &record = entry.second;
     if (record.state == ExternalSummaryState::Rejected) {
       continue;
     }

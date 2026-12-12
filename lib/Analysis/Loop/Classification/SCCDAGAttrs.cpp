@@ -32,17 +32,22 @@ SCCDAGAttrs::SCCDAGAttrs(bool enableFloatAsReal,
     this->memoryCloningAnalysis = this->ownedMemoryCloningAnalysis.get();
   }
 
-  std::set<InductionVariable *> ivs;
-  std::set<InductionVariable *> loopGoverningIVs;
+  llvm::DenseMap<LoopSCC *, llvm::SmallVector<InductionVariable *, 2>> ivsBySCC;
+  llvm::DenseMap<InductionVariable *, LoopGoverningInductionVariable *>
+      loopGoverningByIV;
   for (auto *loop : loopNode->getLoops()) {
-    auto loopIVs = IV.getInductionVariables(*loop);
-    ivs.insert(loopIVs.begin(), loopIVs.end());
+    for (auto *iv : IV.getInductionVariables(*loop)) {
+      if (auto *ivSCC = loopSCCDAG->getSCC(iv->getLoopEntryPHI())) {
+        ivsBySCC[ivSCC].push_back(iv);
+      }
+    }
     auto *giv = IV.getLoopGoverningInductionVariable(*loop);
     if (giv != nullptr) {
-      loopGoverningIVs.insert(giv->getInductionVariable());
+      loopGoverningByIV[giv->getInductionVariable()] = giv;
     }
   }
 
+  static const llvm::SmallVector<InductionVariable *, 2> kEmptyIVs;
   for (auto *scc : loopSCCDAG->getAllSCCs()) {
     std::unique_ptr<GenericSCC> info;
     if (this->checkIfIndependent(scc)) {
@@ -55,8 +60,11 @@ SCCDAGAttrs::SCCDAGAttrs(bool enableFloatAsReal,
             std::get<1>(periodic), std::get<2>(periodic), std::get<3>(periodic),
             std::get<4>(periodic));
       } else {
+        auto ivIt = ivsBySCC.find(scc);
+        const auto &sccIVs =
+            ivIt == ivsBySCC.end() ? kEmptyIVs : ivIt->second;
         auto ivSet = this->checkIfSCCOnlyContainsInductionVariables(
-            scc, loopNode, ivs, loopGoverningIVs);
+            scc, loopNode, sccIVs, loopGoverningByIV);
         if (!ivSet.empty()) {
           info = std::make_unique<LinearInductionVariableSCC>(
               scc, loopNode->getLoop(), this->sccToLoopCarriedDependencies[scc],
@@ -92,18 +100,37 @@ SCCDAGAttrs::SCCDAGAttrs(bool enableFloatAsReal,
 }
 
 void SCCDAGAttrs::collectLoopCarriedDependencies(LoopTree *loopNode) {
-  for (auto *loop : loopNode->getLoops()) {
-    auto edges = LoopCarriedDependencies::getLoopCarriedDependenciesForLoop(
-        *loop, loopNode, *this->sccdag);
-    for (auto *edge : edges) {
-      auto *producerScc = this->sccdag->getSCC(edge->getSrc()->getValue());
-      auto *consumerScc = this->sccdag->getSCC(edge->getDst()->getValue());
-      if (producerScc != nullptr) {
-        this->sccToLoopCarriedDependencies[producerScc].insert(edge);
-      }
-      if (consumerScc != nullptr) {
-        this->sccToLoopCarriedDependencies[consumerScc].insert(edge);
-      }
+  auto *topLoop = loopNode->getLoop();
+  for (const auto &ownedEdge : this->loopDG->getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
+    if (!edge->isLoopCarried()) {
+      continue;
+    }
+    auto *consumerI =
+        llvm::dyn_cast_or_null<llvm::Instruction>(edge->getDst()->getValue());
+    if (consumerI == nullptr) {
+      continue;
+    }
+    auto *consumerLoop = loopNode->getInnermostLoopThatContains(consumerI);
+    if (consumerLoop == nullptr) {
+      continue;
+    }
+    auto *producerI =
+        llvm::dyn_cast_or_null<llvm::Instruction>(edge->getSrc()->getValue());
+    if (producerI == nullptr ||
+        loopNode->getInnermostLoopThatContains(producerI) == nullptr) {
+      continue;
+    }
+    if (consumerLoop == topLoop) {
+      this->topLoopCarriedDependencies.insert(edge);
+    }
+    auto *producerScc = this->sccdag->getSCC(producerI);
+    auto *consumerScc = this->sccdag->getSCC(consumerI);
+    if (producerScc != nullptr) {
+      this->sccToLoopCarriedDependencies[producerScc].insert(edge);
+    }
+    if (consumerScc != nullptr) {
+      this->sccToLoopCarriedDependencies[consumerScc].insert(edge);
     }
   }
 }
@@ -145,7 +172,8 @@ std::unique_ptr<LoopCarriedVariable> SCCDAGAttrs::checkIfReducible(
   }
   auto *phi = *carriedPhis.begin();
   auto variable = std::make_unique<LoopCarriedVariable>(
-      *loopNode->getLoop(), loopNode, *this->loopDG, *this->sccdag, *scc, phi);
+      *loopNode->getLoop(), *this->loopDG, *scc, phi,
+      this->topLoopCarriedDependencies);
   if (!variable->isEvolutionReducibleAcrossLoopIterations()) {
     return nullptr;
   }
@@ -291,31 +319,27 @@ std::set<InductionVariable *>
 SCCDAGAttrs::checkIfSCCOnlyContainsInductionVariables(
     LoopSCC *scc,
     LoopTree *loopNode,
-    const std::set<InductionVariable *> &IVs,
-    const std::set<InductionVariable *> &loopGoverningIVs) const {
-  std::set<InductionVariable *> contained;
-  std::set<llvm::Instruction *> containedInsts;
-  for (auto *iv : IVs) {
-    if (scc->isInternal(iv->getLoopEntryPHI())) {
-      contained.insert(iv);
-      auto all = iv->getAllInstructions();
-      containedInsts.insert(all.begin(), all.end());
-    }
-  }
-  if (contained.empty()) {
+    const llvm::SmallVectorImpl<InductionVariable *> &sccIVs,
+    const llvm::DenseMap<InductionVariable *, LoopGoverningInductionVariable *>
+        &loopGoverningByIV) const {
+  if (sccIVs.empty()) {
     return {};
   }
 
+  std::set<InductionVariable *> contained;
+  llvm::DenseSet<llvm::Instruction *> containedInsts;
+  for (auto *iv : sccIVs) {
+    contained.insert(iv);
+    auto all = iv->getAllInstructions();
+    containedInsts.insert(all.begin(), all.end());
+  }
+
   for (auto *iv : contained) {
-    if (loopGoverningIVs.count(iv) == 0) {
+    auto givIt = loopGoverningByIV.find(iv);
+    if (givIt == loopGoverningByIV.end() || givIt->second == nullptr) {
       continue;
     }
-    auto *ivLoop =
-        loopNode->getInnermostLoopThatContains(iv->getLoopEntryPHI());
-    assert(ivLoop != nullptr);
-    const auto &exitBlocks = ivLoop->getLoopExitBasicBlocks();
-    LoopGoverningInductionVariable attribution(loopNode->getLoop(), *iv, *scc,
-                                               exitBlocks);
+    const auto &attribution = *givIt->second;
     if (!attribution.isSCCContainingIVWellFormed()) {
       return {};
     }
@@ -334,8 +358,8 @@ SCCDAGAttrs::checkIfSCCOnlyContainsInductionVariables(
     containedInsts.insert(derivation.begin(), derivation.end());
   }
 
-  for (const auto &pair : scc->internalNodePairs()) {
-    auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(pair.first);
+  for (auto *node : scc->getInternalNodesRef()) {
+    auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(node->getValue());
     if (inst != nullptr && containedInsts.count(inst) == 0) {
       return {};
     }
@@ -346,16 +370,24 @@ SCCDAGAttrs::checkIfSCCOnlyContainsInductionVariables(
 std::set<llvm::Instruction *> SCCDAGAttrs::checkIfRecomputable(
     LoopSCC *scc,
     LoopTree *loopNode) const {
-  for (auto *edge : scc->getEdges()) {
-    if (edge->getKind() == LoopDependenceEdgeKind::Memory) {
-      return {};
-    }
-  }
-
   auto it = this->sccToLoopCarriedDependencies.find(scc);
   if (it == this->sccToLoopCarriedDependencies.end()) {
     return {};
   }
+
+  for (auto *node : scc->getInternalNodesRef()) {
+    for (auto *edge : node->getOutgoingEdges()) {
+      if (edge != nullptr && edge->getKind() == LoopDependenceEdgeKind::Memory) {
+        return {};
+      }
+    }
+    for (auto *edge : node->getIncomingEdges()) {
+      if (edge != nullptr && edge->getKind() == LoopDependenceEdgeKind::Memory) {
+        return {};
+      }
+    }
+  }
+
   std::set<llvm::Instruction *> values;
   auto *topLoop = loopNode->getLoop();
   for (auto *dep : it->second) {

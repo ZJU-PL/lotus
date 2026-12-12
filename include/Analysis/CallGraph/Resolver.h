@@ -5,9 +5,11 @@
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallVector.h"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -63,9 +65,15 @@ public:
          const LLVMVFTableProvider *VTP, const DIBasedTypeHierarchy *TH);
 
 protected:
+  void ensureAddressTakenIndex();
+
   const llvm::Module *M = nullptr;
   const LLVMVFTableProvider *VTP = nullptr;
   std::optional<std::vector<const llvm::Function *>> AddressTakenFunctions;
+  llvm::DenseMap<uint64_t, llvm::SmallVector<const llvm::Function *, 4>>
+      NonVarArgAddrTakenBySig;
+  llvm::SmallVector<const llvm::Function *, 8> VarArgAddrTaken;
+  bool AddrTakenIndexBuilt = false;
 };
 
 class NOResolver : public Resolver {

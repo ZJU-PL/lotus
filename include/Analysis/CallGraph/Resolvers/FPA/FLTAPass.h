@@ -9,6 +9,10 @@ class FLTAPass : public CallGraphPass {
 public:
   llvm::DenseMap<size_t, FuncSet> MatchedFuncsMap;
   llvm::DenseMap<size_t, FuncSet> MatchedICallTypeMap;
+  llvm::DenseMap<unsigned, llvm::SmallVector<llvm::Function *, 8>>
+      NonVarArgAddrTakenByArity;
+  llvm::SmallVector<llvm::Function *, 8> VarArgAddrTakenFuncs;
+  bool AddrTakenIndexBuilt = false;
 
   FLTAPass(GlobalContext *Ctx_) : CallGraphPass(Ctx_) {
     ID = "first layer type analysis";

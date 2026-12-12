@@ -142,27 +142,31 @@ bool KELPPass::doInitialization(Module *M) {
     // Map the declaration functions to actual ones
     // NOTE: to delete an item, must iterate by reference
     for (auto &SF : Ctx->sigFuncsMap) {
-      // 遍历所有的external link function
+      SmallVector<Function *, 4> Decls;
       for (auto *F : SF.second) {
-        if (!F)
-          continue;
-        // 保留外部链接的函数
-        if (F->isDeclaration()) {
-          SF.second.erase(F);
-          if (Function *AF = Ctx->GlobalFuncMap[F->getGUID()])
-            SF.second.insert(AF);
-        }
+        if (F && F->isDeclaration())
+          Decls.push_back(F);
+      }
+      for (auto *F : Decls) {
+        SF.second.erase(F);
+        auto It = Ctx->GlobalFuncMap.find(F->getGUID());
+        if (It != Ctx->GlobalFuncMap.end() && It->second)
+          SF.second.insert(It->second);
       }
     }
 
     for (auto &TF : typeIdxFuncsMap) {
       for (auto &IF : TF.second) {
+        SmallVector<Function *, 4> Decls;
         for (auto *F : IF.second) {
-          if (F->isDeclaration()) {
-            IF.second.erase(F);
-            if (Function *AF = Ctx->GlobalFuncMap[F->getGUID()])
-              IF.second.insert(AF);
-          }
+          if (F && F->isDeclaration())
+            Decls.push_back(F);
+        }
+        for (auto *F : Decls) {
+          IF.second.erase(F);
+          auto It = Ctx->GlobalFuncMap.find(F->getGUID());
+          if (It != Ctx->GlobalFuncMap.end() && It->second)
+            IF.second.insert(It->second);
         }
       }
     }

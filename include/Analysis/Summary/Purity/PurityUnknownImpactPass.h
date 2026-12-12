@@ -16,6 +16,7 @@ namespace analysis {
 namespace purity {
 
 class DeclarationSummaryProvider;
+class FunctionPurityAnalysis;
 
 struct UnknownCalleeImpact {
   std::string symbolName;
@@ -34,6 +35,9 @@ public:
       PurityUnknownImpactPassOptions options = {});
 
   std::vector<UnknownCalleeImpact> rankUnknownCallees(llvm::Module &module) const;
+  std::vector<UnknownCalleeImpact>
+  rankUnknownCallees(llvm::Module &module,
+                     const FunctionPurityAnalysis &analysis) const;
 
 private:
   PurityUnknownImpactPassOptions options_;

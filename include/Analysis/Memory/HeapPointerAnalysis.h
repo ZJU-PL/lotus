@@ -1,9 +1,9 @@
 #pragma once
 
-#include <set>
 #include <string>
 
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseSet.h>
 #include <llvm/IR/Module.h>
 
 class DyckAliasAnalysis;
@@ -16,7 +16,7 @@ namespace lotus {
 /// their own library profiles.
 class HeapPointerAnalysis {
   DyckAliasAnalysis *Alias = nullptr;
-  std::set<DyckGraphNode *> MayHeap;
+  llvm::DenseSet<DyckGraphNode *> MayHeap;
 
 public:
   void analyze(llvm::Module &module, DyckAliasAnalysis &alias,

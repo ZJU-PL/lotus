@@ -32,12 +32,6 @@ LoopStructure::LoopStructure(llvm::Loop *loop) {
     if (loop->isLoopLatch(bb)) {
       this->latchBBs.insert(bb);
     }
-
-    for (auto &inst : *bb) {
-      if (loop->isLoopInvariant(&inst)) {
-        this->invariants.insert(&inst);
-      }
-    }
   }
 
   llvm::SmallVector<llvm::BasicBlock *, 10> exits;
@@ -48,6 +42,11 @@ LoopStructure::LoopStructure(llvm::Loop *loop) {
       edges;
   loop->getExitEdges(edges);
   this->exitEdges.assign(edges.begin(), edges.end());
+  for (const auto &edge : this->exitEdges) {
+    if (edge.first != nullptr) {
+      this->exitTerminators.insert(edge.first->getTerminator());
+    }
+  }
 }
 
 uint64_t LoopStructure::getID(void) const {
@@ -145,12 +144,7 @@ LoopStructure::getLoopExitBasicBlocks(void) const {
 }
 
 bool LoopStructure::isALoopExit(llvm::Instruction *instruction) const {
-  for (const auto &edge : this->exitEdges) {
-    if (edge.first->getTerminator() == instruction) {
-      return true;
-    }
-  }
-  return false;
+  return this->exitTerminators.contains(instruction);
 }
 
 const std::vector<std::pair<llvm::BasicBlock *, llvm::BasicBlock *>> &

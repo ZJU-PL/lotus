@@ -197,6 +197,17 @@ InductionVariableManager::InductionVariableManager(
         continue;
       }
 
+      auto *rawIV = IV.get();
+      for (auto *ivInst : rawIV->getAllInstructions()) {
+        this->ivsByInstruction[ivInst].push_back(rawIV);
+        this->ivByLoopAndInstruction.try_emplace(
+            std::make_pair(subOrRootLoop, ivInst), rawIV);
+      }
+      for (auto *derivedInst : rawIV->getDerivedSCEVInstructions()) {
+        this->derivedIVByLoopAndInstruction.try_emplace(
+            std::make_pair(subOrRootLoop, derivedInst), rawIV);
+      }
+
       owned.push_back(std::move(IV));
     }
 
@@ -228,13 +239,9 @@ InductionVariableManager::getInductionVariables(llvm::Instruction *inst) const {
     return result;
   }
 
-  for (const auto &loopIVPair : this->ownedIVs) {
-    for (const auto &ownedIV : loopIVPair.second) {
-      auto *iv = ownedIV.get();
-      if (iv != nullptr && iv->isIVInstruction(inst)) {
-        result.insert(iv);
-      }
-    }
+  auto it = this->ivsByInstruction.find(inst);
+  if (it != this->ivsByInstruction.end()) {
+    result.insert(it->second.begin(), it->second.end());
   }
   return result;
 }
@@ -258,17 +265,13 @@ InductionVariable *InductionVariableManager::getInductionVariable(
   if (inst == nullptr) {
     return nullptr;
   }
-  for (auto *iv : this->getInductionVariables(loop)) {
-    if (iv != nullptr && iv->isIVInstruction(inst)) {
-      return iv;
-    }
-  }
-  return nullptr;
+  auto it = this->ivByLoopAndInstruction.find(std::make_pair(&loop, inst));
+  return it == this->ivByLoopAndInstruction.end() ? nullptr : it->second;
 }
 
 bool InductionVariableManager::doesContributeToComputeAnInductionVariable(
     llvm::Instruction *inst) const {
-  return !this->getInductionVariables(inst).empty();
+  return inst != nullptr && this->ivsByInstruction.count(inst) != 0;
 }
 
 InductionVariable *InductionVariableManager::getDerivingInductionVariable(
@@ -277,13 +280,9 @@ InductionVariable *InductionVariableManager::getDerivingInductionVariable(
   if (derivedInstruction == nullptr) {
     return nullptr;
   }
-  for (auto *iv : this->getInductionVariables(loop)) {
-    if (iv != nullptr &&
-        iv->isDerivedFromIVInstructions(derivedInstruction)) {
-      return iv;
-    }
-  }
-  return nullptr;
+  auto it = this->derivedIVByLoopAndInstruction.find(
+      std::make_pair(&loop, derivedInstruction));
+  return it == this->derivedIVByLoopAndInstruction.end() ? nullptr : it->second;
 }
 
 LoopGoverningInductionVariable *

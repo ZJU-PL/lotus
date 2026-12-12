@@ -57,15 +57,42 @@ std::optional<UniqueIRID> UniqueIRReader::getInstructionID(
   return constant ? getID(*constant) : std::nullopt;
 }
 
+std::optional<UniqueIRID> UniqueIRReader::getInstructionID(
+    const llvm::Instruction *instruction, unsigned kind_id) {
+  if (!instruction) {
+    return std::nullopt;
+  }
+  auto constant = getConstFromNode(instruction->getMetadata(kind_id), 0);
+  return constant ? getID(*constant) : std::nullopt;
+}
+
 std::optional<UniqueIRID> UniqueIRReader::getBasicBlockID(
     const llvm::BasicBlock *basic_block) {
   auto constant = getBasicBlockConstID(basic_block);
   return constant ? getID(*constant) : std::nullopt;
 }
 
+std::optional<UniqueIRID> UniqueIRReader::getBasicBlockID(
+    const llvm::BasicBlock *basic_block, unsigned kind_id) {
+  if (!basic_block || basic_block->empty()) {
+    return std::nullopt;
+  }
+  auto constant = getConstFromNode(basic_block->front().getMetadata(kind_id), 0);
+  return constant ? getID(*constant) : std::nullopt;
+}
+
 std::optional<UniqueIRID> UniqueIRReader::getFunctionID(
     const llvm::Function *function) {
   auto constant = getFunctionConstID(function);
+  return constant ? getID(*constant) : std::nullopt;
+}
+
+std::optional<UniqueIRID> UniqueIRReader::getFunctionID(
+    const llvm::Function *function, unsigned kind_id) {
+  if (!function) {
+    return std::nullopt;
+  }
+  auto constant = getConstFromNode(function->getMetadata(kind_id), 0);
   return constant ? getID(*constant) : std::nullopt;
 }
 

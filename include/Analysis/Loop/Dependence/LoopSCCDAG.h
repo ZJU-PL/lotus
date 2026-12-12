@@ -23,6 +23,8 @@
 #pragma once
 
 #include "Analysis/Loop/Dependence/LoopDependenceGraph.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
 
 #include <cstdint>
 #include <functional>
@@ -65,6 +67,9 @@ public:
   bool isIncludedInLoop(void) const;
 
   std::vector<LoopDependenceNode *> getNodes(void) const;
+  const std::vector<LoopDependenceNode *> &getInternalNodesRef(void) const {
+    return this->internalNodes;
+  }
   std::vector<LoopSCC *> getPredecessors(void) const;
   std::vector<LoopSCC *> getSuccessors(void) const;
   std::vector<LoopSCCDAGEdge *> getIncomingEdges(void) const;
@@ -100,6 +105,8 @@ private:
   uint64_t id;
   std::vector<LoopDependenceNode *> internalNodes;
   std::vector<LoopDependenceNode *> externalNodes;
+  llvm::DenseMap<llvm::Value *, LoopDependenceNode *> internalNodeByValue;
+  llvm::DenseMap<llvm::Value *, LoopDependenceNode *> externalNodeByValue;
   std::vector<LoopSCC *> predecessors;
   std::vector<LoopSCC *> successors;
   std::vector<LoopSCCDAGEdge *> incomingEdges;
@@ -138,14 +145,14 @@ private:
   std::vector<std::unique_ptr<LoopSCCDAGEdge>> ownedEdges;
   std::vector<LoopSCC *> includedSCCs;
   std::vector<LoopSCC *> allSCCs;
-  std::map<std::pair<LoopSCC *, LoopSCC *>, LoopSCCDAGEdge *> edgeBySCCPair;
-  std::unordered_map<LoopDependenceNode *, LoopSCC *> sccByNode;
-  std::unordered_map<llvm::Value *, LoopSCC *> sccByValue;
-  std::unordered_map<const LoopSCC *, uint32_t> sccIndexes;
-  std::unordered_map<const LoopSCC *, std::unordered_set<const LoopSCC *>>
-      reachableSCCs;
+  llvm::DenseMap<std::pair<LoopSCC *, LoopSCC *>, LoopSCCDAGEdge *>
+      edgeBySCCPair;
+  llvm::DenseMap<LoopDependenceNode *, LoopSCC *> sccByNode;
+  llvm::DenseMap<llvm::Value *, LoopSCC *> sccByValue;
+  mutable std::vector<llvm::BitVector> reachableMatrix;
+  mutable bool reachabilityComputed{false};
 
-  void computeReachabilityAmongSCCs(void);
+  void computeReachabilityAmongSCCs(void) const;
 };
 
 } // namespace loop

@@ -3,13 +3,14 @@
  */
 #include "Analysis/Loop/Dependence/LoopSCCDAG.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Value.h"
 
 #include <algorithm>
 #include <cassert>
-#include <queue>
-#include <set>
+#include <limits>
 
 namespace lotus {
 namespace analysis {
@@ -17,22 +18,31 @@ namespace loop {
 
 namespace {
 
+constexpr uint64_t kUnvisited = std::numeric_limits<uint64_t>::max();
+
 struct TarjanState {
   uint64_t nextIndex{0};
-  std::unordered_map<LoopDependenceNode *, uint64_t> index;
-  std::unordered_map<LoopDependenceNode *, uint64_t> lowlink;
-  std::unordered_set<LoopDependenceNode *> onStack;
+  std::vector<uint64_t> index;
+  std::vector<uint64_t> lowlink;
+  std::vector<uint8_t> onStack;
   std::vector<LoopDependenceNode *> stack;
+
+  explicit TarjanState(size_t numNodes)
+      : index(numNodes, kUnvisited), lowlink(numNodes, 0),
+        onStack(numNodes, 0) {
+    stack.reserve(numNodes);
+  }
 };
 
 void strongConnect(LoopDependenceNode *node,
                    TarjanState &state,
                    std::vector<std::vector<LoopDependenceNode *>> &components) {
-  state.index[node] = state.nextIndex;
-  state.lowlink[node] = state.nextIndex;
+  const uint64_t nodeID = node->getID();
+  state.index[nodeID] = state.nextIndex;
+  state.lowlink[nodeID] = state.nextIndex;
   state.nextIndex++;
   state.stack.push_back(node);
-  state.onStack.insert(node);
+  state.onStack[nodeID] = 1;
 
   for (auto *edge : node->getOutgoingEdges()) {
     auto *succ = edge->getDst();
@@ -40,15 +50,18 @@ void strongConnect(LoopDependenceNode *node,
       continue;
     }
 
-    if (state.index.find(succ) == state.index.end()) {
+    const uint64_t succID = succ->getID();
+    if (state.index[succID] == kUnvisited) {
       strongConnect(succ, state, components);
-      state.lowlink[node] = std::min(state.lowlink[node], state.lowlink[succ]);
-    } else if (state.onStack.count(succ) != 0) {
-      state.lowlink[node] = std::min(state.lowlink[node], state.index[succ]);
+      state.lowlink[nodeID] =
+          std::min(state.lowlink[nodeID], state.lowlink[succID]);
+    } else if (state.onStack[succID] != 0) {
+      state.lowlink[nodeID] =
+          std::min(state.lowlink[nodeID], state.index[succID]);
     }
   }
 
-  if (state.lowlink[node] != state.index[node]) {
+  if (state.lowlink[nodeID] != state.index[nodeID]) {
     return;
   }
 
@@ -56,7 +69,7 @@ void strongConnect(LoopDependenceNode *node,
   while (!state.stack.empty()) {
     auto *current = state.stack.back();
     state.stack.pop_back();
-    state.onStack.erase(current);
+    state.onStack[current->getID()] = 0;
     component.push_back(current);
     if (current == node) {
       break;
@@ -177,7 +190,7 @@ std::vector<LoopSCCDAGEdge *> LoopSCC::getOutgoingEdges(void) const {
 
 std::vector<LoopDependenceEdge *> LoopSCC::getEdges(void) const {
   std::vector<LoopDependenceEdge *> edges;
-  std::set<LoopDependenceEdge *> seen;
+  llvm::SmallPtrSet<LoopDependenceEdge *, 16> seen;
   for (auto *node : this->internalNodes) {
     for (auto *edge : node->getOutgoingEdges()) {
       if (edge != nullptr && seen.insert(edge).second) {
@@ -214,35 +227,20 @@ LoopSCC::externalNodePairs(void) const {
 }
 
 bool LoopSCC::isInternal(llvm::Value *value) const {
-  for (auto *node : this->internalNodes) {
-    if (node->getValue() == value) {
-      return true;
-    }
-  }
-  return false;
+  return this->internalNodeByValue.count(value) != 0;
 }
 
 bool LoopSCC::isExternal(llvm::Value *value) const {
-  for (auto *node : this->externalNodes) {
-    if (node->getValue() == value) {
-      return true;
-    }
-  }
-  return false;
+  return this->externalNodeByValue.count(value) != 0;
 }
 
 LoopDependenceNode *LoopSCC::fetchNode(llvm::Value *value) const {
-  for (auto *node : this->internalNodes) {
-    if (node->getValue() == value) {
-      return node;
-    }
+  auto it = this->internalNodeByValue.find(value);
+  if (it != this->internalNodeByValue.end()) {
+    return it->second;
   }
-  for (auto *node : this->externalNodes) {
-    if (node->getValue() == value) {
-      return node;
-    }
-  }
-  return nullptr;
+  auto extIt = this->externalNodeByValue.find(value);
+  return extIt == this->externalNodeByValue.end() ? nullptr : extIt->second;
 }
 
 int64_t LoopSCC::numberOfInstructions(void) const {
@@ -269,7 +267,14 @@ bool LoopSCC::iterateOverInstructions(
 
 bool LoopSCC::iterateOverAllInstructions(
     const std::function<bool(llvm::Instruction *)> &funcToInvoke) const {
-  for (auto *node : this->getNodes()) {
+  for (auto *node : this->internalNodes) {
+    if (auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(node->getValue())) {
+      if (funcToInvoke(inst)) {
+        return true;
+      }
+    }
+  }
+  for (auto *node : this->externalNodes) {
     if (auto *inst = llvm::dyn_cast_or_null<llvm::Instruction>(node->getValue())) {
       if (funcToInvoke(inst)) {
         return true;
@@ -291,7 +296,12 @@ bool LoopSCC::iterateOverValues(
 
 bool LoopSCC::iterateOverAllValues(
     const std::function<bool(llvm::Value *)> &funcToInvoke) const {
-  for (auto *node : this->getNodes()) {
+  for (auto *node : this->internalNodes) {
+    if (funcToInvoke(node->getValue())) {
+      return true;
+    }
+  }
+  for (auto *node : this->externalNodes) {
     if (funcToInvoke(node->getValue())) {
       return true;
     }
@@ -300,18 +310,20 @@ bool LoopSCC::iterateOverAllValues(
 }
 
 LoopSCCDAG::LoopSCCDAG(LoopDependenceGraph &graph) : graph{&graph} {
-  TarjanState state;
-  std::vector<std::vector<LoopDependenceNode *>> components;
-
   this->internalNodes = graph.getInternalNodes();
   this->allNodes = graph.getNodes();
-  std::sort(this->allNodes.begin(), this->allNodes.end(),
-            [](LoopDependenceNode *lhs, LoopDependenceNode *rhs) {
-              return lhs->getID() < rhs->getID();
-            });
+  uint64_t maxNodeID = 0;
+  for (auto *node : this->allNodes) {
+    if (node->getID() >= maxNodeID) {
+      maxNodeID = node->getID() + 1;
+    }
+  }
+
+  TarjanState state(static_cast<size_t>(maxNodeID));
+  std::vector<std::vector<LoopDependenceNode *>> components;
 
   for (auto *node : this->allNodes) {
-    if (state.index.find(node) == state.index.end()) {
+    if (state.index[node->getID()] == kUnvisited) {
       strongConnect(node, state, components);
     }
   }
@@ -322,13 +334,19 @@ LoopSCCDAG::LoopSCCDAG(LoopDependenceGraph &graph) : graph{&graph} {
               return lhs.front()->getID() < rhs.front()->getID();
             });
 
+  this->ownedSCCs.reserve(components.size());
+  this->allSCCs.reserve(components.size());
+  this->sccByNode.reserve(this->allNodes.size());
+  this->sccByValue.reserve(this->allNodes.size());
+
   for (auto &component : components) {
     bool includedInLoop = false;
     for (auto *node : component) {
       includedInLoop |= node->isInternal();
     }
+    const bool hasCycle = componentHasCycle(component);
     auto owned = std::unique_ptr<LoopSCC>(new LoopSCC(
-        this->ownedSCCs.size(), component, componentHasCycle(component),
+        this->ownedSCCs.size(), std::move(component), hasCycle,
         includedInLoop));
     auto *raw = owned.get();
     this->ownedSCCs.push_back(std::move(owned));
@@ -336,11 +354,13 @@ LoopSCCDAG::LoopSCCDAG(LoopDependenceGraph &graph) : graph{&graph} {
     if (includedInLoop) {
       this->includedSCCs.push_back(raw);
     }
-    for (auto *node : component) {
+    raw->internalNodeByValue.reserve(raw->internalNodes.size());
+    for (auto *node : raw->internalNodes) {
       this->sccByNode[node] = raw;
       auto *value = node->getValue();
       if (value != nullptr) {
         this->sccByValue[value] = raw;
+        raw->internalNodeByValue.try_emplace(value, node);
       }
     }
   }
@@ -350,30 +370,35 @@ LoopSCCDAG::LoopSCCDAG(LoopDependenceGraph &graph) : graph{&graph} {
   };
   for (auto &ownedSCC : this->ownedSCCs) {
     auto *scc = ownedSCC.get();
-    std::set<LoopDependenceNode *> members(scc->internalNodes.begin(),
-                                           scc->internalNodes.end());
-    std::set<LoopDependenceNode *> externalNodes;
+    llvm::SmallPtrSet<LoopDependenceNode *, 16> externalSet;
     for (auto *node : scc->internalNodes) {
       for (auto *edge : node->getOutgoingEdges()) {
         auto *dst = edge ? edge->getDst() : nullptr;
-        if (dst != nullptr && members.count(dst) == 0) {
-          externalNodes.insert(dst);
+        if (dst != nullptr && this->sccByNode.lookup(dst) != scc &&
+            externalSet.insert(dst).second) {
+          scc->externalNodes.push_back(dst);
         }
       }
       for (auto *edge : node->getIncomingEdges()) {
         auto *src = edge ? edge->getSrc() : nullptr;
-        if (src != nullptr && members.count(src) == 0) {
-          externalNodes.insert(src);
+        if (src != nullptr && this->sccByNode.lookup(src) != scc &&
+            externalSet.insert(src).second) {
+          scc->externalNodes.push_back(src);
         }
       }
     }
-    scc->externalNodes.assign(externalNodes.begin(), externalNodes.end());
-    std::sort(scc->internalNodes.begin(), scc->internalNodes.end(), nodeSorter);
     std::sort(scc->externalNodes.begin(), scc->externalNodes.end(), nodeSorter);
+    scc->externalNodeByValue.reserve(scc->externalNodes.size());
+    for (auto *extNode : scc->externalNodes) {
+      if (auto *val = extNode->getValue()) {
+        scc->externalNodeByValue.try_emplace(val, extNode);
+      }
+    }
   }
 
   for (auto *node : this->allNodes) {
-    auto *srcSCC = this->sccByNode.at(node);
+    auto *srcSCC = this->sccByNode.lookup(node);
+    assert(srcSCC != nullptr);
     for (auto *edge : node->getOutgoingEdges()) {
       auto *dst = edge->getDst();
       if (dst == nullptr) {
@@ -425,7 +450,15 @@ LoopSCCDAG::LoopSCCDAG(LoopDependenceGraph &graph) : graph{&graph} {
                 return lhs->getDst()->getID() < rhs->getDst()->getID();
               });
   }
-  this->computeReachabilityAmongSCCs();
+
+  std::sort(this->ownedEdges.begin(), this->ownedEdges.end(),
+            [](const std::unique_ptr<LoopSCCDAGEdge> &lhs,
+               const std::unique_ptr<LoopSCCDAGEdge> &rhs) {
+              if (lhs->getSrc()->getID() != rhs->getSrc()->getID()) {
+                return lhs->getSrc()->getID() < rhs->getSrc()->getID();
+              }
+              return lhs->getDst()->getID() < rhs->getDst()->getID();
+            });
 }
 
 LoopDependenceGraph *LoopSCCDAG::getLoopDependenceGraph(void) const {
@@ -433,39 +466,26 @@ LoopDependenceGraph *LoopSCCDAG::getLoopDependenceGraph(void) const {
 }
 
 std::vector<LoopSCC *> LoopSCCDAG::getSCCs(void) const {
-  return this->getInternalSCCs();
+  return this->includedSCCs;
 }
 
 std::vector<LoopSCC *> LoopSCCDAG::getInternalSCCs(void) const {
-  auto sccs = this->includedSCCs;
-  std::sort(sccs.begin(), sccs.end(),
-            [](LoopSCC *lhs, LoopSCC *rhs) {
-              return lhs->getID() < rhs->getID();
-            });
-  return sccs;
+  return this->includedSCCs;
 }
 
 std::vector<LoopSCC *> LoopSCCDAG::getExternalSCCs(void) const {
   std::vector<LoopSCC *> sccs;
+  sccs.reserve(this->allSCCs.size() - this->includedSCCs.size());
   for (auto *scc : this->allSCCs) {
     if (scc != nullptr && !scc->isIncludedInLoop()) {
       sccs.push_back(scc);
     }
   }
-  std::sort(sccs.begin(), sccs.end(),
-            [](LoopSCC *lhs, LoopSCC *rhs) {
-              return lhs->getID() < rhs->getID();
-            });
   return sccs;
 }
 
 std::vector<LoopSCC *> LoopSCCDAG::getAllSCCs(void) const {
-  auto sccs = this->allSCCs;
-  std::sort(sccs.begin(), sccs.end(),
-            [](LoopSCC *lhs, LoopSCC *rhs) {
-              return lhs->getID() < rhs->getID();
-            });
-  return sccs;
+  return this->allSCCs;
 }
 
 std::vector<LoopSCCDAGEdge *> LoopSCCDAG::getEdges(void) const {
@@ -474,13 +494,6 @@ std::vector<LoopSCCDAGEdge *> LoopSCCDAG::getEdges(void) const {
   for (const auto &edge : this->ownedEdges) {
     edges.push_back(edge.get());
   }
-  std::sort(edges.begin(), edges.end(),
-            [](LoopSCCDAGEdge *lhs, LoopSCCDAGEdge *rhs) {
-              if (lhs->getSrc()->getID() != rhs->getSrc()->getID()) {
-                return lhs->getSrc()->getID() < rhs->getSrc()->getID();
-              }
-              return lhs->getDst()->getID() < rhs->getDst()->getID();
-            });
   return edges;
 }
 
@@ -495,8 +508,9 @@ bool LoopSCCDAG::doesItContain(llvm::Instruction *inst) const {
 
 bool LoopSCCDAG::iterateOverLiveInAndLiveOut(
     const std::function<bool(llvm::Value *)> &funcToInvoke) const {
-  for (auto *scc : this->getExternalSCCs()) {
-    if (scc != nullptr && scc->iterateOverValues(funcToInvoke)) {
+  for (auto *scc : this->allSCCs) {
+    if (scc != nullptr && !scc->isIncludedInLoop() &&
+        scc->iterateOverValues(funcToInvoke)) {
       return true;
     }
   }
@@ -505,8 +519,20 @@ bool LoopSCCDAG::iterateOverLiveInAndLiveOut(
 
 bool LoopSCCDAG::orderedBefore(const LoopSCC *early,
                                const LoopSCC *late) const {
-  auto it = this->reachableSCCs.find(early);
-  return it != this->reachableSCCs.end() && it->second.count(late) != 0;
+  if (early == nullptr || late == nullptr) {
+    return false;
+  }
+  const uint64_t earlyID = early->getID();
+  const uint64_t lateID = late->getID();
+  if (earlyID >= this->ownedSCCs.size() || lateID >= this->ownedSCCs.size() ||
+      this->ownedSCCs[earlyID].get() != early ||
+      this->ownedSCCs[lateID].get() != late) {
+    return false;
+  }
+  if (!this->reachabilityComputed) {
+    this->computeReachabilityAmongSCCs();
+  }
+  return this->reachableMatrix[earlyID].test(static_cast<unsigned>(lateID));
 }
 
 bool LoopSCCDAG::orderedBefore(const LoopSCC *early,
@@ -530,38 +556,54 @@ bool LoopSCCDAG::orderedBefore(const SCCSet &earlies,
 }
 
 uint32_t LoopSCCDAG::getSCCIndex(const LoopSCC *scc) const {
-  auto it = this->sccIndexes.find(scc);
-  assert(it != this->sccIndexes.end());
-  return it->second;
+  assert(scc != nullptr && scc->getID() < this->ownedSCCs.size() &&
+         this->ownedSCCs[scc->getID()].get() == scc);
+  return static_cast<uint32_t>(scc->getID());
 }
 
-void LoopSCCDAG::computeReachabilityAmongSCCs(void) {
-  this->reachableSCCs.clear();
-  this->sccIndexes.clear();
-  uint32_t index = 0;
-  for (const auto &owned : this->ownedSCCs) {
-    this->sccIndexes.emplace(owned.get(), index++);
+void LoopSCCDAG::computeReachabilityAmongSCCs(void) const {
+  const size_t numSCCs = this->ownedSCCs.size();
+  this->reachableMatrix.assign(
+      numSCCs, llvm::BitVector(static_cast<unsigned>(numSCCs), false));
+
+  // Reverse-topological BitVector DP over the SCC DAG.
+  std::vector<uint8_t> visited(numSCCs, 0);
+  std::vector<size_t> postOrder;
+  postOrder.reserve(numSCCs);
+  llvm::SmallVector<std::pair<size_t, size_t>, 32> dfsStack;
+
+  for (size_t root = 0; root < numSCCs; ++root) {
+    if (visited[root] != 0) {
+      continue;
+    }
+    visited[root] = 1;
+    dfsStack.push_back({root, 0});
+    while (!dfsStack.empty()) {
+      auto &[u, nextIdx] = dfsStack.back();
+      const auto &succs = this->ownedSCCs[u]->successors;
+      if (nextIdx < succs.size()) {
+        const size_t v = static_cast<size_t>(succs[nextIdx++]->getID());
+        if (visited[v] == 0) {
+          visited[v] = 1;
+          dfsStack.push_back({v, 0});
+        }
+      } else {
+        postOrder.push_back(u);
+        dfsStack.pop_back();
+      }
+    }
   }
 
-  for (const auto &owned : this->ownedSCCs) {
-    auto *root = owned.get();
-    std::queue<const LoopSCC *> queue;
-    std::unordered_set<const LoopSCC *> visited;
-    for (auto *succ : root->getSuccessors()) {
-      queue.push(succ);
-    }
-    while (!queue.empty()) {
-      auto *current = queue.front();
-      queue.pop();
-      if (!visited.insert(current).second) {
-        continue;
-      }
-      this->reachableSCCs[root].insert(current);
-      for (auto *succ : current->getSuccessors()) {
-        queue.push(succ);
-      }
+  for (size_t u : postOrder) {
+    auto &bits = this->reachableMatrix[u];
+    for (auto *succ : this->ownedSCCs[u]->successors) {
+      const size_t v = static_cast<size_t>(succ->getID());
+      bits.set(static_cast<unsigned>(v));
+      bits |= this->reachableMatrix[v];
     }
   }
+
+  this->reachabilityComputed = true;
 }
 
 } // namespace loop

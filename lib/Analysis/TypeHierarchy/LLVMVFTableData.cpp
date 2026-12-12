@@ -21,7 +21,7 @@
 
 namespace lotus {
 
-static LLVMVFTableData getDataFromJson(const std::string &JsonStr) {
+static LLVMVFTableData getDataFromJson(llvm::StringRef JsonStr) {
   LLVMVFTableData Data;
 
   auto Parsed = llvm::json::parse(JsonStr);
@@ -69,7 +69,7 @@ LLVMVFTableData LLVMVFTableData::deserializeJson(const llvm::Twine &Path) {
 }
 
 LLVMVFTableData LLVMVFTableData::loadJsonString(llvm::StringRef JsonAsString) {
-  return getDataFromJson(JsonAsString.str());
+  return getDataFromJson(JsonAsString);
 }
 
 } // namespace lotus

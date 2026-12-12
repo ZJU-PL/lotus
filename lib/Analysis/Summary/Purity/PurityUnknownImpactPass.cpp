@@ -3,12 +3,12 @@
 #include "Analysis/Summary/Purity/FunctionPurityAnalysis.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
-#include <unordered_map>
 #include <utility>
 
 namespace lotus::analysis::purity {
@@ -48,24 +48,27 @@ UnknownCalleeImpactAnalyzer::rankUnknownCallees(Module &module) const {
 
   FunctionPurityAnalysis analysis(module, analysisOptions);
   analysis.run();
+  return rankUnknownCallees(module, analysis);
+}
 
-  std::unordered_map<std::string, SmallPtrSet<const Function *, 8>> directCallers;
-  std::unordered_map<std::string, SmallPtrSet<const Function *, 8>>
-      transitiveCallers;
+std::vector<UnknownCalleeImpact>
+UnknownCalleeImpactAnalyzer::rankUnknownCallees(
+    Module &module, const FunctionPurityAnalysis &analysis) const {
+  StringMap<SmallPtrSet<const Function *, 8>> directCallers;
+  StringMap<SmallPtrSet<const Function *, 8>> transitiveCallers;
 
   for (Function &function : module) {
-    if (function.isDeclaration()) {
+    if (function.isDeclaration() ||
+        analysis.getPurity(&function) != PurityKind::Unknown) {
       continue;
     }
 
-    if (analysis.getPurity(&function) == PurityKind::Unknown) {
-      const auto effects = analysis.getEffects(&function);
-      for (const std::string &dependency : effects.dependsOn) {
-        if (isShadowMemHelperName(dependency)) {
-          continue;
-        }
-        transitiveCallers[dependency].insert(&function);
+    const auto effects = analysis.getEffects(&function);
+    for (const std::string &dependency : effects.dependsOn) {
+      if (isShadowMemHelperName(dependency)) {
+        continue;
       }
+      transitiveCallers[dependency].insert(&function);
     }
 
     for (const Instruction &inst : instructions(function)) {
@@ -82,12 +85,11 @@ UnknownCalleeImpactAnalyzer::rankUnknownCallees(Module &module) const {
         continue;
       }
 
-      if (analysis.getPurity(&function) != PurityKind::Unknown ||
-          analysis.getCallPurity(*call) != PurityKind::Unknown) {
+      if (analysis.getCallPurity(*call) != PurityKind::Unknown) {
         continue;
       }
 
-      directCallers[callee->getName().str()].insert(&function);
+      directCallers[callee->getName()].insert(&function);
     }
   }
 
@@ -95,11 +97,12 @@ UnknownCalleeImpactAnalyzer::rankUnknownCallees(Module &module) const {
   impacts.reserve(directCallers.size());
   for (const auto &entry : directCallers) {
     UnknownCalleeImpact impact;
-    impact.symbolName = entry.first;
-    impact.directCallerCount = entry.second.size();
-    const auto transitiveIt = transitiveCallers.find(impact.symbolName);
+    impact.symbolName = entry.getKey().str();
+    impact.directCallerCount = entry.getValue().size();
+    const auto transitiveIt = transitiveCallers.find(entry.getKey());
     impact.transitiveCallerCount =
-        transitiveIt == transitiveCallers.end() ? 0 : transitiveIt->second.size();
+        transitiveIt == transitiveCallers.end() ? 0
+                                                : transitiveIt->getValue().size();
     impacts.push_back(std::move(impact));
   }
 

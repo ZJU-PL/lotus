@@ -22,6 +22,8 @@
  */
 #pragma once
 
+#include "llvm/ADT/SmallPtrSet.h"
+
 #include <cstdint>
 #include <unordered_set>
 #include <utility>
@@ -83,6 +85,7 @@ private:
   std::unordered_set<llvm::BasicBlock *> bbs;
   std::vector<llvm::BasicBlock *> exitBlocks;
   std::vector<std::pair<llvm::BasicBlock *, llvm::BasicBlock *>> exitEdges;
+  llvm::SmallPtrSet<const llvm::Instruction *, 8> exitTerminators;
 };
 
 } // namespace loop

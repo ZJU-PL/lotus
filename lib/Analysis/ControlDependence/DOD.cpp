@@ -4,6 +4,7 @@
 
 #include "Analysis/ControlDependence/DOD.h"
 
+#include "Analysis/ControlDependence/CompactControlDependence.h"
 #include "llvm/ADT/SparseBitVector.h"
 
 #include <algorithm>
@@ -425,91 +426,83 @@ void forEachBaselineDODPair(Graph &graph,
 }
 
 DependenceResult computeDODRanganath(Graph &graph) {
-  enum class Color { White, Black, Uncolored };
-  std::unordered_map<GraphNode *, Color> colors;
+  DependenceMap dependencies;
+  DependenceMap dependents;
+  const size_t nodeCount = graph.size();
+  if (nodeCount == 0 || graph.predicates().empty())
+    return {std::move(dependencies), std::move(dependents)};
 
-  auto onAllPaths = [&](GraphNode *from, GraphNode *target) {
-    if (from == target)
-      return true;
+  // onAllPaths(a, b) is exact inevitability of b from a. Precompute once in
+  // O(V * (V + E)) and collect unordered mutually inevitable pairs {a, b}.
+  const Inevitability inev = computeInevitability(graph);
+  std::vector<std::pair<GraphNode *, GraphNode *>> mutualPairs;
+  for (GraphNode *first : graph.nodes()) {
+    const unsigned firstID = first->getID();
+    for (unsigned secondID : inev.row(first)) {
+      if (secondID <= firstID)
+        continue;
+      GraphNode *second = graph.getNode(secondID);
+      if (inev.contains(second, first))
+        mutualPairs.emplace_back(first, second);
+    }
+  }
+  if (mutualPairs.empty())
+    return {std::move(dependencies), std::move(dependents)};
 
-    struct NodeInfo {
-      bool onStack{false};
-      bool visited{false};
-    };
-    std::unordered_map<GraphNode *, NodeInfo> info;
-    std::function<bool(GraphNode *)> visit = [&](GraphNode *node) {
-      if (node == target)
-        return true;
-      info[node].visited = true;
-      if (node->successors().empty())
-        return false;
-
-      for (GraphNode *successor : node->successors()) {
-        if (info[successor].onStack)
-          return false;
-        if (!info[successor].visited) {
-          info[successor].onStack = true;
-          if (!visit(successor))
-            return false;
-          info[successor].onStack = false;
-        }
-      }
-      return true;
-    };
-    info[from].onStack = true;
-    return visit(from);
-  };
+  enum class Color : uint8_t { Uncolored, White, Black };
+  std::vector<Color> colors(nodeCount + 1, Color::Uncolored);
+  std::vector<uint32_t> visitedStamp(nodeCount + 1, 0);
+  uint32_t stamp = 0;
 
   auto hasDependence = [&](GraphNode *predicate, GraphNode *white,
                            GraphNode *black) {
-    for (GraphNode *node : graph.nodes())
-      colors[node] = Color::Uncolored;
-    colors[white] = Color::White;
-    colors[black] = Color::Black;
+    const uint32_t curStamp = ++stamp;
+    visitedStamp[white->getID()] = curStamp;
+    colors[white->getID()] = Color::White;
+    visitedStamp[black->getID()] = curStamp;
+    colors[black->getID()] = Color::Black;
 
-    std::set<GraphNode *> visited{white, black};
-    std::function<void(GraphNode *)> colorDAG = [&](GraphNode *node) {
-      if (!visited.insert(node).second || node->successors().empty())
+    auto colorDAG = [&](auto &self, GraphNode *node) -> void {
+      const unsigned id = node->getID();
+      if (visitedStamp[id] == curStamp)
         return;
-      for (GraphNode *successor : node->successors())
-        colorDAG(successor);
-      Color color = colors[node->successors().front()];
-      for (GraphNode *successor : node->successors()) {
-        if (colors[successor] != color) {
+      visitedStamp[id] = curStamp;
+      colors[id] = Color::Uncolored;
+      const auto &succs = node->successors();
+      if (succs.empty())
+        return;
+      for (GraphNode *successor : succs)
+        self(self, successor);
+      Color color = colors[succs.front()->getID()];
+      for (size_t i = 1; i < succs.size(); ++i) {
+        if (colors[succs[i]->getID()] != color) {
           color = Color::Uncolored;
           break;
         }
       }
-      colors[node] = color;
+      colors[id] = color;
     };
-    colorDAG(predicate);
+    colorDAG(colorDAG, predicate);
 
     bool whiteChild = false;
     bool blackChild = false;
     for (GraphNode *succ : predicate->successors()) {
-      whiteChild |= colors[succ] == Color::White;
-      blackChild |= colors[succ] == Color::Black;
+      const unsigned succID = succ->getID();
+      if (visitedStamp[succID] != curStamp)
+        continue;
+      whiteChild |= colors[succID] == Color::White;
+      blackChild |= colors[succID] == Color::Black;
     }
     return whiteChild && blackChild;
   };
 
-  DependenceMap dependencies;
-  DependenceMap dependents;
   for (GraphNode *predicate : graph.predicates()) {
-    for (GraphNode *first : graph.nodes()) {
-      for (GraphNode *second : graph.nodes()) {
-        if (first == second)
-          continue;
-        if (onAllPaths(first, second) && onAllPaths(second, first) &&
-            hasDependence(predicate, second, first)) {
-          dependencies[first].insert(predicate);
-          dependencies[second].insert(predicate);
-          dependents[predicate].insert(first);
-          // dg inserts the predicate itself here (`revCD[n].insert(n)`),
-          // breaking the forward/reverse invariant. Record `second`, which is
-          // the other dependent endpoint of the discovered DOD pair.
-          dependents[predicate].insert(second);
-        }
+    for (const auto &[first, second] : mutualPairs) {
+      if (hasDependence(predicate, second, first)) {
+        dependencies[first].insert(predicate);
+        dependencies[second].insert(predicate);
+        dependents[predicate].insert(first);
+        dependents[predicate].insert(second);
       }
     }
   }

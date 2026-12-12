@@ -9,6 +9,7 @@
 
 #include "Analysis/TypeHierarchy/DIBasedTypeHierarchy.h"
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/STLExtras.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
@@ -151,10 +152,23 @@ buildTypeGraph(llvm::ArrayRef<const llvm::DICompositeType *> VertexTypes,
         }
 
         auto &Derived = TG.DerivedTypesOf[*BaseIndex];
-        if (!llvm::is_contained(Derived, DerivedIdx))
-          Derived.push_back(DerivedIdx);
+        Derived.push_back(static_cast<uint32_t>(DerivedIdx));
       }
     }
+  }
+
+  // Deduplicate direct derived lists without O(D^2) scans while preserving
+  // insertion order for small lists (and sorting only larger ones if needed).
+  for (auto &Derived : TG.DerivedTypesOf) {
+    if (Derived.size() <= 1)
+      continue;
+    llvm::SmallDenseSet<uint32_t, 8> Seen;
+    size_t Write = 0;
+    for (uint32_t Idx : Derived) {
+      if (Seen.insert(Idx).second)
+        Derived[Write++] = Idx;
+    }
+    Derived.resize(Write);
   }
 
   return TG;
@@ -166,108 +180,80 @@ static llvm::StringRef getCompositeTypeName(const llvm::DICompositeType *Ty) {
 }
 
 DIBasedTypeHierarchy::DIBasedTypeHierarchy(const llvm::Module &M) {
+  llvm::DebugInfoFinder DIF;
+  DIF.processModule(M);
+  initFromDebugInfo(M, DIF);
+}
+
+DIBasedTypeHierarchy::DIBasedTypeHierarchy(const llvm::Module &M,
+                                           const llvm::DebugInfoFinder &DIF) {
+  initFromDebugInfo(M, DIF);
+}
+
+void DIBasedTypeHierarchy::initFromDebugInfo(const llvm::Module &M,
+                                             const llvm::DebugInfoFinder &DIF) {
   IdentifierMap IdentifierToVertex;
-  // -- Find all types
   {
-    llvm::DebugInfoFinder DIF;
-    DIF.processModule(M);
-    {
-      size_t NumTypes = DIF.type_count(); // upper bound
-
-      TypeToVertex.reserve(NumTypes);
-      VertexTypes.reserve(NumTypes);
-    }
-
-    // -- Filter all struct- or class types
-
-    // NOLINTNEXTLINE(cppcoreguidelines-avoid-c-arrays,modernize-avoid-c-arrays)
-    static constexpr llvm::dwarf::Tag DwarfTags[] = {
-        llvm::dwarf::DW_TAG_class_type,
-        llvm::dwarf::DW_TAG_structure_type,
-        llvm::dwarf::DW_TAG_union_type,
-    };
-
-    for (const auto *Ty : DIF.types()) {
-      if (const auto *Composite = llvm::dyn_cast<llvm::DICompositeType>(Ty)) {
-        if (!llvm::is_contained(DwarfTags, Composite->getTag())) {
-          continue;
-        }
-        auto Name = getCompositeTypeName(Composite);
-        if (Name.empty())
-          continue;
-
-        size_t VertexIndex = VertexTypes.size();
-        auto Identifier = Composite->getIdentifier();
-        if (!Identifier.empty()) {
-          auto Existing = IdentifierToVertex.find(Identifier);
-          if (Existing != IdentifierToVertex.end()) {
-            VertexIndex = Existing->second;
-            const auto *Canonical = VertexTypes[VertexIndex];
-            if (Canonical->isForwardDecl() && !Composite->isForwardDecl()) {
-              VertexTypes[VertexIndex] = Composite;
-              NameToType[Name] = Composite;
-            }
-            TypeToVertex.try_emplace(Composite, VertexIndex);
-            continue;
-          }
-        }
-
-        VertexTypes.push_back(Composite);
-        TypeToVertex.try_emplace(Composite, VertexIndex);
-        NameToType.try_emplace(Name, Composite);
-        if (!Identifier.empty())
-          IdentifierToVertex.try_emplace(Identifier, VertexIndex);
-      }
-    }
-
-    // -- Construct VTables
-
-    auto VT =
-        buildVTables(DIF, VertexTypes, TypeToVertex, IdentifierToVertex, M);
-    VTables.assign(std::make_move_iterator(VT.begin()),
-                   std::make_move_iterator(VT.end()));
+    size_t NumTypes = DIF.type_count(); // upper bound
+    TypeToVertex.reserve(NumTypes);
+    VertexTypes.reserve(NumTypes);
+    VertexClassTypes.reserve(NumTypes);
   }
 
-  // -- Build a type-graph
+  static constexpr llvm::dwarf::Tag DwarfTags[] = {
+      llvm::dwarf::DW_TAG_class_type,
+      llvm::dwarf::DW_TAG_structure_type,
+      llvm::dwarf::DW_TAG_union_type,
+  };
+
+  for (const auto *Ty : DIF.types()) {
+    if (const auto *Composite = llvm::dyn_cast<llvm::DICompositeType>(Ty)) {
+      if (!llvm::is_contained(DwarfTags, Composite->getTag())) {
+        continue;
+      }
+      auto Name = getCompositeTypeName(Composite);
+      if (Name.empty())
+        continue;
+
+      size_t VertexIndex = VertexTypes.size();
+      auto Identifier = Composite->getIdentifier();
+      if (!Identifier.empty()) {
+        auto Existing = IdentifierToVertex.find(Identifier);
+        if (Existing != IdentifierToVertex.end()) {
+          VertexIndex = Existing->second;
+          const auto *Canonical = VertexTypes[VertexIndex];
+          if (Canonical->isForwardDecl() && !Composite->isForwardDecl()) {
+            VertexTypes[VertexIndex] = Composite;
+            VertexClassTypes[VertexIndex] = Composite;
+            NameToType[Name] = Composite;
+          }
+          TypeToVertex.try_emplace(Composite, VertexIndex);
+          continue;
+        }
+      }
+
+      VertexTypes.push_back(Composite);
+      VertexClassTypes.push_back(Composite);
+      TypeToVertex.try_emplace(Composite, VertexIndex);
+      NameToType.try_emplace(Name, Composite);
+      if (!Identifier.empty())
+        IdentifierToVertex.try_emplace(Identifier, VertexIndex);
+    }
+  }
+
+  auto VT = buildVTables(DIF, VertexTypes, TypeToVertex, IdentifierToVertex, M);
+  VTables.assign(std::make_move_iterator(VT.begin()),
+                 std::make_move_iterator(VT.end()));
+
   auto TG = buildTypeGraph(VertexTypes, TypeToVertex, IdentifierToVertex);
   DirectDerivedTypes = std::move(TG.DerivedTypesOf);
   ReachabilityCache.resize(VertexTypes.size());
   ReachabilityBits.resize(VertexTypes.size());
 }
 
-static const llvm::DICompositeType *
-stringToDICompositeType(const llvm::DebugInfoFinder &DIF,
-                        llvm::StringRef DITypeName) {
-  const llvm::DICompositeType *ByIdentifier = nullptr;
-  const llvm::DICompositeType *ByName = nullptr;
-  bool HasUniqueByName = false;
-  for (const auto *Type : DIF.types()) {
-    if (const auto *DICT = llvm::dyn_cast<llvm::DICompositeType>(Type)) {
-      auto Ident = DICT->getIdentifier();
-      if (Ident == DITypeName) {
-        if (!ByIdentifier ||
-            (ByIdentifier->isForwardDecl() && !DICT->isForwardDecl())) {
-          ByIdentifier = DICT;
-        }
-        continue;
-      }
-      if (DICT->getName() == DITypeName) {
-        HasUniqueByName = ByName == nullptr;
-        ByName = DICT;
-      }
-    }
-  }
-  if (ByIdentifier)
-    return ByIdentifier;
-  if (HasUniqueByName) {
-    return ByName;
-  }
-
-  llvm::report_fatal_error("DIType doesn't exist: " + DITypeName);
-}
-
 DIBasedTypeHierarchy::DIBasedTypeHierarchy(
-    const llvm::Module *M, const DIBasedTypeHierarchyData &SerializedData) {
+    const llvm::Module *M, const DIBasedTypeHierarchyData &SerializedData)
+    : HasExplicitReachability(true) {
   assert(M && "Cannot deserialize a type hierarchy without a module");
   if (auto Error = SerializedData.validate()) {
     llvm::report_fatal_error(
@@ -277,14 +263,56 @@ DIBasedTypeHierarchy::DIBasedTypeHierarchy(
 
   llvm::DebugInfoFinder DIF;
   DIF.processModule(*M);
-  IdentifierMap IdentifierToVertex;
 
+  // Pre-index all DICompositeTypes in O(|DIF.types()|) instead of scanning all
+  // types linearly per serialized vertex.
+  llvm::StringMap<const llvm::DICompositeType *> ByIdentifier;
+  llvm::StringMap<std::pair<const llvm::DICompositeType *, bool>> ByName;
+  for (const auto *Type : DIF.types()) {
+    const auto *DICT = llvm::dyn_cast<llvm::DICompositeType>(Type);
+    if (!DICT)
+      continue;
+    auto Ident = DICT->getIdentifier();
+    if (!Ident.empty()) {
+      auto [It, Inserted] = ByIdentifier.try_emplace(Ident, DICT);
+      if (!Inserted && It->second->isForwardDecl() && !DICT->isForwardDecl()) {
+        It->second = DICT;
+      }
+    }
+    auto Name = DICT->getName();
+    if (!Name.empty() && Ident != Name) {
+      auto [It, Inserted] = ByName.try_emplace(Name, std::make_pair(DICT, true));
+      if (!Inserted) {
+        It->second.first = DICT;
+        It->second.second = false;
+      }
+    } else if (!Name.empty() && Ident.empty()) {
+      auto [It, Inserted] = ByName.try_emplace(Name, std::make_pair(DICT, true));
+      if (!Inserted) {
+        It->second.first = DICT;
+        It->second.second = false;
+      }
+    }
+  }
+
+  IdentifierMap IdentifierToVertex;
   VertexTypes.reserve(SerializedData.VertexTypes.size());
+  VertexClassTypes.reserve(SerializedData.VertexTypes.size());
   TypeToVertex.reserve(SerializedData.VertexTypes.size());
   size_t Idx = 0;
   for (const auto &Curr : SerializedData.VertexTypes) {
-    const auto *Ty = stringToDICompositeType(DIF, Curr);
+    const llvm::DICompositeType *Ty = nullptr;
+    if (auto It = ByIdentifier.find(Curr); It != ByIdentifier.end()) {
+      Ty = It->second;
+    } else if (auto It = ByName.find(Curr);
+               It != ByName.end() && It->second.second) {
+      Ty = It->second.first;
+    } else {
+      llvm::report_fatal_error(llvm::Twine("DIType doesn't exist: ") + Curr);
+    }
+
     VertexTypes.push_back(Ty);
+    VertexClassTypes.push_back(Ty);
     TypeToVertex.try_emplace(Ty, Idx);
     NameToType.try_emplace(Curr, Ty);
     if (!Ty->getIdentifier().empty())
@@ -347,6 +375,17 @@ DIBasedTypeHierarchy::ensureReachability(size_t TypeIdx) const {
     if (Seen.test(Current))
       continue;
 
+    if (Current != TypeIdx && ReachabilityBits[Current]) {
+      const auto &ChildBits = *ReachabilityBits[Current];
+      for (int SubIdx : ChildBits.set_bits()) {
+        if (!Seen.test(SubIdx)) {
+          Seen.set(SubIdx);
+          Cached.push_back(VertexTypes[SubIdx]);
+        }
+      }
+      continue;
+    }
+
     Seen.set(Current);
     Cached.push_back(VertexTypes[Current]);
     WorkList.append(DirectDerivedTypes[Current].begin(),
@@ -363,12 +402,20 @@ bool DIBasedTypeHierarchy::isSubType(ClassType BaseType,
   if (BaseIt == TypeToVertex.end() || CandidateIt == TypeToVertex.end())
     return false;
 
-  ensureReachability(BaseIt->second);
-  return (*ReachabilityBits[BaseIt->second])[CandidateIt->second];
+  const size_t BaseIdx = BaseIt->second;
+  const size_t CandIdx = CandidateIt->second;
+  if (!HasExplicitReachability && DirectDerivedTypes[BaseIdx].empty())
+    return BaseIdx == CandIdx;
+
+  ensureReachability(BaseIdx);
+  return (*ReachabilityBits[BaseIdx])[CandIdx];
 }
 
 auto DIBasedTypeHierarchy::subTypesOf(size_t TypeIdx) const
     -> llvm::iterator_range<const ClassType *> {
+  if (!HasExplicitReachability && DirectDerivedTypes[TypeIdx].empty()) {
+    return {&VertexClassTypes[TypeIdx], &VertexClassTypes[TypeIdx] + 1};
+  }
   const auto &Cached = ensureReachability(TypeIdx);
   return {Cached.data(), Cached.data() + Cached.size()};
 }
@@ -432,10 +479,14 @@ DIBasedTypeHierarchyData DIBasedTypeHierarchy::getTypeHierarchyData() const {
           "Type hierarchy closure is too large to serialize");
     }
     Data.TransitiveDerivedIndex[TypeIndex].first = Data.Hierarchy.size();
-    for (ClassType Type : ensureReachability(TypeIndex)) {
-      auto VertexIt = TypeToVertex.find(Type);
-      assert(VertexIt != TypeToVertex.end());
-      Data.Hierarchy.push_back(static_cast<uint32_t>(VertexIt->second));
+    if (!HasExplicitReachability && DirectDerivedTypes[TypeIndex].empty()) {
+      Data.Hierarchy.push_back(static_cast<uint32_t>(TypeIndex));
+    } else {
+      for (ClassType Type : ensureReachability(TypeIndex)) {
+        auto VertexIt = TypeToVertex.find(Type);
+        assert(VertexIt != TypeToVertex.end());
+        Data.Hierarchy.push_back(static_cast<uint32_t>(VertexIt->second));
+      }
     }
     if (Data.Hierarchy.size() > std::numeric_limits<uint32_t>::max()) {
       llvm::report_fatal_error(
@@ -444,11 +495,12 @@ DIBasedTypeHierarchyData DIBasedTypeHierarchy::getTypeHierarchyData() const {
     Data.TransitiveDerivedIndex[TypeIndex].second = Data.Hierarchy.size();
   }
 
+  Data.VTables.reserve(VTables.size());
   for (const auto &Curr : VTables) {
     std::vector<std::string> CurrVTableAsString;
-    CurrVTableAsString.reserve(Curr.getAllFunctions().size());
+    CurrVTableAsString.reserve(Curr.size());
 
-    for (const auto &Func : Curr.getAllFunctions()) {
+    for (const auto *Func : Curr) {
       if (Func) {
         CurrVTableAsString.push_back(Func->getName().str());
         continue;

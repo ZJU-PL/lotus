@@ -19,16 +19,21 @@ pair<size_t, int> hashidx_c(size_t Hash, int Idx) {
 }
 
 bool MLTAPass::getTargetsWithLayerType(size_t TyHash, int Idx, FuncSet &FS) {
-  // Get the direct funcset in the current layer, which
-  // will be further unioned with other targets from type
-  // casting
+  FS.clear();
+  auto OuterIt = typeIdxFuncsMap.find(TyHash);
+  if (OuterIt == typeIdxFuncsMap.end())
+    return true;
+
   if (Idx == -1) {
-    for (const auto &FSet : typeIdxFuncsMap[TyHash])
+    for (const auto &FSet : OuterIt->second)
       FS.insert(FSet.second.begin(), FSet.second.end());
   } else {
-    FS = typeIdxFuncsMap[TyHash][Idx];
-    FS.insert(typeIdxFuncsMap[TyHash][-1].begin(),
-              typeIdxFuncsMap[TyHash][-1].end());
+    auto IdxIt = OuterIt->second.find(Idx);
+    if (IdxIt != OuterIt->second.end())
+      FS = IdxIt->second;
+    auto WildIt = OuterIt->second.find(-1);
+    if (WildIt != OuterIt->second.end())
+      FS.insert(WildIt->second.begin(), WildIt->second.end());
   }
 
   return true;
@@ -57,10 +62,12 @@ Type *MLTAPass::getFuncPtrType(Value *V) {
 // 获取value的base type
 Value *MLTAPass::recoverBaseType(Value *V) {
   if (Instruction *I = dyn_cast<Instruction>(V)) {
-    map<Value *, Value *> &AliasMap = AliasStructPtrMap[I->getFunction()];
-    // 如果是int8*类型并且被cast到其它复杂数据指针类型
-    if (AliasMap.find(V) != AliasMap.end())
-      return AliasMap[V];
+    auto FnIt = AliasStructPtrMap.find(I->getFunction());
+    if (FnIt == AliasStructPtrMap.end())
+      return NULL;
+    auto It = FnIt->second.find(V);
+    if (It != FnIt->second.end())
+      return It->second;
   }
   return NULL;
 }
@@ -404,24 +411,33 @@ bool MLTAPass::getGEPLayerTypes(GEPOperator *GEP, list<typeidx_t> &TyList) {
 }
 
 bool MLTAPass::getDependentTypes(Type *Ty, int Idx, set<hashidx_t> &PropSet) {
-  list<hashidx_t> LT;
+  SmallVector<hashidx_t, 16> LT;
   LT.push_back(hashidx_c(Ctx->util.typeHash(Ty), Idx));
-  set<hashidx_t> Visited;
+  DenseSet<hashidx_t> Visited;
 
   while (!LT.empty()) {
-    hashidx_t TI = LT.front();
-    LT.pop_front();
-    if (Visited.find(TI) != Visited.end())
+    hashidx_t TI = LT.pop_back_val();
+    if (!Visited.insert(TI).second)
       continue;
-    Visited.insert(TI);
 
-    for (hashidx_t Prop : typeIdxPropMap[TI.first][TI.second]) {
-      PropSet.insert(Prop);
-      LT.push_back(Prop);
+    auto OuterIt = typeIdxPropMap.find(TI.first);
+    if (OuterIt == typeIdxPropMap.end())
+      continue;
+    auto IdxIt = OuterIt->second.find(TI.second);
+    if (IdxIt != OuterIt->second.end()) {
+      for (hashidx_t Prop : IdxIt->second) {
+        if (PropSet.insert(Prop).second)
+          LT.push_back(Prop);
+      }
     }
-    for (hashidx_t Prop : typeIdxPropMap[TI.first][-1]) {
-      PropSet.insert(Prop);
-      LT.push_back(Prop);
+    if (TI.second != -1) {
+      auto WildIt = OuterIt->second.find(-1);
+      if (WildIt != OuterIt->second.end()) {
+        for (hashidx_t Prop : WildIt->second) {
+          if (PropSet.insert(Prop).second)
+            LT.push_back(Prop);
+        }
+      }
     }
   }
   return true;

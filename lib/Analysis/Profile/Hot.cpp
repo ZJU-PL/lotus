@@ -20,6 +20,17 @@ Hot::Hot(llvm::Module &module, BFIProvider get_bfi, BPIProvider get_bpi)
 bool Hot::isAvailable(void) const { return hasBeenExecuted(); }
 
 void Hot::analyzeProfiles(llvm::Module &module) {
+  size_t total_bbs = 0;
+  size_t defined_funcs = 0;
+  for (auto &function : module) {
+    if (!function.empty()) {
+      ++defined_funcs;
+      total_bbs += function.size();
+    }
+  }
+  bb_profiles_.reserve(total_bbs);
+  function_profiles_.reserve(defined_funcs);
+
   for (auto &function : module) {
     if (function.empty()) {
       continue;
@@ -27,10 +38,25 @@ void Hot::analyzeProfiles(llvm::Module &module) {
 
     auto &bfi = get_bfi_(function);
     auto &bpi = get_bpi_(function);
+    auto &fn_profile = function_profiles_[&function];
 
     for (auto &basic_block : function) {
       auto count = bfi.getBlockProfileCount(&basic_block);
-      setBasicBlockInvocations(&basic_block, count.hasValue() ? count.getValue() : 0);
+      const uint64_t invocations = count.hasValue() ? count.getValue() : 0;
+      const uint64_t static_insts = static_cast<uint64_t>(
+          std::distance(basic_block.begin(), basic_block.end()));
+      const uint64_t self_insts = invocations * static_insts;
+
+      if (&function.getEntryBlock() == &basic_block) {
+        fn_profile.invocations = invocations;
+      }
+      fn_profile.self_insts += self_insts;
+      module_self_insts_ += self_insts;
+
+      auto &bb_prof = bb_profiles_[&basic_block];
+      bb_prof.invocations = invocations;
+      bb_prof.static_insts = static_insts;
+      bb_prof.total_insts = self_insts;
 
       for (auto *successor : llvm::successors(&basic_block)) {
         auto probability = bpi.getEdgeProbability(&basic_block, successor);
@@ -99,8 +125,12 @@ double Hot::getDynamicTotalInstructionCoverage(
 uint64_t Hot::getStaticInstructions(
     const llvm::BasicBlock *basic_block) const {
   assert(basic_block != nullptr);
-  return static_cast<uint64_t>(std::distance(basic_block->begin(),
-                                             basic_block->end()));
+  auto it = bb_profiles_.find(basic_block);
+  if (it != bb_profiles_.end()) {
+    return it->second.static_insts;
+  }
+  return static_cast<uint64_t>(
+      std::distance(basic_block->begin(), basic_block->end()));
 }
 
 uint64_t Hot::getStaticInstructions(
@@ -122,21 +152,26 @@ bool Hot::hasBeenExecuted(const llvm::BasicBlock *basic_block) const {
 
 uint64_t Hot::getInvocations(const llvm::BasicBlock *basic_block) const {
   assert(basic_block != nullptr);
-  auto it = bb_invocations_.find(basic_block);
-  return it == bb_invocations_.end() ? 0 : it->second;
+  auto it = bb_profiles_.find(basic_block);
+  return it == bb_profiles_.end() ? 0 : it->second.invocations;
 }
 
 uint64_t Hot::getSelfInstructions(const llvm::BasicBlock *basic_block) const {
-  return getInvocations(basic_block) * getStaticInstructions(basic_block);
+  assert(basic_block != nullptr);
+  auto it = bb_profiles_.find(basic_block);
+  if (it != bb_profiles_.end()) {
+    return it->second.invocations * it->second.static_insts;
+  }
+  return 0;
 }
 
 uint64_t Hot::getTotalInstructions(const llvm::BasicBlock *basic_block) const {
   assert(basic_block != nullptr);
-  uint64_t total = 0;
-  for (const auto &instruction : *basic_block) {
-    total += getTotalInstructions(&instruction);
+  auto it = bb_profiles_.find(basic_block);
+  if (it != bb_profiles_.end()) {
+    return it->second.total_insts;
   }
-  return total;
+  return 0;
 }
 
 uint64_t Hot::getStaticInstructions(const llvm::Loop *loop) const {
@@ -369,18 +404,18 @@ bool Hot::hasBeenExecuted(const llvm::Function *function) const {
 
 uint64_t Hot::getInvocations(const llvm::Function *function) const {
   assert(function != nullptr);
-  auto it = function_invocations_.find(function);
-  return it == function_invocations_.end() ? 0 : it->second;
+  auto it = function_profiles_.find(function);
+  return it == function_profiles_.end() ? 0 : it->second.invocations;
 }
 
 uint64_t Hot::getSelfInstructions(const llvm::Function *function) const {
-  auto it = function_self_insts_.find(function);
-  return it == function_self_insts_.end() ? 0 : it->second;
+  auto it = function_profiles_.find(function);
+  return it == function_profiles_.end() ? 0 : it->second.self_insts;
 }
 
 uint64_t Hot::getTotalInstructions(const llvm::Function *function) const {
-  auto it = function_total_insts_.find(function);
-  return it == function_total_insts_.end() ? 0 : it->second;
+  auto it = function_profiles_.find(function);
+  return it == function_profiles_.end() ? 0 : it->second.total_insts;
 }
 
 double Hot::getDynamicTotalInstructionCoverage(
@@ -403,62 +438,55 @@ uint64_t Hot::getTotalInstructions(void) const { return getSelfInstructions(); }
 
 double Hot::getBranchFrequency(const llvm::BasicBlock *source,
                                const llvm::BasicBlock *target) const {
-  auto source_it = branch_probability_.find(source);
-  if (source_it == branch_probability_.end()) {
-    return 0;
-  }
-  auto target_it = source_it->second.find(target);
-  return target_it == source_it->second.end() ? 0 : target_it->second;
+  auto it = branch_probability_.find(std::make_pair(source, target));
+  return it == branch_probability_.end() ? 0 : it->second;
 }
 
 void Hot::computeProgramInvocations(llvm::Module &module) {
-  for (const auto &[basic_block, invocations] : bb_invocations_) {
-    module_self_insts_ += invocations * getStaticInstructions(basic_block);
-  }
-
-  for (const auto &[function, invocations] : function_invocations_) {
-    (void)invocations;
-    uint64_t total = 0;
-    for (const auto &basic_block : *function) {
-      total += getInvocations(&basic_block) * getStaticInstructions(&basic_block);
-    }
-    function_self_insts_[function] = total;
-  }
-
   computeTotalInstructions(module);
 }
 
 void Hot::computeTotalInstructions(llvm::Module &module) {
+  llvm::DenseSet<const llvm::Function *> acyclic_finalized;
+  llvm::DenseSet<const llvm::Function *> evaluation_stack;
+
+  for (auto &function : module) {
+    if (function.empty() || acyclic_finalized.count(&function)) {
+      continue;
+    }
+    evaluation_stack.clear();
+    computeTotalInstructions(function, evaluation_stack, acyclic_finalized);
+  }
+
   for (auto &function : module) {
     if (function.empty()) {
       continue;
     }
-    std::unordered_map<const llvm::Function *, bool> evaluation_stack;
-    computeTotalInstructions(function, evaluation_stack);
-  }
-
-  for (auto &function : module) {
-    if (function.empty() || !hasBeenExecuted(&function)) {
+    auto fn_it = function_profiles_.find(&function);
+    if (fn_it == function_profiles_.end() || fn_it->second.invocations == 0) {
       continue;
     }
 
-    auto total = getTotalInstructions(&function);
-    auto invocations = getInvocations(&function);
-    if (invocations == 0) {
-      continue;
-    }
+    auto total = fn_it->second.total_insts;
+    auto invocations = fn_it->second.invocations;
     auto per_invocation = total / invocations;
     auto leftover = total;
     const llvm::Instruction *last_caller = nullptr;
 
     for (auto &use : function.uses()) {
       auto *call = llvm::dyn_cast<llvm::CallBase>(use.getUser());
-      if (!call || !hasBeenExecuted(call)) {
+      if (!call) {
+        continue;
+      }
+      auto *caller_bb = call->getParent();
+      const uint64_t bb_inv = getInvocations(caller_bb);
+      const uint64_t call_inv = std::min(bb_inv, invocations);
+      if (call_inv == 0) {
         continue;
       }
       auto *caller = static_cast<const llvm::Instruction *>(call);
       last_caller = caller;
-      auto caller_total = per_invocation * getInvocations(caller);
+      auto caller_total = per_invocation * call_inv;
       instruction_total_insts_[caller] = caller_total + 1;
       leftover -= caller_total;
     }
@@ -467,56 +495,110 @@ void Hot::computeTotalInstructions(llvm::Module &module) {
       instruction_total_insts_[last_caller] += leftover;
     }
   }
+
+  // Finalize per-BB total instruction counts so getTotalInstructions(BB) is
+  // O(1) and getTotalInstructions(Loop) is O(|BBs|).
+  for (auto &function : module) {
+    if (function.empty()) {
+      continue;
+    }
+    for (auto &basic_block : function) {
+      auto &bb_prof = bb_profiles_[&basic_block];
+      if (bb_prof.invocations == 0) {
+        bb_prof.total_insts = 0;
+        continue;
+      }
+      uint64_t total = bb_prof.invocations * bb_prof.static_insts;
+      for (const auto &instruction : basic_block) {
+        auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        if (!call) {
+          continue;
+        }
+        auto inst_it = instruction_total_insts_.find(call);
+        if (inst_it != instruction_total_insts_.end()) {
+          total = total - bb_prof.invocations + inst_it->second;
+          continue;
+        }
+        auto *callee = call->getCalledFunction();
+        if (callee && !callee->empty()) {
+          const uint64_t call_inv =
+              std::min(bb_prof.invocations, getInvocations(callee));
+          total = total - bb_prof.invocations + call_inv;
+        }
+      }
+      bb_prof.total_insts = total;
+    }
+  }
 }
 
-void Hot::computeTotalInstructions(
+bool Hot::computeTotalInstructions(
     llvm::Function &function,
-    std::unordered_map<const llvm::Function *, bool> &evaluation_stack) {
-  evaluation_stack[&function] = true;
+    llvm::DenseSet<const llvm::Function *> &evaluation_stack,
+    llvm::DenseSet<const llvm::Function *> &acyclic_finalized) {
+  evaluation_stack.insert(&function);
 
-  if (!hasBeenExecuted(&function)) {
+  auto fn_it = function_profiles_.find(&function);
+  if (fn_it == function_profiles_.end() || fn_it->second.invocations == 0) {
     setFunctionTotalInstructions(&function, 0);
-    return;
+    acyclic_finalized.insert(&function);
+    return false;
   }
 
+  bool hit_cycle = false;
   uint64_t total = 0;
-  for (auto &instruction : llvm::instructions(function)) {
-    if (!hasBeenExecuted(&instruction)) {
+  for (auto &basic_block : function) {
+    auto bb_it = bb_profiles_.find(&basic_block);
+    if (bb_it == bb_profiles_.end() || bb_it->second.invocations == 0) {
       continue;
     }
+    const uint64_t bb_invocations = bb_it->second.invocations;
+    total += bb_invocations * bb_it->second.static_insts;
 
-    auto instruction_invocations = getInvocations(&instruction);
-    total += instruction_invocations;
+    for (auto &instruction : basic_block) {
+      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+      if (!call) {
+        continue;
+      }
+      auto *callee = call->getCalledFunction();
+      if (!callee || callee->empty()) {
+        continue;
+      }
+      const uint64_t callee_invocations = getInvocations(callee);
+      const uint64_t instruction_invocations =
+          std::min(bb_invocations, callee_invocations);
+      total -= (bb_invocations - instruction_invocations);
+      if (instruction_invocations == 0) {
+        continue;
+      }
 
-    auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-    if (!call) {
-      continue;
-    }
-
-    auto *callee = call->getCalledFunction();
-    if (!callee || callee->empty() || !hasBeenExecuted(callee)) {
-      continue;
-    }
-
-    uint64_t callee_total = 0;
-    if (!isFunctionTotalInstructionsAvailable(*callee)) {
-      if (evaluation_stack[callee]) {
-        callee_total = 1;
+      uint64_t callee_total = 0;
+      if (!isFunctionTotalInstructionsAvailable(*callee)) {
+        if (evaluation_stack.count(callee)) {
+          callee_total = 1;
+          hit_cycle = true;
+        } else {
+          if (computeTotalInstructions(*callee, evaluation_stack,
+                                       acyclic_finalized)) {
+            hit_cycle = true;
+          }
+          callee_total = getTotalInstructions(callee);
+        }
       } else {
-        computeTotalInstructions(*callee, evaluation_stack);
         callee_total = getTotalInstructions(callee);
       }
-    } else {
-      callee_total = getTotalInstructions(callee);
-    }
 
-    if (callee_total == 0 || getInvocations(callee) == 0) {
-      continue;
+      if (callee_total == 0) {
+        continue;
+      }
+      total += (callee_total / callee_invocations) * instruction_invocations;
     }
-    total += (callee_total / getInvocations(callee)) * instruction_invocations;
   }
 
   setFunctionTotalInstructions(&function, total);
+  if (!hit_cycle) {
+    acyclic_finalized.insert(&function);
+  }
+  return hit_cycle;
 }
 
 void Hot::setBasicBlockInvocations(const llvm::BasicBlock *basic_block,
@@ -524,25 +606,28 @@ void Hot::setBasicBlockInvocations(const llvm::BasicBlock *basic_block,
   assert(basic_block != nullptr);
   auto *function = basic_block->getParent();
   if (&function->getEntryBlock() == basic_block) {
-    function_invocations_[function] = invocations;
+    function_profiles_[function].invocations = invocations;
   }
-  bb_invocations_[basic_block] = invocations;
+  bb_profiles_[basic_block].invocations = invocations;
 }
 
 void Hot::setFunctionTotalInstructions(const llvm::Function *function,
                                        uint64_t total_instructions) {
-  function_total_insts_[function] = total_instructions;
+  auto &prof = function_profiles_[function];
+  prof.total_insts = total_instructions;
+  prof.has_total_insts = true;
 }
 
 bool Hot::isFunctionTotalInstructionsAvailable(
     const llvm::Function &function) const {
-  return function_total_insts_.find(&function) != function_total_insts_.end();
+  auto it = function_profiles_.find(&function);
+  return it != function_profiles_.end() && it->second.has_total_insts;
 }
 
 void Hot::setBranchFrequency(const llvm::BasicBlock *source,
                              const llvm::BasicBlock *target,
                              double branch_frequency) {
-  branch_probability_[source][target] = branch_frequency;
+  branch_probability_[std::make_pair(source, target)] = branch_frequency;
 }
 
 } // namespace profile

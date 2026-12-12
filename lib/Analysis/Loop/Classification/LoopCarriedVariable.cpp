@@ -3,13 +3,14 @@
  */
 #include "Analysis/Loop/Classification/LoopCarriedVariable.h"
 
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Type.h"
 
 #include <cassert>
 #include <functional>
-#include <queue>
 
 namespace lotus {
 namespace analysis {
@@ -25,21 +26,19 @@ std::unordered_set<llvm::Value *> computeSCCContainingValue(
   if (seed == nullptr || candidateValues.count(seed) == 0) {
     return {};
   }
+  auto *seedNode = loopDG.getNode(seed);
+  if (seedNode == nullptr) {
+    return {};
+  }
 
   auto collectReachable = [&](bool forward) {
-    std::unordered_set<llvm::Value *> reachable;
-    std::queue<llvm::Value *> worklist;
-    reachable.insert(seed);
-    worklist.push(seed);
+    llvm::DenseSet<LoopDependenceNode *> reachable;
+    llvm::SmallVector<LoopDependenceNode *, 16> worklist;
+    reachable.insert(seedNode);
+    worklist.push_back(seedNode);
 
     while (!worklist.empty()) {
-      auto *value = worklist.front();
-      worklist.pop();
-
-      auto *node = loopDG.getNode(value);
-      if (node == nullptr) {
-        continue;
-      }
+      auto *node = worklist.pop_back_val();
 
       const auto &edges =
           forward ? node->getOutgoingEdges() : node->getIncomingEdges();
@@ -58,8 +57,8 @@ std::unordered_set<llvm::Value *> computeSCCContainingValue(
           continue;
         }
 
-        if (reachable.insert(nextValue).second) {
-          worklist.push(nextValue);
+        if (reachable.insert(nextNode).second) {
+          worklist.push_back(nextNode);
         }
       }
     }
@@ -71,9 +70,9 @@ std::unordered_set<llvm::Value *> computeSCCContainingValue(
   auto reverseReachable = collectReachable(false);
 
   std::unordered_set<llvm::Value *> scc;
-  for (auto *value : forwardReachable) {
-    if (reverseReachable.count(value) != 0) {
-      scc.insert(value);
+  for (auto *node : forwardReachable) {
+    if (reverseReachable.count(node) != 0) {
+      scc.insert(node->getValue());
     }
   }
   return scc;
@@ -271,6 +270,17 @@ LoopCarriedVariable::LoopCarriedVariable(const LoopStructure &loop,
                                          LoopSCCDAG &sccdag,
                                          LoopSCC &variableSCC,
                                          llvm::PHINode *declarationPHI)
+    : LoopCarriedVariable(
+          loop, loopDG, variableSCC, declarationPHI,
+          LoopCarriedDependencies::getLoopCarriedDependenciesForLoop(
+              loop, loopNode, sccdag)) {}
+
+LoopCarriedVariable::LoopCarriedVariable(
+    const LoopStructure &loop,
+    LoopDependenceGraph &loopDG,
+    LoopSCC &variableSCC,
+    llvm::PHINode *declarationPHI,
+    const std::set<LoopDependenceEdge *> &loopCarriedDependencies)
     : outermostLoopOfVariable{loop}, declarationPHI{declarationPHI} {
   assert(variableSCC.isInternal(declarationPHI));
 
@@ -281,9 +291,6 @@ LoopCarriedVariable::LoopCarriedVariable(const LoopStructure &loop,
   }
   this->initialValue = declarationPHI->getIncomingValueForBlock(preHeader);
 
-  auto loopCarriedDependencies =
-      LoopCarriedDependencies::getLoopCarriedDependenciesForLoop(loop, loopNode,
-                                                                 sccdag);
   std::unordered_set<llvm::Value *> loopCarriedValues;
   std::unordered_set<LoopDependenceEdge *> loopCarriedDependenciesNotOfVariable;
   for (auto *dependency : loopCarriedDependencies) {
@@ -296,9 +303,9 @@ LoopCarriedVariable::LoopCarriedVariable(const LoopStructure &loop,
   }
 
   std::unordered_set<llvm::Value *> allPossibleInternalValues;
-  for (const auto &nodePair : variableSCC.internalNodePairs()) {
-    if (nodePair.first != nullptr) {
-      allPossibleInternalValues.insert(nodePair.first);
+  for (auto *node : variableSCC.getInternalNodesRef()) {
+    if (auto *val = node->getValue()) {
+      allPossibleInternalValues.insert(val);
     }
   }
 
@@ -463,12 +470,18 @@ bool LoopCarriedVariable::isEvolutionReducibleAcrossLoopIterations(
     return false;
   }
 
+  auto *firstUpdate = *arithmeticUpdates.begin();
+  if (!firstUpdate->isTransformablyCommutativeWithSelf() ||
+      !firstUpdate->isAssociativeWithSelf()) {
+    return false;
+  }
   for (auto *update : arithmeticUpdates) {
-    for (auto *otherUpdate : arithmeticUpdates) {
-      if (!update->isTransformablyCommutativeWith(*otherUpdate) ||
-          !update->isAssociativeWith(*otherUpdate)) {
-        return false;
-      }
+    if (update == firstUpdate) {
+      continue;
+    }
+    if (!firstUpdate->isTransformablyCommutativeWith(*update) ||
+        !firstUpdate->isAssociativeWith(*update)) {
+      return false;
     }
   }
 
@@ -527,16 +540,15 @@ bool LoopCarriedVariable::areValuesPropagatingVariableIntermediatesOutsideLoop(
     const std::unordered_set<llvm::Value *> &values) const {
   auto *loopHeader = this->outermostLoopOfVariable.getHeader();
   auto *loopPreheader = this->outermostLoopOfVariable.getPreHeader();
-  std::queue<llvm::Value *> valuesToCheck;
-  std::unordered_set<llvm::Value *> valuesChecked;
+  llvm::SmallVector<llvm::Value *, 16> valuesToCheck;
+  llvm::DenseSet<llvm::Value *> valuesChecked;
   for (auto *value : values) {
-    valuesToCheck.push(value);
+    valuesToCheck.push_back(value);
     valuesChecked.insert(value);
   }
 
   while (!valuesToCheck.empty()) {
-    auto *value = valuesToCheck.front();
-    valuesToCheck.pop();
+    auto *value = valuesToCheck.pop_back_val();
 
     if (auto *castInst = llvm::dyn_cast<llvm::CastInst>(value)) {
       if (this->sccOfDataAndMemoryVariableValuesOnly.count(
@@ -580,7 +592,7 @@ bool LoopCarriedVariable::areValuesPropagatingVariableIntermediatesOutsideLoop(
           !valuesChecked.insert(userI).second) {
         continue;
       }
-      valuesToCheck.push(userI);
+      valuesToCheck.push_back(userI);
     }
   }
 

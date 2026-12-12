@@ -23,6 +23,7 @@
 #pragma once
 
 #include "Analysis/Loop/LoopStructure.h"
+#include "llvm/ADT/DenseMap.h"
 
 #include <cstdint>
 #include <functional>
@@ -80,10 +81,12 @@ private:
   std::unordered_set<LoopTree *> children;
 
   bool visitPreOrder(
-      std::function<bool(LoopTree *node, uint32_t treeLevel)> funcToInvoke,
+      const std::function<bool(LoopTree *node, uint32_t treeLevel)>
+          &funcToInvoke,
       uint32_t treeLevel);
   bool visitPostOrder(
-      std::function<bool(LoopTree *node, uint32_t treeLevel)> funcToInvoke,
+      const std::function<bool(LoopTree *node, uint32_t treeLevel)>
+          &funcToInvoke,
       uint32_t treeLevel);
 };
 
@@ -107,17 +110,13 @@ public:
   LoopTree *getInnermostLoopThatContains(llvm::BasicBlock *bb) const;
 
 private:
-  std::unordered_map<LoopStructure *, std::unique_ptr<LoopTree>> nodes;
+  llvm::DenseMap<LoopStructure *, std::unique_ptr<LoopTree>> nodes;
   std::unordered_set<LoopTree *> trees;
-  std::unordered_map<llvm::Function *, std::unordered_set<LoopStructure *>>
-      functionLoops;
-  std::unordered_map<llvm::BasicBlock *, LoopTree *> headerLoops;
+  llvm::DenseMap<llvm::BasicBlock *, LoopTree *> headerLoops;
+  mutable llvm::DenseMap<llvm::BasicBlock *, LoopTree *> bbToInnermostLoop;
+  mutable bool innermostCacheDirty{true};
 
-  void addChildrenToTree(
-      LoopTree *root,
-      std::unordered_map<llvm::Function *, noelle::DominatorSummary *> const
-          &doms,
-      std::unordered_set<LoopTree *> &potentialTrees);
+  void rebuildInnermostCache(void) const;
 };
 
 } // namespace loop

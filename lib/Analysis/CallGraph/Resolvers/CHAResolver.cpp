@@ -31,11 +31,10 @@ void CHAResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
     return;
   }
 
-  auto FallbackTys = TH->getSubTypes(ReceiverTy);
-  for (const auto &FallbackTy : FallbackTys) {
+  for (const auto *FallbackTy : TH->subTypesOf(ReceiverTy)) {
     const auto *Target = getNonPureVirtualVFTEntry(
         FallbackTy, VtableIndex, CallSite, *VTP, ReceiverTy);
-    if (Target && isConsistentCall(CallSite, Target)) {
+    if (Target) {
       PossibleTargets.insert(Target);
     }
   }

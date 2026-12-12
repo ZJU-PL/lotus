@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/iterator_range.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
@@ -48,11 +50,14 @@ public:
 
   llvm::Value *getSingleValueOf(const llvm::SCEV *scev) const;
   std::set<llvm::Value *> getValuesOf(const llvm::SCEV *scev) const;
+  const llvm::SmallVectorImpl<llvm::Value *> *
+  getValuesRefOf(const llvm::SCEV *scev) const;
   const llvm::SCEV *getSCEVOf(llvm::Value *value) const;
 
 private:
-  std::unordered_map<const llvm::SCEV *, std::set<llvm::Value *>> scevToValues;
-  std::unordered_map<llvm::Value *, const llvm::SCEV *> valueToSCEV;
+  llvm::DenseMap<const llvm::SCEV *, llvm::SmallVector<llvm::Value *, 2>>
+      scevToValues;
+  llvm::DenseMap<llvm::Value *, const llvm::SCEV *> valueToSCEV;
 };
 
 class ScalarEvolutionReferentialExpander {
@@ -71,6 +76,8 @@ public:
       llvm::IRBuilder<> &expansionBuilder);
 
 private:
+  llvm::ScalarEvolution &SE;
+  llvm::Function &F;
   std::unique_ptr<SCEVValueMapper> scevValueMapper;
 };
 

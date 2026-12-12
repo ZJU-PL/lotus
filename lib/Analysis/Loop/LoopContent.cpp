@@ -96,13 +96,9 @@ void LoopContent::materializeInductionVariables(
     llvm::LoopInfo &LI,
     const LoopDependenceBuilderOptions &options) {
   if (this->ivDependenceGraph == nullptr || this->ivSCCDAG == nullptr) {
-    auto loopInternalGraph =
-        LoopDependenceBuilder::createInternalSubgraph(*this->dependenceGraph);
-    assert(loopInternalGraph != nullptr);
-    this->ivDependenceGraph =
-        loopInternalGraph->createSubgraph(/*includeControl=*/true,
-                                          /*includeVariable=*/true,
-                                          /*includeMemory=*/false);
+    this->ivDependenceGraph = LoopDependenceBuilder::createInternalSubgraph(
+        *this->dependenceGraph, /*includeControl=*/true,
+        /*includeVariable=*/true, /*includeMemory=*/false);
     assert(this->ivDependenceGraph != nullptr);
     this->ivSCCDAG = std::make_unique<LoopSCCDAG>(*this->ivDependenceGraph);
   }
@@ -144,10 +140,17 @@ void LoopContent::materializeScalarAnalyses(
   this->ivDependenceGraph = std::move(refined.ivGraph);
   this->ivSCCDAG = std::move(refined.ivSCCDAG);
 
-  this->materializeEnvironmentFromMemoryCloning();
-  this->invariantManager = std::make_unique<InvariantManager>(
-      this->getLoopStructure(), this->dependenceGraph.get());
-  this->materializeInductionVariables(SE, LI, options);
+  if (refined.invariantManager != nullptr && refined.environment != nullptr &&
+      refined.inductionVariables != nullptr) {
+    this->environment = std::move(refined.environment);
+    this->invariantManager = std::move(refined.invariantManager);
+    this->inductionVariables = std::move(refined.inductionVariables);
+  } else {
+    this->materializeEnvironmentFromMemoryCloning();
+    this->invariantManager = std::make_unique<InvariantManager>(
+        this->getLoopStructure(), this->dependenceGraph.get());
+    this->materializeInductionVariables(SE, LI, options);
+  }
 }
 
 void LoopContent::materializeIterationSpaceAnalysis(llvm::ScalarEvolution &SE) {

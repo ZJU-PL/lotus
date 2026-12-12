@@ -1,5 +1,6 @@
 #include "Analysis/CFG/ExternCallbackModel.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/Constants.h"
@@ -461,6 +462,17 @@ bool shouldSkipFunction(const llvm::Function &F) {
 } // namespace
 
 size_t ExternCallbackModel::rewriteCalls(llvm::Module &M) {
+  llvm::DenseMap<const llvm::Function *, CallbackSpecs> BrokerSpecs;
+  for (const auto &F : M) {
+    auto Specs = getCallbackSpecs(F);
+    if (!Specs.empty()) {
+      BrokerSpecs.try_emplace(&F, std::move(Specs));
+    }
+  }
+  if (BrokerSpecs.empty()) {
+    return 0;
+  }
+
   llvm::SmallVector<RewriteCandidate, 8> BrokerCalls;
   size_t Counter = 0;
 
@@ -481,12 +493,13 @@ size_t ExternCallbackModel::rewriteCalls(llvm::Module &M) {
         continue;
       }
 
-      auto Specs = getCallbackSpecs(*Broker);
-      if (Specs.empty() || !validateSpecs(*Broker, *Call, Specs)) {
+      auto SpecIt = BrokerSpecs.find(Broker);
+      if (SpecIt == BrokerSpecs.end() ||
+          !validateSpecs(*Broker, *Call, SpecIt->second)) {
         continue;
       }
 
-      BrokerCalls.push_back({Call, Broker, std::move(Specs), Counter++});
+      BrokerCalls.push_back({Call, Broker, SpecIt->second, Counter++});
     }
   }
 

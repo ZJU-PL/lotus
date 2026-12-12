@@ -152,9 +152,12 @@ private:
                                     std::unique_ptr<SCEVReference>>;
 
   llvm::Value *mapToSingleInScopeValue(const llvm::SCEV *S) {
-    auto values = this->scevValueMapper.getValuesOf(S);
+    const auto *values = this->scevValueMapper.getValuesRefOf(S);
+    if (values == nullptr) {
+      return nullptr;
+    }
     llvm::Value *single = nullptr;
-    for (auto *V : values) {
+    for (auto *V : *values) {
       if (this->valuesInScope.count(V) == 0) {
         continue;
       }
@@ -275,7 +278,7 @@ private:
 ScalarEvolutionReferentialExpander::ScalarEvolutionReferentialExpander(
     llvm::ScalarEvolution &SE,
     llvm::Function &F)
-    : scevValueMapper{std::make_unique<SCEVValueMapper>(SE, F)} {}
+    : SE{SE}, F{F} {}
 
 ScalarEvolutionReferentialExpander::~ScalarEvolutionReferentialExpander() =
     default;
@@ -284,6 +287,9 @@ std::unique_ptr<SCEVReference>
 ScalarEvolutionReferentialExpander::createReferenceTree(
     const llvm::SCEV *scev,
     const std::set<llvm::Value *> &valuesInScope) {
+  if (this->scevValueMapper == nullptr) {
+    this->scevValueMapper = std::make_unique<SCEVValueMapper>(this->SE, this->F);
+  }
   ReferenceTreeBuilder builder(scev, *this->scevValueMapper, valuesInScope);
   return builder.takeTree();
 }
@@ -303,7 +309,7 @@ SCEVValueMapper::SCEVValueMapper(llvm::ScalarEvolution &SE, llvm::Function &F) {
       continue;
     }
     const auto *scev = SE.getSCEV(&A);
-    this->scevToValues[scev].insert(&A);
+    this->scevToValues[scev].push_back(&A);
     this->valueToSCEV[&A] = scev;
   }
 
@@ -313,21 +319,30 @@ SCEVValueMapper::SCEVValueMapper(llvm::ScalarEvolution &SE, llvm::Function &F) {
         continue;
       }
       const auto *scev = SE.getSCEV(&I);
-      this->scevToValues[scev].insert(&I);
+      this->scevToValues[scev].push_back(&I);
       this->valueToSCEV[&I] = scev;
     }
   }
 }
 
 llvm::Value *SCEVValueMapper::getSingleValueOf(const llvm::SCEV *scev) const {
-  auto values = getValuesOf(scev);
-  return values.size() == 1 ? *values.begin() : nullptr;
+  const auto *values = getValuesRefOf(scev);
+  return values != nullptr && values->size() == 1 ? (*values)[0] : nullptr;
+}
+
+const llvm::SmallVectorImpl<llvm::Value *> *
+SCEVValueMapper::getValuesRefOf(const llvm::SCEV *scev) const {
+  auto it = this->scevToValues.find(scev);
+  return it != this->scevToValues.end() ? &it->second : nullptr;
 }
 
 std::set<llvm::Value *> SCEVValueMapper::getValuesOf(
     const llvm::SCEV *scev) const {
   auto it = this->scevToValues.find(scev);
-  return it != this->scevToValues.end() ? it->second : std::set<llvm::Value *>{};
+  if (it == this->scevToValues.end()) {
+    return {};
+  }
+  return std::set<llvm::Value *>(it->second.begin(), it->second.end());
 }
 
 const llvm::SCEV *SCEVValueMapper::getSCEVOf(llvm::Value *value) const {

@@ -24,6 +24,8 @@
 
 #include "Analysis/Loop/LoopForest.h"
 #include "IR/PDG/Core/PDGEnums.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 
 #include <cstdint>
 #include <functional>
@@ -169,9 +171,25 @@ public:
       const std::unordered_set<LoopDependenceEdge *> &edgesToIgnore = {}) const;
 
   void removeEdge(LoopDependenceEdge *edge);
+  void removeEdges(const llvm::DenseSet<LoopDependenceEdge *> &edgesToRemove);
   void addVariableDependence(llvm::Value *src, llvm::Value *dst,
                              bool loopCarried = false);
   std::string renderStable(void) const;
+
+  const std::vector<LoopDependenceNode *> &getInternalNodesRef(void) const {
+    return this->internalNodes;
+  }
+  const std::vector<LoopDependenceNode *> &getExternalNodesRef(void) const {
+    return this->externalNodes;
+  }
+  const std::vector<std::unique_ptr<LoopDependenceNode>> &
+  getOwnedNodesRef(void) const {
+    return this->ownedNodes;
+  }
+  const std::vector<std::unique_ptr<LoopDependenceEdge>> &
+  getOwnedEdgesRef(void) const {
+    return this->ownedEdges;
+  }
 
   static std::string describeValue(const llvm::Value *value);
   static bool shouldIgnoreInstruction(const llvm::Instruction *instruction);
@@ -188,16 +206,15 @@ private:
   std::vector<LoopDependenceNode *> internalNodes;
   std::vector<LoopDependenceNode *> externalNodes;
   std::vector<std::unique_ptr<LoopDependenceEdge>> ownedEdges;
-  std::unordered_map<llvm::Value *, LoopDependenceNode *> nodesByValue;
-  std::unordered_map<pdg::Node *, LoopDependenceNode *> nodesByPDGNode;
+  llvm::DenseMap<llvm::Value *, LoopDependenceNode *> nodesByValue;
+  llvm::DenseMap<pdg::Node *, LoopDependenceNode *> nodesByPDGNode;
 
   LoopDependenceNode *fetchOrCreateNode(llvm::Value *value, pdg::Node *pdgNode,
                                         bool internal);
   void importEdgeIfIncluded(pdg::Edge *edge,
                             bool linkToExternal,
-                            const std::unordered_set<llvm::Value *>
-                                &internalValues,
-                            std::unordered_set<pdg::Edge *> &seenEdges);
+                            const llvm::DenseSet<llvm::Value *> &internalValues,
+                            llvm::DenseSet<pdg::Edge *> &seenEdges);
   void initialize(LoopTree *loopNode, pdg::ProgramGraph &programGraph);
   void addEdge(LoopDependenceNode *src, LoopDependenceNode *dst,
                LoopDependenceEdgeKind kind,

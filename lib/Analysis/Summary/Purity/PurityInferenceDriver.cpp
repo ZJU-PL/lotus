@@ -4,11 +4,11 @@
 #include "Analysis/Summary/Purity/PurityAttrInferencePass.h"
 
 #include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/StringSet.h"
 #include "llvm/Support/FormatVariadic.h"
 #include "llvm/Support/JSON.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <set>
 #include <utility>
 
 namespace lotus::analysis::purity {
@@ -54,8 +54,10 @@ std::vector<std::string>
 PurityInvalidationAnalyzer::collectImpactedFunctions(
     Module &module, const FunctionPurityAnalysis &analysis,
     ArrayRef<std::string> invalidatedSummaries) {
-  std::set<std::string> invalidated(invalidatedSummaries.begin(),
-                                    invalidatedSummaries.end());
+  StringSet<> invalidated;
+  for (const std::string &name : invalidatedSummaries) {
+    invalidated.insert(name);
+  }
   std::vector<std::string> impacted;
 
   for (Function &function : module) {
@@ -85,11 +87,11 @@ PurityInferenceDriver::run(Module &module,
                            ExternalPuritySummaryStore &summaryStore) const {
   PurityInferenceReport report;
 
-  FunctionPurityAnalysisOptions preInvalidationOptions;
-  preInvalidationOptions.externalSummaryProviders.push_back(
-      summaryStore.createProvider(options_.includeSuggestedSummaries, true));
-
   if (!options_.invalidatedSummaries.empty()) {
+    FunctionPurityAnalysisOptions preInvalidationOptions;
+    preInvalidationOptions.externalSummaryProviders.push_back(
+        summaryStore.createProvider(options_.includeSuggestedSummaries, true));
+
     FunctionPurityAnalysis preInvalidationAnalysis(module,
                                                    preInvalidationOptions);
     preInvalidationAnalysis.run();
@@ -116,7 +118,7 @@ PurityInferenceDriver::run(Module &module,
 
   UnknownCalleeImpactAnalyzer impactAnalyzer(
       PurityUnknownImpactPassOptions{{provider}});
-  const auto impacts = impactAnalyzer.rankUnknownCallees(module);
+  const auto impacts = impactAnalyzer.rankUnknownCallees(module, analysis);
   report.unknownSummaries.reserve(impacts.size());
   for (const auto &impact : impacts) {
     PurityUnknownSummaryReport entry;

@@ -17,9 +17,17 @@ VTAResolver::VTAResolver(const llvm::Module *M, const LLVMVFTableProvider *VTP,
   }
 
   if (M && VTP && BaseResolver) {
-    TAG = vta::computeTypeAssignmentGraph(*M, *VTP, *BaseResolver);
-    auto [ComputedSCCs, Order] = vta::computeSCCsAndTopologicalOrder(TAG);
+    TAG = vta::computeTypeAssignmentGraph(*M, *VTP, *BaseResolver,
+                                          &BaseCallCache);
+    auto ComputedSCCs = vta::computeSCCs(TAG);
     auto Deps = vta::computeSCCDependencies(TAG, ComputedSCCs);
+    // Tarjan's computeSCCs emits components in reverse topological order, so
+    // iterating downward is a valid topological order without extra DFS.
+    vta::SCCOrder Order;
+    Order.SCCIds.reserve(ComputedSCCs.size());
+    for (size_t I = ComputedSCCs.size(); I > 0; --I) {
+      Order.SCCIds.push_back(static_cast<uint32_t>(I - 1));
+    }
     TA = vta::propagateTypes(TAG, ComputedSCCs, Deps, Order);
     SCCs = std::move(ComputedSCCs);
   }
@@ -31,6 +39,21 @@ VTAResolver::VTAResolver(const llvm::Module *M, const LLVMVFTableProvider *VTP,
                   BaseCG ? std::make_unique<PrecomputedResolver>(M, VTP, BaseCG)
                          : nullptr) {}
 
+const Resolver::FunctionSetTy &
+VTAResolver::getBaseCallees(const llvm::CallBase *CallSite) {
+  static const FunctionSetTy Empty;
+  if (!BaseResolver) {
+    return Empty;
+  }
+  auto It = BaseCallCache.find(CallSite);
+  if (It != BaseCallCache.end()) {
+    return It->second;
+  }
+  return BaseCallCache
+      .try_emplace(CallSite, BaseResolver->resolveIndirectCall(CallSite))
+      .first->second;
+}
+
 void VTAResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
                                      const llvm::CallBase *CallSite) {
   auto RetrievedVtableIndex = getVFTIndex(CallSite);
@@ -39,10 +62,7 @@ void VTAResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
   }
 
   auto VtableIndex = RetrievedVtableIndex.value();
-  FunctionSetTy BaseCallees;
-  if (BaseResolver) {
-    BaseCallees = BaseResolver->resolveIndirectCall(CallSite);
-  }
+  const auto &BaseCallees = getBaseCallees(CallSite);
 
   auto ReceiverIdx = uint32_t(CallSite->hasStructRetAttr());
   if (CallSite->arg_size() > ReceiverIdx) {
@@ -58,8 +78,7 @@ void VTAResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
             if (const auto *DITy = Ty.dyn_cast<const llvm::DIType *>()) {
               if (const auto *Fun = getNonPureVirtualVFTEntry(
                       DITy, VtableIndex, CallSite, *VTP, ReceiverType)) {
-                if (isConsistentCall(CallSite, Fun) &&
-                    (BaseCallees.empty() || BaseCallees.contains(Fun))) {
+                if (BaseCallees.empty() || BaseCallees.contains(Fun)) {
                   PossibleTargets.insert(Fun);
                 }
               }
@@ -89,16 +108,13 @@ void VTAResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
   }
 
   if (PossibleTargets.empty()) {
-    PossibleTargets = std::move(BaseCallees);
+    PossibleTargets = BaseCallees;
   }
 }
 
 void VTAResolver::resolveFunctionPointer(FunctionSetTy &PossibleTargets,
                                          const llvm::CallBase *CallSite) {
-  FunctionSetTy BaseCallees;
-  if (BaseResolver) {
-    BaseCallees = BaseResolver->resolveIndirectCall(CallSite);
-  }
+  const auto &BaseCallees = getBaseCallees(CallSite);
 
   auto *CalledOp = CallSite->getCalledOperand()->stripPointerCastsAndAliases();
   if (auto TNId = TAG.get({vta::Variable{CalledOp}})) {
@@ -119,7 +135,7 @@ void VTAResolver::resolveFunctionPointer(FunctionSetTy &PossibleTargets,
   }
 
   if (PossibleTargets.empty()) {
-    PossibleTargets = std::move(BaseCallees);
+    PossibleTargets = BaseCallees;
   }
 }
 

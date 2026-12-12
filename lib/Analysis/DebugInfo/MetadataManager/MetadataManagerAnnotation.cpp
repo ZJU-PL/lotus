@@ -25,26 +25,29 @@ namespace noelle {
 
 std::set<std::string>
 MetadataManager::getSourceCodeAnnotations(Function *f) const {
-  if (this->functionMetadata.find(f) == this->functionMetadata.end()) {
+  auto it = this->functionMetadata.find(f);
+  if (it == this->functionMetadata.end()) {
     return {};
   }
-  return this->functionMetadata.at(f);
+  return it->second;
 }
 
 std::set<std::string>
 MetadataManager::getSourceCodeAnnotations(AllocaInst *var) const {
-  if (this->varMetadata.find(var) == this->varMetadata.end()) {
+  auto it = this->varMetadata.find(var);
+  if (it == this->varMetadata.end()) {
     return {};
   }
-  return this->varMetadata.at(var);
+  return it->second;
 }
 
 std::set<std::string>
 MetadataManager::getSourceCodeAnnotations(GlobalVariable *g) const {
-  if (this->globalMetadata.find(g) == this->globalMetadata.end()) {
+  auto it = this->globalMetadata.find(g);
+  if (it == this->globalMetadata.end()) {
     return {};
   }
-  return this->globalMetadata.at(g);
+  return it->second;
 }
 
 } // namespace noelle

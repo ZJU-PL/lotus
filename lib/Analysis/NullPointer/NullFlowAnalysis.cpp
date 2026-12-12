@@ -163,19 +163,22 @@ bool NullFlowAnalysis::runOnModule(Module &M) {
       return true;
     return !DAA->mayNull(V);
   };
+  llvm::DenseSet<Value *> CheckedValues;
   std::set<DyckVFGNode *> MayNullNodes;
   for (auto &F : M) {
     if (!F.empty())
       NewNonNullEdges[&F];
     for (auto &I : instructions(&F)) {
-      if (I.getType()->isPointerTy() && !MustNotNull(&I)) {
+      if (I.getType()->isPointerTy() && CheckedValues.insert(&I).second &&
+          !MustNotNull(&I)) {
         if (auto *INode = VFG->getVFGNode(&I)) {
           MayNullNodes.insert(INode);
         }
       }
       for (unsigned K = 0; K < I.getNumOperands(); ++K) {
         auto *Op = I.getOperand(K);
-        if (Op->getType()->isPointerTy() && !MustNotNull(Op)) {
+        if (Op->getType()->isPointerTy() && CheckedValues.insert(Op).second &&
+            !MustNotNull(Op)) {
           if (auto *OpNode = VFG->getVFGNode(Op)) {
             MayNullNodes.insert(OpNode);
           }
@@ -237,34 +240,41 @@ bool NullFlowAnalysis::recompute(std::set<Function *> &NewNonNullFunctions) {
     return false;
 
   unsigned OrigNonNullSize = NonNullNodes.size();
-  std::vector<DyckVFGNode *> WorkList(PossibleNonNullNodes.size());
-  K = 0;
-  for (auto *N : PossibleNonNullNodes)
-    WorkList[K++] = N;
+  std::vector<DyckVFGNode *> WorkList;
+  WorkList.reserve(PossibleNonNullNodes.size());
+  llvm::DenseSet<DyckVFGNode *> InWorkList;
+  InWorkList.reserve(PossibleNonNullNodes.size());
+  for (auto *N : PossibleNonNullNodes) {
+    if (InWorkList.insert(N).second)
+      WorkList.push_back(N);
+  }
   while (!WorkList.empty()) {
     auto *N = WorkList.back();
     WorkList.pop_back();
-    if (!NonNullNodes.count(N)) {
-      // check if all incoming edges of N are nonnull edges
-      // if yes, N is nonnull, add N to NonNullNodes, add N's (non-null) targets
-      // to WorkList if no, continue
-      bool AllInNonNull = true;
-      for (auto IIt = N->in_begin(), IE = N->in_end(); IIt != IE; ++IIt) {
-        auto *In = IIt->first;
-        if (!NonNullNodes.count(N) &&
-            !NonNullEdges.count(std::make_pair(In, N))) {
-          AllInNonNull = false;
-          break;
-        }
+    InWorkList.erase(N);
+    if (NonNullNodes.count(N))
+      continue;
+
+    // check if all incoming edges of N are nonnull edges
+    bool AllInNonNull = true;
+    for (auto IIt = N->in_begin(), IE = N->in_end(); IIt != IE; ++IIt) {
+      auto *In = IIt->first;
+      if (!NonNullNodes.count(In) &&
+          !NonNullEdges.count(std::make_pair(In, N))) {
+        AllInNonNull = false;
+        break;
       }
-      if (!AllInNonNull)
-        continue;
-      NonNullNodes.insert(N);
-      if (auto *NF = N->getFunction())
-        NewNonNullFunctions.insert(NF);
     }
-    for (auto &T : *N)
-      WorkList.push_back(T.first);
+    if (!AllInNonNull)
+      continue;
+    NonNullNodes.insert(N);
+    if (auto *NF = N->getFunction())
+      NewNonNullFunctions.insert(NF);
+
+    for (auto &T : *N) {
+      if (!NonNullNodes.count(T.first) && InWorkList.insert(T.first).second)
+        WorkList.push_back(T.first);
+    }
   }
   return OrigNonNullSize != NonNullNodes.size();
 }

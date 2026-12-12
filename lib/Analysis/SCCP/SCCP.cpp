@@ -1,12 +1,13 @@
 #include "Analysis/SCCP/SCCP.h"
 
-#include <deque>
-#include <set>
 #include <utility>
 
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
 
 namespace lotus {
 namespace analysis {
@@ -193,48 +194,65 @@ const llvm::ConstantInt *evaluateCast(const llvm::CastInst &instruction,
   }
 }
 
-ReadOnlyGlobalMap buildReadOnlyGlobals(const llvm::Module &module) {
-  llvm::SmallPtrSet<const llvm::GlobalVariable *, 16> stored_globals;
+bool isGlobalStoredTo(const llvm::GlobalVariable &global) {
+  llvm::SmallVector<const llvm::Value *, 16> worklist;
+  llvm::SmallPtrSet<const llvm::Value *, 16> visited;
+  worklist.push_back(&global);
+  visited.insert(&global);
 
-  for (const auto &function : module) {
-    if (function.isDeclaration()) {
-      continue;
-    }
-
-    for (const auto &basic_block : function) {
-      for (const auto &instruction : basic_block) {
-        auto *store = llvm::dyn_cast<llvm::StoreInst>(&instruction);
-        if (store == nullptr) {
-          continue;
+  while (!worklist.empty()) {
+    const llvm::Value *current = worklist.pop_back_val();
+    for (const llvm::Use &use : current->uses()) {
+      const llvm::User *user = use.getUser();
+      if (const auto *store = llvm::dyn_cast<llvm::StoreInst>(user)) {
+        if (use.getOperandNo() == llvm::StoreInst::getPointerOperandIndex() &&
+            stripPointerCasts(store->getPointerOperand()) == &global) {
+          return true;
         }
-
-        auto *global = llvm::dyn_cast_or_null<llvm::GlobalVariable>(
-            stripPointerCasts(store->getPointerOperand()));
-        if (global != nullptr) {
-          stored_globals.insert(global);
+        continue;
+      }
+      if (llvm::isa<llvm::BitCastOperator>(user) ||
+          llvm::isa<llvm::AddrSpaceCastOperator>(user)) {
+        if (visited.insert(user).second) {
+          worklist.push_back(user);
+        }
+        continue;
+      }
+      if (const auto *gep = llvm::dyn_cast<llvm::GEPOperator>(user)) {
+        if (use.getOperandNo() == 0 && gep->hasAllZeroIndices() &&
+            visited.insert(user).second) {
+          worklist.push_back(user);
+        }
+        continue;
+      }
+      if (const auto *call = llvm::dyn_cast<llvm::CallBase>(user)) {
+        if (call->getReturnedArgOperand() == current &&
+            visited.insert(user).second) {
+          worklist.push_back(user);
         }
       }
     }
   }
+  return false;
+}
 
-  ReadOnlyGlobalMap read_only_globals;
-  for (const auto &global : module.globals()) {
-    if (stored_globals.contains(&global) || !global.hasInitializer()) {
-      continue;
-    }
-
-    auto value = constantToSccpValue(global.getInitializer());
-    if (!value.isBottom()) {
-      read_only_globals[&global] = value;
-    }
+SccpValue computeReadOnlyGlobalValue(const llvm::GlobalVariable &global) {
+  if (!global.hasInitializer()) {
+    return SccpValue::getBottom();
   }
-
-  return read_only_globals;
+  auto value = constantToSccpValue(global.getInitializer());
+  if (value.isBottom()) {
+    return value;
+  }
+  if (isGlobalStoredTo(global)) {
+    return SccpValue::getBottom();
+  }
+  return value;
 }
 
 class Solver {
 public:
-  Solver(const llvm::Function &function, const ReadOnlyGlobalMap &read_only_globals)
+  Solver(const llvm::Function &function, ReadOnlyGlobalMap &read_only_globals)
       : function_(function), read_only_globals_(read_only_globals) {}
 
   FunctionResult run(void) {
@@ -244,16 +262,24 @@ public:
 
     markBlockExecutable(&function_.getEntryBlock());
 
-    while (!cfg_worklist_.empty() || !ssa_worklist_.empty()) {
+    while (!cfg_worklist_.empty() || !phi_worklist_.empty() ||
+           !ssa_worklist_.empty()) {
       while (!cfg_worklist_.empty()) {
-        auto *basic_block = cfg_worklist_.front();
-        cfg_worklist_.pop_front();
+        auto *basic_block = cfg_worklist_.pop_back_val();
         visitBlock(*basic_block);
       }
 
+      while (!phi_worklist_.empty()) {
+        auto *basic_block = phi_worklist_.pop_back_val();
+        in_phi_worklist_.erase(basic_block);
+        for (const auto &phi : basic_block->phis()) {
+          evaluatePhi(phi);
+        }
+      }
+
       while (!ssa_worklist_.empty()) {
-        auto *value = ssa_worklist_.front();
-        ssa_worklist_.pop_front();
+        auto *value = ssa_worklist_.pop_back_val();
+        in_ssa_worklist_.erase(value);
         visitUsers(*value);
       }
     }
@@ -294,16 +320,25 @@ private:
 
   void updateValue(llvm::Value &value, const SccpValue &new_value) {
     auto *mutable_value = &value;
-    auto old_it = value_lattice_.find(mutable_value);
-    auto old_value = old_it == value_lattice_.end() ? SccpValue::getTop() : old_it->second;
-    auto merged_value = old_value.meet(new_value);
-
-    if (merged_value == old_value) {
+    auto [it, inserted] = value_lattice_.try_emplace(mutable_value, new_value);
+    if (inserted) {
+      if (!new_value.isTop()) {
+        if (in_ssa_worklist_.insert(mutable_value).second) {
+          ssa_worklist_.push_back(mutable_value);
+        }
+      }
       return;
     }
 
-    value_lattice_[mutable_value] = merged_value;
-    ssa_worklist_.push_back(mutable_value);
+    auto merged_value = it->second.meet(new_value);
+    if (merged_value == it->second) {
+      return;
+    }
+
+    it->second = merged_value;
+    if (in_ssa_worklist_.insert(mutable_value).second) {
+      ssa_worklist_.push_back(mutable_value);
+    }
   }
 
   void markBlockExecutable(const llvm::BasicBlock *basic_block) {
@@ -322,13 +357,16 @@ private:
       return;
     }
 
-    auto inserted = executable_edges_.insert(std::make_pair(source, target)).second;
-    if (!inserted) {
+    if (!executable_edges_.insert(std::make_pair(source, target)).second) {
       return;
     }
 
-    executable_blocks_.insert(target);
-    cfg_worklist_.push_back(target);
+    if (executable_blocks_.insert(target).second) {
+      cfg_worklist_.push_back(target);
+    } else if (!target->phis().empty() &&
+               in_phi_worklist_.insert(target).second) {
+      phi_worklist_.push_back(target);
+    }
   }
 
   void visitBlock(const llvm::BasicBlock &basic_block) {
@@ -414,14 +452,17 @@ private:
 
   void evaluatePhi(const llvm::PHINode &phi) {
     SccpValue result = SccpValue::getTop();
+    const llvm::BasicBlock *parent = phi.getParent();
     for (unsigned index = 0; index < phi.getNumIncomingValues(); ++index) {
       auto *predecessor = phi.getIncomingBlock(index);
-      auto edge = std::make_pair(predecessor, phi.getParent());
-      if (executable_edges_.find(edge) == executable_edges_.end()) {
+      if (!executable_edges_.count(std::make_pair(predecessor, parent))) {
         continue;
       }
 
       result = result.meet(getValueState(*phi.getIncomingValue(index)));
+      if (result.isBottom()) {
+        break;
+      }
     }
 
     updateValue(const_cast<llvm::PHINode &>(phi), result);
@@ -543,7 +584,11 @@ private:
     }
 
     auto it = read_only_globals_.find(global);
-    if (it == read_only_globals_.end() || !it->second.isConstant()) {
+    if (it == read_only_globals_.end()) {
+      auto computed = computeReadOnlyGlobalValue(*global);
+      it = read_only_globals_.try_emplace(global, computed).first;
+    }
+    if (!it->second.isConstant()) {
       updateValue(const_cast<llvm::LoadInst &>(instruction), SccpValue::getBottom());
       return;
     }
@@ -566,12 +611,16 @@ private:
   }
 
   const llvm::Function &function_;
-  const ReadOnlyGlobalMap &read_only_globals_;
+  ReadOnlyGlobalMap &read_only_globals_;
   llvm::DenseMap<llvm::Value *, SccpValue> value_lattice_;
   llvm::SmallPtrSet<const llvm::BasicBlock *, 16> executable_blocks_;
-  std::set<std::pair<const llvm::BasicBlock *, const llvm::BasicBlock *>> executable_edges_;
-  std::deque<const llvm::BasicBlock *> cfg_worklist_;
-  std::deque<llvm::Value *> ssa_worklist_;
+  llvm::DenseSet<std::pair<const llvm::BasicBlock *, const llvm::BasicBlock *>>
+      executable_edges_;
+  llvm::SmallVector<const llvm::BasicBlock *, 32> cfg_worklist_;
+  llvm::SmallVector<const llvm::BasicBlock *, 16> phi_worklist_;
+  llvm::SmallPtrSet<const llvm::BasicBlock *, 16> in_phi_worklist_;
+  llvm::SmallVector<llvm::Value *, 64> ssa_worklist_;
+  llvm::SmallPtrSet<llvm::Value *, 32> in_ssa_worklist_;
 };
 
 } // namespace
@@ -622,17 +671,13 @@ bool SccpValue::operator==(const SccpValue &other) const {
 bool SccpValue::operator!=(const SccpValue &other) const { return !(*this == other); }
 
 FunctionResult runSCCPOnFunction(const llvm::Function &function) {
-  const auto *module = function.getParent();
   ReadOnlyGlobalMap read_only_globals;
-  if (module != nullptr) {
-    read_only_globals = buildReadOnlyGlobals(*module);
-  }
   Solver solver(function, read_only_globals);
   return solver.run();
 }
 
 ModuleResult runSCCPOnModule(llvm::Module &module) {
-  auto read_only_globals = buildReadOnlyGlobals(module);
+  ReadOnlyGlobalMap read_only_globals;
   ModuleResult result;
 
   for (auto &function : module) {

@@ -126,8 +126,8 @@ bool CastFailureAnalysis::isCastFailNullForPhi(const PHINode *phi_node,
   LLVM_DEBUG(dbgs() << "\t checkpoint 3\n");
 
   // Last check: see if the key instructions are on the same source line
-  if (DIA->getSourceLine(phi_node) != 0) {
-    int line_num = DIA->getSourceLine(phi_node);
+  int line_num = DIA->getSourceLine(phi_node);
+  if (line_num != 0) {
     LLVM_DEBUG(dbgs() << "\t PHI line number: " << line_num << "\n");
 
     if (line_num != DIA->getSourceLine(br_inst) ||

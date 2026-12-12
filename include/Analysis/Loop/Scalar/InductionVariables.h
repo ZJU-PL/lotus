@@ -27,6 +27,8 @@
 #include "Analysis/Loop/Scalar/InductionVariable.h"
 #include "Analysis/Loop/Scalar/LoopGoverningInductionVariable.h"
 #include "Analysis/Loop/Scalar/LoopInvariants.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <memory>
 #include <unordered_map>
@@ -70,11 +72,19 @@ public:
 
 private:
   LoopTree *loop;
-  std::unordered_map<LoopStructure *,
-                     std::vector<std::unique_ptr<InductionVariable>>>
+  llvm::DenseMap<LoopStructure *,
+                 std::vector<std::unique_ptr<InductionVariable>>>
       ownedIVs;
-  std::unordered_map<LoopStructure *, LoopGoverningInductionVariable *>
+  llvm::DenseMap<LoopStructure *, LoopGoverningInductionVariable *>
       governingIVs;
+  llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<InductionVariable *, 2>>
+      ivsByInstruction;
+  llvm::DenseMap<std::pair<LoopStructure *, llvm::Instruction *>,
+                 InductionVariable *>
+      ivByLoopAndInstruction;
+  llvm::DenseMap<std::pair<LoopStructure *, llvm::Instruction *>,
+                 InductionVariable *>
+      derivedIVByLoopAndInstruction;
   std::vector<std::unique_ptr<LoopGoverningInductionVariable>>
       ownedGoverningIVs;
 };

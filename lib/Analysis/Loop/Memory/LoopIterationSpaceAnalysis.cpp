@@ -56,7 +56,7 @@ LoopIterationSpaceAnalysis::LoopIterationSpaceAnalysis(
     llvm::ScalarEvolution &SE)
     : loops{loops}, ivManager{ivManager} {
   indexIVInstructionSCEVs(SE);
-  if (this->ivInstructionsBySCEV.empty()) {
+  if (this->ivInstructionBySCEV.empty()) {
     return;
   }
 
@@ -188,8 +188,13 @@ void LoopIterationSpaceAnalysis::indexIVInstructionSCEVs(
           continue;
         }
         const auto *scev = SE.getSCEV(inst);
-        this->ivInstructionsBySCEV[scev].insert(inst);
-        this->ivsByInstruction.emplace(inst, iv);
+        if (this->ivInstructionBySCEV.try_emplace(scev, inst).second) {
+          if (auto *addRec = llvm::dyn_cast<llvm::SCEVAddRecExpr>(scev)) {
+            this->ivAddRecsByHeader[addRec->getLoop()->getHeader()]
+                .emplace_back(addRec, inst);
+          }
+        }
+        this->ivsByInstruction.try_emplace(inst, iv);
       }
 
       for (auto *inst : iv->getDerivedSCEVInstructions()) {
@@ -197,8 +202,13 @@ void LoopIterationSpaceAnalysis::indexIVInstructionSCEVs(
           continue;
         }
         const auto *scev = SE.getSCEV(inst);
-        this->derivedInstructionsFromIVsBySCEV[scev].insert(inst);
-        this->ivsByInstruction.emplace(inst, iv);
+        if (this->derivedInstructionFromIVBySCEV.try_emplace(scev, inst).second) {
+          if (auto *addRec = llvm::dyn_cast<llvm::SCEVAddRecExpr>(scev)) {
+            this->derivedAddRecsByHeader[addRec->getLoop()->getHeader()]
+                .emplace_back(addRec, inst);
+          }
+        }
+        this->ivsByInstruction.try_emplace(inst, iv);
       }
     }
   }
@@ -519,16 +529,75 @@ void LoopIterationSpaceAnalysis::
     }
   }
 
-  for (const auto &accessSpacePair0 : this->accessSpaceByInstruction) {
-    auto *accessSpace0 = accessSpacePair0.second;
-    for (const auto &accessSpacePair1 : this->accessSpaceByInstruction) {
-      auto *accessSpace1 = accessSpacePair1.second;
-      if (accessSpace0 == accessSpace1) {
-        continue;
+  // Bucket unique non-overlapping MemoryAccessSpaces by
+  // (basePointerSCEV, memoryMinusSCEV, subscriptCount) since spaces differing
+  // in any of these can never be equivalent.
+  using BucketKey = std::tuple<const llvm::SCEV *, const llvm::SCEV *, size_t>;
+  std::map<BucketKey, llvm::SmallVector<MemoryAccessSpace *, 4>> buckets;
+  for (auto *space : this->nonOverlappingAccessesBetweenIterations) {
+    if (space == nullptr || space->subscriptIVs.empty()) {
+      continue;
+    }
+    buckets[std::make_tuple(space->memoryAccessorBasePointerSCEV,
+                            space->memoryMinusSCEV,
+                            space->subscriptIVs.size())]
+        .push_back(space);
+  }
+
+  llvm::DenseMap<InductionVariable *, std::unordered_set<LoopStructure *>>
+      ivLoopsCache;
+  auto getLoopsForIV =
+      [&](InductionVariable *iv) -> const std::unordered_set<LoopStructure *> & {
+    auto it = ivLoopsCache.find(iv);
+    if (it != ivLoopsCache.end()) {
+      return it->second;
+    }
+    std::unordered_set<LoopStructure *> loopsForIV;
+    for (auto *phi : iv->getPHIsInvolvedInComputingIVStep()) {
+      loopsForIV.insert(this->loops->getInnermostLoopThatContains(phi));
+    }
+    auto [insertedIt, _] =
+        ivLoopsCache.try_emplace(iv, std::move(loopsForIV));
+    return insertedIt->second;
+  };
+
+  auto *rootLoopStructure = this->loops->getLoop();
+  auto areEquivalent = [&](MemoryAccessSpace *space1,
+                           MemoryAccessSpace *space2) -> bool {
+    for (unsigned subscriptIdx = 0; subscriptIdx < space1->subscriptIVs.size();
+         ++subscriptIdx) {
+      auto *iv1 = space1->subscriptIVs[subscriptIdx].second;
+      auto *iv2 = space2->subscriptIVs[subscriptIdx].second;
+      if (iv1 == nullptr || iv2 == nullptr) {
+        return false;
       }
-      if (this->analyzeToCheckIfMemoryAccessSpaceNotOverlappingOrExactlyTheSame(
-              accessSpace0, accessSpace1)) {
-        this->spacesThatCannotOverlap[accessSpace0].insert(accessSpace1);
+
+      const auto &loops1 = getLoopsForIV(iv1);
+      const auto &loops2 = getLoopsForIV(iv2);
+      if (loops1 != loops2) {
+        if (!loops1.empty() && !loops2.empty() &&
+            (loops1.count(rootLoopStructure) != 0 ||
+             loops2.count(rootLoopStructure) != 0)) {
+          return false;
+        }
+      }
+
+      if (loops1.count(rootLoopStructure) != 0 &&
+          space1->subscripts[subscriptIdx] != space2->subscripts[subscriptIdx]) {
+        return false;
+      }
+    }
+    return true;
+  };
+
+  for (const auto &bucketEntry : buckets) {
+    const auto &spaces = bucketEntry.second;
+    for (size_t i = 0; i < spaces.size(); ++i) {
+      for (size_t j = i + 1; j < spaces.size(); ++j) {
+        if (areEquivalent(spaces[i], spaces[j])) {
+          this->spacesThatCannotOverlap[spaces[i]].insert(spaces[j]);
+          this->spacesThatCannotOverlap[spaces[j]].insert(spaces[i]);
+        }
       }
     }
   }
@@ -544,47 +613,50 @@ void LoopIterationSpaceAnalysis::identifyIVForMemoryAccessSubscripts(
     }
 
     auto findInstructionInLoopForSCEV =
-        [&SE](std::unordered_map<const llvm::SCEV *,
-                                 std::unordered_set<llvm::Instruction *>>
+        [&SE](const llvm::DenseMap<const llvm::SCEV *, llvm::Instruction *>
                   &scevToInstMap,
+              const llvm::DenseMap<
+                  const llvm::BasicBlock *,
+                  llvm::SmallVector<
+                      std::pair<const llvm::SCEVAddRecExpr *, llvm::Instruction *>,
+                      4>> &addRecsByHeader,
               const llvm::SCEV *targetSCEV) -> llvm::Instruction * {
       auto found = scevToInstMap.find(targetSCEV);
       if (found != scevToInstMap.end()) {
-        return *found->second.begin();
+        return found->second;
       }
 
       if (auto *addRecSubscriptSCEV =
               llvm::dyn_cast<llvm::SCEVAddRecExpr>(targetSCEV)) {
         auto *loopHeader = addRecSubscriptSCEV->getLoop()->getHeader();
-        for (const auto &scevInstPair : scevToInstMap) {
-          auto *otherAddRecSCEV =
-              llvm::dyn_cast<llvm::SCEVAddRecExpr>(scevInstPair.first);
-          if (otherAddRecSCEV == nullptr ||
-              otherAddRecSCEV->getLoop()->getHeader() != loopHeader) {
-            continue;
+        auto headerIt = addRecsByHeader.find(loopHeader);
+        if (headerIt != addRecsByHeader.end()) {
+          const auto *targetStart = addRecSubscriptSCEV->getStart();
+          const auto *targetStep = addRecSubscriptSCEV->getStepRecurrence(SE);
+          for (const auto &entry : headerIt->second) {
+            if (!scevsMatch(targetStart, entry.first->getStart()) ||
+                !scevsMatch(targetStep, entry.first->getStepRecurrence(SE))) {
+              continue;
+            }
+            return entry.second;
           }
-          if (!scevsMatch(addRecSubscriptSCEV->getStart(),
-                          otherAddRecSCEV->getStart()) ||
-              !scevsMatch(addRecSubscriptSCEV->getStepRecurrence(SE),
-                          otherAddRecSCEV->getStepRecurrence(SE))) {
-            continue;
-          }
-          return *scevInstPair.second.begin();
         }
       }
 
       return nullptr;
     };
 
-    if (auto *ivInst = findInstructionInLoopForSCEV(this->ivInstructionsBySCEV,
-                                                    subscriptSCEV)) {
-      return std::make_pair(ivInst, this->ivsByInstruction.at(ivInst));
+    if (auto *ivInst = findInstructionInLoopForSCEV(
+            this->ivInstructionBySCEV, this->ivAddRecsByHeader,
+            subscriptSCEV)) {
+      return std::make_pair(ivInst, this->ivsByInstruction.lookup(ivInst));
     }
 
     if (auto *derivedInst = findInstructionInLoopForSCEV(
-            this->derivedInstructionsFromIVsBySCEV, subscriptSCEV)) {
+            this->derivedInstructionFromIVBySCEV, this->derivedAddRecsByHeader,
+            subscriptSCEV)) {
       return std::make_pair(derivedInst,
-                            this->ivsByInstruction.at(derivedInst));
+                            this->ivsByInstruction.lookup(derivedInst));
     }
 
     return emptyPair;

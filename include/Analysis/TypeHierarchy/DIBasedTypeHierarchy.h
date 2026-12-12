@@ -27,6 +27,7 @@
 #include <optional>
 
 namespace llvm {
+class DebugInfoFinder;
 class Module;
 } // namespace llvm
 
@@ -53,6 +54,10 @@ public:
   /// \param[in] M The LLVM Module of which the type hierarchy will be based
   /// upon. This MUST contain debug information for the algorithm to work!
   explicit DIBasedTypeHierarchy(const llvm::Module &M);
+
+  /// \brief Creates a type hierarchy using a pre-populated DebugInfoFinder.
+  explicit DIBasedTypeHierarchy(const llvm::Module &M,
+                                const llvm::DebugInfoFinder &DIF);
 
   /// \brief Loads an already computed type hierarchy.
   /// \param[in] M The LLVM Module of the type hierarchy.
@@ -132,6 +137,8 @@ public:
   void printAsJson(llvm::raw_ostream &OS = llvm::outs()) const override;
 
 private:
+  void initFromDebugInfo(const llvm::Module &M,
+                         const llvm::DebugInfoFinder &DIF);
   __attribute__((warn_unused_result)) DIBasedTypeHierarchyData
   getTypeHierarchyData() const;
   __attribute__((warn_unused_result)) llvm::iterator_range<const ClassType *>
@@ -146,12 +153,15 @@ private:
   llvm::DenseMap<ClassType, size_t> TypeToVertex;
   // The class types we care about ("VertexProperties")
   std::vector<const llvm::DICompositeType *> VertexTypes;
+  // Same pointers typed as ClassType for O(1) lock-free leaf subTypesOf().
+  std::vector<ClassType> VertexClassTypes;
   // Direct inheritance graph. Transitive descendants are computed and cached
   // only for roots that are actually queried.
   std::vector<std::vector<uint32_t>> DirectDerivedTypes;
   mutable std::vector<std::vector<ClassType>> ReachabilityCache;
   mutable std::vector<std::optional<llvm::BitVector>> ReachabilityBits;
   mutable std::mutex ReachabilityMutex;
+  bool HasExplicitReachability = false;
 
   // The VTables of the polymorphic types in the TH. default-constructed if not
   // exists

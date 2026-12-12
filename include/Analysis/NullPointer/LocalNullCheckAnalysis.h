@@ -20,9 +20,11 @@
 #pragma once
 
 #include <set>
-#include <unordered_map>
+#include <vector>
 
 #include <llvm/ADT/BitVector.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instruction.h>
 #include <llvm/Pass.h>
@@ -39,14 +41,15 @@ class LocalNullCheckAnalysis {
 private:
   /// Mapping an instruction to a mask, if ith bit of mask is set, it must not
   /// be null pointer
-  std::unordered_map<Instruction *, int32_t> InstNonNullMap;
+  llvm::DenseMap<Instruction *, int32_t> InstNonNullMap;
 
   /// Ptr -> ID
-  std::unordered_map<Value *, size_t> PtrIDMap;
+  llvm::DenseMap<Value *, size_t> PtrIDMap;
 
-  /// Edge -> a BitVector, in which if IDth bit is set, the corresponding ptr is
-  /// not null
-  std::map<Edge, BitVector> DataflowFacts;
+  /// Dense edge indexing for fast dataflow fixpoint computation
+  llvm::DenseMap<Edge, unsigned> EdgeToID;
+  std::vector<Edge> IDToEdge;
+  std::vector<BitVector> DataflowFacts;
 
   /// unreachable edges collected during nca
   std::set<Edge> UnreachableEdges;
@@ -74,10 +77,13 @@ public:
 
   void run();
 
+  /// Release temporary dataflow structures not needed after all rounds finish.
+  void releaseTemporaryState();
+
 private:
   void nca();
 
-  void merge(std::vector<Edge> &, BitVector &);
+  void merge(llvm::ArrayRef<unsigned> IncomingEdgeIDs, BitVector &Result);
 
   void transfer(Edge, const BitVector &, BitVector &);
 

@@ -49,6 +49,8 @@ public:
 private:
   BasicBlock *B;
   uint32_t level;
+  uint32_t dfsIn;
+  uint32_t dfsOut;
 
   DominatorNode *parent;
   std::vector<DominatorNode *> children;

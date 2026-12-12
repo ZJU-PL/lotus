@@ -87,56 +87,40 @@ void ClonableMemoryObject::setNeedsInitialization(bool needsInitialization) {
   this->needsInitialization = needsInitialization;
 }
 
-void ClonableMemoryObject::setObjectScope(llvm::AllocaInst *allocation,
+void ClonableMemoryObject::setObjectScope(llvm::AllocaInst *,
                                           LoopStructure *loop,
                                           const noelle::DominatorSummary &DS) {
-  std::vector<llvm::Instruction *> lifetimeStarts;
-  std::vector<llvm::Instruction *> lifetimeEnds;
-  for (auto *inst : loop->getInstructions()) {
-    auto *call = llvm::dyn_cast<llvm::CallInst>(inst);
-    if (call == nullptr || !call->isLifetimeStartOrEnd()) {
-      continue;
-    }
-    auto *objectUsed = call->getArgOperand(1)->stripPointerCasts();
-    if (objectUsed != allocation) {
-      continue;
-    }
-    auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call);
-    if (intrinsic == nullptr) {
-      continue;
-    }
-    if (intrinsic->getIntrinsicID() == llvm::Intrinsic::lifetime_start) {
-      lifetimeStarts.push_back(call);
-    } else if (intrinsic->getIntrinsicID() == llvm::Intrinsic::lifetime_end) {
-      lifetimeEnds.push_back(call);
-    }
-  }
-
-  std::unordered_set<llvm::Instruction *> objectUses;
-  objectUses.insert(this->storingInstructions.begin(),
-                    this->storingInstructions.end());
-  objectUses.insert(this->loadInstructions.begin(),
-                    this->loadInstructions.end());
-  objectUses.insert(this->nonStoringInstructions.begin(),
-                    this->nonStoringInstructions.end());
-  if (objectUses.empty()) {
+  if (this->lifetimeStarts.empty() || this->lifetimeEnds.empty()) {
     return;
   }
 
-  for (auto *start : lifetimeStarts) {
-    for (auto *end : lifetimeEnds) {
+  if (this->storingInstructions.empty() && this->loadInstructions.empty() &&
+      this->nonStoringInstructions.empty()) {
+    return;
+  }
+
+  auto dominatesAllUses = [&](llvm::Instruction *start,
+                              llvm::Instruction *end) -> bool {
+    auto checkSet = [&](const std::unordered_set<llvm::Instruction *> &uses) {
+      for (auto *use : uses) {
+        if (!loop->isIncluded(use) || !DS.DT.dominates(start, use) ||
+            !DS.PDT.dominates(end, use)) {
+          return false;
+        }
+      }
+      return true;
+    };
+    return checkSet(this->storingInstructions) &&
+           checkSet(this->loadInstructions) &&
+           checkSet(this->nonStoringInstructions);
+  };
+
+  for (auto *start : this->lifetimeStarts) {
+    for (auto *end : this->lifetimeEnds) {
       if (!DS.DT.dominates(start, end)) {
         continue;
       }
-      bool containsEveryUse = true;
-      for (auto *use : objectUses) {
-        if (!loop->isIncluded(use) || !DS.DT.dominates(start, use) ||
-            !DS.PDT.dominates(end, use)) {
-          containsEveryUse = false;
-          break;
-        }
-      }
-      if (containsEveryUse) {
+      if (dominatesAllUses(start, end)) {
         this->scopeWithinLoop = true;
         return;
       }
@@ -191,6 +175,18 @@ bool ClonableMemoryObject::identifyStoresAndOtherUsers(
         this->loadInstructions.insert(load);
       } else if (auto *call = llvm::dyn_cast<llvm::CallInst>(inst)) {
         if (call->isLifetimeStartOrEnd()) {
+          if (loop->isIncluded(call) && call->arg_size() > 1 &&
+              call->getArgOperand(1)->stripPointerCasts() == this->allocation) {
+            if (auto *intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(call)) {
+              if (intrinsic->getIntrinsicID() ==
+                  llvm::Intrinsic::lifetime_start) {
+                this->lifetimeStarts.push_back(call);
+              } else if (intrinsic->getIntrinsicID() ==
+                         llvm::Intrinsic::lifetime_end) {
+                this->lifetimeEnds.push_back(call);
+              }
+            }
+          }
           continue;
         }
         bool isMemCpy = isMemCpyInstrinsicCall(call);
@@ -480,6 +476,10 @@ ClonableMemoryObject::ClonableMemoryObject(llvm::AllocaInst *allocation,
   if (!this->identifyStoresAndOtherUsers(loop, DS)) {
     return;
   }
+  if (this->storingInstructions.empty() && this->loadInstructions.empty() &&
+      this->nonStoringInstructions.empty()) {
+    return;
+  }
   this->setObjectScope(allocation, loop, DS);
 
   if (!this->isThereAMemoryDependenceBetweenLoopIterations(
@@ -509,21 +509,6 @@ ClonableMemoryObject::ClonableMemoryObject(llvm::AllocaInst *allocation,
     this->clonable = true;
     return;
   }
-
-  if (!this->allocatedType->isStructTy() &&
-      !this->allocatedType->isIntegerTy()) {
-    return;
-  }
-
-  this->identifyInitialStoringInstructions(loop, DS);
-  if (!this->scopeWithinLoop) {
-    if (!this->areOverrideSetsFullyCoveringTheAllocationSpace() ||
-        this->isThereRAWThroughMemoryFromLoopToOutside(loop, allocation, ldg)) {
-      return;
-    }
-  }
-
-  this->clonable = true;
 }
 
 bool ClonableMemoryObject::isClonableLocation(void) const {
@@ -560,7 +545,36 @@ MemoryCloningAnalysis::MemoryCloningAnalysis(
     if (!location->isClonableLocation()) {
       continue;
     }
+    auto *rawLoc = location.get();
     this->clonableMemoryLocations.push_back(std::move(location));
+    auto indexInst = [&](llvm::Instruction *inst) {
+      if (inst == nullptr) {
+        return;
+      }
+      auto &vec = this->objectsByInstruction[inst];
+      if (std::find(vec.begin(), vec.end(), rawLoc) == vec.end()) {
+        vec.push_back(rawLoc);
+      }
+    };
+    indexInst(rawLoc->getAllocation());
+    for (auto *inst : rawLoc->castsAndGEPs) {
+      indexInst(inst);
+    }
+    for (auto *inst : rawLoc->storingInstructions) {
+      indexInst(inst);
+    }
+    for (auto *inst : rawLoc->loadInstructions) {
+      indexInst(inst);
+    }
+    for (auto *inst : rawLoc->nonStoringInstructions) {
+      indexInst(inst);
+    }
+    for (auto *inst : rawLoc->lifetimeStarts) {
+      indexInst(inst);
+    }
+    for (auto *inst : rawLoc->lifetimeEnds) {
+      indexInst(inst);
+    }
   }
 }
 
@@ -577,20 +591,26 @@ std::unordered_set<ClonableMemoryObject *>
 MemoryCloningAnalysis::getClonableMemoryObjectsFor(
     llvm::Instruction *inst) const {
   std::unordered_set<ClonableMemoryObject *> locations;
-  for (const auto &location : this->clonableMemoryLocations) {
-    auto *loc = location.get();
-    if (loc->getAllocation() == inst ||
-        loc->isInstructionCastOrGEPOfLocation(inst) ||
-        loc->isInstructionLoadingLocation(inst) ||
-        loc->isInstructionStoringLocation(inst)) {
-      locations.insert(loc);
-      continue;
-    }
-    if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(inst)) {
-      if (callInst->isLifetimeStartOrEnd() && callInst->arg_size() > 1 &&
-          loc->mustAliasAMemoryLocationWithinObject(
-              callInst->getArgOperand(1))) {
-        locations.insert(loc);
+  if (inst == nullptr) {
+    return locations;
+  }
+  auto it = this->objectsByInstruction.find(inst);
+  if (it != this->objectsByInstruction.end()) {
+    locations.insert(it->second.begin(), it->second.end());
+  }
+  if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(inst)) {
+    if (callInst->isLifetimeStartOrEnd() && callInst->arg_size() > 1) {
+      auto *argInst =
+          llvm::dyn_cast_or_null<llvm::Instruction>(callInst->getArgOperand(1));
+      if (argInst != nullptr) {
+        auto argIt = this->objectsByInstruction.find(argInst);
+        if (argIt != this->objectsByInstruction.end()) {
+          for (auto *loc : argIt->second) {
+            if (loc->mustAliasAMemoryLocationWithinObject(argInst)) {
+              locations.insert(loc);
+            }
+          }
+        }
       }
     }
   }

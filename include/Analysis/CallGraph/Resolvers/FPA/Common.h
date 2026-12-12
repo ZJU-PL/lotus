@@ -17,6 +17,7 @@
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/ADT/Triple.h>
 #include <llvm/Analysis/TargetLibraryInfo.h>
@@ -91,6 +92,12 @@ public:
   int64_t getGEPOffset(const llvm::Value *V, const llvm::DataLayout *DL);
   void LoadElementsStructNameMap(
       std::vector<std::pair<llvm::Module *, llvm::StringRef>> &Modules);
+
+private:
+  llvm::StringMap<std::set<llvm::StringRef>> elementsStructNameMap;
+  llvm::DenseMap<const llvm::Type *, size_t> typeHashCache;
+  llvm::DenseMap<const llvm::FunctionType *, size_t> funcTypeHashCache;
+  llvm::DenseMap<const llvm::Function *, size_t> funcHashNoNameCache;
 };
 
 struct GlobalContext {

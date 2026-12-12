@@ -10,7 +10,9 @@
 #include <mutex>
 
 #include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/ADT/StringRef.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/DebugInfo.h>
 #include <llvm/IR/DebugInfoMetadata.h>
@@ -33,8 +35,8 @@ using namespace llvm;
 // Static cache for source file contents (guarded by a mutex for thread safety)
 std::map<std::string, std::vector<std::string>>
     DebugInfoAnalysis::sourceFileCache;
-static std::unordered_map<std::string, std::string> resolvedSourcePathCache;
-static std::unordered_set<std::string> missingSourceDirCache;
+static llvm::StringMap<std::string> resolvedSourcePathCache;
+static llvm::StringSet<> missingSourceDirCache;
 static std::mutex sourceFileCacheMutex;
 
 // Maximum cache size (number of files) to bound memory usage
@@ -109,18 +111,19 @@ static DbgVariableIntrinsic *getDbgVarIntrinsic(const Value *V) {
 
 // Get DILocalVariable from a Value (prefers dbg.declare over dbg.value)
 static DILocalVariable *getDILocalVariable(const Value *V) {
-  for (auto *DbgIntr : getDbgVarIntrinsics(V)) {
+  auto intrinsics = getDbgVarIntrinsics(V);
+  DILocalVariable *fallbackValueVar = nullptr;
+  for (auto *DbgIntr : intrinsics) {
     if (auto *DDI = dyn_cast<DbgDeclareInst>(DbgIntr)) {
       return DDI->getVariable();
     }
-  }
-  // Fall back to dbg.value if no dbg.declare found
-  for (auto *DbgIntr : getDbgVarIntrinsics(V)) {
-    if (auto *DVI = dyn_cast<DbgValueInst>(DbgIntr)) {
-      return DVI->getVariable();
+    if (!fallbackValueVar) {
+      if (auto *DVI = dyn_cast<DbgValueInst>(DbgIntr)) {
+        fallbackValueVar = DVI->getVariable();
+      }
     }
   }
-  return nullptr;
+  return fallbackValueVar;
 }
 
 // Get DIGlobalVariable from a Value
@@ -230,7 +233,7 @@ std::string DebugInfoAnalysis::findSourceFile(const std::string &filename) {
     // Check if any ancestor directory is already known to be missing.
     StringRef parent = sys::path::parent_path(path);
     while (!parent.empty()) {
-      if (missingSourceDirCache.count(parent.str())) {
+      if (missingSourceDirCache.contains(parent)) {
         return false;
       }
       StringRef nextParent = sys::path::parent_path(parent);
@@ -249,8 +252,7 @@ std::string DebugInfoAnalysis::findSourceFile(const std::string &filename) {
     if (sys::path::has_root_directory(path)) {
       StringRef dir = sys::path::parent_path(path);
       while (!dir.empty() && dir != sys::path::root_path(path)) {
-        std::string dirStr = dir.str();
-        if (missingSourceDirCache.count(dirStr)) {
+        if (missingSourceDirCache.contains(dir)) {
           break;
         }
         if (sys::fs::exists(dir)) {
@@ -259,7 +261,7 @@ std::string DebugInfoAnalysis::findSourceFile(const std::string &filename) {
         if (missingSourceDirCache.size() >= MAX_MISSING_DIR_CACHE) {
           missingSourceDirCache.clear();
         }
-        missingSourceDirCache.insert(std::move(dirStr));
+        missingSourceDirCache.insert(dir);
         StringRef nextDir = sys::path::parent_path(dir);
         if (nextDir == dir) {
           break;
@@ -339,7 +341,7 @@ std::string DebugInfoAnalysis::getSourceCodeStatement(const Instruction *I) {
     actualPath = pathIt->second;
   } else {
     actualPath = findSourceFile(filepath);
-    resolvedSourcePathCache.emplace(filepath, actualPath);
+    resolvedSourcePathCache.try_emplace(filepath, actualPath);
   }
 
   if (actualPath.empty()) {
@@ -525,7 +527,7 @@ std::string DebugInfoAnalysis::getFunctionName(const Instruction *I) {
 
   // Demangle C++ and Rust function names for better readability
   std::string demangled = DemangleUtils::demangleWithCleanup(funcName);
-  funcNameCache.emplace(F, demangled);
+  funcNameCache.try_emplace(F, demangled);
   return demangled;
 }
 
@@ -562,25 +564,7 @@ std::string DebugInfoAnalysis::getVariableName(const Value *V,
     if (auto *I = dyn_cast<Instruction>(V)) {
       const Function *F = I->getParent() ? I->getFunction() : nullptr;
       if (F) {
-        if (scannedDbgVarFunctions.insert(F).second) {
-          for (const auto &BB : *F) {
-            for (const auto &Inst : BB) {
-              if (auto *DbgDeclare = dyn_cast<DbgDeclareInst>(&Inst)) {
-                if (auto *Addr = DbgDeclare->getAddress()) {
-                  if (auto *Var = DbgDeclare->getVariable()) {
-                    fallbackDbgVarNameCache.emplace(Addr, Var->getName().str());
-                  }
-                }
-              } else if (auto *DbgValue = dyn_cast<DbgValueInst>(&Inst)) {
-                if (auto *Val = DbgValue->getValue()) {
-                  if (auto *Var = DbgValue->getVariable()) {
-                    fallbackDbgVarNameCache.emplace(Val, Var->getName().str());
-                  }
-                }
-              }
-            }
-          }
-        }
+        scanDbgVarFunction(F);
         auto fbIt = fallbackDbgVarNameCache.find(V);
         if (fbIt != fallbackDbgVarNameCache.end()) {
           varName = fbIt->second;
@@ -661,7 +645,7 @@ std::string DebugInfoAnalysis::getTypeName(const Value *V) {
   raw_string_ostream RSO(TypeStr);
   Ty->print(RSO);
   std::string rendered = RSO.str();
-  typeNameCache.emplace(Ty, rendered);
+  typeNameCache.try_emplace(Ty, rendered);
   return rendered;
 }
 
@@ -669,28 +653,57 @@ std::string DebugInfoAnalysis::getTypeName(const Value *V) {
 // Metadata collection helpers (declared in header, implemented here)
 //===----------------------------------------------------------------------===//
 
+void DebugInfoAnalysis::scanDbgVarFunction(const Function *F) {
+  if (!F || !scannedDbgVarFunctions.insert(F).second)
+    return;
+  for (const auto &BB : *F) {
+    for (const auto &Inst : BB) {
+      if (auto *DbgDeclare = dyn_cast<DbgDeclareInst>(&Inst)) {
+        if (auto *Addr = DbgDeclare->getAddress()) {
+          if (auto *Var = DbgDeclare->getVariable()) {
+            varInfoMDNodeCache.try_emplace(Addr, Var);
+            fallbackDbgVarNameCache.try_emplace(Addr, Var->getName().str());
+          }
+        }
+      } else if (auto *DbgValue = dyn_cast<DbgValueInst>(&Inst)) {
+        if (auto *Val = DbgValue->getValue()) {
+          if (auto *Var = DbgValue->getVariable()) {
+            varInfoMDNodeCache.try_emplace(Val, Var);
+            fallbackDbgVarNameCache.try_emplace(Val, Var->getName().str());
+          }
+        }
+      }
+    }
+  }
+}
+
 void DebugInfoAnalysis::collectMetadata(const Function *F) {
   if (!F)
     return;
   collectTypeMetadata(F);
-  // Pre-populate the varNameCache for all debug intrinsics in the function
-  // so that subsequent getVariableName() calls are O(1).
+  // Pre-populate caches for all debug intrinsics in the function so that
+  // subsequent getVariableName() and findVarInfoMDNode() calls are O(1).
+  const bool shouldMarkScanned = scannedDbgVarFunctions.insert(F).second;
   for (const auto &BB : *F) {
     for (const auto &Inst : BB) {
       if (auto *DDI = dyn_cast<DbgDeclareInst>(&Inst)) {
         if (auto *Addr = DDI->getAddress()) {
           if (auto *Var = DDI->getVariable()) {
-            if (varNameCache.find(Addr) == varNameCache.end()) {
-              varNameCache[Addr] = Var->getName().str();
+            if (shouldMarkScanned) {
+              varInfoMDNodeCache.try_emplace(Addr, Var);
+              fallbackDbgVarNameCache.try_emplace(Addr, Var->getName().str());
             }
+            varNameCache.try_emplace(Addr, Var->getName().str());
           }
         }
       } else if (auto *DVI = dyn_cast<DbgValueInst>(&Inst)) {
         if (auto *Val = DVI->getValue()) {
           if (auto *Var = DVI->getVariable()) {
-            if (varNameCache.find(Val) == varNameCache.end()) {
-              varNameCache[Val] = Var->getName().str();
+            if (shouldMarkScanned) {
+              varInfoMDNodeCache.try_emplace(Val, Var);
+              fallbackDbgVarNameCache.try_emplace(Val, Var->getName().str());
             }
+            varNameCache.try_emplace(Val, Var->getName().str());
           }
         }
       }
@@ -703,7 +716,7 @@ MDNode *DebugInfoAnalysis::findVarInfoMDNode(const Value *V,
   if (!V)
     return nullptr;
 
-  // Try ValueAsMetadata path first
+  // Try ValueAsMetadata path first (O(#dbg_uses))
   if (auto *VAM = ValueAsMetadata::getIfExists(const_cast<Value *>(V))) {
     if (auto *MDV = MetadataAsValue::getIfExists(V->getContext(), VAM)) {
       for (auto *U : MDV->users()) {
@@ -714,7 +727,8 @@ MDNode *DebugInfoAnalysis::findVarInfoMDNode(const Value *V,
     }
   }
 
-  // Scan the provided function (or the instruction's parent function)
+  // Scan the provided function (or the instruction's parent function) once and
+  // serve subsequent lookups in O(1) from varInfoMDNodeCache.
   const Function *SearchFn = F;
   if (!SearchFn) {
     if (auto *I = dyn_cast<Instruction>(V)) {
@@ -724,19 +738,7 @@ MDNode *DebugInfoAnalysis::findVarInfoMDNode(const Value *V,
   if (!SearchFn)
     return nullptr;
 
-  for (const auto &BB : *SearchFn) {
-    for (const auto &Inst : BB) {
-      if (auto *DDI = dyn_cast<DbgDeclareInst>(&Inst)) {
-        if (DDI->getAddress() == V) {
-          return DDI->getVariable();
-        }
-      } else if (auto *DVI = dyn_cast<DbgValueInst>(&Inst)) {
-        if (DVI->getValue() == V) {
-          return DVI->getVariable();
-        }
-      }
-    }
-  }
-
-  return nullptr;
+  scanDbgVarFunction(SearchFn);
+  auto it = varInfoMDNodeCache.find(V);
+  return it == varInfoMDNodeCache.end() ? nullptr : it->second;
 }

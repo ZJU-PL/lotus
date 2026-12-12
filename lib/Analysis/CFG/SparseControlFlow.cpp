@@ -26,15 +26,25 @@ bool isNonPointerType(const llvm::Type *Ty) {
   return Ty->isSingleValueType();
 }
 
-bool isNonAddressTakenVariable(const llvm::Value *Val) {
+bool isNonAddressTakenVariable(
+    const llvm::Value *Val,
+    llvm::DenseMap<const llvm::Value *, bool> *Cache = nullptr) {
   const auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Val);
   if (!Alloca) {
     return false;
   }
+  if (Cache) {
+    auto It = Cache->find(Alloca);
+    if (It != Cache->end()) {
+      return It->second;
+    }
+  }
+  bool Result = true;
   for (const auto &Use : Alloca->uses()) {
     if (const auto *Store = llvm::dyn_cast<llvm::StoreInst>(Use.getUser())) {
       if (Use == Store->getValueOperand()) {
-        return false;
+        Result = false;
+        break;
       }
     } else if (const auto *Call =
                    llvm::dyn_cast<llvm::CallBase>(Use.getUser())) {
@@ -46,38 +56,90 @@ bool isNonAddressTakenVariable(const llvm::Value *Val) {
           isNonPointerType(Call->getType())) {
         continue;
       }
-      return false;
+      Result = false;
+      break;
     }
   }
-  return true;
+  if (Cache) {
+    (*Cache)[Alloca] = Result;
+  }
+  return Result;
 }
 
-bool checkMayAlias(const llvm::Value *Ptr1, const llvm::Value *Ptr2,
-                   const SparseLLVMControlFlow::AliasCheckFn &MayAlias) {
-  if (Ptr1 == Ptr2 ||
-      Ptr1->stripPointerCastsAndAliases() ==
-          Ptr2->stripPointerCastsAndAliases()) {
+struct FactQueryInfo {
+  const llvm::Value *Val;
+  const llvm::Value *Stripped;
+  bool IsPointer;
+  bool IsGlobal;
+  bool IsNonAddrTaken;
+
+  FactQueryInfo(const llvm::Value *V,
+                llvm::DenseMap<const llvm::Value *, bool> *Cache)
+      : Val(V), Stripped(V ? V->stripPointerCastsAndAliases() : nullptr),
+        IsPointer(V && V->getType()->isPointerTy()),
+        IsGlobal(V && llvm::isa<llvm::GlobalValue>(V)),
+        IsNonAddrTaken(IsPointer && isNonAddressTakenVariable(V, Cache)) {}
+};
+
+bool checkMayAliasWithInfo(
+    const FactQueryInfo &Info, const llvm::Value *Ptr2,
+    const SparseLLVMControlFlow::AliasCheckFn &MayAlias,
+    llvm::DenseMap<const llvm::Value *, bool> *Cache) {
+  if (Info.Val == Ptr2 ||
+      Info.Stripped == Ptr2->stripPointerCastsAndAliases()) {
     return true;
   }
-  if (isNonAddressTakenVariable(Ptr1) || isNonAddressTakenVariable(Ptr2)) {
+  if (Info.IsNonAddrTaken || isNonAddressTakenVariable(Ptr2, Cache)) {
     return false;
   }
   if (MayAlias) {
-    return MayAlias(Ptr1, Ptr2);
+    return MayAlias(Info.Val, Ptr2);
   }
+  return false;
+}
+
+bool shouldKeepInstFast(const llvm::Instruction *Inst,
+                        const FactQueryInfo &Info, bool KnownBlockStart,
+                        bool CheckBlockStart,
+                        const SparseLLVMControlFlow::AliasCheckFn &MayAlias,
+                        llvm::DenseMap<const llvm::Value *, bool> *Cache) {
+  if (!Inst || !Info.Val) {
+    return true;
+  }
+  if (KnownBlockStart || Inst == Info.Val ||
+      SparseLLVMControlFlow::isExitInst(Inst) ||
+      (CheckBlockStart && SparseLLVMControlFlow::isStartInst(Inst))) {
+    return true;
+  }
+  if (SparseLLVMControlFlow::isNoopIntrinsic(Inst)) {
+    return false;
+  }
+  if (Info.IsGlobal && llvm::isa<llvm::CallBase>(Inst)) {
+    return true;
+  }
+
+  for (const auto *Op : Inst->operand_values()) {
+    if (Op == Info.Val) {
+      return true;
+    }
+    if (!Info.IsPointer || !Op->getType()->isPointerTy()) {
+      continue;
+    }
+    if (checkMayAliasWithInfo(Info, Op, MayAlias, Cache)) {
+      return true;
+    }
+  }
+
   return false;
 }
 
 void buildSparseCFG(SparseLLVMBasedCFG::vgraph_t &SCFG,
                     const llvm::Function *Fun, const llvm::Value *Val,
-                    const SparseLLVMControlFlow::AliasCheckFn &MayAlias) {
+                    const SparseLLVMControlFlow::AliasCheckFn &MayAlias,
+                    llvm::DenseMap<const llvm::Value *, bool> *Cache) {
   if (!Fun || Fun->isDeclaration() || Fun->empty()) {
     return;
   }
-
-  llvm::SmallVector<
-      std::pair<const llvm::Instruction *, const llvm::Instruction *>, 16>
-      WL;
 
   const auto *Entry = &Fun->getEntryBlock().front();
   if (llvm::isa<llvm::DbgInfoIntrinsic>(Entry)) {
@@ -87,17 +149,45 @@ void buildSparseCFG(SparseLLVMBasedCFG::vgraph_t &SCFG,
     return;
   }
 
-  for (const auto *Succ : SparseLLVMControlFlow::getNormalSuccsOf(Entry)) {
-    WL.emplace_back(Entry, Succ);
-  }
+  const FactQueryInfo Info(Val, Cache);
+
+  struct WorkItem {
+    const llvm::Instruction *From;
+    const llvm::Instruction *To;
+    bool IsBlockStart;
+  };
+  llvm::SmallVector<WorkItem, 32> WL;
+
+  auto EnqueueSuccs = [&](const llvm::Instruction *Curr,
+                          const llvm::Instruction *Node) {
+    if (const auto *Next = Node->getNextNonDebugInstruction()) {
+      WL.push_back({Curr, Next, false});
+      return;
+    }
+    const auto *BB = Node->getParent();
+    if (!BB) {
+      return;
+    }
+    for (const auto *SuccBB : llvm::successors(BB)) {
+      const auto *First = &SuccBB->front();
+      if (llvm::isa<llvm::DbgInfoIntrinsic>(First)) {
+        First = First->getNextNonDebugInstruction();
+      }
+      if (First) {
+        WL.push_back({Curr, First, true});
+      }
+    }
+  };
+
+  EnqueueSuccs(Entry, Entry);
 
   llvm::SmallDenseSet<const llvm::Instruction *, 32> Handled;
 
   while (!WL.empty()) {
-    auto [From, To] = WL.pop_back_val();
+    auto [From, To, IsBlockStart] = WL.pop_back_val();
 
     const auto *Curr = From;
-    if (SparseLLVMControlFlow::shouldKeepInst(To, Val, MayAlias)) {
+    if (shouldKeepInstFast(To, Info, IsBlockStart, false, MayAlias, Cache)) {
       Curr = To;
       auto [It, Inserted] = SCFG.try_emplace(From, To);
       if (!Inserted && It->second != To) {
@@ -109,10 +199,53 @@ void buildSparseCFG(SparseLLVMBasedCFG::vgraph_t &SCFG,
       continue;
     }
 
-    for (const auto *Succ : SparseLLVMControlFlow::getNormalSuccsOf(To)) {
-      WL.emplace_back(Curr, Succ);
-    }
+    EnqueueSuccs(Curr, To);
   }
+}
+
+const llvm::Instruction *
+advanceToNextUserImpl(const llvm::Instruction *Succ, const llvm::Value *Fact,
+                      const SparseLLVMControlFlow::AliasCheckFn &MayAlias,
+                      llvm::DenseMap<const llvm::Value *, bool> *Cache) {
+  if (!Succ || !Fact) {
+    return Succ;
+  }
+  if (Succ == Fact || SparseLLVMControlFlow::isExitInst(Succ) ||
+      SparseLLVMControlFlow::isStartInst(Succ)) {
+    return Succ;
+  }
+  if (llvm::isa<llvm::CallBase>(Succ) &&
+      !SparseLLVMControlFlow::isNoopIntrinsic(Succ) &&
+      llvm::isa<llvm::GlobalValue>(Fact)) {
+    return Succ;
+  }
+
+  const FactQueryInfo Info(Fact, Cache);
+  const auto *Save = Succ;
+  bool IsBlockStart = false;
+  while (!shouldKeepInstFast(Succ, Info, IsBlockStart, false, MayAlias,
+                             Cache)) {
+    const auto *NextSucc = Succ->getNextNonDebugInstruction();
+    if (!NextSucc) {
+      const auto *Parent = Succ->getParent();
+      if (llvm::succ_size(Parent) == 1) {
+        const auto *SuccBB = *llvm::succ_begin(Parent);
+        Succ = &SuccBB->front();
+        if (llvm::isa<llvm::DbgInfoIntrinsic>(Succ)) {
+          Succ = Succ->getNextNonDebugInstruction();
+        }
+        if (Succ != Save && llvm::pred_size(SuccBB) == 1) {
+          IsBlockStart = true;
+          continue;
+        }
+        return Succ;
+      }
+      break;
+    }
+    Succ = NextSucc;
+    IsBlockStart = false;
+  }
+  return Succ;
 }
 
 } // namespace
@@ -183,76 +316,15 @@ SparseLLVMControlFlow::getNormalSuccsOf(const llvm::Instruction *Inst) {
 bool SparseLLVMControlFlow::shouldKeepInst(const llvm::Instruction *Inst,
                                            const llvm::Value *Val,
                                            const AliasCheckFn &MayAlias) {
-  if (!Inst || !Val) {
-    return true;
-  }
-  if (Inst == Val || isExitInst(Inst) || isStartInst(Inst)) {
-    return true;
-  }
-  if (isNoopIntrinsic(Inst)) {
-    return false;
-  }
-  if (llvm::isa<llvm::CallBase>(Inst) && llvm::isa<llvm::GlobalValue>(Val)) {
-    return true;
-  }
-
-  const auto *ValTy = Val->getType();
-  bool ValPtr = ValTy->isPointerTy();
-
-  for (const auto *Op : Inst->operand_values()) {
-    if (Op == Val) {
-      return true;
-    }
-    if (!ValPtr) {
-      continue;
-    }
-    if (!Op->getType()->isPointerTy()) {
-      continue;
-    }
-    if (checkMayAlias(Val, Op, MayAlias)) {
-      return true;
-    }
-  }
-
-  return false;
+  const FactQueryInfo Info(Val, nullptr);
+  return shouldKeepInstFast(Inst, Info, false, true, MayAlias, nullptr);
 }
 
 const llvm::Instruction *
 SparseLLVMControlFlow::advanceToNextUser(const llvm::Instruction *Succ,
                                          const llvm::Value *Fact,
                                          const AliasCheckFn &MayAlias) {
-  if (!Succ || !Fact) {
-    return Succ;
-  }
-  if (Succ == Fact || isExitInst(Succ) || isStartInst(Succ)) {
-    return Succ;
-  }
-  if (llvm::isa<llvm::CallBase>(Succ) && !isNoopIntrinsic(Succ) &&
-      llvm::isa<llvm::GlobalValue>(Fact)) {
-    return Succ;
-  }
-
-  const auto *Save = Succ;
-  while (!shouldKeepInst(Succ, Fact, MayAlias)) {
-    const auto *NextSucc = Succ->getNextNonDebugInstruction();
-    if (!NextSucc) {
-      const auto *Parent = Succ->getParent();
-      if (llvm::succ_size(Parent) == 1) {
-        const auto *SuccBB = *llvm::succ_begin(Parent);
-        Succ = &SuccBB->front();
-        if (llvm::isa<llvm::DbgInfoIntrinsic>(Succ)) {
-          Succ = Succ->getNextNonDebugInstruction();
-        }
-        if (Succ != Save && llvm::pred_size(SuccBB) == 1) {
-          continue;
-        }
-        return Succ;
-      }
-      break;
-    }
-    Succ = NextSucc;
-  }
-  return Succ;
+  return advanceToNextUserImpl(Succ, Fact, MayAlias, nullptr);
 }
 
 SparseLLVMBasedICFG::SparseLLVMBasedICFG(const CallGraph *CG,
@@ -262,17 +334,18 @@ SparseLLVMBasedICFG::SparseLLVMBasedICFG(const CallGraph *CG,
 const SparseLLVMBasedCFG &
 SparseLLVMBasedICFG::getSparseCFG(const llvm::Function *Fun,
                                   const llvm::Value *Val) const {
-  auto [It, Inserted] = Cache.try_emplace(std::make_pair(Fun, Val));
-  if (Inserted) {
-    buildSparseCFG(It->second.VGraph, Fun, Val, MayAlias);
+  auto &Slot = Cache[std::make_pair(Fun, Val)];
+  if (!Slot) {
+    Slot = std::make_unique<SparseLLVMBasedCFG>();
+    buildSparseCFG(Slot->VGraph, Fun, Val, MayAlias, &NonAddrTakenCache);
   }
-  return It->second;
+  return *Slot;
 }
 
 const llvm::Instruction *
 SparseLLVMBasedICFG::advanceToNextUser(const llvm::Instruction *Succ,
                                        const llvm::Value *Fact) const {
-  return SparseLLVMControlFlow::advanceToNextUser(Succ, Fact, MayAlias);
+  return advanceToNextUserImpl(Succ, Fact, MayAlias, &NonAddrTakenCache);
 }
 
 llvm::SmallVector<const llvm::Instruction *, 2>

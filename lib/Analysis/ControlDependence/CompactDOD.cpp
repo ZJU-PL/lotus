@@ -4,7 +4,7 @@
 
 #include <algorithm>
 #include <cassert>
-#include <deque>
+#include <cstdint>
 #include <optional>
 #include <utility>
 
@@ -24,163 +24,171 @@ int joinCapped(int left, int right) {
   return left == right ? left : MANY;
 }
 
-bool inSet(const llvm::SparseBitVector<> &set, const GraphNode *node) {
-  return set.test(node->getID());
-}
+struct CompactDODScratch {
+  explicit CompactDODScratch(size_t nodeCount)
+      : inSetStamp(nodeCount + 1, 0), seenStamp(nodeCount + 1, 0),
+        cycleSeenStamp(nodeCount + 1, 0), component(nodeCount + 1, -1),
+        successorByID(nodeCount + 1, EMPTY) {
+    finish.reserve(nodeCount);
+    worklist.reserve(nodeCount);
+    dfsStack.reserve(nodeCount);
+  }
 
-llvm::SparseBitVector<> firstHits(Graph &graph, GraphNode *start,
-                                  const llvm::SparseBitVector<> &set) {
+  bool inSet(unsigned id) const { return inSetStamp[id] == curInSetStamp; }
+
+  std::vector<uint32_t> inSetStamp;
+  std::vector<uint32_t> seenStamp;
+  std::vector<uint32_t> cycleSeenStamp;
+  std::vector<int> component;
+  std::vector<int> successorByID;
+  std::vector<GraphNode *> finish;
+  std::vector<GraphNode *> worklist;
+  std::vector<std::pair<GraphNode *, size_t>> dfsStack;
+  std::vector<std::vector<unsigned>> dag;
+  std::vector<int> labels;
+  uint32_t curInSetStamp = 0;
+  uint32_t curSeenStamp = 0;
+  uint32_t curCycleStamp = 0;
+};
+
+llvm::SparseBitVector<> firstHits(GraphNode *start,
+                                  CompactDODScratch &scratch) {
   llvm::SparseBitVector<> hits;
-  if (inSet(set, start)) {
+  if (scratch.inSet(start->getID())) {
     hits.set(start->getID());
     return hits;
   }
 
-  std::vector<bool> seen(graph.size() + 1, false);
-  std::vector<GraphNode *> worklist{start};
-  seen[start->getID()] = true;
-  while (!worklist.empty()) {
-    GraphNode *current = worklist.back();
-    worklist.pop_back();
+  const uint32_t seenStamp = ++scratch.curSeenStamp;
+  scratch.worklist.clear();
+  scratch.worklist.push_back(start);
+  scratch.seenStamp[start->getID()] = seenStamp;
+  while (!scratch.worklist.empty()) {
+    GraphNode *current = scratch.worklist.back();
+    scratch.worklist.pop_back();
     for (GraphNode *successor : current->successors()) {
-      if (inSet(set, successor)) {
-        hits.set(successor->getID());
-      } else if (!seen[successor->getID()]) {
-        seen[successor->getID()] = true;
-        worklist.push_back(successor);
+      const unsigned succID = successor->getID();
+      if (scratch.inSet(succID)) {
+        hits.set(succID);
+      } else if (scratch.seenStamp[succID] != seenStamp) {
+        scratch.seenStamp[succID] = seenStamp;
+        scratch.worklist.push_back(successor);
       }
     }
   }
   return hits;
 }
 
-struct OutsideSCCInfo {
-  std::vector<int> component;
-  std::vector<int> labels;
-};
-
-OutsideSCCInfo computeOutsideSCCs(Graph &graph,
-                                  const llvm::SparseBitVector<> &set,
-                                  bool exactSets) {
-  const size_t nodeCount = graph.size();
-  std::vector<bool> seen(nodeCount + 1, false);
-  std::vector<GraphNode *> finish;
-  finish.reserve(nodeCount);
+void computeOutsideSCCs(Graph &graph, CompactDODScratch &scratch,
+                        bool exactSets) {
+  const uint32_t seenStamp = ++scratch.curSeenStamp;
+  scratch.finish.clear();
 
   // Iterative first Kosaraju pass on G[V-S].
   for (GraphNode *root : graph.nodes()) {
-    if (inSet(set, root) || seen[root->getID()])
+    const unsigned rootID = root->getID();
+    if (scratch.inSet(rootID) || scratch.seenStamp[rootID] == seenStamp)
       continue;
-    seen[root->getID()] = true;
-    std::vector<std::pair<GraphNode *, size_t>> stack{{root, 0}};
-    while (!stack.empty()) {
-      GraphNode *node = stack.back().first;
-      size_t &nextIndex = stack.back().second;
+    scratch.seenStamp[rootID] = seenStamp;
+    scratch.dfsStack.clear();
+    scratch.dfsStack.push_back({root, 0});
+    while (!scratch.dfsStack.empty()) {
+      GraphNode *node = scratch.dfsStack.back().first;
+      size_t &nextIndex = scratch.dfsStack.back().second;
       const auto &successors = node->successors();
-      while (nextIndex < successors.size() && inSet(set, successors[nextIndex]))
+      while (nextIndex < successors.size() &&
+             scratch.inSet(successors[nextIndex]->getID()))
         ++nextIndex;
       if (nextIndex == successors.size()) {
-        finish.push_back(node);
-        stack.pop_back();
+        scratch.finish.push_back(node);
+        scratch.dfsStack.pop_back();
         continue;
       }
       GraphNode *successor = successors[nextIndex++];
-      if (!seen[successor->getID()]) {
-        seen[successor->getID()] = true;
-        stack.push_back({successor, 0});
+      const unsigned succID = successor->getID();
+      if (scratch.seenStamp[succID] != seenStamp) {
+        scratch.seenStamp[succID] = seenStamp;
+        scratch.dfsStack.push_back({successor, 0});
       }
     }
   }
 
-  std::vector<int> component(nodeCount + 1, -1);
+  std::fill(scratch.component.begin(), scratch.component.end(), -1);
   int componentCount = 0;
-  for (auto it = finish.rbegin(); it != finish.rend(); ++it) {
+  for (auto it = scratch.finish.rbegin(); it != scratch.finish.rend(); ++it) {
     GraphNode *root = *it;
-    if (component[root->getID()] != -1)
+    if (scratch.component[root->getID()] != -1)
       continue;
-    component[root->getID()] = componentCount;
-    std::vector<GraphNode *> worklist{root};
-    while (!worklist.empty()) {
-      GraphNode *node = worklist.back();
-      worklist.pop_back();
+    scratch.component[root->getID()] = componentCount;
+    scratch.worklist.clear();
+    scratch.worklist.push_back(root);
+    while (!scratch.worklist.empty()) {
+      GraphNode *node = scratch.worklist.back();
+      scratch.worklist.pop_back();
       for (GraphNode *predecessor : node->predecessors()) {
-        if (inSet(set, predecessor) || component[predecessor->getID()] != -1)
+        const unsigned predID = predecessor->getID();
+        if (scratch.inSet(predID) || scratch.component[predID] != -1)
           continue;
-        component[predecessor->getID()] = componentCount;
-        worklist.push_back(predecessor);
+        scratch.component[predID] = componentCount;
+        scratch.worklist.push_back(predecessor);
       }
     }
     ++componentCount;
   }
 
-  std::vector<std::vector<unsigned>> dag(componentCount);
-  std::vector<int> labels(componentCount, EMPTY);
+  scratch.dag.assign(componentCount, {});
+  scratch.labels.assign(componentCount, EMPTY);
   std::vector<llvm::SparseBitVector<>> exactLabels;
   if (exactSets)
     exactLabels.resize(componentCount);
   for (GraphNode *node : graph.nodes()) {
-    if (inSet(set, node))
+    const unsigned nodeID = node->getID();
+    if (scratch.inSet(nodeID))
       continue;
-    const int sourceComponent = component[node->getID()];
+    const int sourceComponent = scratch.component[nodeID];
     assert(sourceComponent >= 0);
     for (GraphNode *successor : node->successors()) {
-      if (inSet(set, successor)) {
+      const unsigned succID = successor->getID();
+      if (scratch.inSet(succID)) {
         if (exactSets)
-          exactLabels[sourceComponent].set(successor->getID());
+          exactLabels[sourceComponent].set(succID);
         else
-          labels[sourceComponent] =
-              joinCapped(labels[sourceComponent], successor->getID());
+          scratch.labels[sourceComponent] = joinCapped(
+              scratch.labels[sourceComponent], static_cast<int>(succID));
       } else {
-        const int targetComponent = component[successor->getID()];
+        const int targetComponent = scratch.component[succID];
         assert(targetComponent >= 0);
-        if (sourceComponent != targetComponent)
-          dag[sourceComponent].push_back(targetComponent);
+        if (sourceComponent != targetComponent) {
+          assert(sourceComponent < targetComponent &&
+                 "Kosaraju condensation edges must go forward in ID order");
+          scratch.dag[sourceComponent].push_back(
+              static_cast<unsigned>(targetComponent));
+        }
       }
     }
   }
 
-  std::vector<size_t> indegree(componentCount, 0);
-  for (const auto &successors : dag)
-    for (unsigned target : successors)
-      ++indegree[target];
-  std::deque<unsigned> queue;
-  for (unsigned componentID = 0;
-       componentID < static_cast<unsigned>(componentCount); ++componentID)
-    if (indegree[componentID] == 0)
-      queue.push_back(componentID);
-  std::vector<unsigned> topologicalOrder;
-  topologicalOrder.reserve(componentCount);
-  while (!queue.empty()) {
-    const unsigned componentID = queue.front();
-    queue.pop_front();
-    topologicalOrder.push_back(componentID);
-    for (unsigned target : dag[componentID])
-      if (--indegree[target] == 0)
-        queue.push_back(target);
-  }
-  assert(topologicalOrder.size() == static_cast<size_t>(componentCount) &&
-         "SCC condensation must be acyclic");
-  for (auto it = topologicalOrder.rbegin(); it != topologicalOrder.rend();
-       ++it) {
-    for (unsigned target : dag[*it]) {
+  // Kosaraju pass 2 assigns component IDs in topological order, so iterating
+  // downward is reverse topological order with no Kahn's sort needed.
+  for (int componentID = componentCount - 1; componentID >= 0; --componentID) {
+    for (unsigned target : scratch.dag[componentID]) {
       if (exactSets)
-        exactLabels[*it] |= exactLabels[target];
+        exactLabels[componentID] |= exactLabels[target];
       else
-        labels[*it] = joinCapped(labels[*it], labels[target]);
+        scratch.labels[componentID] =
+            joinCapped(scratch.labels[componentID], scratch.labels[target]);
     }
   }
   if (exactSets) {
     for (int componentID = 0; componentID < componentCount; ++componentID) {
       if (exactLabels[componentID].empty())
-        labels[componentID] = EMPTY;
+        scratch.labels[componentID] = EMPTY;
       else if (exactLabels[componentID].count() == 1)
-        labels[componentID] = *exactLabels[componentID].begin();
+        scratch.labels[componentID] = *exactLabels[componentID].begin();
       else
-        labels[componentID] = MANY;
+        scratch.labels[componentID] = MANY;
     }
   }
-
-  return {std::move(component), std::move(labels)};
 }
 
 llvm::SparseBitVector<> cyclicInterval(llvm::ArrayRef<GraphNode *> cycle,
@@ -193,71 +201,75 @@ llvm::SparseBitVector<> cyclicInterval(llvm::ArrayRef<GraphNode *> cycle,
 
 std::optional<DODBiclique>
 computeBicliqueFor(Graph &graph, GraphNode *decision,
-                   const Inevitability &inevitability, bool exactSets) {
+                   const Inevitability &inevitability, bool exactSets,
+                   CompactDODScratch &scratch) {
   if (decision->successors().size() != 2)
     return std::nullopt;
   const auto &set = inevitability.row(decision);
   if (!set.test(decision->getID()))
     return std::nullopt;
 
+  const uint32_t inSetStamp = ++scratch.curInSetStamp;
+  size_t setSize = 0;
+  int firstCycleID = EMPTY;
+  const unsigned decisionID = decision->getID();
+  for (unsigned id : set) {
+    scratch.inSetStamp[id] = inSetStamp;
+    ++setSize;
+    if (firstCycleID == EMPTY && id != decisionID)
+      firstCycleID = static_cast<int>(id);
+  }
+  if (firstCycleID <= 0)
+    return std::nullopt;
+
   GraphNode *firstSuccessor = decision->successors()[0];
   GraphNode *secondSuccessor = decision->successors()[1];
-  llvm::SparseBitVector<> firstEntries = firstHits(graph, firstSuccessor, set);
-  llvm::SparseBitVector<> secondEntries =
-      firstHits(graph, secondSuccessor, set);
+  llvm::SparseBitVector<> firstEntries = firstHits(firstSuccessor, scratch);
+  llvm::SparseBitVector<> secondEntries = firstHits(secondSuccessor, scratch);
   llvm::SparseBitVector<> allEntries = firstEntries;
   allEntries |= secondEntries;
   if (allEntries.count() <= 1 || firstEntries.intersects(secondEntries) ||
-      allEntries.test(decision->getID()))
+      allEntries.test(decisionID))
     return std::nullopt;
 
-  OutsideSCCInfo outside = computeOutsideSCCs(graph, set, exactSets);
-  std::vector<int> successorByID(graph.size() + 1, EMPTY);
-  for (GraphNode *node : graph.nodes()) {
-    if (!set.test(node->getID()) || node == decision)
+  computeOutsideSCCs(graph, scratch, exactSets);
+  for (unsigned id : set) {
+    if (id == decisionID)
       continue;
+    GraphNode *node = graph.getNode(id);
     int projectionSuccessor = EMPTY;
     for (GraphNode *successor : node->successors()) {
-      int value = successor->getID();
-      if (!set.test(successor->getID())) {
-        const int component = outside.component[successor->getID()];
+      const unsigned succID = successor->getID();
+      int value = static_cast<int>(succID);
+      if (!scratch.inSet(succID)) {
+        const int component = scratch.component[succID];
         if (component < 0)
           return std::nullopt;
-        value = outside.labels[component];
+        value = scratch.labels[component];
       }
       projectionSuccessor = joinCapped(projectionSuccessor, value);
     }
     if (projectionSuccessor <= 0 ||
-        projectionSuccessor == static_cast<int>(decision->getID()))
+        projectionSuccessor == static_cast<int>(decisionID))
       return std::nullopt;
-    successorByID[node->getID()] = projectionSuccessor;
+    scratch.successorByID[id] = projectionSuccessor;
   }
-
-  const int firstCycleID = [&]() {
-    for (unsigned id : set)
-      if (id != decision->getID())
-        return static_cast<int>(id);
-    return EMPTY;
-  }();
-  if (firstCycleID <= 0)
-    return std::nullopt;
 
   std::vector<GraphNode *> cycle;
-  llvm::SparseBitVector<> seen;
+  cycle.reserve(setSize > 0 ? setSize - 1 : 0);
+  const uint32_t cycleStamp = ++scratch.curCycleStamp;
   int currentID = firstCycleID;
-  while (currentID > 0 && !seen.test(currentID)) {
-    if (currentID >= static_cast<int>(successorByID.size()) ||
-        successorByID[currentID] <= 0)
+  while (currentID > 0 && scratch.cycleSeenStamp[currentID] != cycleStamp) {
+    if (currentID >= static_cast<int>(scratch.successorByID.size()) ||
+        !scratch.inSet(static_cast<unsigned>(currentID)) ||
+        scratch.successorByID[currentID] <= 0)
       return std::nullopt;
-    seen.set(currentID);
+    scratch.cycleSeenStamp[currentID] = cycleStamp;
     cycle.push_back(graph.getNode(currentID));
-    currentID = successorByID[currentID];
+    currentID = scratch.successorByID[currentID];
   }
-  if (currentID != firstCycleID || seen.count() + 1 != set.count())
+  if (currentID != firstCycleID || cycle.size() + 1 != setSize)
     return std::nullopt;
-  for (unsigned id : set)
-    if (id != decision->getID() && !seen.test(id))
-      return std::nullopt;
 
   struct MarkedEntry {
     size_t index;
@@ -333,11 +345,12 @@ DODBicliqueMap computeCompactDODImpl(Graph &graph,
                                      bool exactSets) {
   assert(inevitability.size() == graph.size());
   DODBicliqueMap result;
+  CompactDODScratch scratch(graph.size());
   for (GraphNode *decision : graph.predicates()) {
     if (decision->successors().size() != 2)
       continue;
     std::optional<DODBiclique> biclique =
-        computeBicliqueFor(graph, decision, inevitability, exactSets);
+        computeBicliqueFor(graph, decision, inevitability, exactSets, scratch);
     if (biclique)
       result.emplace(decision, std::move(*biclique));
   }

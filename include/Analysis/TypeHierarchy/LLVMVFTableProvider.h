@@ -4,16 +4,17 @@
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/DebugInfoMetadata.h"
 #include "llvm/IR/GlobalVariable.h"
 
 #include <cstdint>
-#include <unordered_map>
 #include <utility>
 
 namespace llvm {
+class DebugInfoFinder;
 class Module;
 class DIType;
 class GlobalVariable;
@@ -37,6 +38,8 @@ public:
   };
 
   explicit LLVMVFTableProvider(const llvm::Module &Mod);
+  explicit LLVMVFTableProvider(const llvm::Module &Mod,
+                               const llvm::DebugInfoFinder &DIF);
 
   [[nodiscard]] bool hasVFTable(const llvm::DIType *Type) const;
   [[nodiscard]] const LLVMVFTable *getVFTableOrNull(const llvm::DIType *Type,
@@ -58,11 +61,14 @@ public:
   getVFTableGlobal(llvm::StringRef ClearTypeName) const;
 
 private:
+  void initFromDebugInfo(const llvm::Module &Mod,
+                         const llvm::DebugInfoFinder &DIF);
+
   llvm::StringMap<const llvm::GlobalVariable *> ClearNameTVMap;
-  std::unordered_map<std::pair<const llvm::DIType *, uint32_t>, LLVMVFTable,
-                     PairHash>
+  llvm::StringMap<const llvm::GlobalVariable *> MangledSuffixTVMap;
+  llvm::DenseMap<const llvm::DIType *, llvm::SmallVector<LLVMVFTable, 2>>
       TypeVFTMap;
-  std::unordered_map<
+  llvm::DenseMap<
       const llvm::DIType *,
       llvm::SmallDenseMap<const llvm::DIType *, llvm::SmallDenseSet<uint32_t>>>
       BasesOfVirt;

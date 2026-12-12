@@ -3,11 +3,12 @@
  */
 #include "Analysis/Loop/Scalar/LoopGoverningInductionVariable.h"
 
+#include "llvm/ADT/STLExtras.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Instructions.h"
 
 #include <cassert>
-#include <queue>
 
 namespace lotus {
 namespace analysis {
@@ -41,7 +42,6 @@ LoopGoverningInductionVariable::LoopGoverningInductionVariable(
   }
 
   auto *headerPHI = iv.getLoopEntryPHI();
-  auto ivInstructions = iv.getAllInstructions();
   if (!headerPHI->getType()->isIntegerTy() &&
       !headerPHI->getType()->isFloatingPointTy()) {
     return;
@@ -106,12 +106,12 @@ LoopGoverningInductionVariable::LoopGoverningInductionVariable(
         llvm::cast<llvm::Instruction>(isOpLHSLoopEntryPHI ? opL : opR);
   }
 
-  std::set<llvm::BasicBlock *> exitBlockSet(exitBlocks.begin(),
-                                            exitBlocks.end());
-  if (exitBlockSet.count(this->headerBr->getSuccessor(0)) != 0) {
-    this->exitBlock = this->headerBr->getSuccessor(0);
-  } else if (exitBlockSet.count(this->headerBr->getSuccessor(1)) != 0) {
-    this->exitBlock = this->headerBr->getSuccessor(1);
+  auto *succ0 = this->headerBr->getSuccessor(0);
+  auto *succ1 = this->headerBr->getSuccessor(1);
+  if (llvm::is_contained(exitBlocks, succ0)) {
+    this->exitBlock = succ0;
+  } else if (llvm::is_contained(exitBlocks, succ1)) {
+    this->exitBlock = succ1;
   } else {
     return;
   }
@@ -121,11 +121,10 @@ LoopGoverningInductionVariable::LoopGoverningInductionVariable(
     if (conditionInst == nullptr) {
       return;
     }
-    std::queue<llvm::Instruction *> conditionDerivation;
-    conditionDerivation.push(conditionInst);
+    llvm::SmallVector<llvm::Instruction *, 16> conditionDerivation;
+    conditionDerivation.push_back(conditionInst);
     while (!conditionDerivation.empty()) {
-      auto *value = conditionDerivation.front();
-      conditionDerivation.pop();
+      auto *value = conditionDerivation.pop_back_val();
 
       auto *valueNode = sccOfIV->fetchNode(value);
       if (valueNode == nullptr) {
@@ -140,13 +139,13 @@ LoopGoverningInductionVariable::LoopGoverningInductionVariable(
         if (outgoingInst == nullptr || !sccOfIV->isInternal(outgoingInst)) {
           continue;
         }
-        if (ivInstructions.count(outgoingInst) != 0) {
+        if (iv.isIVInstruction(outgoingInst)) {
           return;
         }
         if (!this->conditionValueDerivation.insert(outgoingInst).second) {
           continue;
         }
-        conditionDerivation.push(outgoingInst);
+        conditionDerivation.push_back(outgoingInst);
       }
     }
   }

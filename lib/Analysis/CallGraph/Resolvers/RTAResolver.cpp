@@ -17,6 +17,10 @@ void RTAResolver::resolveAllocatedCompositeTypes() {
     return;
   }
   AllocatedCompositeTypes = collectAllocatedTypes(*M);
+  AllocatedTypeSet.reserve(AllocatedCompositeTypes.size());
+  for (const auto *Ty : AllocatedCompositeTypes) {
+    AllocatedTypeSet.insert(Ty);
+  }
 }
 
 void RTAResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
@@ -32,19 +36,36 @@ void RTAResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
     return;
   }
 
-  auto ReachableTypes = TH->getSubTypes(ReceiverType);
-  for (const auto *PossibleType : AllocatedCompositeTypes) {
-    if (ReachableTypes.find(PossibleType) != ReachableTypes.end()) {
-      const auto *Target = getNonPureVirtualVFTEntry(
-          PossibleType, VtableIndex, CallSite, *VTP, ReceiverType);
-      if (Target && isConsistentCall(CallSite, Target)) {
-        PossibleTargets.insert(Target);
+  auto SubTypes = TH->subTypesOf(ReceiverType);
+  const size_t NumSubTypes =
+      static_cast<size_t>(std::distance(SubTypes.begin(), SubTypes.end()));
+  if (NumSubTypes <= AllocatedTypeSet.size()) {
+    for (const auto *PossibleType : SubTypes) {
+      if (AllocatedTypeSet.count(PossibleType)) {
+        if (const auto *Target = getNonPureVirtualVFTEntry(
+                PossibleType, VtableIndex, CallSite, *VTP, ReceiverType)) {
+          PossibleTargets.insert(Target);
+        }
+      }
+    }
+  } else {
+    for (const auto *PossibleType : AllocatedCompositeTypes) {
+      if (TH->isSubType(ReceiverType, PossibleType)) {
+        if (const auto *Target = getNonPureVirtualVFTEntry(
+                PossibleType, VtableIndex, CallSite, *VTP, ReceiverType)) {
+          PossibleTargets.insert(Target);
+        }
       }
     }
   }
 
   if (PossibleTargets.empty()) {
-    CHAResolver::resolveVirtualCall(PossibleTargets, CallSite);
+    for (const auto *FallbackTy : SubTypes) {
+      if (const auto *Target = getNonPureVirtualVFTEntry(
+              FallbackTy, VtableIndex, CallSite, *VTP, ReceiverType)) {
+        PossibleTargets.insert(Target);
+      }
+    }
   }
 }
 

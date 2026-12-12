@@ -9,12 +9,46 @@
 #include "Analysis/TypeHierarchy/DIBasedTypeHierarchy.h"
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
 
+#include "llvm/ADT/Hashing.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/Support/ErrorHandling.h"
 
 namespace lotus {
+
+namespace {
+
+const llvm::Type *canonicalMatchType(const llvm::Type *Ty) {
+  return llvm::isa<llvm::PointerType>(Ty) ? nullptr : Ty;
+}
+
+uint64_t sanitizeDenseMapKey(llvm::hash_code Code) {
+  uint64_t Val = static_cast<uint64_t>(Code);
+  return Val >= (~uint64_t(0) - 1) ? 0 : Val;
+}
+
+uint64_t hashFunctionSignature(const llvm::Function *F) {
+  llvm::hash_code Code = llvm::hash_combine(
+      canonicalMatchType(F->getReturnType()),
+      static_cast<uint64_t>(F->arg_size()));
+  for (const auto &Param : F->args()) {
+    Code = llvm::hash_combine(Code, canonicalMatchType(Param.getType()));
+  }
+  return sanitizeDenseMapKey(Code);
+}
+
+uint64_t hashCallSignature(const llvm::CallBase *CallSite) {
+  llvm::hash_code Code = llvm::hash_combine(
+      canonicalMatchType(CallSite->getType()),
+      static_cast<uint64_t>(CallSite->arg_size()));
+  for (const auto &ArgOp : CallSite->args()) {
+    Code = llvm::hash_combine(Code, canonicalMatchType(ArgOp->getType()));
+  }
+  return sanitizeDenseMapKey(Code);
+}
+
+} // namespace
 
 const llvm::Function *getNonPureVirtualVFTEntry(
     const llvm::DIType *T, unsigned Idx, const llvm::CallBase *CallSite,
@@ -70,9 +104,34 @@ llvm::ArrayRef<const llvm::Function *> Resolver::getAddressTakenFunctions() {
   return *AddressTakenFunctions;
 }
 
+void Resolver::ensureAddressTakenIndex() {
+  if (AddrTakenIndexBuilt) {
+    return;
+  }
+  auto ATF = getAddressTakenFunctions();
+  NonVarArgAddrTakenBySig.reserve(ATF.size());
+  for (const auto *F : ATF) {
+    if (F->isVarArg()) {
+      VarArgAddrTaken.push_back(F);
+    } else {
+      NonVarArgAddrTakenBySig[hashFunctionSignature(F)].push_back(F);
+    }
+  }
+  AddrTakenIndexBuilt = true;
+}
+
 void Resolver::resolveFunctionPointer(FunctionSetTy &PossibleTargets,
                                       const llvm::CallBase *CallSite) {
-  for (const auto *F : getAddressTakenFunctions()) {
+  ensureAddressTakenIndex();
+  auto It = NonVarArgAddrTakenBySig.find(hashCallSignature(CallSite));
+  if (It != NonVarArgAddrTakenBySig.end()) {
+    for (const auto *F : It->second) {
+      if (isConsistentCall(CallSite, F)) {
+        PossibleTargets.insert(F);
+      }
+    }
+  }
+  for (const auto *F : VarArgAddrTaken) {
     if (isConsistentCall(CallSite, F)) {
       PossibleTargets.insert(F);
     }

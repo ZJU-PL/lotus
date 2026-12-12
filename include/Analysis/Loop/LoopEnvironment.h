@@ -23,6 +23,8 @@
 #pragma once
 
 #include "Analysis/Loop/Dependence/LoopDependenceGraph.h"
+#include "llvm/ADT/BitVector.h"
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/iterator_range.h"
 
 #include <cstdint>
@@ -69,19 +71,17 @@ public:
 
 private:
   std::vector<llvm::Value *> envProducers;
-  std::unordered_map<llvm::Value *, int> producerIDMap;
+  llvm::DenseMap<llvm::Value *, int> producerIDMap;
+  llvm::BitVector isLiveInByID;
   std::set<int> liveInIDs;
   std::set<int> liveOutIDs;
-  std::unordered_map<llvm::Value *, std::set<llvm::Value *>> prodConsumers;
+  llvm::DenseMap<llvm::Value *, std::set<llvm::Value *>> prodConsumers;
   bool hasExitBlockEnv;
   llvm::Type *exitBlockType;
 
   uint64_t addProducer(llvm::Value *producer, bool liveIn);
   uint64_t addLiveInProducer(llvm::Value *producer);
   void addLiveOutProducer(llvm::Value *producer);
-  uint64_t addLiveInValue(
-      llvm::Value *newLiveInValue,
-      const std::unordered_set<llvm::Instruction *> &consumers);
 };
 
 } // namespace loop

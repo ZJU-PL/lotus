@@ -13,24 +13,22 @@ namespace loop {
 
 GenericSCC::GenericSCC(SCCKind K, LoopSCC *s, LoopStructure *loop)
     : loop{loop}, scc{s}, kind{K}, hasMemoryDependences{false} {
-  std::unordered_set<LoopDependenceNode *> internalNodeSet;
-  for (const auto &pair : s->internalNodePairs()) {
-    auto *node = pair.second;
-    internalNodeSet.insert(node);
+  const auto &internalNodes = s->getInternalNodesRef();
+  for (auto *node : internalNodes) {
     if (auto *phi = llvm::dyn_cast_or_null<llvm::PHINode>(node->getValue())) {
       this->PHINodes.insert(phi);
     }
   }
 
-  for (const auto &pair : s->internalNodePairs()) {
-    auto *node = pair.second;
+  for (auto *node : internalNodes) {
     for (auto *edge : node->getOutgoingEdges()) {
-      auto *dst = edge->getDst();
-      if (dst == nullptr || internalNodeSet.count(dst) == 0) {
+      if (edge->getKind() != LoopDependenceEdgeKind::Memory) {
         continue;
       }
-      if (edge->getKind() == LoopDependenceEdgeKind::Memory) {
+      auto *dst = edge->getDst();
+      if (dst != nullptr && s->isInternal(dst->getValue())) {
         this->hasMemoryDependences = true;
+        return;
       }
     }
   }

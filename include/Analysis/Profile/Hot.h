@@ -5,8 +5,11 @@
 
 #include <cstdint>
 #include <functional>
-#include <unordered_map>
+#include <utility>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/BlockFrequencyInfo.h>
 #include <llvm/Analysis/BranchProbabilityInfo.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -99,14 +102,24 @@ public:
                             const llvm::BasicBlock *target) const;
 
 private:
-  std::unordered_map<const llvm::BasicBlock *,
-                     std::unordered_map<const llvm::BasicBlock *, double>>
+  struct BBProfile {
+    uint64_t invocations = 0;
+    uint64_t static_insts = 0;
+    uint64_t total_insts = 0;
+  };
+  struct FunctionProfile {
+    uint64_t invocations = 0;
+    uint64_t self_insts = 0;
+    uint64_t total_insts = 0;
+    bool has_total_insts = false;
+  };
+
+  llvm::DenseMap<
+      std::pair<const llvm::BasicBlock *, const llvm::BasicBlock *>, double>
       branch_probability_;
-  std::unordered_map<const llvm::BasicBlock *, uint64_t> bb_invocations_;
-  std::unordered_map<const llvm::Function *, uint64_t> function_invocations_;
-  std::unordered_map<const llvm::Function *, uint64_t> function_self_insts_;
-  std::unordered_map<const llvm::Function *, uint64_t> function_total_insts_;
-  std::unordered_map<const llvm::Instruction *, uint64_t> instruction_total_insts_;
+  llvm::DenseMap<const llvm::BasicBlock *, BBProfile> bb_profiles_;
+  llvm::DenseMap<const llvm::Function *, FunctionProfile> function_profiles_;
+  llvm::DenseMap<const llvm::Instruction *, uint64_t> instruction_total_insts_;
   uint64_t module_self_insts_ = 0;
   BFIProvider get_bfi_;
   BPIProvider get_bpi_;
@@ -114,9 +127,10 @@ private:
   void analyzeProfiles(llvm::Module &module);
   void computeProgramInvocations(llvm::Module &module);
   void computeTotalInstructions(llvm::Module &module);
-  void computeTotalInstructions(
+  bool computeTotalInstructions(
       llvm::Function &function,
-      std::unordered_map<const llvm::Function *, bool> &evaluation_stack);
+      llvm::DenseSet<const llvm::Function *> &evaluation_stack,
+      llvm::DenseSet<const llvm::Function *> &acyclic_finalized);
   void setBasicBlockInvocations(const llvm::BasicBlock *basic_block,
                                 uint64_t invocations);
   void setFunctionTotalInstructions(const llvm::Function *function,

@@ -24,6 +24,9 @@
 
 #include "Analysis/Loop/Dependence/LoopDependenceGraph.h"
 #include "Analysis/Loop/Scalar/InductionVariables.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 #include <memory>
@@ -75,18 +78,25 @@ private:
 
   LoopTree *loops;
   InductionVariableManager &ivManager;
-  std::unordered_map<const llvm::SCEV *,
-                     std::unordered_set<llvm::Instruction *>>
-      ivInstructionsBySCEV;
-  std::unordered_map<const llvm::SCEV *,
-                     std::unordered_set<llvm::Instruction *>>
-      derivedInstructionsFromIVsBySCEV;
-  std::unordered_map<llvm::Instruction *, InductionVariable *> ivsByInstruction;
-  std::set<MemoryAccessSpace *> nonOverlappingAccessesBetweenIterations;
-  std::unordered_map<MemoryAccessSpace *, std::set<MemoryAccessSpace *>>
+  llvm::DenseMap<const llvm::SCEV *, llvm::Instruction *> ivInstructionBySCEV;
+  llvm::DenseMap<const llvm::SCEV *, llvm::Instruction *>
+      derivedInstructionFromIVBySCEV;
+  llvm::DenseMap<const llvm::BasicBlock *,
+                 llvm::SmallVector<std::pair<const llvm::SCEVAddRecExpr *,
+                                             llvm::Instruction *>,
+                                   4>>
+      ivAddRecsByHeader;
+  llvm::DenseMap<const llvm::BasicBlock *,
+                 llvm::SmallVector<std::pair<const llvm::SCEVAddRecExpr *,
+                                             llvm::Instruction *>,
+                                   4>>
+      derivedAddRecsByHeader;
+  llvm::DenseMap<llvm::Instruction *, InductionVariable *> ivsByInstruction;
+  llvm::DenseSet<MemoryAccessSpace *> nonOverlappingAccessesBetweenIterations;
+  llvm::DenseMap<MemoryAccessSpace *, llvm::DenseSet<MemoryAccessSpace *>>
       spacesThatCannotOverlap;
   std::vector<std::unique_ptr<MemoryAccessSpace>> accessSpaces;
-  std::unordered_map<llvm::Instruction *, MemoryAccessSpace *>
+  llvm::DenseMap<llvm::Instruction *, MemoryAccessSpace *>
       accessSpaceByInstruction;
 
   void indexIVInstructionSCEVs(llvm::ScalarEvolution &SE);

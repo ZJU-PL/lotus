@@ -23,6 +23,7 @@
 #pragma once
 
 #include "Analysis/Loop/FunctionLoopAnalyses.h"
+#include "llvm/ADT/DenseMap.h"
 
 #include <map>
 #include <memory>
@@ -73,10 +74,13 @@ private:
 
   void addIncomingEdge(LoopNestingGraphEdge *edge);
   void addOutgoingEdge(LoopNestingGraphEdge *edge);
+  bool hasIncomingEdges(void) const { return !this->incomingEdges.empty(); }
 
   LoopStructure *loop;
   std::set<LoopNestingGraphEdge *> incomingEdges;
   std::set<LoopNestingGraphEdge *> outgoingEdges;
+  llvm::DenseMap<LoopNestingGraphLoopNode *, LoopNestingGraphLoopLoopEdge *>
+      outgoingLoopEdges;
 };
 
 class LoopNestingGraphEdge {

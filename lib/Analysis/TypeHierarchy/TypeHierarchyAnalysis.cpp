@@ -1,6 +1,8 @@
 #include "Analysis/TypeHierarchy/TypeHierarchyAnalysis.h"
 
+#include "llvm/ADT/BitVector.h"
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/ADT/SmallSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
@@ -234,7 +236,7 @@ public:
 
 private:
   using graph_t =
-      DenseMap<const StructType *, SmallSet<const StructType *, 16>>;
+      DenseMap<const StructType *, SmallDenseSet<const StructType *, 16>>;
   using vtable_t = SmallVector<Function *, 16>;
   using vtable_map_t = DenseMap<const StructType *, vtable_t>;
   using resolution_table_t = DenseMap<const Instruction *, function_vector_t>;
@@ -311,14 +313,7 @@ TypeHierarchyAnalysis_Impl::getVtable(const StructType *ty) const {
 void TypeHierarchyAnalysis_Impl::addCHGEdge(const StructType *src,
                                             const StructType *dest,
                                             graph_t &g) {
-  auto it = g.find(src);
-  if (it != g.end()) {
-    it->second.insert(dest);
-  } else {
-    SmallSet<const StructType *, 16> succs;
-    succs.insert(dest);
-    g.insert({src, succs});
-  }
+  g[src].insert(dest);
 }
 
 bool TypeHierarchyAnalysis_Impl::hasCHGEdge(const StructType *src,
@@ -355,91 +350,133 @@ int TypeHierarchyAnalysis_Impl::getVtableIndex(const CallBase &CB) {
   return -1;
 }
 
-// Simple floyd-warshall implementation.
+// Transitive closure of CHG via Tarjan SCC + reverse-topological BitVector DP.
 void TypeHierarchyAnalysis_Impl::closureCHG(void) {
-  size_t num_nodes = m_graph.size();
+  const size_t num_nodes = m_graph.size();
+  if (num_nodes == 0) {
+    return;
+  }
 
-  // the boolean adjacency matrix
-  std::vector<std::vector<bool>> m(num_nodes);
+  std::vector<const StructType *> nodes;
+  nodes.reserve(num_nodes);
+  DenseMap<const StructType *, unsigned> node_to_id;
+  node_to_id.reserve(num_nodes);
+  for (const auto &kv : m_graph) {
+    node_to_id[kv.first] = static_cast<unsigned>(nodes.size());
+    nodes.push_back(kv.first);
+  }
 
-  // 1. forall i,j:: m[i][j] = true iff exists an edge from node_i to node_j
-  unsigned i = 0;
-  for (auto &kv_i : m_graph) {
-    m[i].reserve(num_nodes);
-    for (auto &kv_j : m_graph) {
-      if (hasCHGEdge(kv_i.first, kv_j.first, m_graph)) {
-        m[i].push_back(true);
+  std::vector<SmallVector<unsigned, 4>> adj(num_nodes);
+  for (unsigned u = 0; u < num_nodes; ++u) {
+    const auto &succs = m_graph[nodes[u]];
+    adj[u].reserve(succs.size());
+    for (const StructType *dst : succs) {
+      auto it = node_to_id.find(dst);
+      if (it != node_to_id.end()) {
+        adj[u].push_back(it->second);
+      }
+    }
+  }
+
+  // Iterative Tarjan SCC; emits components in reverse topological order.
+  std::vector<int> index(num_nodes, -1);
+  std::vector<int> lowlink(num_nodes, 0);
+  std::vector<uint8_t> on_stack(num_nodes, 0);
+  std::vector<unsigned> tarjan_stack;
+  tarjan_stack.reserve(num_nodes);
+  std::vector<int> comp(num_nodes, -1);
+  std::vector<SmallVector<unsigned, 4>> sccs;
+  std::vector<std::pair<unsigned, size_t>> dfs_stack;
+  dfs_stack.reserve(num_nodes);
+  int next_index = 0;
+
+  for (unsigned start = 0; start < num_nodes; ++start) {
+    if (index[start] != -1) {
+      continue;
+    }
+    index[start] = lowlink[start] = next_index++;
+    tarjan_stack.push_back(start);
+    on_stack[start] = 1;
+    dfs_stack.push_back({start, 0});
+
+    while (!dfs_stack.empty()) {
+      unsigned u = dfs_stack.back().first;
+      size_t &edge_idx = dfs_stack.back().second;
+      if (edge_idx < adj[u].size()) {
+        unsigned v = adj[u][edge_idx++];
+        if (index[v] == -1) {
+          index[v] = lowlink[v] = next_index++;
+          tarjan_stack.push_back(v);
+          on_stack[v] = 1;
+          dfs_stack.push_back({v, 0});
+        } else if (on_stack[v]) {
+          lowlink[u] = std::min(lowlink[u], index[v]);
+        }
       } else {
-        m[i].push_back(false);
+        if (lowlink[u] == index[u]) {
+          int cid = static_cast<int>(sccs.size());
+          sccs.emplace_back();
+          auto &members = sccs.back();
+          while (true) {
+            unsigned w = tarjan_stack.back();
+            tarjan_stack.pop_back();
+            on_stack[w] = 0;
+            comp[w] = cid;
+            members.push_back(w);
+            if (w == u) {
+              break;
+            }
+          }
+        }
+        dfs_stack.pop_back();
+        if (!dfs_stack.empty()) {
+          unsigned parent = dfs_stack.back().first;
+          lowlink[parent] = std::min(lowlink[parent], lowlink[u]);
+        }
       }
     }
-    ++i;
   }
 
-  SPDLOG_DEBUG("cha-closure: Boolean adjacency matrix before closure");
-  for (unsigned i = 0; i < num_nodes; ++i) {
-    std::stringstream ss;
-    for (unsigned j = 0; j < num_nodes; ++j) {
-      ss << "(" << i << "," << j << ")=" << m[i][j] << " ";
+  // Compute non-empty path reachability per SCC in reverse topological order.
+  const size_t num_sccs = sccs.size();
+  std::vector<BitVector> scc_reach(num_sccs, BitVector(num_nodes, false));
+  for (size_t c = 0; c < num_sccs; ++c) {
+    BitVector &reach = scc_reach[c];
+    const auto &members = sccs[c];
+    if (members.size() > 1) {
+      for (unsigned u : members) {
+        reach.set(u);
+      }
     }
-    SPDLOG_DEBUG("cha-closure: row {}: {}", i, ss.str());
-  }
-
-  // 2. forall i,j,k:: m[i][j] = m[i][j] | (m[i][k] & m[k][j])
-  for (unsigned k = 0; k < num_nodes; ++k) {
-    for (unsigned i = 0; i < num_nodes; ++i) {
-      for (unsigned j = 0; j < num_nodes; ++j) {
-        m[i][j] = m[i][j] || (m[i][k] && m[k][j]);
+    for (unsigned u : members) {
+      for (unsigned v : adj[u]) {
+        reach.set(v);
+        int cv = comp[v];
+        if (cv != static_cast<int>(c)) {
+          reach |= scc_reach[cv];
+        }
       }
     }
   }
 
-  SPDLOG_DEBUG("cha-closure: Boolean adjacency matrix after closure");
-  for (unsigned i = 0; i < num_nodes; ++i) {
-    std::stringstream ss;
-    for (unsigned j = 0; j < num_nodes; ++j) {
-      ss << "(" << i << "," << j << ")=" << m[i][j] << " ";
-    }
-    SPDLOG_DEBUG("cha-closure: row {}: {}", i, ss.str());
-  }
-
-  // Closed m_graph
   graph_t closed_g;
-  auto it = m_graph.begin();
-  for (unsigned i = 0; i < num_nodes; ++i, ++it) {
-    auto jt = m_graph.begin();
-    for (unsigned j = 0; j < num_nodes; ++j, ++jt) {
-      if (m[i][j]) {
-        addCHGEdge((*it).first, (*jt).first, closed_g);
-        m_num_graph_closed_edges++;
-      }
+  closed_g.reserve(num_nodes);
+  for (unsigned i = 0; i < num_nodes; ++i) {
+    const BitVector &reach = scc_reach[comp[i]];
+    auto &dst_set = closed_g[nodes[i]];
+    for (int j : reach.set_bits()) {
+      dst_set.insert(nodes[j]);
+      m_num_graph_closed_edges++;
     }
   }
   std::swap(m_graph, closed_g);
 }
 
 void TypeHierarchyAnalysis_Impl::buildCHG(void) {
-  // The construction of the class hierarchy graph is currently
-  // imprecise.  For instance, in cases like this
-  //    class A {
-  //      B b;
-  //    };
-  //
-  // we will add an edge from A to B even if there is no an
-  // inheritance relationship between A and B.
-  //
-  // Phasar will prune this kind of spurious relationships by looking
-  // at the constructor of B and removing any edge from X to B if
-  // there is no a call to X's constructor in B's constructor.
-  //
-  // SVF also relies on the existence of constructors to add edges in
-  // the class hierarchy graph.
-  //
-  // XXX: for now we don't rely on the existence of a constructor in
-  // case program has been inlined.
   auto struct_types = m_module.getIdentifiedStructTypes();
+  m_graph.reserve(struct_types.size());
   for (auto *st : struct_types) {
-    m_graph.insert({st, SmallSet<const StructType *, 16>()});
+    m_graph.try_emplace(st);
     m_num_graph_nodes++;
   }
   for (auto *st : struct_types) {
@@ -456,68 +493,62 @@ void TypeHierarchyAnalysis_Impl::buildVtables(void) {
 
   const static StringRef vtable_for_str = "vtable for ";
   const static StringRef typeinfo_for_str = "typeinfo for ";
-  const static std::string pure_virtual_str = "__cxa_pure_virtual";
+  const static StringRef pure_virtual_str = "__cxa_pure_virtual";
 
   for (auto &gv : m_module.globals()) {
 
-    // Vtables are constant global variables
-    if (!isa<Constant>(gv)) {
+    // Vtables are constant global variables with initializers
+    if (!isa<Constant>(gv) || !gv.hasInitializer()) {
       continue;
     }
 
-    std::string demangled_gv_name = DemangleUtils::demangle(gv.getName().str());
-    if (demangled_gv_name == "") {
-      // the name could not be demangled
-      continue;
-    }
-
-    // The demangled name of vtables start with "vtable for"
-    if (!StringRef(demangled_gv_name).startswith(vtable_for_str)) {
-      continue;
-    }
-
-    // a vtable is a constant array where each array element is a
-    if (!gv.hasInitializer()) {
-      continue;
+    StringRef gv_name = gv.getName();
+    if (!gv_name.startswith("_ZTV") && !gv_name.startswith(vtable_for_str)) {
+      if (!gv_name.startswith("_Z") && !gv_name.startswith("?")) {
+        continue;
+      }
+      std::string demangled_gv_name = DemangleUtils::demangle(gv_name.str());
+      if (demangled_gv_name.empty() ||
+          !StringRef(demangled_gv_name).startswith(vtable_for_str)) {
+        continue;
+      }
     }
 
     // We inspect the global initializer and try to figure if it
-    // contains a vtable.  If yes, we extract typeinfo and functions
+    // contains a vtable. If yes, we extract typeinfo and functions
     // from the vtable.
     Constant *gv_initializer = gv.getInitializer();
     for (unsigned i = 0, e = gv_initializer->getNumOperands(); i < e; ++i) {
       if (ConstantArray *CA =
               dyn_cast<ConstantArray>(gv_initializer->getAggregateElement(i))) {
-        // A vtable is a ConstantArray in LLVM so we are getting closer ...
         m_num_potential_vtables++;
 
-        // We assume that a class can only have one typeinfo associated.
         StructType *class_typeinfo = nullptr;
-        // the vtable
         vtable_t vtable;
+        vtable.reserve(CA->getNumOperands());
         for (unsigned j = 0; j < CA->getNumOperands(); ++j) {
           if (ConstantExpr *CE =
                   dyn_cast<ConstantExpr>(CA->getAggregateElement(j))) {
             if (CE->isCast()) {
-              if (Constant *Cast =
-                      ConstantExpr::getBitCast(CE, CE->getType())) {
-                /*
-                 * Get typeinfo of the class
-                 *
-                 * XXX: typeinfo can be a named struct type if it's
-                 *      internal to the module or i8* if it is
-                 *      external. This code below will succeed only if
-                 *      typeinfo is a named struct type.
-                 */
-                if (Cast->getOperand(0)->hasName()) {
-                  std::string demangled_typeinfo = DemangleUtils::demangle(
-                      Cast->getOperand(0)->getName().str());
+              Value *op0 = CE->getOperand(0);
+              if (Function *VF = dyn_cast<Function>(op0)) {
+                if (VF->getName() == pure_virtual_str) {
+                  vtable.push_back(nullptr);
+                } else {
+                  vtable.push_back(VF);
+                }
+                continue;
+              }
+              if (op0->hasName()) {
+                StringRef op_name = op0->getName();
+                if (op_name.startswith("_ZTI") ||
+                    op_name.startswith(typeinfo_for_str) ||
+                    op_name.startswith("_Z")) {
+                  std::string demangled_typeinfo =
+                      DemangleUtils::demangle(op_name.str());
                   StringRef demangled_name(demangled_typeinfo);
                   if (demangled_name.consume_front(typeinfo_for_str)) {
-                    /* here we know that the cast contains the typeinfo_ptr */
                     StructType *old_class_typeinfo = class_typeinfo;
-                    // XXX: sometimes the compiler add the prefix
-                    // "class." to the class name but not always.
                     std::string class_name = demangled_name.str();
                     class_typeinfo = StructType::getTypeByName(
                         m_module.getContext(), "class." + class_name);
@@ -537,20 +568,9 @@ void TypeHierarchyAnalysis_Impl::buildVtables(void) {
                                    llvmToString(old_class_typeinfo),
                                    llvmToString(class_typeinfo));
                       llvm_unreachable(nullptr);
-                    } else {
-                      if (old_class_typeinfo && !class_typeinfo) {
-                        // restore class_typeinfo
-                        class_typeinfo = old_class_typeinfo;
-                      }
+                    } else if (old_class_typeinfo && !class_typeinfo) {
+                      class_typeinfo = old_class_typeinfo;
                     }
-                  }
-                }
-                // get the function and its offset
-                if (Function *VF = dyn_cast<Function>(Cast->getOperand(0))) {
-                  if (VF->getName() == pure_virtual_str) {
-                    vtable.push_back(nullptr);
-                  } else {
-                    vtable.push_back(VF);
                   }
                 }
               }
@@ -559,9 +579,9 @@ void TypeHierarchyAnalysis_Impl::buildVtables(void) {
         }
 
         if (class_typeinfo) {
-          m_vtables.insert({class_typeinfo, vtable});
+          m_vtables.insert({class_typeinfo, std::move(vtable)});
           m_num_vtables++;
-        } else {
+        } else if (spdlog::should_log(spdlog::level::warn)) {
           std::string ca_str = llvmToString(CA);
           SPDLOG_WARN("We found something that looks a vtable but we couldn't "
                       "find typeinfo: {}",
@@ -597,7 +617,7 @@ void TypeHierarchyAnalysis_Impl::calculate(void) {
       function_vector_t callees;
       if (resolveVirtualCall(CB, callees) && !callees.empty()) {
         m_resolved_virtual_calls.insert(&CB);
-        m_resolution_table.insert({&CB, callees});
+        m_resolution_table.try_emplace(&CB, std::move(callees));
       }
     }
   }
@@ -625,22 +645,19 @@ bool TypeHierarchyAnalysis_Impl::matchVirtualSignature(
 void TypeHierarchyAnalysis_Impl::addCandidateFunction(
     const StructType *type, unsigned vtable_index,
     const FunctionType *callsite_type, SmallSet<Function *, 16> &out) const {
-  if (hasVtable(type)) {
-    const vtable_t &callees = getVtable(type);
-    // XXX: a vtable can have null entries which mean virtual
-    // functions.
+  auto it = m_vtables.find(type);
+  if (it != m_vtables.end()) {
+    const vtable_t &callees = it->second;
     if (vtable_index < callees.size()) {
       if (Function *callee = callees[vtable_index]) {
-        // XXX: callee can be null if we access to some vtable offset
-        // which is not a function.
         if (matchVirtualSignature(callsite_type, callee->getFunctionType())) {
-          out.insert(callees[vtable_index]);
-        } else {
+          out.insert(callee);
+        } else if (spdlog::should_log(spdlog::level::err)) {
           SPDLOG_ERROR("Did not match {} and {}", llvmToString(callsite_type),
                        llvmToString(callee->getFunctionType()));
         }
       }
-    } else {
+    } else if (spdlog::should_log(spdlog::level::debug)) {
       SPDLOG_DEBUG("Skipping vtable candidate {}: slot {} is out of bounds",
                    type->getName().str(), vtable_index);
     }
@@ -709,8 +726,11 @@ bool TypeHierarchyAnalysis_Impl::resolveVirtualCall(const CallBase &CB,
 
       int vtable_index = getVtableIndex(CB);
       if (vtable_index < 0) {
-        std::string cb_str = llvmToString(&CB);
-        SPDLOG_WARN("Cannot find vtable index for indirect call:\n {}", cb_str);
+        if (spdlog::should_log(spdlog::level::warn)) {
+          std::string cb_str = llvmToString(&CB);
+          SPDLOG_WARN("Cannot find vtable index for indirect call:\n {}",
+                      cb_str);
+        }
         return false;
       }
 
@@ -741,10 +761,13 @@ bool TypeHierarchyAnalysis_Impl::resolveVirtualCall(const CallBase &CB,
     }
   }
 
-  std::string cb_str = llvmToString(&CB);
-  SPDLOG_WARN("Cannot resolve virtual call {} because first argument is not "
-              "StructType\n",
-              cb_str);
+  if (spdlog::should_log(spdlog::level::warn)) {
+    std::string cb_str = llvmToString(&CB);
+    SPDLOG_WARN(
+        "Cannot resolve virtual call {} because first argument is not "
+        "StructType\n",
+        cb_str);
+  }
 
   return false;
 }

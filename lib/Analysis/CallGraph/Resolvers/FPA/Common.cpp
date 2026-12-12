@@ -5,11 +5,13 @@
 #include "Analysis/CallGraph/Resolvers/FPA/Common.h"
 
 
+#include <algorithm>
+#include <cctype>
 #include <cstring>
-#include <regex>
 #include <unistd.h>
 #include <utility>
 
+#include <llvm/ADT/Hashing.h>
 #include <llvm/IR/InlineAsm.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
@@ -20,9 +22,6 @@ namespace lotus {
 namespace fpa {
 using namespace llvm;
 using namespace std;
-
-// Map from struct elements to its name
-static map<string, set<StringRef>> elementsStructNameMap;
 
 bool CommonUtil::trimPathSlash(string &path, int slash) {
   while (slash > 0) {
@@ -144,101 +143,119 @@ void CommonUtil::LoadElementsStructNameMap(
 }
 
 void cleanString(string &str) {
-  // process string
-  // remove c++ class type added by compiler
+  // Remove leading C++ class pointer parameter "(%class.<ident>*,?" without
+  // compiling a std::regex on every call.
   size_t pos = str.find("(%class.");
   if (pos != string::npos) {
-    // regex pattern1("\\(\\%class\\.[_A-Za-z0-9]+\\*,?");
-    regex pattern("^[_A-Za-z0-9]+\\*,?");
-    smatch match;
-    string str_sub = str.substr(pos + 8);
-    if (regex_search(str_sub, match, pattern)) {
-      str.replace(pos + 1, 7 + match[0].length(), "");
+    size_t i = pos + 8;
+    const size_t n = str.size();
+    size_t identStart = i;
+    while (i < n && (std::isalnum(static_cast<unsigned char>(str[i])) ||
+                     str[i] == '_')) {
+      ++i;
+    }
+    if (i > identStart && i < n && str[i] == '*') {
+      ++i;
+      if (i < n && str[i] == ',') {
+        ++i;
+      }
+      str.erase(pos + 1, i - (pos + 1));
     }
   }
   string::iterator end_pos = remove(str.begin(), str.end(), ' ');
   str.erase(end_pos, str.end());
 }
 
-// 计算函数F的has值
+// 计算函数F的hash值
 size_t CommonUtil::funcHash(Function *F, bool withName) {
-  hash<string> str_hash;
-  string output;
+  if (!withName) {
+    auto It = funcHashNoNameCache.find(F);
+    if (It != funcHashNoNameCache.end())
+      return It->second;
+    FunctionType *FTy = F->getFunctionType();
+    auto FTIt = funcTypeHashCache.find(FTy);
+    if (FTIt != funcTypeHashCache.end()) {
+      funcHashNoNameCache[F] = FTIt->second;
+      return FTIt->second;
+    }
+    string sig;
+    raw_string_ostream rso(sig);
+    FTy->print(rso);
+    rso.flush();
+    cleanString(sig);
+    size_t H = hash<string>{}(sig);
+    funcTypeHashCache[FTy] = H;
+    funcHashNoNameCache[F] = H;
+    return H;
+  }
 
   string sig;
   raw_string_ostream rso(sig);
-  // FunctionType包含返回值类型，参数类型，是否支持可变参数 3个信息
   FunctionType *FTy = F->getFunctionType();
   FTy->print(rso);
-  // output为FunctionType的tostring
-  output = rso.str();
-
-  if (withName)
-    output += F->getName();
-  // process string
-  cleanString(output);
-
-  return str_hash(output);
+  rso.flush();
+  sig += F->getName();
+  cleanString(sig);
+  return hash<string>{}(sig);
 }
 
 // 获取callsite对应的signature
 size_t CommonUtil::callHash(CallInst *CI) {
-  CallBase *CB = dyn_cast<CallBase>(CI);
+  FunctionType *FTy = CI->getFunctionType();
+  auto It = funcTypeHashCache.find(FTy);
+  if (It != funcTypeHashCache.end())
+    return It->second;
 
-  hash<string> str_hash;
   string sig;
   raw_string_ostream rso(sig);
-  // 根据callsite对应的FunctionType计算hash
-  FunctionType *FTy = CB->getFunctionType();
   FTy->print(rso);
-  string strip_str = rso.str();
-  // string strip_str = funcTypeString(FTy);
-  cleanString(strip_str);
-
-  return str_hash(strip_str);
+  rso.flush();
+  cleanString(sig);
+  size_t H = hash<string>{}(sig);
+  funcTypeHashCache[FTy] = H;
+  return H;
 }
 
 string CommonUtil::structTyStr(StructType *STy) {
   string ty_str;
-  string sig;
+  ty_str.reserve(STy->getNumElements() * 2);
   for (auto *Ty : STy->elements()) {
     ty_str += to_string(Ty->getTypeID());
   }
   return ty_str;
 }
 
-// 计算类型hash,
-// 相比原版mlta，我们对structTypeHash做一些调整，参考https://blog.csdn.net/fcsfcsfcs/article/details/119062032
 size_t CommonUtil::typeHash(Type *Ty) {
-  hash<string> str_hash;
-  string sig;
-  string ty_str;
+  auto CacheIt = typeHashCache.find(Ty);
+  if (CacheIt != typeHashCache.end())
+    return CacheIt->second;
 
-  // 如果是结构体类型
+  string ty_str;
   if (StructType *STy = dyn_cast<StructType>(Ty)) {
-    // TODO: Use more but reliable information
-    // FIXME: A few cases may not even have a name
     if (STy->hasName()) {
       ty_str = getValidStructName(STy);
-      ty_str += ("," + itostr(STy->getNumElements()));
+      ty_str += ",";
+      ty_str += itostr(STy->getNumElements());
     } else {
       string sstr = structTyStr(STy);
-      if (elementsStructNameMap.find(sstr) != elementsStructNameMap.end())
-        ty_str = elementsStructNameMap[sstr].begin()->str();
+      auto It = elementsStructNameMap.find(sstr);
+      if (It != elementsStructNameMap.end() && !It->second.empty())
+        ty_str = It->second.begin()->str();
     }
   } else {
-    raw_string_ostream rso(sig);
+    raw_string_ostream rso(ty_str);
     Ty->print(rso);
-    ty_str = rso.str();
+    rso.flush();
     string::iterator end_pos = remove(ty_str.begin(), ty_str.end(), ' ');
     ty_str.erase(end_pos, ty_str.end());
   }
-  return str_hash(ty_str);
+  size_t H = hash<string>{}(ty_str);
+  typeHashCache[Ty] = H;
+  return H;
 }
 
 size_t CommonUtil::hashIdxHash(size_t Hs, int Idx) {
-  hash<string> str_hash;
-  return Hs + str_hash(to_string(Idx));
+  return static_cast<size_t>(llvm::hash_combine(Hs, Idx));
 }
 
 size_t CommonUtil::typeIdxHash(Type *Ty, int Idx) {

@@ -5,6 +5,7 @@
 #include "Analysis/TypeHierarchy/LLVMVFTable.h"
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
 
+#include "llvm/ADT/Hashing.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
@@ -18,27 +19,12 @@
 
 namespace lotus {
 
-namespace {
-
-std::vector<std::pair<const llvm::Value *, const llvm::Value *>>
-getActualFormalPointerPairs(const llvm::CallBase *CallSite,
-                            const llvm::Function *CalleeTarget) {
-  std::vector<std::pair<const llvm::Value *, const llvm::Value *>> Pairs;
-  Pairs.reserve(CallSite->arg_size());
-
-  unsigned Idx = 0;
-  for (; Idx < CallSite->arg_size() && Idx < CalleeTarget->arg_size(); ++Idx) {
-    if (CallSite->getArgOperand(Idx)->getType()->isPointerTy() &&
-        CalleeTarget->getArg(Idx)->getType()->isPointerTy()) {
-      Pairs.emplace_back(CallSite->getArgOperand(Idx),
-                         CalleeTarget->getArg(Idx));
-    }
-  }
-
-  return Pairs;
+std::size_t
+OTFResolver::StructFieldKeyHash::operator()(const StructFieldKey &K) const noexcept {
+  return static_cast<std::size_t>(
+      llvm::hash_combine(K.ElemTy, llvm::hash_combine_range(K.Indices.begin(),
+                                                            K.Indices.end())));
 }
-
-} // namespace
 
 OTFResolver::OTFResolver(const llvm::Module *M,
                          const LLVMVFTableProvider *VTP,
@@ -46,26 +32,79 @@ OTFResolver::OTFResolver(const llvm::Module *M,
                          AliasProviderFn ExternalAliasProvider)
     : Resolver(M, VTP), TH(TH),
       ExternalAliasProvider(std::move(ExternalAliasProvider)) {
-  if (M && VTP) {
-    FallbackRTA = std::make_unique<RTAResolver>(M, VTP, TH);
-  }
   initializeIntraProceduralAliases();
 }
 
 OTFResolver::~OTFResolver() = default;
 
+RTAResolver *OTFResolver::getOrCreateFallbackRTA() {
+  if (!FallbackRTA && M && VTP) {
+    FallbackRTA = std::make_unique<RTAResolver>(M, VTP, TH);
+  }
+  return FallbackRTA.get();
+}
+
+uint32_t OTFResolver::getOrCreateNodeId(const llvm::Value *V) {
+  auto [It, Inserted] =
+      ValToId.try_emplace(V, static_cast<uint32_t>(IdToVal.size()));
+  if (!Inserted) {
+    return It->second;
+  }
+  const uint32_t Id = It->second;
+  IdToVal.push_back(V);
+  Parent.push_back(Id);
+  CompSize.push_back(1);
+  NextInComp.push_back(Id);
+  CompConstants.emplace_back();
+  if (const auto *C = llvm::dyn_cast<llvm::Constant>(V)) {
+    CompConstants.back().push_back(C);
+  }
+  return Id;
+}
+
+uint32_t OTFResolver::findRoot(uint32_t Id) const {
+  while (Parent[Id] != Id) {
+    Parent[Id] = Parent[Parent[Id]];
+    Id = Parent[Id];
+  }
+  return Id;
+}
+
+void OTFResolver::uniteNodes(uint32_t A, uint32_t B) {
+  A = findRoot(A);
+  B = findRoot(B);
+  if (A == B) {
+    return;
+  }
+  if (CompSize[A] < CompSize[B]) {
+    std::swap(A, B);
+  }
+  Parent[B] = A;
+  CompSize[A] += CompSize[B];
+  std::swap(NextInComp[A], NextInComp[B]);
+  if (!CompConstants[B].empty()) {
+    auto &Dst = CompConstants[A];
+    auto &Src = CompConstants[B];
+    Dst.append(Src.begin(), Src.end());
+    Src.clear();
+  }
+}
+
 void OTFResolver::introduceAlias(const llvm::Value *V1, const llvm::Value *V2) {
   if (!V1 || !V2) {
     return;
   }
+  const uint32_t Id1 = getOrCreateNodeId(V1);
+  const uint32_t Id2 = getOrCreateNodeId(V2);
+  uniteNodes(Id1, Id2);
   const auto *S1 = V1->stripPointerCastsAndAliases();
+  if (S1 != V1) {
+    uniteNodes(Id1, getOrCreateNodeId(S1));
+  }
   const auto *S2 = V2->stripPointerCastsAndAliases();
-  AliasGraph[V1].insert(V2);
-  AliasGraph[V2].insert(V1);
-  AliasGraph[S1].insert(S2);
-  AliasGraph[S2].insert(S1);
-  AliasGraph[V1].insert(S2);
-  AliasGraph[V2].insert(S1);
+  if (S2 != V2) {
+    uniteNodes(Id2, getOrCreateNodeId(S2));
+  }
 }
 
 void OTFResolver::initializeIntraProceduralAliases() {
@@ -112,6 +151,92 @@ void OTFResolver::initializeIntraProceduralAliases() {
   }
 }
 
+void OTFResolver::ensureStructFieldIndex() {
+  if (StructFieldIndexBuilt || !M) {
+    return;
+  }
+  StructFieldIndexBuilt = true;
+
+  for (const auto &Glob : M->globals()) {
+    if (Glob.hasInitializer()) {
+      GlobalsByType[Glob.getValueType()].push_back(&Glob);
+    }
+  }
+
+  for (const auto &F : *M) {
+    if (F.isDeclaration()) {
+      continue;
+    }
+    for (const auto &I : llvm::instructions(F)) {
+      const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I);
+      if (!Store) {
+        continue;
+      }
+      const auto *StoredFn = llvm::dyn_cast<llvm::Function>(
+          Store->getValueOperand()->stripPointerCastsAndAliases());
+      if (!StoredFn) {
+        continue;
+      }
+      if (auto ConstAccess =
+              getConstGEPFieldAccess(Store->getPointerOperand())) {
+        const auto &[StoreBase, StoreIndices, StoreElemTy] = *ConstAccess;
+        (void)StoreBase;
+        StructFieldKey Key{
+            StoreElemTy,
+            llvm::SmallVector<uint64_t, 4>(StoreIndices.begin(),
+                                           StoreIndices.end())};
+        StoredFuncsByField[std::move(Key)].push_back(StoredFn);
+      }
+    }
+  }
+}
+
+void OTFResolver::collectAliasConstants(
+    const llvm::Value *V, const llvm::Instruction *At,
+    llvm::SmallVectorImpl<const llvm::Constant *> &Out) const {
+  if (!V) {
+    return;
+  }
+
+  llvm::SmallDenseSet<uint32_t, 4> VisitedRoots;
+  llvm::SmallPtrSet<const llvm::Constant *, 8> SeenConstants;
+
+  auto VisitSeed = [&](const llvm::Value *Node) {
+    if (!Node) {
+      return;
+    }
+    auto HandleVal = [&](const llvm::Value *Val) {
+      auto It = ValToId.find(Val);
+      if (It != ValToId.end()) {
+        const uint32_t Root = findRoot(It->second);
+        if (VisitedRoots.insert(Root).second) {
+          for (const auto *C : CompConstants[Root]) {
+            if (SeenConstants.insert(C).second) {
+              Out.push_back(C);
+            }
+          }
+        }
+      } else if (const auto *C = llvm::dyn_cast<llvm::Constant>(Val)) {
+        if (SeenConstants.insert(C).second) {
+          Out.push_back(C);
+        }
+      }
+    };
+    HandleVal(Node);
+    const auto *Stripped = Node->stripPointerCastsAndAliases();
+    if (Stripped != Node) {
+      HandleVal(Stripped);
+    }
+  };
+
+  VisitSeed(V);
+  if (ExternalAliasProvider) {
+    for (const auto *ExtAlias : ExternalAliasProvider(V, At)) {
+      VisitSeed(ExtAlias);
+    }
+  }
+}
+
 OTFResolver::AliasSetTy
 OTFResolver::getAliasSet(const llvm::Value *V,
                          const llvm::Instruction *At) const {
@@ -120,39 +245,125 @@ OTFResolver::getAliasSet(const llvm::Value *V,
     return Result;
   }
 
-  llvm::SmallVector<const llvm::Value *, 16> Worklist;
-  auto Enqueue = [&](const llvm::Value *Node) {
+  llvm::SmallDenseSet<uint32_t, 4> VisitedRoots;
+  auto VisitSeed = [&](const llvm::Value *Node) {
     if (!Node) {
       return;
     }
-    if (Result.insert(Node).second) {
-      Worklist.push_back(Node);
-    }
+    auto HandleVal = [&](const llvm::Value *Val) {
+      Result.insert(Val);
+      auto It = ValToId.find(Val);
+      if (It != ValToId.end()) {
+        const uint32_t Root = findRoot(It->second);
+        if (VisitedRoots.insert(Root).second) {
+          uint32_t Curr = Root;
+          do {
+            const llvm::Value *Member = IdToVal[Curr];
+            Result.insert(Member);
+            Curr = NextInComp[Curr];
+          } while (Curr != Root);
+        }
+      }
+    };
+    HandleVal(Node);
     const auto *Stripped = Node->stripPointerCastsAndAliases();
-    if (Result.insert(Stripped).second) {
-      Worklist.push_back(Stripped);
+    if (Stripped != Node) {
+      HandleVal(Stripped);
     }
   };
 
-  Enqueue(V);
-
+  VisitSeed(V);
   if (ExternalAliasProvider) {
     for (const auto *ExtAlias : ExternalAliasProvider(V, At)) {
-      Enqueue(ExtAlias);
-    }
-  }
-
-  while (!Worklist.empty()) {
-    const auto *Curr = Worklist.pop_back_val();
-    auto It = AliasGraph.find(Curr);
-    if (It != AliasGraph.end()) {
-      for (const auto *Neighbor : It->second) {
-        Enqueue(Neighbor);
-      }
+      VisitSeed(ExtAlias);
     }
   }
 
   return Result;
+}
+
+const llvm::SmallVector<const llvm::Value *, 2> &
+OTFResolver::getCachedPointerReturns(const llvm::Function *F) {
+  auto [It, Inserted] = PointerReturnsCache.try_emplace(F);
+  if (Inserted) {
+    for (const auto &BB : *F) {
+      if (const auto *Ret =
+              llvm::dyn_cast_or_null<llvm::ReturnInst>(BB.getTerminator())) {
+        if (const auto *RetVal = Ret->getReturnValue()) {
+          It->second.push_back(RetVal);
+        }
+      }
+    }
+  }
+  return It->second;
+}
+
+const std::vector<const llvm::Function *> &
+OTFResolver::getCachedVTableFunctions(const llvm::GlobalVariable *GV) const {
+  auto [It, Inserted] = CachedVTableFuncs.try_emplace(GV);
+  if (Inserted && GV->hasInitializer()) {
+    if (const auto *PCS =
+            llvm::dyn_cast<llvm::ConstantStruct>(GV->getInitializer())) {
+      It->second = LLVMVFTable::getVFVectorFromIRVTable(*PCS);
+    }
+  }
+  return It->second;
+}
+
+const llvm::SmallVector<const llvm::Function *, 4> &
+OTFResolver::getCachedGlobalInitFunctions(
+    const llvm::GlobalVariable *GV) const {
+  auto [It, Inserted] = CachedGlobalInitFuncs.try_emplace(GV);
+  if (!Inserted) {
+    return It->second;
+  }
+  if (!GV->hasInitializer()) {
+    return It->second;
+  }
+  const auto *InitCA =
+      llvm::dyn_cast<llvm::ConstantAggregate>(GV->getInitializer());
+  if (!InitCA) {
+    return It->second;
+  }
+
+  llvm::SmallVector<const llvm::ConstantAggregate *, 8> Worklist{InitCA};
+  llvm::SmallPtrSet<const llvm::ConstantAggregate *, 8> Visited;
+  llvm::SmallPtrSet<const llvm::Function *, 8> SeenFuncs;
+  while (!Worklist.empty()) {
+    const auto *CA = Worklist.pop_back_val();
+    if (!Visited.insert(CA).second) {
+      continue;
+    }
+    for (const auto &Op : CA->operands()) {
+      if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(Op)) {
+        if (CE->getType()->isPointerTy() && CE->isCast()) {
+          if (const auto *F =
+                  llvm::dyn_cast<llvm::Function>(CE->getOperand(0))) {
+            if (SeenFuncs.insert(F).second) {
+              It->second.push_back(F);
+            }
+          }
+        }
+      }
+      if (const auto *F = llvm::dyn_cast<llvm::Function>(Op)) {
+        if (SeenFuncs.insert(F).second) {
+          It->second.push_back(F);
+        }
+      } else if (const auto *SubCA =
+                     llvm::dyn_cast<llvm::ConstantAggregate>(Op)) {
+        Worklist.push_back(SubCA);
+      } else if (const auto *SubGV =
+                     llvm::dyn_cast<llvm::GlobalVariable>(Op)) {
+        if (SubGV->hasInitializer()) {
+          if (const auto *GVCA = llvm::dyn_cast<llvm::ConstantAggregate>(
+                  SubGV->getInitializer())) {
+            Worklist.push_back(GVCA);
+          }
+        }
+      }
+    }
+  }
+  return It->second;
 }
 
 void OTFResolver::handlePossibleTargets(const llvm::CallBase *CallSite,
@@ -161,19 +372,24 @@ void OTFResolver::handlePossibleTargets(const llvm::CallBase *CallSite,
     if (!CalleeTarget || CalleeTarget->isDeclaration()) {
       continue;
     }
+    if (!HandledEdges.insert(std::make_pair(CallSite, CalleeTarget)).second) {
+      continue;
+    }
 
-    for (auto &[Actual, Formal] :
-         getActualFormalPointerPairs(CallSite, CalleeTarget)) {
-      introduceAlias(Actual, Formal);
+    const unsigned NumArgs = static_cast<unsigned>(
+        std::min<size_t>(CallSite->arg_size(), CalleeTarget->arg_size()));
+    for (unsigned Idx = 0; Idx < NumArgs; ++Idx) {
+      const auto *Actual = CallSite->getArgOperand(Idx);
+      const auto *Formal = CalleeTarget->getArg(Idx);
+      if (Actual->getType()->isPointerTy() &&
+          Formal->getType()->isPointerTy()) {
+        introduceAlias(Actual, Formal);
+      }
     }
 
     if (CalleeTarget->getReturnType()->isPointerTy()) {
-      for (const auto &I : llvm::instructions(CalleeTarget)) {
-        if (const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&I)) {
-          if (const auto *RetVal = Ret->getReturnValue()) {
-            introduceAlias(CallSite, RetVal);
-          }
-        }
+      for (const auto *RetVal : getCachedPointerReturns(CalleeTarget)) {
+        introduceAlias(CallSite, RetVal);
       }
     }
   }
@@ -183,40 +399,40 @@ void OTFResolver::resolveVirtualCall(FunctionSetTy &PossibleTargets,
                                      const llvm::CallBase *CallSite) {
   auto RetrievedVtableIndex = getVFTIndexAndVT(CallSite);
   if (!RetrievedVtableIndex.has_value()) {
-    if (FallbackRTA) {
-      FallbackRTA->resolveVirtualCall(PossibleTargets, CallSite);
+    if (auto *RTA = getOrCreateFallbackRTA()) {
+      RTA->resolveVirtualCall(PossibleTargets, CallSite);
     }
     return;
   }
 
   auto [VtablePtr, VtableIndex] = RetrievedVtableIndex.value();
-  auto PTS = getAliasSet(VtablePtr, CallSite);
+  llvm::SmallVector<const llvm::Constant *, 8> Constants;
+  collectAliasConstants(VtablePtr, CallSite, Constants);
 
-  for (const auto *P : PTS) {
+  for (const auto *P : Constants) {
     if (const auto *PGV = llvm::dyn_cast<llvm::GlobalVariable>(P)) {
       if (PGV->hasName() &&
           PGV->getName().startswith(DIBasedTypeHierarchy::VTablePrefix) &&
           PGV->hasInitializer()) {
-        if (const auto *PCS =
-                llvm::dyn_cast<llvm::ConstantStruct>(PGV->getInitializer())) {
-          auto VFs = LLVMVFTable::getVFVectorFromIRVTable(*PCS);
-          if (VtableIndex >= VFs.size()) {
-            continue;
-          }
-          const auto *Callee = VFs[VtableIndex];
-          if (!Callee || !Callee->hasName() ||
-              Callee->getName() == DIBasedTypeHierarchy::PureVirtualCallName ||
-              !isConsistentCall(CallSite, Callee)) {
-            continue;
-          }
-          PossibleTargets.insert(Callee);
+        const auto &VFs = getCachedVTableFunctions(PGV);
+        if (VtableIndex >= VFs.size()) {
+          continue;
         }
+        const auto *Callee = VFs[VtableIndex];
+        if (!Callee || !Callee->hasName() ||
+            Callee->getName() == DIBasedTypeHierarchy::PureVirtualCallName ||
+            !isConsistentCall(CallSite, Callee)) {
+          continue;
+        }
+        PossibleTargets.insert(Callee);
       }
     }
   }
 
-  if (PossibleTargets.empty() && FallbackRTA) {
-    FallbackRTA->resolveVirtualCall(PossibleTargets, CallSite);
+  if (PossibleTargets.empty()) {
+    if (auto *RTA = getOrCreateFallbackRTA()) {
+      RTA->resolveVirtualCall(PossibleTargets, CallSite);
+    }
   }
 }
 
@@ -228,9 +444,10 @@ void OTFResolver::resolveFunctionPointer(FunctionSetTy &PossibleTargets,
 
   if (auto StructVCall = getStructVCallInfo(CallSite)) {
     const auto &[BasePtr, Indices, SourceElemTy] = *StructVCall;
-    auto BaseAliases = getAliasSet(BasePtr, CallSite);
+    llvm::SmallVector<const llvm::Constant *, 8> BaseConstants;
+    collectAliasConstants(BasePtr, CallSite, BaseConstants);
 
-    for (const auto *BaseAlias : BaseAliases) {
+    for (const auto *BaseAlias : BaseConstants) {
       if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(BaseAlias)) {
         if (GV->hasInitializer()) {
           if (const auto *TargetFn =
@@ -244,10 +461,13 @@ void OTFResolver::resolveFunctionPointer(FunctionSetTy &PossibleTargets,
     }
 
     if (M) {
-      for (const auto &Glob : M->globals()) {
-        if (Glob.hasInitializer() && Glob.getValueType() == SourceElemTy) {
+      ensureStructFieldIndex();
+
+      auto GlobIt = GlobalsByType.find(SourceElemTy);
+      if (GlobIt != GlobalsByType.end()) {
+        for (const auto *Glob : GlobIt->second) {
           if (const auto *TargetFn =
-                  walkConstInitPath(Glob.getInitializer(), Indices)) {
+                  walkConstInitPath(Glob->getInitializer(), Indices)) {
             if (isConsistentCall(CallSite, TargetFn)) {
               PossibleTargets.insert(TargetFn);
             }
@@ -255,107 +475,43 @@ void OTFResolver::resolveFunctionPointer(FunctionSetTy &PossibleTargets,
         }
       }
 
-      for (const auto &F : *M) {
-        if (F.isDeclaration()) {
-          continue;
-        }
-        for (const auto &I : llvm::instructions(F)) {
-          const auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I);
-          if (!Store) {
-            continue;
-          }
-          const auto *StoredFn = llvm::dyn_cast<llvm::Function>(
-              Store->getValueOperand()->stripPointerCastsAndAliases());
-          if (!StoredFn || !isConsistentCall(CallSite, StoredFn)) {
-            continue;
-          }
-          if (auto ConstAccess =
-                  getConstGEPFieldAccess(Store->getPointerOperand())) {
-            const auto &[StoreBase, StoreIndices, StoreElemTy] = *ConstAccess;
-            if (StoreIndices == Indices && StoreElemTy == SourceElemTy) {
-              PossibleTargets.insert(StoredFn);
-            }
+      StructFieldKey Key{
+          SourceElemTy,
+          llvm::SmallVector<uint64_t, 4>(Indices.begin(), Indices.end())};
+      auto StoreIt = StoredFuncsByField.find(Key);
+      if (StoreIt != StoredFuncsByField.end()) {
+        for (const auto *StoredFn : StoreIt->second) {
+          if (isConsistentCall(CallSite, StoredFn)) {
+            PossibleTargets.insert(StoredFn);
           }
         }
       }
     }
   }
 
-  auto PTS = getAliasSet(CallSite->getCalledOperand(), CallSite);
+  llvm::SmallVector<const llvm::Constant *, 8> Constants;
+  collectAliasConstants(CallSite->getCalledOperand(), CallSite, Constants);
 
-  llvm::SmallVector<const llvm::GlobalVariable *, 2> GlobalVariableWL;
-  llvm::SmallVector<const llvm::ConstantAggregate *, 4> ConstantAggregateWL;
-  llvm::SmallPtrSet<const llvm::ConstantAggregate *, 4>
-      VisitedConstantAggregates;
-
-  for (const auto *P : PTS) {
-    if (!llvm::isa<llvm::Constant>(P)) {
-      continue;
-    }
-
-    GlobalVariableWL.clear();
-    ConstantAggregateWL.clear();
-
+  for (const auto *P : Constants) {
     if (const auto *F = llvm::dyn_cast<llvm::Function>(P)) {
       if (isConsistentCall(CallSite, F)) {
         PossibleTargets.insert(F);
       }
-    }
-
-    if (const auto *GVP = llvm::dyn_cast<llvm::GlobalVariable>(P)) {
-      GlobalVariableWL.push_back(GVP);
-    } else if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(P)) {
-      for (const auto &Op : CE->operands()) {
-        if (const auto *GVOp = llvm::dyn_cast<llvm::GlobalVariable>(Op)) {
-          GlobalVariableWL.push_back(GVOp);
-        }
-      }
-    }
-
-    if (GlobalVariableWL.empty()) {
       continue;
     }
 
-    for (const auto *GV : GlobalVariableWL) {
-      if (!GV->hasInitializer()) {
-        continue;
-      }
-      const auto *InitConst = GV->getInitializer();
-      if (const auto *InitConstAggregate =
-              llvm::dyn_cast<llvm::ConstantAggregate>(InitConst)) {
-        ConstantAggregateWL.push_back(InitConstAggregate);
-      }
-    }
-
-    VisitedConstantAggregates.clear();
-
-    while (!ConstantAggregateWL.empty()) {
-      const auto *ConstAggregateItem = ConstantAggregateWL.pop_back_val();
-      if (!VisitedConstantAggregates.insert(ConstAggregateItem).second) {
-        continue;
-      }
-      for (const auto &Op : ConstAggregateItem->operands()) {
-        if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(Op)) {
-          if (CE->getType()->isPointerTy() && CE->isCast()) {
-            if (const auto *F =
-                    llvm::dyn_cast<llvm::Function>(CE->getOperand(0));
-                F && isConsistentCall(CallSite, F)) {
-              PossibleTargets.insert(F);
-            }
-          }
+    if (const auto *GVP = llvm::dyn_cast<llvm::GlobalVariable>(P)) {
+      for (const auto *F : getCachedGlobalInitFunctions(GVP)) {
+        if (isConsistentCall(CallSite, F)) {
+          PossibleTargets.insert(F);
         }
-
-        if (const auto *F = llvm::dyn_cast<llvm::Function>(Op)) {
-          if (isConsistentCall(CallSite, F)) {
-            PossibleTargets.insert(F);
-          }
-        } else if (auto *CA = llvm::dyn_cast<llvm::ConstantAggregate>(Op)) {
-          ConstantAggregateWL.push_back(CA);
-        } else if (auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(Op)) {
-          if (GV->hasInitializer()) {
-            if (auto *GVCA = llvm::dyn_cast<llvm::ConstantAggregate>(
-                    GV->getInitializer())) {
-              ConstantAggregateWL.push_back(GVCA);
+      }
+    } else if (const auto *CE = llvm::dyn_cast<llvm::ConstantExpr>(P)) {
+      for (const auto &Op : CE->operands()) {
+        if (const auto *GVOp = llvm::dyn_cast<llvm::GlobalVariable>(Op)) {
+          for (const auto *F : getCachedGlobalInitFunctions(GVOp)) {
+            if (isConsistentCall(CallSite, F)) {
+              PossibleTargets.insert(F);
             }
           }
         }

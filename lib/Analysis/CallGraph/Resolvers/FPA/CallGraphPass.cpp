@@ -157,9 +157,10 @@ bool CallGraphPass::doFinalization(llvm::Module *M) {
 // FS = FS1 & FS2
 void CallGraphPass::intersectFuncSets(FuncSet &FS1, FuncSet &FS2, FuncSet &FS) {
   FS.clear();
-  for (auto *F : FS1) {
-    // 如果FS1中的F在FS2中
-    if (FS2.find(F) != FS2.end())
+  const FuncSet *Smaller = FS1.size() <= FS2.size() ? &FS1 : &FS2;
+  const FuncSet *Larger = FS1.size() <= FS2.size() ? &FS2 : &FS1;
+  for (auto *F : *Smaller) {
+    if (Larger->count(F))
       FS.insert(F);
   }
 }
@@ -168,32 +169,15 @@ void CallGraphPass::unrollLoops(Function *F) {
   if (F->isDeclaration())
     return;
 
-  DominatorTree DT = DominatorTree();
+  DominatorTree DT;
   DT.recalculate(*F);
-  LoopInfo *LI = new LoopInfo();
-  LI->releaseMemory();
-  LI->analyze(DT);
+  LoopInfo LI;
+  LI.analyze(DT);
 
   // Collect all loops in the function
-  set<Loop *> LPSet;
-  for (LoopInfo::iterator i = LI->begin(), e = LI->end(); i != e; ++i) {
-    Loop *LP = *i;
-    LPSet.insert(LP);
+  SmallVector<Loop *, 8> LPList = LI.getLoopsInPreorder();
 
-    list<Loop *> LPL;
-    LPL.push_back(LP);
-    while (!LPL.empty()) {
-      LP = LPL.front();
-      LPL.pop_front();
-      vector<Loop *> SubLPs = LP->getSubLoops();
-      for (auto *SubLP : SubLPs) {
-        LPSet.insert(SubLP);
-        LPL.push_back(SubLP);
-      }
-    }
-  }
-
-  for (Loop *LP : LPSet) {
+  for (Loop *LP : LPList) {
     // Get the header,latch block, exiting block of every loop
     BasicBlock *HeaderB = LP->getHeader();
     unsigned NumBE = LP->getNumBackEdges();

@@ -1,13 +1,17 @@
 /** @file ContextSensitiveNullFlowAnalysis.h @brief Context-sensitive null flow analysis extending intra-procedural null flow. */
 #pragma once
 
+#include <cstdint>
 #include <map>
 #include <memory>
-#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <llvm/ADT/BitVector.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
@@ -36,18 +40,26 @@ public:
   };
 
 private:
-  AliasAnalysisAdapter *AAA = nullptr;
+  using InstCtxKey = std::pair<llvm::Instruction *, uint32_t>;
+
   DyckAliasAnalysis *DAA = nullptr;
   unsigned MaxContextDepth = 0;
-  bool OwnsAliasAnalysisAdapter = false;
+  unsigned NumGlobalFacts = 0;
+  unsigned NumSharedFacts = 0;
 
-  std::set<llvm::Function *> EntryFunctions;
-  std::map<ContextKey, llvm::BitVector> InFacts;
-  std::map<llvm::Instruction *, std::set<Context>> ReachableContexts;
-  std::map<llvm::Function *, std::unique_ptr<NullEquivalenceAnalysis>>
+  llvm::DenseSet<const llvm::Function *> EntryFunctions;
+  std::vector<Context> ContextPool;
+  std::map<Context, uint32_t> ContextToId;
+  llvm::DenseMap<InstCtxKey, llvm::BitVector> InFacts;
+  llvm::DenseMap<llvm::Instruction *, llvm::SmallVector<uint32_t, 4>>
+      ReachableContexts;
+  llvm::DenseMap<const llvm::Function *,
+                 std::unique_ptr<NullEquivalenceAnalysis>>
       Equivalence;
-  std::map<llvm::Value *, unsigned> FactIds;
-  std::vector<llvm::Value *> FactValues;
+  llvm::DenseMap<llvm::Value *, unsigned> FactIds;
+  llvm::DenseMap<const llvm::Function *, unsigned> FuncBitWidths;
+
+  llvm::Value *canonicalizeValue(llvm::Value *V) const;
 
 public:
   static char ID;
@@ -60,6 +72,9 @@ public:
 
   bool notNull(llvm::Value *Ptr, llvm::Instruction *Inst,
                const Context &Ctx) const;
+
+  bool mayNullAcrossAllContexts(llvm::Value *Ptr,
+                                llvm::Instruction *Inst) const;
 
   std::vector<Context> getReachableContexts(llvm::Instruction *Inst) const;
 

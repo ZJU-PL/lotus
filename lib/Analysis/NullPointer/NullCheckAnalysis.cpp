@@ -72,28 +72,28 @@ bool NullCheckAnalysis::runOnModule(Module &M) {
   unsigned Count = 1;
   do {
     RecursiveTimer Iteration("NCA Iteration " + std::to_string(Count));
-    ThreadPool::get()->parallelForEach(OrderedFuncs, 1,
-                                       [this, NFA, &Funcs](Function *F) {
-                                         if (!Funcs.count(F))
-                                           return;
+    ThreadPool::get()->parallelForEach(
+        OrderedFuncs, 1, [this, NFA, &Funcs](Function *F) {
+          if (!Funcs.count(F))
+            return;
 
-                                         LocalNullCheckAnalysis *LNCA = nullptr;
-                                         {
-                                           std::lock_guard<std::mutex> lock(
-                                               AnalysisMapMutex);
-                                           auto it = AnalysisMap.find(F);
-                                           if (it != AnalysisMap.end())
-                                             LNCA = it->second;
-                                           if (!LNCA) {
-                                             LNCA = new LocalNullCheckAnalysis(
-                                                 NFA, F);
-                                             AnalysisMap[F] = LNCA;
-                                           }
-                                         }
-                                         LNCA->run();
-                                       });
+          // AnalysisMap keys are pre-populated before parallel execution; each
+          // worker owns its unique Function* slot, so construction runs in
+          // parallel without holding AnalysisMapMutex.
+          LocalNullCheckAnalysis *&Slot = AnalysisMap.at(F);
+          if (!Slot) {
+            Slot = new LocalNullCheckAnalysis(NFA, F);
+          }
+          Slot->run();
+        });
     Funcs.clear();
   } while (Count++ < Round.getValue() && NFA->recompute(Funcs));
+
+  for (Function *F : OrderedFuncs) {
+    if (auto *LNCA = AnalysisMap.at(F)) {
+      LNCA->releaseTemporaryState();
+    }
+  }
 
   // Collect and print statistics
   unsigned TotalPtrInsts = 0;
@@ -106,6 +106,7 @@ bool NullCheckAnalysis::runOnModule(Module &M) {
 
     unsigned FuncTotalPtrs = 0;
     unsigned FuncNotNullPtrs = 0;
+    auto *LNCA = AnalysisMap.at(&F);
 
     for (auto &BB : F) {
       for (auto &I : BB) {
@@ -115,9 +116,7 @@ bool NullCheckAnalysis::runOnModule(Module &M) {
           if (Op->getType()->isPointerTy()) {
             TotalPtrInsts++;
             FuncTotalPtrs++;
-            // Check if this operand is proven not-null
-            // Only check if the operand is a valid operand of the instruction
-            if (!mayNull(Op, &I)) {
+            if (!LNCA->mayNull(Op, &I)) {
               NotNullPtrInsts++;
               FuncNotNullPtrs++;
             }
@@ -126,7 +125,9 @@ bool NullCheckAnalysis::runOnModule(Module &M) {
       }
     }
 
-    FunctionStats[&F] = {FuncTotalPtrs, FuncNotNullPtrs};
+    if (PrintPerFunction) {
+      FunctionStats[&F] = {FuncTotalPtrs, FuncNotNullPtrs};
+    }
   }
 
   errs() << "\n=== Context-Insensitive Analysis Statistics ===\n";

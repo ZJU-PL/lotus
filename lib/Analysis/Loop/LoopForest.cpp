@@ -51,26 +51,32 @@ LoopStructure *LoopTree::getInnermostLoopThatContains(llvm::Instruction *inst) {
 }
 
 LoopStructure *LoopTree::getInnermostLoopThatContains(llvm::BasicBlock *bb) {
-  if (!this->loop->isIncluded(bb)) {
+  if (bb == nullptr || !this->loop->isIncluded(bb)) {
     return nullptr;
   }
 
-  LoopStructure *innerLoop = nullptr;
-  uint32_t innerLoopLevel = 0;
-  this->visitPreOrder([bb, &innerLoop, &innerLoopLevel](LoopTree *node,
-                                                        uint32_t treeLevel) {
-    auto *nl = node->getLoop();
-    if (!nl->isIncluded(bb)) {
-      return false;
+  if (this->forest != nullptr) {
+    if (auto *innerNode = this->forest->getInnermostLoopThatContains(bb)) {
+      if (this->loop->isIncluded(innerNode->getLoop()->getHeader())) {
+        return innerNode->getLoop();
+      }
     }
-    if (innerLoop == nullptr || treeLevel > innerLoopLevel) {
-      innerLoop = nl;
-      innerLoopLevel = treeLevel;
-    }
-    return false;
-  });
+  }
 
-  return innerLoop;
+  LoopTree *current = this;
+  while (true) {
+    LoopTree *nextChild = nullptr;
+    for (auto *child : current->children) {
+      if (child->getLoop()->isIncluded(bb)) {
+        nextChild = child;
+        break;
+      }
+    }
+    if (nextChild == nullptr) {
+      return current->getLoop();
+    }
+    current = nextChild;
+  }
 }
 
 LoopStructure *LoopTree::getOutermostLoopThatContains(llvm::Instruction *inst) {
@@ -78,26 +84,10 @@ LoopStructure *LoopTree::getOutermostLoopThatContains(llvm::Instruction *inst) {
 }
 
 LoopStructure *LoopTree::getOutermostLoopThatContains(llvm::BasicBlock *bb) {
-  if (!this->loop->isIncluded(bb)) {
+  if (bb == nullptr || !this->loop->isIncluded(bb)) {
     return nullptr;
   }
-
-  LoopStructure *outerLoop = nullptr;
-  uint32_t outerLoopLevel = 0;
-  this->visitPreOrder([bb, &outerLoop, &outerLoopLevel](LoopTree *node,
-                                                        uint32_t treeLevel) {
-    auto *nl = node->getLoop();
-    if (!nl->isIncluded(bb)) {
-      return false;
-    }
-    if (outerLoop == nullptr || treeLevel < outerLoopLevel) {
-      outerLoop = nl;
-      outerLoopLevel = treeLevel;
-    }
-    return false;
-  });
-
-  return outerLoop;
+  return this->loop;
 }
 
 LoopTree *LoopTree::getParent(void) const { return this->parent; }
@@ -137,16 +127,16 @@ std::set<LoopStructure *> LoopTree::getLoops(void) {
 
 bool LoopTree::visitPreOrder(
     std::function<bool(LoopTree *node, uint32_t treeLevel)> funcToInvoke) {
-  return this->visitPreOrder(std::move(funcToInvoke), 1);
+  return this->visitPreOrder(funcToInvoke, 1);
 }
 
 bool LoopTree::visitPostOrder(
     std::function<bool(LoopTree *node, uint32_t treeLevel)> funcToInvoke) {
-  return this->visitPostOrder(std::move(funcToInvoke), 1);
+  return this->visitPostOrder(funcToInvoke, 1);
 }
 
 bool LoopTree::visitPreOrder(
-    std::function<bool(LoopTree *node, uint32_t treeLevel)> funcToInvoke,
+    const std::function<bool(LoopTree *node, uint32_t treeLevel)> &funcToInvoke,
     uint32_t treeLevel) {
   if (funcToInvoke(this, treeLevel)) {
     return true;
@@ -162,7 +152,7 @@ bool LoopTree::visitPreOrder(
 }
 
 bool LoopTree::visitPostOrder(
-    std::function<bool(LoopTree *node, uint32_t treeLevel)> funcToInvoke,
+    const std::function<bool(LoopTree *node, uint32_t treeLevel)> &funcToInvoke,
     uint32_t treeLevel) {
   for (auto *child : this->children) {
     if (child->visitPostOrder(funcToInvoke, treeLevel + 1)) {
@@ -177,29 +167,56 @@ LoopForest::LoopForest(
     std::vector<LoopStructure *> const &loops,
     std::unordered_map<llvm::Function *, noelle::DominatorSummary *> const
         &doms) {
-  std::unordered_set<LoopTree *> potentialTrees;
+  this->nodes.reserve(loops.size());
+  this->headerLoops.reserve(loops.size());
+
+  std::vector<LoopTree *> nestedNodes;
+  nestedNodes.reserve(loops.size());
+
   for (auto *loop : loops) {
-    auto *func = loop->getFunction();
     auto *header = loop->getHeader();
     auto ownedNode = std::make_unique<LoopTree>(this, loop);
     auto *node = ownedNode.get();
     this->nodes[loop] = std::move(ownedNode);
-    this->functionLoops[func].insert(loop);
     this->headerLoops[header] = node;
 
     if (loop->getNestingLevel() == 1) {
       this->trees.insert(node);
     } else {
-      potentialTrees.insert(node);
+      nestedNodes.push_back(node);
     }
   }
 
-  for (auto *tree : this->trees) {
-    this->addChildrenToTree(tree, doms, potentialTrees);
-  }
+  // Bottom-up parent resolution in O(L * D) using the dominator tree instead of
+  // O(L^2 * D) pairwise scanning.
+  for (auto *node : nestedNodes) {
+    auto *loop = node->getLoop();
+    auto *header = loop->getHeader();
+    auto *func = loop->getFunction();
+    auto domIt = doms.find(func);
+    LoopTree *parentNode = nullptr;
+    if (domIt != doms.end() && domIt->second != nullptr) {
+      auto *domNode = domIt->second->DT.getNode(header);
+      if (domNode != nullptr) {
+        domNode = domNode->getParent();
+        while (domNode != nullptr) {
+          auto it = this->headerLoops.find(domNode->getBlock());
+          if (it != this->headerLoops.end() &&
+              it->second->getLoop()->isIncluded(header)) {
+            parentNode = it->second;
+            break;
+          }
+          domNode = domNode->getParent();
+        }
+      }
+    }
 
-  for (auto *node : potentialTrees) {
-    this->trees.insert(node);
+    if (parentNode != nullptr) {
+      parentNode->children.insert(node);
+      node->parent = parentNode;
+    } else {
+      this->trees.insert(node);
+    }
   }
 }
 
@@ -207,66 +224,39 @@ LoopForest::~LoopForest() = default;
 
 uint64_t LoopForest::getNumberOfLoops(void) const {
   uint64_t total = 0;
-  for (auto *tree : this->getTrees()) {
+  for (auto *tree : this->trees) {
     ++total;
     total += tree->getNumberOfSubLoops();
   }
   return total;
 }
 
-void LoopForest::addChildrenToTree(
-    LoopTree *root,
-    std::unordered_map<llvm::Function *, noelle::DominatorSummary *> const
-        &doms,
-    std::unordered_set<LoopTree *> &potentialTrees) {
-  auto *loop = root->getLoop();
-  auto *header = loop->getHeader();
-  auto *func = loop->getFunction();
-
-  auto *ds = doms.at(func);
-  auto *loopHeaderDominatorNode = ds->DT.getNode(header);
-
-  for (auto *functionLoop : this->functionLoops[func]) {
-    auto *functionLoopHeader = functionLoop->getHeader();
-    if (functionLoopHeader == header || !loop->isIncluded(functionLoopHeader)) {
-      continue;
-    }
-
-    auto *subLoopDominatorNode = ds->DT.getNode(functionLoopHeader);
-    assert(loopHeaderDominatorNode != subLoopDominatorNode);
-    subLoopDominatorNode = subLoopDominatorNode->getParent();
-
-    bool foundLoopInBetween = false;
-    while (loopHeaderDominatorNode != subLoopDominatorNode) {
-      auto *bb = subLoopDominatorNode->getBlock();
-      auto it = this->headerLoops.find(bb);
-      if (it != this->headerLoops.end() &&
-          it->second->getLoop()->isIncluded(functionLoopHeader)) {
-        foundLoopInBetween = true;
-        break;
+void LoopForest::rebuildInnermostCache(void) const {
+  this->bbToInnermostLoop.clear();
+  for (auto *tree : this->trees) {
+    tree->visitPreOrder([this](LoopTree *node, uint32_t) {
+      for (auto *bb : node->getLoop()->getBasicBlocks()) {
+        this->bbToInnermostLoop[bb] = node;
       }
-      subLoopDominatorNode = subLoopDominatorNode->getParent();
-    }
-    if (foundLoopInBetween) {
-      continue;
-    }
-
-    auto *child = this->nodes[functionLoop].get();
-    assert(child != nullptr);
-    root->children.insert(child);
-    child->parent = root;
-    potentialTrees.erase(child);
-    this->addChildrenToTree(child, doms, potentialTrees);
+      return false;
+    });
   }
+  this->innermostCacheDirty = false;
 }
 
 std::unordered_set<LoopTree *> LoopForest::getTrees(void) const {
   return this->trees;
 }
 
-void LoopForest::removeTree(LoopTree *tree) { this->trees.erase(tree); }
+void LoopForest::removeTree(LoopTree *tree) {
+  this->trees.erase(tree);
+  this->innermostCacheDirty = true;
+}
 
-void LoopForest::addTree(LoopTree *tree) { this->trees.insert(tree); }
+void LoopForest::addTree(LoopTree *tree) {
+  this->trees.insert(tree);
+  this->innermostCacheDirty = true;
+}
 
 LoopTree *LoopForest::getNode(LoopStructure *loop) const {
   auto it = this->headerLoops.find(loop->getHeader());
@@ -275,29 +265,21 @@ LoopTree *LoopForest::getNode(LoopStructure *loop) const {
 
 LoopTree *LoopForest::getInnermostLoopThatContains(
     llvm::Instruction *inst) const {
-  for (auto *tree : this->getTrees()) {
-    auto *ls = tree->getLoop();
-    if (ls->getFunction() != inst->getFunction() || !ls->isIncluded(inst)) {
-      continue;
-    }
-
-    LoopTree *innermostLoop = nullptr;
-    tree->visitPostOrder([inst, &innermostLoop](LoopTree *node, uint32_t) {
-      if (node->getLoop()->isIncluded(inst)) {
-        innermostLoop = node;
-        return true;
-      }
-      return false;
-    });
-    return innermostLoop;
+  if (inst == nullptr) {
+    return nullptr;
   }
-
-  return nullptr;
+  return this->getInnermostLoopThatContains(inst->getParent());
 }
 
 LoopTree *LoopForest::getInnermostLoopThatContains(llvm::BasicBlock *bb) const {
-  return bb->empty() ? nullptr
-                     : this->getInnermostLoopThatContains(&*bb->begin());
+  if (bb == nullptr) {
+    return nullptr;
+  }
+  if (this->innermostCacheDirty) {
+    this->rebuildInnermostCache();
+  }
+  auto it = this->bbToInnermostLoop.find(bb);
+  return it == this->bbToInnermostLoop.end() ? nullptr : it->second;
 }
 
 } // namespace loop

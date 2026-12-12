@@ -1,10 +1,10 @@
 /** @file ResourceTable.h @brief Resource table for tracking parameter-related resources. */
 #pragma once
 
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 
-#include <map>
-#include <set>
+#include <cstdint>
 #include <string>
 #include <vector>
 
@@ -38,6 +38,9 @@ public:
   std::vector<std::string> functionNames() const;
 
 private:
+  struct EmptyTag {};
+  explicit ResourceTable(EmptyTag) {}
+
   void populateBuiltins();
   void populateFromModuleSpecs(llvm::Module &module);
   void populateCStdlib();
@@ -48,7 +51,7 @@ private:
   void populateCommonWrappers();
   void populateDereference();
 
-  std::map<std::string, std::set<ResourceRole>> entries_;
+  llvm::StringMap<uint16_t> entries_;
 };
 
 } // namespace lotus::analysis::parametersummary

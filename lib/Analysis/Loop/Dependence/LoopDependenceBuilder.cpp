@@ -12,13 +12,17 @@
 #include "Analysis/Loop/Scalar/InductionVariables.h"
 #include "Analysis/Loop/Scalar/LoopInvariants.h"
 #include "IR/PDG/Core/Graph.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/ModuleSlotTracker.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
 #include <cassert>
-#include <queue>
-#include <set>
-#include <unordered_set>
+#include <string>
 
 namespace lotus {
 namespace analysis {
@@ -26,9 +30,13 @@ namespace loop {
 
 namespace {
 
+using ReachableBBMap =
+    llvm::DenseMap<llvm::BasicBlock *, llvm::SmallPtrSet<llvm::BasicBlock *, 16>>;
+
 bool canInstructionReachWithinSameIteration(const LoopStructure *loopStructure,
                                             llvm::Instruction *from,
-                                            llvm::Instruction *to) {
+                                            llvm::Instruction *to,
+                                            ReachableBBMap &reachCache) {
   if (loopStructure == nullptr || from == nullptr || to == nullptr) {
     return false;
   }
@@ -36,43 +44,34 @@ bool canInstructionReachWithinSameIteration(const LoopStructure *loopStructure,
     return false;
   }
 
-  if (from->getParent() == to->getParent()) {
-    bool seenFrom = false;
-    for (auto &inst : *from->getParent()) {
-      if (&inst == from) {
-        seenFrom = true;
-        continue;
-      }
-      if (seenFrom && &inst == to) {
-        return true;
-      }
-    }
-    return false;
+  auto *fromBB = from->getParent();
+  auto *toBB = to->getParent();
+  if (fromBB == toBB) {
+    return from != to && from->comesBefore(to);
   }
 
-  std::queue<llvm::BasicBlock *> worklist;
-  std::unordered_set<llvm::BasicBlock *> visited;
-  worklist.push(from->getParent());
-  visited.insert(from->getParent());
-  auto *header = loopStructure->getHeader();
+  auto cacheIt = reachCache.find(fromBB);
+  if (cacheIt == reachCache.end()) {
+    auto &reachable = reachCache[fromBB];
+    llvm::SmallVector<llvm::BasicBlock *, 16> worklist;
+    worklist.push_back(fromBB);
+    auto *header = loopStructure->getHeader();
 
-  while (!worklist.empty()) {
-    auto *current = worklist.front();
-    worklist.pop();
-    for (auto *succ : llvm::successors(current)) {
-      if (!loopStructure->isIncluded(succ) || succ == header) {
-        continue;
-      }
-      if (succ == to->getParent()) {
-        return true;
-      }
-      if (visited.insert(succ).second) {
-        worklist.push(succ);
+    while (!worklist.empty()) {
+      auto *current = worklist.pop_back_val();
+      for (auto *succ : llvm::successors(current)) {
+        if (!loopStructure->isIncluded(succ) || succ == header) {
+          continue;
+        }
+        if (reachable.insert(succ).second) {
+          worklist.push_back(succ);
+        }
       }
     }
+    return reachable.contains(toBB);
   }
 
-  return false;
+  return cacheIt->second.contains(toBB);
 }
 
 bool isReadOnlyInstruction(const llvm::Instruction *instruction) {
@@ -90,8 +89,9 @@ bool isReadOnlyInstruction(const llvm::Instruction *instruction) {
 }
 
 bool removeReadOnlyImportedMemoryDependences(LoopDependenceGraph &graph) {
-  std::vector<LoopDependenceEdge *> edgesToRemove;
-  for (auto *edge : graph.getEdges()) {
+  llvm::DenseSet<LoopDependenceEdge *> edgesToRemove;
+  for (const auto &ownedEdge : graph.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
     if (edge->getKind() != LoopDependenceEdgeKind::Memory ||
         edge->getOrigin() != LoopDependenceEdgeOrigin::ImportedPDG) {
       continue;
@@ -107,42 +107,26 @@ bool removeReadOnlyImportedMemoryDependences(LoopDependenceGraph &graph) {
 
     if (edge->getMemoryKind() == LoopDependenceMemoryKind::ReadOnly ||
         (isReadOnlyInstruction(producer) && isReadOnlyInstruction(consumer))) {
-      edgesToRemove.push_back(edge);
+      edge->setLoopCarried(false);
+      edgesToRemove.insert(edge);
     }
   }
 
-  for (auto *edge : edgesToRemove) {
-    edge->setLoopCarried(false);
-    graph.removeEdge(edge);
+  if (edgesToRemove.empty()) {
+    return false;
   }
-  return !edgesToRemove.empty();
-}
-
-std::vector<llvm::Value *> collectLoopInternalValues(
-    LoopStructure *loopStructure) {
-  std::vector<llvm::Value *> values;
-  if (loopStructure == nullptr) {
-    return values;
-  }
-
-  for (auto *block : loopStructure->getBasicBlocks()) {
-    for (auto &instruction : *block) {
-      if (LoopDependenceGraph::shouldIgnoreInstruction(&instruction)) {
-        continue;
-      }
-      values.push_back(&instruction);
-    }
-  }
-
-  return values;
+  graph.removeEdges(edgesToRemove);
+  return true;
 }
 
 bool removeLoopCarriedDependencesProvedDisjoint(
     LoopDependenceGraph &graph,
     LoopStructure *loopStructure,
     LoopIterationSpaceAnalysis &analysis) {
-  std::vector<LoopDependenceEdge *> edgesToRemove;
-  for (auto *edge : graph.getEdges()) {
+  llvm::DenseSet<LoopDependenceEdge *> edgesToRemove;
+  ReachableBBMap reachCache;
+  for (const auto &ownedEdge : graph.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
     if (!edge->isLoopCarried() ||
         edge->getKind() != LoopDependenceEdgeKind::Memory) {
       continue;
@@ -155,7 +139,8 @@ bool removeLoopCarriedDependencesProvedDisjoint(
     if (from == nullptr || to == nullptr) {
       continue;
     }
-    if (canInstructionReachWithinSameIteration(loopStructure, from, to)) {
+    if (canInstructionReachWithinSameIteration(loopStructure, from, to,
+                                               reachCache)) {
       continue;
     }
     if (!analysis
@@ -165,13 +150,14 @@ bool removeLoopCarriedDependencesProvedDisjoint(
     }
 
     edge->setLoopCarried(false);
-    edgesToRemove.push_back(edge);
+    edgesToRemove.insert(edge);
   }
 
-  for (auto *edge : edgesToRemove) {
-    graph.removeEdge(edge);
+  if (edgesToRemove.empty()) {
+    return false;
   }
-  return !edgesToRemove.empty();
+  graph.removeEdges(edgesToRemove);
+  return true;
 }
 
 bool isThreadSafeLibraryCall(llvm::CallBase *call) {
@@ -190,9 +176,9 @@ bool isThreadSafeLibraryCall(llvm::CallBase *call) {
     return true;
   }
 
-  static const std::set<std::string> threadSafeFallback{"malloc", "calloc",
-                                                        "realloc", "free"};
-  return threadSafeFallback.count(callee->getName().str()) != 0;
+  llvm::StringRef name = callee->getName();
+  return name == "malloc" || name == "calloc" || name == "realloc" ||
+         name == "free";
 }
 
 bool isPseudoRandomValueGenerator(llvm::CallBase *call) {
@@ -204,8 +190,9 @@ bool isPseudoRandomValueGenerator(llvm::CallBase *call) {
 }
 
 bool removePRVGMemoryDependences(LoopDependenceGraph &graph) {
-  std::vector<LoopDependenceEdge *> edgesToRemove;
-  for (auto *edge : graph.getEdges()) {
+  llvm::DenseSet<LoopDependenceEdge *> edgesToRemove;
+  for (const auto &ownedEdge : graph.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
     if (edge == nullptr || edge->getKind() != LoopDependenceEdgeKind::Memory) {
       continue;
     }
@@ -219,18 +206,20 @@ bool removePRVGMemoryDependences(LoopDependenceGraph &graph) {
       continue;
     }
     edge->setLoopCarried(false);
-    edgesToRemove.push_back(edge);
+    edgesToRemove.insert(edge);
   }
 
-  for (auto *edge : edgesToRemove) {
-    graph.removeEdge(edge);
+  if (edgesToRemove.empty()) {
+    return false;
   }
-  return !edgesToRemove.empty();
+  graph.removeEdges(edgesToRemove);
+  return true;
 }
 
 bool removeThreadSafeLibraryDependences(LoopDependenceGraph &graph) {
-  std::vector<LoopDependenceEdge *> edgesToRemove;
-  for (auto *edge : graph.getEdges()) {
+  llvm::DenseSet<LoopDependenceEdge *> edgesToRemove;
+  for (const auto &ownedEdge : graph.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
     if (!edge->isLoopCarried() ||
         edge->getKind() != LoopDependenceEdgeKind::Memory) {
       continue;
@@ -250,19 +239,21 @@ bool removeThreadSafeLibraryDependences(LoopDependenceGraph &graph) {
     }
 
     edge->setLoopCarried(false);
-    edgesToRemove.push_back(edge);
+    edgesToRemove.insert(edge);
   }
 
-  for (auto *edge : edgesToRemove) {
-    graph.removeEdge(edge);
+  if (edgesToRemove.empty()) {
+    return false;
   }
-  return !edgesToRemove.empty();
+  graph.removeEdges(edgesToRemove);
+  return true;
 }
 
 bool removeMemoryCloningNegatedDependences(LoopDependenceGraph &graph,
                                            MemoryCloningAnalysis &analysis) {
-  std::vector<LoopDependenceEdge *> edgesToRemove;
-  for (auto *edge : graph.getEdges()) {
+  llvm::DenseSet<LoopDependenceEdge *> edgesToRemove;
+  for (const auto &ownedEdge : graph.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
     if (!edge->isLoopCarried() ||
         edge->getKind() != LoopDependenceEdgeKind::Memory) {
       continue;
@@ -277,8 +268,11 @@ bool removeMemoryCloningNegatedDependences(LoopDependenceGraph &graph,
     }
 
     auto locationsProducer = analysis.getClonableMemoryObjectsFor(producer);
+    if (locationsProducer.empty()) {
+      continue;
+    }
     auto locationsConsumer = analysis.getClonableMemoryObjectsFor(consumer);
-    if (locationsProducer.empty() || locationsConsumer.empty()) {
+    if (locationsConsumer.empty()) {
       continue;
     }
 
@@ -316,13 +310,14 @@ bool removeMemoryCloningNegatedDependences(LoopDependenceGraph &graph,
     }
 
     edge->setLoopCarried(false);
-    edgesToRemove.push_back(edge);
+    edgesToRemove.insert(edge);
   }
 
-  for (auto *edge : edgesToRemove) {
-    graph.removeEdge(edge);
+  if (edgesToRemove.empty()) {
+    return false;
   }
-  return !edgesToRemove.empty();
+  graph.removeEdges(edgesToRemove);
+  return true;
 }
 
 } // namespace
@@ -361,46 +356,68 @@ void LoopDependenceBuilder::captureSnapshot(GraphBundle &bundle,
   bundle.debugSnapshots.emplace_back(phase, graph.renderStable());
 }
 
-LoopDependenceBuilder::GraphBundle
-LoopDependenceBuilder::buildBaseLoopDependenceGraph(LoopTree *loopNode,
-                                                   pdg::ProgramGraph &pdg) {
-  GraphBundle bundle;
-  bundle.graph = std::unique_ptr<LoopDependenceGraph>(new LoopDependenceGraph());
-  auto &graph = *bundle.graph;
+void LoopDependenceBuilder::populateBaseLoopDependenceGraph(
+    LoopDependenceGraph &graph, LoopTree *loopNode, pdg::ProgramGraph &pdg) {
   graph.initialize(loopNode, pdg);
 
   auto *loopStructure = graph.getLoopStructure();
   assert(loopStructure != nullptr);
 
-  auto loopInternalValues = collectLoopInternalValues(loopStructure);
-  std::vector<llvm::Instruction *> loopInstructions;
-  std::unordered_set<llvm::Value *> loopInternalValueSet;
-  loopInstructions.reserve(loopInternalValues.size());
-  for (auto *value : loopInternalValues) {
-    loopInternalValueSet.insert(value);
-    if (auto *instruction = llvm::dyn_cast<llvm::Instruction>(value)) {
-      loopInstructions.push_back(instruction);
+  struct SortableInstruction {
+    llvm::StringRef bbName;
+    std::string valueDesc;
+    llvm::Instruction *inst;
+  };
+
+  const llvm::Function *func = loopStructure->getFunction();
+  const llvm::Module *mod = func ? func->getParent() : nullptr;
+  std::unique_ptr<llvm::ModuleSlotTracker> tracker;
+  if (mod != nullptr && func != nullptr) {
+    tracker = std::make_unique<llvm::ModuleSlotTracker>(mod, false);
+    tracker->incorporateFunction(*func);
+  }
+
+  std::vector<SortableInstruction> sortableInstructions;
+  llvm::DenseSet<llvm::Value *> loopInternalValueSet;
+  for (auto *block : loopStructure->getBasicBlocks()) {
+    llvm::StringRef bbName = block->getName();
+    for (auto &instruction : *block) {
+      if (LoopDependenceGraph::shouldIgnoreInstruction(&instruction)) {
+        continue;
+      }
+      loopInternalValueSet.insert(&instruction);
+      std::string desc;
+      if (instruction.hasName()) {
+        desc = instruction.getName().str();
+      } else {
+        llvm::raw_string_ostream stream(desc);
+        if (tracker != nullptr) {
+          instruction.printAsOperand(stream, false, *tracker);
+        } else {
+          instruction.printAsOperand(stream, false);
+        }
+      }
+      sortableInstructions.push_back(
+          SortableInstruction{bbName, std::move(desc), &instruction});
     }
   }
 
-  std::sort(loopInstructions.begin(), loopInstructions.end(),
-            [](llvm::Instruction *lhs, llvm::Instruction *rhs) {
-              if (lhs->getParent()->getName() != rhs->getParent()->getName()) {
-                return lhs->getParent()->getName() <
-                       rhs->getParent()->getName();
+  std::sort(sortableInstructions.begin(), sortableInstructions.end(),
+            [](const SortableInstruction &lhs, const SortableInstruction &rhs) {
+              if (lhs.bbName != rhs.bbName) {
+                return lhs.bbName < rhs.bbName;
               }
-              return LoopDependenceGraph::describeValue(lhs) <
-                     LoopDependenceGraph::describeValue(rhs);
+              return lhs.valueDesc < rhs.valueDesc;
             });
 
-  for (auto *instruction : loopInstructions) {
-    auto *pdgNode = pdg.getNode(*instruction);
-    graph.fetchOrCreateNode(instruction, pdgNode, true);
+  for (const auto &entry : sortableInstructions) {
+    auto *pdgNode = pdg.getNode(*entry.inst);
+    graph.fetchOrCreateNode(entry.inst, pdgNode, true);
   }
 
-  std::unordered_set<pdg::Edge *> seenEdges;
-  for (auto *instruction : loopInstructions) {
-    auto *pdgNode = pdg.getNode(*instruction);
+  llvm::DenseSet<pdg::Edge *> seenEdges;
+  for (const auto &entry : sortableInstructions) {
+    auto *pdgNode = pdg.getNode(*entry.inst);
     if (pdgNode == nullptr) {
       continue;
     }
@@ -414,35 +431,103 @@ LoopDependenceBuilder::buildBaseLoopDependenceGraph(LoopTree *loopNode,
                                  loopInternalValueSet, seenEdges);
     }
   }
+}
 
-  captureSnapshot(bundle, "base", graph);
-  bundle.sccdag = std::make_unique<LoopSCCDAG>(graph);
+LoopDependenceBuilder::GraphBundle
+LoopDependenceBuilder::buildBaseLoopDependenceGraph(LoopTree *loopNode,
+                                                   pdg::ProgramGraph &pdg) {
+  GraphBundle bundle;
+  bundle.graph = std::unique_ptr<LoopDependenceGraph>(new LoopDependenceGraph());
+  populateBaseLoopDependenceGraph(*bundle.graph, loopNode, pdg);
+
+  captureSnapshot(bundle, "base", *bundle.graph);
+  bundle.sccdag = std::make_unique<LoopSCCDAG>(*bundle.graph);
   return bundle;
 }
 
 std::unique_ptr<LoopDependenceGraph>
 LoopDependenceBuilder::createInternalSubgraph(const LoopDependenceGraph &graph) {
-  std::vector<llvm::Value *> loopInternals;
-  loopInternals.reserve(graph.internalNodePairs().size());
-  for (const auto &pair : graph.internalNodePairs()) {
-    loopInternals.push_back(pair.first);
+  return createInternalSubgraph(graph, /*includeControl=*/true,
+                                /*includeVariable=*/true,
+                                /*includeMemory=*/true);
+}
+
+std::unique_ptr<LoopDependenceGraph>
+LoopDependenceBuilder::createInternalSubgraph(const LoopDependenceGraph &graph,
+                                              bool includeControl,
+                                              bool includeVariable,
+                                              bool includeMemory) {
+  const auto &internalNodes = graph.getInternalNodesRef();
+  if (internalNodes.empty()) {
+    return nullptr;
   }
-  return graph.createSubgraphFromValues(loopInternals,
-                                        /*linkToExternal=*/false);
+
+  auto subgraph =
+      std::unique_ptr<LoopDependenceGraph>(new LoopDependenceGraph());
+  subgraph->loop = graph.loop;
+  subgraph->pdg = graph.pdg;
+
+  const size_t totalNodes = graph.getOwnedNodesRef().size();
+  std::vector<LoopDependenceNode *> clonedByID(totalNodes, nullptr);
+  subgraph->ownedNodes.reserve(internalNodes.size());
+  subgraph->internalNodes.reserve(internalNodes.size());
+  subgraph->nodesByValue.reserve(internalNodes.size());
+  subgraph->nodesByPDGNode.reserve(internalNodes.size());
+
+  for (auto *node : internalNodes) {
+    auto *value = node->getValue();
+    if (value == nullptr || LoopDependenceGraph::shouldIgnoreValue(value)) {
+      continue;
+    }
+    auto *cloned = subgraph->fetchOrCreateNode(value, node->getPDGNode(), true);
+    if (node->getID() < totalNodes) {
+      clonedByID[node->getID()] = cloned;
+    }
+  }
+
+  for (const auto &ownedEdge : graph.getOwnedEdgesRef()) {
+    auto *edge = ownedEdge.get();
+    bool keep = false;
+    switch (edge->getKind()) {
+    case LoopDependenceEdgeKind::Control:
+      keep = includeControl;
+      break;
+    case LoopDependenceEdgeKind::Variable:
+      keep = includeVariable;
+      break;
+    case LoopDependenceEdgeKind::Memory:
+      keep = includeMemory;
+      break;
+    }
+    if (!keep) {
+      continue;
+    }
+
+    auto *srcOrig = edge->getSrc();
+    auto *dstOrig = edge->getDst();
+    if (srcOrig == nullptr || dstOrig == nullptr || !srcOrig->isInternal() ||
+        !dstOrig->isInternal()) {
+      continue;
+    }
+    auto *srcCloned = clonedByID[srcOrig->getID()];
+    auto *dstCloned = clonedByID[dstOrig->getID()];
+    if (srcCloned == nullptr || dstCloned == nullptr) {
+      continue;
+    }
+    subgraph->addEdge(srcCloned, dstCloned, edge->getKind(),
+                      edge->getMemoryKind(), edge->getOrigin(),
+                      edge->getOriginalEdgeType(), edge->isLoopCarried());
+  }
+
+  return subgraph;
 }
 
 std::unique_ptr<LoopSCCDAG>
 LoopDependenceBuilder::computeSCCDAGWithOnlyVariableAndControlDependences(
     const LoopDependenceGraph &graph) {
-  auto internalGraph = LoopDependenceBuilder::createInternalSubgraph(graph);
-  if (internalGraph == nullptr) {
-    return nullptr;
-  }
-
-  auto variableControlGraph =
-      internalGraph->createSubgraph(/*includeControl=*/true,
-                                    /*includeVariable=*/true,
-                                    /*includeMemory=*/false);
+  auto variableControlGraph = createInternalSubgraph(
+      graph, /*includeControl=*/true, /*includeVariable=*/true,
+      /*includeMemory=*/false);
   if (variableControlGraph == nullptr) {
     return nullptr;
   }
@@ -462,33 +547,39 @@ LoopDependenceBuilder::refineLoopDependenceGraph(
   auto *loopNode = resolvedGraph.getLoopHierarchyStructures();
   assert(loopNode != nullptr);
 
+  // Compute loop-carried flags once upfront; pure edge removals do not alter
+  // whether remaining edges are loop-carried.
   LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
                                                       resolvedGraph);
 
-  if (options.assumePseudoRandomValueGeneratorsNonDeterministic &&
-      removePRVGMemoryDependences(resolvedGraph)) {
-    LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
-                                                        resolvedGraph);
+  if (options.assumePseudoRandomValueGeneratorsNonDeterministic) {
+    removePRVGMemoryDependences(resolvedGraph);
   }
 
+  bool graphModifiedAfterAffine = false;
+  std::unique_ptr<InvariantManager> candidateInvariants;
+  std::unique_ptr<LoopEnvironment> candidateEnvironment;
+  std::unique_ptr<InductionVariableManager> candidateIVs;
+
   if (options.enableAffineIterationSpaceRefinement) {
-    InvariantManager temporaryInvariants(loopNode->getLoop(), &resolvedGraph);
-    auto temporaryInternalGraph = createInternalSubgraph(resolvedGraph);
-    auto ivGraph = temporaryInternalGraph->createSubgraph(
-        /*includeControl=*/true, /*includeVariable=*/true,
-        /*includeMemory=*/false);
+    candidateInvariants = std::make_unique<InvariantManager>(
+        loopNode->getLoop(), &resolvedGraph);
+    auto ivGraph = createInternalSubgraph(resolvedGraph,
+                                          /*includeControl=*/true,
+                                          /*includeVariable=*/true,
+                                          /*includeMemory=*/false);
     auto ivSCCDAG = std::make_unique<LoopSCCDAG>(*ivGraph);
-    LoopEnvironment temporaryEnvironment(
+    candidateEnvironment = std::make_unique<LoopEnvironment>(
         &resolvedGraph, loopNode->getLoop()->getLoopExitBasicBlocks());
-    InductionVariableManager temporaryIVs(
-        loopNode, temporaryInvariants, SE, LI, *ivSCCDAG, temporaryEnvironment);
-    LoopIterationSpaceAnalysis temporaryIterationSpace(loopNode, temporaryIVs,
+    candidateIVs = std::make_unique<InductionVariableManager>(
+        loopNode, *candidateInvariants, SE, LI, *ivSCCDAG,
+        *candidateEnvironment);
+    LoopIterationSpaceAnalysis temporaryIterationSpace(loopNode, *candidateIVs,
                                                        SE);
 
     if (removeLoopCarriedDependencesProvedDisjoint(
             resolvedGraph, loopNode->getLoop(), temporaryIterationSpace)) {
-      LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
-                                                          resolvedGraph);
+      graphModifiedAfterAffine = true;
     }
 
     if (options.loopAwareRefinementPasses.empty()) {
@@ -498,30 +589,23 @@ LoopDependenceBuilder::refineLoopDependenceGraph(
   }
   captureSnapshot(bundle, "after_affine", resolvedGraph);
 
-  bool dirtyLoopCarried = false;
+  bool customPassRan = false;
   if (options.enableLoopAwareDependenceAnalyses) {
     if (options.hasLoopAwareDependenceBackend &&
         removeReadOnlyImportedMemoryDependences(resolvedGraph)) {
-      dirtyLoopCarried = true;
+      graphModifiedAfterAffine = true;
     }
 
     for (auto *pass : options.loopAwareRefinementPasses) {
       if (pass == nullptr) {
         continue;
       }
-      if (dirtyLoopCarried) {
-        LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
-                                                            resolvedGraph);
-        dirtyLoopCarried = false;
-      }
       pass->refine(resolvedGraph, loopNode, SE, LI, DS);
-      dirtyLoopCarried = true;
+      LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
+                                                          resolvedGraph);
+      customPassRan = true;
+      graphModifiedAfterAffine = true;
     }
-  }
-  if (dirtyLoopCarried) {
-    LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
-                                                        resolvedGraph);
-    dirtyLoopCarried = false;
   }
   captureSnapshot(bundle, "after_loop_aware", resolvedGraph);
 
@@ -530,26 +614,39 @@ LoopDependenceBuilder::refineLoopDependenceGraph(
         loopNode->getLoop(), DS, &resolvedGraph);
     if (removeMemoryCloningNegatedDependences(resolvedGraph,
                                               *bundle.memoryCloningAnalysis)) {
-      dirtyLoopCarried = true;
+      graphModifiedAfterAffine = true;
     }
   }
   captureSnapshot(bundle, "after_memory_cloning", resolvedGraph);
 
   if (options.enableThreadSafeLibraryRefinement) {
-    if (dirtyLoopCarried) {
-      LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
-                                                          resolvedGraph);
-      dirtyLoopCarried = false;
-    }
     if (removeThreadSafeLibraryDependences(resolvedGraph)) {
-      dirtyLoopCarried = true;
+      graphModifiedAfterAffine = true;
     }
-  }
-  if (dirtyLoopCarried) {
-    LoopCarriedDependencies::setLoopCarriedDependencies(loopNode, DS,
-                                                        resolvedGraph);
   }
   captureSnapshot(bundle, "after_thread_safe_library", resolvedGraph);
+
+  // Reuse scalar analyses built during affine refinement when the dependence
+  // graph and environment exclusion set were not invalidated afterwards.
+  if (candidateInvariants != nullptr && !graphModifiedAfterAffine &&
+      !customPassRan && !options.enableExtendedIVRecognition) {
+    bool hasExcludedAllocas = false;
+    if (bundle.memoryCloningAnalysis != nullptr) {
+      for (auto *memoryObject :
+           bundle.memoryCloningAnalysis->getClonableMemoryObjects()) {
+        if (memoryObject != nullptr &&
+            !memoryObject->doPrivateCopiesNeedToBeInitialized()) {
+          hasExcludedAllocas = true;
+          break;
+        }
+      }
+    }
+    if (!hasExcludedAllocas) {
+      bundle.invariantManager = std::move(candidateInvariants);
+      bundle.environment = std::move(candidateEnvironment);
+      bundle.inductionVariables = std::move(candidateIVs);
+    }
+  }
 
   bundle.sccdag = std::make_unique<LoopSCCDAG>(resolvedGraph);
   captureSnapshot(bundle, "final", resolvedGraph);

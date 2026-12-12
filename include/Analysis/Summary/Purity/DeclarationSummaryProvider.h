@@ -3,11 +3,11 @@
 
 #include "Analysis/Summary/Purity/PuritySummary.h"
 
+#include "llvm/ADT/StringMap.h"
 #include "llvm/ADT/StringRef.h"
 
 #include <memory>
 #include <optional>
-#include <unordered_map>
 #include <vector>
 
 namespace llvm {
@@ -46,7 +46,7 @@ public:
   void setSummary(llvm::StringRef functionName, FunctionEffectSummary summary);
 
 private:
-  std::unordered_map<std::string, FunctionEffectSummary> summaries_;
+  llvm::StringMap<FunctionEffectSummary> summaries_;
 };
 
 std::vector<std::shared_ptr<const DeclarationSummaryProvider>>

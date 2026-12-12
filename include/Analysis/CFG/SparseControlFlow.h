@@ -9,7 +9,7 @@
 #include "Analysis/CallGraph/CallGraph.h"
 
 #include <functional>
-#include <unordered_map>
+#include <memory>
 
 namespace lotus {
 
@@ -81,21 +81,12 @@ public:
   }
 
 private:
-  struct FVHasher {
-    std::size_t
-    operator()(const std::pair<const llvm::Function *, const llvm::Value *> &FV)
-        const noexcept {
-      return std::hash<const llvm::Function *>()(FV.first) ^
-             (std::hash<const llvm::Value *>()(FV.second) << 1);
-    }
-  };
-
   const CallGraph *CG = nullptr;
   AliasCheckFn MayAlias;
-  mutable std::unordered_map<
-      std::pair<const llvm::Function *, const llvm::Value *>,
-      SparseLLVMBasedCFG, FVHasher>
+  mutable llvm::DenseMap<std::pair<const llvm::Function *, const llvm::Value *>,
+                         std::unique_ptr<SparseLLVMBasedCFG>>
       Cache;
+  mutable llvm::DenseMap<const llvm::Value *, bool> NonAddrTakenCache;
 };
 
 } // namespace lotus

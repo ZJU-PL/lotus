@@ -6,9 +6,12 @@
 #include <map>
 #include <memory>
 #include <string>
-#include <unordered_map>
-#include <unordered_set>
 #include <vector>
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringMap.h>
 
 namespace llvm {
     class Instruction;
@@ -19,6 +22,8 @@ namespace llvm {
     class MDNode;
     class PHINode;
     class Type;
+    class StructType;
+    class DIType;
 } // namespace llvm
 
 class DebugInfoAnalysis {
@@ -81,19 +86,34 @@ private:
     static std::string findSourceFile(const std::string& filename);
 
     // Cache for variable names, function names, type names, and rendered IR strings
-    std::unordered_map<const llvm::Value*, std::string> varNameCache;
-    std::unordered_map<const llvm::Value*, std::string> fallbackDbgVarNameCache;
-    std::unordered_set<const llvm::Function*> scannedDbgVarFunctions;
-    std::unordered_map<const llvm::Function*, std::string> funcNameCache;
-    std::unordered_map<const llvm::Type*, std::string> typeNameCache;
-    std::unordered_map<const llvm::Value*, std::string> irStringCache;
-    std::map<std::pair<llvm::Type *, int64_t>, std::string> fieldNameCache;
-    std::map<std::string, std::vector<std::string>> compositeFieldNames;
-    std::unordered_map<const llvm::Module *,
-                       std::unique_ptr<llvm::ModuleSlotTracker>>
+    llvm::DenseMap<const llvm::Value*, std::string> varNameCache;
+    llvm::DenseMap<const llvm::Value*, std::string> fallbackDbgVarNameCache;
+    llvm::DenseMap<const llvm::Value*, llvm::MDNode*> varInfoMDNodeCache;
+    llvm::DenseSet<const llvm::Function*> scannedDbgVarFunctions;
+    llvm::DenseSet<const llvm::DIType*> visitedDITypes;
+    llvm::DenseMap<const llvm::Function*, std::string> funcNameCache;
+    llvm::DenseMap<const llvm::Function*, std::string> declaredFuncNameCache;
+    llvm::DenseMap<const llvm::Type*, std::string> typeNameCache;
+    llvm::DenseMap<const llvm::Value*, std::string> irStringCache;
+    llvm::DenseMap<std::pair<llvm::Type *, int64_t>, std::string> fieldNameCache;
+    llvm::StringMap<std::vector<std::string>> compositeFieldNames;
+
+    struct CachedStructLayout {
+        llvm::SmallVector<uint64_t, 8> prefixOffsets;
+        uint64_t totalSize = 0;
+    };
+    llvm::DenseMap<const llvm::StructType *, CachedStructLayout> structLayoutCache;
+    llvm::DenseMap<const llvm::Type *, uint64_t> typeSizeCache;
+    uint64_t cachedLayoutPointerWidth = 64;
+
+    llvm::DenseMap<const llvm::Module *,
+                   std::unique_ptr<llvm::ModuleSlotTracker>>
         moduleSlotTrackers;
     uint64_t pointerWidth = 64;
+    void scanDbgVarFunction(const llvm::Function *F);
     void collectTypeMetadata(const llvm::Function *F);
+    uint64_t getPackedTypeSizeInBits(const llvm::Type *T);
+    const CachedStructLayout &getCachedStructLayout(const llvm::StructType *ST);
 
     // Internal recursive implementation of getVariableName with a depth guard
     std::string getVariableName(const llvm::Value *V, unsigned recursionDepth);

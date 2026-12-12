@@ -38,22 +38,18 @@ void HeapPointerAnalysis::analyze(Module &module, DyckAliasAnalysis &alias,
   while (!pending.empty()) {
     auto *node = pending.back();
     pending.pop_back();
-    auto visit = [&](std::set<void *> &labels, bool incoming) {
-      for (auto *label : labels) {
-        if (!static_cast<DyckGraphEdgeLabel *>(label)->isLabelTy(
-                DyckGraphEdgeLabel::LT_Offset))
+    auto visit = [&](const auto &edgeMap) {
+      for (const auto &entry : edgeMap) {
+        if (!static_cast<DyckGraphEdgeLabel *>(entry.first)
+                 ->isLabelTy(DyckGraphEdgeLabel::LT_Offset))
           continue;
-        auto *neighbors =
-            incoming ? node->getInVertices(label) : node->getOutVertices(label);
-        if (!neighbors)
-          continue;
-        for (auto *neighbor : *neighbors)
+        for (auto *neighbor : entry.second)
           if (MayHeap.insert(neighbor).second)
             pending.push_back(neighbor);
       }
     };
-    visit(node->getInLabels(), true);
-    visit(node->getOutLabels(), false);
+    visit(node->getInVertices());
+    visit(node->getOutVertices());
   }
 }
 

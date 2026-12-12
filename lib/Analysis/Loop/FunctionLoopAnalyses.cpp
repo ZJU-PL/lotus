@@ -21,10 +21,17 @@ FunctionLoopAnalyses::FunctionLoopAnalyses(llvm::Function &F,
                                            llvm::DominatorTree &DT,
                                            llvm::PostDominatorTree &PDT)
     : function{&F}, dominatorTree{&DT}, postDominatorTree{&PDT} {
-  std::vector<LoopStructure *> loopPtrs;
-  loopPtrs.reserve(LI.getLoopsInPreorder().size());
+  auto preorderLoops = LI.getLoopsInPreorder();
+  if (preorderLoops.empty()) {
+    return;
+  }
 
-  for (auto *loop : LI.getLoopsInPreorder()) {
+  std::vector<LoopStructure *> loopPtrs;
+  loopPtrs.reserve(preorderLoops.size());
+  this->ownedLoopStructures.reserve(preorderLoops.size());
+  this->loopByHeader.reserve(preorderLoops.size());
+
+  for (auto *loop : preorderLoops) {
     auto owned = std::make_unique<LoopStructure>(loop);
     auto *raw = owned.get();
     this->loopByHeader[raw->getHeader()] = raw;
@@ -32,15 +39,13 @@ FunctionLoopAnalyses::FunctionLoopAnalyses(llvm::Function &F,
     loopPtrs.push_back(raw);
   }
 
-  if (loopPtrs.empty()) {
-    return;
-  }
-
-  noelle::DominatorSummary summary(DT, PDT);
+  this->cachedDomSummary = std::make_unique<noelle::DominatorSummary>(DT, PDT);
   std::unordered_map<llvm::Function *, noelle::DominatorSummary *> doms;
-  doms[&F] = &summary;
+  doms[&F] = this->cachedDomSummary.get();
   this->forest = std::make_unique<LoopForest>(loopPtrs, doms);
 
+  this->loopContents.reserve(loopPtrs.size());
+  this->contentByHeader.reserve(loopPtrs.size());
   for (auto *loopStructure : loopPtrs) {
     auto *loopNode = this->forest->getNode(loopStructure);
     if (loopNode == nullptr) {
@@ -54,6 +59,10 @@ FunctionLoopAnalyses::FunctionLoopAnalyses(llvm::Function &F,
 }
 
 FunctionLoopAnalyses::~FunctionLoopAnalyses() = default;
+FunctionLoopAnalyses::FunctionLoopAnalyses(FunctionLoopAnalyses &&) noexcept =
+    default;
+FunctionLoopAnalyses &
+FunctionLoopAnalyses::operator=(FunctionLoopAnalyses &&) noexcept = default;
 
 llvm::Function *FunctionLoopAnalyses::getFunction(void) const {
   return this->function;
@@ -99,8 +108,11 @@ void FunctionLoopAnalyses::materializeScalarAnalyses(
     const LoopDependenceBuilderOptions &options) {
   assert(this->dominatorTree != nullptr);
   assert(this->postDominatorTree != nullptr);
-  noelle::DominatorSummary summary(*this->dominatorTree,
-                                   *this->postDominatorTree);
+  if (this->cachedDomSummary == nullptr) {
+    this->cachedDomSummary = std::make_unique<noelle::DominatorSummary>(
+        *this->dominatorTree, *this->postDominatorTree);
+  }
+  const auto &summary = *this->cachedDomSummary;
   for (const auto &ownedContent : this->loopContents) {
     ownedContent->materializeScalarAnalyses(SE, LI, summary, options);
     auto *llvmLoop = LI.getLoopFor(ownedContent->getLoopStructure()->getHeader());
@@ -120,6 +132,13 @@ void FunctionLoopAnalyses::materializeLoopEnvironments(void) {
 void FunctionLoopAnalyses::materializeLoopCarriedDependencies(
     llvm::DominatorTree &DT,
     llvm::PostDominatorTree &PDT) {
+  if (this->cachedDomSummary != nullptr && &DT == this->dominatorTree &&
+      &PDT == this->postDominatorTree) {
+    for (const auto &ownedContent : this->loopContents) {
+      ownedContent->materializeLoopCarriedDependencies(*this->cachedDomSummary);
+    }
+    return;
+  }
   noelle::DominatorSummary summary(DT, PDT);
   for (const auto &ownedContent : this->loopContents) {
     ownedContent->materializeLoopCarriedDependencies(summary);
@@ -136,6 +155,14 @@ void FunctionLoopAnalyses::materializeIterationSpaceAnalyses(
 void FunctionLoopAnalyses::materializeSCCAttrs(llvm::DominatorTree &DT,
                                                llvm::PostDominatorTree &PDT,
                                                bool enableFloatAsReal) {
+  if (this->cachedDomSummary != nullptr && &DT == this->dominatorTree &&
+      &PDT == this->postDominatorTree) {
+    for (const auto &ownedContent : this->loopContents) {
+      ownedContent->materializeSCCAttrs(enableFloatAsReal,
+                                        *this->cachedDomSummary);
+    }
+    return;
+  }
   noelle::DominatorSummary summary(DT, PDT);
   for (const auto &ownedContent : this->loopContents) {
     ownedContent->materializeSCCAttrs(enableFloatAsReal, summary);

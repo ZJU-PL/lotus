@@ -24,7 +24,7 @@ bool TopologicalOrder::runOnFunction(Function &F) {
   FindFunctionBackedges(F, m_backEdges);
   std::sort(m_backEdges.begin(), m_backEdges.end());
 
-  RevTopoSort(F, m_order);
+  RevTopoSort(F, m_backEdges, m_order);
   std::reverse(m_order.begin(), m_order.end());
 
   return false;

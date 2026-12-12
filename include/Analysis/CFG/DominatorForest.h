@@ -24,6 +24,8 @@
  * analysis. */
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
+
 #include "Analysis/CFG/DominatorNode.h"
 
 namespace noelle {
@@ -86,19 +88,11 @@ public:
   ~DominatorForest();
 
 private:
-  std::set<DominatorNode *> nodes;
-  std::unordered_map<BasicBlock *, DominatorNode *> bbNodeMap;
+  std::vector<DominatorNode *> nodes;
+  llvm::DenseMap<BasicBlock *, DominatorNode *> bbNodeMap;
   bool post;
 
-  DominatorForest(std::set<DTAliases::Node *> nodes);
-  DominatorForest(std::set<DominatorNode *> nodesSubset);
-  template <typename TreeType>
-  std::set<DTAliases::Node *> collectNodesOfTree(TreeType &T);
-  std::set<DominatorNode *> filterNodes(std::set<DominatorNode *> &nodes,
-                                        std::set<BasicBlock *> &bbSubset);
-  template <typename NodeType> void cloneNodes(std::set<NodeType *> &nodes);
-
-  void cloneLLVMNodes(std::set<DTAliases::Node *> &nodesToClone);
+  template <typename TreeType> void buildFromLLVMTree(TreeType &T);
   void recomputeLevels();
 
   void addDescendants(DominatorNode *n, std::set<BasicBlock *> &ds) const;

@@ -1,10 +1,14 @@
 #include "Analysis/CFG/CFGReachability.h"
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/CFG.h>
 
 using namespace llvm;
 
 CFGReachability::CFGReachability(Function &F) : ReachableRows(F.size()) {
+  const size_t NumBlocks = F.size();
+  ID2BB.reserve(NumBlocks);
+  BB2ID.reserve(NumBlocks);
   unsigned Idx = 0;
   for (auto &B : F) {
     ID2BB.push_back(&B);
@@ -16,38 +20,37 @@ CFGReachability::CFGReachability(Function &F) : ReachableRows(F.size()) {
 // Returns true if there is a path from From to To in the CFG.
 bool CFGReachability::reachable(BasicBlock *From, BasicBlock *To) {
   assert(From && To);
-  assert(containsBlock(From) &&
+  auto FromIt = BB2ID.find(From);
+  auto ToIt = BB2ID.find(To);
+  assert(FromIt != BB2ID.end() &&
          "CFGReachability: 'From' block not found — object may be stale");
-  assert(containsBlock(To) &&
+  assert(ToIt != BB2ID.end() &&
          "CFGReachability: 'To' block not found — object may be stale");
 
   if (From == To)
     return true;
 
-  const unsigned DstBlockID = BB2ID.at(To);
+  const unsigned SrcBlockID = FromIt->second;
+  const unsigned DstBlockID = ToIt->second;
 
-  std::unique_lock<std::mutex> lock(CacheMutex);
+  {
+    std::shared_lock<std::shared_mutex> lock(CacheMutex);
+    const auto &Row = ReachableRows[DstBlockID];
+    if (Row)
+      return (*Row)[SrcBlockID];
+  }
 
+  std::unique_lock<std::shared_mutex> lock(CacheMutex);
   auto &Row = ReachableRows[DstBlockID];
   if (!Row) {
     Row.emplace(static_cast<unsigned>(ID2BB.size()), false);
-    analyze(To); // analyze() must be called with the lock held
+    analyze(To, DstBlockID); // analyze() must be called with the lock held
   }
 
-  return (*Row)[BB2ID.at(From)];
+  return (*Row)[SrcBlockID];
 }
 
 // Returns true if there is a path from instruction From to instruction To.
-//
-// The old implementation only walked forward from From within the same
-// block, returning false when To appeared earlier.  That is wrong for loops:
-// if To precedes From in the block, From can still reach To via a back-edge
-// that loops back to the block's header.
-//
-// Corrected logic for the same-block case:
-//   1. Walk forward from From.  If we hit To before the end → reachable.
-//   2. If we reach the end without finding To (To is before From) → reachable
-//      iff the block can reach itself (i.e., it lies on a cycle).
 bool CFGReachability::reachable(Instruction *From, Instruction *To) {
   assert(From && To);
   BasicBlock *FromB = From->getParent();
@@ -66,7 +69,7 @@ bool CFGReachability::reachable(Instruction *From, Instruction *To) {
     if (From->comesBefore(To))
       return true;
 
-    // To is before From in the block.  Reachable only if the block is on a
+    // To is before From in the block. Reachable only if the block is on a
     // non-empty cycle. Block reachability itself is reflexive, so it cannot be
     // used to answer this question directly.
     return isOnCycle(FromB);
@@ -77,41 +80,50 @@ bool CFGReachability::reachable(Instruction *From, Instruction *To) {
 }
 
 bool CFGReachability::isOnCycle(BasicBlock *BB) {
-  assert(containsBlock(BB));
-  for (BasicBlock *Succ : successors(BB)) {
-    if (Succ == BB || reachable(Succ, BB))
-      return true;
+  auto It = BB2ID.find(BB);
+  assert(It != BB2ID.end());
+  const unsigned BBID = It->second;
+
+  {
+    std::shared_lock<std::shared_mutex> lock(CacheMutex);
+    const auto &Row = ReachableRows[BBID];
+    if (Row)
+      return (*Row)[BBID];
   }
-  return false;
+
+  std::unique_lock<std::shared_mutex> lock(CacheMutex);
+  auto &Row = ReachableRows[BBID];
+  if (!Row) {
+    Row.emplace(static_cast<unsigned>(ID2BB.size()), false);
+    analyze(BB, BBID);
+  }
+  return (*Row)[BBID];
 }
 
-void CFGReachability::analyze(BasicBlock *ToBB) {
-  const unsigned ToBBID = BB2ID[ToBB];
-  BitVector VisitedVec(static_cast<unsigned>(ID2BB.size()));
+void CFGReachability::analyze(BasicBlock *ToBB, unsigned ToBBID) {
+  BitVector VisitedVec(static_cast<unsigned>(ID2BB.size()), false);
   assert(ReachableRows[ToBBID]);
   ReachableVec &ToReachability = *ReachableRows[ToBBID];
 
-  std::vector<BasicBlock *> Worklist;
+  SmallVector<BasicBlock *, 32> Worklist;
   Worklist.push_back(ToBB);
+  VisitedVec[ToBBID] = true;
 
   while (!Worklist.empty()) {
-    BasicBlock *BB = Worklist.back();
-    Worklist.pop_back();
-
-    unsigned BBID = BB2ID[BB];
-    if (VisitedVec[BBID])
-      continue;
-    VisitedVec[BBID] = true;
-
-    // Mark BB as able to reach ToBB — but only if BB is not ToBB itself.
-    // (Self-reachability for ToBB is handled by the From==To early-return in
-    // reachable(), so we deliberately leave ToReachability[ToBBID] = false
-    // here to avoid a spurious true when From != To but both map to ToBBID,
-    // which cannot happen, but keeping the invariant explicit is cleaner.)
-    if (BB != ToBB)
-      ToReachability[BBID] = true;
-
-    for (BasicBlock *Pred : predecessors(BB))
-      Worklist.push_back(Pred);
+    BasicBlock *BB = Worklist.pop_back_val();
+    for (BasicBlock *Pred : predecessors(BB)) {
+      const unsigned PredID = BB2ID.lookup(Pred);
+      if (PredID == ToBBID) {
+        // Non-empty cycle from ToBB back to ToBB; used by isOnCycle().
+        // reachable(BB, BB) returns true before reading ReachableRows.
+        ToReachability[ToBBID] = true;
+        continue;
+      }
+      if (!VisitedVec[PredID]) {
+        VisitedVec[PredID] = true;
+        ToReachability[PredID] = true;
+        Worklist.push_back(Pred);
+      }
+    }
   }
 }

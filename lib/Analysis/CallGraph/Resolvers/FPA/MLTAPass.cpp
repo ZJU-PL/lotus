@@ -77,27 +77,31 @@ bool MLTAPass::doInitialization(Module *M) {
     // Map the declaration functions to actual ones
     // NOTE: to delete an item, must iterate by reference
     for (auto &SF : Ctx->sigFuncsMap) {
-      // 遍历所有的external link function
+      SmallVector<Function *, 4> Decls;
       for (auto *F : SF.second) {
-        if (!F)
-          continue;
-        // 保留外部链接的函数
-        if (F->isDeclaration()) {
-          SF.second.erase(F);
-          if (Function *AF = Ctx->GlobalFuncMap[F->getGUID()])
-            SF.second.insert(AF);
-        }
+        if (F && F->isDeclaration())
+          Decls.push_back(F);
+      }
+      for (auto *F : Decls) {
+        SF.second.erase(F);
+        auto It = Ctx->GlobalFuncMap.find(F->getGUID());
+        if (It != Ctx->GlobalFuncMap.end() && It->second)
+          SF.second.insert(It->second);
       }
     }
 
     for (auto &TF : typeIdxFuncsMap) {
       for (auto &IF : TF.second) {
+        SmallVector<Function *, 4> Decls;
         for (auto *F : IF.second) {
-          if (F->isDeclaration()) {
-            IF.second.erase(F);
-            if (Function *AF = Ctx->GlobalFuncMap[F->getGUID()])
-              IF.second.insert(AF);
-          }
+          if (F && F->isDeclaration())
+            Decls.push_back(F);
+        }
+        for (auto *F : Decls) {
+          IF.second.erase(F);
+          auto It = Ctx->GlobalFuncMap.find(F->getGUID());
+          if (It != Ctx->GlobalFuncMap.end() && It->second)
+            IF.second.insert(It->second);
         }
       }
     }
@@ -128,12 +132,6 @@ void MLTAPass::analyzeIndCall(CallInst *CI, FuncSet *FS) {
   list<typeidx_t> TyList;
   bool ContinueNextLayer = true;
   DBG << "analyzing call: " << getInstructionText(CI) << "\n";
-
-  auto *Scope = cast<DIScope>(CI->getDebugLoc().getScope());
-  string callsiteFile = Scope->getFilename().str();
-  int line = CI->getDebugLoc().getLine();
-  int col = CI->getDebugLoc().getCol();
-  string content = callsiteFile + ":" + itostr(line) + ":" + itostr(col) + "|";
 
   while (ContinueNextLayer) {
     // Check conditions
@@ -260,7 +258,6 @@ bool MLTAPass::typeConfineInInitializer(GlobalVariable *GV) {
       // oi->getOperandNo为O在聚合常量中的索引，U为父常量
       // 表示O是U的第oi->getOperandNo个子常量
       ContainersMap[O] = make_pair(U, oi->getOperandNo());
-      string subConstantText = getInstructionText(O);
 
       Function *FoundF = NULL; // 当前子常量下的Function Pointer变量
       // Case 1: function address is assigned to a
@@ -327,7 +324,7 @@ bool MLTAPass::typeConfineInInitializer(GlobalVariable *GV) {
         User *OU = dyn_cast<User>(O);
         // 如果指针指向全局变量，比如test4.c中 struct B b = { .a = &ba }; 这种
         if (GlobalVariable *GO = dyn_cast<GlobalVariable>(OU)) {
-          DBG << "subconstant: " << subConstantText
+          DBG << "subconstant: " << getInstructionText(O)
               << " point to global variable: " << GO->getName().str() << "\n";
           Type *Ty = POTy->getPointerElementType(); // 获取指针变量的类型
           // FIXME: take it as a confinement instead of a cap
@@ -354,14 +351,8 @@ bool MLTAPass::typeConfineInInitializer(GlobalVariable *GV) {
           auto Container = ContainersMap[CV];
 
           Type *CTy = Container.first->getType(); // 父聚合常量的类型
-          set<size_t> TyHS; // 所有满足当前层次对应的结构体type的hash
-          TyHS.insert(Ctx->util.typeHash(CTy));
-          string type_name = getInstructionText(CTy);
-          if (StructType *STy = dyn_cast<StructType>(CTy))
-            type_name = Ctx->util.getValidStructName(STy);
-
-          for (auto TyH : TyHS) // 遍历所有可以和当前层次类型对应上的类型hash
-            typeIdxFuncsMap[TyH][Container.second].insert(FoundF);
+          size_t TyH = Ctx->util.typeHash(CTy);
+          typeIdxFuncsMap[TyH][Container.second].insert(FoundF);
 
           Visited_.insert(CV);
           if (Visited_.find(Container.first) != Visited_.end())

@@ -2,8 +2,11 @@
 
 #include "Alias/Infrastructure/Spec/AliasSpecManager.h"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/STLExtras.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Analysis/LoopInfo.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -16,22 +19,38 @@ namespace {
 
 using namespace lotus::analysis::multiplicity;
 
-bool isHeapAllocationFunction(const llvm::Function *function,
-                              const lotus::alias::AliasSpecManager &specs) {
+bool isHeapAllocationFunction(
+    const llvm::Function *function,
+    const lotus::alias::AliasSpecManager &specs,
+    llvm::DenseMap<const llvm::Function *, bool> &cache) {
   if (function == nullptr) {
     return false;
+  }
+
+  auto it = cache.find(function);
+  if (it != cache.end()) {
+    return it->second;
   }
 
   using lotus::alias::FunctionCategory;
 
   const auto category = specs.getCategory(function);
-  return category == FunctionCategory::Allocator ||
-         category == FunctionCategory::Reallocator;
+  const bool isHeap = category == FunctionCategory::Allocator ||
+                      category == FunctionCategory::Reallocator;
+  cache[function] = isHeap;
+  return isHeap;
 }
 
 bool isLoopBearingFunction(llvm::Function &function) {
   if (function.empty()) {
     return false;
+  }
+
+  // Fast path for single-basic-block functions: a natural loop exists iff the
+  // sole block has a self-edge.
+  if (function.size() == 1) {
+    const llvm::BasicBlock &entry = function.front();
+    return llvm::is_contained(llvm::successors(&entry), &entry);
   }
 
   llvm::DominatorTree dominator_tree(function);
@@ -40,73 +59,17 @@ bool isLoopBearingFunction(llvm::Function &function) {
   return loop_info.begin() != loop_info.end();
 }
 
-llvm::DenseMap<const llvm::Function *, unsigned>
-countDirectCallSites(llvm::Module &module) {
-  llvm::DenseMap<const llvm::Function *, unsigned> call_site_counts;
-
-  for (llvm::Function &function : module) {
-    for (llvm::Instruction &instruction : llvm::instructions(function)) {
-      auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-      if (call == nullptr) {
-        continue;
+bool hasAtMostOneDirectCallSite(const llvm::Function &function) {
+  unsigned count = 0;
+  for (const llvm::Use &use : function.uses()) {
+    const auto *call = llvm::dyn_cast<llvm::CallBase>(use.getUser());
+    if (call != nullptr && call->isCallee(&use)) {
+      if (++count > 1) {
+        return false;
       }
-
-      llvm::Function *callee = call->getCalledFunction();
-      if (callee == nullptr) {
-        continue;
-      }
-
-      ++call_site_counts[callee];
     }
   }
-
-  return call_site_counts;
-}
-
-llvm::SmallPtrSet<const llvm::Function *, 16>
-findLoopBearingFunctions(llvm::Module &module) {
-  llvm::SmallPtrSet<const llvm::Function *, 16> functions_with_loops;
-
-  for (llvm::Function &function : module) {
-    if (isLoopBearingFunction(function)) {
-      functions_with_loops.insert(&function);
-    }
-  }
-
-  return functions_with_loops;
-}
-
-AllocationMultiplicity classifyAlloca(const llvm::AllocaInst &alloca,
-                                      const llvm::SmallPtrSetImpl<
-                                          const llvm::Function *> &
-                                          functions_with_loops) {
-  const llvm::Function *function = alloca.getFunction();
-  if (function == nullptr || functions_with_loops.count(function) == 0) {
-    return AllocationMultiplicity::Unique;
-  }
-  return AllocationMultiplicity::Summary;
-}
-
-AllocationMultiplicity classifyHeapAllocation(
-    const llvm::CallInst &call,
-    const llvm::SmallPtrSetImpl<const llvm::Function *> &functions_with_loops,
-    const llvm::DenseMap<const llvm::Function *, unsigned> &call_site_counts) {
-  const llvm::Function *function = call.getFunction();
-  if (function == nullptr) {
-    return AllocationMultiplicity::Summary;
-  }
-
-  if (functions_with_loops.count(function) != 0) {
-    return AllocationMultiplicity::Summary;
-  }
-
-  auto it = call_site_counts.find(function);
-  unsigned call_site_count = it == call_site_counts.end() ? 0 : it->second;
-  if (call_site_count <= 1) {
-    return AllocationMultiplicity::Unique;
-  }
-
-  return AllocationMultiplicity::Summary;
+  return true;
 }
 
 } // namespace
@@ -119,17 +82,43 @@ MultiplicityResult classifyModuleMultiplicity(llvm::Module &M) {
   MultiplicityResult result;
   lotus::alias::AliasSpecManager specs;
   specs.initialize(M);
-  auto call_site_counts = countDirectCallSites(M);
-  auto functions_with_loops = findLoopBearingFunctions(M);
+
+  llvm::DenseMap<const llvm::Function *, bool> heapAllocCache;
 
   for (llvm::GlobalVariable &global : M.globals()) {
     result.allocations[&global] = AllocationMultiplicity::Unique;
   }
 
   for (llvm::Function &function : M) {
+    if (function.isDeclaration()) {
+      continue;
+    }
+
+    bool computedLoops = false;
+    bool hasLoop = false;
+    auto functionHasLoops = [&]() -> bool {
+      if (!computedLoops) {
+        hasLoop = isLoopBearingFunction(function);
+        computedLoops = true;
+      }
+      return hasLoop;
+    };
+
+    bool computedCallSites = false;
+    bool atMostOneCallSite = false;
+    auto functionHasAtMostOneCallSite = [&]() -> bool {
+      if (!computedCallSites) {
+        atMostOneCallSite = hasAtMostOneDirectCallSite(function);
+        computedCallSites = true;
+      }
+      return atMostOneCallSite;
+    };
+
     for (llvm::Instruction &instruction : llvm::instructions(function)) {
       if (auto *alloca = llvm::dyn_cast<llvm::AllocaInst>(&instruction)) {
-        result.allocations[alloca] = classifyAlloca(*alloca, functions_with_loops);
+        result.allocations[alloca] = functionHasLoops()
+                                         ? AllocationMultiplicity::Summary
+                                         : AllocationMultiplicity::Unique;
         continue;
       }
 
@@ -139,7 +128,7 @@ MultiplicityResult classifyModuleMultiplicity(llvm::Module &M) {
       }
 
       llvm::Function *callee = call->getCalledFunction();
-      if (!isHeapAllocationFunction(callee, specs)) {
+      if (!isHeapAllocationFunction(callee, specs, heapAllocCache)) {
         continue;
       }
 
@@ -149,8 +138,11 @@ MultiplicityResult classifyModuleMultiplicity(llvm::Module &M) {
         continue;
       }
 
-      result.allocations[call_inst] =
-          classifyHeapAllocation(*call_inst, functions_with_loops, call_site_counts);
+      if (functionHasLoops() || !functionHasAtMostOneCallSite()) {
+        result.allocations[call_inst] = AllocationMultiplicity::Summary;
+      } else {
+        result.allocations[call_inst] = AllocationMultiplicity::Unique;
+      }
     }
   }
 

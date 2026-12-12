@@ -11,19 +11,14 @@ using namespace llvm;
 
 namespace {
 
-bool isShadowMemCall(const CallBase &call) {
-  const Function *callee = call.getCalledFunction();
-  return callee && callee->getName().startswith("shadow.mem");
-}
-
 bool moduleContainsShadowMem(const Module &module) {
   for (const Function &function : module) {
-    if (function.isDeclaration()) {
+    if (!function.getName().startswith("shadow.mem")) {
       continue;
     }
-    for (const Instruction &inst : instructions(function)) {
-      const auto *call = dyn_cast<CallBase>(&inst);
-      if (call && isShadowMemCall(*call)) {
+    for (const Use &use : function.uses()) {
+      const auto *call = dyn_cast<CallBase>(use.getUser());
+      if (call && call->isCallee(&use) && !call->getFunction()->isDeclaration()) {
         return true;
       }
     }

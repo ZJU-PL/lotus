@@ -9,6 +9,8 @@
 #include "Analysis/Loop/LoopEnvironment.h"
 #include "Analysis/Loop/Memory/LoopIterationSpaceAnalysis.h"
 #include "Analysis/Loop/Memory/MemoryCloningAnalysis.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 
 #include <cstdint>
 #include <functional>
@@ -68,8 +70,9 @@ public:
 private:
   std::map<LoopSCC *, std::set<LoopDependenceEdge *>>
       sccToLoopCarriedDependencies;
+  std::set<LoopDependenceEdge *> topLoopCarriedDependencies;
   bool enableFloatAsReal;
-  std::unordered_map<LoopSCC *, std::unique_ptr<GenericSCC>> sccToInfo;
+  llvm::DenseMap<LoopSCC *, std::unique_ptr<GenericSCC>> sccToInfo;
   LoopDependenceGraph *loopDG;
   LoopSCCDAG *sccdag;
   std::unique_ptr<MemoryCloningAnalysis> ownedMemoryCloningAnalysis;
@@ -84,8 +87,9 @@ private:
   std::set<InductionVariable *> checkIfSCCOnlyContainsInductionVariables(
       LoopSCC *scc,
       LoopTree *loopNode,
-      const std::set<InductionVariable *> &IVs,
-      const std::set<InductionVariable *> &loopGoverningIVs) const;
+      const llvm::SmallVectorImpl<InductionVariable *> &sccIVs,
+      const llvm::DenseMap<InductionVariable *, LoopGoverningInductionVariable *>
+          &loopGoverningByIV) const;
   std::set<llvm::Instruction *> checkIfRecomputable(LoopSCC *scc,
                                                     LoopTree *loopNode) const;
   std::set<ClonableMemoryObject *> checkIfClonableByUsingLocalMemory(

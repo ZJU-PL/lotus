@@ -1,10 +1,11 @@
 #pragma once
 
 #include "llvm/ADT/ArrayRef.h"
-#include "llvm/ADT/StringRef.h"
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/SetVector.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/Support/raw_ostream.h"
 
 #include <string>
@@ -65,7 +66,7 @@ private:
                  llvm::SmallVector<const llvm::Instruction *, 4>>
       CallersOf;
   llvm::DenseMap<const llvm::Instruction *,
-                 llvm::SmallVector<const llvm::Function *, 4>>
+                 llvm::SmallSetVector<const llvm::Function *, 4>>
       CalleesOf;
 };
 

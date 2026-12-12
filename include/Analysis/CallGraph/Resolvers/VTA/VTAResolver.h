@@ -33,7 +33,10 @@ public:
                               const llvm::CallBase *CallSite) override;
 
 private:
+  const FunctionSetTy &getBaseCallees(const llvm::CallBase *CallSite);
+
   std::unique_ptr<Resolver> BaseResolver;
+  llvm::DenseMap<const llvm::CallBase *, FunctionSetTy> BaseCallCache;
   vta::TypeAssignmentGraph TAG;
   vta::SCCHolder SCCs;
   vta::TypeAssignment TA;
