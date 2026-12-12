@@ -392,19 +392,26 @@ private:
   // Zero-weight cycles are safe: a chosen node only uses earlier finalizations.
   void computeAdditive() {
     const auto &ids = egraph_.activeClassIds();
+    const size_t nclasses = ids.size();
+    const bool is_clean = egraph_.clean();
+    auto slotFast = [&](Id id) noexcept -> uint32_t {
+      return is_clean ? id_to_slot_[id.index()] : slot(id);
+    };
+
     struct NodeState {
       uint32_t nidx;
       uint32_t owner;
-      size_t pending;
+      uint32_t pending;
     };
     std::vector<NodeState> nodes;
-    nodes.reserve(egraph_.totalSize());
-    std::vector<size_t> offsets(ids.size() + 1, 0);
-    for (uint32_t owner = 0; owner < ids.size(); ++owner) {
+    nodes.reserve(egraph_.totalNumberOfNodes());
+    std::vector<uint32_t> offsets(nclasses + 2, 0);
+    for (uint32_t owner = 0; owner < nclasses; ++owner) {
       egraph_.forEachClassNode(ids[owner], [&](uint32_t nidx, const L &node) {
-        nodes.push_back({nidx, owner, node.children().size()});
-        for (Id child : node.children()) {
-          ++offsets[slot(child) + 1];
+        const auto &ch = node.children();
+        nodes.push_back({nidx, owner, static_cast<uint32_t>(ch.size())});
+        for (Id child : ch) {
+          ++offsets[slotFast(child) + 2];
         }
       });
     }
@@ -412,48 +419,72 @@ private:
       offsets[i] += offsets[i - 1];
     }
     std::vector<uint32_t> parents(offsets.back());
-    auto cursor = offsets;
     for (uint32_t i = 0; i < nodes.size(); ++i) {
-      egraph_.forEachEnodeChild(
-          nodes[i].nidx, [&](Id child) { parents[cursor[slot(child)]++] = i; });
+      if (nodes[i].pending == 0) {
+        continue;
+      }
+      egraph_.forEachEnodeChild(nodes[i].nidx, [&](Id child) {
+        parents[offsets[slotFast(child) + 1]++] = i;
+      });
     }
 
+    struct TentativeEntry {
+      Cost cost{};
+      uint32_t nidx_plus1 = 0;
+      bool finalized = false;
+    };
     using Item = std::pair<Cost, uint32_t>;
-    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> worklist;
-    std::vector<std::optional<Entry>> tentative(ids.size());
-    auto ready = [&](const NodeState &state) {
-      if (best_[state.owner]) {
-        return;
-      }
-      egraph_.visitEnode(state.nidx, [&](const L &node) {
+    std::vector<TentativeEntry> tentative(nclasses);
+    auto tryRelaxNode = [&](uint32_t nidx, uint32_t owner, Cost &out_cost) -> bool {
+      bool improved = false;
+      egraph_.visitEnode(nidx, [&](const L &enode) {
         // Sum in the cost function's original child order (including repeated
         // children), preserving floating-point rounding as well as weights.
-        Cost cost = detail::invokeCost(cost_fn_, node, [&](Id child) -> Cost {
-          return best_[slot(child)]->cost;
-        });
-        auto &old = tentative[state.owner];
-        if (!old || cost < old->cost) {
-          old = Entry{cost, state.nidx};
-          worklist.emplace(cost, state.owner);
+        Cost node_cost =
+            detail::invokeCost(cost_fn_, enode, [&](Id child) -> Cost {
+              return tentative[slotFast(child)].cost;
+            });
+        auto &old = tentative[owner];
+        if (old.nidx_plus1 == 0 || node_cost < old.cost) {
+          old.cost = node_cost;
+          old.nidx_plus1 = nidx + 1;
+          out_cost = node_cost;
+          improved = true;
         }
       });
+      return improved;
     };
+    Cost unused_cost{};
     for (const auto &node : nodes) {
       if (node.pending == 0) {
-        ready(node);
+        tryRelaxNode(node.nidx, node.owner, unused_cost);
       }
     }
+    std::vector<Item> heap;
+    for (uint32_t owner = 0; owner < nclasses; ++owner) {
+      if (tentative[owner].nidx_plus1 != 0) {
+        heap.emplace_back(tentative[owner].cost, owner);
+      }
+    }
+    std::priority_queue<Item, std::vector<Item>, std::greater<Item>> worklist(
+        std::greater<Item>(), std::move(heap));
     while (!worklist.empty()) {
       const auto [cost, owner] = worklist.top();
       worklist.pop();
-      if (best_[owner] || cost != tentative[owner]->cost) {
+      auto &entry = tentative[owner];
+      if (entry.finalized || cost != entry.cost) {
         continue;
       }
-      best_[owner] = tentative[owner];
-      for (size_t e = offsets[owner]; e < offsets[owner + 1]; ++e) {
+      entry.finalized = true;
+      best_[owner] = Entry{cost, entry.nidx_plus1 - 1};
+      const uint32_t end = offsets[owner + 1];
+      for (uint32_t e = offsets[owner]; e < end; ++e) {
         auto &node = nodes[parents[e]];
-        if (--node.pending == 0) {
-          ready(node);
+        if (--node.pending == 0 && !tentative[node.owner].finalized) {
+          Cost node_cost{};
+          if (tryRelaxNode(node.nidx, node.owner, node_cost)) {
+            worklist.emplace(node_cost, node.owner);
+          }
         }
       }
     }
@@ -496,24 +527,29 @@ private:
   }
 
   RecExpr<L> buildExpr(Id eclass) const {
+    const bool is_clean = egraph_.clean();
+    auto canon = [&](Id id) noexcept -> Id {
+      return is_clean ? id : egraph_.find(id);
+    };
     RecExpr<L> expr;
     FlatHashMap<Id, Id> materialized;
     materialized.reserve(std::min<size_t>(best_.size(), 1024));
     FlatHashMap<L, Id, LanguageHash<L>> enodes;
     enodes.reserve(std::min<size_t>(best_.size(), 1024));
-    std::vector<Id> stack{egraph_.find(eclass)};
+    std::vector<Id> stack{canon(eclass)};
 
     while (!stack.empty()) {
-      Id current = egraph_.find(stack.back());
+      Id current = canon(stack.back());
       if (materialized.count(current)) {
         stack.pop_back();
         continue;
       }
 
-      L node = egraph_.materializeEnode(bestEntry(current).enode_idx);
+      L node =
+          egraph_.materializeEnode(best_[id_to_slot_[current.index()]]->enode_idx);
       bool ready = true;
       for (Id child : node.children()) {
-        Id canonical_child = egraph_.find(child);
+        Id canonical_child = canon(child);
         if (!materialized.count(canonical_child)) {
           stack.push_back(canonical_child);
           ready = false;
@@ -524,15 +560,16 @@ private:
         continue;
       }
 
-      L rebuilt = node.mapChildren(
-          [&](Id child) { return materialized.find(egraph_.find(child))->second; });
-      auto found = enodes.find(rebuilt);
+      for (Id &child : node.childrenMut()) {
+        child = materialized.find(canon(child))->second;
+      }
+      auto found = enodes.find(node);
       Id output;
       if (found != enodes.end()) {
         output = found->second;
       } else {
-        output = expr.add(rebuilt);
-        enodes.try_emplace(std::move(rebuilt), output);
+        output = expr.add(node);
+        enodes.try_emplace(std::move(node), output);
       }
       materialized.try_emplace(current, output);
       stack.pop_back();

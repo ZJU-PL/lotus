@@ -797,8 +797,8 @@ public:
     if (size_ == 0) {
       return kInvalid;
     }
-    size_t mask = cap_ - 1;
-    int8_t h2 = detail::swissH2(h);
+    const size_t mask = cap_ - 1;
+    const int8_t h2 = detail::swissH2(h);
     size_t group_idx = static_cast<size_t>(h) & mask;
     size_t probe_step = 0;
     for (;;) {
@@ -808,7 +808,7 @@ public:
         unsigned lane = detail::SwissGroup::lowestBit(matches);
         matches = detail::SwissGroup::clearLowestBit(matches, lane);
         size_t slot = (group_idx + lane) & mask;
-        uint32_t handle = slots_[slot];
+        const uint32_t handle = slots_[slot];
         if (eq(handle)) {
           return handle;
         }
@@ -824,14 +824,18 @@ public:
   // Finds existing handle matching `eq`, or inserts `new_handle` (obtained via
   // `make_handle()`) in a single probe pass. Returns {handle, inserted}.
   template <typename Eq, typename MakeHandle, typename HashAt>
-  std::pair<uint32_t, bool> findOrInsert(uint64_t h, Eq &&eq,
-                                         MakeHandle &&make_handle,
-                                         HashAt &&hash_at) {
+  inline std::pair<uint32_t, bool> findOrInsert(uint64_t h, Eq &&eq,
+                                                MakeHandle &&make_handle,
+                                                HashAt &&hash_at) {
+#if defined(__GNUC__) || defined(__clang__)
+    if (__builtin_expect(growth_left_ == 0, 0)) {
+#else
     if (growth_left_ == 0) {
+#endif
       growForInsert(std::forward<HashAt>(hash_at));
     }
-    size_t mask = cap_ - 1;
-    int8_t h2 = detail::swissH2(h);
+    const size_t mask = cap_ - 1;
+    const int8_t h2 = detail::swissH2(h);
     size_t group_idx = static_cast<size_t>(h) & mask;
     size_t probe_step = 0;
     size_t first_deleted = cap_;
@@ -843,26 +847,23 @@ public:
         unsigned lane = detail::SwissGroup::lowestBit(matches);
         matches = detail::SwissGroup::clearLowestBit(matches, lane);
         size_t slot = (group_idx + lane) & mask;
-        uint32_t handle = slots_[slot];
+        const uint32_t handle = slots_[slot];
         if (eq(handle)) {
           return {handle, false};
         }
       }
       if (first_deleted == cap_) {
-        auto avail = g.matchEmptyOrDeleted();
-        if (avail) {
-          unsigned lane = detail::SwissGroup::lowestBit(avail);
-          first_deleted = (group_idx + lane) & mask;
+        if (auto avail = g.matchEmptyOrDeleted()) {
+          first_deleted =
+              (group_idx + detail::SwissGroup::lowestBit(avail)) & mask;
         }
       }
-      if (auto empty_mask = g.matchEmpty()) {
-        size_t insert_slot = first_deleted != cap_
-                                 ? first_deleted
-                                 : ((group_idx +
-                                     detail::SwissGroup::lowestBit(empty_mask)) &
-                                    mask);
-        bool was_empty = detail::swissIsEmpty(ctrl_[insert_slot]);
-        uint32_t handle = make_handle();
+      if (g.matchEmpty()) {
+        // Because `matchEmptyOrDeleted` is a superset of `matchEmpty`, finding
+        // an empty lane in this group guarantees `first_deleted < cap_`.
+        const size_t insert_slot = first_deleted;
+        const bool was_empty = detail::swissIsEmpty(ctrl_[insert_slot]);
+        const uint32_t handle = make_handle();
         setCtrl(insert_slot, h2);
         slots_[insert_slot] = handle;
         ++size_;
@@ -881,8 +882,8 @@ public:
     if (size_ == 0) {
       return false;
     }
-    size_t mask = cap_ - 1;
-    int8_t h2 = detail::swissH2(h);
+    const size_t mask = cap_ - 1;
+    const int8_t h2 = detail::swissH2(h);
     size_t group_idx = static_cast<size_t>(h) & mask;
     size_t probe_step = 0;
     for (;;) {
@@ -963,7 +964,11 @@ private:
     }
   }
 
-  template <typename HashAt> void growForInsert(HashAt &&hash_at) {
+  template <typename HashAt>
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  void growForInsert(HashAt &&hash_at) {
     if (cap_ == 0) {
       allocate(detail::SwissGroup::kWidth);
       return;
@@ -976,6 +981,9 @@ private:
   }
 
   template <typename HashAt>
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
   void rehash(size_t new_cap, HashAt &&hash_at) {
     int8_t *old_ctrl = ctrl_;
     uint32_t *old_slots = slots_;
@@ -988,7 +996,7 @@ private:
       if (!detail::swissIsFull(old_ctrl[i])) {
         continue;
       }
-      uint32_t handle = old_slots[i];
+      const uint32_t handle = old_slots[i];
       uint64_t h = hash_at(handle);
       int8_t h2 = detail::swissH2(h);
       size_t group_idx = static_cast<size_t>(h) & mask;

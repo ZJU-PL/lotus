@@ -7,8 +7,11 @@
 #include "Solvers/EGraph/Subst.h"
 #include "Solvers/EGraph/UnionFind.h"
 
+#include <array>
+#include <atomic>
 #include <cassert>
 #include <cmath>
+#include <memory>
 
 #ifndef LOTUS_EGRAPH_ENABLE_JSON
 #define LOTUS_EGRAPH_ENABLE_JSON 1
@@ -88,18 +91,36 @@ struct OpCsrIndex {
 };
 
 struct OpTable {
+  enum FastMemoKind : uint8_t {
+    FastGeneral = 0,
+    FastBinary = 1,
+    FastUnary = 2,
+    FastSingleton = 3,
+  };
+
+  // Hot row header and fast-path flags sit in the first 64-byte cache line
+  // so memo hits and leaf checks fetch `rows` alongside `general_memo_built`.
+  PodVec<OpRow> rows;
+  bool general_memo_built = false;
+  bool may_have_children = true;
+  bool use_binary_memo = false;
+  bool use_unary_memo = false;
+  bool is_singleton_leaf = false;
+  uint8_t fast_kind = FastGeneral;
+  uint8_t min_arity = 255;
+  uint8_t max_arity = 0;
+  uint32_t single_leaf_nidx = UINT32_MAX;
+  uint32_t singleton_nidx = UINT32_MAX;
   uint32_t op_id = 0;
   uint32_t dead_count = 0;
-  uint64_t mutation_generation = 1;
   uint32_t live_count = 0;
-  bool use_binary_memo = false;
+  mutable bool by_eclass_sorted_c0 = false;
+  uint64_t mutation_generation = 1;
   BinaryMemoTable binary_memo;
-  PodVec<OpRow> rows;
   std::vector<uint32_t> version_offsets;
 
   mutable OpCsrIndex by_eclass;
-  mutable llvm::SmallVector<OpCsrIndex, 3> by_col;
-  mutable bool by_eclass_sorted_c0 = false;
+  mutable std::vector<OpCsrIndex> by_col;
 
   uint32_t deltaStart(uint32_t since_version) const noexcept {
     if (since_version == 0) {
@@ -119,11 +140,16 @@ public:
   using Class = EClass<L, Data>;
   static constexpr uint32_t kInvalidOpId = UINT32_MAX;
   static constexpr bool kIsNoAnalysis = std::is_same_v<AnalysisT, NoAnalysis<L>>;
+  static constexpr bool kSupportsCompactMemo =
+      DiscriminantImpliesMatch<L>::value ||
+      HasDiscriminantImpliesMatchMethod<L>::value;
 
   struct EnodeMeta {
     static constexpr uint32_t kDeadBit = 0x80000000u;
     static constexpr uint32_t kBinaryBit = 0x40000000u;
-    static constexpr uint32_t kOpMask = 0x3FFFFFFFu;
+    static constexpr uint32_t kUnaryBit = 0x20000000u;
+    static constexpr uint32_t kCompactMask = kBinaryBit | kUnaryBit;
+    static constexpr uint32_t kOpMask = 0x1FFFFFFFu;
 
     Id owner{};
     uint32_t op_flags = 0;
@@ -137,20 +163,23 @@ public:
     bool isDead() const noexcept { return (op_flags & kDeadBit) != 0; }
     void setDead() noexcept { op_flags |= kDeadBit; }
     bool isBinary() const noexcept { return (op_flags & kBinaryBit) != 0; }
+    bool isUnary() const noexcept { return (op_flags & kUnaryBit) != 0; }
+    bool isCompact() const noexcept { return (op_flags & kCompactMask) != 0; }
     uint32_t opId() const noexcept { return op_flags & kOpMask; }
   };
   using EnodeRecord = EnodeMeta;
 
-  struct GeneralEnode {
-    uint64_t hash;
-    L node;
-
-    GeneralEnode(uint64_t h, L n) : hash(h), node(std::move(n)) {}
-  };
-
-  struct OpPayload {
+  struct EmptyCompactOpPayload {};
+  struct CompactOpPayloadFields {
+    uint64_t template_id = 0;
     std::optional<L> binary_template;
-    std::vector<GeneralEnode> general_nodes;
+  };
+  struct OpPayload
+      : std::conditional_t<kSupportsCompactMemo, CompactOpPayloadFields,
+                           EmptyCompactOpPayload> {
+    CompactHashIndex general_memo;
+    std::vector<uint64_t> general_hashes;
+    std::vector<L> general_nodes;
   };
 
   struct OrigEntry {
@@ -248,34 +277,42 @@ public:
   // !exact_match, which is never a binary-memo op).
   const L &enodeAt(uint32_t node_idx) const noexcept {
     const auto &m = enode_meta_[node_idx];
-    return op_payloads_[m.opId()].general_nodes[m.op_row].node;
+    return op_payloads_[m.opId()].general_nodes[m.op_row];
   }
 
   L materializeEnode(uint32_t node_idx) const {
     const auto &m = enode_meta_[node_idx];
     const uint32_t op_id = m.opId();
-    if (m.isBinary()) {
-      const OpRow &row = op_tables_[op_id].rows[m.op_row];
-      L node = *op_payloads_[op_id].binary_template;
-      auto &&ch = node.childrenMut();
-      ch[0] = row.c0;
-      ch[1] = row.c1;
-      return node;
+    if constexpr (kSupportsCompactMemo) {
+      if (m.isCompact()) {
+        const OpRow &row = op_tables_[op_id].rows[m.op_row];
+        L node = *op_payloads_[op_id].binary_template;
+        auto &&ch = node.childrenMut();
+        ch[0] = row.c0;
+        if (m.isBinary()) {
+          ch[1] = row.c1;
+        }
+        return node;
+      }
     }
-    return op_payloads_[op_id].general_nodes[m.op_row].node;
+    return op_payloads_[op_id].general_nodes[m.op_row];
   }
 
   template <typename Fn>
   void forEachEnodeChild(uint32_t node_idx, Fn &&fn) const {
     const auto &m = enode_meta_[node_idx];
     const uint32_t op_id = m.opId();
-    if (m.isBinary()) {
-      const OpRow &row = op_tables_[op_id].rows[m.op_row];
-      fn(row.c0);
-      fn(row.c1);
-      return;
+    if constexpr (kSupportsCompactMemo) {
+      if (m.isCompact()) {
+        const OpRow &row = op_tables_[op_id].rows[m.op_row];
+        fn(row.c0);
+        if (m.isBinary()) {
+          fn(row.c1);
+        }
+        return;
+      }
     }
-    for (Id c : op_payloads_[op_id].general_nodes[m.op_row].node.children()) {
+    for (Id c : op_payloads_[op_id].general_nodes[m.op_row].children()) {
       fn(c);
     }
   }
@@ -291,30 +328,47 @@ public:
       return row.c2;
     }
     const auto &m = enode_meta_[row.node_idx];
-    return op_payloads_[m.opId()].general_nodes[m.op_row].node.children()[col];
+    return op_payloads_[m.opId()].general_nodes[m.op_row].children()[col];
   }
 
   // Zero-allocation direct traversal of live canonical nodes in class `canon`
   // (used by Extractor to avoid materializing EClass views!).
   template <typename Fn> void forEachClassNode(Id canon, Fn &&fn) const {
     const auto &cm = class_meta_[canon.index()];
+    if constexpr (kSupportsCompactMemo) {
+      CompactScratchPool *pool = nullptr;
+      for (uint32_t nidx = cm.node_head; nidx != ClassMeta::kNil;
+           nidx = enode_meta_[nidx].next_in_cls) {
+        const auto &m = enode_meta_[nidx];
+        if (m.isDead()) {
+          continue;
+        }
+        const uint32_t op_id = m.opId();
+        if (m.isCompact()) {
+          const OpRow &row = op_tables_[op_id].rows[m.op_row];
+          L &node =
+              acquireCompactScratch(pool, op_id, row.c0, row.c1, m.isBinary());
+          struct PopGuard {
+            size_t &d;
+            ~PopGuard() noexcept { --d; }
+          } guard{pool->depth};
+          fn(nidx, static_cast<const L &>(node));
+        } else {
+          fn(nidx, op_payloads_[op_id].general_nodes[m.op_row]);
+        }
+      }
+      return;
+    }
+    // Read-only traversal: cache vector bases locally across user callback.
+    const EnodeMeta *const meta_data = enode_meta_.data();
+    const OpPayload *const payload_data = op_payloads_.data();
     for (uint32_t nidx = cm.node_head; nidx != ClassMeta::kNil;
-         nidx = enode_meta_[nidx].next_in_cls) {
-      const auto &m = enode_meta_[nidx];
+         nidx = meta_data[nidx].next_in_cls) {
+      const auto &m = meta_data[nidx];
       if (m.isDead()) {
         continue;
       }
-      const uint32_t op_id = m.opId();
-      if (m.isBinary()) {
-        const OpRow &row = op_tables_[op_id].rows[m.op_row];
-        L node = *op_payloads_[op_id].binary_template;
-        auto &&ch = node.childrenMut();
-        ch[0] = row.c0;
-        ch[1] = row.c1;
-        fn(nidx, static_cast<const L &>(node));
-      } else {
-        fn(nidx, op_payloads_[op_id].general_nodes[m.op_row].node);
-      }
+      fn(nidx, payload_data[m.opId()].general_nodes[m.op_row]);
     }
   }
 
@@ -354,19 +408,34 @@ public:
     const bool is_clean = clean_;
     for (uint32_t op_id = 0; op_id < op_tables_.size(); ++op_id) {
       const OpTable &tbl = op_tables_[op_id];
-      if (tbl.live_count == 0 || tbl.use_binary_memo) {
+      if (tbl.live_count == 0) {
         continue;
+      }
+      if constexpr (kSupportsCompactMemo) {
+        if (tbl.use_binary_memo || tbl.use_unary_memo) {
+          continue;
+        }
       }
       const auto &gen = op_payloads_[op_id].general_nodes;
       const size_t nrows = tbl.rows.size();
-      for (size_t r = 0; r < nrows; ++r) {
-        const OpRow &row = tbl.rows[r];
-        if (row.isDead()) {
-          continue;
+      if (!tbl.may_have_children) {
+        for (size_t r = 0; r < nrows; ++r) {
+          const OpRow &row = tbl.rows[r];
+          if (row.isDead()) {
+            continue;
+          }
+          fn(row.node_idx, is_clean ? row.eclass : find(row.eclass), gen[r]);
         }
-        const L &node = gen[r].node;
-        if (node.children().empty()) {
-          fn(row.node_idx, is_clean ? row.eclass : find(row.eclass), node);
+      } else {
+        for (size_t r = 0; r < nrows; ++r) {
+          const OpRow &row = tbl.rows[r];
+          if (row.isDead()) {
+            continue;
+          }
+          const L &node = gen[r];
+          if (node.children().empty()) {
+            fn(row.node_idx, is_clean ? row.eclass : find(row.eclass), node);
+          }
         }
       }
     }
@@ -375,16 +444,20 @@ public:
   template <typename Fn> void visitEnode(uint32_t nidx, Fn &&fn) const {
     const auto &m = enode_meta_[nidx];
     const uint32_t op_id = m.opId();
-    if (m.isBinary()) {
-      const OpRow &row = op_tables_[op_id].rows[m.op_row];
-      L node = *op_payloads_[op_id].binary_template;
-      auto &&ch = node.childrenMut();
-      ch[0] = row.c0;
-      ch[1] = row.c1;
-      fn(static_cast<const L &>(node));
-    } else {
-      fn(op_payloads_[op_id].general_nodes[m.op_row].node);
+    if constexpr (kSupportsCompactMemo) {
+      if (m.isCompact()) {
+        CompactScratchPool *pool = nullptr;
+        const OpRow &row = op_tables_[op_id].rows[m.op_row];
+        L &node = acquireCompactScratch(pool, op_id, row.c0, row.c1, m.isBinary());
+        struct PopGuard {
+          size_t &d;
+          ~PopGuard() noexcept { --d; }
+        } guard{pool->depth};
+        fn(static_cast<const L &>(node));
+        return;
+      }
     }
+    fn(op_payloads_[op_id].general_nodes[m.op_row]);
   }
 
   bool enodeIsBinary(uint32_t nidx) const noexcept {
@@ -481,7 +554,9 @@ public:
 
     for (uint32_t op_id = 0; op_id < op_extra.size() && op_id < op_tables_.size();
          ++op_id) {
-      if (op_extra[op_id] < 1024 || !op_tables_[op_id].use_binary_memo) {
+      if (op_extra[op_id] < 1024 ||
+          (!op_tables_[op_id].use_binary_memo &&
+           !op_tables_[op_id].use_unary_memo)) {
         continue;
       }
       auto &table = op_tables_[op_id];
@@ -674,7 +749,6 @@ public:
   // key/h. Zero L construction, zero switch dispatches, zero parent RMWs!
   Id addBinaryPrehashed(uint32_t op_id, Id c0, Id c1, uint64_t key,
                         uint64_t h) {
-    clean_ = false;
     OpTable &table = op_tables_[op_id];
     uint32_t new_nidx = 0;
     Id new_id{};
@@ -689,6 +763,7 @@ public:
       slot->owner = own;
       return own;
     }
+    clean_ = false;
     ++total_memo_entries_;
 
     orig_entries_.push_back(OrigEntry{op_id, c0, c1});
@@ -719,7 +794,6 @@ public:
   // parent-edge RMWs!
   bool addAndUniteBinaryPrehashed(Id target_class, uint32_t op_id, Id c0, Id c1,
                                   uint64_t key, uint64_t h) {
-    clean_ = false;
     Id target = findMut(target_class);
     OpTable &table = op_tables_[op_id];
     uint32_t new_nidx = 0;
@@ -734,10 +808,12 @@ public:
       if (existing_owner == target) {
         return false;
       }
+      clean_ = false;
       auto [merged, did] = uniteDistinctFast(target, existing_owner);
       slot->owner = merged;
       return did;
     }
+    clean_ = false;
     ++total_memo_entries_;
 
     auto &cm = class_meta_[target.index()];
@@ -749,6 +825,89 @@ public:
     ++live_node_count_;
 
     table.rows.push_back(OpRow{target, new_nidx, epoch_, c0, c1, Id(0)});
+    ++table.live_count;
+    ++table.mutation_generation;
+    markOpDirty(op_id);
+    ++view_generation_;
+    return true;
+  }
+
+  // Fast unary e-node add for pre-canonicalized c0 and pre-hashed key/h.
+  Id addUnaryPrehashed(uint32_t op_id, Id c0, uint64_t key, uint64_t h) {
+    OpTable &table = op_tables_[op_id];
+    uint32_t new_nidx = 0;
+    Id new_id{};
+    auto [slot, inserted] = table.binary_memo.findOrInsert(
+        key, h, [&]() -> std::pair<uint32_t, Id> {
+          new_id = union_find_.makeSet();
+          new_nidx = static_cast<uint32_t>(enode_meta_.size());
+          return {new_nidx, new_id};
+        });
+    if (!inserted) {
+      Id own = findMut(slot->owner);
+      slot->owner = own;
+      return own;
+    }
+    clean_ = false;
+    ++total_memo_entries_;
+
+    orig_entries_.push_back(OrigEntry{op_id, c0, Id(0)});
+    const uint32_t row_idx = static_cast<uint32_t>(table.rows.size());
+    enode_meta_.emplace_back(new_id, op_id | EnodeMeta::kUnaryBit, row_idx,
+                             ClassMeta::kNil);
+
+    ClassMeta cm;
+    cm.node_head = new_nidx;
+    cm.setAlive(1);
+    class_meta_.push_back(cm);
+    active_class_positions_.push_back(
+        static_cast<uint32_t>(active_class_ids_.size()));
+    active_class_ids_.push_back(new_id);
+    ++class_count_;
+    ++live_node_count_;
+
+    table.rows.push_back(OpRow{new_id, new_nidx, epoch_, c0, Id(0), Id(0)});
+    ++table.live_count;
+    ++table.mutation_generation;
+    markOpDirty(op_id);
+    ++view_generation_;
+    return new_id;
+  }
+
+  // Fused unary RHS-root add + unite for pre-canonicalized c0.
+  bool addAndUniteUnaryPrehashed(Id target_class, uint32_t op_id, Id c0,
+                                 uint64_t key, uint64_t h) {
+    Id target = findMut(target_class);
+    OpTable &table = op_tables_[op_id];
+    uint32_t new_nidx = 0;
+    auto [slot, inserted] = table.binary_memo.findOrInsert(
+        key, h, [&]() -> std::pair<uint32_t, Id> {
+          new_nidx = static_cast<uint32_t>(enode_meta_.size());
+          return {new_nidx, target};
+        });
+    if (!inserted) {
+      Id existing_owner = findMut(slot->owner);
+      slot->owner = existing_owner;
+      if (existing_owner == target) {
+        return false;
+      }
+      clean_ = false;
+      auto [merged, did] = uniteDistinctFast(target, existing_owner);
+      slot->owner = merged;
+      return did;
+    }
+    clean_ = false;
+    ++total_memo_entries_;
+
+    auto &cm = class_meta_[target.index()];
+    const uint32_t row_idx = static_cast<uint32_t>(table.rows.size());
+    enode_meta_.emplace_back(target, op_id | EnodeMeta::kUnaryBit, row_idx,
+                             cm.node_head);
+    cm.node_head = new_nidx;
+    cm.incNodes();
+    ++live_node_count_;
+
+    table.rows.push_back(OpRow{target, new_nidx, epoch_, c0, Id(0), Id(0)});
     ++table.live_count;
     ++table.mutation_generation;
     markOpDirty(op_id);
@@ -945,57 +1104,103 @@ public:
   // Fused RHS-root insertion: inserts `canonical` directly into `target_class`
   // WITHOUT creating & immediately destroying a temporary e-class!
   // Only valid for NoAnalysis with explanations disabled.
-  bool addAndUniteFast(Id target_class, L canonical, uint32_t &cached_op_id) {
-    clean_ = false;
+  bool addAndUniteFast(Id target_class, L &&canonical,
+                       uint32_t &cached_op_id) {
     if (cached_op_id == kInvalidOpId) {
       cached_op_id = getOrCreateOpId(canonical.discriminant(), &canonical);
     }
-    if (op_tables_[cached_op_id].use_binary_memo) {
-      const auto &ch = canonical.children();
-      Id c0 = findMut(ch[0]);
-      Id c1 = findMut(ch[1]);
-      uint64_t key = BinaryMemoTable::packKey(c0, c1);
-      return addAndUniteBinaryPrehashed(target_class, cached_op_id, c0, c1, key,
-                                        fastMix64(key));
+    const uint32_t op_id = cached_op_id;
+    OpTable &table = op_tables_[op_id];
+    if constexpr (kSupportsCompactMemo) {
+      if (table.fast_kind != OpTable::FastGeneral) {
+        if (table.fast_kind == OpTable::FastBinary) {
+          const auto &ch = canonical.children();
+          Id c0 = findMut(ch[0]);
+          Id c1 = findMut(ch[1]);
+          uint64_t key = BinaryMemoTable::packKey(c0, c1);
+          return addAndUniteBinaryPrehashed(target_class, op_id, c0, c1, key,
+                                            fastMix64(key));
+        }
+        if (table.fast_kind == OpTable::FastUnary) {
+          Id c0 = findMut(canonical.children()[0]);
+          uint64_t key = static_cast<uint64_t>(c0.value());
+          return addAndUniteUnaryPrehashed(target_class, op_id, c0, key,
+                                           fastMix64(key));
+        }
+        if (table.singleton_nidx != UINT32_MAX) {
+          Id target = findMut(target_class);
+          Id existing_owner = findMut(enode_meta_[table.singleton_nidx].owner);
+          enode_meta_[table.singleton_nidx].owner = existing_owner;
+          if (existing_owner == target) {
+            return false;
+          }
+          clean_ = false;
+          return uniteDistinctFast(target, existing_owner).second;
+        }
+      }
     }
 
     Id target = findMut(target_class);
-    canonicalizeInPlaceMut(canonical);
-    const uint64_t h = hashNode(canonical);
-    const uint32_t op_id = cached_op_id;
-    OpTable &table = op_tables_[op_id];
-    auto &gen_nodes = op_payloads_[op_id].general_nodes;
-
-    uint32_t new_nidx = 0;
-    auto [idx, inserted] = memo_index_.findOrInsert(
-        h,
-        [&](uint32_t i) {
-          const auto &m = enode_meta_[i];
-          const auto &g = op_payloads_[m.opId()].general_nodes[m.op_row];
-          return g.hash == h && g.node == canonical;
-        },
-        [&]() {
-          new_nidx = static_cast<uint32_t>(enode_meta_.size());
-          const uint32_t row_idx = static_cast<uint32_t>(table.rows.size());
-          auto &cm = class_meta_[target.index()];
-          enode_meta_.emplace_back(target, op_id, row_idx, cm.node_head);
-          table.rows.push_back(makeOpRow(target, new_nidx, epoch_, canonical));
-          gen_nodes.emplace_back(h, canonical);
-          return new_nidx;
-        },
-        [&](uint32_t i) {
-          const auto &m = enode_meta_[i];
-          return op_payloads_[m.opId()].general_nodes[m.op_row].hash;
-        });
-
-    if (!inserted) {
-      Id existing_owner = findMut(enode_meta_[idx].owner);
+    auto &payload = op_payloads_[op_id];
+    auto &gen_nodes = payload.general_nodes;
+    auto &gen_hashes = payload.general_hashes;
+    if (table.single_leaf_nidx != UINT32_MAX && gen_nodes[0] == canonical) {
+      Id existing_owner = findMut(enode_meta_[table.single_leaf_nidx].owner);
+      enode_meta_[table.single_leaf_nidx].owner = existing_owner;
       if (existing_owner == target) {
         return false;
       }
+      clean_ = false;
       return uniteDistinctFast(target, existing_owner).second;
     }
+    canonicalizeInPlaceMut(canonical);
+    const uint64_t h = hashNode(canonical);
+
+    uint32_t row_idx = 0;
+    uint32_t new_nidx = 0;
+    bool inserted = false;
+    auto append_and_unite_row = [&]() {
+      new_nidx = static_cast<uint32_t>(enode_meta_.size());
+      const uint32_t r = static_cast<uint32_t>(table.rows.size());
+      auto &cm = class_meta_[target.index()];
+      enode_meta_.emplace_back(target, op_id, r, cm.node_head);
+      table.rows.push_back(makeOpRow(target, new_nidx, epoch_, canonical));
+      gen_hashes.push_back(h);
+      gen_nodes.push_back(std::move(canonical));
+      return r;
+    };
+    if (!table.general_memo_built) {
+      if (table.rows.size() == 1 && !table.rows[0].isDead() &&
+          gen_hashes[0] == h && gen_nodes[0] == canonical) {
+        row_idx = 0;
+      } else if (table.rows.empty()) {
+        row_idx = append_and_unite_row();
+        inserted = true;
+      } else {
+        promoteToGeneralMemo(table, payload);
+      }
+    }
+    if (table.general_memo_built) {
+      std::tie(row_idx, inserted) = payload.general_memo.findOrInsert(
+          h,
+          [&](uint32_t r) {
+            return gen_hashes[r] == h && gen_nodes[r] == canonical;
+          },
+          append_and_unite_row,
+          [&](uint32_t r) { return gen_hashes[r]; });
+    }
+
+    if (!inserted) {
+      Id existing_owner = findMut(table.rows[row_idx].eclass);
+      if (existing_owner == target) {
+        return false;
+      }
+      clean_ = false;
+      return uniteDistinctFast(target, existing_owner).second;
+    }
+    clean_ = false;
     ++total_memo_entries_;
+    noteInsertedGeneralNode(table, op_id, new_nidx, gen_nodes.back());
 
     auto &cm = class_meta_[target.index()];
     cm.node_head = new_nidx;
@@ -1009,62 +1214,147 @@ public:
     return true;
   }
 
-  Id addCanonicalFast(L canonical) {
-    uint32_t tmp_op = kInvalidOpId;
-    return addCanonicalWithOpId(std::move(canonical), tmp_op);
+  Id addCanonicalFast(const L &canonical) {
+    const uint32_t op_id = getOrCreateOpId(canonical.discriminant(), &canonical);
+    return addCanonicalKnownOpId(op_id, canonical);
   }
 
-  Id addCanonicalWithOpId(L canonical, uint32_t &cached_op_id) {
-    clean_ = false;
+  Id addCanonicalFast(L &&canonical) {
+    const uint32_t op_id = getOrCreateOpId(canonical.discriminant(), &canonical);
+    return addCanonicalKnownOpId(op_id, std::move(canonical));
+  }
+
+  Id addCanonicalWithOpId(const L &node, uint32_t &cached_op_id) {
+    if (cached_op_id == kInvalidOpId) {
+      cached_op_id = getOrCreateOpId(node.discriminant(), &node);
+    }
+    return addCanonicalKnownOpId(cached_op_id, node);
+  }
+
+  Id addCanonicalWithOpId(L &&canonical, uint32_t &cached_op_id) {
     if (cached_op_id == kInvalidOpId) {
       cached_op_id = getOrCreateOpId(canonical.discriminant(), &canonical);
     }
-    if constexpr (kIsNoAnalysis) {
-      if (!explanations_enabled_ && op_tables_[cached_op_id].use_binary_memo) {
-        const auto &ch = canonical.children();
-        Id c0 = findMut(ch[0]);
-        Id c1 = findMut(ch[1]);
-        uint64_t key = BinaryMemoTable::packKey(c0, c1);
-        return addBinaryPrehashed(cached_op_id, c0, c1, key, fastMix64(key));
+    return addCanonicalKnownOpId(cached_op_id, std::move(canonical));
+  }
+
+  Id addCanonicalKnownOpId(uint32_t op_id, const L &node) {
+    if constexpr (kSupportsCompactMemo) {
+      if constexpr (kIsNoAnalysis) {
+        OpTable &table = op_tables_[op_id];
+        if (!explanations_enabled_ && table.fast_kind != OpTable::FastGeneral) {
+          if (table.fast_kind == OpTable::FastBinary) {
+            const auto &ch = node.children();
+            Id c0 = findMut(ch[0]);
+            Id c1 = findMut(ch[1]);
+            uint64_t key = BinaryMemoTable::packKey(c0, c1);
+            return addBinaryPrehashed(op_id, c0, c1, key, fastMix64(key));
+          }
+          if (table.fast_kind == OpTable::FastUnary) {
+            Id c0 = findMut(node.children()[0]);
+            uint64_t key = static_cast<uint64_t>(c0.value());
+            return addUnaryPrehashed(op_id, c0, key, fastMix64(key));
+          }
+          if (table.singleton_nidx != UINT32_MAX) {
+            Id own = findMut(enode_meta_[table.singleton_nidx].owner);
+            enode_meta_[table.singleton_nidx].owner = own;
+            return own;
+          }
+        }
       }
     }
 
+    OpTable &table = op_tables_[op_id];
+    if (!table.general_memo_built) {
+      return addGeneralUnindexedConst(op_id, node);
+    }
+
+    auto &payload = op_payloads_[op_id];
+
+    bool all_roots = true;
+    for (Id c : node.children()) {
+      if (findMut(c) != c) {
+        all_roots = false;
+        break;
+      }
+    }
+    const L *canon_ptr = &node;
+    if (!all_roots) {
+      assignScratchNode(canon_scratch_.node, node);
+      canonicalizeInPlaceMut(*canon_scratch_.node);
+      canon_ptr = &(*canon_scratch_.node);
+    }
+    const L &canonical = *canon_ptr;
+    const uint64_t h = hashNode(canonical);
+
+    const auto &gen_hashes = payload.general_hashes;
+    const auto &gen_nodes = payload.general_nodes;
+    auto [row_idx, inserted] = payload.general_memo.findOrInsert(
+        h,
+        [&gen_hashes, &gen_nodes, &canonical, h](uint32_t r) {
+          return gen_hashes[r] == h && gen_nodes[r] == canonical;
+        },
+        [this, op_id, h, &canonical]() {
+          return appendGeneralRowConst(op_id, h, canonical);
+        },
+        [&gen_hashes](uint32_t r) { return gen_hashes[r]; });
+    if (!inserted) {
+      return findMut(table.rows[row_idx].eclass);
+    }
+    return finishInsertedGeneralNodeCopy(op_id, row_idx, canonical, !all_roots);
+  }
+
+  Id addCanonicalKnownOpId(uint32_t op_id, L &&canonical) {
+    if constexpr (kSupportsCompactMemo) {
+      if constexpr (kIsNoAnalysis) {
+        OpTable &table = op_tables_[op_id];
+        if (!explanations_enabled_ && table.fast_kind != OpTable::FastGeneral) {
+          if (table.fast_kind == OpTable::FastBinary) {
+            const auto &ch = canonical.children();
+            Id c0 = findMut(ch[0]);
+            Id c1 = findMut(ch[1]);
+            uint64_t key = BinaryMemoTable::packKey(c0, c1);
+            return addBinaryPrehashed(op_id, c0, c1, key, fastMix64(key));
+          }
+          if (table.fast_kind == OpTable::FastUnary) {
+            Id c0 = findMut(canonical.children()[0]);
+            uint64_t key = static_cast<uint64_t>(c0.value());
+            return addUnaryPrehashed(op_id, c0, key, fastMix64(key));
+          }
+          if (table.singleton_nidx != UINT32_MAX) {
+            Id own = findMut(enode_meta_[table.singleton_nidx].owner);
+            enode_meta_[table.singleton_nidx].owner = own;
+            return own;
+          }
+        }
+      }
+    }
+
+    OpTable &table = op_tables_[op_id];
+    if (!table.general_memo_built) {
+      return addGeneralUnindexedMove(op_id, canonical);
+    }
+
+    auto &payload = op_payloads_[op_id];
+
     canonicalizeInPlaceMut(canonical);
     const uint64_t h = hashNode(canonical);
-    const uint32_t op_id = cached_op_id;
-    OpTable &table = op_tables_[op_id];
-    auto &gen_nodes = op_payloads_[op_id].general_nodes;
 
-    uint32_t new_nidx = 0;
-    Id new_id{};
-    auto [idx, inserted] = memo_index_.findOrInsert(
+    const auto &gen_hashes = payload.general_hashes;
+    const auto &gen_nodes = payload.general_nodes;
+    auto [row_idx, inserted] = payload.general_memo.findOrInsert(
         h,
-        [&](uint32_t i) {
-          const auto &m = enode_meta_[i];
-          const auto &g = op_payloads_[m.opId()].general_nodes[m.op_row];
-          return g.hash == h && g.node == canonical;
+        [&gen_hashes, &gen_nodes, &canonical, h](uint32_t r) {
+          return gen_hashes[r] == h && gen_nodes[r] == canonical;
         },
-        [&]() {
-          new_id = union_find_.makeSet();
-          new_nidx = static_cast<uint32_t>(enode_meta_.size());
-          const uint32_t row_idx = static_cast<uint32_t>(table.rows.size());
-          enode_meta_.emplace_back(new_id, op_id, row_idx, ClassMeta::kNil);
-          table.rows.push_back(makeOpRow(new_id, new_nidx, epoch_, canonical));
-          gen_nodes.emplace_back(h, canonical);
-          return new_nidx;
+        [this, op_id, h, &canonical]() {
+          return appendGeneralRowMove(op_id, h, canonical);
         },
-        [&](uint32_t i) {
-          const auto &m = enode_meta_[i];
-          return op_payloads_[m.opId()].general_nodes[m.op_row].hash;
-        });
-
+        [&gen_hashes](uint32_t r) { return gen_hashes[r]; });
     if (!inserted) {
-      return findMut(enode_meta_[idx].owner);
+      return findMut(table.rows[row_idx].eclass);
     }
-    ++total_memo_entries_;
-
-    finishNewEClassWithOp(new_id, new_nidx, canonical, op_id);
-    return findMut(new_id);
+    return finishInsertedGeneralNodeMove(op_id, row_idx, canonical);
   }
 
   Id add(const L &node) {
@@ -1074,17 +1364,38 @@ public:
     return find(addUncanonical(node));
   }
 
-  Id addUncanonical(const L &node) {
-    clean_ = false;
-    uint32_t op_id = getOrCreateOpId(node.discriminant(), &node);
+  Id add(L &&node) {
     if (!explanations_enabled_) {
-      if constexpr (kIsNoAnalysis) {
-        if (op_tables_[op_id].use_binary_memo) {
-          const auto &ch = node.children();
-          Id c0 = findMut(ch[0]);
-          Id c1 = findMut(ch[1]);
-          uint64_t key = BinaryMemoTable::packKey(c0, c1);
-          return addBinaryPrehashed(op_id, c0, c1, key, fastMix64(key));
+      return addCanonicalFast(std::move(node));
+    }
+    return find(addUncanonical(node));
+  }
+
+  Id addUncanonical(const L &node) {
+    uint32_t op_id = getOrCreateOpId(node.discriminant(), &node);
+    if constexpr (kSupportsCompactMemo) {
+      if (!explanations_enabled_) {
+        if constexpr (kIsNoAnalysis) {
+          const auto &tbl = op_tables_[op_id];
+          if (tbl.fast_kind != OpTable::FastGeneral) {
+            if (tbl.fast_kind == OpTable::FastBinary) {
+              const auto &ch = node.children();
+              Id c0 = findMut(ch[0]);
+              Id c1 = findMut(ch[1]);
+              uint64_t key = BinaryMemoTable::packKey(c0, c1);
+              return addBinaryPrehashed(op_id, c0, c1, key, fastMix64(key));
+            }
+            if (tbl.fast_kind == OpTable::FastUnary) {
+              Id c0 = findMut(node.children()[0]);
+              uint64_t key = static_cast<uint64_t>(c0.value());
+              return addUnaryPrehashed(op_id, c0, key, fastMix64(key));
+            }
+            if (tbl.singleton_nidx != UINT32_MAX) {
+              Id own = findMut(enode_meta_[tbl.singleton_nidx].owner);
+              enode_meta_[tbl.singleton_nidx].owner = own;
+              return own;
+            }
+          }
         }
       }
     }
@@ -1093,39 +1404,55 @@ public:
     canonicalizeInPlaceMut(canonical);
     const uint64_t h = hashNode(canonical);
     OpTable &table = op_tables_[op_id];
-    auto &gen_nodes = op_payloads_[op_id].general_nodes;
+    auto &payload = op_payloads_[op_id];
+    auto &gen_nodes = payload.general_nodes;
+    auto &gen_hashes = payload.general_hashes;
 
+    uint32_t row_idx = 0;
     uint32_t new_nidx = 0;
     Id new_id{};
-    auto [idx, inserted] = memo_index_.findOrInsert(
-        h,
-        [&](uint32_t i) {
-          const auto &m = enode_meta_[i];
-          const auto &g = op_payloads_[m.opId()].general_nodes[m.op_row];
-          return g.hash == h && g.node == canonical;
-        },
-        [&]() {
-          new_id = union_find_.makeSet();
-          new_nidx = static_cast<uint32_t>(enode_meta_.size());
-          const uint32_t row_idx = static_cast<uint32_t>(table.rows.size());
-          enode_meta_.emplace_back(new_id, op_id, row_idx, ClassMeta::kNil);
-          table.rows.push_back(makeOpRow(new_id, new_nidx, epoch_, canonical));
-          gen_nodes.emplace_back(h, canonical);
-          if (explanations_enabled_) {
-            enode_orig_ids_.push_back(new_id);
-          }
-          return new_nidx;
-        },
-        [&](uint32_t i) {
-          const auto &m = enode_meta_[i];
-          return op_payloads_[m.opId()].general_nodes[m.op_row].hash;
-        });
+    bool inserted = false;
+    auto append_uncanon_row = [&]() {
+      new_id = union_find_.makeSet();
+      new_nidx = static_cast<uint32_t>(enode_meta_.size());
+      const uint32_t r = static_cast<uint32_t>(table.rows.size());
+      enode_meta_.emplace_back(new_id, op_id, r, ClassMeta::kNil);
+      table.rows.push_back(makeOpRow(new_id, new_nidx, epoch_, canonical));
+      gen_hashes.push_back(h);
+      gen_nodes.push_back(std::move(canonical));
+      if (explanations_enabled_) {
+        enode_orig_ids_.push_back(new_id);
+      }
+      return r;
+    };
+    if (!table.general_memo_built) {
+      if (table.rows.size() == 1 && !table.rows[0].isDead() &&
+          gen_hashes[0] == h && gen_nodes[0] == canonical) {
+        row_idx = 0;
+      } else if (table.rows.empty()) {
+        row_idx = append_uncanon_row();
+        inserted = true;
+      } else {
+        promoteToGeneralMemo(table, payload);
+      }
+    }
+    if (table.general_memo_built) {
+      std::tie(row_idx, inserted) = payload.general_memo.findOrInsert(
+          h,
+          [&](uint32_t r) {
+            return gen_hashes[r] == h && gen_nodes[r] == canonical;
+          },
+          append_uncanon_row,
+          [&](uint32_t r) { return gen_hashes[r]; });
+    }
 
     if (!inserted) {
+      const uint32_t idx = table.rows[row_idx].node_idx;
       if (!explanations_enabled_) {
         return enode_meta_[idx].owner;
       }
 
+      clean_ = false;
       Id existing = enode_orig_ids_[idx];
       auto uncanon_it = uncanonical_memo_.find(node);
       if (uncanon_it != uncanonical_memo_.end()) {
@@ -1145,7 +1472,9 @@ public:
       recordUnion(existing, dup_id, Justification::congruence());
       return dup_id;
     }
+    clean_ = false;
     ++total_memo_entries_;
+    noteInsertedGeneralNode(table, op_id, new_nidx, gen_nodes.back());
 
     finishNewEClassWithOp(new_id, new_nidx, node, op_id);
     return new_id;
@@ -1191,22 +1520,43 @@ public:
       return std::nullopt;
     }
     const OpTable &table = op_tables_[op_id];
-    if (table.use_binary_memo) {
-      const auto &ch = canonical.children();
-      uint64_t key = BinaryMemoTable::packKey(ch[0], ch[1]);
-      const auto *slot = table.binary_memo.find(key, fastMix64(key));
-      return slot ? std::optional<Id>(find(slot->owner)) : std::nullopt;
+    if constexpr (kSupportsCompactMemo) {
+      if (table.use_binary_memo) {
+        const auto &ch = canonical.children();
+        uint64_t key = BinaryMemoTable::packKey(ch[0], ch[1]);
+        const auto *slot = table.binary_memo.find(key, fastMix64(key));
+        return slot ? std::optional<Id>(find(slot->owner)) : std::nullopt;
+      }
+      if (table.use_unary_memo) {
+        uint64_t key = static_cast<uint64_t>(canonical.children()[0].value());
+        const auto *slot = table.binary_memo.find(key, fastMix64(key));
+        return slot ? std::optional<Id>(find(slot->owner)) : std::nullopt;
+      }
+      if (table.is_singleton_leaf) {
+        if (table.singleton_nidx == UINT32_MAX) {
+          return std::nullopt;
+        }
+        return find(enode_meta_[table.singleton_nidx].owner);
+      }
     }
     const uint64_t h = hashNode(canonical);
-    const uint32_t idx = memo_index_.find(h, [&](uint32_t i) {
-      const auto &m = enode_meta_[i];
-      const auto &g = op_payloads_[m.opId()].general_nodes[m.op_row];
-      return g.hash == h && g.node == canonical;
-    });
-    if (idx == CompactHashIndex::kInvalid) {
+    const auto &payload = op_payloads_[op_id];
+    const auto &gen_nodes = payload.general_nodes;
+    const auto &gen_hashes = payload.general_hashes;
+    if (!table.general_memo_built) {
+      if (table.rows.size() == 1 && !table.rows[0].isDead() &&
+          gen_hashes[0] == h && gen_nodes[0] == canonical) {
+        return find(table.rows[0].eclass);
+      }
       return std::nullopt;
     }
-    return find(enode_meta_[idx].owner);
+    const uint32_t row_idx = payload.general_memo.find(h, [&](uint32_t r) {
+      return gen_hashes[r] == h && gen_nodes[r] == canonical;
+    });
+    if (row_idx == CompactHashIndex::kInvalid) {
+      return std::nullopt;
+    }
+    return find(table.rows[row_idx].eclass);
   }
 
   std::optional<Id> lookupExpr(const RecExpr<L> &expr) const {
@@ -1519,6 +1869,7 @@ public:
   }
 
   void setAnalysisData(Id id, Data data) {
+    clean_ = false;
     Id canonical = findMut(id);
     auto &klass = classAtMut(canonical);
     klass.data = std::move(data);
@@ -1527,6 +1878,11 @@ public:
   }
 
   size_t rebuild() {
+    if (clean_ && !has_unions_since_rebuild_ && dirty_enodes_.empty() &&
+        analysis_pending_.empty() && dirty_ops_.empty() &&
+        rebuilt_enodes_.empty() && owner_changed_enodes_.empty()) {
+      return 0;
+    }
     size_t unions = processPending();
     finalizeOpTables();
     completed_version_ = epoch_;
@@ -1695,29 +2051,410 @@ private:
     return *classes_[id.index()];
   }
 
-  uint32_t getOrCreateOpId(const typename L::Discriminant &disc,
-                           const L *sample = nullptr) {
-    auto it = op_ids_.find(disc);
-    if (it != op_ids_.end()) {
-      return it->second;
+  static uint64_t nextTemplateId() noexcept {
+    static std::atomic<uint64_t> counter{1};
+    return counter.fetch_add(1, std::memory_order_relaxed);
+  }
+
+  struct CompactScratchSlot {
+    uint64_t template_id = 0;
+    std::optional<L> node;
+  };
+  static constexpr size_t kCompactScratchDepth = 16;
+  struct CompactScratchPool {
+    std::array<CompactScratchSlot, kCompactScratchDepth> slots{};
+    std::vector<std::unique_ptr<CompactScratchSlot>> overflow;
+    size_t depth = 0;
+  };
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  static CompactScratchPool &compactScratchPool() noexcept {
+    static thread_local CompactScratchPool pool;
+    return pool;
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  L &acquireCompactScratch(CompactScratchPool *&pool, uint32_t op_id, Id c0,
+                           Id c1, bool is_binary) const {
+    if constexpr (kSupportsCompactMemo) {
+      if (!pool) {
+        pool = &compactScratchPool();
+      }
+      const auto &payload = op_payloads_[op_id];
+      const uint64_t tid = payload.template_id;
+      const size_t d = pool->depth;
+      CompactScratchSlot *slot = nullptr;
+      if (d < kCompactScratchDepth) {
+        slot = &pool->slots[d];
+      } else {
+        const size_t over_idx = d - kCompactScratchDepth;
+        while (pool->overflow.size() <= over_idx) {
+          pool->overflow.push_back(std::make_unique<CompactScratchSlot>());
+        }
+        slot = pool->overflow[over_idx].get();
+      }
+      if (slot->template_id != tid) {
+        assignScratchNode(slot->node, *payload.binary_template);
+        slot->template_id = tid;
+      }
+      auto &&ch = slot->node->childrenMut();
+      ch[0] = c0;
+      if (is_binary) {
+        ch[1] = c1;
+      }
+      pool->depth = d + 1;
+      return *slot->node;
+    } else {
+      assert(false && "Compact scratch requested for non-compact language");
+      return *compactScratchPool().slots[0].node;
     }
+  }
+
+  static void assignScratchNode(std::optional<L> &slot, const L &src) {
+    if constexpr (std::is_copy_assignable_v<L>) {
+      if (slot.has_value()) {
+        *slot = src;
+        return;
+      }
+    }
+    slot.emplace(src);
+  }
+
+  void noteInsertedGeneralNode(OpTable &table, uint32_t op_id, uint32_t nidx,
+                               const L &node) {
+    const uint8_t arity =
+        static_cast<uint8_t>(std::min<size_t>(node.children().size(), 255));
+    if (arity < table.min_arity) {
+      table.min_arity = arity;
+    }
+    if (arity > table.max_arity) {
+      table.max_arity = arity;
+    }
+    if (!table.may_have_children && !node.children().empty()) {
+      table.may_have_children = true;
+      table.single_leaf_nidx = UINT32_MAX;
+      non_leaf_op_ids_.push_back(op_id);
+    }
+    if (table.is_singleton_leaf && table.singleton_nidx == UINT32_MAX) {
+      table.singleton_nidx = nidx;
+    }
+    if (!table.may_have_children && !explanations_enabled_) {
+      if (table.rows.size() == 1) {
+        table.single_leaf_nidx = nidx;
+      } else {
+        table.single_leaf_nidx = UINT32_MAX;
+      }
+    }
+  }
+
+  using DiscriminantArg = std::conditional_t<
+      sizeof(typename L::Discriminant) <= 16 &&
+          std::is_trivially_copyable_v<typename L::Discriminant>,
+      typename L::Discriminant, const typename L::Discriminant &>;
+
+  inline uint32_t getOrCreateOpId(DiscriminantArg disc,
+                                  const L *sample = nullptr) {
+    if (last_op_id_ != kInvalidOpId &&
+        op_discriminants_[last_op_id_] == disc) {
+      return last_op_id_;
+    }
+    if (prev_op_id_ != kInvalidOpId &&
+        op_discriminants_[prev_op_id_] == disc) {
+      std::swap(last_op_id_, prev_op_id_);
+      return last_op_id_;
+    }
+    return getOrCreateOpIdSlow(disc, sample);
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  uint32_t getOrCreateOpIdSlow(DiscriminantArg disc, const L *sample) {
+    auto it = op_ids_.find(disc);
+    uint32_t id = (it != op_ids_.end()) ? it->second
+                                        : createOpIdSlow(disc, sample);
+    if (last_op_id_ != id) {
+      prev_op_id_ = last_op_id_;
+      last_op_id_ = id;
+    }
+    return id;
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  uint32_t createOpIdSlow(DiscriminantArg disc, const L *sample) {
     uint32_t id = static_cast<uint32_t>(op_tables_.size());
     op_ids_.try_emplace(disc, id);
     OpTable table;
     table.op_id = id;
     OpPayload payload;
-    if constexpr (kIsNoAnalysis) {
+    const bool has_children = (sample == nullptr) || !sample->children().empty();
+    table.may_have_children = has_children;
+    if constexpr (kSupportsCompactMemo && kIsNoAnalysis) {
       if (!explanations_enabled_ && sample != nullptr &&
-          sample->children().size() == 2 && discriminantImpliesMatch(*sample)) {
-        table.use_binary_memo = true;
-        payload.binary_template.emplace(*sample);
+          discriminantImpliesMatch(*sample)) {
+        const size_t arity = sample->children().size();
+        if (arity == 0) {
+          table.is_singleton_leaf = true;
+          table.fast_kind = OpTable::FastSingleton;
+        } else if (arity == 1) {
+          table.use_unary_memo = true;
+          table.fast_kind = OpTable::FastUnary;
+          payload.binary_template.emplace(*sample);
+          payload.template_id = nextTemplateId();
+        } else if (arity == 2) {
+          table.use_binary_memo = true;
+          table.fast_kind = OpTable::FastBinary;
+          payload.binary_template.emplace(*sample);
+          payload.template_id = nextTemplateId();
+        }
       }
     }
     op_tables_.push_back(std::move(table));
     op_payloads_.push_back(std::move(payload));
     op_discriminants_.push_back(disc);
     op_dirty_marks_.push_back(0);
+    if (has_children) {
+      non_leaf_op_ids_.push_back(id);
+    }
     return id;
+  }
+
+  static void promoteToGeneralMemo(OpTable &table, OpPayload &payload) {
+    if (table.rows.size() == 1 && !table.rows[0].isDead()) {
+      const uint64_t h0 = payload.general_hashes[0];
+      payload.general_memo.findOrInsert(
+          h0, [](uint32_t) { return false; }, []() { return 0u; },
+          [&](uint32_t r) { return payload.general_hashes[r]; });
+    }
+    table.general_memo_built = true;
+  }
+
+  Id finishInsertedGeneralNode(uint32_t op_id, Id new_id, uint32_t new_nidx,
+                               const L &orig_for_class) {
+    OpTable &table = op_tables_[op_id];
+    clean_ = false;
+    ++total_memo_entries_;
+    noteInsertedGeneralNode(table, op_id, new_nidx, orig_for_class);
+    finishNewEClassWithOp(new_id, new_nidx, orig_for_class, op_id);
+    if constexpr (kIsNoAnalysis) {
+      if (!explanations_enabled_) {
+        return new_id;
+      }
+    }
+    return findMut(new_id);
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  uint32_t appendGeneralRowMove(uint32_t op_id, uint64_t h, L &canonical) {
+    OpTable &table = op_tables_[op_id];
+    auto &payload = op_payloads_[op_id];
+    const Id new_id = union_find_.makeSet();
+    const uint32_t new_nidx = static_cast<uint32_t>(enode_meta_.size());
+    const uint32_t r = static_cast<uint32_t>(table.rows.size());
+    enode_meta_.emplace_back(new_id, op_id, r, ClassMeta::kNil);
+    table.rows.push_back(makeOpRow(new_id, new_nidx, epoch_, canonical));
+    payload.general_hashes.push_back(h);
+    if constexpr (kIsNoAnalysis) {
+      if (!explanations_enabled_) {
+        payload.general_nodes.push_back(std::move(canonical));
+      } else {
+        payload.general_nodes.push_back(canonical);
+      }
+    } else {
+      payload.general_nodes.push_back(canonical);
+    }
+    return r;
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  uint32_t appendGeneralRowConst(uint32_t op_id, uint64_t h,
+                                 const L &canonical) {
+    OpTable &table = op_tables_[op_id];
+    auto &payload = op_payloads_[op_id];
+    const Id new_id = union_find_.makeSet();
+    const uint32_t new_nidx = static_cast<uint32_t>(enode_meta_.size());
+    const uint32_t r = static_cast<uint32_t>(table.rows.size());
+    enode_meta_.emplace_back(new_id, op_id, r, ClassMeta::kNil);
+    table.rows.push_back(makeOpRow(new_id, new_nidx, epoch_, canonical));
+    payload.general_hashes.push_back(h);
+    payload.general_nodes.push_back(canonical);
+    return r;
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  Id finishInsertedGeneralNodeMove(uint32_t op_id, uint32_t row_idx,
+                                   const L &canonical) {
+    const OpRow &row = op_tables_[op_id].rows[row_idx];
+    const Id new_id = row.eclass;
+    const uint32_t new_nidx = row.node_idx;
+    if constexpr (kIsNoAnalysis) {
+      if (!explanations_enabled_) {
+        return finishInsertedGeneralNode(
+            op_id, new_id, new_nidx, op_payloads_[op_id].general_nodes[row_idx]);
+      }
+    }
+    return finishInsertedGeneralNode(op_id, new_id, new_nidx, canonical);
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  Id finishInsertedGeneralNodeCopy(uint32_t op_id, uint32_t row_idx,
+                                   const L &canonical, bool needs_orig_copy) {
+    const OpRow &row = op_tables_[op_id].rows[row_idx];
+    const Id new_id = row.eclass;
+    const uint32_t new_nidx = row.node_idx;
+    if constexpr (kIsNoAnalysis) {
+      if (!explanations_enabled_) {
+        return finishInsertedGeneralNode(
+            op_id, new_id, new_nidx, op_payloads_[op_id].general_nodes[row_idx]);
+      }
+    }
+    if (needs_orig_copy) {
+      L safe_orig(canonical);
+      return finishInsertedGeneralNode(op_id, new_id, new_nidx, safe_orig);
+    }
+    return finishInsertedGeneralNode(op_id, new_id, new_nidx, canonical);
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  Id insertGeneralMissMove(uint32_t op_id, uint64_t h, L &canonical) {
+    auto &payload = op_payloads_[op_id];
+    auto &gen_hashes = payload.general_hashes;
+    auto [row_idx, inserted] = payload.general_memo.findOrInsert(
+        h, [](uint32_t) { return false; },
+        [this, op_id, h, &canonical]() {
+          return appendGeneralRowMove(op_id, h, canonical);
+        },
+        [&gen_hashes](uint32_t r) { return gen_hashes[r]; });
+    (void)inserted;
+    return finishInsertedGeneralNodeMove(op_id, row_idx, canonical);
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  Id insertGeneralMissConst(uint32_t op_id, uint64_t h, const L &canonical,
+                            bool needs_orig_copy) {
+    auto &payload = op_payloads_[op_id];
+    auto &gen_hashes = payload.general_hashes;
+    auto [row_idx, inserted] = payload.general_memo.findOrInsert(
+        h, [](uint32_t) { return false; },
+        [this, op_id, h, &canonical]() {
+          return appendGeneralRowConst(op_id, h, canonical);
+        },
+        [&gen_hashes](uint32_t r) { return gen_hashes[r]; });
+    (void)inserted;
+    return finishInsertedGeneralNodeCopy(op_id, row_idx, canonical,
+                                         needs_orig_copy);
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  Id addGeneralUnindexedMove(uint32_t op_id, L &canonical) {
+    OpTable &table = op_tables_[op_id];
+    auto &payload = op_payloads_[op_id];
+    auto &gen_hashes = payload.general_hashes;
+    auto &gen_nodes = payload.general_nodes;
+    if (table.single_leaf_nidx != UINT32_MAX && gen_nodes[0] == canonical) {
+      Id own = findMut(enode_meta_[table.single_leaf_nidx].owner);
+      enode_meta_[table.single_leaf_nidx].owner = own;
+      return own;
+    }
+    canonicalizeInPlaceMut(canonical);
+    const uint64_t h = hashNode(canonical);
+    if (table.rows.size() == 1 && !table.rows[0].isDead() &&
+        gen_hashes[0] == h && gen_nodes[0] == canonical) {
+      return findMut(table.rows[0].eclass);
+    }
+    if (table.rows.empty()) {
+      Id new_id = union_find_.makeSet();
+      uint32_t new_nidx = static_cast<uint32_t>(enode_meta_.size());
+      enode_meta_.emplace_back(new_id, op_id, 0u, ClassMeta::kNil);
+      table.rows.push_back(makeOpRow(new_id, new_nidx, epoch_, canonical));
+      gen_hashes.push_back(h);
+      if constexpr (kIsNoAnalysis) {
+        if (!explanations_enabled_) {
+          gen_nodes.push_back(std::move(canonical));
+          return finishInsertedGeneralNode(op_id, new_id, new_nidx,
+                                           gen_nodes.back());
+        }
+      }
+      gen_nodes.push_back(canonical);
+      return finishInsertedGeneralNode(op_id, new_id, new_nidx, canonical);
+    }
+    promoteToGeneralMemo(table, payload);
+    return insertGeneralMissMove(op_id, h, canonical);
+  }
+
+#if defined(__GNUC__) || defined(__clang__)
+  __attribute__((noinline))
+#endif
+  Id addGeneralUnindexedConst(uint32_t op_id, const L &node) {
+    OpTable &table = op_tables_[op_id];
+    auto &payload = op_payloads_[op_id];
+    auto &gen_hashes = payload.general_hashes;
+    auto &gen_nodes = payload.general_nodes;
+    if (table.single_leaf_nidx != UINT32_MAX && gen_nodes[0] == node) {
+      Id own = findMut(enode_meta_[table.single_leaf_nidx].owner);
+      enode_meta_[table.single_leaf_nidx].owner = own;
+      return own;
+    }
+    bool all_roots = true;
+    for (Id c : node.children()) {
+      if (findMut(c) != c) {
+        all_roots = false;
+        break;
+      }
+    }
+    const L *canon_ptr = &node;
+    if (!all_roots) {
+      assignScratchNode(canon_scratch_.node, node);
+      canonicalizeInPlaceMut(*canon_scratch_.node);
+      canon_ptr = &(*canon_scratch_.node);
+    }
+    const L &canonical = *canon_ptr;
+    const uint64_t h = hashNode(canonical);
+    if (table.rows.size() == 1 && !table.rows[0].isDead() &&
+        gen_hashes[0] == h && gen_nodes[0] == canonical) {
+      return findMut(table.rows[0].eclass);
+    }
+    if (table.rows.empty()) {
+      Id new_id = union_find_.makeSet();
+      uint32_t new_nidx = static_cast<uint32_t>(enode_meta_.size());
+      enode_meta_.emplace_back(new_id, op_id, 0u, ClassMeta::kNil);
+      table.rows.push_back(makeOpRow(new_id, new_nidx, epoch_, canonical));
+      gen_hashes.push_back(h);
+      gen_nodes.push_back(canonical);
+      if constexpr (kIsNoAnalysis) {
+        if (!explanations_enabled_) {
+          return finishInsertedGeneralNode(op_id, new_id, new_nidx,
+                                           gen_nodes.back());
+        }
+      }
+      if (!all_roots) {
+        L safe_orig(canonical);
+        return finishInsertedGeneralNode(op_id, new_id, new_nidx, safe_orig);
+      }
+      return finishInsertedGeneralNode(op_id, new_id, new_nidx, canonical);
+    }
+    promoteToGeneralMemo(table, payload);
+    return insertGeneralMissConst(op_id, h, canonical, !all_roots);
   }
 
   static OpRow makeOpRow(Id owner, uint32_t nidx, uint32_t ver,
@@ -1801,6 +2538,9 @@ private:
     if (parent_indexed_until_ >= total) {
       return;
     }
+    if (!dirty_out && !clean_) {
+      dirty_out = &dirty_enodes_;
+    }
     const size_t n_classes = union_find_.size();
     if (parent_meta_.size() < n_classes) {
       parent_meta_.resize(n_classes);
@@ -1815,19 +2555,32 @@ private:
         continue;
       }
       const uint32_t op_id = m.opId();
-      if (m.isBinary()) {
-        const OpRow &row = op_tables_[op_id].rows[m.op_row];
-        Id c0 = union_find_.find(row.c0);
-        Id c1 = union_find_.find(row.c1);
-        pushParentEdge(c0, nidx);
-        if (c1 != c0) {
-          pushParentEdge(c1, nidx);
+      if constexpr (kSupportsCompactMemo) {
+        if (m.isBinary()) {
+          const OpRow &row = op_tables_[op_id].rows[m.op_row];
+          Id c0 = union_find_.find(row.c0);
+          Id c1 = union_find_.find(row.c1);
+          pushParentEdge(c0, nidx);
+          if (c1 != c0) {
+            pushParentEdge(c1, nidx);
+          }
+          if (dirty_out && (c0 != row.c0 || c1 != row.c1)) {
+            dirty_out->push_back(nidx);
+          }
+          continue;
         }
-        if (dirty_out && (c0 != row.c0 || c1 != row.c1)) {
-          dirty_out->push_back(nidx);
+        if (m.isUnary()) {
+          const OpRow &row = op_tables_[op_id].rows[m.op_row];
+          Id c0 = union_find_.find(row.c0);
+          pushParentEdge(c0, nidx);
+          if (dirty_out && c0 != row.c0) {
+            dirty_out->push_back(nidx);
+          }
+          continue;
         }
-      } else {
-        const auto &ch = op_payloads_[op_id].general_nodes[m.op_row].node.children();
+      }
+      {
+        const auto &ch = op_payloads_[op_id].general_nodes[m.op_row].children();
         const size_t arity = ch.size();
         bool dirty = false;
         if (arity == 1) {
@@ -2064,11 +2817,16 @@ private:
           nodes_.push_back(
               general_orig_nodes_[e.op_or_general & OrigEntry::kIndexMask]);
         } else {
-          L node = *op_payloads_[e.op_or_general].binary_template;
-          auto &&ch = node.childrenMut();
-          ch[0] = e.c0;
-          ch[1] = e.c1;
-          nodes_.push_back(std::move(node));
+          if constexpr (kSupportsCompactMemo) {
+            const auto &tbl = op_tables_[e.op_or_general];
+            L node = *op_payloads_[e.op_or_general].binary_template;
+            auto &&ch = node.childrenMut();
+            ch[0] = e.c0;
+            if (tbl.use_binary_memo) {
+              ch[1] = e.c1;
+            }
+            nodes_.push_back(std::move(node));
+          }
         }
       }
     }
@@ -2123,7 +2881,7 @@ private:
     cm.setAlive(1);
 
     const auto &m = enode_meta_[nidx];
-    const L &canon_node = op_payloads_[op_id].general_nodes[m.op_row].node;
+    const L &canon_node = op_payloads_[op_id].general_nodes[m.op_row];
 
     if constexpr (!kIsNoAnalysis) {
       if (classes_.size() <= idx) {
@@ -2238,27 +2996,58 @@ private:
 
   void canonicalizeInPlaceMut(L &node) noexcept {
     for (Id &child : node.childrenMut()) {
-      child = findMut(child);
+      Id root = findMut(child);
+      if (root != child) {
+        child = root;
+      }
     }
   }
 
   std::optional<Id> memoLookup(const L &node) const noexcept {
     uint32_t op_id = findOpId(node.discriminant());
-    if (op_id != kInvalidOpId && op_tables_[op_id].use_binary_memo) {
-      const auto &ch = node.children();
-      uint64_t key = BinaryMemoTable::packKey(ch[0], ch[1]);
-      const auto *slot = op_tables_[op_id].binary_memo.find(key, fastMix64(key));
-      return slot ? std::optional<Id>(slot->owner) : std::nullopt;
-    }
-    const uint64_t h = hashNode(node);
-    const uint32_t idx = memo_index_.find(h, [&](uint32_t i) {
-      const auto &m = enode_meta_[i];
-      const auto &g = op_payloads_[m.opId()].general_nodes[m.op_row];
-      return g.hash == h && g.node == node;
-    });
-    if (idx == CompactHashIndex::kInvalid) {
+    if (op_id == kInvalidOpId) {
       return std::nullopt;
     }
+    const OpTable &table = op_tables_[op_id];
+    if constexpr (kSupportsCompactMemo) {
+      if (table.use_binary_memo) {
+        const auto &ch = node.children();
+        uint64_t key = BinaryMemoTable::packKey(ch[0], ch[1]);
+        const auto *slot = table.binary_memo.find(key, fastMix64(key));
+        return slot ? std::optional<Id>(slot->owner) : std::nullopt;
+      }
+      if (table.use_unary_memo) {
+        uint64_t key = static_cast<uint64_t>(node.children()[0].value());
+        const auto *slot = table.binary_memo.find(key, fastMix64(key));
+        return slot ? std::optional<Id>(slot->owner) : std::nullopt;
+      }
+      if (table.is_singleton_leaf) {
+        if (table.singleton_nidx == UINT32_MAX) {
+          return std::nullopt;
+        }
+        return explanations_enabled_ ? enode_orig_ids_[table.singleton_nidx]
+                                     : enode_meta_[table.singleton_nidx].owner;
+      }
+    }
+    const uint64_t h = hashNode(node);
+    const auto &payload = op_payloads_[op_id];
+    const auto &gen_hashes = payload.general_hashes;
+    const auto &gen_nodes = payload.general_nodes;
+    uint32_t row_idx = CompactHashIndex::kInvalid;
+    if (!table.general_memo_built) {
+      if (table.rows.size() == 1 && !table.rows[0].isDead() &&
+          gen_hashes[0] == h && gen_nodes[0] == node) {
+        row_idx = 0;
+      }
+    } else {
+      row_idx = payload.general_memo.find(h, [&](uint32_t r) {
+        return gen_hashes[r] == h && gen_nodes[r] == node;
+      });
+    }
+    if (row_idx == CompactHashIndex::kInvalid) {
+      return std::nullopt;
+    }
+    const uint32_t idx = table.rows[row_idx].node_idx;
     return explanations_enabled_ ? enode_orig_ids_[idx]
                                  : enode_meta_[idx].owner;
   }
@@ -2632,29 +3421,51 @@ private:
 
     const uint32_t old_row_idx = m.op_row;
     OpRow &old_row = table.rows[old_row_idx];
-    if (m.isBinary()) {
-      if (old_row.version == epoch_) {
-        old_row.eclass = owner;
-      } else {
-        OpRow copy = old_row;
-        copy.eclass = owner;
-        copy.version = epoch_;
-        old_row.eclass = OpRow::kDeadClass;
-        ++table.dead_count;
-        m.op_row = static_cast<uint32_t>(table.rows.size());
-        table.rows.push_back(copy);
+    if constexpr (kSupportsCompactMemo) {
+      if (m.isCompact()) {
+        if (old_row.version == epoch_) {
+          old_row.eclass = owner;
+        } else {
+          OpRow copy = old_row;
+          copy.eclass = owner;
+          copy.version = epoch_;
+          old_row.eclass = OpRow::kDeadClass;
+          ++table.dead_count;
+          m.op_row = static_cast<uint32_t>(table.rows.size());
+          table.rows.push_back(copy);
+        }
+        ++table.mutation_generation;
+        markOpDirty(op_id);
+        return;
       }
-    } else {
-      auto &gen_nodes = op_payloads_[op_id].general_nodes;
+    }
+    {
+      auto &payload = op_payloads_[op_id];
+      auto &gen_hashes = payload.general_hashes;
+      auto &gen_nodes = payload.general_nodes;
       if (old_row.version == epoch_) {
-        old_row = makeOpRow(owner, nidx, epoch_, gen_nodes[old_row_idx].node);
+        old_row = makeOpRow(owner, nidx, epoch_, gen_nodes[old_row_idx]);
       } else {
         old_row.eclass = OpRow::kDeadClass;
         ++table.dead_count;
-        m.op_row = static_cast<uint32_t>(table.rows.size());
-        GeneralEnode moved = std::move(gen_nodes[old_row_idx]);
-        table.rows.push_back(makeOpRow(owner, nidx, epoch_, moved.node));
+        const uint32_t new_row_idx = static_cast<uint32_t>(table.rows.size());
+        m.op_row = new_row_idx;
+        table.single_leaf_nidx = UINT32_MAX;
+        uint64_t moved_hash = gen_hashes[old_row_idx];
+        L moved = std::move(gen_nodes[old_row_idx]);
+        table.rows.push_back(makeOpRow(owner, nidx, epoch_, moved));
+        gen_hashes.push_back(moved_hash);
         gen_nodes.push_back(std::move(moved));
+        if (table.general_memo_built) {
+          payload.general_memo.erase(
+              moved_hash, [&](uint32_t r) { return r == old_row_idx; });
+        } else {
+          table.general_memo_built = true;
+        }
+        payload.general_memo.findOrInsert(
+            moved_hash, [](uint32_t) { return false; },
+            [&]() { return new_row_idx; },
+            [&](uint32_t r) { return gen_hashes[r]; });
       }
     }
     ++table.mutation_generation;
@@ -2677,14 +3488,19 @@ private:
       OpTable &table = op_tables_[op_id];
 
       if (table.dead_count > 0 && table.dead_count * 4 >= table.rows.size()) {
-        auto &gen_nodes = op_payloads_[op_id].general_nodes;
-        const bool has_gen = !table.use_binary_memo;
+        auto &payload = op_payloads_[op_id];
+        auto &gen_hashes = payload.general_hashes;
+        auto &gen_nodes = payload.general_nodes;
+        const bool has_gen =
+            !kSupportsCompactMemo ||
+            (!table.use_binary_memo && !table.use_unary_memo);
         uint32_t write = 0;
         for (uint32_t read = 0; read < table.rows.size(); ++read) {
           if (!table.rows[read].isDead()) {
             if (write != read) {
               table.rows[write] = table.rows[read];
               if (has_gen) {
+                gen_hashes[write] = gen_hashes[read];
                 gen_nodes[write] = std::move(gen_nodes[read]);
               }
             }
@@ -2694,7 +3510,25 @@ private:
         }
         table.rows.resize(write);
         if (has_gen) {
+          gen_hashes.resize(write);
           gen_nodes.erase(gen_nodes.begin() + write, gen_nodes.end());
+          if (!table.may_have_children && !explanations_enabled_) {
+            table.single_leaf_nidx =
+                (write == 1) ? table.rows[0].node_idx : UINT32_MAX;
+          }
+          payload.general_memo = CompactHashIndex();
+          if (write >= 2) {
+            table.general_memo_built = true;
+            for (uint32_t w = 0; w < write; ++w) {
+              const uint64_t wh = gen_hashes[w];
+              payload.general_memo.findOrInsert(
+                  wh, [](uint32_t) { return false; },
+                  [&]() { return w; },
+                  [&](uint32_t r) { return gen_hashes[r]; });
+            }
+          } else {
+            table.general_memo_built = false;
+          }
         }
         table.dead_count = 0;
         table.version_offsets.clear();
@@ -2740,55 +3574,66 @@ private:
 
     const uint32_t op_id = m.opId();
     OpTable &table = op_tables_[op_id];
-    if (m.isBinary()) {
-      OpRow &row = table.rows[m.op_row];
-      const Id old_c0 = row.c0;
-      const Id old_c1 = row.c1;
-      const Id new_c0 = findMut(old_c0);
-      const Id new_c1 = findMut(old_c1);
-      if (new_c0 == old_c0 && new_c1 == old_c1) {
-        return 0;
-      }
-      const uint64_t old_key = BinaryMemoTable::packKey(old_c0, old_c1);
-      if (table.binary_memo.erase(old_key, fastMix64(old_key), nidx)) {
-        --total_memo_entries_;
-      }
-      row.c0 = new_c0;
-      row.c1 = new_c1;
-      const uint64_t new_key = BinaryMemoTable::packKey(new_c0, new_c1);
-      const uint64_t new_h = fastMix64(new_key);
-      Id owner = findMut(m.owner);
-      m.owner = owner;
+    if constexpr (kSupportsCompactMemo) {
+      if (m.isCompact()) {
+        OpRow &row = table.rows[m.op_row];
+        const bool is_bin = m.isBinary();
+        const Id old_c0 = row.c0;
+        const Id old_c1 = is_bin ? row.c1 : Id(0);
+        const Id new_c0 = findMut(old_c0);
+        const Id new_c1 = is_bin ? findMut(old_c1) : Id(0);
+        if (new_c0 == old_c0 && new_c1 == old_c1) {
+          return 0;
+        }
+        const uint64_t old_key =
+            is_bin ? BinaryMemoTable::packKey(old_c0, old_c1)
+                   : static_cast<uint64_t>(old_c0.value());
+        if (table.binary_memo.erase(old_key, fastMix64(old_key), nidx)) {
+          --total_memo_entries_;
+        }
+        row.c0 = new_c0;
+        if (is_bin) {
+          row.c1 = new_c1;
+        }
+        const uint64_t new_key =
+            is_bin ? BinaryMemoTable::packKey(new_c0, new_c1)
+                   : static_cast<uint64_t>(new_c0.value());
+        const uint64_t new_h = fastMix64(new_key);
+        Id owner = findMut(m.owner);
+        m.owner = owner;
 
-      auto [slot, inserted] = table.binary_memo.findOrInsert(
-          new_key, new_h,
-          [&]() -> std::pair<uint32_t, Id> { return {nidx, owner}; });
-      if (inserted) {
-        ++total_memo_entries_;
-        rebuilt_enodes_.push_back(nidx);
+        auto [slot, inserted] = table.binary_memo.findOrInsert(
+            new_key, new_h,
+            [&]() -> std::pair<uint32_t, Id> { return {nidx, owner}; });
+        if (inserted) {
+          ++total_memo_entries_;
+          rebuilt_enodes_.push_back(nidx);
+          return 0;
+        }
+        m.setDead();
+        --live_node_count_;
+        if (!row.isDead()) {
+          row.eclass = OpRow::kDeadClass;
+          ++table.dead_count;
+          --table.live_count;
+          markOpDirty(op_id);
+        }
+        Id existing_owner = findMut(slot->owner);
+        slot->owner = existing_owner;
+        if (existing_owner != owner) {
+          auto [merged, did] = uniteDistinctFast(existing_owner, owner);
+          slot->owner = merged;
+          enode_meta_[slot->nidx].owner = merged;
+          return did ? 1 : 0;
+        }
         return 0;
       }
-      m.setDead();
-      --live_node_count_;
-      if (!row.isDead()) {
-        row.eclass = OpRow::kDeadClass;
-        ++table.dead_count;
-        --table.live_count;
-        markOpDirty(op_id);
-      }
-      Id existing_owner = findMut(slot->owner);
-      slot->owner = existing_owner;
-      if (existing_owner != owner) {
-        auto [merged, did] = uniteDistinctFast(existing_owner, owner);
-        slot->owner = merged;
-        enode_meta_[slot->nidx].owner = merged;
-        return did ? 1 : 0;
-      }
-      return 0;
     }
 
-    auto &gen = op_payloads_[op_id].general_nodes[m.op_row];
-    L &node = gen.node;
+    auto &payload = op_payloads_[op_id];
+    auto &gen_hashes = payload.general_hashes;
+    auto &gen_nodes = payload.general_nodes;
+    L &node = gen_nodes[m.op_row];
     bool changed = false;
     auto &&ch = node.childrenMut();
     for (Id c : ch) {
@@ -2801,32 +3646,44 @@ private:
       return 0;
     }
 
-    const uint64_t old_hash = gen.hash;
-    if (memo_index_.erase(old_hash, [&](uint32_t idx) { return idx == nidx; })) {
-      --total_memo_entries_;
+    const uint64_t old_hash = gen_hashes[m.op_row];
+    if (table.general_memo_built) {
+      if (payload.general_memo.erase(old_hash,
+                                     [&](uint32_t r) { return r == m.op_row; })) {
+        --total_memo_entries_;
+      }
     }
 
     for (Id &c : ch) {
-      c = findMut(c);
+      Id root = findMut(c);
+      if (root != c) {
+        c = root;
+      }
     }
     const uint64_t new_hash = hashNode(node);
-    gen.hash = new_hash;
+    gen_hashes[m.op_row] = new_hash;
 
     Id owner = findMut(m.owner);
     m.owner = owner;
 
-    auto [existing_idx, inserted] = memo_index_.findOrInsert(
+    if (!table.general_memo_built) {
+      if constexpr (!kIsNoAnalysis) {
+        if (hasClass(owner)) {
+          classes_[owner.index()]->nodes_dirty = true;
+          markClassDirty(owner);
+        }
+      }
+      rebuilt_enodes_.push_back(nidx);
+      return 0;
+    }
+
+    auto [existing_row, inserted] = payload.general_memo.findOrInsert(
         new_hash,
-        [&](uint32_t idx) {
-          const auto &om = enode_meta_[idx];
-          const auto &og = op_payloads_[om.opId()].general_nodes[om.op_row];
-          return og.hash == new_hash && og.node == node;
+        [&](uint32_t r) {
+          return gen_hashes[r] == new_hash && gen_nodes[r] == node;
         },
-        [&]() { return nidx; },
-        [&](uint32_t idx) {
-          const auto &om = enode_meta_[idx];
-          return op_payloads_[om.opId()].general_nodes[om.op_row].hash;
-        });
+        [&]() { return m.op_row; },
+        [&](uint32_t r) { return gen_hashes[r]; });
 
     if (inserted) {
       ++total_memo_entries_;
@@ -2839,6 +3696,8 @@ private:
       rebuilt_enodes_.push_back(nidx);
       return 0;
     }
+
+    const uint32_t existing_idx = table.rows[existing_row].node_idx;
 
     m.setDead();
     --live_node_count_;
@@ -2911,9 +3770,17 @@ private:
 
     auto drainDirtyPrefetched = [&]() -> size_t {
       size_t round_unions = 0;
+      if constexpr (!kSupportsCompactMemo) {
+        for (size_t i = 0; i < dirty_enodes_.size(); ++i) {
+          round_unions += repairOneEnode(dirty_enodes_[i]);
+        }
+        dirty_enodes_.clear();
+        return round_unions;
+      }
       constexpr size_t kPfBatch = 32;
       uint32_t b_nidx[kPfBatch];
       uint32_t b_op[kPfBatch];
+      uint8_t b_is_bin[kPfBatch];
       Id b_nc0[kPfBatch];
       Id b_nc1[kPfBatch];
       uint64_t b_ok[kPfBatch];
@@ -2927,33 +3794,37 @@ private:
         const size_t batch_classes_before = class_count_;
         size_t nb = 0;
         // Pass 1: Precompute hashes & prefetch old+new BinaryMemoTable buckets
-        // concurrently for all binary nodes in this 32-element batch!
+        // concurrently for all compact unary/binary nodes in this batch!
         for (size_t i = base; i < end; ++i) {
           const uint32_t nidx = dirty_enodes_[i];
           const auto &m = enode_meta_[nidx];
           if (m.isDead()) {
             continue;
           }
-          if (!m.isBinary()) {
+          if (!m.isCompact()) {
             round_unions += repairOneEnode(nidx);
             continue;
           }
           const uint32_t op_id = m.opId();
           const OpTable &tbl = op_tables_[op_id];
           const OpRow &row = tbl.rows[m.op_row];
+          const bool is_bin = m.isBinary();
           const Id nc0 = findMut(row.c0);
-          const Id nc1 = findMut(row.c1);
-          if (nc0 == row.c0 && nc1 == row.c1) {
+          const Id nc1 = is_bin ? findMut(row.c1) : Id(0);
+          if (nc0 == row.c0 && (!is_bin || nc1 == row.c1)) {
             continue;
           }
-          const uint64_t ok = BinaryMemoTable::packKey(row.c0, row.c1);
+          const uint64_t ok = is_bin ? BinaryMemoTable::packKey(row.c0, row.c1)
+                                     : static_cast<uint64_t>(row.c0.value());
           const uint64_t oh = fastMix64(ok);
-          const uint64_t nk = BinaryMemoTable::packKey(nc0, nc1);
+          const uint64_t nk = is_bin ? BinaryMemoTable::packKey(nc0, nc1)
+                                     : static_cast<uint64_t>(nc0.value());
           const uint64_t nh = fastMix64(nk);
           tbl.binary_memo.prefetch(oh);
           tbl.binary_memo.prefetch(nh);
           b_nidx[nb] = nidx;
           b_op[nb] = op_id;
+          b_is_bin[nb] = is_bin ? 1 : 0;
           b_nc0[nb] = nc0;
           b_nc1[nb] = nc1;
           b_ok[nb] = ok;
@@ -2962,7 +3833,7 @@ private:
           b_nh[nb] = nh;
           ++nb;
         }
-        // Pass 2: Execute binary erase + findOrInsert from L1 cache using
+        // Pass 2: Execute compact erase + findOrInsert from L1 cache using
         // precomputed keys/hashes (re-canonicalizing only if a union happened
         // earlier in this 32-element batch)!
         for (size_t k = 0; k < nb; ++k) {
@@ -2972,6 +3843,7 @@ private:
             continue;
           }
           const uint32_t op_id = b_op[k];
+          const bool is_bin = b_is_bin[k] != 0;
           OpTable &table = op_tables_[op_id];
           OpRow &row = table.rows[m.op_row];
           Id new_c0 = b_nc0[k];
@@ -2980,11 +3852,17 @@ private:
           uint64_t new_h = b_nh[k];
           if (class_count_ != batch_classes_before) {
             Id fc0 = findMut(new_c0);
-            Id fc1 = findMut(new_c1);
-            if (fc0 != new_c0 || fc1 != new_c1) {
+            if (is_bin) {
+              Id fc1 = findMut(new_c1);
+              if (fc0 != new_c0 || fc1 != new_c1) {
+                new_c0 = fc0;
+                new_c1 = fc1;
+                new_key = BinaryMemoTable::packKey(new_c0, new_c1);
+                new_h = fastMix64(new_key);
+              }
+            } else if (fc0 != new_c0) {
               new_c0 = fc0;
-              new_c1 = fc1;
-              new_key = BinaryMemoTable::packKey(new_c0, new_c1);
+              new_key = static_cast<uint64_t>(new_c0.value());
               new_h = fastMix64(new_key);
             }
           }
@@ -2992,7 +3870,9 @@ private:
             --total_memo_entries_;
           }
           row.c0 = new_c0;
-          row.c1 = new_c1;
+          if (is_bin) {
+            row.c1 = new_c1;
+          }
           Id owner = findMut(m.owner);
           m.owner = owner;
 
@@ -3061,41 +3941,146 @@ private:
           const Id *uf = union_find_.parentsData();
           const uint32_t indexed = parent_indexed_until_;
 
-          // Pass 1: pure sequential scan using 66 KB L1-resident merged_bits_!
-          for (uint32_t op_id = 0; op_id < op_tables_.size(); ++op_id) {
+          // Pass 1: pure sequential scan over non-leaf ops using L1-resident
+          // merged_bits_ (skips all leaf op tables completely)!
+          for (uint32_t op_id : non_leaf_op_ids_) {
             OpTable &tbl = op_tables_[op_id];
             if (tbl.live_count == 0) {
               continue;
             }
             const OpRow *rows = tbl.rows.data();
             const size_t nrows = tbl.rows.size();
-            if (tbl.use_binary_memo) {
+            if constexpr (kSupportsCompactMemo) {
+              if (tbl.use_binary_memo) {
+                if (use_bitset && indexed == 0) {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead()) {
+                      continue;
+                    }
+                    const size_t i0 = row.c0.index();
+                    const size_t i1 = row.c1.index();
+                    if ((((mb[i0 >> 6] >> (i0 & 63)) |
+                          (mb[i1 >> 6] >> (i1 & 63))) &
+                         1ULL) == 0) {
+                      continue;
+                    }
+                    dirty_enodes_.push_back(row.node_idx);
+                  }
+                } else if (indexed == 0) {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead()) {
+                      continue;
+                    }
+                    if (uf[row.c0.index()] == row.c0 &&
+                        uf[row.c1.index()] == row.c1) {
+                      continue;
+                    }
+                    dirty_enodes_.push_back(row.node_idx);
+                  }
+                } else {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead() || row.node_idx < indexed) {
+                      continue;
+                    }
+                    if (uf[row.c0.index()] == row.c0 &&
+                        uf[row.c1.index()] == row.c1) {
+                      continue;
+                    }
+                    dirty_enodes_.push_back(row.node_idx);
+                  }
+                }
+                continue;
+              }
+              if (tbl.use_unary_memo) {
+                if (use_bitset && indexed == 0) {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead()) {
+                      continue;
+                    }
+                    const size_t i0 = row.c0.index();
+                    if (((mb[i0 >> 6] >> (i0 & 63)) & 1ULL) == 0) {
+                      continue;
+                    }
+                    dirty_enodes_.push_back(row.node_idx);
+                  }
+                } else if (indexed == 0) {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead()) {
+                      continue;
+                    }
+                    if (uf[row.c0.index()] == row.c0) {
+                      continue;
+                    }
+                    dirty_enodes_.push_back(row.node_idx);
+                  }
+                } else {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead() || row.node_idx < indexed) {
+                      continue;
+                    }
+                    if (uf[row.c0.index()] == row.c0) {
+                      continue;
+                    }
+                    dirty_enodes_.push_back(row.node_idx);
+                  }
+                }
+                continue;
+              }
+            }
+            {
+              if (use_bitset && indexed == 0 && tbl.min_arity == tbl.max_arity &&
+                  tbl.max_arity <= 2) {
+                if (tbl.min_arity == 0) {
+                  continue;
+                }
+                if (tbl.min_arity == 1) {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead()) {
+                      continue;
+                    }
+                    const size_t ci = row.c0.index();
+                    if ((mb[ci >> 6] >> (ci & 63)) & 1ULL) {
+                      dirty_enodes_.push_back(row.node_idx);
+                    }
+                  }
+                } else {
+                  for (size_t r = 0; r < nrows; ++r) {
+                    const OpRow &row = rows[r];
+                    if (row.isDead()) {
+                      continue;
+                    }
+                    const size_t i0 = row.c0.index();
+                    const size_t i1 = row.c1.index();
+                    if ((((mb[i0 >> 6] >> (i0 & 63)) |
+                          (mb[i1 >> 6] >> (i1 & 63))) &
+                         1ULL) != 0) {
+                      dirty_enodes_.push_back(row.node_idx);
+                    }
+                  }
+                }
+                continue;
+              }
+              auto &gen_nodes = op_payloads_[op_id].general_nodes;
               if (use_bitset && indexed == 0) {
                 for (size_t r = 0; r < nrows; ++r) {
                   const OpRow &row = rows[r];
                   if (row.isDead()) {
                     continue;
                   }
-                  const size_t i0 = row.c0.index();
-                  const size_t i1 = row.c1.index();
-                  if ((((mb[i0 >> 6] >> (i0 & 63)) |
-                        (mb[i1 >> 6] >> (i1 & 63))) &
-                       1ULL) == 0) {
-                    continue;
+                  for (Id c : gen_nodes[r].children()) {
+                    const size_t ci = c.index();
+                    if ((mb[ci >> 6] >> (ci & 63)) & 1ULL) {
+                      dirty_enodes_.push_back(row.node_idx);
+                      break;
+                    }
                   }
-                  dirty_enodes_.push_back(row.node_idx);
-                }
-              } else if (indexed == 0) {
-                for (size_t r = 0; r < nrows; ++r) {
-                  const OpRow &row = rows[r];
-                  if (row.isDead()) {
-                    continue;
-                  }
-                  if (uf[row.c0.index()] == row.c0 &&
-                      uf[row.c1.index()] == row.c1) {
-                    continue;
-                  }
-                  dirty_enodes_.push_back(row.node_idx);
                 }
               } else {
                 for (size_t r = 0; r < nrows; ++r) {
@@ -3103,24 +4088,11 @@ private:
                   if (row.isDead() || row.node_idx < indexed) {
                     continue;
                   }
-                  if (uf[row.c0.index()] == row.c0 &&
-                      uf[row.c1.index()] == row.c1) {
-                    continue;
-                  }
-                  dirty_enodes_.push_back(row.node_idx);
-                }
-              }
-            } else {
-              auto &gen_nodes = op_payloads_[op_id].general_nodes;
-              for (size_t r = 0; r < nrows; ++r) {
-                const OpRow &row = rows[r];
-                if (row.isDead() || row.node_idx < indexed) {
-                  continue;
-                }
-                for (Id c : gen_nodes[r].node.children()) {
-                  if (!union_find_.isRoot(c)) {
-                    dirty_enodes_.push_back(row.node_idx);
-                    break;
+                  for (Id c : gen_nodes[r].children()) {
+                    if (!union_find_.isRoot(c)) {
+                      dirty_enodes_.push_back(row.node_idx);
+                      break;
+                    }
                   }
                 }
               }
@@ -3253,26 +4225,49 @@ private:
     }
 
     assert(owners.size() == total_memo_entries_);
-    memo_index_.forEach([&](uint32_t idx) {
-      const auto &m = enode_meta_[idx];
-      assert(!m.isDead());
-      const L &node = op_payloads_[m.opId()].general_nodes[m.op_row].node;
-      auto it = owners.find(node);
-      assert(it != owners.end());
-      assert(find(it->second) == find(m.owner));
-    });
-    for (const auto &tbl : op_tables_) {
-      if (tbl.use_binary_memo) {
-        tbl.binary_memo.forEach([&](const BinaryMemoTable::Slot &slot) {
-          const auto &m = enode_meta_[slot.nidx];
+    size_t expected_memo = 0;
+    for (uint32_t op_id = 0; op_id < op_tables_.size(); ++op_id) {
+      const auto &tbl = op_tables_[op_id];
+      if constexpr (kSupportsCompactMemo) {
+        if (tbl.use_binary_memo || tbl.use_unary_memo) {
+          tbl.binary_memo.forEach([&](const BinaryMemoTable::Slot &slot) {
+            const auto &m = enode_meta_[slot.nidx];
+            assert(!m.isDead());
+            L node = materializeEnode(slot.nidx);
+            auto it = owners.find(node);
+            assert(it != owners.end());
+            assert(find(it->second) == find(slot.owner));
+            ++expected_memo;
+          });
+          continue;
+        }
+      }
+      const auto &payload = op_payloads_[op_id];
+      if (!tbl.general_memo_built) {
+        if (tbl.rows.size() == 1 && !tbl.rows[0].isDead()) {
+          const uint32_t idx = tbl.rows[0].node_idx;
+          const auto &m = enode_meta_[idx];
           assert(!m.isDead());
-          L node = materializeEnode(slot.nidx);
+          const L &node = payload.general_nodes[0];
           auto it = owners.find(node);
           assert(it != owners.end());
-          assert(find(it->second) == find(slot.owner));
+          assert(find(it->second) == find(m.owner));
+          ++expected_memo;
+        }
+      } else {
+        payload.general_memo.forEach([&](uint32_t r) {
+          const uint32_t idx = tbl.rows[r].node_idx;
+          const auto &m = enode_meta_[idx];
+          assert(!m.isDead());
+          const L &node = payload.general_nodes[r];
+          auto it = owners.find(node);
+          assert(it != owners.end());
+          assert(find(it->second) == find(m.owner));
+          ++expected_memo;
         });
       }
     }
+    assert(expected_memo == total_memo_entries_);
   }
 #endif
 
@@ -3307,8 +4302,6 @@ private:
   PodVec<EnodeMeta> enode_meta_;
   std::vector<Id> enode_orig_ids_;
 
-  // Compact SwissTable hashcons index (general non-binary ops -> enode_meta_ idx)
-  CompactHashIndex memo_index_;
   size_t total_memo_entries_ = 0;
 
   // Explanation-mode tables
@@ -3333,7 +4326,19 @@ private:
   // Rebuild worklists
   PodVec<uint64_t> merged_bits_;
   PodVec<uint32_t> merged_dirty_words_;
-  std::vector<uint32_t> dirty_enodes_;
+  struct CanonScratchHolder {
+    std::optional<L> node;
+    CanonScratchHolder() = default;
+    CanonScratchHolder(const CanonScratchHolder &) noexcept {}
+    CanonScratchHolder &operator=(const CanonScratchHolder &) noexcept {
+      return *this;
+    }
+    CanonScratchHolder(CanonScratchHolder &&) noexcept = default;
+    CanonScratchHolder &operator=(CanonScratchHolder &&) noexcept = default;
+  };
+  CanonScratchHolder canon_scratch_;
+
+  mutable std::vector<uint32_t> dirty_enodes_;
   std::vector<uint32_t> rebuilt_enodes_;
   std::vector<uint32_t> owner_changed_enodes_;
   std::vector<Id> dirty_classes_;
@@ -3344,9 +4349,12 @@ private:
 
   // Operator-partitioned flat tables + semi-naive versioning
   FlatHashMap<typename L::Discriminant, uint32_t> op_ids_;
+  uint32_t last_op_id_ = kInvalidOpId;
+  uint32_t prev_op_id_ = kInvalidOpId;
   std::vector<OpTable> op_tables_;
   std::vector<OpPayload> op_payloads_;
   std::vector<typename L::Discriminant> op_discriminants_;
+  std::vector<uint32_t> non_leaf_op_ids_;
   std::vector<uint32_t> dirty_ops_;
   std::vector<uint8_t> op_dirty_marks_;
   uint32_t epoch_ = 1;
@@ -3445,14 +4453,19 @@ struct LanguageMapper {
       const uint32_t row_idx = static_cast<uint32_t>(table.rows.size());
       Id canon_own = dst_egraph.find(sm.owner);
       const uint32_t flags =
-          op_id | (table.use_binary_memo ? TargetGraph::EnodeMeta::kBinaryBit : 0u);
+          op_id |
+          (table.use_binary_memo
+               ? TargetGraph::EnodeMeta::kBinaryBit
+               : (table.use_unary_memo ? TargetGraph::EnodeMeta::kUnaryBit : 0u));
       dst_egraph.enode_meta_.emplace_back(canon_own, flags, row_idx,
                                           sm.next_in_cls);
       table.rows.push_back(TargetGraph::makeOpRow(canon_own, i, ver, mapped));
       ++table.live_count;
-      if (table.use_binary_memo) {
+      if (table.use_binary_memo || table.use_unary_memo) {
         const auto &ch = mapped.children();
-        uint64_t key = BinaryMemoTable::packKey(ch[0], ch[1]);
+        uint64_t key = table.use_binary_memo
+                           ? BinaryMemoTable::packKey(ch[0], ch[1])
+                           : static_cast<uint64_t>(ch[0].value());
         uint64_t bh = fastMix64(key);
         auto [_, ins] = table.binary_memo.findOrInsert(
             key, bh,
@@ -3462,27 +4475,32 @@ struct LanguageMapper {
         }
       } else {
         uint64_t h = TargetGraph::hashNode(mapped);
-        dst_egraph.op_payloads_[op_id].general_nodes.emplace_back(
-            h, std::move(mapped));
-        auto [_, ins] = dst_egraph.memo_index_.findOrInsert(
-            h,
-            [&](uint32_t j) {
-              const auto &om = dst_egraph.enode_meta_[j];
-              const auto &og =
-                  dst_egraph.op_payloads_[om.opId()].general_nodes[om.op_row];
-              const auto &cur =
-                  dst_egraph.op_payloads_[op_id].general_nodes[row_idx].node;
-              return og.hash == h && og.node == cur;
-            },
-            [&]() { return i; },
-            [&](uint32_t j) {
-              const auto &om = dst_egraph.enode_meta_[j];
-              return dst_egraph.op_payloads_[om.opId()]
-                  .general_nodes[om.op_row]
-                  .hash;
-            });
-        if (ins) {
+        dst_egraph.noteInsertedGeneralNode(table, op_id, i, mapped);
+        auto &payload = dst_egraph.op_payloads_[op_id];
+        payload.general_hashes.push_back(h);
+        payload.general_nodes.push_back(std::move(mapped));
+        if (row_idx == 0) {
           ++dst_egraph.total_memo_entries_;
+        } else {
+          if (!table.general_memo_built) {
+            const uint64_t h0 = payload.general_hashes[0];
+            payload.general_memo.findOrInsert(
+                h0, [](uint32_t) { return false; }, []() { return 0u; },
+                [&](uint32_t r) { return payload.general_hashes[r]; });
+            table.general_memo_built = true;
+          }
+          auto [_, ins] = payload.general_memo.findOrInsert(
+              h,
+              [&](uint32_t r) {
+                return payload.general_hashes[r] == h &&
+                       payload.general_nodes[r] ==
+                           payload.general_nodes[row_idx];
+              },
+              [&]() { return row_idx; },
+              [&](uint32_t r) { return payload.general_hashes[r]; });
+          if (ins) {
+            ++dst_egraph.total_memo_entries_;
+          }
         }
       }
     }
