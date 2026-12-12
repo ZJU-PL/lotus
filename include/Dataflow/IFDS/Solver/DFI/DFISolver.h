@@ -226,7 +226,8 @@ private:
     if (auto *call = llvm::dyn_cast<llvm::CallBase>(inst)) {
       expand_call(v, call, source);
     } else if (!llvm::isa<llvm::ReturnInst>(inst)) {
-      const auto &succs = m_snapshot->successors(inst);
+      const llvm::Instruction *single_succ = nullptr;
+      const auto succs = m_snapshot->successors_view(inst, single_succ);
       if (certified_identity(inst, source, succs)) {
         add_flows(v, succs.front(), FactSet{source});
         m_data->exits[inst].insert(source);
@@ -247,11 +248,12 @@ private:
   }
   void expand_call(dfi::Id v, const llvm::CallBase *call, const Fact &source) {
     auto it = m_snapshot->callees().find(call);
-    std::vector<const llvm::Function *> callees =
-        it == m_snapshot->callees().end()
-            ? std::vector<const llvm::Function *>{nullptr}
-            : it->second;
-    for (auto *site : m_snapshot->return_sites(call)) {
+    const llvm::Function *null_callee = nullptr;
+    llvm::ArrayRef<const llvm::Function *> callees(&null_callee, 1);
+    if (it != m_snapshot->callees().end() && !it->second.empty())
+      callees = it->second;
+    const llvm::Instruction *single_site = nullptr;
+    for (auto *site : m_snapshot->return_sites_view(call, single_site)) {
       // Lotus summary_flow is additive, including when a body is available.
       for (auto *callee : callees) {
         auto facts =
@@ -282,7 +284,8 @@ private:
     auto *call = llvm::cast<llvm::CallBase>(instruction(call_vertex));
     auto *callee = m_functions->function({m_graph->get(entry).function});
     const auto exit_fact = fact(exit), call_fact = fact(call_vertex);
-    for (auto *site : m_snapshot->return_sites(call)) {
+    const llvm::Instruction *single_site = nullptr;
+    for (auto *site : m_snapshot->return_sites_view(call, single_site)) {
       auto facts =
           with_zero(m_problem.return_flow(call, instruction(exit), site, callee,
                                           exit_fact, call_fact),
@@ -302,8 +305,9 @@ private:
     if (it == m_snapshot->callers().end())
       return;
     const auto exit_fact = fact(exit);
-    for (auto *call : it->second)
-      for (auto *site : m_snapshot->return_sites(call)) {
+    for (auto *call : it->second) {
+      const llvm::Instruction *single_site = nullptr;
+      for (auto *site : m_snapshot->return_sites_view(call, single_site)) {
         auto facts =
             m_problem.return_flow(call, instruction(exit), site, callee,
                                   exit_fact, m_problem.zero_fact());
@@ -312,6 +316,7 @@ private:
           if (!m_problem.is_zero_fact(target))
             m_graph->addUnbalancedReturn(exit, vertex(site, target));
       }
+    }
   }
   Problem &m_problem;
   IFDSIDESolverConfig m_config;

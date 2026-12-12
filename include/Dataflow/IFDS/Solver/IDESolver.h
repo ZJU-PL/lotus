@@ -3,26 +3,32 @@
  *
  * This header provides the IDE (Interprocedural Distributive Environment)
  * solver for the IFDS framework with:
- * - Summary edge reuse for efficient interprocedural analysis
- * - Edge function composition memoization
+ * - Dense instruction, function, fact, and edge-function IDs
+ * - Per-instruction L1-local flat jump-function tables
+ * - Bounded 4-way combined flow/edge caches and memoized composition/join
  */
 
 #pragma once
 
+#include "Dataflow/IFDS/Core/FlatHashContainers.h"
 #include "Dataflow/IFDS/Core/IFDSFramework.h"
 #include "Dataflow/IFDS/Core/IFDSIDESolverConfig.h"
 #include "Dataflow/IFDS/Core/IFDSIDESolverStatistics.h"
 #include "Dataflow/IFDS/Core/SolverGraphContext.h"
 
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <set>
-#include <tuple>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
-#include <llvm/Analysis/AliasAnalysis.h>
-#include <llvm/Analysis/CallGraph.h>
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
@@ -32,51 +38,6 @@
 #include <llvm/IR/Value.h>
 
 namespace ifds {
-
-namespace detail {
-// FNV-1a-based hash combiner — avoids the collision problems of XOR-shifting
-// pointer hashes by small amounts (aligned pointers have zero low bits).
-inline size_t fnv_mix(size_t h, size_t v) {
-  h ^= v;
-  h *= 1099511628211ULL;
-  return h;
-}
-
-template <typename A, typename B, typename C> struct TripleHash {
-  size_t operator()(const std::tuple<A, B, C> &t) const {
-    size_t h = 14695981039346656037ULL;
-    h = fnv_mix(h, std::hash<A>{}(std::get<0>(t)));
-    h = fnv_mix(h, std::hash<B>{}(std::get<1>(t)));
-    h = fnv_mix(h, std::hash<C>{}(std::get<2>(t)));
-    return h;
-  }
-};
-template <typename A, typename B, typename C> struct TripleEq {
-  bool operator()(const std::tuple<A, B, C> &a,
-                  const std::tuple<A, B, C> &b) const {
-    return std::get<0>(a) == std::get<0>(b) &&
-           std::get<1>(a) == std::get<1>(b) && std::get<2>(a) == std::get<2>(b);
-  }
-};
-template <typename A, typename B, typename C, typename D> struct QuadHash {
-  size_t operator()(const std::tuple<A, B, C, D> &t) const {
-    size_t h = 14695981039346656037ULL;
-    h = fnv_mix(h, std::hash<A>{}(std::get<0>(t)));
-    h = fnv_mix(h, std::hash<B>{}(std::get<1>(t)));
-    h = fnv_mix(h, std::hash<C>{}(std::get<2>(t)));
-    h = fnv_mix(h, std::hash<D>{}(std::get<3>(t)));
-    return h;
-  }
-};
-template <typename A, typename B, typename C, typename D> struct QuadEq {
-  bool operator()(const std::tuple<A, B, C, D> &a,
-                  const std::tuple<A, B, C, D> &b) const {
-    return std::get<0>(a) == std::get<0>(b) &&
-           std::get<1>(a) == std::get<1>(b) &&
-           std::get<2>(a) == std::get<2>(b) && std::get<3>(a) == std::get<3>(b);
-  }
-};
-} // namespace detail
 
 // ============================================================================
 // IDE Solver
@@ -177,75 +138,284 @@ protected:
   }
 
 private:
-  struct EndSummary {
-    const llvm::Instruction *exit_inst;
-    Fact exit_fact;
-    EdgeFunctionPtr phi;
+  static constexpr bool kExactFactEq = fact_has_exact_equality<Fact>::value;
+  static constexpr uint32_t kInvalidId = std::numeric_limits<uint32_t>::max();
+  static constexpr uint32_t kIdentityEfId = 0;
+  static constexpr uint32_t kAllTopEfId = 1;
+  static constexpr uint32_t kAllBottomEfId = 2;
+  static constexpr uint32_t kEmptySliceId = BoundedFlowCache::kValueMask;
+  static constexpr uint32_t kIdentitySliceId = BoundedFlowCache::kValueMask - 1;
+
+  using WorkStoredFact = std::conditional_t<kExactFactEq, uint32_t, Fact>;
+
+  struct WorkItemExact {
+    uint32_t start_inst;
+    uint32_t start_fact;
+    uint32_t target_inst;
+    uint32_t target_fact_id;
+    uint32_t ef_id;
   };
 
-  struct StartKey {
-    const llvm::Instruction *start_node;
-    Fact start_fact;
+  struct WorkItemFull {
+    uint32_t start_inst;
+    uint32_t start_fact;
+    uint32_t target_inst;
+    uint32_t target_fact_id;
+    uint32_t ef_id;
+    Fact target_fact;
+  };
 
-    bool operator==(const StartKey &other) const {
-      return start_node == other.start_node && start_fact == other.start_fact;
+  using WorkItem = std::conditional_t<kExactFactEq, WorkItemExact, WorkItemFull>;
+
+  struct InstSuccCache {
+    const llvm::Instruction *succ = nullptr;
+    uint32_t id = kInvalidId;
+  };
+
+  struct FuncMeta {
+    const llvm::Instruction *entry = nullptr;
+    uint32_t entry_id = kInvalidId;
+    bool is_defined = false;
+  };
+
+  struct CachedEdgeSlice {
+    uint32_t offset = 0;
+    uint32_t count = 0;
+  };
+
+  struct InstJumpState {
+    uint32_t primary_start_inst = kInvalidId;
+    FlatU64ToU32Map primary_jumps; // (start_fact_id << 32) | target_fact_id
+    std::unique_ptr<FlatPackedEdge3ToU32Map> extra_jumps;
+
+    std::pair<uint32_t *, bool> find_or_insert_slot(uint32_t start_inst_id,
+                                                    uint32_t start_fact_id,
+                                                    uint32_t target_fact_id,
+                                                    uint32_t ef_id) {
+      if (primary_start_inst == start_inst_id) {
+        return primary_jumps.find_or_insert(
+            (static_cast<uint64_t>(start_fact_id) << 32) | target_fact_id,
+            ef_id);
+      }
+      if (primary_start_inst == kInvalidId) {
+        primary_start_inst = start_inst_id;
+        return primary_jumps.find_or_insert(
+            (static_cast<uint64_t>(start_fact_id) << 32) | target_fact_id,
+            ef_id);
+      }
+      if (!extra_jumps) {
+        extra_jumps = std::make_unique<FlatPackedEdge3ToU32Map>();
+      }
+      return extra_jumps->find_or_insert(start_inst_id, start_fact_id,
+                                         target_fact_id, ef_id);
+    }
+
+    const uint32_t *find(uint32_t start_inst_id, uint32_t start_fact_id,
+                         uint32_t target_fact_id) const noexcept {
+      if (primary_start_inst == start_inst_id) {
+        return primary_jumps.find(
+            (static_cast<uint64_t>(start_fact_id) << 32) | target_fact_id);
+      }
+      if (!extra_jumps) {
+        return nullptr;
+      }
+      return extra_jumps->find(start_inst_id, start_fact_id, target_fact_id);
+    }
+
+    template <typename Fn> void for_each_jump(Fn &&fn) const {
+      if (primary_start_inst != kInvalidId) {
+        primary_jumps.for_each([&](uint64_t packed, uint32_t ef_id) {
+          fn(primary_start_inst, static_cast<uint32_t>(packed >> 32),
+             static_cast<uint32_t>(packed), ef_id);
+        });
+      }
+      if (extra_jumps) {
+        extra_jumps->for_each(
+            [&](uint32_t s_inst, uint32_t s_fact, uint32_t t_fact,
+                uint32_t ef_id) { fn(s_inst, s_fact, t_fact, ef_id); });
+      }
     }
   };
 
-  struct StartKeyHash {
-    size_t operator()(const StartKey &key) const {
-      size_t h = 14695981039346656037ULL;
-      h = detail::fnv_mix(
-          h, std::hash<const llvm::Instruction *>{}(key.start_node));
-      h = detail::fnv_mix(h, std::hash<Fact>{}(key.start_fact));
-      return h;
+  struct IncomingEdgeCompact {
+    uint32_t call_id = 0;
+    uint32_t call_fact_id = 0;
+    uint32_t start_inst_id = 0;
+    uint32_t start_fact_id = 0;
+    WorkStoredFact call_fact{};
+    WorkStoredFact start_fact{};
+  };
+
+  struct IncomingList {
+    llvm::SmallVector<IncomingEdgeCompact, 4> items;
+    std::unique_ptr<FlatPackedEdge4Set> seen;
+
+    void insert(uint32_t call_id, uint32_t call_fact_id, uint32_t start_inst_id,
+                uint32_t start_fact_id, const WorkStoredFact &call_fact,
+                const WorkStoredFact &start_fact) {
+      if (seen) {
+        if (seen->insert(call_id, call_fact_id, start_inst_id, start_fact_id)) {
+          items.push_back(IncomingEdgeCompact{call_id, call_fact_id,
+                                              start_inst_id, start_fact_id,
+                                              call_fact, start_fact});
+        }
+        return;
+      }
+      for (const auto &existing : items) {
+        if (existing.call_id == call_id &&
+            existing.call_fact_id == call_fact_id &&
+            existing.start_inst_id == start_inst_id &&
+            existing.start_fact_id == start_fact_id) {
+          return;
+        }
+      }
+      if (items.size() < 8) {
+        items.push_back(IncomingEdgeCompact{call_id, call_fact_id,
+                                            start_inst_id, start_fact_id,
+                                            call_fact, start_fact});
+        return;
+      }
+      seen = std::make_unique<FlatPackedEdge4Set>();
+      for (const auto &existing : items) {
+        seen->insert(existing.call_id, existing.call_fact_id,
+                     existing.start_inst_id, existing.start_fact_id);
+      }
+      if (seen->insert(call_id, call_fact_id, start_inst_id, start_fact_id)) {
+        items.push_back(IncomingEdgeCompact{call_id, call_fact_id,
+                                            start_inst_id, start_fact_id,
+                                            call_fact, start_fact});
+      }
     }
   };
 
-  struct IncomingEdge {
-    const llvm::CallBase *call;
-    Fact call_fact;
-    const llvm::Instruction *start_node;
-    Fact start_fact;
+  struct EndSummaryCompact {
+    uint32_t exit_inst_id = 0;
+    uint32_t exit_fact_id = 0;
+    uint32_t ef_id = 0;
+    WorkStoredFact exit_fact{};
+  };
 
-    bool operator==(const IncomingEdge &other) const {
-      return call == other.call && call_fact == other.call_fact &&
-             start_node == other.start_node && start_fact == other.start_fact;
+  struct EndSummaryList {
+    llvm::SmallVector<EndSummaryCompact, 4> items;
+    std::unique_ptr<FlatPackedEdge3Set> seen;
+
+    bool insert(uint32_t exit_inst_id, uint32_t exit_fact_id, uint32_t ef_id,
+                const WorkStoredFact &exit_fact) {
+      if (seen) {
+        if (seen->insert(exit_inst_id, exit_fact_id, ef_id)) {
+          items.push_back(EndSummaryCompact{exit_inst_id, exit_fact_id, ef_id,
+                                            exit_fact});
+          return true;
+        }
+        return false;
+      }
+      for (const auto &existing : items) {
+        if (existing.exit_inst_id == exit_inst_id &&
+            existing.exit_fact_id == exit_fact_id &&
+            existing.ef_id == ef_id) {
+          return false;
+        }
+      }
+      if (items.size() < 8) {
+        items.push_back(
+            EndSummaryCompact{exit_inst_id, exit_fact_id, ef_id, exit_fact});
+        return true;
+      }
+      seen = std::make_unique<FlatPackedEdge3Set>();
+      for (const auto &existing : items) {
+        seen->insert(existing.exit_inst_id, existing.exit_fact_id,
+                     existing.ef_id);
+      }
+      if (seen->insert(exit_inst_id, exit_fact_id, ef_id)) {
+        items.push_back(
+            EndSummaryCompact{exit_inst_id, exit_fact_id, ef_id, exit_fact});
+        return true;
+      }
+      return false;
     }
   };
 
-  // Composition cache key
-  struct ComposePair {
-    EdgeFunctionPtr f1;
-    EdgeFunctionPtr f2;
+  struct EdgeKey4 {
+    uint32_t a = 0;
+    uint32_t b = 0;
+    uint32_t c = 0;
+    uint32_t d = 0;
 
-    bool operator==(const ComposePair &other) const {
-      return f1 == other.f1 && f2 == other.f2;
+    bool operator==(const EdgeKey4 &other) const noexcept {
+      return a == other.a && b == other.b && c == other.c && d == other.d;
     }
   };
 
-  struct ComposePairHash {
-    size_t operator()(const ComposePair &cp) const {
-      // FNV-1a-style mixing to avoid XOR-shift collisions on aligned pointers.
-      size_t h = 14695981039346656037ULL;
-      h ^= std::hash<EdgeFunctionPtr>{}(cp.f1);
-      h *= 1099511628211ULL;
-      h ^= std::hash<EdgeFunctionPtr>{}(cp.f2);
-      h *= 1099511628211ULL;
-      return h;
+  struct EdgeKey4Hash {
+    size_t operator()(const EdgeKey4 &k) const noexcept {
+      const uint64_t ab = (static_cast<uint64_t>(k.a) << 32) | k.b;
+      const uint64_t cd = (static_cast<uint64_t>(k.c) << 32) | k.d;
+      return static_cast<size_t>(
+          detail::mix_u64(ab) ^
+          (detail::mix_u64(cd) * 0x9e3779b97f4a7c15ULL));
     }
   };
 
-  // Helper: memoized composition
-  EdgeFunctionPtr compose_cached(EdgeFunctionPtr f1, EdgeFunctionPtr f2);
-  // Helper: memoized join for jump-function updates
-  EdgeFunctionPtr join_cached(EdgeFunctionPtr f1, EdgeFunctionPtr f2);
-  bool join_contains(EdgeFunctionPtr aggregate, EdgeFunctionPtr member) const;
-  void record_join_members(EdgeFunctionPtr aggregate, EdgeFunctionPtr f1,
-                           EdgeFunctionPtr f2);
+  struct U64Hash {
+    size_t operator()(uint64_t v) const noexcept {
+      return static_cast<size_t>(detail::mix_u64(v));
+    }
+  };
 
-  // Helper: create shared pointer to edge function
-  EdgeFunctionPtr make_edge_function(const EdgeFunction &ef);
+  static uint64_t pack_pair_id(uint32_t hi, uint32_t lo) noexcept {
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+  }
+
+  uint32_t get_or_add_inst_id(const llvm::Instruction *inst);
+  uint32_t lookup_inst_id(const llvm::Instruction *inst) const;
+  uint32_t get_or_add_func_id(const llvm::Function *func);
+  uint32_t get_or_add_fact_id(const Fact &fact);
+  uint32_t resolve_single_return_site_id(uint32_t call_id,
+                                         const llvm::Instruction *ret_site);
+
+  const Fact &item_target_fact(const WorkItem &item) const {
+    if constexpr (kExactFactEq) {
+      return m_id_to_fact[item.target_fact_id];
+    } else {
+      return item.target_fact;
+    }
+  }
+  const Fact &stored_work_fact(const WorkStoredFact &wf) const {
+    if constexpr (kExactFactEq) {
+      return m_id_to_fact[wf];
+    } else {
+      return wf;
+    }
+  }
+  WorkStoredFact to_work_stored_fact(uint32_t fid, const Fact &fact) const {
+    if constexpr (kExactFactEq) {
+      (void)fact;
+      return fid;
+    } else {
+      (void)fid;
+      return fact;
+    }
+  }
+  WorkItem make_work_item(uint32_t start_inst, uint32_t start_fact,
+                          uint32_t target_inst, uint32_t target_fact_id,
+                          const Fact &target_fact, uint32_t ef_id) const {
+    if constexpr (kExactFactEq) {
+      (void)target_fact;
+      return WorkItemExact{start_inst, start_fact, target_inst, target_fact_id,
+                           ef_id};
+    } else {
+      return WorkItemFull{start_inst,     start_fact, target_inst,
+                          target_fact_id, ef_id,      target_fact};
+    }
+  }
+
+  // EdgeFunction ID helpers (IDs avoid shared_ptr atomic refcount churn)
+  uint32_t make_edge_function_id(const EdgeFunction &ef);
+  uint32_t compose_cached_id(uint32_t f1_id, uint32_t f2_id);
+  uint32_t join_cached_id(uint32_t f1_id, uint32_t f2_id);
+  bool join_contains_id(uint32_t aggregate_id, uint32_t member_id) const;
+  void record_join_members_id(uint32_t aggregate_id, uint32_t f1_id,
+                              uint32_t f2_id);
 
   Problem &m_problem;
   IFDSIDESolverConfig m_config;
@@ -260,53 +430,51 @@ private:
   size_t m_sparse_transfers = 0;
   bool m_bound_reached = false;
 
-  // Results: instruction -> fact -> value
-  std::unordered_map<const llvm::Instruction *, std::unordered_map<Fact, Value>>
+  // Dense interners
+  llvm::DenseMap<const llvm::Instruction *, uint32_t> m_inst_to_id;
+  std::vector<const llvm::Instruction *> m_id_to_inst;
+  std::vector<InstSuccCache> m_inst_succ;
+  llvm::DenseMap<const llvm::Function *, uint32_t> m_func_to_id;
+  std::vector<const llvm::Function *> m_id_to_func;
+  std::vector<FuncMeta> m_func_meta;
+  FlatHashMap<Fact, uint32_t> m_fact_to_id;
+  std::vector<Fact> m_id_to_fact;
+
+  // Compact computed values per instruction ID + lazy legacy view
+  std::vector<FlatHashMap<uint32_t, Value>> m_inst_values;
+  size_t m_computed_value_inst_count = 0;
+  mutable std::unordered_map<const llvm::Instruction *,
+                             std::unordered_map<Fact, Value>>
       m_values;
+  mutable bool m_values_materialized = false;
 
-  // Jump functions: path edge -> joined edge function
-  std::unordered_map<PathEdgeType, EdgeFunctionPtr, PathEdgeHashType>
-      m_jump_functions;
+  // Sharded per-instruction jump functions + summary/incoming tables
+  std::vector<InstJumpState> m_inst_jumps;
+  size_t m_jump_function_count = 0;
+  FlatHashMap<uint64_t, IncomingList, U64Hash> m_incoming;
+  FlatHashMap<uint64_t, EndSummaryList, U64Hash> m_end_summaries;
 
-  // Incoming call edges for each callee start fact
-  std::unordered_map<StartKey, std::vector<IncomingEdge>, StartKeyHash>
-      m_incoming;
+  // Edge function table & compose/join memoization keyed by IDs
+  std::vector<EdgeFunctionPtr> m_edge_functions;
+  std::vector<std::pair<Value, uint32_t>> m_const_ef_cache;
+  FlatHashMap<uint64_t, uint32_t, U64Hash> m_compose_cache;
+  FlatHashMap<uint64_t, uint32_t, U64Hash> m_join_cache;
+  llvm::DenseMap<uint32_t, FlatU32Set> m_join_members;
 
-  // End summaries per callee start fact.
-  std::unordered_map<StartKey, std::vector<EndSummary>, StartKeyHash>
-      m_end_summaries;
+  // Combined flow+edge caches (default path) + fallback edge caches
+  BoundedFlowCache m_normal_flow_cache{1ULL << 17};
+  BoundedFlowCache m_ctr_flow_cache{1ULL << 14};
+  std::vector<CachedEdgeSlice> m_flow_slices;
+  std::vector<uint32_t> m_flow_arena_ids;
+  std::vector<uint32_t> m_flow_arena_ef_ids;
+  std::vector<Fact> m_flow_arena_facts;
+  FlatHashMap<EdgeKey4, uint32_t, EdgeKey4Hash> m_normal_edge_cache;
+  FlatHashMap<EdgeKey4, uint32_t, EdgeKey4Hash> m_call_to_return_edge_cache;
 
-  // Composition memoization table
-  std::unordered_map<ComposePair, EdgeFunctionPtr, ComposePairHash>
-      m_compose_cache;
-  std::unordered_map<ComposePair, EdgeFunctionPtr, ComposePairHash>
-      m_join_cache;
-  std::unordered_map<const EdgeFunction *,
-                     std::unordered_set<const EdgeFunction *>>
-      m_join_members;
-
-  // Edge function caches (avoid recomputing same edge function)
-  using NormalEdgeKey = std::tuple<const llvm::Instruction *,
-                                   const llvm::Instruction *, Fact, Fact>;
-  using CallToReturnEdgeKey =
-      std::tuple<const llvm::CallBase *, const llvm::Instruction *, Fact, Fact>;
-  std::unordered_map<NormalEdgeKey, EdgeFunctionPtr,
-                     detail::QuadHash<const llvm::Instruction *,
-                                      const llvm::Instruction *, Fact, Fact>,
-                     detail::QuadEq<const llvm::Instruction *,
-                                    const llvm::Instruction *, Fact, Fact>>
-      m_normal_edge_cache;
-  std::unordered_map<CallToReturnEdgeKey, EdgeFunctionPtr,
-                     detail::QuadHash<const llvm::CallBase *,
-                                      const llvm::Instruction *, Fact, Fact>,
-                     detail::QuadEq<const llvm::CallBase *,
-                                    const llvm::Instruction *, Fact, Fact>>
-      m_call_to_return_edge_cache;
-
-  // Worklist of path edges with edge functions
-  std::vector<std::pair<PathEdgeType, EdgeFunctionPtr>> m_worklist;
-  std::unordered_set<PathEdgeType, PathEdgeHashType> m_path_edges;
-  std::set<SummaryEdge<Fact>> m_summary_edges;
+  // Worklist & explicitly recorded exports (only when record_edges() is true)
+  std::vector<WorkItem> m_worklist;
+  FlatPackedEdge4Set m_recorded_path_edges;
+  FlatPackedEdge4Set m_recorded_summary_edges;
 };
 
 } // namespace ifds

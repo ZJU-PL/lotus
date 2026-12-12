@@ -4,6 +4,8 @@
 
 #include <functional>
 #include <memory>
+#include <optional>
+#include <regex>
 #include <set>
 #include <string>
 #include <unordered_map>
@@ -111,9 +113,18 @@ public:
 
     MatchType type;
     std::string pattern;
+    std::optional<std::regex> compiled_regex;
     std::function<bool(const llvm::Instruction *)> predicate;
 
-    OperationMatcher(MatchType t, const std::string &p) : type(t), pattern(p) {}
+    OperationMatcher(MatchType t, const std::string &p) : type(t), pattern(p) {
+      if (type == FUNCTION_REGEX) {
+        try {
+          compiled_regex.emplace(pattern);
+        } catch (...) {
+          compiled_regex.reset();
+        }
+      }
+    }
     OperationMatcher(std::function<bool(const llvm::Instruction *)> &&pred)
         : type(CUSTOM_PREDICATE), predicate(std::move(pred)) {}
   };

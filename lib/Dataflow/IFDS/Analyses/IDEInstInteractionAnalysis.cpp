@@ -45,9 +45,7 @@ IDEInstInteractionAnalysis::call_flow(const llvm::CallBase *call,
   }
   for (unsigned i = 0; i < call->arg_size() && i < callee->arg_size(); ++i) {
     if (fact == call->getArgOperand(i)) {
-      const auto *it = callee->arg_begin();
-      std::advance(it, i);
-      out.insert(&*it);
+      out.insert(callee->getArg(i));
     }
   }
   out.insert(fact);

@@ -55,6 +55,8 @@ struct ConstFact {
   bool is_initialized() const { return type == INITIALIZED_MEMORY; }
 };
 
+template <> struct fact_has_exact_equality<ConstFact> : std::true_type {};
+
 } // namespace ifds
 
 namespace std {

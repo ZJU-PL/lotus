@@ -13,11 +13,13 @@
 
 #include <memory>
 #include <set>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/Analysis/CallGraph.h>
 #include <llvm/IR/BasicBlock.h>
@@ -52,6 +54,23 @@ template <typename Fact> class ExplodedSupergraph;
 // ============================================================================
 // IFDS Core Data Structures
 // ============================================================================
+
+template <typename Fact>
+struct fact_has_exact_equality
+    : std::bool_constant<std::is_pointer_v<Fact> ||
+                         std::is_integral_v<Fact> || std::is_enum_v<Fact>> {};
+
+template <typename Fact> struct fact_payload_traits {
+  static bool exact_equal(const Fact &a, const Fact &b) {
+    if constexpr (fact_has_exact_equality<Fact>::value) {
+      return a == b;
+    } else {
+      (void)a;
+      (void)b;
+      return false;
+    }
+  }
+};
 
 // Helper for fact comparison so clients can specialize (e.g. for types without
 // visible operator< at template instantiation).
@@ -248,6 +267,8 @@ public:
 
   virtual void set_analysis_session(std::shared_ptr<AnalysisSession> session) {
     m_session = std::move(session);
+    m_may_alias_cache.clear();
+    m_cached_may_alias_aa = nullptr;
   }
   std::shared_ptr<AnalysisSession> analysis_session() const {
     return m_session;
@@ -278,6 +299,12 @@ protected:
 
   // Alias analysis helper using AliasAnalysisWrapper
   bool may_alias(const llvm::Value *v1, const llvm::Value *v2) const;
+
+private:
+  mutable llvm::DenseMap<std::pair<const llvm::Value *, const llvm::Value *>,
+                         bool>
+      m_may_alias_cache;
+  mutable const lotus::AliasAnalysisWrapper *m_cached_may_alias_aa = nullptr;
 };
 
 // ============================================================================
@@ -518,6 +545,8 @@ template <typename Fact>
 inline void
 IFDSProblem<Fact>::set_alias_analysis(lotus::AliasAnalysisWrapper *aa) {
   m_alias_analysis = aa;
+  m_may_alias_cache.clear();
+  m_cached_may_alias_aa = nullptr;
 }
 
 template <typename Fact>
@@ -540,8 +569,22 @@ inline bool IFDSProblem<Fact>::may_alias(const llvm::Value *v1,
                                          const llvm::Value *v2) const {
   if (!v1 || !v2)
     return false;
+  if (v1 == v2)
+    return true;
   auto *aa = alias_analysis();
-  return aa && aa->mayAlias(v1, v2);
+  if (!aa)
+    return false;
+  if (m_cached_may_alias_aa != aa) {
+    m_may_alias_cache.clear();
+    m_cached_may_alias_aa = aa;
+  }
+  auto key = v2 < v1 ? std::make_pair(v2, v1) : std::make_pair(v1, v2);
+  auto it = m_may_alias_cache.find(key);
+  if (it != m_may_alias_cache.end())
+    return it->second;
+  bool res = aa->mayAlias(v1, v2);
+  m_may_alias_cache.try_emplace(key, res);
+  return res;
 }
 
 template <typename Fact>

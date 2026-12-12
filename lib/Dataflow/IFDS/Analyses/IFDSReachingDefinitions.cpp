@@ -187,19 +187,26 @@ ReachingDefinitionsAnalysis::FactSet ReachingDefinitionsAnalysis::return_flow(
     result.insert(exit_fact);
   }
 
-  if (exit_fact.is_definition()) {
-    flow::map_facts_to_caller(
-        call, callee, exit_fact, result,
-        [](const llvm::Argument * /*formal*/, const llvm::Value * /*actual*/,
-           const DefinitionFact & /*source*/) { return false; },
-        [](const llvm::Argument * /*formal*/, const llvm::Value * /*actual*/,
-           const DefinitionFact &source) { return source; },
-        [](const llvm::Value *ret_val, const DefinitionFact &source) {
-          return ret_val == source.get_variable();
-        },
-        [call](const llvm::Value * /*ret_val*/, const DefinitionFact &source) {
-          return DefinitionFact::definition(call, source.get_definition_site());
-        });
+  if (call && callee && !callee->isDeclaration() && exit_fact.is_definition()) {
+    auto it = m_return_values_cache.find(callee);
+    if (it == m_return_values_cache.end()) {
+      llvm::SmallVector<const llvm::Value *, 2> ret_vals;
+      for (const llvm::BasicBlock &bb : *callee) {
+        if (const auto *ret =
+                llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator())) {
+          ret_vals.push_back(ret->getReturnValue());
+        }
+      }
+      it = m_return_values_cache.try_emplace(callee, std::move(ret_vals)).first;
+    }
+    const llvm::Value *exit_var = exit_fact.get_variable();
+    for (const llvm::Value *ret_val : it->second) {
+      if (ret_val == exit_var) {
+        result.insert(
+            DefinitionFact::definition(call, exit_fact.get_definition_site()));
+        break;
+      }
+    }
   }
 
   // Propagate call site facts that represent local variables
@@ -219,11 +226,10 @@ ReachingDefinitionsAnalysis::call_to_return_flow(
 
   const llvm::Function *callee = call->getCalledFunction();
 
+  llvm::StringRef func_name = callee ? callee->getName() : llvm::StringRef();
+
   // For external functions, model their effects
   if (!callee || callee->isDeclaration()) {
-    // External function call
-    std::string func_name = callee ? callee->getName().str() : "";
-
     // Handle functions that might modify global state or return values
     if (func_name == "malloc" || func_name == "calloc") {
       // Memory allocation - creates a new definition
@@ -322,13 +328,8 @@ bool ReachingDefinitionsAnalysis::is_local_to_caller(
     return false; // Global variable
   }
 
-  if (llvm::isa<llvm::Argument>(var)) {
-    // Check if it's a parameter of the callee
-    for (const llvm::Argument &arg : callee->args()) {
-      if (&arg == var) {
-        return false; // Parameter of callee
-      }
-    }
+  if (const auto *arg = llvm::dyn_cast<llvm::Argument>(var)) {
+    return arg->getParent() != callee;
   }
 
   return true; // Local to caller
@@ -348,8 +349,8 @@ bool ReachingDefinitionsAnalysis::is_killed_by_external_call(
   }
 
   // Check if the variable is passed as a pointer argument
-  for (unsigned i = 0; i < call->getNumOperands() - 1; ++i) {
-    const llvm::Value *arg = call->getOperand(i);
+  for (unsigned i = 0; i < call->arg_size(); ++i) {
+    const llvm::Value *arg = call->getArgOperand(i);
     if (arg->getType()->isPointerTy() && may_alias_or_equal(arg, var)) {
       return true; // Might be modified through pointer
     }

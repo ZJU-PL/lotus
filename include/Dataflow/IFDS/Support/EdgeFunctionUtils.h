@@ -133,10 +133,9 @@ EdgeFunction<Value> compose(const EdgeFunction<Value> &first,
   if (second.kind() == EdgeFunctionKind::Identity) {
     return first;
   }
-  return lambda<Value>(first.name() + " o " + second.name(),
-                       [first, second](const Value &value) {
-                         return first(second(value));
-                       });
+  return lambda<Value>("compose", [first, second](const Value &value) {
+    return first(second(value));
+  });
 }
 
 template <typename Value, typename Join>
@@ -166,7 +165,7 @@ EdgeFunction<Value> join(const EdgeFunction<Value> &left,
   }
 
   return EdgeFunction<Value>(
-      EdgeFunctionKind::Join, left.name() + " join " + right.name(),
+      EdgeFunctionKind::Join, "join",
       [left, right, join_values = std::forward<Join>(join_values)](
           const Value &value) {
         return join_values(left(value), right(value));

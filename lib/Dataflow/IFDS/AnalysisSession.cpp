@@ -7,6 +7,10 @@
 #include "Analysis/TypeHierarchy/DIBasedTypeHierarchy.h"
 #include "Analysis/TypeHierarchy/LLVMVFTableProvider.h"
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/CFG.h>
+
 #include <stdexcept>
 #include <unordered_set>
 
@@ -37,30 +41,54 @@ AnalysisGraph::AnalysisGraph(
     CalleeProvider provider,
     lotus::SparseLLVMControlFlow::AliasCheckFn may_alias)
     : m_module(module), m_icfg(std::move(icfg)),
-      m_sparse(nullptr, std::move(may_alias)) {
-  const bool injected_icfg = m_icfg != nullptr;
+      m_sparse(nullptr, std::move(may_alias)),
+      m_has_injected_icfg(m_icfg != nullptr) {
+  const bool injected_icfg = m_has_injected_icfg;
   if (!m_icfg)
     m_icfg = std::make_shared<dataflow::controlflow::LLVMInterCFG>(&module);
   if (m_icfg->getModule() != &module)
     throw std::invalid_argument("ICFG belongs to a different module");
   for (const auto &function : module) {
+    if (function.isDeclaration())
+      continue;
     for (const auto &block : function) {
+      if (!injected_icfg) {
+        if (const auto *term = block.getTerminator()) {
+          auto &succs = m_successors[term];
+          for (const auto *succ_bb : llvm::successors(&block)) {
+            if (!succ_bb->empty())
+              succs.push_back(&succ_bb->front());
+          }
+        }
+      }
       for (const auto &inst : block) {
         auto *mutable_inst = const_cast<llvm::Instruction *>(&inst);
-        for (auto *succ : m_icfg->getSuccsOf(
-                 mutable_inst, dataflow::controlflow::FlowDirection::Forward))
-          if (succ)
-            m_successors[&inst].push_back(succ);
+        if (injected_icfg) {
+          Instructions succs;
+          for (auto *succ : m_icfg->getSuccsOf(
+                   mutable_inst,
+                   dataflow::controlflow::FlowDirection::Forward)) {
+            if (succ)
+              succs.push_back(succ);
+          }
+          if (!succs.empty())
+            m_successors.try_emplace(&inst, std::move(succs));
+        }
         auto *call = llvm::dyn_cast<llvm::CallBase>(&inst);
         if (!call)
           continue;
         if (injected_icfg) {
+          Instructions sites;
           for (auto *site : m_icfg->getReturnSitesOfCallAt(mutable_inst))
             if (site)
-              m_return_sites[call].push_back(site);
-        } else {
+              sites.push_back(site);
+          if (!sites.empty())
+            m_return_sites.try_emplace(call, std::move(sites));
+        } else if (inst.isTerminator()) {
           // IFDS/IDE distinguish normal and exceptional continuations.
-          m_return_sites[call] = m_successors[&inst];
+          auto sit = m_successors.find(&inst);
+          if (sit != m_successors.end() && !sit->second.empty())
+            m_return_sites[call] = sit->second;
         }
         CalleeTargets targets;
         if (provider) {
@@ -72,17 +100,32 @@ AnalysisGraph::AnalysisGraph(
               call->getCalledOperand()->stripPointerCastsAndAliases());
         }
         auto &callees = m_callees[call];
-        std::unordered_set<const llvm::Function *> seen;
-        for (const auto *callee : targets.functions) {
+        if (targets.functions.size() == 1) {
+          const auto *callee = targets.functions.front();
           if (!callee) {
             targets.complete = false;
-            continue;
-          }
-          if (callee->getParent() != &module)
-            throw std::invalid_argument("Callee belongs to a different module");
-          if (seen.insert(callee).second) {
+          } else {
+            if (callee->getParent() != &module)
+              throw std::invalid_argument(
+                  "Callee belongs to a different module");
             callees.push_back(callee);
             m_callers[callee].push_back(call);
+          }
+        } else if (targets.functions.size() > 1) {
+          llvm::SmallPtrSet<const llvm::Function *, 8> seen;
+          callees.reserve(targets.functions.size());
+          for (const auto *callee : targets.functions) {
+            if (!callee) {
+              targets.complete = false;
+              continue;
+            }
+            if (callee->getParent() != &module)
+              throw std::invalid_argument(
+                  "Callee belongs to a different module");
+            if (seen.insert(callee).second) {
+              callees.push_back(callee);
+              m_callers[callee].push_back(call);
+            }
           }
         }
         if (!targets.complete || callees.empty())
@@ -95,12 +138,30 @@ AnalysisGraph::AnalysisGraph(
 const AnalysisGraph::Instructions &
 AnalysisGraph::successors(const llvm::Instruction *inst) const {
   static const Instructions empty;
+  if (!m_has_injected_icfg && inst && !inst->isTerminator()) {
+    auto cit = m_linear_cache.find(inst);
+    if (cit != m_linear_cache.end())
+      return cit->second;
+    Instructions &vec = m_linear_cache[inst];
+    if (const auto *next = inst->getNextNode())
+      vec.push_back(next);
+    return vec;
+  }
   auto it = m_successors.find(inst);
   return it == m_successors.end() ? empty : it->second;
 }
 const AnalysisGraph::Instructions &
 AnalysisGraph::return_sites(const llvm::CallBase *call) const {
   static const Instructions empty;
+  if (!m_has_injected_icfg && call && !call->isTerminator()) {
+    auto cit = m_linear_cache.find(call);
+    if (cit != m_linear_cache.end())
+      return cit->second;
+    Instructions &vec = m_linear_cache[call];
+    if (const auto *next = call->getNextNode())
+      vec.push_back(next);
+    return vec;
+  }
   auto it = m_return_sites.find(call);
   return it == m_return_sites.end() ? empty : it->second;
 }
@@ -128,43 +189,53 @@ AnalysisSession::type_hierarchy() {
 std::shared_ptr<const AnalysisGraph> AnalysisSession::graph() {
   if (m_graph)
     return m_graph;
-  type_hierarchy();
-  m_vtables = std::make_shared<lotus::LLVMVFTableProvider>(m_module);
   // All bodies get graph data, including those used by custom seeds.
   std::vector<const llvm::Function *> roots;
   for (const auto &function : m_module)
     if (!function.isDeclaration())
       roots.push_back(&function);
   std::unique_ptr<lotus::Resolver> resolver;
+  std::shared_ptr<lotus::AliasAnalysisWrapper> otf_aliases;
   if (m_options.call_graph == lotus::CallGraphAnalysisType::OTF) {
-    auto aliases = alias_analysis();
+    type_hierarchy();
+    m_vtables = std::make_shared<lotus::LLVMVFTableProvider>(m_module);
+    otf_aliases = alias_analysis();
+    auto alias_set_cache = std::make_shared<
+        llvm::DenseMap<const llvm::Value *, std::vector<const llvm::Value *>>>();
     resolver = std::make_unique<lotus::OTFResolver>(
         &m_module, m_vtables.get(), m_hierarchy.get(),
-        [aliases](const llvm::Value *value, const llvm::Instruction *) {
+        [otf_aliases, alias_set_cache](const llvm::Value *value,
+                                       const llvm::Instruction *) {
+          auto it = alias_set_cache->find(value);
+          if (it != alias_set_cache->end())
+            return it->second;
           std::vector<const llvm::Value *> result;
-          aliases->getAliasSet(value, result);
+          otf_aliases->getAliasSet(value, result);
+          alias_set_cache->try_emplace(value, result);
           return result;
         });
   } else {
+    if (m_options.call_graph != lotus::CallGraphAnalysisType::NORESOLVE) {
+      type_hierarchy();
+      m_vtables = std::make_shared<lotus::LLVMVFTableProvider>(m_module);
+    }
     resolver = lotus::Resolver::create(m_options.call_graph, &m_module,
                                        m_vtables.get(), m_hierarchy.get());
   }
   auto cg = std::make_shared<const lotus::CallGraph>(
       lotus::buildCallGraph(m_module, *resolver, roots));
-  auto aliases = alias_analysis();
+  const bool use_alias_targets =
+      m_options.call_graph == lotus::CallGraphAnalysisType::OTF;
   m_graph = std::make_shared<AnalysisGraph>(
       m_module, nullptr,
-      [cg, aliases,
-       use_alias_targets =
-           m_options.call_graph ==
-           lotus::CallGraphAnalysisType::OTF](const llvm::CallBase &call) {
+      [cg, otf_aliases, use_alias_targets](const llvm::CallBase &call) {
         auto found = cg->getCalleesOfCallAt(&call);
         std::vector<const llvm::Function *> functions(found.begin(),
                                                       found.end());
-        if (use_alias_targets && !call.getCalledFunction()) {
+        if (use_alias_targets && otf_aliases && !call.getCalledFunction()) {
           std::vector<const llvm::Function *> alias_targets;
-          aliases->getIndirectCallTargets(const_cast<llvm::CallBase *>(&call),
-                                          alias_targets);
+          otf_aliases->getIndirectCallTargets(const_cast<llvm::CallBase *>(&call),
+                                              alias_targets);
           functions.insert(functions.end(), alias_targets.begin(),
                            alias_targets.end());
         }
@@ -173,8 +244,8 @@ std::shared_ptr<const AnalysisGraph> AnalysisSession::graph() {
             llvm::isa<llvm::Function>(
                 call.getCalledOperand()->stripPointerCastsAndAliases())};
       },
-      [aliases](const llvm::Value *left, const llvm::Value *right) {
-        return aliases->mayAlias(left, right);
+      [this](const llvm::Value *left, const llvm::Value *right) {
+        return this->alias_analysis()->mayAlias(left, right);
       });
   return m_graph;
 }

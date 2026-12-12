@@ -42,11 +42,15 @@ bool TypeStateProperty::matcher_matches(const OperationMatcher &matcher,
   }
 
   case OperationMatcher::FUNCTION_REGEX: {
+    if (!matcher.compiled_regex) {
+      return false;
+    }
     if (auto *call = llvm::dyn_cast<llvm::CallInst>(inst)) {
       if (const llvm::Function *callee = call->getCalledFunction()) {
         try {
-          std::regex re(matcher.pattern);
-          return std::regex_match(callee->getName().str(), re);
+          const llvm::StringRef name = callee->getName();
+          return std::regex_match(name.begin(), name.end(),
+                                  *matcher.compiled_regex);
         } catch (...) {
           return false;
         }
@@ -56,7 +60,7 @@ bool TypeStateProperty::matcher_matches(const OperationMatcher &matcher,
   }
 
   case OperationMatcher::INSTRUCTION_OPCODE: {
-    return std::string(inst->getOpcodeName()) == matcher.pattern;
+    return llvm::StringRef(inst->getOpcodeName()) == matcher.pattern;
   }
 
   case OperationMatcher::CUSTOM_PREDICATE: {

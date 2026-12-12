@@ -90,6 +90,12 @@ public:
       llvm::ArrayRef<const llvm::Function *> callees, const Fact &src_fact,
       const Fact &tgt_fact) override;
 
+  void set_analysis_session(std::shared_ptr<AnalysisSession> session) override {
+    DefaultNoAliasIDEProblem<const llvm::Value *,
+                             ExtendedTaintValue>::set_analysis_session(std::move(session));
+    invalidate_callee_cache();
+  }
+
   FactSet summary_flow(const llvm::CallBase *call, const llvm::Function *callee,
                        const Fact &fact) override;
   EdgeFunction summary_edge_function(const llvm::CallBase *call,
@@ -99,8 +105,23 @@ public:
                                      const Fact &tgt_fact) override;
 
 private:
+  struct CalleeCacheEntry {
+    bool is_source = false;
+    bool is_sanitizer = false;
+    llvm::SmallVector<const llvm::Value *, 2> return_values;
+  };
+
   std::shared_ptr<const TaintConfig> m_model;
+  mutable llvm::DenseMap<const llvm::Function *, CalleeCacheEntry>
+      m_callee_cache;
+  mutable const TaintConfig *m_cached_model = nullptr;
+
   const TaintConfig &model() const;
+  void invalidate_callee_cache() const {
+    m_callee_cache.clear();
+    m_cached_model = nullptr;
+  }
+  const CalleeCacheEntry &get_callee_entry(const llvm::Function *callee) const;
 
   bool is_source_function(const llvm::Function *callee) const;
   bool is_sanitizer_function(const llvm::Function *callee) const;

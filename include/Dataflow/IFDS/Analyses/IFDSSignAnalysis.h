@@ -40,6 +40,8 @@ struct SignFact {
   }
 };
 
+template <> struct fact_has_exact_equality<SignFact> : std::true_type {};
+
 } // namespace ifds
 
 namespace std {

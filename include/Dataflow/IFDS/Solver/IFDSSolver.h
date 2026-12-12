@@ -7,13 +7,22 @@
 #pragma once
 
 #include "Dataflow/ControlFlow/InterCFG.h"
+#include "Dataflow/IFDS/Core/FlatHashContainers.h"
 #include "Dataflow/IFDS/Core/IFDSFramework.h"
 #include "Dataflow/IFDS/Core/IFDSIDESolverConfig.h"
 #include "Dataflow/IFDS/Core/SolverGraphContext.h"
 #include "Dataflow/IFDS/Core/SolverRunState.h"
 
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
+
+#include <cstdint>
+#include <limits>
 #include <memory>
 #include <tuple>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -122,22 +131,188 @@ public:
 private:
   using PathEdgeType = PathEdge<Fact>;
   using SummaryEdgeType = SummaryEdge<Fact>;
-  struct ExitSummary {
-    const llvm::Instruction *exit_inst;
-    Fact exit_fact;
+  static constexpr bool kExactFactEq = fact_has_exact_equality<Fact>::value;
+  static constexpr uint32_t kInvalidId = std::numeric_limits<uint32_t>::max();
+  using WorkTargetFact = std::conditional_t<kExactFactEq, uint32_t, Fact>;
 
-    bool operator==(const ExitSummary &other) const {
-      return exit_inst == other.exit_inst && exit_fact == other.exit_fact;
+  struct WorkItemExact {
+    uint32_t start_inst;
+    uint32_t start_fact;
+    uint32_t target_inst;
+    uint32_t target_fact_id;
+  };
+
+  struct WorkItemFull {
+    uint32_t start_inst;
+    uint32_t start_fact;
+    uint32_t target_inst;
+    uint32_t target_fact_id;
+    Fact target_fact;
+  };
+
+  using WorkItem = std::conditional_t<kExactFactEq, WorkItemExact, WorkItemFull>;
+
+  struct InstPathState {
+    uint32_t primary_start_inst = kInvalidId;
+    FlatU64Set primary_pairs; // (start_fact_id << 32) | target_fact_id
+    std::unique_ptr<FlatPackedEdge3Set> extra_edges;
+
+    bool insert(uint32_t start_inst_id, uint32_t start_fact_id,
+                uint32_t target_fact_id) {
+      if (primary_start_inst == start_inst_id) {
+        return primary_pairs.insert(
+            (static_cast<uint64_t>(start_fact_id) << 32) | target_fact_id);
+      }
+      if (primary_start_inst == kInvalidId) {
+        primary_start_inst = start_inst_id;
+        return primary_pairs.insert(
+            (static_cast<uint64_t>(start_fact_id) << 32) | target_fact_id);
+      }
+      if (!extra_edges) {
+        extra_edges = std::make_unique<FlatPackedEdge3Set>();
+      }
+      return extra_edges->insert(start_inst_id, start_fact_id, target_fact_id);
+    }
+
+    template <typename Fn> void for_each_edge(Fn &&fn) const {
+      if (primary_start_inst != kInvalidId) {
+        primary_pairs.for_each([&](uint64_t packed) {
+          fn(primary_start_inst, static_cast<uint32_t>(packed >> 32),
+             static_cast<uint32_t>(packed));
+        });
+      }
+      if (extra_edges) {
+        extra_edges->for_each(
+            [&](const PackedEdge3 &e) { fn(e.a, e.b, e.c); });
+      }
     }
   };
-  struct ExitSummaryHash {
-    size_t operator()(const ExitSummary &s) const {
-      size_t h = 14695981039346656037ULL;
-      h ^= std::hash<const llvm::Instruction *>{}(s.exit_inst);
-      h *= 1099511628211ULL;
-      h ^= std::hash<Fact>{}(s.exit_fact);
-      h *= 1099511628211ULL;
-      return h;
+
+  struct FlowKey3 {
+    uint32_t inst_id = 0;
+    uint32_t next_id = 0;
+    uint32_t fact_id = 0;
+
+    bool operator==(const FlowKey3 &other) const noexcept {
+      return inst_id == other.inst_id && next_id == other.next_id &&
+             fact_id == other.fact_id;
+    }
+  };
+
+  struct FlowKey3Hash {
+    size_t operator()(const FlowKey3 &k) const noexcept {
+      const uint64_t ab = (static_cast<uint64_t>(k.inst_id) << 32) | k.next_id;
+      return static_cast<size_t>(
+          detail::mix_u64(ab) ^
+          (detail::mix_u64(k.fact_id) * 0x9e3779b97f4a7c15ULL));
+    }
+  };
+
+  struct CachedFlowSlice {
+    static constexpr uint32_t kIdentity = std::numeric_limits<uint32_t>::max();
+    uint32_t offset = 0;
+    uint32_t count = 0;
+  };
+  static constexpr uint32_t kEmptySliceId = BoundedFlowCache::kValueMask;
+  static constexpr uint32_t kIdentitySliceId = BoundedFlowCache::kValueMask - 1;
+
+  struct InstSuccCache {
+    const llvm::Instruction *succ = nullptr;
+    uint32_t id = kInvalidId;
+  };
+
+  struct FuncMeta {
+    const llvm::Instruction *entry = nullptr;
+    uint32_t entry_id = kInvalidId;
+    bool is_defined = false;
+  };
+
+  struct ExitSummaryItem {
+    uint32_t exit_inst_id = 0;
+    uint32_t exit_fact_id = 0;
+    WorkTargetFact exit_fact{};
+  };
+
+  struct ExitSummaryList {
+    llvm::SmallVector<ExitSummaryItem, 4> items;
+    std::unique_ptr<llvm::DenseSet<uint64_t>> seen;
+
+    void insert(uint32_t exit_inst_id, uint32_t exit_fact_id,
+                const WorkTargetFact &exit_fact) {
+      const uint64_t packed =
+          (static_cast<uint64_t>(exit_inst_id) << 32) | exit_fact_id;
+      if (seen) {
+        if (seen->insert(packed).second)
+          items.push_back(
+              ExitSummaryItem{exit_inst_id, exit_fact_id, exit_fact});
+        return;
+      }
+      for (const auto &existing : items) {
+        if (existing.exit_inst_id == exit_inst_id &&
+            existing.exit_fact_id == exit_fact_id)
+          return;
+      }
+      if (items.size() < 8) {
+        items.push_back(
+            ExitSummaryItem{exit_inst_id, exit_fact_id, exit_fact});
+        return;
+      }
+      seen = std::make_unique<llvm::DenseSet<uint64_t>>();
+      for (const auto &existing : items) {
+        seen->insert((static_cast<uint64_t>(existing.exit_inst_id) << 32) |
+                     existing.exit_fact_id);
+      }
+      if (seen->insert(packed).second)
+        items.push_back(
+            ExitSummaryItem{exit_inst_id, exit_fact_id, exit_fact});
+    }
+  };
+
+  struct CallEdgeItem {
+    uint32_t call_id = 0;
+    uint32_t call_fact_id = 0;
+    uint32_t src_inst_id = 0;
+    uint32_t src_fact_id = 0;
+    WorkTargetFact call_fact{};
+  };
+
+  struct CallEdgeList {
+    llvm::SmallVector<CallEdgeItem, 4> items;
+    std::unique_ptr<FlatPackedEdge4Set> seen;
+
+    void insert(uint32_t call_id, uint32_t call_fact_id, uint32_t src_inst_id,
+                uint32_t src_fact_id, const WorkTargetFact &call_fact) {
+      if (seen) {
+        if (seen->insert(call_id, call_fact_id, src_inst_id, src_fact_id))
+          items.push_back(CallEdgeItem{call_id, call_fact_id, src_inst_id,
+                                       src_fact_id, call_fact});
+        return;
+      }
+      for (const auto &existing : items) {
+        if (existing.call_id == call_id &&
+            existing.call_fact_id == call_fact_id &&
+            existing.src_inst_id == src_inst_id &&
+            existing.src_fact_id == src_fact_id)
+          return;
+      }
+      if (items.size() < 8) {
+        items.push_back(CallEdgeItem{call_id, call_fact_id, src_inst_id,
+                                     src_fact_id, call_fact});
+        return;
+      }
+      seen = std::make_unique<FlatPackedEdge4Set>();
+      for (const auto &existing : items)
+        seen->insert(existing.call_id, existing.call_fact_id,
+                     existing.src_inst_id, existing.src_fact_id);
+      if (seen->insert(call_id, call_fact_id, src_inst_id, src_fact_id))
+        items.push_back(CallEdgeItem{call_id, call_fact_id, src_inst_id,
+                                     src_fact_id, call_fact});
+    }
+  };
+
+  struct U64Hash {
+    size_t operator()(uint64_t v) const noexcept {
+      return static_cast<size_t>(detail::mix_u64(v));
     }
   };
 
@@ -152,123 +327,135 @@ private:
   size_t m_sparse_transfers = 0;
   bool m_bound_reached = false;
 
-  // Simple sequential data structures (no thread-safety needed)
-  IFDSRunState<Fact> m_state;
-  std::unordered_map<const llvm::Instruction *, FactSet> m_entry_facts;
-  std::unordered_map<const llvm::Instruction *, FactSet> m_exit_facts;
+  // Dense interners for instructions, functions, and facts
+  llvm::DenseMap<const llvm::Instruction *, uint32_t> m_inst_to_id;
+  std::vector<const llvm::Instruction *> m_id_to_inst;
+  std::vector<InstSuccCache> m_inst_succ;
+  llvm::DenseMap<const llvm::Function *, uint32_t> m_func_to_id;
+  std::vector<const llvm::Function *> m_id_to_func;
+  std::vector<FuncMeta> m_func_meta;
+  FlatHashMap<Fact, uint32_t> m_fact_to_id;
+  std::vector<Fact> m_id_to_fact;
 
-  // Summary edges: keyed by (callee, entry_fact) -> set of (exit inst, exit
-  // fact).
-  using SummaryKey = std::pair<const llvm::Function *, Fact>;
-  struct SummaryKeyHash {
-    size_t operator()(const SummaryKey &k) const {
-      // FNV-style combiner to avoid XOR-shift collisions on aligned pointers.
-      size_t h = 14695981039346656037ULL;
-      h ^= std::hash<const llvm::Function *>{}(k.first);
-      h *= 1099511628211ULL;
-      h ^= std::hash<Fact>{}(k.second);
-      h *= 1099511628211ULL;
-      return h;
-    }
-  };
-  std::unordered_map<SummaryKey,
-                     std::unordered_set<ExitSummary, ExitSummaryHash>,
-                     SummaryKeyHash>
-      m_summaries;
+  // Sharded per-instruction path edges + compact sequential edge & fact state
+  std::vector<InstPathState> m_inst_paths;
+  size_t m_path_edge_count = 0;
+  FlatPackedEdge4Set m_summary_edges;
+  std::vector<WorkItem> m_worklist;
+  // m_entry_fact_ids and override maps are populated only when !kExactFactEq.
+  std::vector<FlatU32Set> m_entry_fact_ids;
+  std::vector<FlatU32Set> m_exit_fact_ids;
+  FlatHashMap<uint64_t, Fact, U64Hash> m_entry_fact_overrides;
+  FlatHashMap<uint64_t, Fact, U64Hash> m_exit_fact_overrides;
 
-  // Track entry facts used when entering each callee: (call, entry_fact) ->
-  // true This allows proper retroactive summary application
-  using EntryFactKey = std::pair<const llvm::CallBase *, Fact>;
-  struct EntryFactKeyHash {
-    size_t operator()(const EntryFactKey &k) const {
-      size_t h = 14695981039346656037ULL;
-      h ^= std::hash<const llvm::CallBase *>{}(k.first);
-      h *= 1099511628211ULL;
-      h ^= std::hash<Fact>{}(k.second);
-      h *= 1099511628211ULL;
-      return h;
-    }
-  };
-  std::unordered_set<EntryFactKey, EntryFactKeyHash> m_entry_facts_at_call;
+  // Summaries and incoming caller contexts keyed by (func_id << 32) | fact_id
+  FlatHashMap<uint64_t, ExitSummaryList, U64Hash> m_summaries;
+  FlatHashMap<uint64_t, CallEdgeList, U64Hash> m_call_edge_info;
 
-  // Track the call edge used to enter: (callee, entry_fact) -> original call
-  // edge This allows restoring caller context when processing returns
-  struct CallEdgeInfo {
-    const llvm::CallBase *call_node;
-    Fact call_fact;
-    const llvm::Instruction *source_node;
-    Fact source_fact;
-
-    bool operator==(const CallEdgeInfo &other) const {
-      return call_node == other.call_node && call_fact == other.call_fact &&
-             source_node == other.source_node &&
-             source_fact == other.source_fact;
-    }
-  };
-  struct CallEdgeInfoHash {
-    size_t operator()(const CallEdgeInfo &k) const {
-      size_t h = 14695981039346656037ULL;
-      h ^= std::hash<const llvm::CallBase *>{}(k.call_node);
-      h *= 1099511628211ULL;
-      h ^= std::hash<Fact>{}(k.call_fact);
-      h *= 1099511628211ULL;
-      h ^= std::hash<const llvm::Instruction *>{}(k.source_node);
-      h *= 1099511628211ULL;
-      h ^= std::hash<Fact>{}(k.source_fact);
-      h *= 1099511628211ULL;
-      return h;
-    }
-  };
-  using CallEdgeKey = std::pair<const llvm::Function *, Fact>;
-  struct CallEdgeKeyHash {
-    size_t operator()(const CallEdgeKey &k) const {
-      size_t h = 14695981039346656037ULL;
-      h ^= std::hash<const llvm::Function *>{}(k.first);
-      h *= 1099511628211ULL;
-      h ^= std::hash<Fact>{}(k.second);
-      h *= 1099511628211ULL;
-      return h;
-    }
-  };
-  std::unordered_map<CallEdgeKey, std::vector<CallEdgeInfo>, CallEdgeKeyHash>
-      m_call_edge_info;
-  // Companion set for O(1) deduplication of m_call_edge_info entries.
-  // Keyed identically to m_call_edge_info; stores the set of already-recorded
-  // CallEdgeInfo values so that process_call_edge can avoid the O(n) linear
-  // scan that was previously used.
-  std::unordered_map<CallEdgeKey,
-                     std::unordered_set<CallEdgeInfo, CallEdgeInfoHash>,
-                     CallEdgeKeyHash>
-      m_call_edge_info_seen;
-
-  // Flow function result caches (key -> FactSet) to avoid recomputation
-  using NormalFlowKey =
-      std::tuple<const llvm::Instruction *, const llvm::Instruction *, Fact>;
-  using CallToReturnFlowKey =
-      std::tuple<const llvm::CallBase *, const llvm::Instruction *, Fact>;
-  std::unordered_map<
-      NormalFlowKey, FactSet,
-      TripleHash<const llvm::Instruction *, const llvm::Instruction *, Fact>,
-      TripleEq<const llvm::Instruction *, const llvm::Instruction *, Fact>>
-      m_normal_flow_cache;
-  std::unordered_map<
-      CallToReturnFlowKey, FactSet,
-      TripleHash<const llvm::CallBase *, const llvm::Instruction *, Fact>,
-      TripleEq<const llvm::CallBase *, const llvm::Instruction *, Fact>>
-      m_call_to_return_flow_cache;
+  // Flow function caches pointing into flat arenas (bounded 4-way cache lines)
+  BoundedFlowCache m_normal_flow_cache{1ULL << 17};
+  BoundedFlowCache m_call_to_return_flow_cache{1ULL << 14};
+  std::vector<CachedFlowSlice> m_flow_slices;
+  std::vector<uint32_t> m_flow_arena_ids;
+  std::vector<Fact> m_flow_arena_facts;
 
   SolverGraphContext<Fact, Problem> m_graph_context;
 
+  // Interning helpers
+  uint32_t get_or_add_inst_id(const llvm::Instruction *inst);
+  uint32_t lookup_inst_id(const llvm::Instruction *inst) const;
+  uint32_t get_or_add_func_id(const llvm::Function *func);
+  uint32_t get_or_add_fact_id(const Fact &fact);
+  static uint64_t pack_pair_id(uint32_t hi, uint32_t lo) noexcept {
+    return (static_cast<uint64_t>(hi) << 32) | lo;
+  }
+  const Fact &item_target_fact(const WorkItem &item) const {
+    if constexpr (kExactFactEq) {
+      return m_id_to_fact[item.target_fact_id];
+    } else {
+      return item.target_fact;
+    }
+  }
+  uint32_t item_target_fact_id(const WorkItem &item) const noexcept {
+    return item.target_fact_id;
+  }
+  void record_exit_fact(uint32_t inst_id, uint32_t fact_id, const Fact &fact) {
+    if constexpr (kExactFactEq) {
+      (void)fact;
+      m_exit_fact_ids[inst_id].insert(fact_id);
+    } else {
+      if (m_exit_fact_ids[inst_id].insert(fact_id) &&
+          !fact_payload_traits<Fact>::exact_equal(fact,
+                                                  m_id_to_fact[fact_id])) {
+        m_exit_fact_overrides.try_emplace(pack_pair_id(inst_id, fact_id),
+                                          fact);
+      }
+    }
+  }
+  const Fact &stored_work_fact(const WorkTargetFact &wf) const {
+    if constexpr (kExactFactEq) {
+      return m_id_to_fact[wf];
+    } else {
+      return wf;
+    }
+  }
+  WorkTargetFact to_work_fact(uint32_t fid, const Fact &fact) const {
+    if constexpr (kExactFactEq) {
+      (void)fact;
+      return fid;
+    } else {
+      (void)fid;
+      return fact;
+    }
+  }
+  WorkItem make_work_item(uint32_t start_inst, uint32_t start_fact,
+                          uint32_t target_inst, uint32_t target_fact_id,
+                          const Fact &target_fact) const {
+    if constexpr (kExactFactEq) {
+      (void)target_fact;
+      return WorkItemExact{start_inst, start_fact, target_inst, target_fact_id};
+    } else {
+      return WorkItemFull{start_inst, start_fact, target_inst, target_fact_id,
+                          target_fact};
+    }
+  }
+  uint32_t store_flow_slice_id(const FactSet &facts, uint32_t input_fact_id,
+                                 const Fact &input_fact);
+  template <typename OnTransition>
+  void propagate_flow_slice_id(uint32_t slice_id, uint32_t start_inst_id,
+                               uint32_t start_fact_id, uint32_t curr_id,
+                               const llvm::Instruction *curr, uint32_t next_id,
+                               const llvm::Instruction *next,
+                               uint32_t src_fact_id, const Fact &src_fact,
+                               OnTransition &&on_transition);
+  uint32_t resolve_single_return_site_id(uint32_t call_id,
+                                         const llvm::Instruction *ret_site);
+  template <typename OnTransition>
+  void propagate_flow_set(const FactSet &facts, uint32_t start_inst_id,
+                          uint32_t start_fact_id, uint32_t curr_id,
+                          const llvm::Instruction *curr, uint32_t next_id,
+                          const llvm::Instruction *next, uint32_t src_fact_id,
+                          const Fact &src_fact, OnTransition &&on_transition);
+  FactSet extract_id_set(const FlatU32Set &ids) const;
+  FactSet extract_id_set_with_overrides(
+      uint32_t inst_id, const FlatU32Set &ids,
+      const FlatHashMap<uint64_t, Fact, U64Hash> &overrides) const;
+
   // Core IFDS Tabulation Algorithm Methods
   bool propagate_path_edge(const PathEdgeType &edge);
-  void process_normal_edge(const PathEdgeType &current_edge,
-                           const llvm::Instruction *next);
-  void process_call_edge(const PathEdgeType &current_edge,
+  bool propagate_path_edge_ids(uint32_t start_inst_id, uint32_t start_fact_id,
+                               uint32_t target_inst_id,
+                               const llvm::Instruction *target_inst,
+                               uint32_t target_fact_id, const Fact &target_fact);
+  void process_normal_edge(const WorkItem &current_item,
+                           const llvm::Instruction *curr,
+                           const llvm::Instruction *next, uint32_t next_id);
+  void process_call_edge(const WorkItem &current_item,
                          const llvm::CallBase *call,
                          const llvm::Function *callee);
-  void process_return_edge(const PathEdgeType &current_edge,
+  void process_return_edge(const WorkItem &current_item,
                            const llvm::ReturnInst *ret);
-  void process_call_to_return_edge(const PathEdgeType &current_edge,
+  void process_call_to_return_edge(const WorkItem &current_item,
                                    const llvm::CallBase *call);
 
   // Helper methods: return sites = all CFG successors of the call (e.g. normal

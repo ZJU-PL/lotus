@@ -13,6 +13,7 @@
 #include <string>
 #include <unordered_set>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/StringRef.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -93,6 +94,13 @@ public:
   friend std::ostream &operator<<(std::ostream &os, const TaintFact &fact);
 };
 
+template <> struct fact_payload_traits<TaintFact> {
+  static bool exact_equal(const TaintFact &a, const TaintFact &b) {
+    return a == b && a.get_source() == b.get_source() &&
+           a.get_taint_kind() == b.get_taint_kind();
+  }
+};
+
 } // namespace ifds
 
 // Hash function for TaintFact
@@ -143,8 +151,16 @@ public:
                         const TaintFact &fact) const override;
 
   // Configuration
-  void set_config(const Config &config) { m_config = config; }
+  void set_config(const Config &config) {
+    m_config = config;
+    invalidate_callee_cache();
+  }
   const Config &get_config() const { return m_config; }
+  void set_analysis_session(std::shared_ptr<AnalysisSession> session) override {
+    DefaultAliasAwareIFDSProblem<TaintFact>::set_analysis_session(
+        std::move(session));
+    invalidate_callee_cache();
+  }
 
   // IFDS interface implementation
   TaintFact zero_fact() const override;
@@ -216,6 +232,34 @@ public:
                     const llvm::Instruction *second) const;
 
 private:
+  struct CalleeModelSummary {
+    bool is_source = false;
+    bool is_sink = false;
+    bool is_sanitizer = false;
+    bool has_pointer_param = false;
+    const FunctionTaintConfig *func_config = nullptr;
+    llvm::SmallVector<const llvm::Value *, 2> return_values;
+  };
+  mutable llvm::DenseMap<const llvm::Function *, CalleeModelSummary>
+      m_callee_summary_cache;
+  mutable llvm::DenseMap<const llvm::Value *, const llvm::Value *>
+      m_underlying_obj_cache;
+  mutable llvm::DenseMap<std::pair<const llvm::Value *, const llvm::Value *>,
+                         bool>
+      m_taint_may_alias_cache;
+  mutable const lotus::AliasAnalysisWrapper *m_cached_taint_aa = nullptr;
+  mutable const TaintConfig *m_cached_taint_model = nullptr;
+
+  void invalidate_callee_cache() const {
+    m_callee_summary_cache.clear();
+    m_underlying_obj_cache.clear();
+    m_taint_may_alias_cache.clear();
+    m_cached_taint_aa = nullptr;
+    m_cached_taint_model = nullptr;
+  }
+  const CalleeModelSummary &
+  get_callee_summary(const llvm::Function *callee) const;
+
   const TaintConfig *taint_model() const;
   bool
   matches_model_function(const llvm::Instruction *inst,
@@ -227,11 +271,11 @@ private:
   bool taint_may_alias(const llvm::Value *v1, const llvm::Value *v2) const;
 
   // Internal helpers that need access to alias analysis utilities
-  void handle_source_function_specs(const llvm::CallBase *call,
-                                    const llvm::Function *callee,
+  bool handle_source_function_specs(const llvm::CallBase *call,
+                                    const FunctionTaintConfig *func_config,
                                     FactSet &result) const;
   void handle_pipe_specifications(const llvm::CallBase *call,
-                                  const llvm::Function *callee,
+                                  const FunctionTaintConfig *func_config,
                                   const TaintFact &fact, FactSet &result) const;
 };
 

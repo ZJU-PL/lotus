@@ -7,6 +7,9 @@
 #include "Dataflow/ControlFlow/InterCFG.h"
 #include "Dataflow/IFDS/Core/SharedAnalysisServices.h"
 
+#include <llvm/ADT/ArrayRef.h>
+#include <llvm/ADT/DenseMap.h>
+
 #include <functional>
 #include <memory>
 #include <string>
@@ -40,6 +43,34 @@ public:
   llvm::Module &module() const { return m_module; }
   const Instructions &successors(const llvm::Instruction *inst) const;
   const Instructions &return_sites(const llvm::CallBase *call) const;
+  llvm::ArrayRef<const llvm::Instruction *>
+  successors_view(const llvm::Instruction *inst,
+                  const llvm::Instruction *&single_buf) const {
+    if (!m_has_injected_icfg && inst && !inst->isTerminator()) {
+      single_buf = inst->getNextNode();
+      return single_buf
+                 ? llvm::ArrayRef<const llvm::Instruction *>(&single_buf, 1)
+                 : llvm::ArrayRef<const llvm::Instruction *>();
+    }
+    auto it = m_successors.find(inst);
+    return it == m_successors.end()
+               ? llvm::ArrayRef<const llvm::Instruction *>()
+               : llvm::ArrayRef<const llvm::Instruction *>(it->second);
+  }
+  llvm::ArrayRef<const llvm::Instruction *>
+  return_sites_view(const llvm::CallBase *call,
+                    const llvm::Instruction *&single_buf) const {
+    if (!m_has_injected_icfg && call && !call->isTerminator()) {
+      single_buf = call->getNextNode();
+      return single_buf
+                 ? llvm::ArrayRef<const llvm::Instruction *>(&single_buf, 1)
+                 : llvm::ArrayRef<const llvm::Instruction *>();
+    }
+    auto it = m_return_sites.find(call);
+    return it == m_return_sites.end()
+               ? llvm::ArrayRef<const llvm::Instruction *>()
+               : llvm::ArrayRef<const llvm::Instruction *>(it->second);
+  }
   const std::unordered_map<const llvm::CallBase *, Callees> &callees() const {
     return m_callees;
   }
@@ -52,8 +83,10 @@ private:
   llvm::Module &m_module;
   std::shared_ptr<dataflow::controlflow::InterCFG> m_icfg;
   lotus::SparseLLVMBasedICFG m_sparse;
-  std::unordered_map<const llvm::Instruction *, Instructions> m_successors;
-  std::unordered_map<const llvm::CallBase *, Instructions> m_return_sites;
+  bool m_has_injected_icfg = false;
+  llvm::DenseMap<const llvm::Instruction *, Instructions> m_successors;
+  llvm::DenseMap<const llvm::CallBase *, Instructions> m_return_sites;
+  mutable llvm::DenseMap<const llvm::Instruction *, Instructions> m_linear_cache;
   std::unordered_map<const llvm::CallBase *, Callees> m_callees;
   std::unordered_map<const llvm::Function *, Calls> m_callers;
 };

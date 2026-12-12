@@ -31,14 +31,44 @@ bool IDEExtendedTaintAnalysis::is_identity_flow(const llvm::Instruction *inst,
   return true;
 }
 
+const IDEExtendedTaintAnalysis::CalleeCacheEntry &
+IDEExtendedTaintAnalysis::get_callee_entry(const llvm::Function *callee) const {
+  const TaintConfig &cfg = model();
+  if (m_cached_model != &cfg) {
+    m_callee_cache.clear();
+    m_cached_model = &cfg;
+  }
+  auto it = m_callee_cache.find(callee);
+  if (it != m_callee_cache.end()) {
+    return it->second;
+  }
+  CalleeCacheEntry entry;
+  if (callee) {
+    const std::string name = callee->getName().str();
+    entry.is_source = cfg.sources.count(name) > 0;
+    entry.is_sanitizer = cfg.sanitizers.count(name) > 0;
+    if (!callee->isDeclaration() && !callee->getReturnType()->isVoidTy()) {
+      for (const llvm::BasicBlock &bb : *callee) {
+        if (const auto *ret =
+                llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator())) {
+          if (const llvm::Value *rv = ret->getReturnValue()) {
+            entry.return_values.push_back(rv);
+          }
+        }
+      }
+    }
+  }
+  return m_callee_cache.try_emplace(callee, std::move(entry)).first->second;
+}
+
 bool IDEExtendedTaintAnalysis::is_source_function(
     const llvm::Function *callee) const {
-  return callee && model().sources.count(callee->getName().str()) > 0;
+  return callee && get_callee_entry(callee).is_source;
 }
 
 bool IDEExtendedTaintAnalysis::is_sanitizer_function(
     const llvm::Function *callee) const {
-  return callee && model().sanitizers.count(callee->getName().str()) > 0;
+  return callee && get_callee_entry(callee).is_sanitizer;
 }
 
 IDEExtendedTaintAnalysis::FactSet
@@ -78,9 +108,7 @@ IDEExtendedTaintAnalysis::call_flow(const llvm::CallBase *call,
   }
   for (unsigned i = 0; i < call->arg_size() && i < callee->arg_size(); ++i) {
     if (fact == call->getArgOperand(i)) {
-      const auto *it = callee->arg_begin();
-      std::advance(it, i);
-      out.insert(&*it);
+      out.insert(callee->getArg(i));
     }
   }
   return out;
@@ -104,13 +132,11 @@ IDEExtendedTaintAnalysis::FactSet IDEExtendedTaintAnalysis::return_flow(
   }
 
   if (!call->getType()->isVoidTy()) {
-    for (const llvm::BasicBlock &bb : *callee) {
-      if (const auto *ret =
-              llvm::dyn_cast<llvm::ReturnInst>(bb.getTerminator())) {
-        if (ret->getReturnValue() == exit_fact) {
-          out.insert(call);
-          break;
-        }
+    const auto &ret_vals = get_callee_entry(callee).return_values;
+    for (const llvm::Value *rv : ret_vals) {
+      if (rv == exit_fact) {
+        out.insert(call);
+        break;
       }
     }
   }

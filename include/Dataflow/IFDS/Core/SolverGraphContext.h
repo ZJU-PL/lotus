@@ -26,15 +26,25 @@ public:
     } else {
       lotus::SparseLLVMControlFlow::AliasCheckFn may_alias;
       if (session) {
-        auto aliases = session->alias_analysis();
-        may_alias = [aliases](const llvm::Value *left,
+        may_alias = [session](const llvm::Value *left,
                               const llvm::Value *right) {
-          return aliases->mayAlias(left, right);
+          return session->alias_analysis()->mayAlias(left, right);
         };
       }
       m_graph = std::make_shared<AnalysisGraph>(
           const_cast<llvm::Module &>(module), m_icfg, m_provider, may_alias);
     }
+  }
+
+  llvm::ArrayRef<const llvm::Instruction *>
+  get_return_sites_view(const llvm::CallBase *call,
+                        const llvm::Instruction *&single_buf) const {
+    return m_graph->return_sites_view(call, single_buf);
+  }
+  llvm::ArrayRef<const llvm::Instruction *>
+  get_successors_view(const llvm::Instruction *inst,
+                      const llvm::Instruction *&single_buf) const {
+    return m_graph->successors_view(inst, single_buf);
   }
 
   std::vector<const llvm::Instruction *>
@@ -56,7 +66,8 @@ public:
         inst->isTerminator() || &inst->getParent()->front() == inst)
       return nullptr;
     auto *next = inst->getNextNode();
-    const auto &successors = m_graph->successors(inst);
+    const llvm::Instruction *single_buf = nullptr;
+    const auto successors = m_graph->successors_view(inst, single_buf);
     if (!next || successors.size() != 1 || successors.front() != next)
       return nullptr;
     if (m_graph->sparse_cfg().shouldKeepInst(inst, value) ||

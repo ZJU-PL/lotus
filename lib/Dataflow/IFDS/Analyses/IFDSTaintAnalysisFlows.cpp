@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <iterator>
+#include <optional>
 #include <set>
 #include <unordered_set>
 
@@ -84,15 +85,39 @@ bool TaintAnalysis::is_identity_flow(const llvm::Instruction *inst,
 
 bool TaintAnalysis::taint_may_alias(const llvm::Value *v1,
                                     const llvm::Value *v2) const {
-  if (may_alias_or_equal(v1, v2)) {
-    return true;
-  }
   if (!v1 || !v2) {
     return false;
   }
-  const llvm::Value *base1 = llvm::getUnderlyingObject(v1);
-  const llvm::Value *base2 = llvm::getUnderlyingObject(v2);
-  return base1 && base2 && base1 == base2;
+  if (v1 == v2) {
+    return true;
+  }
+  const lotus::AliasAnalysisWrapper *aa = alias_analysis();
+  if (m_cached_taint_aa != aa) {
+    m_taint_may_alias_cache.clear();
+    m_cached_taint_aa = aa;
+  }
+  auto key = v2 < v1 ? std::make_pair(v2, v1) : std::make_pair(v1, v2);
+  auto it = m_taint_may_alias_cache.find(key);
+  if (it != m_taint_may_alias_cache.end()) {
+    return it->second;
+  }
+
+  auto get_underlying = [this](const llvm::Value *v) -> const llvm::Value * {
+    auto uit = m_underlying_obj_cache.find(v);
+    if (uit != m_underlying_obj_cache.end()) {
+      return uit->second;
+    }
+    const llvm::Value *base = llvm::getUnderlyingObject(v);
+    m_underlying_obj_cache.try_emplace(v, base);
+    return base;
+  };
+
+  const llvm::Value *base1 = get_underlying(v1);
+  const llvm::Value *base2 = get_underlying(v2);
+  const bool result = (base1 && base2 && base1 == base2) ||
+                      (aa && this->may_alias(v1, v2));
+  m_taint_may_alias_cache.try_emplace(key, result);
+  return result;
 }
 
 TaintFact TaintAnalysis::zero_fact() const { return TaintFact::zero(); }
@@ -112,7 +137,7 @@ TaintAnalysis::FactSet TaintAnalysis::normal_flow(const llvm::Instruction *stmt,
   auto propagate_fact = [&result, &fact]() { result.insert(fact); };
 
   // Helper to check if a value matches a tainted fact
-  auto matches_tainted_value = [this, &fact](const llvm::Value *v) -> bool {
+  auto matches_tainted_value = [&fact](const llvm::Value *v) -> bool {
     if (fact.is_tainted_var() && fact.get_value() == v)
       return true;
     if (fact.is_tainted_global()) {
@@ -420,8 +445,8 @@ TaintAnalysis::FactSet TaintAnalysis::call_flow(const llvm::CallBase *call,
 }
 
 TaintAnalysis::FactSet TaintAnalysis::return_flow(
-    const llvm::CallBase *call, const llvm::Instruction *exit_inst,
-    const llvm::Instruction *return_site, const llvm::Function *callee,
+    const llvm::CallBase *call, const llvm::Instruction * /*exit_inst*/,
+    const llvm::Instruction * /*return_site*/, const llvm::Function *callee,
     const TaintFact &exit_fact, const TaintFact &call_fact) {
   FactSet result;
 
@@ -430,26 +455,35 @@ TaintAnalysis::FactSet TaintAnalysis::return_flow(
     return result;
   }
 
-  flow::map_facts_to_caller(
-      call, callee, exit_fact, result,
-      [this](const llvm::Argument *formal, const llvm::Value *actual,
-             const TaintFact &source) {
-        if (!(source.is_tainted_memory() && actual && actual->getType() &&
-              actual->getType()->isPointerTy())) {
-          return false;
+  if (call && callee && !callee->isDeclaration()) {
+    const CalleeModelSummary &csum = get_callee_summary(callee);
+    if (exit_fact.is_tainted_memory() && csum.has_pointer_param) {
+      const llvm::Instruction *src = exit_fact.get_source();
+      auto param_it = callee->arg_begin();
+      auto param_end = callee->arg_end();
+      const unsigned call_args = call->arg_size();
+      for (unsigned i = 0; i < call_args && param_it != param_end;
+           ++i, ++param_it) {
+        const llvm::Value *actual = call->getArgOperand(i);
+        if (!actual || !actual->getType() ||
+            !actual->getType()->isPointerTy()) {
+          continue;
         }
-        return taint_may_alias(formal, source.get_memory_location());
-      },
-      [](const llvm::Argument * /*formal*/, const llvm::Value *actual,
-         const TaintFact &source) {
-        return TaintFact::tainted_memory(actual, source.get_source());
-      },
-      [](const llvm::Value *ret_val, const TaintFact &source) {
-        return source.is_tainted_var() && ret_val == source.get_value();
-      },
-      [call](const llvm::Value * /*ret_val*/, const TaintFact &source) {
-        return TaintFact::tainted_var(call, source.get_source());
-      });
+        const llvm::Argument *formal = &*param_it;
+        if (taint_may_alias(formal, exit_fact.get_memory_location())) {
+          result.insert(TaintFact::tainted_memory(actual, src));
+        }
+      }
+    } else if (exit_fact.is_tainted_var() && !csum.return_values.empty()) {
+      const llvm::Value *exit_val = exit_fact.get_value();
+      for (const llvm::Value *ret_val : csum.return_values) {
+        if (ret_val == exit_val) {
+          result.insert(TaintFact::tainted_var(call, exit_fact.get_source()));
+          break;
+        }
+      }
+    }
+  }
 
   if (!call_fact.is_zero()) {
     result.insert(call_fact);
@@ -461,37 +495,41 @@ TaintAnalysis::FactSet TaintAnalysis::return_flow(
 TaintAnalysis::FactSet TaintAnalysis::call_to_return_flow(
     const llvm::CallBase *call, const llvm::Instruction *return_site,
     llvm::ArrayRef<const llvm::Function *> callees, const TaintFact &fact) {
+  (void)return_site;
   FactSet result;
 
-  std::vector<const llvm::Function *> targets(callees.begin(), callees.end());
-  if (targets.empty())
-    targets.push_back(llvm::dyn_cast<llvm::Function>(
-        call->getCalledOperand()->stripPointerCastsAndAliases()));
-  auto *model = taint_model();
+  const llvm::Function *fallback_callee = nullptr;
+  llvm::ArrayRef<const llvm::Function *> targets = callees;
+  if (targets.empty()) {
+    fallback_callee = llvm::dyn_cast<llvm::Function>(
+        call->getCalledOperand()->stripPointerCastsAndAliases());
+    targets = llvm::ArrayRef<const llvm::Function *>(&fallback_callee, 1);
+  }
+  const bool fact_is_zero = fact.is_zero();
+  // A may-analysis can kill a fact only when every possible target kills it.
+  bool killed = true;
   for (const auto *callee : targets) {
-    if (!callee)
+    if (!callee) {
+      killed = false;
       continue;
-    FactSet source_facts;
-    handle_source_function_specs(call, callee, source_facts);
-    result.insert(source_facts.begin(), source_facts.end());
-    bool source = false;
-    for (const auto &name : m_source_functions)
-      source |= matches_callee_name(callee, name);
-    if (model)
-      for (const auto &name : model->sources)
-        source |= matches_callee_name(callee, name);
-    if (source_facts.empty() && source && !call->getType()->isVoidTy()) {
+    }
+    const CalleeModelSummary &summary = get_callee_summary(callee);
+    const bool added_spec =
+        handle_source_function_specs(call, summary.func_config, result);
+    if (!added_spec && summary.is_source && !call->getType()->isVoidTy()) {
       result.insert(TaintFact::tainted_var(call, call));
       if (call->getType()->isPointerTy())
         result.insert(TaintFact::tainted_memory(call, call));
     }
-    if (!fact.is_zero())
-      handle_pipe_specifications(call, callee, fact, result);
+    if (!fact_is_zero) {
+      handle_pipe_specifications(call, summary.func_config, fact, result);
+    }
+    if (killed && !summary.is_sanitizer) {
+      killed = false;
+    } else if (killed) {
+      killed &= kills_fact(call, fact, callee);
+    }
   }
-  // A may-analysis can kill a fact only when every possible target kills it.
-  bool killed = !targets.empty();
-  for (const auto *callee : targets)
-    killed &= kills_fact(call, fact, callee);
   flow::map_facts_alongside_callsite_with_policies(
       call, fact, result,
       [killed](const llvm::Value *, const TaintFact &) { return killed; },
@@ -520,39 +558,130 @@ TaintAnalysis::initial_facts(const llvm::Function *main) {
   return result;
 }
 
-bool TaintAnalysis::matches_model_function(
-    const llvm::Instruction *inst,
-    const std::unordered_set<std::string> &names) const {
+const TaintAnalysis::CalleeModelSummary &
+TaintAnalysis::get_callee_summary(const llvm::Function *callee) const {
+  const TaintConfig *model = taint_model();
+  if (model != m_cached_taint_model) {
+    m_callee_summary_cache.clear();
+    m_cached_taint_model = model;
+  }
+  auto it = m_callee_summary_cache.find(callee);
+  if (it != m_callee_summary_cache.end()) {
+    return it->second;
+  }
+
+  CalleeModelSummary summary;
+  std::string raw_name = callee->getName().str();
+  std::string norm_name = TaintConfigManager::get_normalized_name(raw_name);
+  summary.is_sanitizer = m_sanitizer_functions.count(norm_name) > 0 ||
+                         (model && model->sanitizers.count(norm_name) > 0);
+  summary.func_config =
+      model ? model->get_function_config(norm_name) : nullptr;
+
+  std::optional<std::string> demangled_norm;
+  auto get_demangled_norm = [&]() -> const std::string & {
+    if (!demangled_norm) {
+      demangled_norm = TaintConfigManager::get_normalized_name(
+          strip_signature(DemangleUtils::demangle(raw_name)));
+    }
+    return *demangled_norm;
+  };
+  auto matches_set =
+      [&](const std::unordered_set<std::string> &names) -> bool {
+    if (names.empty())
+      return false;
+    if (names.count(norm_name) > 0)
+      return true;
+    for (const auto &cfg_name : names) {
+      std::string norm_cfg = TaintConfigManager::get_normalized_name(cfg_name);
+      if (norm_name == norm_cfg ||
+          llvm::StringRef(get_demangled_norm()).endswith(norm_cfg)) {
+        return true;
+      }
+    }
+    return false;
+  };
+
+  summary.is_source = matches_set(m_source_functions) ||
+                      (model && matches_set(model->sources));
+  summary.is_sink =
+      matches_set(m_sink_functions) || (model && matches_set(model->sinks));
+
+  if (!callee->isDeclaration()) {
+    for (const llvm::Argument &arg : callee->args()) {
+      if (arg.getType() && arg.getType()->isPointerTy()) {
+        summary.has_pointer_param = true;
+        break;
+      }
+    }
+    if (!callee->getReturnType()->isVoidTy()) {
+      for (const llvm::BasicBlock &bb : *callee) {
+        if (const auto *ret =
+                llvm::dyn_cast_or_null<llvm::ReturnInst>(bb.getTerminator())) {
+          if (const llvm::Value *rv = ret->getReturnValue()) {
+            summary.return_values.push_back(rv);
+          }
+        }
+      }
+    }
+  }
+
+  auto inserted = m_callee_summary_cache.try_emplace(callee, summary);
+  return inserted.first->second;
+}
+
+template <typename Pred>
+static bool matches_call_targets(
+    const llvm::Instruction *inst, const TaintAnalysis *self, Pred pred) {
   const auto *call = llvm::dyn_cast_or_null<llvm::CallBase>(inst);
   if (!call)
     return false;
-  std::vector<const llvm::Function *> targets;
-  if (auto session = analysis_session()) {
+  const llvm::Function *fallback_callee = nullptr;
+  llvm::ArrayRef<const llvm::Function *> targets;
+  if (auto session = self->analysis_session()) {
     const auto &callees = session->graph()->callees();
     auto found = callees.find(call);
     if (found != callees.end())
       targets = found->second;
   } else {
-    targets.push_back(llvm::dyn_cast<llvm::Function>(
-        call->getCalledOperand()->stripPointerCastsAndAliases()));
+    fallback_callee = llvm::dyn_cast<llvm::Function>(
+        call->getCalledOperand()->stripPointerCastsAndAliases());
+    targets = llvm::ArrayRef<const llvm::Function *>(&fallback_callee, 1);
   }
-  for (const auto *callee : targets)
-    for (const auto &name : names)
-      if (matches_callee_name(callee, name))
-        return true;
-  return false;
+  return pred(targets);
+}
+
+bool TaintAnalysis::matches_model_function(
+    const llvm::Instruction *inst,
+    const std::unordered_set<std::string> &names) const {
+  return matches_call_targets(
+      inst, this, [&](llvm::ArrayRef<const llvm::Function *> targets) {
+        for (const auto *callee : targets)
+          for (const auto &name : names)
+            if (matches_callee_name(callee, name))
+              return true;
+        return false;
+      });
 }
 
 bool TaintAnalysis::is_source(const llvm::Instruction *inst) const {
-  const auto *model = taint_model();
-  return matches_model_function(inst, m_source_functions) ||
-         (model && matches_model_function(inst, model->sources));
+  return matches_call_targets(
+      inst, this, [&](llvm::ArrayRef<const llvm::Function *> targets) {
+        for (const auto *callee : targets)
+          if (callee && get_callee_summary(callee).is_source)
+            return true;
+        return false;
+      });
 }
 
 bool TaintAnalysis::is_sink(const llvm::Instruction *inst) const {
-  const auto *model = taint_model();
-  return matches_model_function(inst, m_sink_functions) ||
-         (model && matches_model_function(inst, model->sinks));
+  return matches_call_targets(
+      inst, this, [&](llvm::ArrayRef<const llvm::Function *> targets) {
+        for (const auto *callee : targets)
+          if (callee && get_callee_summary(callee).is_sink)
+            return true;
+        return false;
+      });
 }
 
 bool TaintAnalysis::matches_function_name(const llvm::Instruction *inst,
@@ -582,14 +711,17 @@ bool TaintAnalysis::matches_callee_name(const llvm::Function *callee,
 
 void TaintAnalysis::add_source_function(const std::string &func_name) {
   m_source_functions.insert(func_name);
+  invalidate_callee_cache();
 }
 
 void TaintAnalysis::add_sink_function(const std::string &func_name) {
   m_sink_functions.insert(func_name);
+  invalidate_callee_cache();
 }
 
 void TaintAnalysis::add_sanitizer_function(const std::string &func_name) {
   m_sanitizer_functions.insert(func_name);
+  invalidate_callee_cache();
 }
 
 bool TaintAnalysis::is_sanitizer(const llvm::Instruction *inst) const {
@@ -600,12 +732,7 @@ bool TaintAnalysis::is_sanitizer(const llvm::Instruction *inst) const {
   if (!call || !call->getCalledFunction())
     return false;
 
-  auto raw_name = call->getCalledFunction()->getName().str();
-  std::string func_name = taint_config::normalize_name(raw_name);
-
-  auto *model = taint_model();
-  return m_sanitizer_functions.count(func_name) > 0 ||
-         (model && model->sanitizers.count(func_name) > 0);
+  return get_callee_summary(call->getCalledFunction()).is_sanitizer;
 }
 
 bool TaintAnalysis::kills_fact(const llvm::CallBase *call,
@@ -618,12 +745,7 @@ bool TaintAnalysis::kills_fact(const llvm::CallBase *call,
   if (!m_config.use_sanitizers)
     return false;
 
-  std::string func_name = taint_config::normalize_name(callee->getName().str());
-
-  // Only kill if this is a recognized sanitizer
-  auto *model = taint_model();
-  if (m_sanitizer_functions.count(func_name) == 0 &&
-      (!model || model->sanitizers.count(func_name) == 0))
+  if (!get_callee_summary(callee).is_sanitizer)
     return false;
 
   // For strict sanitization, only kill facts that directly match operands
@@ -650,18 +772,17 @@ bool TaintAnalysis::kills_fact(const llvm::CallBase *call,
 }
 
 // Helper function to handle source function specifications from config
-void TaintAnalysis::handle_source_function_specs(const llvm::CallBase *call,
-                                                 const llvm::Function *callee,
-                                                 FactSet &result) const {
-  std::string func_name = taint_config::normalize_name(callee->getName().str());
-  const FunctionTaintConfig *func_config =
-      taint_model() ? taint_model()->get_function_config(func_name) : nullptr;
+bool TaintAnalysis::handle_source_function_specs(
+    const llvm::CallBase *call, const FunctionTaintConfig *func_config,
+    FactSet &result) const {
+  bool added = false;
 
   if (func_config && func_config->has_source_specs()) {
     for (const auto &spec : func_config->source_specs) {
       if (spec.location == TaintSpec::RET &&
           spec.access_mode == TaintSpec::VALUE) {
         result.insert(TaintFact::tainted_var(call));
+        added = true;
       } else if (spec.location == TaintSpec::ARG &&
                  (spec.access_mode == TaintSpec::DIRECT_DEREF ||
                   spec.access_mode == TaintSpec::REACHABLE_DEREF)) {
@@ -670,6 +791,7 @@ void TaintAnalysis::handle_source_function_specs(const llvm::CallBase *call,
           const llvm::Value *arg = call->getArgOperand(spec.arg_index);
           if (arg->getType()->isPointerTy()) {
             result.insert(TaintFact::tainted_memory(arg));
+            added = true;
           }
         }
       } else if (spec.location == TaintSpec::AFTER_ARG &&
@@ -680,22 +802,19 @@ void TaintAnalysis::handle_source_function_specs(const llvm::CallBase *call,
           const llvm::Value *arg = call->getArgOperand(i);
           if (arg->getType()->isPointerTy()) {
             result.insert(TaintFact::tainted_memory(arg));
+            added = true;
           }
         }
       }
     }
   }
+  return added;
 }
 
 // Helper function to handle PIPE specifications for taint propagation
-void TaintAnalysis::handle_pipe_specifications(const llvm::CallBase *call,
-                                               const llvm::Function *callee,
-                                               const TaintFact &fact,
-                                               FactSet &result) const {
-  std::string func_name = taint_config::normalize_name(callee->getName().str());
-  const FunctionTaintConfig *func_config =
-      taint_model() ? taint_model()->get_function_config(func_name) : nullptr;
-
+void TaintAnalysis::handle_pipe_specifications(
+    const llvm::CallBase *call, const FunctionTaintConfig *func_config,
+    const TaintFact &fact, FactSet &result) const {
   if (func_config && func_config->has_pipe_specs()) {
     for (const auto &pipe_spec : func_config->pipe_specs) {
       bool matches_from = false;

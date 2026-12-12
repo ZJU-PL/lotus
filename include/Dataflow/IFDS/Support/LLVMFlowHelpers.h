@@ -47,19 +47,13 @@ void map_facts_to_callee(const llvm::CallBase *Call,
     return;
   }
 
-  const unsigned NumArgs =
-      std::min(Call->arg_size(), static_cast<unsigned>(std::distance(
-                                     Callee->arg_begin(), Callee->arg_end())));
-
-  for (unsigned I = 0; I < NumArgs; ++I) {
+  auto ParamIt = Callee->arg_begin();
+  auto ParamEnd = Callee->arg_end();
+  const unsigned CallArgs = Call->arg_size();
+  for (unsigned I = 0; I < CallArgs && ParamIt != ParamEnd; ++I, ++ParamIt) {
     const llvm::Value *Actual = Call->getArgOperand(I);
     if (!Actual) {
       continue;
-    }
-    const auto *ParamIt = Callee->arg_begin();
-    std::advance(ParamIt, I);
-    if (ParamIt == Callee->arg_end()) {
-      break;
     }
     const llvm::Argument *Formal = &*ParamIt;
 
@@ -134,19 +128,13 @@ void map_facts_to_caller(const llvm::CallBase *Call,
   }
 
   if (!Callee->isDeclaration()) {
-    const unsigned NumArgs =
-        std::min(Call->arg_size(),
-                 static_cast<unsigned>(
-                     std::distance(Callee->arg_begin(), Callee->arg_end())));
-    for (unsigned I = 0; I < NumArgs; ++I) {
+    auto ParamIt = Callee->arg_begin();
+    auto ParamEnd = Callee->arg_end();
+    const unsigned CallArgs = Call->arg_size();
+    for (unsigned I = 0; I < CallArgs && ParamIt != ParamEnd; ++I, ++ParamIt) {
       const llvm::Value *Actual = Call->getArgOperand(I);
       if (!Actual) {
         continue;
-      }
-      const auto *ParamIt = Callee->arg_begin();
-      std::advance(ParamIt, I);
-      if (ParamIt == Callee->arg_end()) {
-        break;
       }
       const llvm::Argument *Formal = &*ParamIt;
       if (ShouldPropagateParameter(Formal, Actual, Source)) {
@@ -155,15 +143,13 @@ void map_facts_to_caller(const llvm::CallBase *Call,
     }
 
     for (const llvm::BasicBlock &BB : *Callee) {
-      for (const llvm::Instruction &Inst : BB) {
-        const auto *Ret = llvm::dyn_cast<llvm::ReturnInst>(&Inst);
-        if (!Ret) {
-          continue;
-        }
-        const llvm::Value *RetVal = Ret->getReturnValue();
-        if (ShouldPropagateReturn(RetVal, Source)) {
-          Out.insert(MakeReturnFact(RetVal, Source));
-        }
+      const auto *Ret = llvm::dyn_cast_or_null<llvm::ReturnInst>(BB.getTerminator());
+      if (!Ret) {
+        continue;
+      }
+      const llvm::Value *RetVal = Ret->getReturnValue();
+      if (ShouldPropagateReturn(RetVal, Source)) {
+        Out.insert(MakeReturnFact(RetVal, Source));
       }
     }
   }

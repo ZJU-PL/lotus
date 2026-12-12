@@ -217,17 +217,13 @@ IDEConstantPropagation::call_flow(const llvm::CallBase *call,
   // map actual to formal by position
   for (unsigned i = 0; i < call->arg_size() && i < callee->arg_size(); ++i) {
     if (fact == call->getArgOperand(i)) {
-      const auto *it = callee->arg_begin();
-      std::advance(it, i);
-      out.insert(&*it);
+      out.insert(callee->getArg(i));
     }
     if (!fact) {
       if (auto *ci =
               llvm::dyn_cast<llvm::ConstantInt>(call->getArgOperand(i))) {
         (void)ci;
-        const auto *it = callee->arg_begin();
-        std::advance(it, i);
-        out.insert(&*it);
+        out.insert(callee->getArg(i));
       }
     }
   }

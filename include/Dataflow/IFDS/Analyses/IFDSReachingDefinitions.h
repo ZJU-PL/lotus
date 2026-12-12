@@ -49,6 +49,8 @@ public:
   friend std::ostream &operator<<(std::ostream &os, const DefinitionFact &fact);
 };
 
+template <> struct fact_has_exact_equality<DefinitionFact> : std::true_type {};
+
 } // namespace ifds
 
 // Hash function for DefinitionFact
@@ -85,6 +87,11 @@ public:
                               llvm::ArrayRef<const llvm::Function *> callees,
                               const DefinitionFact &fact) override;
   FactSet initial_facts(const llvm::Function *main) override;
+  void set_analysis_session(std::shared_ptr<AnalysisSession> session) override {
+    DefaultAliasAwareIFDSProblem<DefinitionFact>::set_analysis_session(
+        std::move(session));
+    m_return_values_cache.clear();
+  }
 
   // Query interface
   std::vector<const llvm::Instruction *>
@@ -98,6 +105,10 @@ private:
                           const llvm::Function *callee) const;
   bool is_killed_by_external_call(const DefinitionFact &fact,
                                   const llvm::CallBase *call) const;
+
+  mutable llvm::DenseMap<const llvm::Function *,
+                         llvm::SmallVector<const llvm::Value *, 2>>
+      m_return_values_cache;
 };
 
 } // namespace ifds

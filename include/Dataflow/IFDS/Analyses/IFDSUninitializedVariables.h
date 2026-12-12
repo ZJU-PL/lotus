@@ -73,6 +73,9 @@ inline bool fact_less<UninitVarFact>(const UninitVarFact &a,
   return std::less<const llvm::Value *>{}(a.value, b.value);
 }
 
+template <>
+struct fact_has_exact_equality<UninitVarFact> : std::true_type {};
+
 } // namespace ifds
 
 namespace std {
