@@ -285,3 +285,95 @@ TEST_F(APATest, InterproceduralAvailableExpressionsKillsLoadsModifiedByCallee) {
   Check(elimination::runInterElimAvailableExpressions(Main));
   Check(elimination::runInterSummaryElimAvailableExpressions(Main));
 }
+
+TEST_F(APATest, RuntimeInterContextKControlsDepthAndPrecision) {
+  const char *Source = R"(
+    define i32 @leaf(i32 %x) {
+    entry:
+      %res = add i32 %x, 10
+      ret i32 %res
+    }
+
+    define i32 @wrap(i32 %x) {
+    entry:
+      %r = call i32 @leaf(i32 %x)
+      ret i32 %r
+    }
+
+    define i32 @mid(i32 %x) {
+    entry:
+      %r = call i32 @wrap(i32 %x)
+      ret i32 %r
+    }
+
+    define i32 @main() {
+    entry:
+      %a = call i32 @mid(i32 1)
+      %b = call i32 @mid(i32 2)
+      %sum = add i32 %a, %b
+      ret i32 %sum
+    }
+  )";
+
+  auto Module = lotus::unittest::parseModule(Context, Source, "APATest");
+  ASSERT_NE(Module, nullptr);
+  auto *Main = Module->getFunction("main");
+  auto *Leaf = Module->getFunction("leaf");
+  auto *MainRet = findFirst<llvm::ReturnInst>(Main);
+  auto *Sum = findInstructionByName(Main, "sum");
+  auto *LeafRes = findInstructionByName(Leaf, "res");
+  auto *LeafRet = findFirst<llvm::ReturnInst>(Leaf);
+  ASSERT_NE(Main, nullptr);
+  ASSERT_NE(Leaf, nullptr);
+  ASSERT_NE(MainRet, nullptr);
+  ASSERT_NE(Sum, nullptr);
+  ASSERT_NE(LeafRes, nullptr);
+  ASSERT_NE(LeafRet, nullptr);
+
+  auto checkSum = [&](const auto &Res, std::size_t ExpectedLeafCtxs,
+                    std::optional<int64_t> ExpectedConst) {
+    EXPECT_EQ(Res.contextsForInstruction(LeafRet).size(), ExpectedLeafCtxs);
+    const auto *Fact = Res.tryIN(MainRet, {});
+    ASSERT_NE(Fact, nullptr);
+    auto It = Fact->find(Sum);
+    ASSERT_NE(It, Fact->end());
+    if (ExpectedConst.has_value()) {
+      ASSERT_TRUE(It->second.isConstant());
+      ASSERT_NE(It->second.asConstantInteger(), nullptr);
+      EXPECT_EQ(It->second.asConstantInteger()->getSExtValue(),
+                *ExpectedConst);
+    } else {
+      EXPECT_TRUE(It->second.isOverdefined());
+    }
+  };
+
+  auto OptsK2 = elimination::defaultContextOptions();
+  OptsK2.InterContextK = 2u;
+  checkSum(elimination::runInterElimConstantPropagation(
+               Main, nullptr, nullptr, nullptr, nullptr, nullptr, OptsK2),
+           1u, std::nullopt);
+
+  auto OptsK3 = elimination::defaultContextOptions();
+  OptsK3.InterContextK = 3u;
+  checkSum(elimination::runInterElimConstantPropagation(
+               Main, nullptr, nullptr, nullptr, nullptr, nullptr, OptsK3),
+           2u, 23);
+
+  auto OptsK4 = elimination::defaultContextOptions();
+  OptsK4.InterContextK = 4u;
+  checkSum(elimination::runInterElimConstantPropagation(
+               Main, nullptr, nullptr, nullptr, nullptr, nullptr, OptsK4),
+           2u, 23);
+
+  auto OptsK0 = elimination::defaultContextOptions();
+  OptsK0.InterContextK = 0u;
+  checkSum(elimination::runInterElimConstantPropagation(
+               Main, nullptr, nullptr, nullptr, nullptr, nullptr, OptsK0),
+           1u, std::nullopt);
+
+  elimination::PathSummaryEquationOptions SumOptsK3;
+  SumOptsK3.InterContextK = 3u;
+  checkSum(elimination::runInterSummaryElimConstantPropagation(
+               Main, nullptr, nullptr, nullptr, nullptr, nullptr, SumOptsK3),
+           2u, 23);
+}

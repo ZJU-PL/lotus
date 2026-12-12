@@ -143,6 +143,11 @@ static cl::opt<std::string>
     InterEngineOpt("inter-engine",
                    cl::desc("Interprocedural model: context|expanded"),
                    cl::init("context"));
+static cl::opt<unsigned> InterContextKOpt(
+    "inter-context-k",
+    cl::desc("Call-string context length k for interprocedural analyses "
+             "(default: analysis default, typically 2)"),
+    cl::init(2));
 static cl::opt<bool> InterPrefixEvalOpt(
     "inter-prefix-eval",
     cl::desc("Locally compile prefixes for state-based inter_nonnull in the context engine"),
@@ -232,6 +237,8 @@ int main(int argc, char **argv) {
   Opts.EanMinNodes = EanMinNodes;
   Opts.InterpRepeat = InterpRepeat;
   Opts.InterEngine = InterEngineOpt;
+  if (InterContextKOpt.getNumOccurrences() != 0)
+    Opts.InterContextK = InterContextKOpt;
   Opts.InterPrefixEval = InterPrefixEvalOpt;
   Opts.InterPrefixReuseWorkspace = InterPrefixReuseWorkspaceOpt;
   Opts.InterPrefixShareProcedurePlans = InterPrefixShareProcedurePlansOpt;

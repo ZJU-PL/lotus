@@ -32,21 +32,24 @@ public:
   }
 
   void push_back(N Stmt) { // NOLINT
-    // when K == 0 the expression (KLimit - 1) underflows to SIZE_MAX
-    // (unsigned arithmetic), making the condition always false and allowing
-    // the vector to grow without bound.  Guard explicitly for K == 0 (which
-    // means context-insensitive: never store any call-site) and for the
-    // general case where the call string is already at capacity.
-    if (KLimit == 0) {
+    push_back_capped(Stmt, KLimit);
+  }
+
+  /// Append a call site while bounding call-string length to runtime cap \p Cap.
+  void push_back_capped(N Stmt, unsigned Cap) { // NOLINT
+    if (Cap == 0) {
       // K=0 → context-insensitive: discard the call site immediately.
+      CallString.clear();
       return;
     }
-    if (CallString.size() >= KLimit) {
-      if (KLimit == 1) {
+    if (CallString.size() >= Cap) {
+      if (Cap == 1 && CallString.size() == 1) {
         CallString.back() = Stmt;
         return;
       }
-      CallString.erase(CallString.begin());
+      const std::size_t Excess = CallString.size() - Cap + 1;
+      CallString.erase(CallString.begin(),
+                       CallString.begin() + static_cast<std::ptrdiff_t>(Excess));
     }
     CallString.push_back(Stmt);
   }

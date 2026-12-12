@@ -246,6 +246,10 @@ private:
             ProcedureOptions.InterCallEdgeCache);
   }
 
+  unsigned effectiveContextK() const {
+    return ProcedureOptions.InterContextK.value_or(K);
+  }
+
   class ProcedureProblemAdapter final
       : public IntraEliminationProblem<AnalysisTypesT> {
   public:
@@ -255,10 +259,11 @@ private:
     ProcedureProblemAdapter(ProblemTy &Problem, f_t Function,
                             const Context &Ctx, const result_t &Result,
                             const i_t &ICF, const fact_t &EntryFact,
-                            n_t CachedEntry, const FastLookup *Lookup)
+                            n_t CachedEntry, const FastLookup *Lookup,
+                            unsigned ContextK = K)
         : Problem(Problem), Function(Function), Ctx(Ctx), Result(Result),
           ICF(ICF), EntryFact(EntryFact), CachedEntry(CachedEntry),
-          Lookup(Lookup) {}
+          Lookup(Lookup), ContextK(ContextK) {}
 
     std::vector<n_t> nodes() const override {
       if (Function == f_t{}) {
@@ -279,7 +284,7 @@ private:
 
     fact_t applyTransfer(const transfer_t &T, const fact_t &In) const override {
       InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
-          Problem, ICF, Result, Ctx, Lookup);
+          Problem, ICF, Result, Ctx, Lookup, ContextK);
       return Evaluator.applyNormalEdge(T, In);
     }
 
@@ -303,6 +308,7 @@ private:
     fact_t EntryFact;
     n_t CachedEntry{};
     const FastLookup *Lookup = nullptr;
+    unsigned ContextK = K;
   };
 
   void loadSeedFacts() { SeedFacts = Problem.initialSeeds(); }
@@ -339,7 +345,8 @@ private:
             ? (Meta.Exits.empty() ? n_t{} : Meta.Exits.front())
             : Meta.Starts.front();
     ProcedureProblemAdapter Adapter(Problem, Function, Key.Ctx, Result, ICF,
-                                    EntryFact, CachedEntry, &EvaluatorLookup);
+                                    EntryFact, CachedEntry, &EvaluatorLookup,
+                                    effectiveContextK());
     const bool AllowInternalPlanShare =
         !ShareProcedurePlans && !usesOnlineElimination(ProcedureOptions.Ordering) &&
         !ProcedureOptions.Order.UseSparseElimination &&
@@ -663,7 +670,8 @@ private:
         if (ReportEdgeCache)
           ++Diagnostics.procedure_call_edge_cache_evaluations;
         InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
-            Problem, ICF, Result, Link.Caller.Ctx, &EvaluatorLookup);
+            Problem, ICF, Result, Link.Caller.Ctx, &EvaluatorLookup,
+            effectiveContextK());
         auto Fact =
             Evaluator.applyCallEntry(Link.CallSite, Function, *CallerFacts);
         if (UseEdgeCache) {
@@ -699,7 +707,8 @@ private:
     }
 
     InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
-        Problem, ICF, Result, Link.Caller.Ctx, &EvaluatorLookup);
+        Problem, ICF, Result, Link.Caller.Ctx, &EvaluatorLookup,
+        effectiveContextK());
     auto Fact = Evaluator.applyCallEntry(Link.CallSite, Callee, *CallerFacts);
     if (useForwardCallEdgeCache())
       ++Diagnostics.procedure_call_edge_cache_evaluations;
@@ -739,7 +748,7 @@ private:
         if (ReportDelta)
           ++Diagnostics.procedure_schedule_callsite_checks;
         Context CalleeCtx = Key.Ctx;
-        CalleeCtx.push_back(Inst);
+        CalleeCtx.push_back_capped(Inst, effectiveContextK());
         for (auto Callee : getCallSiteMeta(Inst).Callees) {
           if (Callee == f_t{})
             continue;

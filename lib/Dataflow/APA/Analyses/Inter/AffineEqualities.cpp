@@ -408,6 +408,7 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
   }
   ProcedureOptions.Ordering = options.ordering;
   ProcedureOptions.Order = options.order;
+  ProcedureOptions.InterContextK = options.InterContextK;
   Solver SolverInstance(Problem, ProcedureOptions);
 
   InterAffineEqualitiesResult Out;

@@ -2,6 +2,8 @@
 
 #include "Dataflow/APA/Core/Options.h"
 
+#include <optional>
+
 namespace elimination {
 
 enum class PathSummaryEquationDirection {
@@ -18,6 +20,7 @@ struct PathSummaryEquationOptions final {
   InterEANOptions EAN = {};
   OrderingPolicy Ordering = OrderingPolicy::Default;
   OrderPolicyOptions Order;
+  std::optional<unsigned> InterContextK;
 };
 
 struct PathSummaryEquationDiagnostics final {

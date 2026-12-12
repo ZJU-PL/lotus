@@ -9,6 +9,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -367,6 +368,9 @@ struct EliminationOptions final {
   // callee is dequeued, when it can reuse current edge facts. Requires
   // callsite delta scheduling.
   bool InterCallEdgeCache = false;
+  // Optional runtime call-string length override for interprocedural solvers.
+  // std::nullopt uses the analysis template default K.
+  std::optional<unsigned> InterContextK;
 };
 
 inline EliminationOptions defaultContextOptions() {

@@ -10,6 +10,7 @@
 #include "Dataflow/APA/Solver/Equations/Options.h"
 #include "Dataflow/Tooling/ToolSupport.h"
 
+#include <optional>
 #include <string>
 
 namespace elimination::tooling {
@@ -66,6 +67,7 @@ struct APADriverOptions {
   bool InterCallsiteDeltaSchedule = false;
   bool InterExitDeltaWake = false;
   bool InterCallEdgeCache = false;
+  std::optional<unsigned> InterContextK;
 };
 
 struct APADriverState {

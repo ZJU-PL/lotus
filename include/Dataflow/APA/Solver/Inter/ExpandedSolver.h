@@ -282,7 +282,7 @@ private:
     }
 
     Context CalleeCtx = Key.Ctx;
-    CalleeCtx.push_back(CallSite);
+    CalleeCtx.push_back_capped(CallSite, effectiveContextK());
     for (auto Callee : Callees) {
       auto Starts = ICF->getStartPointsOf(Callee);
       auto Exits = ICF->getExitPointsOf(Callee);
@@ -381,7 +381,7 @@ private:
 
     for (const auto &Entry : Summary.summaries()) {
       InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
-          Problem, *ICF, Result, Entry.first.Ctx);
+          Problem, *ICF, Result, Entry.first.Ctx, nullptr, effectiveContextK());
       auto In = Evaluator.evaluateExpr(Entry.second, InitialFact);
       DiagnosticsValue.semantic_star_time_ns += Evaluator.semanticStarTimeNs();
       DiagnosticsValue.star_iterations_total += Evaluator.starIterations();
@@ -395,6 +395,10 @@ private:
         std::chrono::duration_cast<std::chrono::microseconds>(
             std::chrono::steady_clock::now() - Start)
             .count());
+  }
+
+  unsigned effectiveContextK() const {
+    return Options.InterContextK.value_or(K);
   }
 
   ProblemTy &Problem;

@@ -31,8 +31,10 @@ public:
 
   InterSummaryTransferEvaluator(ProblemTy &Problem, const i_t &ICF,
                                 const result_t &Result, const Context &Ctx,
-                                const FastLookup *Lookup = nullptr)
-      : Problem(Problem), ICF(ICF), Result(Result), Ctx(Ctx), Lookup(Lookup) {}
+                                const FastLookup *Lookup = nullptr,
+                                unsigned ContextK = K)
+      : Problem(Problem), ICF(ICF), Result(Result), Ctx(Ctx), Lookup(Lookup),
+        ContextK(ContextK) {}
 
   fact_t apply(const atom_t &Atom, const fact_t &In) const {
     switch (Atom.K) {
@@ -106,7 +108,7 @@ public:
       }
       const auto &RetSites = Lookup->GetReturnSites(Lookup->Host, CallSite);
       Context CalleeCtx = Ctx;
-      CalleeCtx.push_back(CallSite);
+      CalleeCtx.push_back_capped(CallSite, ContextK);
       struct ReturnVisitorCtx {
         const InterSummaryTransferEvaluator *Self;
         const std::vector<n_t> *RetSites;
@@ -146,7 +148,7 @@ public:
     }
 
     Context CalleeCtx = Ctx;
-    CalleeCtx.push_back(CallSite);
+    CalleeCtx.push_back_capped(CallSite, ContextK);
     for (auto Callee : ICF.getCalleesOfCallAt(CallSite)) {
       auto Starts = ICF.getStartPointsOf(Callee);
       auto Exits = ICF.getExitPointsOf(Callee);
@@ -226,6 +228,7 @@ private:
   const result_t &Result;
   Context Ctx;
   const FastLookup *Lookup = nullptr;
+  unsigned ContextK = K;
   mutable std::uint64_t SemanticStarTimeNs = 0;
   mutable std::size_t StarIterations = 0;
   mutable std::size_t StarDepth = 0;

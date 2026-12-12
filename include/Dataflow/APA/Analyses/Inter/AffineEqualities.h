@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <unordered_map>
 #include <vector>
 
@@ -52,6 +53,7 @@ struct InterAffineEqualitiesOptions {
   std::size_t maxTrackedValues;
   OrderingPolicy ordering = OrderingPolicy::Default;
   OrderPolicyOptions order;
+  std::optional<unsigned> InterContextK;
 };
 
 struct InterAffineEqualitiesResult : AffineResultContext {

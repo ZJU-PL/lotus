@@ -133,6 +133,7 @@ elimination::EliminationOptions buildElimOpts(const APADriverOptions &Opts) {
   ElimOpts.InterCallsiteDeltaSchedule = Opts.InterCallsiteDeltaSchedule;
   ElimOpts.InterExitDeltaWake = Opts.InterExitDeltaWake;
   ElimOpts.InterCallEdgeCache = Opts.InterCallEdgeCache;
+  ElimOpts.InterContextK = Opts.InterContextK;
   return ElimOpts;
 }
 
@@ -159,6 +160,7 @@ elimination::PathSummaryEquationOptions buildInterSummaryOpts(const APADriverOpt
   E.EANMinNodes = Opts.EanMinNodes;
   E.EANMonotone = Opts.EanMonotone;
   E.InterpRepeat = Opts.InterpRepeat ? Opts.InterpRepeat : 1;
+  SummaryOpts.InterContextK = Opts.InterContextK;
   return SummaryOpts;
 }
 
@@ -812,6 +814,7 @@ void runInterAffine(raw_ostream &OS, Module &M, Function &,
   Options.maxTrackedValues = Opts.AffineMaxTracked;
   Options.ordering = parseOrderingPolicy(Opts.Ordering);
   Options.order = buildOrderOpts(Opts);
+  Options.InterContextK = Opts.InterContextK;
   auto Result = elimination::runInterElimAffineEqualities(M, Options);
   State.HadSolveError |= Result.status == elimination::SolveStatus::InvalidProblem ||
                          Result.status == elimination::SolveStatus::NonConvergentStar;
