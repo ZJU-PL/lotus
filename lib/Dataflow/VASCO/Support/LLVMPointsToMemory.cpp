@@ -1,5 +1,7 @@
 #include "Dataflow/VASCO/Support/LLVMPointsToMemory.h"
 
+#include <llvm/ADT/StringMap.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/IR/Attributes.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
@@ -8,6 +10,100 @@
 
 namespace vasco {
 namespace llvmir {
+
+namespace {
+
+const llvm::StringSet<> &heapAllocatorNames() {
+  static const llvm::StringSet<> Names = {
+      "malloc",       "calloc",       "realloc",
+      "reallocarray", "memalign",     "aligned_alloc",
+      "valloc",       "pvalloc",      "posix_memalign",
+      "mmap",         "mmap64",       "strdup",
+      "strndup",      "getline",      "getdelim",
+      "_Znwm",        "_Znam",        "_ZnwmRKSt9nothrow_t",
+      "_ZnamRKSt9nothrow_t"};
+  return Names;
+}
+
+const llvm::StringMap<ExternalCallSummary> &externalCallSummaryTable() {
+  static const llvm::StringMap<ExternalCallSummary> Table = [] {
+    llvm::StringMap<ExternalCallSummary> M;
+    auto Insert = [&](llvm::StringRef Name, ExternalCallEffect Effect,
+                      unsigned DestArg = 0, unsigned SrcArg = 0,
+                      bool ReturnsDest = false) {
+      M.try_emplace(Name,
+                    ExternalCallSummary{Effect, DestArg, SrcArg, ReturnsDest});
+    };
+
+    for (const char *Name : {"strdup", "strndup", "wcsdup", "__strdup"}) {
+      Insert(Name, ExternalCallEffect::StringDup, 0, 0, false);
+    }
+
+    for (const char *Name :
+         {"strcpy", "stpcpy", "strncpy", "stpncpy", "strcat", "strncat",
+          "wcscpy", "wcsncpy", "wcscat", "wcsncat", "memcpy", "memmove",
+          "mempcpy"}) {
+      Insert(Name, ExternalCallEffect::Memcopy, 0, 1, true);
+    }
+    Insert("bcopy", ExternalCallEffect::Memcopy, 1, 0, true);
+
+    for (const char *Name :
+         {"memset", "bzero", "explicit_bzero", "memset_s", "wmemset"}) {
+      Insert(Name, ExternalCallEffect::Memset, 0, 0, true);
+    }
+
+    for (const char *Name :
+         {"strchr", "strrchr", "strstr", "strcasestr", "strpbrk", "strtok",
+          "strtok_r", "memchr", "memrchr", "rawmemchr", "wcschr", "wcsrchr",
+          "wcsstr", "index", "rindex", "wmemchr"}) {
+      Insert(Name, ExternalCallEffect::ReturnsArgument, 0, 0, false);
+    }
+
+    for (const char *Name :
+         {"posix_memalign", "getline", "getdelim", "asprintf", "vasprintf"}) {
+      Insert(Name, ExternalCallEffect::AllocatesIntoArgument, 0, 0, false);
+    }
+
+    for (const char *Name :
+         {"fopen", "fdopen", "freopen", "tmpfile", "popen", "getenv",
+          "secure_getenv", "dlopen", "dlsym", "opendir", "fdopendir", "ttyname",
+          "ctime", "asctime", "gmtime", "localtime", "setlocale",
+          "nl_langinfo"}) {
+      Insert(Name, ExternalCallEffect::OpaqueReturn);
+    }
+
+    for (const char *Name :
+         {"exit", "_exit", "_Exit", "abort", "__assert_fail",
+          "__stack_chk_fail", "longjmp", "siglongjmp", "pthread_exit"}) {
+      Insert(Name, ExternalCallEffect::Exit);
+    }
+
+    for (const char *Name :
+         {"puts",       "perror",     "fputs",      "fputc",      "putc",
+          "putchar",    "fflush",     "fclose",     "fseek",      "ftell",
+          "rewind",     "feof",       "ferror",     "clearerr",   "setvbuf",
+          "setbuf",     "fileno",     "isatty",     "atoi",       "atol",
+          "atoll",      "atof",       "strtod",     "strtof",     "strtol",
+          "strtoll",    "strtoul",    "strtoull",   "strlen",     "wcslen",
+          "strcmp",     "strncmp",    "strcasecmp", "strncasecmp","memcmp",
+          "wcscmp",     "wcsncmp",    "abs",        "labs",       "llabs",
+          "rand",       "srand",      "getpid",     "getppid",    "geteuid",
+          "getuid",     "getgid",     "getegid",    "time",       "clock",
+          "sleep",      "usleep",     "system",     "printf",     "fprintf",
+          "vprintf",    "vfprintf",   "dprintf",    "vdprintf",   "fwrite",
+          "write",      "open",       "close",      "unlink",     "rename",
+          "remove",     "mkdir",      "rmdir",      "access",     "chmod",
+          "chown",      "fcntl",      "ioctl",      "kill",       "raise",
+          "signal",     "sigaction",  "sigprocmask"}) {
+      Insert(Name, ExternalCallEffect::Noop);
+    }
+
+    return M;
+  }();
+  return Table;
+}
+
+} // namespace
 
 MemoryLayout MemoryModel::layoutForStack(const llvm::AllocaInst *Alloca) const {
   if (Alloca == nullptr) {
@@ -112,6 +208,34 @@ MemoryModel::getFieldLocation(const MemoryLocation &Base,
   return MemoryLocation::exact(Base.Object, Base.Offset + *Offset);
 }
 
+std::optional<std::int64_t>
+MemoryModel::computeConstantGEPOffset(const llvm::GEPOperator *GEP) const {
+  if (GEP == nullptr) {
+    return std::nullopt;
+  }
+  llvm::APInt OffsetBits(Layout.getIndexTypeSizeInBits(GEP->getType()), 0,
+                         true);
+  if (!GEP->accumulateConstantOffset(Layout, OffsetBits)) {
+    return std::nullopt;
+  }
+  return static_cast<std::int64_t>(OffsetBits.getSExtValue());
+}
+
+MemoryLocation
+MemoryModel::applyGEPOffset(const MemoryLocation &Base,
+                            std::optional<std::int64_t> RawOffset) const {
+  if (!Base.Object.Layout.FieldSensitive || Base.IsSummary ||
+      Base.Object.Layout.PointeeType == nullptr || !RawOffset.has_value()) {
+    return MemoryLocation::summary(Base.Object, Base.Offset);
+  }
+  std::int64_t Offset = *RawOffset;
+  if (Base.Object.Layout.CollapsesArrayElements &&
+      Base.Object.Layout.HasKnownSize && Base.Object.Layout.Size != 0) {
+    Offset %= static_cast<std::int64_t>(Base.Object.Layout.Size);
+  }
+  return MemoryLocation::exact(Base.Object, Base.Offset + Offset);
+}
+
 std::optional<MemoryLocation>
 MemoryModel::getFieldLocationFromOffset(const MemoryLocation &Base,
                                         std::int64_t AdditionalOffset) const {
@@ -148,14 +272,7 @@ bool MemoryModel::isHeapAllocator(const llvm::CallBase *Call) const {
     return true;
   }
 
-  const auto Name = Callee->getName();
-  return Name == "malloc" || Name == "calloc" || Name == "realloc" ||
-         Name == "reallocarray" || Name == "memalign" ||
-         Name == "aligned_alloc" || Name == "valloc" || Name == "pvalloc" ||
-         Name == "posix_memalign" || Name == "mmap" || Name == "mmap64" ||
-         Name == "strdup" || Name == "strndup" || Name == "getline" ||
-         Name == "getdelim" || Name == "_Znwm" || Name == "_Znam" ||
-         Name == "_ZnwmRKSt9nothrow_t" || Name == "_ZnamRKSt9nothrow_t";
+  return heapAllocatorNames().count(Callee->getName()) != 0;
 }
 
 bool MemoryModel::isReallocLikeAllocator(const llvm::CallBase *Call) const {
@@ -234,133 +351,13 @@ MemoryModel::classifyExternalCall(const llvm::CallBase *Call) const {
     return Summary;
   }
 
-  const auto Name = Callee->getName();
-
-  // strdup-family: returns a fresh heap object whose contents summarize source.
-  if (Name == "strdup" || Name == "strndup" || Name == "wcsdup" ||
-      Name == "__strdup") {
-    Summary.Effect = ExternalCallEffect::StringDup;
-    Summary.SrcArgIndex = 0;
-    return Summary;
-  }
-
-  // Library-level memcpy/strcpy/strncpy/strcat/strncat all copy bytes from the
-  // second pointer argument into the first.
-  if (Name == "strcpy" || Name == "stpcpy" || Name == "strncpy" ||
-      Name == "stpncpy" || Name == "strcat" || Name == "strncat" ||
-      Name == "wcscpy" || Name == "wcsncpy" || Name == "wcscat" ||
-      Name == "wcsncat" || Name == "memcpy" || Name == "memmove" ||
-      Name == "mempcpy" || Name == "bcopy") {
-    Summary.Effect = ExternalCallEffect::Memcopy;
-    if (Name == "bcopy") {
-      // bcopy(src, dst, len)
-      Summary.SrcArgIndex = 0;
-      Summary.DestArgIndex = 1;
-    } else {
-      Summary.DestArgIndex = 0;
-      Summary.SrcArgIndex = 1;
+  const auto &Table = externalCallSummaryTable();
+  auto It = Table.find(Callee->getName());
+  if (It != Table.end()) {
+    Summary = It->second;
+    if (Summary.ReturnsDestArg) {
+      Summary.ReturnsDestArg = Call->getType()->isPointerTy();
     }
-    Summary.ReturnsDestArg = Call->getType()->isPointerTy();
-    return Summary;
-  }
-
-  if (Name == "memset" || Name == "bzero" || Name == "explicit_bzero" ||
-      Name == "memset_s" || Name == "wmemset") {
-    Summary.Effect = ExternalCallEffect::Memset;
-    Summary.DestArgIndex = 0;
-    Summary.ReturnsDestArg = Call->getType()->isPointerTy();
-    return Summary;
-  }
-
-  // Functions that return a pointer aliasing one of their arguments.
-  if (Name == "strchr" || Name == "strrchr" || Name == "strstr" ||
-      Name == "strcasestr" || Name == "strpbrk" || Name == "strtok" ||
-      Name == "strtok_r" || Name == "memchr" || Name == "memrchr" ||
-      Name == "rawmemchr" || Name == "wcschr" || Name == "wcsrchr" ||
-      Name == "wcsstr" || Name == "index" || Name == "rindex" ||
-      Name == "wmemchr") {
-    Summary.Effect = ExternalCallEffect::ReturnsArgument;
-    Summary.SrcArgIndex = 0;
-    return Summary;
-  }
-
-  // Functions that return status codes but publish a fresh heap pointer
-  // through an output parameter.
-  if (Name == "posix_memalign" || Name == "getline" || Name == "getdelim" ||
-      Name == "asprintf" || Name == "vasprintf") {
-    Summary.Effect = ExternalCallEffect::AllocatesIntoArgument;
-    Summary.DestArgIndex = 0;
-    return Summary;
-  }
-
-  // Functions known to return an opaque pointer that does not alias their
-  // arguments.
-  if (Name == "fopen" || Name == "fdopen" || Name == "freopen" ||
-      Name == "tmpfile" || Name == "popen" || Name == "getenv" ||
-      Name == "secure_getenv" || Name == "dlopen" || Name == "dlsym" ||
-      Name == "opendir" || Name == "fdopendir" || Name == "ttyname" ||
-      Name == "ctime" || Name == "asctime" || Name == "gmtime" ||
-      Name == "localtime" || Name == "setlocale" || Name == "nl_langinfo") {
-    Summary.Effect = ExternalCallEffect::OpaqueReturn;
-    return Summary;
-  }
-
-  if (Name == "exit" || Name == "_exit" || Name == "_Exit" ||
-      Name == "abort" || Name == "__assert_fail" || Name == "__stack_chk_fail" ||
-      Name == "longjmp" || Name == "siglongjmp" || Name == "pthread_exit") {
-    Summary.Effect = ExternalCallEffect::Exit;
-    return Summary;
-  }
-
-  // I/O / pure functions that do not interact with pointer state in a
-  // meaningful way (no pointer return, arguments only consumed).
-  if (Name == "puts" || Name == "perror" || Name == "fputs" ||
-      Name == "fputc" || Name == "putc" || Name == "putchar" ||
-      Name == "fflush" || Name == "fclose" || Name == "fseek" ||
-      Name == "ftell" || Name == "rewind" || Name == "feof" ||
-      Name == "ferror" || Name == "clearerr" || Name == "setvbuf" ||
-      Name == "setbuf" || Name == "fileno" || Name == "isatty" ||
-      Name == "atoi" || Name == "atol" || Name == "atoll" ||
-      Name == "atof" || Name == "strtod" || Name == "strtof" ||
-      Name == "strtol" || Name == "strtoll" || Name == "strtoul" ||
-      Name == "strtoull" || Name == "strlen" || Name == "wcslen" ||
-      Name == "strcmp" || Name == "strncmp" || Name == "strcasecmp" ||
-      Name == "strncasecmp" || Name == "memcmp" || Name == "wcscmp" ||
-      Name == "wcsncmp" || Name == "abs" || Name == "labs" ||
-      Name == "llabs" || Name == "rand" || Name == "srand" ||
-      Name == "getpid" || Name == "getppid" || Name == "geteuid" ||
-      Name == "getuid" || Name == "getgid" || Name == "getegid" ||
-      Name == "time" || Name == "clock" || Name == "sleep" ||
-      Name == "usleep" || Name == "system") {
-    Summary.Effect = ExternalCallEffect::Noop;
-    return Summary;
-  }
-
-  // printf-family: reads (possibly through pointers) but does not write to the
-  // analyzed program's memory through them.
-  if (Name == "printf" || Name == "fprintf" || Name == "vprintf" ||
-      Name == "vfprintf" || Name == "dprintf" || Name == "vdprintf" ||
-      Name == "asprintf" || Name == "vasprintf" || Name == "sprintf" ||
-      Name == "snprintf" || Name == "vsprintf" || Name == "vsnprintf" ||
-      Name == "fwrite" || Name == "fread" || Name == "write" ||
-      Name == "read" || Name == "open" || Name == "close" ||
-      Name == "stat" || Name == "fstat" || Name == "lstat" ||
-      Name == "unlink" || Name == "rename" || Name == "remove" ||
-      Name == "mkdir" || Name == "rmdir" || Name == "access" ||
-      Name == "chmod" || Name == "chown" || Name == "fcntl" ||
-      Name == "ioctl" || Name == "kill" || Name == "raise" ||
-      Name == "signal" || Name == "sigaction" || Name == "sigprocmask") {
-    // Many of these write to user-supplied buffers via pointer arguments
-    // (sprintf, fread, read, stat, ...). Mark them as Unknown so the analyzer
-    // summarizes their pointer arguments.
-    if (Name == "sprintf" || Name == "snprintf" || Name == "vsprintf" ||
-        Name == "vsnprintf" || Name == "asprintf" || Name == "vasprintf" ||
-        Name == "fread" || Name == "read" || Name == "stat" ||
-        Name == "fstat" || Name == "lstat") {
-      Summary.Effect = ExternalCallEffect::Unknown;
-      return Summary;
-    }
-    Summary.Effect = ExternalCallEffect::Noop;
     return Summary;
   }
 
@@ -460,13 +457,12 @@ llvm::Type *MemoryModel::inferTypedAllocationFromReturnUses(
       if (Callee == nullptr) {
         continue;
       }
-      for (unsigned I = 0; I < CallUser->arg_size() && I < Callee->arg_size();
-           ++I) {
+      auto *ArgIt = Callee->arg_begin();
+      for (unsigned I = 0; I < CallUser->arg_size() && ArgIt != Callee->arg_end();
+           ++I, ++ArgIt) {
         if (CallUser->getArgOperand(I) != Call) {
           continue;
         }
-        auto *ArgIt = Callee->arg_begin();
-        std::advance(ArgIt, I);
         if (auto *Type = CandidateFromPointer(ArgIt->getType())) {
           return Type;
         }

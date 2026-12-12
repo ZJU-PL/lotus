@@ -9,6 +9,7 @@
 #include <set>
 #include <vector>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Argument.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
@@ -93,7 +94,18 @@ private:
 
   bool isPointerLike(const llvm::Value *Value) const;
   const llvm::DataLayout *dataLayout() const;
+  const DomainType &getSeededGlobals() const;
   void seedGlobals(DomainType &State) const;
+
+  struct CachedExternalCallInfo {
+    bool IsRealloc = false;
+    ExternalCallSummary Summary;
+  };
+  const CachedExternalCallInfo &
+  getExternalCallInfo(const llvm::CallBase *Call) const;
+  std::optional<std::int64_t>
+  getConstantGEPOffset(const llvm::GEPOperator *GEP) const;
+  MemoryLayout getCachedLayout(const llvm::Value *Value) const;
 
   PointsToObject classifyObject(const llvm::Value *Value,
                                 std::size_t ContextId = 0) const;
@@ -159,6 +171,14 @@ private:
   const DefaultLLVMProgramRepresentation *llvmProgram() const;
 
   const ProgramRepresentation<MethodType, NodeType> &Program;
+  const DefaultLLVMProgramRepresentation *CachedLLVMProgram = nullptr;
+  const llvm::DataLayout *CachedDataLayout = nullptr;
+  mutable std::optional<DomainType> CachedGlobalState;
+  mutable llvm::DenseMap<const llvm::Value *, MemoryLayout> ValueLayoutCache;
+  mutable llvm::DenseMap<const llvm::CallBase *, CachedExternalCallInfo>
+      ExternalCallCache;
+  mutable llvm::DenseMap<const llvm::GEPOperator *, std::optional<std::int64_t>>
+      GEPOffsetCache;
 };
 
 } // namespace llvmir

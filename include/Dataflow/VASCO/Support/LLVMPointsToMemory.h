@@ -3,6 +3,7 @@
 #include "Dataflow/VASCO/Support/LLVMPointsToTypes.h"
 
 #include <llvm/IR/DataLayout.h>
+#include <llvm/IR/Operator.h>
 
 #include <optional>
 #include <vector>
@@ -83,6 +84,12 @@ public:
 
   std::optional<MemoryLocation>
   getFieldLocation(const MemoryLocation &Base, const llvm::Value *PointerOperand) const;
+
+  std::optional<std::int64_t>
+  computeConstantGEPOffset(const llvm::GEPOperator *GEP) const;
+
+  MemoryLocation applyGEPOffset(const MemoryLocation &Base,
+                                std::optional<std::int64_t> RawOffset) const;
 
   std::optional<MemoryLocation>
   getFieldLocationFromOffset(const MemoryLocation &Base,

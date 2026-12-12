@@ -11,6 +11,7 @@
 #include "Dataflow/VASCO/Core/ContextTransitionTable.h"
 #include "Dataflow/VASCO/Core/DataFlowSolution.h"
 #include "Dataflow/VASCO/Core/DirectedGraph.h"
+#include "Dataflow/VASCO/Core/GraphLayout.h"
 #include "Dataflow/VASCO/Core/InterProceduralAnalysis.h"
 #include "Dataflow/VASCO/Core/ProgramRepresentation.h"
 #include "Dataflow/VASCO/Solver/BackwardInterProceduralAnalysis.h"

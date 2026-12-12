@@ -50,16 +50,7 @@ public:
   DomainType copy(const DomainType &Src) override { return Src; }
 
   DomainType meet(const DomainType &LHS, const DomainType &RHS) override {
-    DomainType Result = LHS;
-    for (const auto &Entry : RHS) {
-      auto It = Result.find(Entry.first);
-      if (It == Result.end()) {
-        Result.emplace(Entry.first, Entry.second);
-      } else {
-        It->second = meetNullness(It->second, Entry.second);
-      }
-    }
-    return Result;
+    return meetFlowMaps(LHS, RHS, meetNullness);
   }
 
   const ProgramRepresentation<MethodType, NodeType> &

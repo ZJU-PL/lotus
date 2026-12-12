@@ -6,9 +6,10 @@
 #include "Utils/LLVM/CallUtils.h"
 
 #include <functional>
-#include <map>
 #include <memory>
+#include <mutex>
 #include <optional>
+#include <unordered_map>
 #include <vector>
 
 #include <llvm/IR/Function.h>
@@ -21,22 +22,38 @@ namespace llvmir {
 
 class LLVMInstructionGraph final : public DirectedGraph<llvm::Instruction *> {
 public:
-  explicit LLVMInstructionGraph(llvm::Function *Function)
-      : Function(Function) {}
+  explicit LLVMInstructionGraph(llvm::Function *Function) : Function(Function) {
+    if (Function == nullptr || Function->isDeclaration() || Function->empty()) {
+      return;
+    }
 
-  std::vector<llvm::Instruction *> nodes() const override {
-    return CFG.getAllInstructionsOf(Function);
+    std::size_t TotalInsts = 0;
+    for (const auto &BB : *Function) {
+      TotalInsts += BB.size();
+    }
+    Nodes.reserve(TotalInsts);
+
+    for (auto &BB : *Function) {
+      for (auto &Inst : BB) {
+        Nodes.push_back(&Inst);
+      }
+      if (auto *Term = BB.getTerminator()) {
+        if (Term->getNumSuccessors() == 0) {
+          Tails.push_back(Term);
+        }
+      }
+    }
+
+    if (auto *Entry = lotus::llvm_utils::getFunctionEntryInstruction(Function)) {
+      Heads.push_back(Entry);
+    }
   }
 
-  std::vector<llvm::Instruction *> heads() const override {
-    return CFG.getStartPointsOf(Function,
-                                dataflow::controlflow::FlowDirection::Forward);
-  }
+  std::vector<llvm::Instruction *> nodes() const override { return Nodes; }
 
-  std::vector<llvm::Instruction *> tails() const override {
-    return CFG.getExitPointsOf(Function,
-                               dataflow::controlflow::FlowDirection::Forward);
-  }
+  std::vector<llvm::Instruction *> heads() const override { return Heads; }
+
+  std::vector<llvm::Instruction *> tails() const override { return Tails; }
 
   std::vector<llvm::Instruction *>
   predsOf(llvm::Instruction *const &Node) const override {
@@ -48,11 +65,14 @@ public:
     return CFG.getSuccsOf(Node, dataflow::controlflow::FlowDirection::Forward);
   }
 
-  std::size_t size() const override { return nodes().size(); }
+  std::size_t size() const override { return Nodes.size(); }
 
 private:
   llvm::Function *Function = nullptr;
   dataflow::controlflow::LLVMIntraCFG CFG;
+  std::vector<llvm::Instruction *> Nodes;
+  std::vector<llvm::Instruction *> Heads;
+  std::vector<llvm::Instruction *> Tails;
 };
 
 class DefaultLLVMProgramRepresentation final
@@ -83,13 +103,14 @@ public:
   llvm::Module *getModule() const { return Module; }
 
   GraphPtr getControlFlowGraph(const MethodType &Method) const override {
+    std::lock_guard<std::mutex> Lock(GraphCacheMutex);
     auto It = GraphCache.find(Method);
     if (It != GraphCache.end()) {
       return It->second;
     }
 
     auto Graph = std::make_shared<LLVMInstructionGraph>(Method);
-    GraphCache[Method] = Graph;
+    GraphCache.emplace(Method, Graph);
     return Graph;
   }
 
@@ -127,7 +148,8 @@ private:
   llvm::Module *Module = nullptr;
   std::vector<MethodType> EntryPoints;
   ResolveTargetsFn Resolver;
-  mutable std::map<MethodType, GraphPtr> GraphCache;
+  mutable std::mutex GraphCacheMutex;
+  mutable std::unordered_map<MethodType, GraphPtr> GraphCache;
 };
 
 } // namespace llvmir

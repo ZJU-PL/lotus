@@ -37,8 +37,25 @@ public:
   DomainType copy(const DomainType &Src) override { return Src; }
 
   DomainType meet(const DomainType &LHS, const DomainType &RHS) override {
+    if (LHS.empty()) {
+      return RHS;
+    }
+    if (RHS.empty()) {
+      return LHS;
+    }
+    if (LHS.size() < RHS.size()) {
+      DomainType Result = RHS;
+      auto Hint = Result.begin();
+      for (const auto &Key : LHS) {
+        Hint = Result.insert(Hint, Key);
+      }
+      return Result;
+    }
     DomainType Result = LHS;
-    Result.insert(RHS.begin(), RHS.end());
+    auto Hint = Result.begin();
+    for (const auto &Key : RHS) {
+      Hint = Result.insert(Hint, Key);
+    }
     return Result;
   }
 

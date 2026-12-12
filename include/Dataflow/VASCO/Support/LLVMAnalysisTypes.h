@@ -5,7 +5,10 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Value.h>
 
+#include <cstddef>
+#include <functional>
 #include <map>
+#include <utility>
 
 namespace vasco {
 namespace llvmir {
@@ -95,6 +98,12 @@ struct ValueKey {
 
   static ValueKey returnValue() { return ValueKey{nullptr, true}; }
 
+  std::size_t hash() const noexcept {
+    const std::size_t PtrHash = std::hash<const llvm::Value *>{}(Value);
+    return IsReturnValue ? (PtrHash ^ static_cast<std::size_t>(0x9e3779b97f4a7c15ULL))
+                         : PtrHash;
+  }
+
   bool operator<(const ValueKey &Other) const {
     if (IsReturnValue != Other.IsReturnValue) {
       return IsReturnValue < Other.IsReturnValue;
@@ -108,6 +117,50 @@ struct ValueKey {
 };
 
 template <typename T> using FlowMap = std::map<ValueKey, T>;
+
+template <typename T, typename MeetFn>
+inline FlowMap<T> meetFlowMaps(const FlowMap<T> &LHS, const FlowMap<T> &RHS,
+                               MeetFn &&Meet) {
+  if (LHS.empty()) {
+    return RHS;
+  }
+  if (RHS.empty()) {
+    return LHS;
+  }
+
+  const FlowMap<T> *Larger = &LHS;
+  const FlowMap<T> *Smaller = &RHS;
+  if (LHS.size() < RHS.size()) {
+    Larger = &RHS;
+    Smaller = &LHS;
+  }
+
+  FlowMap<T> Result = *Larger;
+  if (Smaller->size() * 4 < Result.size()) {
+    for (const auto &Entry : *Smaller) {
+      auto [It, Inserted] = Result.try_emplace(Entry.first, Entry.second);
+      if (!Inserted) {
+        It->second = Meet(It->second, Entry.second);
+      }
+    }
+    return Result;
+  }
+
+  auto DstIt = Result.begin();
+  for (const auto &Entry : *Smaller) {
+    while (DstIt != Result.end() && DstIt->first < Entry.first) {
+      ++DstIt;
+    }
+    if (DstIt != Result.end() && DstIt->first == Entry.first) {
+      DstIt->second = Meet(DstIt->second, Entry.second);
+      ++DstIt;
+    } else {
+      DstIt = Result.emplace_hint(DstIt, Entry.first, Entry.second);
+      ++DstIt;
+    }
+  }
+  return Result;
+}
 
 inline const llvm::Value *stripCasts(const llvm::Value *Value) {
   auto *Current = Value;

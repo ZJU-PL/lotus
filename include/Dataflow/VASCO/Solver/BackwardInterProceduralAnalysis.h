@@ -6,7 +6,7 @@
 #include <algorithm>
 #include <optional>
 #include <set>
-#include <thread>
+#include <utility>
 #include <vector>
 
 namespace vasco {
@@ -38,16 +38,39 @@ public:
 
 protected:
   void runSequentialAnalysis() {
-    while (this->hasPendingContexts()) {
-      auto CurrentContext = this->newestContext();
-      const auto PublishedVersion = processContextStep(CurrentContext);
-      if (PublishedVersion.has_value()) {
-        this->wakeStaleCallers(CurrentContext, *PublishedVersion);
+    this->ParallelExecutionActive = false;
+    std::size_t LocalSteps = 0;
+
+    while (!this->WorkList.empty()) {
+      ContextPtr CurrentContext = *this->WorkList.rbegin();
+      while (true) {
+        bool MayChangeTopContext = false;
+        const auto PublishedVersion =
+            processContextStep(CurrentContext, false, LocalSteps,
+                               MayChangeTopContext);
+        if (PublishedVersion.has_value()) {
+          this->wakeStaleCallers(CurrentContext, *PublishedVersion);
+          MayChangeTopContext = true;
+        }
+        if (MayChangeTopContext || CurrentContext->getWorkList().empty()) {
+          break;
+        }
       }
     }
+
+    if (LocalSteps != 0) {
+      this->recordContextStep(LocalSteps);
+    }
+    this->syncAtomicStatsToSnapshot();
   }
 
   void runParallelAnalysis() {
+    struct ParallelScopeGuard {
+      bool &Flag;
+      explicit ParallelScopeGuard(bool &Flag) : Flag(Flag) { Flag = true; }
+      ~ParallelScopeGuard() { Flag = false; }
+    } Guard(this->ParallelExecutionActive);
+
     ThreadPool *Pool = ThreadPool::get();
     ThreadPool::TaskGroup Group = Pool->makeTaskGroup();
     std::set<ContextPtr, ContextPtrComparator<M, N, A>> RunningContexts;
@@ -57,13 +80,10 @@ protected:
       Group.async([this, &RunningContexts] {
         this->recordParallelWorkerTask();
         while (true) {
-          auto CurrentContext = this->takeRunnableContext(RunningContexts);
+          auto CurrentContext =
+              this->waitAndTakeRunnableContext(RunningContexts);
           if (!CurrentContext) {
-            if (this->parallelWorkComplete(RunningContexts)) {
-              break;
-            }
-            std::this_thread::yield();
-            continue;
+            break;
           }
 
           BatchResult Result;
@@ -73,8 +93,9 @@ protected:
           }
           // Caller replay may lock other contexts, so it must happen after the
           // publishing context lock has been released.
-          for (const std::size_t Version : Result.PublishedVersions) {
-            this->wakeStaleCallers(CurrentContext, Version);
+          if (Result.LatestPublishedVersion.has_value()) {
+            this->wakeStaleCallers(CurrentContext,
+                                   *Result.LatestPublishedVersion);
           }
           this->finishRunnableContext(CurrentContext, Result.HasMoreLocalWork,
                                       RunningContexts);
@@ -83,178 +104,368 @@ protected:
     }
 
     Group.wait();
+    this->syncAtomicStatsToSnapshot();
   }
 
   struct BatchResult {
     bool HasMoreLocalWork = false;
-    std::vector<std::size_t> PublishedVersions;
+    std::optional<std::size_t> LatestPublishedVersion;
   };
 
-  BatchResult processContextBatch(ContextPtr CurrentContext) {
+  BatchResult processContextBatch(const ContextPtr &CurrentContext) {
     const std::size_t Budget = this->SchedulingOptions.ContextStepBudget == 0
                                    ? 1
                                    : this->SchedulingOptions.ContextStepBudget;
     std::size_t Steps = 0;
+    std::size_t ExecutedNodes = 0;
     BatchResult Result;
     do {
-      const auto PublishedVersion = processContextStep(CurrentContext);
+      bool Unused = false;
+      const auto PublishedVersion =
+          processContextStep(CurrentContext, true, ExecutedNodes, Unused);
       if (PublishedVersion.has_value()) {
-        Result.PublishedVersions.push_back(*PublishedVersion);
+        Result.LatestPublishedVersion = PublishedVersion;
       }
       ++Steps;
     } while (Steps < Budget && !CurrentContext->getWorkList().empty());
+
+    if (ExecutedNodes != 0) {
+      this->recordContextStep(ExecutedNodes);
+    }
     this->recordContextBatch();
     Result.HasMoreLocalWork = !CurrentContext->getWorkList().empty();
     return Result;
   }
 
-  std::optional<std::size_t> processContextStep(ContextPtr CurrentContext) {
-    if (CurrentContext->getWorkList().empty()) {
+  std::optional<std::size_t> processContextStep(const ContextPtr &CurrentContext) {
+    std::size_t ExecutedNodes = 0;
+    bool Unused = false;
+    auto Published = processContextStep(
+        CurrentContext, this->ParallelExecutionActive, ExecutedNodes, Unused);
+    if (ExecutedNodes != 0) {
+      this->recordContextStep(ExecutedNodes);
+    }
+    return Published;
+  }
+
+  std::optional<std::size_t>
+  processContextStep(const ContextPtr &CurrentContext, bool ParallelMode,
+                     std::size_t &ExecutedNodes, bool &MayChangeTopContext) {
+    auto &LocalWorkList = CurrentContext->getWorkList();
+    if (LocalWorkList.empty()) {
       this->removeContextFromWorklist(CurrentContext);
-      if (CurrentContext->getSummarySnapshot()) {
+      MayChangeTopContext = true;
+      if (CurrentContext->hasPublishedSummary()) {
         CurrentContext->markAnalysed();
         return std::nullopt;
       }
       const std::size_t PublishedVersion =
-          CurrentContext->publishSummary(CurrentContext->getEntryValue());
+          ParallelMode
+              ? CurrentContext->publishSummary(CurrentContext->getEntryValue())
+              : CurrentContext->publishSummarySequential(
+                    CurrentContext->getEntryValue());
       this->recordSummaryPublication();
       return PublishedVersion;
     }
 
-    auto ItemIt = CurrentContext->getWorkList().begin();
+    ++ExecutedNodes;
+
+    const auto &Layout = CurrentContext->getGraphLayout();
+    if (!Layout || LocalWorkList.hasExtraNodes()) {
+      return processContextStepSlow(CurrentContext, ParallelMode,
+                                    MayChangeTopContext);
+    }
+
+    const std::size_t PoppedId = LocalWorkList.popMinIndexed();
+    if (PoppedId < Layout->size()) {
+      const N &Node = Layout->nodeOf(PoppedId);
+      const bool IsCall = this->programRepresentation().isCall(Node);
+      const bool WasEvaluated = CurrentContext->isNodeEvaluated(PoppedId);
+
+      const auto Successors = Layout->succsOf(PoppedId);
+      if (Successors.size() == 1) {
+        const A &SuccIn = CurrentContext->getValueBeforeById(Successors[0]);
+        if (WasEvaluated && !IsCall &&
+            SuccIn == CurrentContext->getValueAfterById(PoppedId)) {
+          return std::nullopt;
+        }
+        CurrentContext->setValueAfterById(PoppedId, SuccIn);
+      } else if (Successors.size() > 1) {
+        A Out = CurrentContext->getValueBeforeById(Successors[0]);
+        for (std::size_t I = 1; I < Successors.size(); ++I) {
+          Out =
+              this->meet(Out, CurrentContext->getValueBeforeById(Successors[I]));
+        }
+        if (WasEvaluated && !IsCall &&
+            Out == CurrentContext->getValueAfterById(PoppedId)) {
+          return std::nullopt;
+        }
+        CurrentContext->setValueAfterById(PoppedId, std::move(Out));
+      }
+
+      const A &PrevIn = CurrentContext->getValueBeforeById(PoppedId);
+      const A &Out = CurrentContext->getValueAfterById(PoppedId);
+      CurrentContext->markNodeEvaluated(PoppedId);
+
+      A In = evaluateNode(CurrentContext, Node, Out, IsCall, ParallelMode,
+                          MayChangeTopContext);
+
+      bool InChanged = false;
+      if (!(In == PrevIn)) {
+        In = this->meet(In, PrevIn);
+        if (!(In == PrevIn)) {
+          CurrentContext->setValueBeforeById(PoppedId, std::move(In));
+          InChanged = true;
+        }
+      }
+
+      if (InChanged) {
+        for (const std::size_t PredId : Layout->predsOf(PoppedId)) {
+          LocalWorkList.insertId(PredId);
+        }
+      }
+
+      if (Layout->isHead(PoppedId) &&
+          (InChanged || !CurrentContext->hasPublishedSummary())) {
+        LocalWorkList.insertSentinel();
+      }
+      return std::nullopt;
+    }
+
+    // Synthetic finalization work item (sentinel).
+    MayChangeTopContext = true;
+    const auto &Heads = Layout->heads();
+    const bool HadSummary = CurrentContext->hasPublishedSummary();
+    const A &PreviousEntryValue = CurrentContext->getEntryValue();
+
+    if (Heads.size() == 1) {
+      const A &EntryValue = CurrentContext->getValueBeforeById(Heads[0]);
+      const bool SummaryChanged = !(EntryValue == PreviousEntryValue);
+      if (SummaryChanged) {
+        CurrentContext->setEntryValue(EntryValue);
+      }
+      if (!HadSummary || SummaryChanged) {
+        const std::size_t PublishedVersion =
+            ParallelMode
+                ? CurrentContext->publishSummary(
+                      CurrentContext->getEntryValue())
+                : CurrentContext->publishSummarySequential(
+                      CurrentContext->getEntryValue());
+        this->recordSummaryPublication();
+        this->freeReachableContextsIfDead(CurrentContext);
+        return PublishedVersion;
+      }
+      CurrentContext->markAnalysed();
+      this->recordSuppressedUnchangedWakeup();
+      this->freeReachableContextsIfDead(CurrentContext);
+      return std::nullopt;
+    }
+
+    A EntryValue = Heads.empty() ? this->topValue()
+                                 : CurrentContext->getValueBeforeById(Heads[0]);
+    for (std::size_t I = 1; I < Heads.size(); ++I) {
+      EntryValue =
+          this->meet(EntryValue, CurrentContext->getValueBeforeById(Heads[I]));
+    }
+
+    const bool SummaryChanged = !(EntryValue == PreviousEntryValue);
+    if (SummaryChanged) {
+      CurrentContext->setEntryValue(std::move(EntryValue));
+    }
+    if (!HadSummary || SummaryChanged) {
+      const std::size_t PublishedVersion =
+          ParallelMode
+              ? CurrentContext->publishSummary(CurrentContext->getEntryValue())
+              : CurrentContext->publishSummarySequential(
+                    CurrentContext->getEntryValue());
+      this->recordSummaryPublication();
+      this->freeReachableContextsIfDead(CurrentContext);
+      return PublishedVersion;
+    }
+
+    CurrentContext->markAnalysed();
+    this->recordSuppressedUnchangedWakeup();
+    this->freeReachableContextsIfDead(CurrentContext);
+    return std::nullopt;
+  }
+
+  A evaluateNode(const ContextPtr &CurrentContext, const N &Node, const A &Out,
+                 bool IsCall, bool ParallelMode, bool &MayChangeTopContext) {
+    if (!IsCall) {
+      return normalFlowFunction(CurrentContext, Node, Out);
+    }
+
+    MayChangeTopContext = true;
+    const auto MaybeTargets = this->programRepresentation().resolveTargets(
+        CurrentContext->getMethod(), Node);
+    if (!MaybeTargets.has_value()) {
+      this->addTransition(CallSiteType(CurrentContext, Node), nullptr);
+      return unknownCallFlowFunction(CurrentContext, Node, Out);
+    }
+    if (MaybeTargets->empty()) {
+      return callLocalFlowFunction(CurrentContext, Node, Out);
+    }
+
+    CallSiteType CallSite(CurrentContext, Node);
+    bool Hit = false;
+    A In{};
+    for (const auto &TargetMethod : *MaybeTargets) {
+      const A ExitValue =
+          callExitFlowFunction(CurrentContext, TargetMethod, Node, Out);
+
+      auto TargetContext = getOrInitTargetContext(TargetMethod, ExitValue);
+      this->addTransition(CallSite, TargetContext);
+
+      const auto Summary =
+          ParallelMode ? TargetContext->getSummarySnapshot()
+                       : TargetContext->getSummarySnapshotSequential();
+      if (Summary) {
+        this->observeSummaryVersion(CallSite, TargetContext, Summary->Version);
+        A CallValue = callEntryFlowFunction(CurrentContext, TargetMethod, Node,
+                                            Summary->Value);
+        if (!Hit) {
+          In = std::move(CallValue);
+          Hit = true;
+        } else {
+          In = this->meet(In, CallValue);
+        }
+      }
+    }
+
+    if (Hit) {
+      return this->meet(In, callLocalFlowFunction(CurrentContext, Node, Out));
+    }
+    return this->topValue();
+  }
+
+  std::optional<std::size_t>
+  processContextStepSlow(const ContextPtr &CurrentContext, bool ParallelMode,
+                         bool &MayChangeTopContext) {
+    auto &LocalWorkList = CurrentContext->getWorkList();
+    auto ItemIt = LocalWorkList.begin();
     const auto Item = *ItemIt;
-    CurrentContext->getWorkList().erase(ItemIt);
-    this->recordContextStep();
+    LocalWorkList.erase(ItemIt);
 
     if (Item.has_value()) {
       const auto &Node = *Item;
       const auto Graph = CurrentContext->getControlFlowGraph();
-
       const auto Successors = Graph->succsOf(Node);
-      if (!Successors.empty()) {
-        A Out = this->topValue();
-        for (const auto &Successor : Successors) {
-          Out = this->meet(Out, CurrentContext->getValueBefore(Successor));
+      if (Successors.size() == 1) {
+        CurrentContext->setValueAfter(
+            Node, CurrentContext->getValueBefore(Successors[0]));
+      } else if (Successors.size() > 1) {
+        A Out = CurrentContext->getValueBefore(Successors[0]);
+        for (std::size_t I = 1; I < Successors.size(); ++I) {
+          Out = this->meet(Out, CurrentContext->getValueBefore(Successors[I]));
         }
         CurrentContext->setValueAfter(Node, Out);
       }
 
-      const A PrevIn = CurrentContext->getValueBefore(Node);
-      const A Out = CurrentContext->getValueAfter(Node);
+      const A &PrevIn = CurrentContext->getValueBefore(Node);
+      const A &Out = CurrentContext->getValueAfter(Node);
+      const bool IsCall = this->programRepresentation().isCall(Node);
+      A In = evaluateNode(CurrentContext, Node, Out, IsCall, ParallelMode,
+                          MayChangeTopContext);
 
-      A In = this->topValue();
-      if (this->programRepresentation().isCall(Node)) {
-        bool Hit = false;
-        const auto MaybeTargets = this->programRepresentation().resolveTargets(
-            CurrentContext->getMethod(), Node);
-        if (!MaybeTargets.has_value()) {
-          this->addTransition(CallSiteType(CurrentContext, Node), nullptr);
-          In = unknownCallFlowFunction(CurrentContext, Node, Out);
-        } else if (MaybeTargets->empty()) {
-          In = callLocalFlowFunction(CurrentContext, Node, Out);
-        } else {
-          for (const auto &TargetMethod : *MaybeTargets) {
-            const A ExitValue =
-                callExitFlowFunction(CurrentContext, TargetMethod, Node, Out);
-            CallSiteType CallSite(CurrentContext, Node);
-
-            auto TargetContext =
-                getOrInitTargetContext(TargetMethod, ExitValue);
-
-            this->addTransition(CallSite, TargetContext);
-
-            const auto Summary = TargetContext->getSummarySnapshot();
-            if (Summary) {
-              Hit = true;
-              this->observeSummaryVersion(CallSite, TargetContext,
-                                          Summary->Version);
-              const A CallValue = callEntryFlowFunction(
-                  CurrentContext, TargetMethod, Node, Summary->Value);
-              In = this->meet(In, CallValue);
-            }
-          }
-        }
-
-        if (Hit) {
-          In = this->meet(In, callLocalFlowFunction(CurrentContext, Node, Out));
-        }
-      } else {
-        In = normalFlowFunction(CurrentContext, Node, Out);
-      }
-
-      In = this->meet(In, PrevIn);
-      CurrentContext->setValueBefore(Node, In);
-
+      bool InChanged = false;
       if (!(In == PrevIn)) {
-        for (const auto &Predecessor : Graph->predsOf(Node)) {
-          CurrentContext->getWorkList().insert(Predecessor);
+        In = this->meet(In, PrevIn);
+        if (!(In == PrevIn)) {
+          CurrentContext->setValueBefore(Node, In);
+          InChanged = true;
         }
       }
 
+      if (InChanged) {
+        for (const auto &Predecessor : Graph->predsOf(Node)) {
+          LocalWorkList.insert(Predecessor);
+        }
+      }
       for (const auto &Head : Graph->heads()) {
         if (Head == Node) {
-          CurrentContext->getWorkList().insert(std::nullopt);
+          LocalWorkList.insert(std::nullopt);
           break;
         }
       }
-    } else {
-      const auto Graph = CurrentContext->getControlFlowGraph();
-      A EntryValue = this->topValue();
-      for (const auto &HeadNode : Graph->heads()) {
-        EntryValue =
-            this->meet(EntryValue, CurrentContext->getValueBefore(HeadNode));
-      }
-
-      const auto PreviousSummary = CurrentContext->getSummarySnapshot();
-      const A PreviousEntryValue = CurrentContext->getEntryValue();
-      const bool SummaryChanged = !(EntryValue == PreviousEntryValue);
-      CurrentContext->setEntryValue(EntryValue);
-      if (!PreviousSummary || SummaryChanged) {
-        const std::size_t PublishedVersion =
-            CurrentContext->publishSummary(EntryValue);
-        this->recordSummaryPublication();
-        this->freeReachableContextsIfDead(CurrentContext);
-        return PublishedVersion;
-      } else {
-        CurrentContext->markAnalysed();
-        this->recordSuppressedUnchangedWakeup();
-      }
-      this->freeReachableContextsIfDead(CurrentContext);
+      return std::nullopt;
     }
+
+    MayChangeTopContext = true;
+    const auto Graph = CurrentContext->getControlFlowGraph();
+    const auto Heads = Graph->heads();
+    A EntryValue = Heads.empty() ? this->topValue()
+                                 : CurrentContext->getValueBefore(Heads[0]);
+    for (std::size_t I = 1; I < Heads.size(); ++I) {
+      EntryValue =
+          this->meet(EntryValue, CurrentContext->getValueBefore(Heads[I]));
+    }
+
+    const bool HadSummary = CurrentContext->hasPublishedSummary();
+    const bool SummaryChanged = !(EntryValue == CurrentContext->getEntryValue());
+    if (SummaryChanged) {
+      CurrentContext->setEntryValue(std::move(EntryValue));
+    }
+    if (!HadSummary || SummaryChanged) {
+      const std::size_t PublishedVersion =
+          ParallelMode
+              ? CurrentContext->publishSummary(CurrentContext->getEntryValue())
+              : CurrentContext->publishSummarySequential(
+                    CurrentContext->getEntryValue());
+      this->recordSummaryPublication();
+      this->freeReachableContextsIfDead(CurrentContext);
+      return PublishedVersion;
+    }
+
+    CurrentContext->markAnalysed();
+    this->recordSuppressedUnchangedWakeup();
+    this->freeReachableContextsIfDead(CurrentContext);
     return std::nullopt;
   }
 
   ContextPtr getOrInitTargetContext(const M &Method, const A &ExitValue) {
-    std::lock_guard<std::recursive_mutex> Lock(this->StateMutex);
-    auto TargetContext = this->getContextUnlocked(Method, ExitValue);
-    if (TargetContext) {
-      this->recordContextReuse();
-      return TargetContext;
+    auto ResolveUnlocked = [&]() -> ContextPtr {
+      auto TargetContext = this->getContextUnlocked(Method, ExitValue);
+      if (TargetContext) {
+        this->recordContextReuse();
+        return TargetContext;
+      }
+      return initContextUnlocked(Method, ExitValue);
+    };
+
+    if (this->ParallelExecutionActive) {
+      std::lock_guard<std::recursive_mutex> Lock(this->StateMutex);
+      return ResolveUnlocked();
     }
-    return initContext(Method, ExitValue);
+    return ResolveUnlocked();
+  }
+
+  ContextPtr initContextUnlocked(const M &Method, const A &ExitValue) {
+    auto Layout = this->getOrBuildGraphLayoutUnlocked(Method);
+    auto NewContext = std::make_shared<vasco::Context<M, N, A>>(Method, Layout);
+
+    const A Top = this->topValue();
+    NewContext->initializeValues(Top);
+    NewContext->getWorkList().insertAllNodes();
+
+    NewContext->setExitValue(this->copy(ExitValue));
+    if (Layout) {
+      for (const std::size_t TailId : Layout->tails()) {
+        NewContext->setValueAfterById(TailId, this->copy(ExitValue));
+      }
+    }
+    NewContext->setEntryValue(Top);
+
+    this->registerContextUnlocked(NewContext);
+    this->enqueueContextUnlocked(NewContext);
+    return NewContext;
   }
 
   ContextPtr initContext(const M &Method, const A &ExitValue) {
-    auto NewContext = std::make_shared<vasco::Context<M, N, A>>(
-        Method, this->programRepresentation().getControlFlowGraph(Method),
-        true);
-
-    const auto Graph = NewContext->getControlFlowGraph();
-    for (const auto &Node : Graph->nodes()) {
-      NewContext->setValueBefore(Node, this->topValue());
-      NewContext->setValueAfter(Node, this->topValue());
-      NewContext->getWorkList().insert(Node);
+    if (this->ParallelExecutionActive) {
+      std::lock_guard<std::recursive_mutex> Lock(this->StateMutex);
+      return initContextUnlocked(Method, ExitValue);
     }
-
-    NewContext->setExitValue(this->copy(ExitValue));
-    for (const auto &Tail : Graph->tails()) {
-      NewContext->setValueAfter(Tail, this->copy(ExitValue));
-    }
-    NewContext->setEntryValue(this->topValue());
-
-    this->registerContext(NewContext);
-    this->enqueueContext(NewContext);
-    return NewContext;
+    return initContextUnlocked(Method, ExitValue);
   }
 
   virtual A normalFlowFunction(ContextPtr Context, const N &Node,

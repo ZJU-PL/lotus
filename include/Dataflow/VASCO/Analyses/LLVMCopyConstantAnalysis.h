@@ -30,16 +30,10 @@ public:
   DomainType copy(const DomainType &Src) override { return Src; }
 
   DomainType meet(const DomainType &LHS, const DomainType &RHS) override {
-    DomainType Result = LHS;
-    for (const auto &Entry : RHS) {
-      auto It = Result.find(Entry.first);
-      if (It == Result.end()) {
-        Result.emplace(Entry.first, Entry.second);
-      } else if (It->second != nullptr && It->second != Entry.second) {
-        It->second = nullptr;
-      }
-    }
-    return Result;
+    return meetFlowMaps(
+        LHS, RHS, [](const llvm::Constant *A, const llvm::Constant *B) {
+          return (A != nullptr && A == B) ? A : nullptr;
+        });
   }
 
   const ProgramRepresentation<MethodType, NodeType> &
@@ -80,12 +74,9 @@ protected:
     DomainType EntryValue = topValue();
     auto *Call = llvm::cast<llvm::CallBase>(Node);
 
-    for (unsigned I = 0, E = Call->arg_size(); I < E; ++I) {
-      if (I >= CalledMethod->arg_size()) {
-        break;
-      }
-      auto *ArgIt = CalledMethod->arg_begin();
-      std::advance(ArgIt, I);
+    auto *ArgIt = CalledMethod->arg_begin();
+    for (unsigned I = 0, E = Call->arg_size();
+         I < E && ArgIt != CalledMethod->arg_end(); ++I, ++ArgIt) {
       EntryValue[ValueKey::forValue(&*ArgIt)] =
           constantOf(Call->getArgOperand(I), InValue);
     }

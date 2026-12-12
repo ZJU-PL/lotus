@@ -5,7 +5,8 @@
 #include <map>
 #include <memory>
 #include <set>
-#include <stack>
+#include <utility>
+#include <vector>
 
 namespace vasco {
 
@@ -18,33 +19,47 @@ public:
   void addTransition(const CallSiteType &CallSite, ContextPtr TargetContext) {
     if (TargetContext) {
       const auto &TargetMethod = TargetContext->getMethod();
-
-      if (!Callers.count(TargetContext)) {
-        Callers[TargetContext] = {};
-      }
-
-      if (Transitions.count(CallSite) &&
-          Transitions[CallSite].count(TargetMethod)) {
-        auto OldTarget = Transitions[CallSite][TargetMethod];
-        Callers[OldTarget].erase(CallSite);
-      }
-
-      Transitions[CallSite][TargetMethod] = TargetContext;
-      Callers[TargetContext].insert(CallSite);
-      DefaultCallSites.erase(CallSite);
-    } else {
-      if (Transitions.count(CallSite)) {
-        for (const auto &Entry : Transitions[CallSite]) {
-          Callers[Entry.second].erase(CallSite);
+      auto &TargetMap = Transitions[CallSite];
+      auto [TargetIt, Inserted] =
+          TargetMap.try_emplace(TargetMethod, TargetContext);
+      if (!Inserted) {
+        if (TargetIt->second == TargetContext) {
+          return;
         }
-        Transitions.erase(CallSite);
+        auto OldCallerIt = Callers.find(TargetIt->second);
+        if (OldCallerIt != Callers.end()) {
+          OldCallerIt->second.erase(CallSite);
+        }
+        TargetIt->second = TargetContext;
       }
-      DefaultCallSites.insert(CallSite);
+
+      Callers[TargetContext].insert(CallSite);
+      if (!DefaultCallSites.empty()) {
+        DefaultCallSites.erase(CallSite);
+      }
+
+      if (auto Source = CallSite.getCallingContext()) {
+        CallSitesOfContexts[Source].insert(CallSite);
+      }
+      return;
     }
 
-    auto Source = CallSite.getCallingContext();
-    if (Source) {
-      CallSitesOfContexts[Source].insert(CallSite);
+    auto TransIt = Transitions.find(CallSite);
+    if (TransIt != Transitions.end()) {
+      for (const auto &Entry : TransIt->second) {
+        auto CallerIt = Callers.find(Entry.second);
+        if (CallerIt != Callers.end()) {
+          CallerIt->second.erase(CallSite);
+        }
+      }
+      Transitions.erase(TransIt);
+    }
+
+    const bool InsertedDefault = DefaultCallSites.insert(CallSite).second;
+    if (InsertedDefault) {
+      if (auto Source = CallSite.getCallingContext()) {
+        CallSitesOfContexts[Source].insert(CallSite);
+      }
     }
   }
 
@@ -52,7 +67,7 @@ public:
     return Callers;
   }
 
-  const std::set<CallSiteType> *getCallers(ContextPtr Target) const {
+  const std::set<CallSiteType> *getCallers(const ContextPtr &Target) const {
     auto It = Callers.find(Target);
     if (It == Callers.end()) {
       return nullptr;
@@ -87,12 +102,13 @@ public:
       return ReachableContexts;
     }
 
-    std::stack<ContextPtr> Stack;
-    Stack.push(Source);
+    std::vector<ContextPtr> Stack;
+    Stack.push_back(std::move(Source));
+    const bool HasDefaults = !DefaultCallSites.empty();
 
     while (!Stack.empty()) {
-      auto Current = Stack.top();
-      Stack.pop();
+      auto Current = std::move(Stack.back());
+      Stack.pop_back();
 
       auto SitesIt = CallSitesOfContexts.find(Current);
       if (SitesIt == CallSitesOfContexts.end()) {
@@ -100,7 +116,7 @@ public:
       }
 
       for (const auto &Site : SitesIt->second) {
-        if (DefaultCallSites.count(Site)) {
+        if (HasDefaults && DefaultCallSites.count(Site) != 0) {
           continue;
         }
 
@@ -110,7 +126,7 @@ public:
         }
 
         for (const auto &TargetEntry : TargetsIt->second) {
-          auto Target = TargetEntry.second;
+          const auto &Target = TargetEntry.second;
           if (!Target) {
             continue;
           }
@@ -118,7 +134,7 @@ public:
             continue;
           }
           if (ReachableContexts.insert(Target).second) {
-            Stack.push(Target);
+            Stack.push_back(Target);
           }
         }
       }

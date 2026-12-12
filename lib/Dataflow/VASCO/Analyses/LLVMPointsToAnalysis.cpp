@@ -14,25 +14,33 @@ MemoryLocationSet singletonLocation(const MemoryBlock &Object,
   return {MemoryLocation::exact(Object, Offset)};
 }
 
-MemoryLocationSet summaryLocation() {
-  return {MemoryLocation::summary(MemoryBlock::summary())};
+const MemoryLocationSet &summaryLocation() {
+  static const MemoryLocationSet Summary = {
+      MemoryLocation::summary(MemoryBlock::summary())};
+  return Summary;
 }
 
 } // namespace
 
 PointsToAnalysis::PointsToAnalysis(
     const ProgramRepresentation<MethodType, NodeType> &Program)
-    : Program(Program) {
+    : Program(Program),
+      CachedLLVMProgram(
+          dynamic_cast<const DefaultLLVMProgramRepresentation *>(&Program)) {
+  if (CachedLLVMProgram != nullptr &&
+      CachedLLVMProgram->getModule() != nullptr) {
+    CachedDataLayout = &CachedLLVMProgram->getModule()->getDataLayout();
+  }
   this->setFreeResultsOnTheFly(false);
 }
 
 PointsToAnalysis::DomainType
 PointsToAnalysis::boundaryValue(const MethodType &EntryPoint) {
-  DomainType EntryValue;
   if (EntryPoint == nullptr) {
-    return EntryValue;
+    return {};
   }
 
+  DomainType EntryValue = getSeededGlobals();
   const std::size_t ContextId = 0;
   for (auto &Arg : EntryPoint->args()) {
     if (!isPointerLike(&Arg)) {
@@ -42,7 +50,6 @@ PointsToAnalysis::boundaryValue(const MethodType &EntryPoint) {
     EntryValue.assign(PointsToValue::forValue(&Arg), singletonLocation(Object));
   }
 
-  seedGlobals(EntryValue);
   return EntryValue;
 }
 
@@ -56,27 +63,33 @@ PointsToAnalysis::DomainType PointsToAnalysis::meet(const DomainType &LHS,
 std::optional<PointsToAnalysis::DomainType>
 PointsToAnalysis::flowFunction(ContextPtr Context, const NodeType &Node,
                                const DomainType &InValue) {
-  DomainType OutValue = copy(InValue);
   const auto ContextId = Context != nullptr ? Context->getId() : 0;
 
-  if (auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Node)) {
+  switch (Node->getOpcode()) {
+  case llvm::Instruction::Alloca: {
+    auto *Alloca = llvm::cast<llvm::AllocaInst>(Node);
+    DomainType OutValue = copy(InValue);
     OutValue.assign(PointsToValue::forValue(Alloca),
                     singletonLocation(classifyObject(Alloca, ContextId)));
     return OutValue;
   }
 
-  if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Node)) {
-    const auto *DL = dataLayout();
-    if (DL != nullptr) {
-      MemoryModel Model(*DL);
-      // realloc has both alloc and copy semantics so it requires special
-      // handling separate from the generic alloc/copy classification.
-      if (handleReallocCall(*Call, OutValue, InValue, ContextId)) {
-        return OutValue;
+  case llvm::Instruction::Call:
+  case llvm::Instruction::Invoke:
+  case llvm::Instruction::CallBr: {
+    auto *Call = llvm::cast<llvm::CallBase>(Node);
+    if (CachedDataLayout != nullptr) {
+      const auto &Info = getExternalCallInfo(Call);
+      if (Info.IsRealloc) {
+        DomainType OutValue = copy(InValue);
+        if (handleReallocCall(*Call, OutValue, InValue, ContextId)) {
+          return OutValue;
+        }
       }
-      const auto Summary = Model.classifyExternalCall(Call);
-      if (Summary.Effect != ExternalCallEffect::Unknown) {
-        if (handleExternalCall(*Call, Summary, OutValue, InValue, ContextId)) {
+      if (Info.Summary.Effect != ExternalCallEffect::Unknown) {
+        DomainType OutValue = copy(InValue);
+        if (handleExternalCall(*Call, Info.Summary, OutValue, InValue,
+                               ContextId)) {
           return OutValue;
         }
       }
@@ -84,20 +97,27 @@ PointsToAnalysis::flowFunction(ContextPtr Context, const NodeType &Node,
     return flowCall(Context, Node, InValue);
   }
 
-  if (auto *Load = llvm::dyn_cast<llvm::LoadInst>(Node)) {
-    if (isPointerLike(Load)) {
-      OutValue.assign(PointsToValue::forValue(Load),
-                      loadFromPointer(Load->getPointerOperand(), InValue));
+  case llvm::Instruction::Load: {
+    auto *Load = llvm::cast<llvm::LoadInst>(Node);
+    if (!isPointerLike(Load)) {
+      return InValue;
     }
+    DomainType OutValue = copy(InValue);
+    OutValue.assign(PointsToValue::forValue(Load),
+                    loadFromPointer(Load->getPointerOperand(), InValue));
     return OutValue;
   }
 
-  if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(Node)) {
+  case llvm::Instruction::Store: {
+    auto *Store = llvm::cast<llvm::StoreInst>(Node);
+    DomainType OutValue = copy(InValue);
     handleStore(*Store, OutValue, InValue);
     return OutValue;
   }
 
-  if (auto *Return = llvm::dyn_cast<llvm::ReturnInst>(Node)) {
+  case llvm::Instruction::Ret: {
+    auto *Return = llvm::cast<llvm::ReturnInst>(Node);
+    DomainType OutValue = copy(InValue);
     if (auto *RetVal = Return->getReturnValue(); isPointerLike(RetVal)) {
       OutValue.assign(PointsToValue::returnValue(),
                       pointsToSetOfValue(RetVal, InValue));
@@ -107,12 +127,15 @@ PointsToAnalysis::flowFunction(ContextPtr Context, const NodeType &Node,
     return OutValue;
   }
 
-  if (isPointerLike(Node)) {
-    OutValue.assign(PointsToValue::forValue(Node),
-                    evaluateValue(Node, InValue));
+  default:
+    if (isPointerLike(Node)) {
+      DomainType OutValue = copy(InValue);
+      OutValue.assign(PointsToValue::forValue(Node),
+                      evaluateValue(Node, InValue));
+      return OutValue;
+    }
+    return InValue;
   }
-
-  return OutValue;
 }
 
 bool PointsToAnalysis::isPointerLike(const llvm::Value *Value) const {
@@ -120,23 +143,83 @@ bool PointsToAnalysis::isPointerLike(const llvm::Value *Value) const {
 }
 
 const llvm::DataLayout *PointsToAnalysis::dataLayout() const {
-  if (auto *LLVMProgram = llvmProgram()) {
-    if (auto *Module = LLVMProgram->getModule()) {
-      return &Module->getDataLayout();
-    }
+  return CachedDataLayout;
+}
+
+const PointsToAnalysis::DomainType &PointsToAnalysis::getSeededGlobals() const {
+  if (!CachedGlobalState.has_value()) {
+    DomainType Seeded;
+    seedGlobals(Seeded);
+    CachedGlobalState = std::move(Seeded);
   }
-  return nullptr;
+  return *CachedGlobalState;
+}
+
+const PointsToAnalysis::CachedExternalCallInfo &
+PointsToAnalysis::getExternalCallInfo(const llvm::CallBase *Call) const {
+  auto It = ExternalCallCache.find(Call);
+  if (It != ExternalCallCache.end()) {
+    return It->second;
+  }
+
+  CachedExternalCallInfo Info;
+  if (CachedDataLayout != nullptr && Call != nullptr) {
+    MemoryModel Model(*CachedDataLayout);
+    Info.IsRealloc = Model.isReallocLikeAllocator(Call);
+    Info.Summary = Model.classifyExternalCall(Call);
+  }
+  return ExternalCallCache.try_emplace(Call, Info).first->second;
+}
+
+std::optional<std::int64_t>
+PointsToAnalysis::getConstantGEPOffset(const llvm::GEPOperator *GEP) const {
+  auto It = GEPOffsetCache.find(GEP);
+  if (It != GEPOffsetCache.end()) {
+    return It->second;
+  }
+
+  std::optional<std::int64_t> Offset;
+  if (CachedDataLayout != nullptr && GEP != nullptr) {
+    MemoryModel Model(*CachedDataLayout);
+    Offset = Model.computeConstantGEPOffset(GEP);
+  }
+  GEPOffsetCache.try_emplace(GEP, Offset);
+  return Offset;
+}
+
+MemoryLayout PointsToAnalysis::getCachedLayout(const llvm::Value *Value) const {
+  if (CachedDataLayout == nullptr || Value == nullptr) {
+    return MemoryLayout::unknown();
+  }
+  auto It = ValueLayoutCache.find(Value);
+  if (It != ValueLayoutCache.end()) {
+    return It->second;
+  }
+
+  MemoryModel Model(*CachedDataLayout);
+  MemoryLayout Layout;
+  if (auto *Argument = llvm::dyn_cast<llvm::Argument>(Value)) {
+    Layout = Model.layoutForArgument(Argument);
+  } else if (auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Value)) {
+    Layout = Model.layoutForStack(Alloca);
+  } else if (auto *Global = llvm::dyn_cast<llvm::GlobalVariable>(Value)) {
+    Layout = Model.layoutForGlobal(Global);
+  } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Value)) {
+    Layout = Model.layoutForHeapCall(Call);
+  } else {
+    Layout = Model.layoutForValue(Value);
+  }
+
+  ValueLayoutCache.try_emplace(Value, Layout);
+  return Layout;
 }
 
 void PointsToAnalysis::seedGlobals(DomainType &State) const {
-  auto *LLVMProgram = llvmProgram();
-  if (LLVMProgram == nullptr || LLVMProgram->getModule() == nullptr) {
+  if (CachedLLVMProgram == nullptr || CachedLLVMProgram->getModule() == nullptr) {
     return;
   }
 
-  const auto &Module = *LLVMProgram->getModule();
-  const auto &DL = Module.getDataLayout();
-  MemoryModel Model(DL);
+  const auto &Module = *CachedLLVMProgram->getModule();
 
   for (auto &Global : Module.globals()) {
     auto *ValueType = Global.getValueType();
@@ -145,7 +228,7 @@ void PointsToAnalysis::seedGlobals(DomainType &State) const {
     // type. We always seed the global symbol to point at its own object so
     // later loads through &G evaluate correctly even when the global holds a
     // non-pointer aggregate.
-    const auto Object = MemoryBlock::global(&Global, Model.layoutForGlobal(&Global));
+    const auto Object = MemoryBlock::global(&Global, getCachedLayout(&Global));
     if (Global.getType()->isPointerTy()) {
       State.assign(PointsToValue::forValue(&Global), singletonLocation(Object));
     }
@@ -174,12 +257,8 @@ void PointsToAnalysis::seedGlobals(DomainType &State) const {
 void PointsToAnalysis::seedGlobalInitializer(
     const llvm::GlobalVariable *Global, const llvm::Constant *Initializer,
     const MemoryLocation &Base, DomainType &State) const {
-  if (Initializer == nullptr || Global == nullptr) {
-    return;
-  }
-
-  const auto *DL = dataLayout();
-  if (DL == nullptr) {
+  if (Initializer == nullptr || Global == nullptr ||
+      CachedDataLayout == nullptr) {
     return;
   }
 
@@ -188,6 +267,7 @@ void PointsToAnalysis::seedGlobalInitializer(
     return;
   }
 
+  const auto *DL = CachedDataLayout;
   auto *AggTy = Initializer->getType();
   if (auto *Struct = llvm::dyn_cast<llvm::ConstantStruct>(Initializer)) {
     auto *StructTy = llvm::cast<llvm::StructType>(AggTy);
@@ -197,8 +277,7 @@ void PointsToAnalysis::seedGlobalInitializer(
     const auto *SL = DL->getStructLayout(StructTy);
     MemoryModel Model(*DL);
     for (unsigned I = 0, E = Struct->getNumOperands(); I < E; ++I) {
-      auto *Element =
-          llvm::dyn_cast<llvm::Constant>(Struct->getOperand(I));
+      auto *Element = llvm::dyn_cast<llvm::Constant>(Struct->getOperand(I));
       if (Element == nullptr) {
         continue;
       }
@@ -218,7 +297,8 @@ void PointsToAnalysis::seedGlobalInitializer(
     if (!ElemTy->isSized()) {
       return;
     }
-    const auto ElemSize = static_cast<std::int64_t>(DL->getTypeAllocSize(ElemTy));
+    const auto ElemSize =
+        static_cast<std::int64_t>(DL->getTypeAllocSize(ElemTy));
     MemoryModel Model(*DL);
     for (unsigned I = 0, E = Array->getNumOperands(); I < E; ++I) {
       auto *Element = llvm::dyn_cast<llvm::Constant>(Array->getOperand(I));
@@ -254,27 +334,24 @@ void PointsToAnalysis::seedGlobalInitializer(
 
 PointsToObject PointsToAnalysis::classifyObject(const llvm::Value *Value,
                                                 std::size_t ContextId) const {
-  const auto *DL = dataLayout();
-  if (DL == nullptr) {
+  if (CachedDataLayout == nullptr) {
     return MemoryBlock::summary();
   }
-  MemoryModel Model(*DL);
 
   if (auto *Argument = llvm::dyn_cast<llvm::Argument>(Value)) {
-    return MemoryBlock::argument(Argument, Model.layoutForArgument(Argument),
-                                 ContextId);
+    return MemoryBlock::argument(Argument, getCachedLayout(Argument), ContextId);
   }
   if (auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Value)) {
-    return MemoryBlock::stack(Alloca, Model.layoutForStack(Alloca), ContextId);
+    return MemoryBlock::stack(Alloca, getCachedLayout(Alloca), ContextId);
   }
   if (auto *Global = llvm::dyn_cast<llvm::GlobalVariable>(Value)) {
-    return MemoryBlock::global(Global, Model.layoutForGlobal(Global));
+    return MemoryBlock::global(Global, getCachedLayout(Global));
   }
   if (auto *Function = llvm::dyn_cast<llvm::Function>(Value)) {
     return MemoryBlock::function(Function);
   }
   if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Value)) {
-    return MemoryBlock::heap(Call, Model.layoutForHeapCall(Call), ContextId);
+    return MemoryBlock::heap(Call, getCachedLayout(Call), ContextId);
   }
   return MemoryBlock::summary();
 }
@@ -310,16 +387,15 @@ PointsToAnalysis::evaluateValue(const llvm::Value *Value,
     }
     if (ConstantExpr->getOpcode() == llvm::Instruction::GetElementPtr) {
       const auto Base = evaluateValue(ConstantExpr->getOperand(0), State);
-      const auto *DL = dataLayout();
-      if (DL == nullptr) {
+      if (CachedDataLayout == nullptr) {
         return summaryLocation();
       }
-      MemoryModel Model(*DL);
+      MemoryModel Model(*CachedDataLayout);
+      const auto RawOffset =
+          getConstantGEPOffset(llvm::cast<llvm::GEPOperator>(ConstantExpr));
       MemoryLocationSet Result;
       for (const auto &Location : Base) {
-        auto FieldLocation = Model.getFieldLocation(Location, ConstantExpr);
-        Result.insert(
-            FieldLocation.value_or(MemoryLocation::summary(Location.Object)));
+        Result.insert(Model.applyGEPOffset(Location, RawOffset));
       }
       return Result;
     }
@@ -330,16 +406,15 @@ PointsToAnalysis::evaluateValue(const llvm::Value *Value,
   }
   if (auto *GEP = llvm::dyn_cast<llvm::GetElementPtrInst>(Value)) {
     const auto Base = evaluateValue(GEP->getPointerOperand(), State);
-    const auto *DL = dataLayout();
-    if (DL == nullptr) {
+    if (CachedDataLayout == nullptr) {
       return summaryLocation();
     }
-    MemoryModel Model(*DL);
+    MemoryModel Model(*CachedDataLayout);
+    const auto RawOffset =
+        getConstantGEPOffset(llvm::cast<llvm::GEPOperator>(GEP));
     MemoryLocationSet Result;
     for (const auto &Location : Base) {
-      auto FieldLocation = Model.getFieldLocation(Location, GEP);
-      Result.insert(
-          FieldLocation.value_or(MemoryLocation::summary(Location.Object)));
+      Result.insert(Model.applyGEPOffset(Location, RawOffset));
     }
     return Result;
   }
@@ -372,11 +447,12 @@ PointsToAnalysis::loadFromPointer(const llvm::Value *Pointer,
     if (!Stored.empty()) {
       Result.insert(Stored.begin(), Stored.end());
     } else {
-      const auto &ObjectSummary = State.load(MemoryLocation::summary(Location.Object));
+      const auto &ObjectSummary =
+          State.load(MemoryLocation::summary(Location.Object));
       if (!ObjectSummary.empty()) {
         Result.insert(ObjectSummary.begin(), ObjectSummary.end());
       } else {
-        const auto UnknownTargets = summaryLocation();
+        const auto &UnknownTargets = summaryLocation();
         Result.insert(UnknownTargets.begin(), UnknownTargets.end());
       }
     }
@@ -437,12 +513,11 @@ void PointsToAnalysis::handleStore(const llvm::StoreInst &Store,
 bool PointsToAnalysis::handleMemoryIntrinsicCall(
     const llvm::CallBase &Call, DomainType &OutValue,
     const DomainType &InValue) const {
-  const auto *DL = dataLayout();
-  if (DL == nullptr || Call.arg_size() < 2) {
+  if (CachedDataLayout == nullptr || Call.arg_size() < 2) {
     return false;
   }
 
-  MemoryModel Model(*DL);
+  MemoryModel Model(*CachedDataLayout);
   if (Model.isMemcpyLikeCall(&Call) || Model.isMemmoveLikeCall(&Call)) {
     copyThroughPointers(Call.getArgOperand(0), Call.getArgOperand(1), OutValue,
                         InValue);
@@ -461,12 +536,9 @@ bool PointsToAnalysis::handleExternalCall(
     const llvm::CallBase &Call, const ExternalCallSummary &Summary,
     DomainType &OutValue, const DomainType &InValue,
     std::size_t ContextId) const {
-  const auto *DL = dataLayout();
-  if (DL == nullptr) {
+  if (CachedDataLayout == nullptr) {
     return false;
   }
-
-  MemoryModel Model(*DL);
 
   switch (Summary.Effect) {
   case ExternalCallEffect::Noop:
@@ -493,8 +565,8 @@ bool PointsToAnalysis::handleExternalCall(
       return true;
     }
     // Allocate a fresh heap object for the duplicate.
-    const auto NewObject = MemoryBlock::heap(
-        &Call, Model.layoutForHeapCall(&Call), ContextId);
+    const auto NewObject =
+        MemoryBlock::heap(&Call, getCachedLayout(&Call), ContextId);
     OutValue.assign(PointsToValue::forValue(&Call),
                     singletonLocation(NewObject));
 
@@ -568,7 +640,7 @@ bool PointsToAnalysis::handleExternalCall(
     }
 
     const auto NewObject =
-        MemoryBlock::heap(&Call, Model.layoutForHeapCall(&Call), ContextId);
+        MemoryBlock::heap(&Call, getCachedLayout(&Call), ContextId);
     const auto NewTargets = singletonLocation(NewObject);
     const bool StrongUpdate = DestLocations.size() == 1 &&
                               !DestLocations.begin()->IsSummary &&
@@ -700,17 +772,16 @@ bool PointsToAnalysis::handleReallocCall(const llvm::CallBase &Call,
                                          DomainType &OutValue,
                                          const DomainType &InValue,
                                          std::size_t ContextId) const {
-  const auto *DL = dataLayout();
-  if (DL == nullptr) {
+  if (CachedDataLayout == nullptr) {
     return false;
   }
 
-  MemoryModel Model(*DL);
-  if (!Model.isReallocLikeAllocator(&Call) || Call.arg_empty() ||
+  if (!getExternalCallInfo(&Call).IsRealloc || Call.arg_empty() ||
       !Call.getType()->isPointerTy()) {
     return false;
   }
 
+  MemoryModel Model(*CachedDataLayout);
   const auto OldTargets = pointsToSetOfValue(Call.getArgOperand(0), InValue);
   MemoryLocationSet ReturnTargets;
 
@@ -725,7 +796,7 @@ bool PointsToAnalysis::handleReallocCall(const llvm::CallBase &Call,
 
   if (ReturnTargets.empty()) {
     ReturnTargets.insert(MemoryLocation::exact(
-        MemoryBlock::heap(&Call, Model.layoutForHeapCall(&Call), ContextId)));
+        MemoryBlock::heap(&Call, getCachedLayout(&Call), ContextId)));
   }
   OutValue.assign(PointsToValue::forValue(&Call), ReturnTargets);
 
@@ -745,15 +816,14 @@ void PointsToAnalysis::copyMemoryObject(const MemoryLocation &DstBase,
   }
 
   bool CopiedAny = false;
-  for (const auto &Entry : InValue.getMemory()) {
-    if (!(Entry.first.Object == SrcBase.Object) ||
-        Entry.first.Offset < SrcBase.Offset) {
-      continue;
-    }
-    auto DstLocation = Entry.first;
+  const auto &InMemory = InValue.getMemory();
+  const auto StartKey = MemoryLocation::exact(SrcBase.Object, SrcBase.Offset);
+  for (auto It = InMemory.lower_bound(StartKey);
+       It != InMemory.end() && It->first.Object == SrcBase.Object; ++It) {
+    auto DstLocation = It->first;
     DstLocation.Object = DstBase.Object;
-    DstLocation.Offset = DstBase.Offset + (Entry.first.Offset - SrcBase.Offset);
-    OutValue.store(DstLocation, Entry.second, StrongUpdate);
+    DstLocation.Offset = DstBase.Offset + (It->first.Offset - SrcBase.Offset);
+    OutValue.store(DstLocation, It->second, StrongUpdate);
     CopiedAny = true;
   }
 
@@ -833,8 +903,7 @@ std::optional<PointsToAnalysis::DomainType> PointsToAnalysis::processCallTarget(
   }
 
   auto *CallBase = llvm::dyn_cast<llvm::CallBase>(Call);
-  const auto *DL = dataLayout();
-  if (CallBase == nullptr || DL == nullptr) {
+  if (CallBase == nullptr || CachedDataLayout == nullptr) {
     return std::nullopt;
   }
 
@@ -845,31 +914,28 @@ std::optional<PointsToAnalysis::DomainType> PointsToAnalysis::processCallTarget(
   // argument escape. This preserves call-graph transitions for callers that
   // need a concrete callee identity.
   if (Program.isPhantomMethod(Method)) {
-    MemoryModel Model(*DL);
-    const auto Summary = Model.classifyExternalCall(CallBase);
+    const auto &Summary = getExternalCallInfo(CallBase).Summary;
     if (Summary.Effect != ExternalCallEffect::Unknown) {
       DomainType Returned = InValue;
       const bool Handled =
           handleExternalCall(*CallBase, Summary, Returned, InValue, ContextId);
       if (Handled) {
-        Accumulated = this->meet(Accumulated, Returned);
+        Accumulated.unionWith(Returned);
         return Returned;
       }
     }
   }
 
-  DomainType EntryValue;
-  for (unsigned I = 0; I < CallBase->arg_size() && I < Method->arg_size();
-       ++I) {
-    auto *ArgIt = Method->arg_begin();
-    std::advance(ArgIt, I);
+  DomainType EntryValue = getSeededGlobals();
+  auto *ArgIt = Method->arg_begin();
+  for (unsigned I = 0; I < CallBase->arg_size() && ArgIt != Method->arg_end();
+       ++I, ++ArgIt) {
     if (!isPointerLike(&*ArgIt)) {
       continue;
     }
     EntryValue.assign(PointsToValue::forValue(&*ArgIt),
                       pointsToSetOfValue(CallBase->getArgOperand(I), InValue));
   }
-  seedGlobals(EntryValue);
 
   auto ExitValue = processKnownCall(CallerContext, Call, Method, EntryValue);
   if (!ExitValue.has_value()) {
@@ -894,7 +960,7 @@ std::optional<PointsToAnalysis::DomainType> PointsToAnalysis::processCallTarget(
     summarizeUnknownCallEffects(*CallBase, Returned, Returned, ContextId);
   }
 
-  Accumulated = this->meet(Accumulated, Returned);
+  Accumulated.unionWith(Returned);
   return Returned;
 }
 
@@ -916,8 +982,7 @@ PointsToAnalysis::flowCall(ContextPtr Context, NodeType Call,
     this->ContextTransitions.addTransition(
         typename Base::CallSiteType(Context, Call), nullptr);
     DomainType Unknown = InValue;
-    summarizeUnknownCallEffects(*CallBase, Unknown, InValue,
-                                Context->getId());
+    summarizeUnknownCallEffects(*CallBase, Unknown, InValue, Context->getId());
     return Unknown;
   }
 
@@ -944,7 +1009,7 @@ PointsToAnalysis::flowCall(ContextPtr Context, NodeType Call,
 }
 
 const DefaultLLVMProgramRepresentation *PointsToAnalysis::llvmProgram() const {
-  return dynamic_cast<const DefaultLLVMProgramRepresentation *>(&Program);
+  return CachedLLVMProgram;
 }
 
 // ---------------------------------------------------------------------------
@@ -966,12 +1031,14 @@ PointsToAnalysis::getPointsToSet(const llvm::Value *Value) const {
       return {};
     }
     MemoryLocationSet Result;
-    for (const auto &Context : this->getContexts(const_cast<llvm::Function *>(F))) {
+    for (const auto &Context :
+         this->getContexts(const_cast<llvm::Function *>(F))) {
       if (Context->isFreed()) {
         continue;
       }
-      const auto Found =
-          Context->getValueAfter(const_cast<llvm::Instruction *>(Inst)).pointsTo(PointsToValue::forValue(Inst));
+      const auto &Found =
+          Context->getValueAfter(const_cast<llvm::Instruction *>(Inst))
+              .pointsTo(PointsToValue::forValue(Inst));
       Result.insert(Found.begin(), Found.end());
     }
     if (!Result.empty()) {
@@ -985,11 +1052,12 @@ PointsToAnalysis::getPointsToSet(const llvm::Value *Value) const {
       return {};
     }
     MemoryLocationSet Result;
-    for (const auto &Context : this->getContexts(const_cast<llvm::Function *>(F))) {
+    for (const auto &Context :
+         this->getContexts(const_cast<llvm::Function *>(F))) {
       if (Context->isFreed()) {
         continue;
       }
-      const auto Found =
+      const auto &Found =
           Context->getEntryValue().pointsTo(PointsToValue::forValue(Arg));
       Result.insert(Found.begin(), Found.end());
     }
@@ -1015,7 +1083,8 @@ PointsToAnalysis::getPointsToSetBefore(const llvm::Value *Value,
   }
 
   MemoryLocationSet Result;
-  for (const auto &Context : this->getContexts(const_cast<llvm::Function *>(F))) {
+  for (const auto &Context :
+       this->getContexts(const_cast<llvm::Function *>(F))) {
     if (Context->isFreed()) {
       continue;
     }
@@ -1040,7 +1109,8 @@ PointsToAnalysis::getPointsToSetAfter(const llvm::Value *Value,
   }
 
   MemoryLocationSet Result;
-  for (const auto &Context : this->getContexts(const_cast<llvm::Function *>(F))) {
+  for (const auto &Context :
+       this->getContexts(const_cast<llvm::Function *>(F))) {
     if (Context->isFreed()) {
       continue;
     }
@@ -1063,9 +1133,25 @@ PointsToAnalysis::getCallTargets(const llvm::CallBase *Call) const {
     Targets.insert(Direct);
   }
 
-  // Walk the context-transition table to recover all callees seen across
-  // every context that reached this call site.
-  for (const auto &Entry : this->getContextTransitionTable().getTransitions()) {
+  const auto &Table = this->getContextTransitionTable();
+  if (auto *F = Call->getFunction()) {
+    auto *CallNode =
+        const_cast<llvm::Instruction *>(static_cast<const llvm::Instruction *>(Call));
+    for (const auto &Context :
+         this->getContexts(const_cast<llvm::Function *>(F))) {
+      typename Base::CallSiteType Site(Context, CallNode);
+      if (const auto *CalleeMap = Table.getTargets(Site)) {
+        for (const auto &Target : *CalleeMap) {
+          if (Target.first != nullptr) {
+            Targets.insert(Target.first);
+          }
+        }
+      }
+    }
+    return Targets;
+  }
+
+  for (const auto &Entry : Table.getTransitions()) {
     if (Entry.first.getCallNode() != Call) {
       continue;
     }
@@ -1083,8 +1169,26 @@ bool PointsToAnalysis::isDefaultCallSite(const llvm::CallBase *Call) const {
   if (Call == nullptr) {
     return false;
   }
-  for (const auto &Site :
-       this->getContextTransitionTable().getDefaultCallSites()) {
+
+  const auto &Defaults = this->getContextTransitionTable().getDefaultCallSites();
+  if (Defaults.empty()) {
+    return false;
+  }
+
+  if (auto *F = Call->getFunction()) {
+    auto *CallNode =
+        const_cast<llvm::Instruction *>(static_cast<const llvm::Instruction *>(Call));
+    for (const auto &Context :
+         this->getContexts(const_cast<llvm::Function *>(F))) {
+      typename Base::CallSiteType Site(Context, CallNode);
+      if (Defaults.count(Site) != 0) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  for (const auto &Site : Defaults) {
     if (Site.getCallNode() == Call) {
       return true;
     }
@@ -1102,17 +1206,23 @@ bool PointsToAnalysis::mayAlias(const llvm::Value *V1,
   }
   const auto Set1 = getPointsToSet(V1);
   const auto Set2 = getPointsToSet(V2);
-  for (const auto &Loc1 : Set1) {
-    if (Loc1.Object.isSummary()) {
+  if (Set1.empty() || Set2.empty()) {
+    return false;
+  }
+  if (Set1.rbegin()->Object.isSummary() || Set2.rbegin()->Object.isSummary()) {
+    return true;
+  }
+
+  auto It1 = Set1.begin();
+  auto It2 = Set2.begin();
+  while (It1 != Set1.end() && It2 != Set2.end()) {
+    if (It1->Object == It2->Object) {
       return true;
     }
-    for (const auto &Loc2 : Set2) {
-      if (Loc2.Object.isSummary()) {
-        return true;
-      }
-      if (Loc1.Object == Loc2.Object) {
-        return true;
-      }
+    if (It1->Object < It2->Object) {
+      ++It1;
+    } else {
+      ++It2;
     }
   }
   return false;
@@ -1124,8 +1234,8 @@ PointsToAnalysis::callTargetResolver() const {
   // the resolver lambda for the duration of any client analysis - the lambda
   // is only valid as long as `*this` is live.
   const auto *Self = this;
-  return [Self](llvm::Function *,
-                llvm::Instruction *Node) -> std::optional<std::vector<llvm::Function *>> {
+  return [Self](llvm::Function *, llvm::Instruction *Node)
+             -> std::optional<std::vector<llvm::Function *>> {
     auto *Call = llvm::dyn_cast<llvm::CallBase>(Node);
     if (Call == nullptr) {
       return std::vector<llvm::Function *>{};
