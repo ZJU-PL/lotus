@@ -402,13 +402,28 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
     llvm::errs() << "[inter-affine] tracked-values=" << Problem.vocabularySize()
                  << "\n";
   EliminationOptions ProcedureOptions;
-  ProcedureOptions.Method = EliminationMethod::ADTSimple;
-  if (options.ordering != OrderingPolicy::Default) {
-    ProcedureOptions.Method = EliminationMethod::StateElimination;
+  if (options.method.has_value()) {
+    ProcedureOptions.Method = *options.method;
+  } else {
+    ProcedureOptions.Method = EliminationMethod::ADTSimple;
+    if (options.ordering != OrderingPolicy::Default) {
+      ProcedureOptions.Method = EliminationMethod::StateElimination;
+    }
   }
   ProcedureOptions.Ordering = options.ordering;
   ProcedureOptions.Order = options.order;
   ProcedureOptions.InterContextK = options.InterContextK;
+  ProcedureOptions.EnableEAN = options.enableEAN;
+  ProcedureOptions.EnableGreedy = options.enableGreedy;
+  // Only prefix factoring is valid for arbitrary guarded transfer functions.
+  ProcedureOptions.EANLaws = options.eanLaws.has(ean::Law::LeftDistributive)
+                                 ? ean::LawProfile::safeMinimal()
+                                 : ean::LawProfile::none();
+  ProcedureOptions.EANCost = options.eanCost;
+  ProcedureOptions.EANBudget = options.eanBudget;
+  ProcedureOptions.EANExtract = options.eanExtract;
+  ProcedureOptions.EANMinNodes = options.eanMinNodes;
+  ProcedureOptions.EANMonotone = options.eanMonotone;
   Solver SolverInstance(Problem, ProcedureOptions);
 
   InterAffineEqualitiesResult Out;
@@ -417,6 +432,13 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
   auto Status = SolverInstance.solve();
   Out.status = Status;
   Out.diagnostics = SolverInstance.getDiagnostics();
+  if (options.enableEAN) {
+    for (unsigned i = 0; i < static_cast<unsigned>(ean::Law::Count); ++i) {
+      auto law = static_cast<ean::Law>(i);
+      Out.diagnostics.ean_laws_restricted |=
+          options.eanLaws.has(law) && !ProcedureOptions.EANLaws.has(law);
+    }
+  }
 
   const ResultT *Result = SolverInstance.getResults();
   if (Result == nullptr)

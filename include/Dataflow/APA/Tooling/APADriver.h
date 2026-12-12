@@ -68,6 +68,7 @@ struct APADriverOptions {
   bool InterExitDeltaWake = false;
   bool InterCallEdgeCache = false;
   std::optional<unsigned> InterContextK;
+  bool ElimMethodSpecified = false;
 };
 
 struct APADriverState {

@@ -208,6 +208,7 @@ int main(int argc, char **argv) {
   Opts.Analysis = AnalysisOpt;
   Opts.EntryFunction = EntryFunctionOpt;
   Opts.ElimMethod = ElimMethodOpt;
+  Opts.ElimMethodSpecified = ElimMethodOpt.getNumOccurrences() != 0;
   Opts.DumpProfile = DumpProfileOpt;
   Opts.ProfileOnly = ProfileOnlyOpt;
   Opts.DumpExprs = DumpExprsOpt;

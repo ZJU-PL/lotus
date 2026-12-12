@@ -808,20 +808,42 @@ void runInterReachable(raw_ostream &OS, Module &M, Function &Entry,
 
 void runInterAffine(raw_ostream &OS, Module &M, Function &,
                     const APADriverOptions &Opts, APADriverState &State) {
+  const auto ElimOpts = buildElimOpts(Opts);
   elimination::InterAffineEqualitiesOptions Options;
   Options.vocabulary = elimination::InterAffineVocabularyMode::ObservableSlice;
   Options.verbose = false;
   Options.maxTrackedValues = Opts.AffineMaxTracked;
-  Options.ordering = parseOrderingPolicy(Opts.Ordering);
-  Options.order = buildOrderOpts(Opts);
+  Options.ordering = ElimOpts.Ordering;
+  Options.order = ElimOpts.Order;
   Options.InterContextK = Opts.InterContextK;
+  if (Opts.ElimMethodSpecified)
+    Options.method = ElimOpts.Method;
+  Options.enableEAN = ElimOpts.EnableEAN;
+  Options.enableGreedy = ElimOpts.EnableGreedy;
+  Options.eanLaws = ElimOpts.EANLaws;
+  Options.eanCost = ElimOpts.EANCost;
+  Options.eanBudget = ElimOpts.EANBudget;
+  Options.eanExtract = ElimOpts.EANExtract;
+  Options.eanMinNodes = ElimOpts.EANMinNodes;
+  Options.eanMonotone = ElimOpts.EANMonotone;
   auto Result = elimination::runInterElimAffineEqualities(M, Options);
   State.HadSolveError |= Result.status == elimination::SolveStatus::InvalidProblem ||
                          Result.status == elimination::SolveStatus::NonConvergentStar;
   if (Opts.DumpProfile) {
-    emitOrderingDiagnostics(OS, Result.diagnostics.ordering);
-    OS << "  [semantic-star] time_ns=" << Result.diagnostics.semantic_star_time_ns
-       << ", iterations=" << Result.diagnostics.star_iterations_total << "\n";
+    const auto &D = Result.diagnostics;
+    OS << "  [solver] status=" << toString(Result.status)
+       << ", ean_laws_restricted="
+       << (D.ean_laws_restricted ? "true" : "false") << "\n";
+    OS << "  [context-summary] pairs=" << D.procedure_context_count
+       << ", builds=" << D.procedure_summary_builds
+       << ", reuses=" << D.procedure_summary_reuses
+       << ", gen_us=" << D.gen_time_us << ", norm_us=" << D.norm_time_us
+       << ", interp_us=" << D.interp_time_us
+       << ", semantic_star_ns=" << D.semantic_star_time_ns
+       << ", star_iters=" << D.star_iterations_total << "\n";
+    emitOrderingDiagnostics(OS, D.ordering);
+    OS << "  [semantic-star] time_ns=" << D.semantic_star_time_ns
+       << ", iterations=" << D.star_iterations_total << "\n";
     OS << "  [profile] tracked_values=" << Result.trackedValues
        << ", summaries=" << Result.summaries.size()
        << ", block_relations=" << Result.blockRelations.size()

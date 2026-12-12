@@ -35,26 +35,29 @@ public:
 
   ReducibilityTy Reducible;
 
-  // Populate interval entries and leaf ranges after the ADT shape is built.
-  void computeEntriesAndRanges(ADTNode *N,
-                               const std::unordered_map<n_t, int> &TopoPos) {
+  // Populate interval entries and contiguous left-to-right ADT leaf ranges
+  // after the ADT shape is built so every subtree spans [MinPos, MaxPos] in
+  // LeafByPos with no interleaving across disjoint dominator branches.
+  void computeEntriesAndRanges(ADTNode *N, std::unordered_map<n_t, int> &LeafPos,
+                               std::vector<ADTNode *> &LeafByPos) {
     if (!N) {
       return;
     }
     if (N->Leaf) {
       N->Entry = N->FlowNode;
-      const auto It = TopoPos.find(N->FlowNode);
-      assert(It != TopoPos.end());
-      N->MinPos = It->second;
-      N->MaxPos = It->second;
+      const int Pos = static_cast<int>(LeafByPos.size());
+      N->MinPos = Pos;
+      N->MaxPos = Pos;
+      LeafByPos.push_back(N);
+      LeafPos.emplace(N->FlowNode, Pos);
       return;
     }
-    computeEntriesAndRanges(N->Left, TopoPos);
-    computeEntriesAndRanges(N->Right, TopoPos);
+    computeEntriesAndRanges(N->Left, LeafPos, LeafByPos);
+    computeEntriesAndRanges(N->Right, LeafPos, LeafByPos);
     assert(N->Left && N->Right);
     N->Entry = N->Left->Entry;
-    N->MinPos = std::min(N->Left->MinPos, N->Right->MinPos);
-    N->MaxPos = std::max(N->Left->MaxPos, N->Right->MaxPos);
+    N->MinPos = N->Left->MinPos;
+    N->MaxPos = N->Right->MaxPos;
   }
 
   void initUF(ADTNode *N) {
@@ -146,18 +149,17 @@ public:
       return Reducible.rejectADT(ADTRejectionReason::ADTConstructionFailed);
     }
     Root->Parent = nullptr;
-    computeEntriesAndRanges(Root, TopoPos);
+    TopoPos.clear();
+    TopoPos.reserve(Topo.size());
+    LeafByPos.clear();
+    LeafByPos.reserve(Topo.size());
+    computeEntriesAndRanges(Root, TopoPos, LeafByPos);
 
-    LeafByPos.assign(Topo.size(), nullptr);
-    for (const auto &It : LeafOf) {
-      const auto PosIt = TopoPos.find(It.first);
-      if (PosIt == TopoPos.end()) {
-        return Reducible.rejectADT(ADTRejectionReason::MissingTopologicalNode);
-      }
-      LeafByPos[PosIt->second] = It.second;
+    if (LeafByPos.size() != Topo.size()) {
+      return Reducible.rejectADT(ADTRejectionReason::MissingADTLeaf);
     }
-    for (auto *Leaf : LeafByPos) {
-      if (!Leaf) {
+    for (const auto &N : Topo) {
+      if (TopoPos.find(N) == TopoPos.end()) {
         return Reducible.rejectADT(ADTRejectionReason::MissingADTLeaf);
       }
     }

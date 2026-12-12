@@ -54,6 +54,15 @@ struct InterAffineEqualitiesOptions {
   OrderingPolicy ordering = OrderingPolicy::Default;
   OrderPolicyOptions order;
   std::optional<unsigned> InterContextK;
+  std::optional<EliminationMethod> method;
+  bool enableEAN = false;
+  bool enableGreedy = false;
+  ean::LawProfile eanLaws = ean::LawProfile::safeMinimal();
+  ean::CostModel eanCost = ean::CostModel::uniform();
+  ean::Budget eanBudget = ean::Budget::unbounded();
+  ean::ExtractOptions eanExtract = {};
+  std::size_t eanMinNodes = 0;
+  bool eanMonotone = false;
 };
 
 struct InterAffineEqualitiesResult : AffineResultContext {

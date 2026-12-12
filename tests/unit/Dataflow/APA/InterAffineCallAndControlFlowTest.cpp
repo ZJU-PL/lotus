@@ -364,3 +364,78 @@ TEST(InterAffineEqualities, ObservableVocabularyHonorsTrackingBudget) {
   EXPECT_EQ(result.status, elimination::SolveStatus::Ok);
   EXPECT_EQ(result.trackedValues, 2u);
 }
+
+TEST(InterAffineEqualities, EanAndMethodOptionsPreserveRelations) {
+  llvm::LLVMContext ctx;
+  auto module = parseModule(ctx, R"(
+    define i32 @callee(i32 %x, i1 %flag) {
+    entry:
+      %a = add i32 %x, 1
+      br i1 %flag, label %left, label %right
+    left:
+      %b = add i32 %a, 2
+      br label %join
+    right:
+      %c = add i32 %a, 4
+      br label %join
+    join:
+      %r = phi i32 [ %b, %left ], [ %c, %right ]
+      ret i32 %r
+    }
+
+    define i32 @main(i32 %n, i1 %flag) {
+    entry:
+      %v = call i32 @callee(i32 %n, i1 %flag)
+      ret i32 %v
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  const auto baseline = elimination::runInterElimAffineEqualities(*module);
+  ASSERT_EQ(baseline.status, elimination::SolveStatus::Ok);
+  ASSERT_FALSE(baseline.summaries.empty());
+  ASSERT_FALSE(baseline.blockRelations.empty());
+
+  auto checkMatchesBaseline = [&](const char *tag,
+                                  const elimination::InterAffineEqualitiesResult &got) {
+    SCOPED_TRACE(tag);
+    auto scope = got.scopedVocabulary();
+    ASSERT_EQ(got.summaries.size(), baseline.summaries.size());
+    for (const auto &entry : baseline.summaries) {
+      ASSERT_TRUE(got.summaries.count(entry.first));
+      EXPECT_TRUE(elimination::AffineRelationDomain::equal(
+          got.summaries.at(entry.first), entry.second));
+    }
+    ASSERT_EQ(got.blockRelations.size(), baseline.blockRelations.size());
+    for (const auto &entry : baseline.blockRelations) {
+      ASSERT_TRUE(got.blockRelations.count(entry.first));
+      EXPECT_TRUE(elimination::AffineRelationDomain::equal(
+          got.blockRelations.at(entry.first), entry.second));
+    }
+  };
+
+  elimination::InterAffineEqualitiesOptions stateOnly;
+  stateOnly.method = elimination::EliminationMethod::StateElimination;
+  const auto stateRes = elimination::runInterElimAffineEqualities(*module, stateOnly);
+  EXPECT_EQ(stateRes.status, elimination::SolveStatus::Ok);
+  checkMatchesBaseline("stateOnly", stateRes);
+
+  elimination::InterAffineEqualitiesOptions eanSafe;
+  eanSafe.enableEAN = true;
+  eanSafe.eanLaws = elimination::ean::LawProfile::safeMinimal();
+  const auto safeRes = elimination::runInterElimAffineEqualities(*module, eanSafe);
+  EXPECT_EQ(safeRes.status, elimination::SolveStatus::Ok);
+  EXPECT_FALSE(safeRes.diagnostics.ean_laws_restricted);
+  EXPECT_GT(safeRes.diagnostics.procedure_context_count, 0u);
+  checkMatchesBaseline("eanSafe", safeRes);
+
+  elimination::InterAffineEqualitiesOptions eanKleene;
+  eanKleene.enableEAN = true;
+  eanKleene.eanLaws = elimination::ean::LawProfile::kleeneAlgebra();
+  eanKleene.method = elimination::EliminationMethod::StateElimination;
+  const auto kleeneRes =
+      elimination::runInterElimAffineEqualities(*module, eanKleene);
+  EXPECT_EQ(kleeneRes.status, elimination::SolveStatus::Ok);
+  EXPECT_TRUE(kleeneRes.diagnostics.ean_laws_restricted);
+  checkMatchesBaseline("eanKleene", kleeneRes);
+}

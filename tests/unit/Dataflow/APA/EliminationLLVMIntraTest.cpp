@@ -337,3 +337,47 @@ TEST_F(APATest, LLVMConstantPropagationTracksFoldedValuesAtReturn) {
   auto ScaledIt = Facts->find(Scaled);
   ASSERT_NE(ScaledIt, Facts->end());
 }
+
+TEST_F(APATest, ADTDiamondPreservesAllBranches) {
+  const char *Source = R"(
+    define i32 @diamond(i32 %x, i1 %flag) {
+    entry:
+      %a = add i32 %x, 1
+      br i1 %flag, label %left, label %right
+    left:
+      %b = add i32 %a, 2
+      br label %join
+    right:
+      %c = add i32 %a, 4
+      br label %join
+    join:
+      %r = phi i32 [ %b, %left ], [ %c, %right ]
+      ret i32 %r
+    }
+  )";
+
+  auto Module = lotus::unittest::parseModule(Context, Source, "APATest");
+  ASSERT_NE(Module, nullptr);
+  auto *F = Module->getFunction("diamond");
+  ASSERT_NE(F, nullptr);
+
+  elimination::EliminationOptions StateOpts;
+  StateOpts.Method = elimination::EliminationMethod::StateElimination;
+  const auto StateReach = elimination::runIntraElimReachability(F, StateOpts);
+
+  for (auto Method : {elimination::EliminationMethod::ADTSimple,
+                      elimination::EliminationMethod::ADTDelayed}) {
+    elimination::EliminationOptions Opts;
+    Opts.Method = Method;
+    const auto Reach = elimination::runIntraElimReachability(F, Opts);
+    EXPECT_TRUE(Reach.solveDiagnostics().used_adt);
+    for (auto &BB : *F) {
+      for (auto &I : BB) {
+        ASSERT_NE(StateReach.tryIN(&I), nullptr);
+        ASSERT_NE(Reach.tryIN(&I), nullptr);
+        EXPECT_EQ(*Reach.tryIN(&I), *StateReach.tryIN(&I));
+        EXPECT_TRUE(*Reach.tryIN(&I));
+      }
+    }
+  }
+}
