@@ -7,6 +7,8 @@
 #include <cstdlib>
 #include <vector>
 
+#include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/Demangle/Demangle.h>
 #include <llvm/IR/Operator.h>
 
@@ -30,9 +32,16 @@ inline bool isClassMemberFunction(const llvm::Function &function) {
   if (!structure || structure->isLiteral() ||
       !structure->getName().startswith("class."))
     return false;
-  std::string name = llvm::demangle(function.getName().str());
-  size_t parameter = name.find('(');
-  return name.substr(0, parameter).find("::") != std::string::npos;
+  const llvm::StringRef rawName = function.getName();
+  if (!rawName.startswith("_Z") && !rawName.startswith("__Z") &&
+      !rawName.startswith("___Z") && !rawName.startswith("____Z") &&
+      !rawName.startswith("?")) {
+    const size_t parameter = rawName.find('(');
+    return rawName.slice(0, parameter).contains("::");
+  }
+  std::string name = llvm::demangle(rawName.str());
+  const size_t parameter = name.find('(');
+  return llvm::StringRef(name).slice(0, parameter).contains("::");
 }
 
 inline int virtualCallIndex(const llvm::CallBase *call) {
@@ -75,24 +84,65 @@ inline llvm::Argument *getParameterAt(llvm::Function *function, int index) {
              : nullptr;
 }
 
-inline bool isDestructor(const llvm::Function *function) {
+namespace detail {
+inline bool hasItaniumManglePrefix(llvm::StringRef name) noexcept {
+  return name.startswith("_Z") || name.startswith("___Z") ||
+         name.startswith("__Z") || name.startswith("____Z");
+}
+
+enum class CtorDtorKind { Neither, Ctor, Dtor };
+
+inline CtorDtorKind classifyItaniumCtorDtor(const llvm::Function *function) {
   if (!function)
-    return false;
-  llvm::ItaniumPartialDemangler demangler;
-  if (demangler.partialDemangle(function->getName().str().c_str()) ||
-      !demangler.isCtorOrDtor())
-    return false;
-  char *base = demangler.getFunctionBaseName(nullptr, nullptr);
-  bool result = base && base[0] == '~';
-  std::free(base);
-  return result;
+    return CtorDtorKind::Neither;
+  const llvm::StringRef name = function->getName();
+  if (!hasItaniumManglePrefix(name))
+    return CtorDtorKind::Neither;
+
+  struct CtorDtorScratch {
+    llvm::ItaniumPartialDemangler demangler;
+    llvm::StringMap<CtorDtorKind> cache;
+    char *buf = nullptr;
+    size_t bufCap = 0;
+    ~CtorDtorScratch() { std::free(buf); }
+  };
+  static constexpr size_t kMaxCacheEntries = 4096;
+  thread_local CtorDtorScratch scratch;
+
+  auto it = scratch.cache.find(name);
+  if (it != scratch.cache.end())
+    return it->second;
+
+  llvm::SmallString<128> nullTerminated(name);
+  CtorDtorKind kind = CtorDtorKind::Neither;
+  if (!scratch.demangler.partialDemangle(nullTerminated.c_str()) &&
+      scratch.demangler.isCtorOrDtor()) {
+    size_t sz = scratch.bufCap;
+    char *base = scratch.demangler.getFunctionBaseName(scratch.buf, &sz);
+    if (base) {
+      scratch.buf = base;
+      if (sz > scratch.bufCap)
+        scratch.bufCap = sz;
+      kind = (base[0] == '~') ? CtorDtorKind::Dtor : CtorDtorKind::Ctor;
+    } else {
+      kind = CtorDtorKind::Ctor;
+    }
+  }
+
+  if (scratch.cache.size() >= kMaxCacheEntries)
+    scratch.cache.clear();
+  scratch.cache.try_emplace(name, kind);
+  return kind;
+}
+} // namespace detail
+
+inline bool isDestructor(const llvm::Function *function) {
+  return detail::classifyItaniumCtorDtor(function) ==
+         detail::CtorDtorKind::Dtor;
 }
 inline bool isConstructor(const llvm::Function *function) {
-  if (!function)
-    return false;
-  llvm::ItaniumPartialDemangler demangler;
-  return !demangler.partialDemangle(function->getName().str().c_str()) &&
-         demangler.isCtorOrDtor() && !isDestructor(function);
+  return detail::classifyItaniumCtorDtor(function) ==
+         detail::CtorDtorKind::Ctor;
 }
 
 /// Resolve a syntactically direct call target.
@@ -122,27 +172,28 @@ inline llvm::Function *getDirectCallee(llvm::CallBase *Call) {
       getDirectCallee(static_cast<const llvm::CallBase *>(Call)));
 }
 
-/// Return the normal continuation instructions of a call-like instruction.
-///
-/// For invoke, this deliberately excludes the unwind destination. For callbr,
-/// every successor is a normal continuation.
-inline std::vector<const llvm::Instruction *>
-getNormalCallContinuations(const llvm::CallBase *Call) {
-  std::vector<const llvm::Instruction *> Continuations;
+namespace detail {
+template <typename InstT, typename CallT>
+inline std::vector<InstT *> getNormalCallContinuationsImpl(CallT *Call) {
+  std::vector<InstT *> Continuations;
   if (Call == nullptr) {
     return Continuations;
   }
 
-  if (const auto *Invoke = llvm::dyn_cast<llvm::InvokeInst>(Call)) {
-    if (!Invoke->getNormalDest()->empty()) {
-      Continuations.push_back(&Invoke->getNormalDest()->front());
+  if (auto *Invoke = llvm::dyn_cast<llvm::InvokeInst>(Call)) {
+    auto *Dest = Invoke->getNormalDest();
+    if (!Dest->empty()) {
+      Continuations.reserve(1);
+      Continuations.push_back(&Dest->front());
     }
     return Continuations;
   }
 
-  if (const auto *CallBr = llvm::dyn_cast<llvm::CallBrInst>(Call)) {
-    for (unsigned I = 0, E = CallBr->getNumSuccessors(); I < E; ++I) {
-      const auto *Successor = CallBr->getSuccessor(I);
+  if (auto *CallBr = llvm::dyn_cast<llvm::CallBrInst>(Call)) {
+    const unsigned NumSuccs = CallBr->getNumSuccessors();
+    Continuations.reserve(NumSuccs);
+    for (unsigned I = 0; I < NumSuccs; ++I) {
+      auto *Successor = CallBr->getSuccessor(I);
       if (!Successor->empty()) {
         Continuations.push_back(&Successor->front());
       }
@@ -150,20 +201,26 @@ getNormalCallContinuations(const llvm::CallBase *Call) {
     return Continuations;
   }
 
-  if (const auto *Next = Call->getNextNode()) {
+  if (auto *Next = Call->getNextNode()) {
+    Continuations.reserve(1);
     Continuations.push_back(Next);
   }
   return Continuations;
 }
+} // namespace detail
+
+/// Return the normal continuation instructions of a call-like instruction.
+///
+/// For invoke, this deliberately excludes the unwind destination. For callbr,
+/// every successor is a normal continuation.
+inline std::vector<const llvm::Instruction *>
+getNormalCallContinuations(const llvm::CallBase *Call) {
+  return detail::getNormalCallContinuationsImpl<const llvm::Instruction>(Call);
+}
 
 inline std::vector<llvm::Instruction *>
 getNormalCallContinuations(llvm::CallBase *Call) {
-  std::vector<llvm::Instruction *> Continuations;
-  for (const auto *Instruction :
-       getNormalCallContinuations(static_cast<const llvm::CallBase *>(Call))) {
-    Continuations.push_back(const_cast<llvm::Instruction *>(Instruction));
-  }
-  return Continuations;
+  return detail::getNormalCallContinuationsImpl<llvm::Instruction>(Call);
 }
 
 } // namespace llvm_utils

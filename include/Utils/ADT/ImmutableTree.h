@@ -70,6 +70,7 @@ public:
   Node *left, *right;
   value_type value;
   unsigned height, references;
+  size_t subtreeSize;
 
 protected:
   Node(); // solely for creating the terminator node
@@ -92,35 +93,53 @@ public:
   Node *remove(const key_type &k);
 };
 
-// Should live somewhere else, this is a simple stack with maximum (dynamic)
-// size.
+// Simple stack with inline buffer for bounded tree heights (no heap allocation
+// for balanced trees up to height 128).
 template <typename T> class FixedStack {
+  static constexpr unsigned kInlineCapacity = 128;
   unsigned pos, max;
+  T inlineElts[kInlineCapacity];
   T *elts;
 
+  T *allocBuffer(unsigned cap) {
+    return cap <= kInlineCapacity ? inlineElts : new T[cap];
+  }
+
 public:
-  FixedStack(unsigned _max) : pos(0), max(_max), elts(new T[max]) {}
-  FixedStack(const FixedStack &b) : pos(b.pos), max(b.max), elts(new T[b.max]) {
+  FixedStack(unsigned _max) : pos(0), max(_max), elts(allocBuffer(_max)) {}
+  FixedStack(const FixedStack &b)
+      : pos(b.pos), max(b.max), elts(allocBuffer(b.max)) {
     std::copy(b.elts, b.elts + pos, elts);
   }
-  ~FixedStack() { delete[] elts; }
+  ~FixedStack() {
+    if (elts != inlineElts)
+      delete[] elts;
+  }
 
   void push_back(const T &elt) { elts[pos++] = elt; }
   void pop_back() { --pos; }
-  bool empty() { return pos == 0; }
+  bool empty() const { return pos == 0; }
   T &back() { return elts[pos - 1]; }
+  const T &back() const { return elts[pos - 1]; }
 
   FixedStack &operator=(const FixedStack &b) {
-    assert(max == b.max);
+    if (this == &b)
+      return *this;
+    if (max < b.max) {
+      if (elts != inlineElts)
+        delete[] elts;
+      max = b.max;
+      elts = allocBuffer(max);
+    }
     pos = b.pos;
     std::copy(b.elts, b.elts + pos, elts);
     return *this;
   }
 
-  bool operator==(const FixedStack &b) {
+  bool operator==(const FixedStack &b) const {
     return (pos == b.pos && std::equal(elts, elts + pos, b.elts));
   }
-  bool operator!=(const FixedStack &b) { return !(*this == b); }
+  bool operator!=(const FixedStack &b) const { return !(*this == b); }
 };
 
 template <class K, class V, class KOV, class CMP>
@@ -225,7 +244,8 @@ size_t ImmutableTree<K, V, KOV, CMP>::allocated = 0;
 
 template <class K, class V, class KOV, class CMP>
 ImmutableTree<K, V, KOV, CMP>::Node::Node()
-    : left(&terminator), right(&terminator), height(0), references(3) {
+    : left(&terminator), right(&terminator), height(0), references(3),
+      subtreeSize(0) {
   assert(this == &terminator);
 }
 
@@ -233,7 +253,8 @@ template <class K, class V, class KOV, class CMP>
 ImmutableTree<K, V, KOV, CMP>::Node::Node(Node *_left, Node *_right,
                                           const value_type &_value)
     : left(_left), right(_right), value(_value),
-      height(std::max(left->height, right->height) + 1), references(1) {
+      height(std::max(left->height, right->height) + 1), references(1),
+      subtreeSize(left->subtreeSize + 1 + right->subtreeSize) {
   ++allocated;
 }
 
@@ -311,11 +332,7 @@ ImmutableTree<K, V, KOV, CMP>::Node::balance(Node *left,
 
 template <class K, class V, class KOV, class CMP>
 size_t ImmutableTree<K, V, KOV, CMP>::Node::size() {
-  if (isTerminator()) {
-    return 0;
-  } else {
-    return left->size() + 1 + right->size();
-  }
+  return subtreeSize;
 }
 
 template <class K, class V, class KOV, class CMP>
@@ -347,9 +364,19 @@ ImmutableTree<K, V, KOV, CMP>::Node::insert(const value_type &v) {
     return new Node(terminator.incref(), terminator.incref(), v);
   } else {
     if (key_compare()(key_of_value()(v), key_of_value()(value))) {
-      return balance(left->insert(v), value, right->incref());
+      Node *nl = left->insert(v);
+      if (nl == left) {
+        nl->decref();
+        return incref();
+      }
+      return balance(nl, value, right->incref());
     } else if (key_compare()(key_of_value()(value), key_of_value()(v))) {
-      return balance(left->incref(), value, right->insert(v));
+      Node *nr = right->insert(v);
+      if (nr == right) {
+        nr->decref();
+        return incref();
+      }
+      return balance(left->incref(), value, nr);
     } else {
       return incref();
     }
@@ -379,9 +406,19 @@ ImmutableTree<K, V, KOV, CMP>::Node::remove(const key_type &k) {
     return incref();
   } else {
     if (key_compare()(k, key_of_value()(value))) {
-      return balance(left->remove(k), value, right->incref());
+      Node *nl = left->remove(k);
+      if (nl == left) {
+        nl->decref();
+        return incref();
+      }
+      return balance(nl, value, right->incref());
     } else if (key_compare()(key_of_value()(value), k)) {
-      return balance(left->incref(), value, right->remove(k));
+      Node *nr = right->remove(k);
+      if (nr == right) {
+        nr->decref();
+        return incref();
+      }
+      return balance(left->incref(), value, nr);
     } else {
       if (left->isTerminator()) {
         return right->incref();
@@ -432,7 +469,7 @@ template <class K, class V, class KOV, class CMP>
 size_t ImmutableTree<K, V, KOV, CMP>::count(const key_type &k) const {
   Node *n = node;
   while (!n->isTerminator()) {
-    key_type key = key_of_value()(n->value);
+    const auto &key = key_of_value()(n->value);
     if (key_compare()(k, key)) {
       n = n->left;
     } else if (key_compare()(key, k)) {
@@ -449,7 +486,7 @@ const typename ImmutableTree<K, V, KOV, CMP>::value_type *
 ImmutableTree<K, V, KOV, CMP>::lookup(const key_type &k) const {
   Node *n = node;
   while (!n->isTerminator()) {
-    key_type key = key_of_value()(n->value);
+    const auto &key = key_of_value()(n->value);
     if (key_compare()(k, key)) {
       n = n->left;
     } else if (key_compare()(key, k)) {
@@ -467,7 +504,7 @@ ImmutableTree<K, V, KOV, CMP>::lookup_previous(const key_type &k) const {
   Node *n = node;
   Node *result = 0;
   while (!n->isTerminator()) {
-    key_type key = key_of_value()(n->value);
+    const auto &key = key_of_value()(n->value);
     if (key_compare()(k, key)) {
       n = n->left;
     } else if (key_compare()(key, k)) {

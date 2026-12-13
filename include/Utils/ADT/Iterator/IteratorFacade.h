@@ -76,15 +76,14 @@ public:
     static_assert(
         IsRandomAccess,
         "Relational operators are only defined for random access iterators.");
-    return !static_cast<const Subclass *>(this)->operator<(rhs) &&
-           !static_cast<const Subclass *>(this)->operator==(rhs);
+    return rhs.operator<(*static_cast<const Subclass *>(this));
   }
 
   bool operator<=(const Subclass &rhs) const {
     static_assert(
         IsRandomAccess,
         "Relational operators are only defined for random access iterators.");
-    return !static_cast<const Subclass *>(this)->operator>(rhs);
+    return !rhs.operator<(*static_cast<const Subclass *>(this));
   }
 
   bool operator>=(const Subclass &rhs) const {

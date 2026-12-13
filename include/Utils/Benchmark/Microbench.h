@@ -172,27 +172,21 @@ Stats microbenchStats(TFunc &&func) {
     }
     std::atomic_signal_fence(std::memory_order_acq_rel);
     auto t = std::chrono::steady_clock::now();
-    results[i] = std::chrono::duration_cast<Resolution>(t - start).count();
-    if (timePerIter) {
-      results[i] /= iter;
+    results[i] =
+        std::chrono::duration<double, typename Resolution::period>(t - start)
+            .count();
+    if constexpr (timePerIter) {
+      results[i] /= static_cast<double>(iter);
     }
   }
 
-  double fastest = results[0];
-  for (std::size_t i = 1; i < run; ++i) {
-    if (results[i] < fastest) {
-      fastest = results[i];
-    }
-  }
-
-  Stats stats(results);
-  return stats;
+  return Stats(results);
 }
 
 /// @brief Run a microbenchmark and return the average execution time
 ///
-/// This is a convenience wrapper around microbenchStats that returns only
-/// the average execution time.
+/// This computes the average directly without allocating a results vector or
+/// sorting for quartiles.
 ///
 /// @tparam Resolution The chrono duration type for timing (default:
 /// nanoseconds)
@@ -204,10 +198,32 @@ Stats microbenchStats(TFunc &&func) {
 /// @return The average execution time in the specified resolution
 template <typename Resolution = std::chrono::nanoseconds, std::size_t iter = 1,
           std::size_t run = 100, bool timePerIter = true, typename TFunc>
-inline __attribute__((always_inline)) double microbench(TFunc &&func) {
-  return microbenchStats<Resolution, iter, run, timePerIter, TFunc>(
-             std::forward<TFunc>(func))
-      .avg();
+inline double microbench(TFunc &&func) {
+  static_assert(run >= 1, "microbench requires at least one run");
+  static_assert(iter >= 1, "microbench requires at least one iteration");
+
+  double sum = 0.0;
+  double c = 0.0;
+  for (std::size_t i = 0; i < run; ++i) {
+    auto start = std::chrono::steady_clock::now();
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    for (std::size_t j = 0; j < iter; ++j) {
+      func();
+    }
+    std::atomic_signal_fence(std::memory_order_acq_rel);
+    auto t = std::chrono::steady_clock::now();
+    double r =
+        std::chrono::duration<double, typename Resolution::period>(t - start)
+            .count();
+    if constexpr (timePerIter) {
+      r /= static_cast<double>(iter);
+    }
+    double y = r - c;
+    double tmp = sum + y;
+    c = (tmp - sum) - y;
+    sum = tmp;
+  }
+  return sum / static_cast<double>(run);
 }
 
 } // namespace ccutils

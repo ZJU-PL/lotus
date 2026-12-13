@@ -10,16 +10,24 @@
 
 #include <algorithm>
 #include <cctype>
-#include <map>
+#include <cstdint>
+#include <cstring>
+#include <memory>
 #include <string>
 #include <unordered_map>
-#include <unordered_set>
+#include <vector>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -28,42 +36,91 @@ namespace utils {
 namespace graphviz {
 namespace {
 
-std::string sanitizeClusterName(llvm::StringRef name) {
-  std::string result;
-  result.reserve(name.size() + 8);
+/// Stream an escaped DOT string (without surrounding quotes) directly to `os`
+/// using contiguous span writes with zero heap allocations.
+void writeEscaped(llvm::raw_ostream &os, llvm::StringRef text) {
+  std::size_t pos = 0;
+  const std::size_t len = text.size();
+  while (pos < len) {
+    const std::size_t special = text.find_first_of("\\\"\n\r", pos);
+    if (special == llvm::StringRef::npos) {
+      os.write(text.data() + pos, len - pos);
+      break;
+    }
+    if (special > pos)
+      os.write(text.data() + pos, special - pos);
+    switch (text[special]) {
+    case '\\':
+      os.write("\\\\", 2);
+      break;
+    case '"':
+      os.write("\\\"", 2);
+      break;
+    case '\n':
+      os.write("\\n", 2);
+      break;
+    case '\r':
+      break;
+    default:
+      break;
+    }
+    pos = special + 1;
+  }
+}
+
+void writeQuoted(llvm::raw_ostream &os, llvm::StringRef text) {
+  os << '"';
+  writeEscaped(os, text);
+  os << '"';
+}
+
+void writeSanitizedClusterName(llvm::raw_ostream &os, llvm::StringRef name) {
+  os << "\"cluster_";
+  if (name.empty()) {
+    os << "anon\"";
+    return;
+  }
   for (char c : name) {
     if (std::isalnum(static_cast<unsigned char>(c)) || c == '_')
-      result.push_back(c);
+      os << c;
     else
-      result.push_back('_');
+      os << '_';
   }
-  if (result.empty())
-    result = "anon";
-  return "cluster_" + result;
+  os << '"';
 }
 
 void writeNodeAttributes(llvm::raw_ostream &os, const DotNode &node) {
-  os << " [label=" << quote(node.label);
-  if (!node.shape.empty())
-    os << ", shape=" << quote(node.shape);
-  if (!node.style.empty())
-    os << ", style=" << quote(node.style);
-  if (!node.color.empty())
-    os << ", color=" << quote(node.color);
-  if (!node.tooltip.empty())
-    os << ", tooltip=" << quote(node.tooltip);
+  os << " [label=";
+  writeQuoted(os, node.label);
+  if (!node.shape.empty()) {
+    os << ", shape=";
+    writeQuoted(os, node.shape);
+  }
+  if (!node.style.empty()) {
+    os << ", style=";
+    writeQuoted(os, node.style);
+  }
+  if (!node.color.empty()) {
+    os << ", color=";
+    writeQuoted(os, node.color);
+  }
+  if (!node.tooltip.empty()) {
+    os << ", tooltip=";
+    writeQuoted(os, node.tooltip);
+  }
   os << "]";
 }
 
 void writeEdgeAttributes(llvm::raw_ostream &os, const DotEdge &edge) {
   os << " [";
   bool first = true;
-  auto attribute = [&](llvm::StringRef name, const std::string &value) {
+  auto attribute = [&](llvm::StringRef name, llvm::StringRef value) {
     if (value.empty())
       return;
     if (!first)
       os << ", ";
-    os << name << "=" << quote(value);
+    os << name << "=";
+    writeQuoted(os, value);
     first = false;
   };
   attribute("label", edge.label);
@@ -73,275 +130,670 @@ void writeEdgeAttributes(llvm::raw_ostream &os, const DotEdge &edge) {
   os << "]";
 }
 
-/// Single-line rendering of an instruction for edge labels/tooltips.
-std::string instructionLabel(const llvm::Value *instruction) {
+/// Format an LLVM Value/Instruction into `scratch` using an already-incorporated
+/// ModuleSlotTracker (avoiding O(|F|) per-instruction re-scanning).
+llvm::StringRef formatInstructionLabel(const llvm::Value *instruction,
+                                       llvm::ModuleSlotTracker *mst,
+                                       llvm::SmallVectorImpl<char> &scratch) {
+  scratch.clear();
   if (!instruction)
     return {};
-  std::string text;
-  llvm::raw_string_ostream os(text);
-  instruction->print(os);
-  os.flush();
-  while (!text.empty() && (text.front() == ' ' || text.front() == '\t'))
-    text.erase(text.begin());
-  while (!text.empty() && (text.back() == '\n' || text.back() == '\r'))
-    text.pop_back();
+  llvm::raw_svector_ostream os(scratch);
+  if (mst)
+    instruction->print(os, *mst);
+  else
+    instruction->print(os);
+  llvm::StringRef view(scratch.data(), scratch.size());
+  while (!view.empty() && (view.front() == ' ' || view.front() == '\t'))
+    view = view.drop_front();
+  while (!view.empty() && (view.back() == '\n' || view.back() == '\r'))
+    view = view.drop_back();
   constexpr std::size_t kMaxLength = 96;
-  if (text.size() > kMaxLength)
-    text = text.substr(0, kMaxLength) + "...";
-  return text;
-}
-
-std::string icfgNodeId(const ICFGNode *node) {
-  return "N" + std::to_string(node ? node->getId() : -1);
-}
-
-bool writeToFile(const DotGraph &dot, llvm::StringRef path,
-                 std::string *error) {
-  return dot.writeToFile(path, error);
-}
-
-DotGraph buildICFG(const ICFG &graph, const DotOptions &options) {
-  DotGraph dot("ICFG");
-  dot.setLabel("Lotus ICFG");
-
-  std::unordered_map<const llvm::Function *, DotSubgraph *> clusters;
-  std::unordered_set<const ICFGNode *> emitted;
-  for (const auto &entry : graph) {
-    const ICFGNode *node = entry.second;
-    if (!node)
-      continue;
-    if (options.functionFilter && node->getFunction() != options.functionFilter)
-      continue;
-    emitted.insert(node);
-    DotNode out;
-    out.id = icfgNodeId(node);
-    out.label =
-        options.simple ? std::to_string(node->getId()) : node->toString();
-    out.shape = "box";
-
-    const llvm::Function *function = node->getFunction();
-    if (options.clusterByFunction && function) {
-      auto it = clusters.find(function);
-      if (it == clusters.end()) {
-        DotSubgraph &subgraph = dot.addSubgraph(
-            sanitizeClusterName(function->getName()),
-            function->getName().empty() ? "<anonymous>"
-                                        : function->getName().str());
-        it = clusters.emplace(function, &subgraph).first;
-      }
-      it->second->nodes.push_back(std::move(out));
-      continue;
-    }
-    dot.addNode(std::move(out.id), std::move(out.label)).shape = "box";
+  if (view.size() > kMaxLength) {
+    const std::size_t offset = static_cast<std::size_t>(view.data() - scratch.data());
+    if (offset > 0)
+      std::memmove(scratch.data(), view.data(), kMaxLength);
+    scratch.resize(kMaxLength);
+    scratch.append({' ', ' ', ' '});
+    scratch[kMaxLength] = '.';
+    scratch[kMaxLength + 1] = '.';
+    scratch[kMaxLength + 2] = '.';
+    return llvm::StringRef(scratch.data(), kMaxLength + 3);
   }
+  return view;
+}
 
-  for (const auto &entry : graph) {
-    const ICFGNode *node = entry.second;
-    if (!node)
-      continue;
+template <typename WriterFn>
+bool streamToFile(llvm::StringRef path, std::string *error, WriterFn &&fn) {
+  std::error_code ec;
+  llvm::raw_fd_ostream file(path, ec, llvm::sys::fs::OF_Text);
+  if (ec) {
+    if (error)
+      *error = ec.message();
+    return false;
+  }
+  fn(file);
+  file.close();
+  if (file.has_error()) {
+    if (error)
+      *error = file.error().message();
+    return false;
+  }
+  return true;
+}
+
+/// Pre-format all unique callsite instructions referenced by an ICFG in O(|F|)
+/// per function (at most one ModuleSlotTracker::incorporateFunction per fn).
+void buildICFGCallSiteTextCache(
+    const std::vector<const ICFGNode *> &emittedNodes,
+    const llvm::DenseSet<const ICFGNode *> *emittedSet,
+    llvm::DenseMap<const llvm::Instruction *, std::string> &callSiteText) {
+  llvm::DenseMap<const llvm::Function *,
+                 llvm::SmallVector<const llvm::Instruction *, 8>>
+      byFunc;
+  const llvm::Module *mod = nullptr;
+
+  auto registerInst = [&](const llvm::Instruction *inst) {
+    if (!inst)
+      return;
+    if (!callSiteText.try_emplace(inst).second)
+      return;
+    const llvm::Function *fn = inst->getFunction();
+    if (fn && !mod)
+      mod = fn->getParent();
+    byFunc[fn].push_back(inst);
+  };
+
+  for (const ICFGNode *node : emittedNodes) {
+    if (const auto *cr = llvm::dyn_cast<CallRetBlockNode>(node))
+      registerInst(cr->getCallSite());
+    else if (const auto *cu = llvm::dyn_cast<CallUnwindBlockNode>(node))
+      registerInst(cu->getCallSite());
     for (const ICFGEdge *edge : node->getOutEdges()) {
       if (!edge || !edge->getSrcNode() || !edge->getDstNode())
         continue;
-      if (!emitted.count(edge->getSrcNode()) ||
-          !emitted.count(edge->getDstNode()))
+      if (emittedSet && !emittedSet->count(edge->getDstNode()))
         continue;
-      DotEdge &out = dot.addEdge(
-          icfgNodeId(edge->getSrcNode()), icfgNodeId(edge->getDstNode()),
-          options.simple ? std::to_string(edge->getEdgeKind())
-                         : edge->toString());
-      if (edge->isCallCFGEdge())
-        out.color = "darkgreen";
-      else if (edge->isRetCFGEdge())
-        out.color = "darkred";
-      else if (edge->isExcRetCFGEdge())
-        out.color = "orange";
+      if (const llvm::Instruction *cs = edge->getCallSite())
+        registerInst(cs);
     }
   }
-  return dot;
+
+  if (callSiteText.empty())
+    return;
+
+  std::unique_ptr<llvm::ModuleSlotTracker> mst;
+  if (mod)
+    mst = std::make_unique<llvm::ModuleSlotTracker>(mod, false);
+
+  for (const auto &entry : byFunc) {
+    const llvm::Function *fn = entry.first;
+    if (mst && fn && fn->getParent() == mod)
+      mst->incorporateFunction(*fn);
+    for (const llvm::Instruction *inst : entry.second) {
+      std::string &out = callSiteText[inst];
+      llvm::raw_string_ostream os(out);
+      if (mst && fn && fn->getParent() == mod)
+        inst->print(os, *mst);
+      else
+        inst->print(os);
+      os.flush();
+    }
+  }
 }
 
-DotGraph buildCFG(const llvm::Function &function, const DotOptions &options) {
-  DotGraph dot("CFG_" + (function.getName().empty()
-                             ? std::string("anon")
-                             : function.getName().str()));
-  dot.setLabel(function.getName().empty() ? "<anonymous>"
-                                          : function.getName().str());
+void writeICFGNodeLabel(
+    llvm::raw_ostream &os, const ICFGNode *node, bool simple,
+    const llvm::DenseMap<const llvm::Instruction *, std::string> &csText) {
+  if (simple) {
+    os << '"' << node->getId() << '"';
+    return;
+  }
+  os << '"';
+  switch (node->getNodeKind()) {
+  case ICFGNode::IntraBlock: {
+    os << "IntraBlockNode ID: " << node->getId();
+    if (const llvm::BasicBlock *bb = node->getBasicBlock()) {
+      if (bb->hasName()) {
+        os << ", Name: ";
+        writeEscaped(os, bb->getName());
+      }
+    }
+    break;
+  }
+  case ICFGNode::GlobalInitBlock:
+    os << "GlobalInitBlockNode ID: " << node->getId();
+    break;
+  case ICFGNode::FunEntryBlock:
+    os << "FunEntryBlockNode ID: " << node->getId();
+    if (const llvm::Function *fn = node->getFunction()) {
+      os << ", Function: ";
+      writeEscaped(os, fn->getName());
+    }
+    break;
+  case ICFGNode::FunExitBlock:
+    os << "FunExitBlockNode ID: " << node->getId();
+    if (const llvm::Function *fn = node->getFunction()) {
+      os << ", Function: ";
+      writeEscaped(os, fn->getName());
+    }
+    break;
+  case ICFGNode::FunUnwindExitBlock:
+    os << "FunUnwindExitBlockNode ID: " << node->getId();
+    if (const llvm::Function *fn = node->getFunction()) {
+      os << ", Function: ";
+      writeEscaped(os, fn->getName());
+    }
+    break;
+  case ICFGNode::CallRetBlock: {
+    os << "CallRetBlockNode ID: " << node->getId();
+    if (const llvm::Function *fn = node->getFunction()) {
+      os << ", Function: ";
+      writeEscaped(os, fn->getName());
+    }
+    const auto *cr = static_cast<const CallRetBlockNode *>(node);
+    if (const llvm::Instruction *cs = cr->getCallSite()) {
+      os << ", CallSite: ";
+      auto it = csText.find(cs);
+      if (it != csText.end())
+        writeEscaped(os, it->second);
+    }
+    break;
+  }
+  case ICFGNode::CallUnwindBlock: {
+    os << "CallUnwindBlockNode ID: " << node->getId();
+    if (const llvm::Function *fn = node->getFunction()) {
+      os << ", Function: ";
+      writeEscaped(os, fn->getName());
+    }
+    const auto *cu = static_cast<const CallUnwindBlockNode *>(node);
+    if (const llvm::Instruction *cs = cu->getCallSite()) {
+      os << ", CallSite: ";
+      auto it = csText.find(cs);
+      if (it != csText.end())
+        writeEscaped(os, it->second);
+    }
+    break;
+  }
+  default:
+    writeEscaped(os, node->toString());
+    break;
+  }
+  os << '"';
+}
 
-  std::map<const llvm::BasicBlock *, std::string> ids;
+void writeICFGEdgeLabel(
+    llvm::raw_ostream &os, const ICFGEdge *edge, bool simple,
+    const llvm::DenseMap<const llvm::Instruction *, std::string> &csText) {
+  if (simple) {
+    os << '"' << edge->getEdgeKind() << '"';
+    return;
+  }
+  os << '"';
+  switch (edge->getEdgeKind()) {
+  case ICFGEdge::IntraCF:
+    os << "IntraCFGEdge: [" << edge->getDstID() << "<--" << edge->getSrcID()
+       << "]\t";
+    break;
+  case ICFGEdge::CallCF:
+  case ICFGEdge::RetCF:
+  case ICFGEdge::ExcRetCF:
+  case ICFGEdge::CallToRetCF: {
+    if (edge->getEdgeKind() == ICFGEdge::CallCF)
+      os << "CallCFGEdge  [";
+    else if (edge->getEdgeKind() == ICFGEdge::RetCF)
+      os << "RetCFGEdge  [";
+    else if (edge->getEdgeKind() == ICFGEdge::ExcRetCF)
+      os << "ExcRetCFGEdge [";
+    else
+      os << "CallToRetCFGEdge [";
+    os << edge->getDstID() << "<--" << edge->getSrcID() << "]\t CallSite: ";
+    if (const llvm::Instruction *cs = edge->getCallSite()) {
+      auto it = csText.find(cs);
+      if (it != csText.end())
+        writeEscaped(os, it->second);
+    }
+    os << '\t';
+    break;
+  }
+  default:
+    writeEscaped(os, edge->toString());
+    break;
+  }
+  os << '"';
+}
+
+void streamICFG(const ICFG &graph, llvm::raw_ostream &os,
+                const DotOptions &options) {
+  os << "digraph \"ICFG\" {\n";
+  os << "  rankdir=TB;\n";
+  os << "  label=\"Lotus ICFG\";\n";
+  os << "  node [shape=box, fontname=\"Helvetica\"];\n";
+
+  std::vector<const ICFGNode *> emittedNodes;
+  emittedNodes.reserve(graph.getTotalNodeNum());
+  llvm::DenseSet<const ICFGNode *> emittedSet;
+  const bool filtering = (options.functionFilter != nullptr);
+  if (filtering)
+    emittedSet.reserve(graph.getTotalNodeNum());
+
+  struct ICFGCluster {
+    const llvm::Function *function;
+    std::vector<const ICFGNode *> nodes;
+  };
+  std::vector<ICFGCluster> clusters;
+  llvm::DenseMap<const llvm::Function *, std::size_t> clusterIndex;
+  std::vector<const ICFGNode *> topLevelNodes;
+
+  for (const auto &entry : graph) {
+    const ICFGNode *node = entry.second;
+    if (!node)
+      continue;
+    const llvm::Function *function = node->getFunction();
+    if (filtering && function != options.functionFilter)
+      continue;
+    emittedNodes.push_back(node);
+    if (filtering)
+      emittedSet.insert(node);
+    if (options.clusterByFunction && function) {
+      auto [it, inserted] = clusterIndex.try_emplace(function, clusters.size());
+      if (inserted) {
+        clusters.push_back(ICFGCluster{function, {}});
+      }
+      clusters[it->second].nodes.push_back(node);
+    } else {
+      topLevelNodes.push_back(node);
+    }
+  }
+
+  llvm::DenseMap<const llvm::Instruction *, std::string> csText;
+  if (!options.simple) {
+    buildICFGCallSiteTextCache(emittedNodes, filtering ? &emittedSet : nullptr,
+                               csText);
+  }
+
+  for (const ICFGNode *node : topLevelNodes) {
+    os << "  \"N" << node->getId() << "\" [label=";
+    writeICFGNodeLabel(os, node, options.simple, csText);
+    os << ", shape=\"box\"];\n";
+  }
+
+  for (const ICFGCluster &cluster : clusters) {
+    os << "  subgraph ";
+    writeSanitizedClusterName(os, cluster.function->getName());
+    os << " {\n    label=";
+    writeQuoted(os, cluster.function->getName().empty()
+                        ? llvm::StringRef("<anonymous>")
+                        : cluster.function->getName());
+    os << ";\n";
+    for (const ICFGNode *node : cluster.nodes) {
+      os << "    \"N" << node->getId() << "\" [label=";
+      writeICFGNodeLabel(os, node, options.simple, csText);
+      os << ", shape=\"box\"];\n";
+    }
+    os << "  }\n";
+  }
+
+  for (const ICFGNode *node : emittedNodes) {
+    for (const ICFGEdge *edge : node->getOutEdges()) {
+      if (!edge || !edge->getSrcNode() || !edge->getDstNode())
+        continue;
+      if (filtering && (!emittedSet.count(edge->getSrcNode()) ||
+                        !emittedSet.count(edge->getDstNode())))
+        continue;
+      os << "  \"N" << edge->getSrcNode()->getId() << "\" -> \"N"
+         << edge->getDstNode()->getId() << "\" [label=";
+      writeICFGEdgeLabel(os, edge, options.simple, csText);
+      if (edge->isCallCFGEdge())
+        os << ", color=\"darkgreen\"";
+      else if (edge->isRetCFGEdge())
+        os << ", color=\"darkred\"";
+      else if (edge->isExcRetCFGEdge())
+        os << ", color=\"orange\"";
+      os << "];\n";
+    }
+  }
+
+  os << "}\n";
+}
+
+void streamCFG(const llvm::Function &function, llvm::raw_ostream &os,
+               const DotOptions &options) {
+  const llvm::StringRef fnName = function.getName();
+  os << "digraph ";
+  if (fnName.empty()) {
+    os << "\"CFG_anon\"";
+  } else {
+    os << "\"CFG_";
+    writeEscaped(os, fnName);
+    os << '"';
+  }
+  os << " {\n";
+  os << "  rankdir=TB;\n";
+  os << "  label=";
+  writeQuoted(os, fnName.empty() ? llvm::StringRef("<anonymous>") : fnName);
+  os << ";\n";
+  os << "  node [shape=box, fontname=\"Helvetica\"];\n";
+
+  const bool needTooltip = !options.simple && options.instructionText;
+  std::unique_ptr<llvm::ModuleSlotTracker> mst;
+  if (needTooltip && function.getParent()) {
+    mst = std::make_unique<llvm::ModuleSlotTracker>(function.getParent(),
+                                                    false);
+    mst->incorporateFunction(function);
+  }
+  llvm::SmallString<128> scratch;
+
+  llvm::DenseMap<const llvm::BasicBlock *, unsigned> ids;
   unsigned index = 0;
   for (const llvm::BasicBlock &block : function) {
-    const std::string name =
-        block.hasName() ? block.getName().str() : "bb" + std::to_string(index);
-    ids.emplace(&block, "B" + std::to_string(index));
-    DotNode &node = dot.addNode(ids.at(&block), name);
-    if (!options.simple && options.instructionText)
-      if (const llvm::Instruction *terminator = block.getTerminator())
-        node.tooltip = instructionLabel(terminator);
+    ids.try_emplace(&block, index);
+    os << "  \"B" << index << "\" [label=";
+    if (block.hasName()) {
+      writeQuoted(os, block.getName());
+    } else {
+      os << "\"bb" << index << '"';
+    }
+    if (needTooltip) {
+      if (const llvm::Instruction *terminator = block.getTerminator()) {
+        const llvm::StringRef tip =
+            formatInstructionLabel(terminator, mst.get(), scratch);
+        if (!tip.empty()) {
+          os << ", tooltip=";
+          writeQuoted(os, tip);
+        }
+      }
+    }
+    os << "];\n";
     ++index;
   }
 
   for (const llvm::BasicBlock &block : function) {
+    const unsigned srcId = ids.lookup(&block);
     const llvm::Instruction *terminator = block.getTerminator();
-    unsigned successorIndex = 0;
-    for (const llvm::BasicBlock *successor : llvm::successors(&block)) {
-      std::string label;
-      if (terminator) {
-        if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
-          if (branch->isConditional())
-            label = successorIndex == 0 ? "true" : "false";
-        } else if (const auto *switchInst =
-                       llvm::dyn_cast<llvm::SwitchInst>(terminator)) {
-          if (successorIndex == 0) {
-            label = "default";
-          } else {
-            auto caseIt = switchInst->case_begin();
-            std::advance(caseIt, successorIndex - 1);
-            std::string text;
-            llvm::raw_string_ostream caseOs(text);
-            caseIt->getCaseValue()->printAsOperand(caseOs, false);
-            caseOs.flush();
-            label = text;
-          }
-        }
+    if (!terminator)
+      continue;
+
+    if (const auto *branch = llvm::dyn_cast<llvm::BranchInst>(terminator)) {
+      if (branch->isConditional()) {
+        os << "  \"B" << srcId << "\" -> \"B"
+           << ids.lookup(branch->getSuccessor(0)) << "\" [label=\"true\"];\n";
+        os << "  \"B" << srcId << "\" -> \"B"
+           << ids.lookup(branch->getSuccessor(1)) << "\" [label=\"false\"];\n";
+      } else {
+        os << "  \"B" << srcId << "\" -> \"B"
+           << ids.lookup(branch->getSuccessor(0)) << "\" [];\n";
       }
-      dot.addEdge(ids.at(&block), ids.at(successor), std::move(label));
-      ++successorIndex;
+      continue;
+    }
+
+    if (const auto *switchInst = llvm::dyn_cast<llvm::SwitchInst>(terminator)) {
+      os << "  \"B" << srcId << "\" -> \"B"
+         << ids.lookup(switchInst->getDefaultDest())
+         << "\" [label=\"default\"];\n";
+      for (const auto &caseHandle : switchInst->cases()) {
+        scratch.clear();
+        llvm::raw_svector_ostream caseOs(scratch);
+        caseHandle.getCaseValue()->printAsOperand(caseOs, false);
+        os << "  \"B" << srcId << "\" -> \"B"
+           << ids.lookup(caseHandle.getCaseSuccessor()) << "\" [label=";
+        writeQuoted(os, llvm::StringRef(scratch.data(), scratch.size()));
+        os << "];\n";
+      }
+      continue;
+    }
+
+    for (const llvm::BasicBlock *successor : llvm::successors(&block)) {
+      os << "  \"B" << srcId << "\" -> \"B" << ids.lookup(successor)
+         << "\" [];\n";
     }
   }
-  return dot;
+
+  os << "}\n";
 }
 
-DotGraph buildCallGraph(const LTCallGraph &graph, const DotOptions &options) {
-  DotGraph dot("CallGraph");
-  dot.setLabel("Lotus call graph");
+void streamCallGraph(const LTCallGraph &graph, llvm::raw_ostream &os,
+                     const DotOptions &options) {
+  os << "digraph \"CallGraph\" {\n";
+  os << "  rankdir=TB;\n";
+  os << "  label=\"Lotus call graph\";\n";
+  os << "  node [shape=box, fontname=\"Helvetica\"];\n";
 
-  std::unordered_map<const llvm::Function *, std::string> ids;
-  auto idFor = [&](const llvm::Function *function) {
-    const auto it = ids.find(function);
-    if (it != ids.end())
-      return it->second;
-    const std::string id = "F" + std::to_string(ids.size());
-    ids.emplace(function, id);
-    return id;
+  llvm::DenseMap<const llvm::Function *, unsigned> ids;
+  unsigned nextId = 0;
+  const llvm::Module *mod = nullptr;
+
+  auto emitFnNode = [&](const llvm::Function *function, unsigned id) {
+    os << "  \"F" << id << "\" [label=";
+    writeQuoted(os, (function && !function->getName().empty())
+                        ? function->getName()
+                        : llvm::StringRef("<anonymous>"));
+    os << "];\n";
   };
 
   for (const auto &entry : graph) {
     const llvm::Function *function = entry.first;
-    dot.addNode(idFor(function), function && !function->getName().empty()
-                                     ? function->getName().str()
-                                     : "<anonymous>");
+    if (function && !mod)
+      mod = function->getParent();
+    auto [it, inserted] = ids.try_emplace(function, nextId);
+    if (inserted) {
+      ++nextId;
+      emitFnNode(function, it->second);
+    }
   }
+
+  std::unique_ptr<llvm::ModuleSlotTracker> mst;
+  if (!options.simple && mod)
+    mst = std::make_unique<llvm::ModuleSlotTracker>(mod, false);
+  llvm::SmallString<128> scratch;
 
   for (const auto &entry : graph) {
     const LTCallGraphNode *caller = entry.second.get();
     if (!caller)
       continue;
+    const llvm::Function *callerFn = entry.first;
+    const unsigned callerId = ids.lookup(callerFn);
+    bool incorporated = false;
+
     for (const LTCallGraphNode::CallRecord &record : *caller) {
       const LTCallGraphNode *calleeNode = record.second;
       if (!calleeNode || !calleeNode->getFunction())
         continue;
       const llvm::Function *callee = calleeNode->getFunction();
-      const std::string calleeId = idFor(callee);
-      dot.addNode(calleeId, callee->getName().empty()
-                                ? "<anonymous>"
-                                : callee->getName().str());
-      DotEdge &edge =
-          dot.addEdge(idFor(entry.first), calleeId,
-                      options.simple ? "call" : instructionLabel(record.first));
-      if (!callee->isDeclaration())
-        edge.color = "darkgreen";
+      auto [it, inserted] = ids.try_emplace(callee, nextId);
+      if (inserted) {
+        ++nextId;
+        emitFnNode(callee, it->second);
+      }
+      const unsigned calleeId = it->second;
+
+      os << "  \"F" << callerId << "\" -> \"F" << calleeId << "\" [";
+      bool first = true;
+      if (options.simple) {
+        os << "label=\"call\"";
+        first = false;
+      } else if (record.first) {
+        if (mst && !incorporated && callerFn && callerFn->getParent() == mod) {
+          mst->incorporateFunction(*callerFn);
+          incorporated = true;
+        }
+        const llvm::StringRef label = formatInstructionLabel(
+            record.first, incorporated ? mst.get() : nullptr, scratch);
+        if (!label.empty()) {
+          os << "label=";
+          writeQuoted(os, label);
+          first = false;
+        }
+      }
+      if (!callee->isDeclaration()) {
+        if (!first)
+          os << ", ";
+        os << "color=\"darkgreen\"";
+      }
+      os << "];\n";
     }
   }
-  return dot;
+
+  os << "}\n";
 }
 
-DotGraph buildSVFG(const analysis::SVFG &graph, const DotOptions &options) {
-  DotGraph dot("SVFG");
-  dot.setLabel("Lotus SVFG");
+void writeSVFGNode(
+    llvm::raw_ostream &os, const analysis::SVFGNode *node,
+    llvm::StringRef indent, bool simple, llvm::StringRef functionDebug,
+    const std::unordered_map<std::uint32_t, std::string> &callSiteDebugMap) {
+  os << indent << "\"N" << node->getId() << "\" [label=\"";
+  if (simple) {
+    os << node->getId() << ':'
+       << static_cast<std::uint32_t>(node->getNodeKind());
+  } else {
+    os << "ID: " << node->getId() << "\\nKind: "
+       << static_cast<std::uint32_t>(node->getNodeKind());
+    if (const llvm::Value *value = node->getValue()) {
+      if (value->hasName()) {
+        os << "\\nVal: ";
+        writeEscaped(os, value->getName());
+      }
+    }
+    if (!functionDebug.empty()) {
+      os << "\\nFn: ";
+      writeEscaped(os, functionDebug);
+    }
+    if (!callSiteDebugMap.empty()) {
+      auto csIt = callSiteDebugMap.find(node->getId());
+      if (csIt != callSiteDebugMap.end() && !csIt->second.empty()) {
+        os << "\\nCS: ";
+        writeEscaped(os, csIt->second);
+      }
+    }
+  }
+  os << "\", shape=\"box\"];\n";
+}
 
-  std::unordered_map<std::string, DotSubgraph *> clusters;
-  std::unordered_set<const analysis::SVFGNode *> emitted;
+void streamSVFG(const analysis::SVFG &graph, llvm::raw_ostream &os,
+                const DotOptions &options) {
+  os << "digraph \"SVFG\" {\n";
+  os << "  rankdir=TB;\n";
+  os << "  label=\"Lotus SVFG\";\n";
+  os << "  node [shape=box, fontname=\"Helvetica\"];\n";
+
+  const auto &fnDebugMap = graph.getNodeFunctionDebugMap();
+  const auto &csDebugMap = graph.getNodeCallSiteDebugMap();
+  const bool hasFnDebugMap = !fnDebugMap.empty();
+  const bool filtering = (options.functionFilter != nullptr);
+
+  auto resolveFnDebug = [&](const analysis::SVFGNode *node) -> llvm::StringRef {
+    if (hasFnDebugMap) {
+      auto it = fnDebugMap.find(node->getId());
+      if (it != fnDebugMap.end() && !it->second.empty())
+        return it->second;
+    }
+    if (const llvm::Function *fn = node->getFunction())
+      return fn->getName();
+    return {};
+  };
+
+  std::vector<const analysis::SVFGNode *> emittedNodes;
+  emittedNodes.reserve(graph.getNumNodes());
+  llvm::DenseSet<const analysis::SVFGNode *> emittedSet;
+  if (filtering)
+    emittedSet.reserve(graph.getNumNodes());
+
+  struct SVFGCluster {
+    std::string name;
+    std::vector<const analysis::SVFGNode *> nodes;
+  };
+  std::vector<SVFGCluster> clusters;
+  llvm::StringMap<std::size_t> clusterIndex;
+
   for (const auto &entry : graph) {
     const analysis::SVFGNode *node = entry.second;
     if (!node)
       continue;
-    const llvm::Function *function = node->getFunction();
-    if (options.functionFilter && function != options.functionFilter)
+    if (filtering && node->getFunction() != options.functionFilter)
       continue;
-    emitted.insert(node);
+    emittedNodes.push_back(node);
+    if (filtering)
+      emittedSet.insert(node);
 
-    DotNode out;
-    out.id = "N" + std::to_string(node->getId());
-    if (options.simple) {
-      out.label =
-          std::to_string(node->getId()) + ":" +
-          std::to_string(static_cast<std::uint32_t>(node->getNodeKind()));
-    } else {
-      std::string label =
-          "ID: " + std::to_string(node->getId()) + "\nKind: " +
-          std::to_string(static_cast<std::uint32_t>(node->getNodeKind()));
-      if (const llvm::Value *value = node->getValue())
-        if (value->hasName())
-          label += "\nVal: " + value->getName().str();
-      std::string functionDebug = graph.getNodeFunctionDebug(node->getId());
-      if (functionDebug.empty() && function)
-        functionDebug = function->getName().str();
-      if (!functionDebug.empty())
-        label += "\nFn: " + functionDebug;
-      const std::string callDebug = graph.getNodeCallSiteDebug(node->getId());
-      if (!callDebug.empty())
-        label += "\nCS: " + callDebug;
-      out.label = std::move(label);
-    }
-
-    std::string functionDebug = graph.getNodeFunctionDebug(node->getId());
-    if (functionDebug.empty() && function)
-      functionDebug = function->getName().str();
-    if (options.clusterByFunction && !functionDebug.empty()) {
-      auto it = clusters.find(functionDebug);
-      if (it == clusters.end()) {
-        DotSubgraph &subgraph =
-            dot.addSubgraph(sanitizeClusterName(functionDebug), functionDebug);
-        it = clusters.emplace(functionDebug, &subgraph).first;
+    const llvm::StringRef fnDebug = resolveFnDebug(node);
+    if (options.clusterByFunction && !fnDebug.empty()) {
+      auto [it, inserted] = clusterIndex.try_emplace(fnDebug, clusters.size());
+      if (inserted) {
+        clusters.push_back(SVFGCluster{fnDebug.str(), {}});
       }
-      it->second->nodes.push_back(std::move(out));
-      continue;
+      clusters[it->second].nodes.push_back(node);
+    } else {
+      writeSVFGNode(os, node, "  ", options.simple, fnDebug, csDebugMap);
     }
-    dot.addNode(std::move(out.id), std::move(out.label)).shape = "box";
   }
 
-  for (const auto &entry : graph) {
-    const analysis::SVFGNode *node = entry.second;
-    if (!node)
-      continue;
+  for (const SVFGCluster &cluster : clusters) {
+    os << "  subgraph ";
+    writeSanitizedClusterName(os, cluster.name);
+    os << " {\n    label=";
+    writeQuoted(os, cluster.name);
+    os << ";\n";
+    for (const analysis::SVFGNode *node : cluster.nodes) {
+      writeSVFGNode(os, node, "    ", options.simple, cluster.name, csDebugMap);
+    }
+    os << "  }\n";
+  }
+
+  for (const analysis::SVFGNode *node : emittedNodes) {
     for (const analysis::SVFGEdge *edge : node->getOutEdges()) {
       if (!edge || !edge->getSrcNode() || !edge->getDstNode())
         continue;
-      if (!emitted.count(edge->getSrcNode()) ||
-          !emitted.count(edge->getDstNode()))
+      if (filtering && (!emittedSet.count(edge->getSrcNode()) ||
+                        !emittedSet.count(edge->getDstNode())))
         continue;
-      std::string label =
-          options.simple
-              ? std::to_string(static_cast<std::uint32_t>(edge->getEdgeKind()))
-              : edge->toString();
-      if (!options.simple && edge->hasCallSiteDebug())
-        label += "\n" + edge->getCallSiteDebug();
-      DotEdge &out = dot.addEdge(
-          "N" + std::to_string(edge->getSrcNode()->getId()),
-          "N" + std::to_string(edge->getDstNode()->getId()), std::move(label));
-      if (!options.simple) {
-        if (edge->hasCallSite() || edge->hasCallSiteDebug())
-          out.color = "darkgreen";
-        if (!edge->getPointsTo().empty())
-          out.tooltip = "pts=" + std::to_string(edge->getPointsTo().size());
-        if (edge->getWeight() == analysis::SVFGEdge::EdgeWeight::Many)
-          out.style = "dashed";
-        else if (edge->isThreadMHPEdge())
-          out.style = "dotted";
+      os << "  \"N" << edge->getSrcNode()->getId() << "\" -> \"N"
+         << edge->getDstNode()->getId() << "\" [";
+      bool first = true;
+      if (options.simple) {
+        os << "label=\"" << static_cast<std::uint32_t>(edge->getEdgeKind())
+           << '"';
+        first = false;
+      } else {
+        const std::string edgeStr = edge->toString();
+        const bool hasCsDebug = edge->hasCallSiteDebug();
+        if (!edgeStr.empty() || hasCsDebug) {
+          os << "label=\"";
+          writeEscaped(os, edgeStr);
+          if (hasCsDebug) {
+            os << "\\n";
+            writeEscaped(os, edge->getCallSiteDebug());
+          }
+          os << '"';
+          first = false;
+        }
+        if (edge->getWeight() == analysis::SVFGEdge::EdgeWeight::Many) {
+          if (!first)
+            os << ", ";
+          os << "style=\"dashed\"";
+          first = false;
+        } else if (edge->isThreadMHPEdge()) {
+          if (!first)
+            os << ", ";
+          os << "style=\"dotted\"";
+          first = false;
+        }
+        if (edge->hasCallSite() || hasCsDebug) {
+          if (!first)
+            os << ", ";
+          os << "color=\"darkgreen\"";
+          first = false;
+        }
+        if (!edge->getPointsTo().empty()) {
+          if (!first)
+            os << ", ";
+          os << "tooltip=\"pts=" << edge->getPointsTo().size() << '"';
+        }
       }
+      os << "];\n";
     }
   }
-  return dot;
+
+  os << "}\n";
 }
 
 } // namespace
@@ -349,29 +801,69 @@ DotGraph buildSVFG(const analysis::SVFG &graph, const DotOptions &options) {
 std::string escapeLabel(llvm::StringRef text) {
   std::string result;
   result.reserve(text.size());
-  for (char c : text) {
-    switch (c) {
+  std::size_t pos = 0;
+  const std::size_t len = text.size();
+  while (pos < len) {
+    const std::size_t special = text.find_first_of("\\\"\n\r", pos);
+    if (special == llvm::StringRef::npos) {
+      result.append(text.data() + pos, len - pos);
+      break;
+    }
+    if (special > pos)
+      result.append(text.data() + pos, special - pos);
+    switch (text[special]) {
     case '\\':
-      result += "\\\\";
+      result.append("\\\\", 2);
       break;
     case '"':
-      result += "\\\"";
+      result.append("\\\"", 2);
       break;
     case '\n':
-      result += "\\n";
+      result.append("\\n", 2);
       break;
     case '\r':
       break;
     default:
-      result.push_back(c);
       break;
     }
+    pos = special + 1;
   }
   return result;
 }
 
 std::string quote(llvm::StringRef text) {
-  return "\"" + escapeLabel(text) + "\"";
+  std::string result;
+  result.reserve(text.size() + 2);
+  result.push_back('"');
+  std::size_t pos = 0;
+  const std::size_t len = text.size();
+  while (pos < len) {
+    const std::size_t special = text.find_first_of("\\\"\n\r", pos);
+    if (special == llvm::StringRef::npos) {
+      result.append(text.data() + pos, len - pos);
+      break;
+    }
+    if (special > pos)
+      result.append(text.data() + pos, special - pos);
+    switch (text[special]) {
+    case '\\':
+      result.append("\\\\", 2);
+      break;
+    case '"':
+      result.append("\\\"", 2);
+      break;
+    case '\n':
+      result.append("\\n", 2);
+      break;
+    case '\r':
+      break;
+    default:
+      break;
+    }
+    pos = special + 1;
+  }
+  result.push_back('"');
+  return result;
 }
 
 DotGraph::DotGraph(std::string name, std::string rankdir)
@@ -412,6 +904,7 @@ std::size_t DotGraph::nodeCount() const {
 
 std::string DotGraph::str() const {
   std::string text;
+  text.reserve((nodeCount() + edgeCount()) * 64 + 128);
   llvm::raw_string_ostream os(text);
   write(os);
   os.flush();
@@ -419,25 +912,37 @@ std::string DotGraph::str() const {
 }
 
 void DotGraph::write(llvm::raw_ostream &os) const {
-  os << "digraph " << quote(name_) << " {\n";
+  os << "digraph ";
+  writeQuoted(os, name_);
+  os << " {\n";
   os << "  rankdir=" << rankdir_ << ";\n";
-  if (!label_.empty())
-    os << "  label=" << quote(label_) << ";\n";
+  if (!label_.empty()) {
+    os << "  label=";
+    writeQuoted(os, label_);
+    os << ";\n";
+  }
   if (!nodeDefaults_.empty())
     os << "  node [" << nodeDefaults_ << "];\n";
 
   for (const DotNode &node : nodes_) {
-    os << "  " << quote(node.id);
+    os << "  ";
+    writeQuoted(os, node.id);
     writeNodeAttributes(os, node);
     os << ";\n";
   }
 
   for (const DotSubgraph &subgraph : subgraphs_) {
-    os << "  subgraph " << quote(subgraph.name) << " {\n";
-    if (!subgraph.label.empty())
-      os << "    label=" << quote(subgraph.label) << ";\n";
+    os << "  subgraph ";
+    writeQuoted(os, subgraph.name);
+    os << " {\n";
+    if (!subgraph.label.empty()) {
+      os << "    label=";
+      writeQuoted(os, subgraph.label);
+      os << ";\n";
+    }
     for (const DotNode &node : subgraph.nodes) {
-      os << "    " << quote(node.id);
+      os << "    ";
+      writeQuoted(os, node.id);
       writeNodeAttributes(os, node);
       os << ";\n";
     }
@@ -445,7 +950,10 @@ void DotGraph::write(llvm::raw_ostream &os) const {
   }
 
   for (const DotEdge &edge : edges_) {
-    os << "  " << quote(edge.source) << " -> " << quote(edge.target);
+    os << "  ";
+    writeQuoted(os, edge.source);
+    os << " -> ";
+    writeQuoted(os, edge.target);
     writeEdgeAttributes(os, edge);
     os << ";\n";
   }
@@ -454,65 +962,60 @@ void DotGraph::write(llvm::raw_ostream &os) const {
 }
 
 bool DotGraph::writeToFile(llvm::StringRef path, std::string *error) const {
-  std::error_code ec;
-  llvm::raw_fd_ostream file(path, ec, llvm::sys::fs::OF_Text);
-  if (ec) {
-    if (error)
-      *error = ec.message();
-    return false;
-  }
-  write(file);
-  file.close();
-  if (file.has_error()) {
-    if (error)
-      *error = file.error().message();
-    return false;
-  }
-  return true;
+  return streamToFile(path, error,
+                      [this](llvm::raw_ostream &os) { write(os); });
 }
 
 bool writeICFGDot(const ICFG &graph, llvm::raw_ostream &os,
                   const DotOptions &options) {
-  buildICFG(graph, options).write(os);
+  streamICFG(graph, os, options);
   return true;
 }
 
 bool writeICFGDot(const ICFG &graph, llvm::StringRef path,
                   const DotOptions &options, std::string *error) {
-  return writeToFile(buildICFG(graph, options), path, error);
+  return streamToFile(path, error, [&](llvm::raw_ostream &os) {
+    streamICFG(graph, os, options);
+  });
 }
 
 bool writeCallGraphDot(const LTCallGraph &graph, llvm::raw_ostream &os,
                        const DotOptions &options) {
-  buildCallGraph(graph, options).write(os);
+  streamCallGraph(graph, os, options);
   return true;
 }
 
 bool writeCallGraphDot(const LTCallGraph &graph, llvm::StringRef path,
                        const DotOptions &options, std::string *error) {
-  return writeToFile(buildCallGraph(graph, options), path, error);
+  return streamToFile(path, error, [&](llvm::raw_ostream &os) {
+    streamCallGraph(graph, os, options);
+  });
 }
 
 bool writeCFGDot(const llvm::Function &function, llvm::raw_ostream &os,
                  const DotOptions &options) {
-  buildCFG(function, options).write(os);
+  streamCFG(function, os, options);
   return true;
 }
 
 bool writeCFGDot(const llvm::Function &function, llvm::StringRef path,
                  const DotOptions &options, std::string *error) {
-  return writeToFile(buildCFG(function, options), path, error);
+  return streamToFile(path, error, [&](llvm::raw_ostream &os) {
+    streamCFG(function, os, options);
+  });
 }
 
 bool writeSVFGDot(const analysis::SVFG &graph, llvm::raw_ostream &os,
                   const DotOptions &options) {
-  buildSVFG(graph, options).write(os);
+  streamSVFG(graph, os, options);
   return true;
 }
 
 bool writeSVFGDot(const analysis::SVFG &graph, llvm::StringRef path,
                   const DotOptions &options, std::string *error) {
-  return writeToFile(buildSVFG(graph, options), path, error);
+  return streamToFile(path, error, [&](llvm::raw_ostream &os) {
+    streamSVFG(graph, os, options);
+  });
 }
 
 namespace {

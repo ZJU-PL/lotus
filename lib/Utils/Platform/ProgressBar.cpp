@@ -1,6 +1,8 @@
 #include "Utils/Platform/ProgressBar.h"
 
 #include <cassert>
+#include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include <sys/ioctl.h>
@@ -16,6 +18,8 @@ ProgressBar::ProgressBar(const std::string &Title, ProgressBarStyle Style,
   Enabled = isatty(STDOUT_FILENO) != 0;
   if (!Enabled)
     return;
+
+  LastResizeCheckTime = std::chrono::steady_clock::now();
 
   struct winsize WinSize{};
   ioctl(STDOUT_FILENO, TIOCGWINSZ, &WinSize);
@@ -42,50 +46,67 @@ ProgressBar::ProgressBar(const std::string &Title, ProgressBarStyle Style,
 }
 
 // Displays the current progress percentage.
-void ProgressBar::showProgress(float Percent) {
+void ProgressBar::showProgressSlow(float Percent) {
   if (!Enabled)
     return;
 
-  if (Percent < 0)
-    Percent = 0;
-  else if (Percent > 1)
-    Percent = 1;
+  if (Percent < 0.0f)
+    Percent = 0.0f;
+  else if (Percent > 1.0f)
+    Percent = 1.0f;
 
-  if (Percent > 0 && Percent < 1) {
-    if (Percent - LastUpdatePercent < UpdateFrequency) {
+  const auto Now = std::chrono::steady_clock::now();
+  if (Percent == 0.0f) {
+    if (HasRenderedInitial)
+      return;
+    HasRenderedInitial = true;
+  } else if (Percent == 1.0f) {
+    if (HasRenderedComplete)
+      return;
+    HasRenderedComplete = true;
+  } else {
+    if (Percent - LastUpdatePercent < UpdateFrequency)
+      return;
+    if (LastRenderTime.time_since_epoch().count() != 0 &&
+        (Now - LastRenderTime) < std::chrono::milliseconds(50)) {
       return;
     }
   }
 
   LastUpdatePercent = Percent;
+  LastRenderTime = Now;
 
-  // In case the window width is changed at runtime.
-  resize();
+  // Throttle terminal size checks to avoid per-frame ioctl syscalls.
+  if (Now - LastResizeCheckTime >= std::chrono::milliseconds(250)) {
+    LastResizeCheckTime = Now;
+    resize();
+  }
 
-  auto Val = (unsigned)(Percent * (float)WindowWidth);
+  const auto Val = static_cast<unsigned>(Percent * static_cast<float>(WindowWidth));
+  const int Pct = static_cast<int>(Percent * 100.0f);
   switch (this->Style) {
   case PBS_NumberStyle:
-    printf("\033[?25l\033[37m\033[1m%s %d%%\033[?25h\033[0m\r", Title.c_str(),
-           (int)(Percent * 100));
+    printf("\r\033[K\033[?25l\033[37m\033[1m%s %d%%\033[?25h\033[0m\r",
+           Title.c_str(), Pct);
     break;
   case PBS_CharacterStyle:
     if (ProgressBuffer) {
       memset(ProgressBuffer, '#', Val);
-      printf("\033[?25l\033[37m\033[1m%s [%-s] %d%%\033[?25h\033[0m\r",
-             Title.c_str(), ProgressBuffer, (int)(Percent * 100));
+      printf("\r\033[K\033[?25l\033[37m\033[1m%s [%-s] %d%%\033[?25h\033[0m\r",
+             Title.c_str(), ProgressBuffer, Pct);
     } else {
-      printf("\033[?25l\033[37m\033[1m%s %d%%\033[?25h\033[0m\r", Title.c_str(),
-             (int)(Percent * 100));
+      printf("\r\033[K\033[?25l\033[37m\033[1m%s %d%%\033[?25h\033[0m\r",
+             Title.c_str(), Pct);
     }
     break;
   case PBS_BGCStyle:
     if (ProgressBuffer) {
       memset(ProgressBuffer, 32, Val);
-      printf("\033[?25l\033[31m\033[1m%s \033[47m %d%% %s\033[?25h\033[0m\r",
-             Title.c_str(), (int)(Percent * 100), ProgressBuffer);
+      printf("\r\033[K\033[?25l\033[31m\033[1m%s \033[47m %d%% %s\033[?25h\033[0m\r",
+             Title.c_str(), Pct, ProgressBuffer);
     } else {
-      printf("\033[?25l\033[37m\033[1m%s %d%%\033[?25h\033[0m\r", Title.c_str(),
-             (int)(Percent * 100));
+      printf("\r\033[K\033[?25l\033[37m\033[1m%s %d%%\033[?25h\033[0m\r",
+             Title.c_str(), Pct);
     }
     break;
   default:
@@ -99,12 +120,9 @@ void ProgressBar::resize() {
   if (!Enabled)
     return;
 
-  // clear the line.
-  printf("\r\033[K");
-
   unsigned CurrentWindowWidth;
   struct winsize WinSize{};
-  ioctl(STDIN_FILENO, TIOCGWINSZ, &WinSize);
+  ioctl(STDOUT_FILENO, TIOCGWINSZ, &WinSize);
   if (WinSize.ws_col > 80) {
     CurrentWindowWidth = 80;
   } else if (WinSize.ws_col >= Title.length() + 15) {
@@ -116,10 +134,11 @@ void ProgressBar::resize() {
   if (CurrentWindowWidth < 15) {
     free(ProgressBuffer);
     ProgressBuffer = nullptr;
+    WindowWidth = 0;
     return;
   }
 
-  if (WindowWidth == CurrentWindowWidth) {
+  if (WindowWidth == CurrentWindowWidth && ProgressBuffer != nullptr) {
     return;
   }
 
@@ -137,6 +156,9 @@ void ProgressBar::resize() {
 // Resets the progress bar to 0%.
 void ProgressBar::reset() {
   LastUpdatePercent = 0;
+  HasRenderedInitial = false;
+  HasRenderedComplete = false;
+  LastRenderTime = {};
   if (ProgressBuffer) {
     if (Style == PBS_BGCStyle) {
       memset(ProgressBuffer, 0x00, WindowWidth + 1);

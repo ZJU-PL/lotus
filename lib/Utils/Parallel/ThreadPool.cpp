@@ -73,64 +73,73 @@ void ThreadPool::initWorkers(unsigned numWorkers) {
            << " hardware threads; oversubscription may degrade performance.\n";
   }
 
+  Workers.reserve(numWorkers);
   for (unsigned I = 0; I < numWorkers; ++I) {
-    Workers.emplace_back([this] {
+    Workers.emplace_back([this, I] {
+      auto &Ctx = currentWorkerContext();
+      Ctx.Pool = this;
+      Ctx.Index = I;
       registerCurrentWorkerThread();
 
       if (before_thread_start_hook)
         before_thread_start_hook();
 
+      bool CompletedOne = false;
       for (;;) {
         PendingTask Task;
+        bool BecameIdle = false;
 
         {
           std::unique_lock<std::mutex> Lock(this->QueueMutex);
-          this->Condition.wait(Lock, [this] {
-            return this->IsStop || !this->TaskQueue.empty();
-          });
-          // If ThreadPool already stopped, return without checking
-          // tasks.
-          if (this->IsStop) { // && this->tasks.empty())
-            if (after_thread_complete_hook)
-              after_thread_complete_hook();
-            return;
-          }
-          if (!this->TaskQueue.empty()) {
-            Task = std::move(this->TaskQueue.front());
-            this->TaskQueue.pop_front();
+          if (CompletedOne) {
+            CompletedOne = false;
+            if (!this->TaskQueue.empty() && !this->IsStop) {
+              // Fast path: keep NumRunningTask unchanged and immediately pop
+              // the next task within the same lock acquisition.
+              Task = std::move(this->TaskQueue.front());
+              this->TaskQueue.pop_front();
+            } else {
+              --this->NumRunningTask;
+              if (this->TaskQueue.empty() && this->NumRunningTask == 0)
+                BecameIdle = true;
+            }
           }
 
-          NumRunningTask++;
+          if (!Task.Run) {
+            if (BecameIdle) {
+              Lock.unlock();
+              this->IdleCond.notify_all();
+              Lock.lock();
+            }
+            this->WorkAvailableCond.wait(Lock, [this] {
+              return this->IsStop || !this->TaskQueue.empty();
+            });
+            if (this->IsStop) {
+              if (after_thread_complete_hook)
+                after_thread_complete_hook();
+              Ctx.Pool = nullptr;
+              Ctx.Index = 0;
+              return;
+            }
+            Task = std::move(this->TaskQueue.front());
+            this->TaskQueue.pop_front();
+            ++this->NumRunningTask;
+          }
         }
 
         Task.Run();
-
-        {
-          std::unique_lock<std::mutex> Lock(this->QueueMutex);
-          NumRunningTask--;
-          if (TaskQueue.empty() && NumRunningTask == 0)
-            Condition.notify_all();
-        }
+        CompletedOne = true;
       }
     });
   }
 }
 
-bool ThreadPool::runOnePendingTaskOrWait() {
+bool ThreadPool::tryRunOnePendingTask() {
   PendingTask Task;
   {
     std::unique_lock<std::mutex> Lock(QueueMutex);
-    if (TaskQueue.empty()) {
-      if (NumRunningTask == 0 || IsStop)
-        return false;
-      Condition.wait_for(Lock, std::chrono::milliseconds(1), [this] {
-        return IsStop || !TaskQueue.empty() ||
-               (TaskQueue.empty() && NumRunningTask == 0);
-      });
-      if (TaskQueue.empty() || IsStop)
-        return false;
-    }
-
+    if (TaskQueue.empty() || IsStop)
+      return false;
     Task = std::move(TaskQueue.front());
     TaskQueue.pop_front();
     ++NumRunningTask;
@@ -138,14 +147,14 @@ bool ThreadPool::runOnePendingTaskOrWait() {
 
   Task.Run();
 
+  bool BecameIdle = false;
   {
     std::unique_lock<std::mutex> Lock(QueueMutex);
     --NumRunningTask;
-    if (TaskQueue.empty() && NumRunningTask == 0)
-      Condition.notify_all();
-    else
-      Condition.notify_one();
+    BecameIdle = TaskQueue.empty() && NumRunningTask == 0;
   }
+  if (BecameIdle)
+    IdleCond.notify_all();
 
   return true;
 }
@@ -162,32 +171,37 @@ void ThreadPool::enqueuePendingTask(PendingTask Task) {
       llvm_unreachable("enqueue on stopped ThreadPool");
     TaskQueue.push_back(std::move(Task));
   }
-  Condition.notify_one();
+  WorkAvailableCond.notify_one();
 }
 
 void ThreadPool::cancelPendingTasks() {
   std::vector<PendingTask> CancelledTasks;
+  bool BecameIdle = false;
   {
     std::unique_lock<std::mutex> Lock(QueueMutex);
-    for (auto It = TaskQueue.begin(); It != TaskQueue.end();) {
-      if (It->CanCancel && It->CanCancel()) {
-        CancelledTasks.push_back(std::move(*It));
-        It = TaskQueue.erase(It);
+    auto WriteIt = TaskQueue.begin();
+    for (auto ReadIt = TaskQueue.begin(); ReadIt != TaskQueue.end(); ++ReadIt) {
+      if (ReadIt->CancelToken.isCancelled()) {
+        CancelledTasks.push_back(std::move(*ReadIt));
       } else {
-        ++It;
+        if (WriteIt != ReadIt)
+          *WriteIt = std::move(*ReadIt);
+        ++WriteIt;
       }
+    }
+    if (WriteIt != TaskQueue.end()) {
+      TaskQueue.erase(WriteIt, TaskQueue.end());
+      BecameIdle = TaskQueue.empty() && NumRunningTask == 0;
     }
   }
 
-  bool RemovedTask = false;
   for (auto &Task : CancelledTasks) {
-    RemovedTask = true;
-    if (Task.RunOnCancel)
-      Task.RunOnCancel();
+    if (Task.Run)
+      Task.Run();
   }
 
-  if (RemovedTask)
-    Condition.notify_all();
+  if (BecameIdle)
+    IdleCond.notify_all();
 }
 
 // Waits for all tasks to complete.
@@ -197,8 +211,8 @@ void ThreadPool::wait() {
 
   if (!isWorkerThread()) {
     std::unique_lock<std::mutex> Lock(this->QueueMutex);
-    Condition.wait(Lock,
-                   [this] { return TaskQueue.empty() && NumRunningTask == 0; });
+    IdleCond.wait(Lock,
+                  [this] { return TaskQueue.empty() && NumRunningTask == 0; });
     return;
   }
 
@@ -209,11 +223,13 @@ void ThreadPool::wait() {
         return;
     }
 
-    if (!runOnePendingTaskOrWait()) {
+    if (!tryRunOnePendingTask()) {
       std::unique_lock<std::mutex> Lock(this->QueueMutex);
       if (TaskQueue.empty() && NumRunningTask == 0)
         return;
-      Condition.wait_for(Lock, std::chrono::milliseconds(1));
+      IdleCond.wait_for(Lock, std::chrono::milliseconds(1), [this] {
+        return TaskQueue.empty() && NumRunningTask == 0;
+      });
     }
   }
 }
@@ -225,7 +241,7 @@ ThreadPool::~ThreadPool() {
     std::unique_lock<std::mutex> Lock(QueueMutex);
     IsStop = true;
   }
-  Condition.notify_all();
+  WorkAvailableCond.notify_all();
   for (std::thread &Worker : Workers) {
     Worker.join();
   }

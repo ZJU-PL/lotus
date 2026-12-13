@@ -137,12 +137,18 @@ public:
   inline size_t removeIncomingEdge(EdgeTy *edge) {
     iterator it = InEdges.find(edge);
     assert(it != InEdges.end() && "can not find in edge in SVFG node");
-    return InEdges.erase(edge);
+    if (it == InEdges.end())
+      return 0;
+    InEdges.erase(it);
+    return 1;
   }
   inline size_t removeOutgoingEdge(EdgeTy *edge) {
     iterator it = OutEdges.find(edge);
     assert(it != OutEdges.end() && "can not find out edge in SVFG node");
-    return OutEdges.erase(edge);
+    if (it == OutEdges.end())
+      return 0;
+    OutEdges.erase(it);
+    return 1;
   }
   ///@}
 

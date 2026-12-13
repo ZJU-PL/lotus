@@ -11,8 +11,10 @@
 
 #pragma once
 
-#include <queue>
+#include <iterator>
+#include <type_traits>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace lotus {
@@ -26,17 +28,21 @@ template <typename Node, typename GetPred>
 std::unordered_set<Node> slice_backward(const std::vector<Node> &roots,
                                         GetPred get_predecessors) {
   std::unordered_set<Node> result;
-  std::queue<Node> worklist;
-  for (Node n : roots) {
+  if (roots.empty())
+    return result;
+  result.reserve(roots.size() * 2);
+  std::vector<Node> worklist;
+  worklist.reserve(roots.size());
+  for (const Node &n : roots) {
     if (result.insert(n).second)
-      worklist.push(n);
+      worklist.push_back(n);
   }
   while (!worklist.empty()) {
-    Node n = worklist.front();
-    worklist.pop();
-    for (Node pred : get_predecessors(n)) {
+    Node n = std::move(worklist.back());
+    worklist.pop_back();
+    for (const auto &pred : get_predecessors(n)) {
       if (result.insert(pred).second)
-        worklist.push(pred);
+        worklist.push_back(pred);
     }
   }
   return result;
@@ -47,7 +53,21 @@ std::unordered_set<Node> slice_backward(const std::vector<Node> &roots,
  */
 template <typename Node, typename GetPred>
 std::unordered_set<Node> slice_backward(Node root, GetPred get_predecessors) {
-  return slice_backward(std::vector<Node>{root}, get_predecessors);
+  std::unordered_set<Node> result;
+  result.reserve(16);
+  std::vector<Node> worklist;
+  worklist.reserve(16);
+  result.insert(root);
+  worklist.push_back(std::move(root));
+  while (!worklist.empty()) {
+    Node n = std::move(worklist.back());
+    worklist.pop_back();
+    for (const auto &pred : get_predecessors(n)) {
+      if (result.insert(pred).second)
+        worklist.push_back(pred);
+    }
+  }
+  return result;
 }
 
 /**
@@ -57,17 +77,21 @@ template <typename Node, typename GetSucc>
 std::unordered_set<Node> slice_forward(const std::vector<Node> &roots,
                                        GetSucc get_successors) {
   std::unordered_set<Node> result;
-  std::queue<Node> worklist;
-  for (Node n : roots) {
+  if (roots.empty())
+    return result;
+  result.reserve(roots.size() * 2);
+  std::vector<Node> worklist;
+  worklist.reserve(roots.size());
+  for (const Node &n : roots) {
     if (result.insert(n).second)
-      worklist.push(n);
+      worklist.push_back(n);
   }
   while (!worklist.empty()) {
-    Node n = worklist.front();
-    worklist.pop();
-    for (Node succ : get_successors(n)) {
+    Node n = std::move(worklist.back());
+    worklist.pop_back();
+    for (const auto &succ : get_successors(n)) {
       if (result.insert(succ).second)
-        worklist.push(succ);
+        worklist.push_back(succ);
     }
   }
   return result;
@@ -78,7 +102,21 @@ std::unordered_set<Node> slice_forward(const std::vector<Node> &roots,
  */
 template <typename Node, typename GetSucc>
 std::unordered_set<Node> slice_forward(Node root, GetSucc get_successors) {
-  return slice_forward(std::vector<Node>{root}, get_successors);
+  std::unordered_set<Node> result;
+  result.reserve(16);
+  std::vector<Node> worklist;
+  worklist.reserve(16);
+  result.insert(root);
+  worklist.push_back(std::move(root));
+  while (!worklist.empty()) {
+    Node n = std::move(worklist.back());
+    worklist.pop_back();
+    for (const auto &succ : get_successors(n)) {
+      if (result.insert(succ).second)
+        worklist.push_back(succ);
+    }
+  }
+  return result;
 }
 
 /**
@@ -90,7 +128,8 @@ template <typename Node, typename Predicate>
 std::unordered_set<Node> prune_nodes(const std::unordered_set<Node> &nodes,
                                      Predicate pred) {
   std::unordered_set<Node> result;
-  for (Node n : nodes) {
+  result.reserve(nodes.size());
+  for (const Node &n : nodes) {
     if (pred(n))
       result.insert(n);
   }
@@ -105,8 +144,13 @@ template <typename Iterator, typename Node, typename Predicate>
 std::unordered_set<Node> prune_nodes(Iterator begin, Iterator end,
                                      Predicate pred) {
   std::unordered_set<Node> result;
+  if constexpr (std::is_base_of_v<
+                    std::random_access_iterator_tag,
+                    typename std::iterator_traits<Iterator>::iterator_category>) {
+    result.reserve(static_cast<std::size_t>(std::distance(begin, end)));
+  }
   for (; begin != end; ++begin) {
-    Node n = *begin;
+    const auto &n = *begin;
     if (pred(n))
       result.insert(n);
   }

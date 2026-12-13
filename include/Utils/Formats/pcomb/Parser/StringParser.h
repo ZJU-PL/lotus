@@ -7,7 +7,7 @@
 namespace pcomb {
 
 // StringParser matches a string and returns that string as its attribute
-class StringParser : public Parser<llvm::StringRef> {
+class StringParser final : public Parser<llvm::StringRef> {
 private:
   using StringView = llvm::StringRef;
   StringView pattern;
@@ -19,13 +19,11 @@ public:
   StringParser(StringView s) : pattern(s) {}
 
   ResultType parse(const InputStream &input) const override {
-    auto ret = ResultType(input);
-
-    auto inputView = llvm::StringRef(input.getRawBuffer(), pattern.size());
-    if (pattern.compare(inputView) == 0)
-      ret = ResultType(input.consume(pattern.size()), inputView);
-
-    return ret;
+    const auto view = input.getStringRef();
+    if (view.startswith(pattern))
+      return ResultType(input.consume(pattern.size()),
+                        view.take_front(pattern.size()));
+    return ResultType(input);
   }
 };
 

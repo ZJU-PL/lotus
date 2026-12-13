@@ -9,7 +9,7 @@ namespace pcomb {
 // TokenParser takes a parser p and strip the whitespace of the input string
 // before feed it into p
 template <typename ParserA>
-class TokenParser : public Parser<typename ParserA::OutputType> {
+class TokenParser final : public Parser<typename ParserA::OutputType> {
 private:
   auto static constexpr CharSize = sizeof(char) * 8;
 
@@ -37,16 +37,15 @@ public:
   }
 
   ResultType parse(const InputStream &input) const override {
-    auto resStream = input;
-
-    while (!resStream.isEOF()) {
-      auto firstChar = resStream.getRawBuffer()[0];
-      if (charBits.test(static_cast<unsigned char>(firstChar)))
-        resStream = resStream.consume(1);
-      else
-        break;
-    }
-    return pa.parse(resStream);
+    const auto view = input.getStringRef();
+    const char *data = view.data();
+    const size_t len = view.size();
+    size_t skip = 0;
+    while (skip < len && charBits[static_cast<unsigned char>(data[skip])])
+      ++skip;
+    if (skip == 0)
+      return pa.parse(input);
+    return pa.parse(input.consume(skip));
   }
 };
 

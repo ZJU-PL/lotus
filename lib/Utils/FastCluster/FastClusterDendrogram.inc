@@ -75,7 +75,7 @@ void generate_R_dendrogram(int * const merge, double * const height, int * const
   }
 
   t_index node1, node2;
-  auto_array_ptr<t_index> node_size(N-1);
+  auto_array_ptr<t_index> node_size(order ? N-1 : 0);
 
   for (t_index i=0; i<N-1; ++i) {
     // Get two data points whose clusters are merged in step i.
@@ -108,8 +108,12 @@ void generate_R_dendrogram(int * const merge, double * const height, int * const
     merge[i+N-1] = (node2<N) ? -static_cast<int>(node2)-1
                               : static_cast<int>(node2)-N+1;
     height[i] = Z2[i]->dist;
-    node_size[i] = size_(node1) + size_(node2);
+    if (order) {
+      node_size[i] = size_(node1) + size_(node2);
+    }
   }
 
-  order_nodes(N, merge, node_size, order);
+  if (order) {
+    order_nodes(N, merge, node_size, order);
+  }
 }

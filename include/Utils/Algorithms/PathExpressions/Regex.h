@@ -8,6 +8,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -54,6 +55,7 @@ public:
   virtual ~IRegex() = default;
 
   RegexKind getKind() const noexcept { return kind_; }
+  std::size_t fastHash() const noexcept { return hash_; }
 
   virtual bool isEpsilon() const { return kind_ == RegexKind::Epsilon; }
   virtual bool isEmptySet() const { return kind_ == RegexKind::EmptySet; }
@@ -64,7 +66,7 @@ public:
     appendToString(out);
     return out;
   }
-  virtual std::size_t hashCode() const = 0;
+  virtual std::size_t hashCode() const { return hash_; }
   virtual bool equals(const IRegex<L> &other) const = 0;
 
   template <typename RET, typename ARG>
@@ -99,10 +101,12 @@ public:
   }
 
 protected:
-  explicit IRegex(RegexKind kind) noexcept : kind_(kind) {}
+  IRegex(RegexKind kind, std::size_t hash) noexcept
+      : kind_(kind), hash_(hash) {}
 
 private:
   RegexKind kind_;
+  std::size_t hash_;
 };
 
 template <typename L> using RegexRef = std::shared_ptr<const IRegex<L>>;
@@ -144,9 +148,9 @@ template <typename T> inline void appendValueToString(std::string &out, const T 
 
 template <typename L> class Epsilon final : public IRegex<L> {
 public:
-  Epsilon() noexcept : IRegex<L>(RegexKind::Epsilon) {}
+  Epsilon() noexcept : IRegex<L>(RegexKind::Epsilon, 0xE11A) {}
   void appendToString(std::string &out) const override { out.append("ε"); }
-  std::size_t hashCode() const override { return 0xE11A; }
+  std::size_t hashCode() const override { return this->fastHash(); }
   bool equals(const IRegex<L> &other) const override {
     return other.getKind() == RegexKind::Epsilon;
   }
@@ -154,9 +158,9 @@ public:
 
 template <typename L> class EmptySet final : public IRegex<L> {
 public:
-  EmptySet() noexcept : IRegex<L>(RegexKind::EmptySet) {}
+  EmptySet() noexcept : IRegex<L>(RegexKind::EmptySet, 0xE570) {}
   void appendToString(std::string &out) const override { out.append("∅"); }
-  std::size_t hashCode() const override { return 0xE570; }
+  std::size_t hashCode() const override { return this->fastHash(); }
   bool equals(const IRegex<L> &other) const override {
     return other.getKind() == RegexKind::EmptySet;
   }
@@ -165,37 +169,37 @@ public:
 template <typename L> class Literal final : public IRegex<L> {
 public:
   explicit Literal(L letter)
-      : IRegex<L>(RegexKind::Literal), letter_(std::move(letter)),
-        hash_(std::hash<L>()(letter_)) {}
+      : IRegex<L>(RegexKind::Literal, std::hash<L>()(letter)),
+        letter_(std::move(letter)) {}
 
   const L &getLetter() const { return letter_; }
 
   void appendToString(std::string &out) const override {
     detail::appendValueToString(out, letter_);
   }
-  std::size_t hashCode() const override { return hash_; }
+  std::size_t hashCode() const override { return this->fastHash(); }
   bool equals(const IRegex<L> &other) const override {
     if (this == &other)
       return true;
-    if (other.getKind() != RegexKind::Literal)
+    if (other.getKind() != RegexKind::Literal ||
+        this->fastHash() != other.fastHash())
       return false;
     const auto *o = static_cast<const Literal<L> *>(&other);
-    return hash_ == o->hash_ && letter_ == o->letter_;
+    return letter_ == o->letter_;
   }
 
 private:
   L letter_;
-  std::size_t hash_;
 };
 
 template <typename L> class Union final : public IRegex<L> {
 public:
   Union(RegexRef<L> first, RegexRef<L> second)
-      : IRegex<L>(RegexKind::Union), first_(std::move(first)),
-        second_(std::move(second)),
-        hash_(detail::hashCombine(
-            detail::hashCombine(0x554E49u, first_->hashCode()),
-            second_->hashCode())) {}
+      : IRegex<L>(RegexKind::Union,
+                  detail::hashCombine(
+                      detail::hashCombine(0x554E49u, first->fastHash()),
+                      second->fastHash())),
+        first_(std::move(first)), second_(std::move(second)) {}
 
   const RegexRef<L> &getFirst() const { return first_; }
   const RegexRef<L> &getSecond() const { return second_; }
@@ -207,31 +211,31 @@ public:
     second_->appendToString(out);
     out.push_back('}');
   }
-  std::size_t hashCode() const override { return hash_; }
+  std::size_t hashCode() const override { return this->fastHash(); }
   bool equals(const IRegex<L> &other) const override {
     if (this == &other)
       return true;
-    if (other.getKind() != RegexKind::Union)
+    if (other.getKind() != RegexKind::Union ||
+        this->fastHash() != other.fastHash())
       return false;
     const auto *o = static_cast<const Union<L> *>(&other);
-    return hash_ == o->hash_ && first_->equals(*o->first_) &&
-           second_->equals(*o->second_);
+    return (first_ == o->first_ || first_->equals(*o->first_)) &&
+           (second_ == o->second_ || second_->equals(*o->second_));
   }
 
 private:
   RegexRef<L> first_;
   RegexRef<L> second_;
-  std::size_t hash_;
 };
 
 template <typename L> class Concatenation final : public IRegex<L> {
 public:
   Concatenation(RegexRef<L> first, RegexRef<L> second)
-      : IRegex<L>(RegexKind::Concatenation), first_(std::move(first)),
-        second_(std::move(second)),
-        hash_(detail::hashCombine(
-            detail::hashCombine(0x434F4Eu, first_->hashCode()),
-            second_->hashCode())) {}
+      : IRegex<L>(RegexKind::Concatenation,
+                  detail::hashCombine(
+                      detail::hashCombine(0x434F4Eu, first->fastHash()),
+                      second->fastHash())),
+        first_(std::move(first)), second_(std::move(second)) {}
 
   const RegexRef<L> &getFirst() const { return first_; }
   const RegexRef<L> &getSecond() const { return second_; }
@@ -243,28 +247,29 @@ public:
     second_->appendToString(out);
     out.push_back(')');
   }
-  std::size_t hashCode() const override { return hash_; }
+  std::size_t hashCode() const override { return this->fastHash(); }
   bool equals(const IRegex<L> &other) const override {
     if (this == &other)
       return true;
-    if (other.getKind() != RegexKind::Concatenation)
+    if (other.getKind() != RegexKind::Concatenation ||
+        this->fastHash() != other.fastHash())
       return false;
     const auto *o = static_cast<const Concatenation<L> *>(&other);
-    return hash_ == o->hash_ && first_->equals(*o->first_) &&
-           second_->equals(*o->second_);
+    return (first_ == o->first_ || first_->equals(*o->first_)) &&
+           (second_ == o->second_ || second_->equals(*o->second_));
   }
 
 private:
   RegexRef<L> first_;
   RegexRef<L> second_;
-  std::size_t hash_;
 };
 
 template <typename L> class Star final : public IRegex<L> {
 public:
   explicit Star(RegexRef<L> inner)
-      : IRegex<L>(RegexKind::Star), inner_(std::move(inner)),
-        hash_(detail::hashCombine(0x535441u, inner_->hashCode())) {}
+      : IRegex<L>(RegexKind::Star,
+                  detail::hashCombine(0x535441u, inner->fastHash())),
+        inner_(std::move(inner)) {}
 
   const RegexRef<L> &getInner() const { return inner_; }
 
@@ -273,19 +278,19 @@ public:
     inner_->appendToString(out);
     out.append("]* ");
   }
-  std::size_t hashCode() const override { return hash_; }
+  std::size_t hashCode() const override { return this->fastHash(); }
   bool equals(const IRegex<L> &other) const override {
     if (this == &other)
       return true;
-    if (other.getKind() != RegexKind::Star)
+    if (other.getKind() != RegexKind::Star ||
+        this->fastHash() != other.fastHash())
       return false;
     const auto *o = static_cast<const Star<L> *>(&other);
-    return hash_ == o->hash_ && inner_->equals(*o->inner_);
+    return inner_ == o->inner_ || inner_->equals(*o->inner_);
   }
 
 private:
   RegexRef<L> inner_;
-  std::size_t hash_;
 };
 
 template <typename L> struct Regex {
@@ -322,7 +327,7 @@ template <typename L> struct Regex {
     if (b->getKind() == RegexKind::EmptySet) {
       return a;
     }
-    if (a->equals(*b)) {
+    if (a == b || a->equals(*b)) {
       return a;
     }
     // Distribute common prefix/suffix out of unions (including across nested
@@ -333,87 +338,148 @@ template <typename L> struct Regex {
       return factored;
     }
     // If either operand is already a Union, flatten top-level disjuncts up to
-    // a small bound and factor any matching pairs sharing a common prefix or
-    // suffix.
+    // a small bound into a stack buffer (zero heap alloc / refcount traffic on
+    // non-merging misses) and factor any matching pairs.
     if (a->getKind() == RegexKind::Union || b->getKind() == RegexKind::Union) {
-      std::vector<RegexRef<L>> arms;
       constexpr std::size_t kMaxMultiArms = 32;
-      arms.reserve(kMaxMultiArms);
-      if (collectUnionArms(a, arms, kMaxMultiArms)) {
-        const std::size_t numA = arms.size();
-        if (collectUnionArms(b, arms, kMaxMultiArms)) {
-          bool changed = false;
-          // Fast path when one side is a single (non-Union) arm: only test
-          // that arm against the other side's arms first; if nothing merges,
-          // no quadratic scan is needed.
-          auto tryMergePair = [&](std::size_t idx1, std::size_t idx2) -> bool {
-            if (arms[idx1]->equals(*arms[idx2])) {
-              arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(idx2));
-              return true;
-            }
-            if (auto merged = tryFactorPair(arms[idx1], arms[idx2])) {
-              arms[idx1] = std::move(merged);
-              arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(idx2));
-              return true;
-            }
-            return false;
-          };
+      std::array<const RegexRef<L> *, kMaxMultiArms> armPtrs;
+      std::size_t numArms = 0;
+      if (collectUnionArmPtrs(a, armPtrs.data(), numArms, kMaxMultiArms)) {
+        const std::size_t numA = numArms;
+        if (collectUnionArmPtrs(b, armPtrs.data(), numArms, kMaxMultiArms)) {
+          const bool bothMulti = (numA > 1 && numArms - numA > 1);
+          std::size_t firstHitLo = 0, firstHitHi = 0;
+          RegexRef<L> firstMerged;
+          bool foundHit = false;
+          bool foundEmpty = false;
 
-          bool needFullPass = (numA > 1 && arms.size() - numA > 1);
-          if (!needFullPass) {
-            const std::size_t singleIdx = (numA == 1) ? 0 : (arms.size() - 1);
+          if (!bothMulti) {
+            const std::size_t singleIdx = (numA == 1) ? 0 : (numArms - 1);
             const std::size_t otherBegin = (numA == 1) ? 1 : 0;
-            const std::size_t otherEnd = (numA == 1) ? arms.size() : numA;
+            const std::size_t otherEnd = (numA == 1) ? numArms : numA;
+            const RegexRef<L> &singleRef = *armPtrs[singleIdx];
             for (std::size_t j = otherBegin; j < otherEnd; ++j) {
-              if (arms[j]->getKind() == RegexKind::EmptySet) {
-                arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(j));
-                changed = true;
-                needFullPass = true;
+              const RegexRef<L> &otherRef = *armPtrs[j];
+              if (otherRef->getKind() == RegexKind::EmptySet) {
+                firstHitHi = j;
+                foundEmpty = true;
+                foundHit = true;
                 break;
               }
               const std::size_t lo = std::min(singleIdx, j);
               const std::size_t hi = std::max(singleIdx, j);
-              if (tryMergePair(lo, hi)) {
+              if (singleRef == otherRef || singleRef->equals(*otherRef)) {
+                firstHitLo = lo;
+                firstHitHi = hi;
+                foundHit = true;
+                break;
+              }
+              if (auto merged = tryFactorPair(*armPtrs[lo], *armPtrs[hi])) {
+                firstHitLo = lo;
+                firstHitHi = hi;
+                firstMerged = std::move(merged);
+                foundHit = true;
+                break;
+              }
+            }
+            if (!foundHit) {
+              return union_(std::move(a), std::move(b));
+            }
+          }
+
+          // Materialize owned arms into a stack array only when merging.
+          std::array<RegexRef<L>, kMaxMultiArms> arms;
+          for (std::size_t i = 0; i < numArms; ++i) {
+            arms[i] = *armPtrs[i];
+          }
+          std::size_t curSize = numArms;
+          bool changed = false;
+          std::uint32_t dirtyMask = 0;
+
+          auto eraseAt = [&](std::size_t idx) {
+            for (std::size_t k = idx + 1; k < curSize; ++k) {
+              arms[k - 1] = std::move(arms[k]);
+            }
+            arms[curSize - 1].reset();
+            --curSize;
+            const std::uint32_t lower =
+                (idx == 0) ? 0u : (dirtyMask & ((1u << idx) - 1u));
+            const std::uint32_t upper =
+                (idx + 1 >= 32) ? 0u : ((dirtyMask >> (idx + 1)) << idx);
+            dirtyMask = lower | upper;
+          };
+
+          if (foundHit) {
+            changed = true;
+            if (foundEmpty) {
+              eraseAt(firstHitHi);
+              dirtyMask = (curSize >= 32) ? ~0u : ((1u << curSize) - 1u);
+            } else {
+              if (firstMerged) {
+                arms[firstHitLo] = std::move(firstMerged);
+                eraseAt(firstHitHi);
+                dirtyMask = (1u << firstHitLo);
+              } else {
+                eraseAt(firstHitHi);
+                dirtyMask = 0;
+              }
+            }
+          } else {
+            dirtyMask = (curSize >= 32) ? ~0u : ((1u << curSize) - 1u);
+          }
+
+          // Remove any EmptySet arms once before pairwise merging.
+          for (std::size_t i = 0; i < curSize;) {
+            if (arms[i]->getKind() == RegexKind::EmptySet) {
+              eraseAt(i);
+              changed = true;
+            } else {
+              ++i;
+            }
+          }
+
+          while (dirtyMask != 0) {
+            std::size_t i = 0;
+            while (i < curSize && ((dirtyMask & (1u << i)) == 0)) {
+              ++i;
+            }
+            if (i >= curSize) {
+              break;
+            }
+            dirtyMask &= ~(1u << i);
+
+            for (std::size_t j = 0; j < curSize; ++j) {
+              if (j == i) {
+                continue;
+              }
+              const std::size_t lo = std::min(i, j);
+              const std::size_t hi = std::max(i, j);
+              if (arms[lo] == arms[hi] || arms[lo]->equals(*arms[hi])) {
+                eraseAt(hi);
                 changed = true;
-                needFullPass = true;
+                break;
+              }
+              if (auto merged = tryFactorPair(arms[lo], arms[hi])) {
+                if (merged->getKind() == RegexKind::EmptySet) {
+                  eraseAt(hi);
+                  eraseAt(lo);
+                } else {
+                  arms[lo] = std::move(merged);
+                  eraseAt(hi);
+                  dirtyMask |= (1u << lo);
+                }
+                changed = true;
                 break;
               }
             }
           }
 
-          if (needFullPass) {
-            bool mergedAny = true;
-            while (mergedAny) {
-              mergedAny = false;
-              for (std::size_t i = 0; i < arms.size() && !mergedAny; ++i) {
-                if (arms[i]->getKind() == RegexKind::EmptySet) {
-                  arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(i));
-                  changed = true;
-                  mergedAny = true;
-                  break;
-                }
-                for (std::size_t j = i + 1; j < arms.size(); ++j) {
-                  if (arms[j]->getKind() == RegexKind::EmptySet) {
-                    arms.erase(arms.begin() + static_cast<std::ptrdiff_t>(j));
-                    changed = true;
-                    mergedAny = true;
-                    break;
-                  }
-                  if (tryMergePair(i, j)) {
-                    changed = true;
-                    mergedAny = true;
-                    break;
-                  }
-                }
-              }
-            }
-          }
-          if (arms.empty()) {
+          if (curSize == 0) {
             return emptySet();
           }
           if (changed) {
             RegexRef<L> acc = std::move(arms[0]);
-            for (std::size_t i = 1; i < arms.size(); ++i) {
+            for (std::size_t i = 1; i < curSize; ++i) {
               acc = union_(std::move(acc), std::move(arms[i]));
             }
             return acc;
@@ -463,46 +529,70 @@ private:
     return r->getKind() == RegexKind::Epsilon ? nullptr : r;
   }
 
-  static bool collectConcatFactors(const RegexRef<L> &r,
-                                   std::vector<RegexRef<L>> &out,
-                                   std::size_t maxFactors) {
-    if (out.size() > maxFactors) {
-      return false;
-    }
-    if (r->getKind() == RegexKind::Concatenation) {
-      const auto *c = static_cast<const Concatenation<L> *>(r.get());
-      return collectConcatFactors(c->getFirst(), out, maxFactors) &&
-             collectConcatFactors(c->getSecond(), out, maxFactors);
-    }
-    if (r->getKind() != RegexKind::Epsilon) {
-      out.push_back(r);
-    }
-    return out.size() <= maxFactors;
-  }
-
-  static bool collectUnionArms(const RegexRef<L> &r,
-                               std::vector<RegexRef<L>> &out,
-                               std::size_t maxArms) {
-    if (out.size() > maxArms) {
-      return false;
-    }
+  static bool collectUnionArmPtrs(const RegexRef<L> &r,
+                                  const RegexRef<L> **out, std::size_t &count,
+                                  std::size_t maxArms) {
     if (r->getKind() == RegexKind::Union) {
       const auto *u = static_cast<const Union<L> *>(r.get());
-      return collectUnionArms(u->getFirst(), out, maxArms) &&
-             collectUnionArms(u->getSecond(), out, maxArms);
+      return collectUnionArmPtrs(u->getFirst(), out, count, maxArms) &&
+             collectUnionArmPtrs(u->getSecond(), out, count, maxArms);
     }
-    out.push_back(r);
-    return out.size() <= maxArms;
+    if (count >= maxArms) {
+      return false;
+    }
+    out[count++] = &r;
+    return true;
   }
 
-  static RegexRef<L> concatFromSlice(const std::vector<RegexRef<L>> &vec,
-                                     std::size_t begin, std::size_t end) {
+  struct FactorPtrBuf {
+    static constexpr std::size_t kInlineCap = 64;
+    std::array<const RegexRef<L> *, kInlineCap> inlineBuf;
+    std::vector<const RegexRef<L> *> heapBuf;
+    std::size_t count = 0;
+
+    bool push(const RegexRef<L> *p, std::size_t maxFactors) {
+      if (count >= maxFactors)
+        return false;
+      if (heapBuf.empty()) {
+        if (count < kInlineCap) {
+          inlineBuf[count++] = p;
+          return true;
+        }
+        heapBuf.reserve(kInlineCap * 2);
+        heapBuf.assign(inlineBuf.begin(), inlineBuf.end());
+      }
+      heapBuf.push_back(p);
+      ++count;
+      return true;
+    }
+
+    const RegexRef<L> *const *data() const noexcept {
+      return heapBuf.empty() ? inlineBuf.data() : heapBuf.data();
+    }
+    std::size_t size() const noexcept { return count; }
+  };
+
+  static bool collectConcatFactorPtrs(const RegexRef<L> &r, FactorPtrBuf &out,
+                                      std::size_t maxFactors) {
+    if (r->getKind() == RegexKind::Concatenation) {
+      const auto *c = static_cast<const Concatenation<L> *>(r.get());
+      return collectConcatFactorPtrs(c->getFirst(), out, maxFactors) &&
+             collectConcatFactorPtrs(c->getSecond(), out, maxFactors);
+    }
+    if (r->getKind() != RegexKind::Epsilon) {
+      return out.push(&r, maxFactors);
+    }
+    return true;
+  }
+
+  static RegexRef<L> concatFromPtrSlice(const RegexRef<L> *const *ptrs,
+                                        std::size_t begin, std::size_t end) {
     if (begin >= end) {
       return epsilon();
     }
-    RegexRef<L> acc = vec[begin];
+    RegexRef<L> acc = *ptrs[begin];
     for (std::size_t i = begin + 1; i < end; ++i) {
-      acc = simplifiedConcatenation(std::move(acc), vec[i]);
+      acc = simplifiedConcatenation(std::move(acc), *ptrs[i]);
     }
     return acc;
   }
@@ -517,7 +607,7 @@ private:
     }
     const bool prefixMatch =
         (leftA == leftB) ||
-        (leftA->hashCode() == leftB->hashCode() && leftA->equals(*leftB));
+        (leftA->fastHash() == leftB->fastHash() && leftA->equals(*leftB));
     bool suffixMatch = false;
     if (!prefixMatch) {
       const IRegex<L> *rightA = lastNonEpsilon(a.get());
@@ -527,28 +617,30 @@ private:
       }
       suffixMatch =
           (rightA == rightB) ||
-          (rightA->hashCode() == rightB->hashCode() && rightA->equals(*rightB));
+          (rightA->fastHash() == rightB->fastHash() && rightA->equals(*rightB));
       if (!suffixMatch) {
         return nullptr;
       }
     }
 
-    std::vector<RegexRef<L>> va;
-    std::vector<RegexRef<L>> vb;
+    FactorPtrBuf va;
+    FactorPtrBuf vb;
     constexpr std::size_t kMaxFactors = 512;
-    if (!collectConcatFactors(a, va, kMaxFactors) ||
-        !collectConcatFactors(b, vb, kMaxFactors)) {
+    if (!collectConcatFactorPtrs(a, va, kMaxFactors) ||
+        !collectConcatFactorPtrs(b, vb, kMaxFactors)) {
       // Fallback to O(1) immediate-child check on giant spines.
       if (a->getKind() == RegexKind::Concatenation &&
           b->getKind() == RegexKind::Concatenation) {
         const auto *ca = static_cast<const Concatenation<L> *>(a.get());
         const auto *cb = static_cast<const Concatenation<L> *>(b.get());
-        if (ca->getFirst()->equals(*cb->getFirst())) {
+        if (ca->getFirst() == cb->getFirst() ||
+            ca->getFirst()->equals(*cb->getFirst())) {
           return simplifiedConcatenation(
               ca->getFirst(),
               simplifiedUnion(ca->getSecond(), cb->getSecond()));
         }
-        if (ca->getSecond()->equals(*cb->getSecond())) {
+        if (ca->getSecond() == cb->getSecond() ||
+            ca->getSecond()->equals(*cb->getSecond())) {
           return simplifiedConcatenation(
               simplifiedUnion(ca->getFirst(), cb->getFirst()),
               ca->getSecond());
@@ -561,15 +653,18 @@ private:
     if (minLen == 0) {
       return nullptr;
     }
+    const RegexRef<L> *const *pa = va.data();
+    const RegexRef<L> *const *pb = vb.data();
 
     if (prefixMatch) {
       std::size_t pref = 1;
-      while (pref < minLen && va[pref]->equals(*vb[pref])) {
+      while (pref < minLen &&
+             (*pa[pref] == *pb[pref] || (*pa[pref])->equals(**pb[pref]))) {
         ++pref;
       }
-      RegexRef<L> prefix = concatFromSlice(va, 0, pref);
-      RegexRef<L> remA = concatFromSlice(va, pref, va.size());
-      RegexRef<L> remB = concatFromSlice(vb, pref, vb.size());
+      RegexRef<L> prefix = concatFromPtrSlice(pa, 0, pref);
+      RegexRef<L> remA = concatFromPtrSlice(pa, pref, va.size());
+      RegexRef<L> remB = concatFromPtrSlice(pb, pref, vb.size());
       return simplifiedConcatenation(
           std::move(prefix),
           simplifiedUnion(std::move(remA), std::move(remB)));
@@ -577,12 +672,13 @@ private:
 
     std::size_t suf = 1;
     while (suf < minLen &&
-           va[va.size() - 1 - suf]->equals(*vb[vb.size() - 1 - suf])) {
+           (*pa[va.size() - 1 - suf] == *pb[vb.size() - 1 - suf] ||
+            (*pa[va.size() - 1 - suf])->equals(**pb[vb.size() - 1 - suf]))) {
       ++suf;
     }
-    RegexRef<L> remA = concatFromSlice(va, 0, va.size() - suf);
-    RegexRef<L> remB = concatFromSlice(vb, 0, vb.size() - suf);
-    RegexRef<L> suffix = concatFromSlice(va, va.size() - suf, va.size());
+    RegexRef<L> remA = concatFromPtrSlice(pa, 0, va.size() - suf);
+    RegexRef<L> remB = concatFromPtrSlice(pb, 0, vb.size() - suf);
+    RegexRef<L> suffix = concatFromPtrSlice(pa, va.size() - suf, va.size());
     return simplifiedConcatenation(
         simplifiedUnion(std::move(remA), std::move(remB)), std::move(suffix));
   }

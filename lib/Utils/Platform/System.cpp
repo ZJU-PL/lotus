@@ -90,22 +90,21 @@ bool systemHasLongDouble() { return sizeof(long double) >= 10; }
 // #endif
 // }
 
+namespace {
+std::mt19937 &threadLocalRng() {
+  thread_local std::mt19937 rng{std::random_device{}()};
+  return rng;
+}
+} // namespace
+
 int random_int(int limit) {
-
-  std::random_device rd;
-  std::mt19937 mt(rd());
   std::uniform_int_distribution<int> dist(0, limit);
-
-  return dist(mt);
+  return dist(threadLocalRng());
 }
 
 double random_real(double limit) {
-
-  std::random_device rd;
-  std::mt19937 mt(rd());
   std::uniform_real_distribution<double> dist(0, limit);
-
-  return dist(mt);
+  return dist(threadLocalRng());
 }
 
 /**
@@ -113,40 +112,23 @@ double random_real(double limit) {
  *        (in seconds).
  */
 double getElapsedTime() {
-
-// Disable the -Wold-style-cast warning on Windows because CLOCKS_PER_SEC
-// on Windows contains a C cast. This warning is only for GCC (MSVC does
-// not support it).
-#if defined(OS_WINDOWS) && defined(__GNUC__)
-#pragma GCC diagnostic ignored "-Wold-style-cast"
-#endif
-
-  /// STATIC
-  static auto start = std::chrono::steady_clock::now();
-  //    auto start = std::chrono::high_resolution_clock::now();
-
-  auto now = std::chrono::steady_clock::now();
-  //    auto now = std::chrono::high_resolution_clock::now();
-  double consume =
-      (double)std::chrono::duration_cast<std::chrono::microseconds>(now - start)
-          .count() /
-      CLOCKS_PER_SEC;
-  return consume;
-  // return static_cast<double>(std::clock()) / CLOCKS_PER_SEC;
+  static const auto start = std::chrono::steady_clock::now();
+  const auto now = std::chrono::steady_clock::now();
+  return std::chrono::duration<double>(now - start).count();
 }
 
 /**
  * @brief Returns max number of thread to use.
  */
 unsigned getMaxNumOfThread() {
-
-  //    return 1;
-  unsigned int n_threads = std::thread::hardware_concurrency();
-  unsigned int n_cores = 4;
-  if (n_cores > 0 && n_cores <= n_threads)
-    return n_cores;
-
-  return n_threads >= 2 ? n_threads - 1 : n_threads;
+  static const unsigned cached = []() -> unsigned {
+    const unsigned n_threads = std::thread::hardware_concurrency();
+    constexpr unsigned n_cores = 4;
+    if (n_cores > 0 && n_cores <= n_threads)
+      return n_cores;
+    return n_threads >= 2 ? n_threads - 1 : n_threads;
+  }();
+  return cached;
 }
 
 double profileGetTime() {

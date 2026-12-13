@@ -128,7 +128,7 @@ typedef __int64 int64_t;
 #pragma GCC visibility push(hidden)
 #endif
 
-typedef int_fast32_t t_index;
+typedef int32_t t_index;
 #ifndef INT32_MAX
 #define MAX_INDEX 0x7fffffffL
 #else
@@ -407,7 +407,16 @@ static void MST_linkage_core(const t_index N, const t_float * const D,
 */
   t_index i;
   t_index idx2;
-  doubly_linked_list active_nodes(N);
+  auto_array_ptr<const t_float *> row_base(N);
+  for (t_index r = 0; r < N; ++r) {
+    row_base[r] =
+        D + ((static_cast<std::ptrdiff_t>(2 * N - 3 - r) * r) >> 1) - 1;
+  }
+  auto_array_ptr<t_index> active(N);
+  t_index num_active = N - 1;
+  for (t_index k = 0; k < num_active; ++k) {
+    active[k] = k + 1;
+  }
   auto_array_ptr<t_float> d(N);
 
   t_index prev_node;
@@ -418,62 +427,64 @@ static void MST_linkage_core(const t_index N, const t_float * const D,
   min = std::numeric_limits<t_float>::infinity();
   for (i=1; i<N; ++i) {
     d[i] = D[i-1];
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wfloat-equal"
-#endif
     if (d[i] < min) {
       min = d[i];
       idx2 = i;
     }
-    else if (fc_isnan(d[i]))
-      assert(false && "fastcluster: nan error");
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic pop
-#endif
   }
   Z2.append(0, idx2, min);
 
+  t_index * const active_ptr = active;
+  t_float * const d_ptr = d;
+  const t_float * const * const rb = row_base;
+  constexpr t_index kPrefetchDist = 8;
+
   for (t_index j=1; j<N-1; ++j) {
     prev_node = idx2;
-    active_nodes.remove(prev_node);
+    const t_index split = static_cast<t_index>(
+        std::lower_bound(active_ptr, active_ptr + num_active, prev_node) -
+        active_ptr);
+    if (split + 1 < num_active) {
+      std::memmove(active_ptr + split, active_ptr + split + 1,
+                   static_cast<std::size_t>(num_active - 1 - split) *
+                       sizeof(t_index));
+    }
+    --num_active;
 
-    idx2 = active_nodes.succ[0];
-    min = d[idx2];
-    for (i=idx2; i<prev_node; i=active_nodes.succ[i]) {
-      t_float tmp = D_(i, prev_node);
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wfloat-equal"
+    idx2 = active_ptr[0];
+    min = d_ptr[idx2];
+    // Column scan: active_ptr[k] < prev_node
+    for (t_index k = 0; k < split; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+      if (k + kPrefetchDist < split) {
+        __builtin_prefetch(rb[active_ptr[k + kPrefetchDist]] + prev_node, 0, 0);
+      }
 #endif
-      if (tmp < d[i])
-        d[i] = tmp;
-      else if (fc_isnan(tmp))
-        assert(false && "fastcluster: nan error");
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic pop
-#endif
-      if (d[i] < min) {
-        min = d[i];
-        idx2 = i;
+      const t_index node = active_ptr[k];
+      const t_float tmp = rb[node][prev_node];
+      t_float cur = d_ptr[node];
+      if (tmp < cur) {
+        cur = tmp;
+        d_ptr[node] = cur;
+      }
+      if (cur < min) {
+        min = cur;
+        idx2 = node;
       }
     }
-    for (; i<N; i=active_nodes.succ[i]) {
-      t_float tmp = D_(prev_node, i);
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wfloat-equal"
-#endif
-      if (d[i] > tmp)
-        d[i] = tmp;
-      else if (fc_isnan(tmp))
-        assert(false && "fastcluster: nan error");
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic pop
-#endif
-      if (d[i] < min) {
-        min = d[i];
-        idx2 = i;
+    // Row scan: active_ptr[k] > prev_node
+    const t_float * const row_prev = rb[prev_node];
+    for (t_index k = split; k < num_active; ++k) {
+      const t_index node = active_ptr[k];
+      const t_float tmp = row_prev[node];
+      t_float cur = d_ptr[node];
+      if (cur > tmp) {
+        cur = tmp;
+        d_ptr[node] = cur;
+      }
+      if (cur < min) {
+        min = cur;
+        idx2 = node;
       }
     }
     Z2.append(prev_node, idx2, min);
@@ -573,31 +584,28 @@ static void NN_chain_core(const t_index N, t_float * const D, t_members * const 
     Fionn Murtagh, Multidimensional Clustering Algorithms,
     Vienna, Würzburg: Physica-Verlag, 1985.
 */
-  t_index i;
-
   auto_array_ptr<t_index> NN_chain(N);
   t_index NN_chain_tip = 0;
 
   t_index idx1, idx2;
+  t_float size1 = 0, size2 = 0;
 
-  t_float size1, size2;
-  doubly_linked_list active_nodes(N);
+  auto_array_ptr<t_float *> row_base(N);
+  for (t_index r = 0; r < N; ++r) {
+    row_base[r] =
+        D + ((static_cast<std::ptrdiff_t>(2 * N - 3 - r) * r) >> 1) - 1;
+  }
+  auto_array_ptr<t_index> active(N);
+  t_index num_active = N;
+  for (t_index k = 0; k < N; ++k) {
+    active[k] = k;
+  }
+
+  t_index * const active_ptr = active;
+  t_float * const * const rb = row_base;
+  constexpr t_index kPrefetchDist = 8;
 
   t_float min;
-
-  for (t_float const * DD=D; DD!=D+(static_cast<std::ptrdiff_t>(N)*(N-1)>>1);
-       ++DD) {
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wfloat-equal"
-#endif
-    if (fc_isnan(*DD)) {
-      assert(false && "fastcluster: nan error");
-    }
-#if HAVE_DIAGNOSTIC
-#pragma GCC diagnostic pop
-#endif
-  }
 
   #ifdef FE_INVALID
   if (feclearexcept(FE_INVALID)) assert(false && "fastcluster: fenv error");
@@ -605,15 +613,18 @@ static void NN_chain_core(const t_index N, t_float * const D, t_members * const 
 
   for (t_index j=0; j<N-1; ++j) {
     if (NN_chain_tip <= 3) {
-      NN_chain[0] = idx1 = active_nodes.start;
+      NN_chain[0] = idx1 = active_ptr[0];
       NN_chain_tip = 1;
 
-      idx2 = active_nodes.succ[idx1];
-      min = D_(idx1,idx2);
-      for (i=active_nodes.succ[idx2]; i<N; i=active_nodes.succ[i]) {
-        if (D_(idx1,i) < min) {
-          min = D_(idx1,i);
-          idx2 = i;
+      idx2 = active_ptr[1];
+      const t_float * const row1 = rb[idx1];
+      min = row1[idx2];
+      for (t_index k = 2; k < num_active; ++k) {
+        const t_index node = active_ptr[k];
+        const t_float dval = row1[node];
+        if (dval < min) {
+          min = dval;
+          idx2 = node;
         }
       }
     }  // a: idx1   b: idx2
@@ -621,22 +632,35 @@ static void NN_chain_core(const t_index N, t_float * const D, t_members * const 
       NN_chain_tip -= 3;
       idx1 = NN_chain[NN_chain_tip-1];
       idx2 = NN_chain[NN_chain_tip];
-      min = idx1<idx2 ? D_(idx1,idx2) : D_(idx2,idx1);
+      min = idx1<idx2 ? rb[idx1][idx2] : rb[idx2][idx1];
     }  // a: idx1   b: idx2
 
     do {
       NN_chain[NN_chain_tip] = idx2;
+      const t_index pos2 = static_cast<t_index>(
+          std::lower_bound(active_ptr, active_ptr + num_active, idx2) -
+          active_ptr);
 
-      for (i=active_nodes.start; i<idx2; i=active_nodes.succ[i]) {
-        if (D_(i,idx2) < min) {
-          min = D_(i,idx2);
-          idx1 = i;
+      for (t_index k = 0; k < pos2; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k + kPrefetchDist < pos2) {
+          __builtin_prefetch(rb[active_ptr[k + kPrefetchDist]] + idx2, 0, 0);
+        }
+#endif
+        const t_index node = active_ptr[k];
+        const t_float dval = rb[node][idx2];
+        if (dval < min) {
+          min = dval;
+          idx1 = node;
         }
       }
-      for (i=active_nodes.succ[idx2]; i<N; i=active_nodes.succ[i]) {
-        if (D_(idx2,i) < min) {
-          min = D_(idx2,i);
-          idx1 = i;
+      const t_float * const row2 = rb[idx2];
+      for (t_index k = pos2 + 1; k < num_active; ++k) {
+        const t_index node = active_ptr[k];
+        const t_float dval = row2[node];
+        if (dval < min) {
+          min = dval;
+          idx1 = node;
         }
       }
 
@@ -660,101 +684,141 @@ static void NN_chain_core(const t_index N, t_float * const D, t_members * const 
       members[idx2] += members[idx1];
     }
 
-    // Remove the smaller index from the valid indices (active_nodes).
-    active_nodes.remove(idx1);
+    // Remove the smaller index from active_ptr while keeping ascending order.
+    const t_index pos1 = static_cast<t_index>(
+        std::lower_bound(active_ptr, active_ptr + num_active, idx1) -
+        active_ptr);
+    if (pos1 + 1 < num_active) {
+      std::memmove(active_ptr + pos1, active_ptr + pos1 + 1,
+                   static_cast<std::size_t>(num_active - 1 - pos1) *
+                       sizeof(t_index));
+    }
+    --num_active;
+    const t_index pos2 = static_cast<t_index>(
+        std::lower_bound(active_ptr + pos1, active_ptr + num_active, idx2) -
+        active_ptr);
+
+    t_float * const row1 = rb[idx1];
+    t_float * const row2 = rb[idx2];
 
     switch (method) {
     case METHOD_METR_SINGLE:
-      /*
-      Single linkage.
-
-      Characteristic: new distances are never longer than the old distances.
-      */
-      // Update the distance matrix in the range [start, idx1).
-      for (i=active_nodes.start; i<idx1; i=active_nodes.succ[i])
-        f_single(&D_(i, idx2), D_(i, idx1) );
-      // Update the distance matrix in the range (idx1, idx2).
-      for (; i<idx2; i=active_nodes.succ[i])
-        f_single(&D_(i, idx2), D_(idx1, i) );
-      // Update the distance matrix in the range (idx2, N).
-      for (i=active_nodes.succ[idx2]; i<N; i=active_nodes.succ[i])
-        f_single(&D_(idx2, i), D_(idx1, i) );
+      for (t_index k = 0; k < pos1; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k + kPrefetchDist < pos1) {
+          t_float * const pf_row = rb[active_ptr[k + kPrefetchDist]];
+          __builtin_prefetch(pf_row + idx1, 0, 0);
+          __builtin_prefetch(pf_row + idx2, 1, 0);
+        }
+#endif
+        t_float * const ri = rb[active_ptr[k]];
+        f_single(ri + idx2, ri[idx1]);
+      }
+      for (t_index k = pos1; k < pos2; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k + kPrefetchDist < pos2) {
+          __builtin_prefetch(rb[active_ptr[k + kPrefetchDist]] + idx2, 1, 0);
+        }
+#endif
+        const t_index node = active_ptr[k];
+        f_single(rb[node] + idx2, row1[node]);
+      }
+      for (t_index k = pos2 + 1; k < num_active; ++k) {
+        const t_index node = active_ptr[k];
+        f_single(row2 + node, row1[node]);
+      }
       break;
 
     case METHOD_METR_COMPLETE:
-      /*
-      Complete linkage.
-
-      Characteristic: new distances are never shorter than the old distances.
-      */
-      // Update the distance matrix in the range [start, idx1).
-      for (i=active_nodes.start; i<idx1; i=active_nodes.succ[i])
-        f_complete(&D_(i, idx2), D_(i, idx1) );
-      // Update the distance matrix in the range (idx1, idx2).
-      for (; i<idx2; i=active_nodes.succ[i])
-        f_complete(&D_(i, idx2), D_(idx1, i) );
-      // Update the distance matrix in the range (idx2, N).
-      for (i=active_nodes.succ[idx2]; i<N; i=active_nodes.succ[i])
-        f_complete(&D_(idx2, i), D_(idx1, i) );
+      for (t_index k = 0; k < pos1; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k + kPrefetchDist < pos1) {
+          t_float * const pf_row = rb[active_ptr[k + kPrefetchDist]];
+          __builtin_prefetch(pf_row + idx1, 0, 0);
+          __builtin_prefetch(pf_row + idx2, 1, 0);
+        }
+#endif
+        t_float * const ri = rb[active_ptr[k]];
+        f_complete(ri + idx2, ri[idx1]);
+      }
+      for (t_index k = pos1; k < pos2; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k + kPrefetchDist < pos2) {
+          __builtin_prefetch(rb[active_ptr[k + kPrefetchDist]] + idx2, 1, 0);
+        }
+#endif
+        const t_index node = active_ptr[k];
+        f_complete(rb[node] + idx2, row1[node]);
+      }
+      for (t_index k = pos2 + 1; k < num_active; ++k) {
+        const t_index node = active_ptr[k];
+        f_complete(row2 + node, row1[node]);
+      }
       break;
 
     case METHOD_METR_AVERAGE: {
-      /*
-      Average linkage.
-
-      Shorter and longer distances can occur.
-      */
-      // Update the distance matrix in the range [start, idx1).
-      t_float s = size1/(size1+size2);
-      t_float t = size2/(size1+size2);
-      for (i=active_nodes.start; i<idx1; i=active_nodes.succ[i])
-        f_average(&D_(i, idx2), D_(i, idx1), s, t );
-      // Update the distance matrix in the range (idx1, idx2).
-      for (; i<idx2; i=active_nodes.succ[i])
-        f_average(&D_(i, idx2), D_(idx1, i), s, t );
-      // Update the distance matrix in the range (idx2, N).
-      for (i=active_nodes.succ[idx2]; i<N; i=active_nodes.succ[i])
-        f_average(&D_(idx2, i), D_(idx1, i), s, t );
+      const t_float inv_sum = 1.0 / (size1 + size2);
+      const t_float s = size1 * inv_sum;
+      const t_float t = size2 * inv_sum;
+      for (t_index k = 0; k < pos1; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k + kPrefetchDist < pos1) {
+          t_float * const pf_row = rb[active_ptr[k + kPrefetchDist]];
+          __builtin_prefetch(pf_row + idx1, 0, 0);
+          __builtin_prefetch(pf_row + idx2, 1, 0);
+        }
+#endif
+        t_float * const ri = rb[active_ptr[k]];
+        f_average(ri + idx2, ri[idx1], s, t);
+      }
+      for (t_index k = pos1; k < pos2; ++k) {
+#if defined(__GNUC__) || defined(__clang__)
+        if (k + kPrefetchDist < pos2) {
+          __builtin_prefetch(rb[active_ptr[k + kPrefetchDist]] + idx2, 1, 0);
+        }
+#endif
+        const t_index node = active_ptr[k];
+        f_average(rb[node] + idx2, row1[node], s, t);
+      }
+      for (t_index k = pos2 + 1; k < num_active; ++k) {
+        const t_index node = active_ptr[k];
+        f_average(row2 + node, row1[node], s, t);
+      }
       break;
     }
 
     case METHOD_METR_WEIGHTED:
-      /*
-      Weighted linkage.
-
-      Shorter and longer distances can occur.
-      */
-      // Update the distance matrix in the range [start, idx1).
-      for (i=active_nodes.start; i<idx1; i=active_nodes.succ[i])
-        f_weighted(&D_(i, idx2), D_(i, idx1) );
-      // Update the distance matrix in the range (idx1, idx2).
-      for (; i<idx2; i=active_nodes.succ[i])
-        f_weighted(&D_(i, idx2), D_(idx1, i) );
-      // Update the distance matrix in the range (idx2, N).
-      for (i=active_nodes.succ[idx2]; i<N; i=active_nodes.succ[i])
-        f_weighted(&D_(idx2, i), D_(idx1, i) );
+      for (t_index k = 0; k < pos1; ++k) {
+        t_float * const ri = rb[active_ptr[k]];
+        f_weighted(ri + idx2, ri[idx1]);
+      }
+      for (t_index k = pos1; k < pos2; ++k) {
+        const t_index node = active_ptr[k];
+        f_weighted(rb[node] + idx2, row1[node]);
+      }
+      for (t_index k = pos2 + 1; k < num_active; ++k) {
+        const t_index node = active_ptr[k];
+        f_weighted(row2 + node, row1[node]);
+      }
       break;
 
     case METHOD_METR_WARD:
-      /*
-      Ward linkage.
-
-      Shorter and longer distances can occur, not smaller than min(d1,d2)
-      but maybe bigger than max(d1,d2).
-      */
-      // Update the distance matrix in the range [start, idx1).
-      //t_float v = static_cast<t_float>(members[i]);
-      for (i=active_nodes.start; i<idx1; i=active_nodes.succ[i])
-        f_ward(&D_(i, idx2), D_(i, idx1), min,
-               size1, size2, static_cast<t_float>(members[i]) );
-      // Update the distance matrix in the range (idx1, idx2).
-      for (; i<idx2; i=active_nodes.succ[i])
-        f_ward(&D_(i, idx2), D_(idx1, i), min,
-               size1, size2, static_cast<t_float>(members[i]) );
-      // Update the distance matrix in the range (idx2, N).
-      for (i=active_nodes.succ[idx2]; i<N; i=active_nodes.succ[i])
-        f_ward(&D_(idx2, i), D_(idx1, i), min,
-               size1, size2, static_cast<t_float>(members[i]) );
+      for (t_index k = 0; k < pos1; ++k) {
+        const t_index node = active_ptr[k];
+        t_float * const ri = rb[node];
+        f_ward(ri + idx2, ri[idx1], min,
+               size1, size2, static_cast<t_float>(members[node]));
+      }
+      for (t_index k = pos1; k < pos2; ++k) {
+        const t_index node = active_ptr[k];
+        f_ward(rb[node] + idx2, row1[node], min,
+               size1, size2, static_cast<t_float>(members[node]));
+      }
+      for (t_index k = pos2 + 1; k < num_active; ++k) {
+        const t_index node = active_ptr[k];
+        f_ward(row2 + node, row1[node], min,
+               size1, size2, static_cast<t_float>(members[node]));
+      }
       break;
 
     default:

@@ -187,9 +187,27 @@ public:
       return insert(std::move(elem)).first;
   }
   template <typename Iterator> void insert(Iterator first, Iterator last) {
-    vec.reserve(vec.size() + std::distance(first, last));
+    const auto oldSize = vec.size();
+    if constexpr (std::is_base_of_v<
+                      std::random_access_iterator_tag,
+                      typename std::iterator_traits<Iterator>::iterator_category>) {
+      vec.reserve(oldSize + static_cast<size_type>(std::distance(first, last)));
+    }
     std::copy(first, last, std::back_inserter(vec));
-    sortAndUnique();
+    if (vec.size() == oldSize)
+      return;
+    if (oldSize == 0) {
+      sortAndUnique();
+      return;
+    }
+    auto mid = vec.begin() + oldSize;
+    std::sort(mid, vec.end(), comp);
+    std::inplace_merge(vec.begin(), mid, vec.end(), comp);
+    vec.erase(std::unique(vec.begin(), vec.end(),
+                          [this](const T &a, const T &b) {
+                            return !comp(a, b) && !comp(b, a);
+                          }),
+              vec.end());
   }
 
   value_compare value_comp() const { return comp; }
@@ -217,14 +235,17 @@ public:
 
   // Additional utilities
   bool merge(const SortedVector &rhs) {
-    std::vector<T, Allocator> newVec;
+    if (rhs.empty())
+      return false;
     auto prevSize = size();
+    if (empty()) {
+      vec = rhs.vec;
+      return true;
+    }
+    std::vector<T, Allocator> newVec;
     newVec.reserve(prevSize + rhs.size());
-
-    std::merge(vec.begin(), vec.end(), rhs.vec.begin(), rhs.vec.end(),
-               std::back_inserter(newVec));
-    newVec.erase(std::unique(newVec.begin(), newVec.end()), newVec.end());
-
+    std::set_union(vec.begin(), vec.end(), rhs.vec.begin(), rhs.vec.end(),
+                   std::back_inserter(newVec), comp);
     vec.swap(newVec);
     return prevSize != size();
   }

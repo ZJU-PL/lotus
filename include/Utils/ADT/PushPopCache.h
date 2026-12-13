@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 template <typename T> class PushPopVector {
@@ -30,12 +31,13 @@ protected:
 public:
   virtual ~PushPopVector() {}
 
-  virtual void add(T N) { CacheVector.push_back(N); }
+  virtual void add(T N) { CacheVector.push_back(std::move(N)); }
 
-  void push_back(T N) { add(N); }
+  void push_back(T N) { add(std::move(N)); }
 
-  template <typename VecTy> void addAll(VecTy &Vec) {
-    for (unsigned I = 0; I < Vec.size(); I++) {
+  template <typename VecTy> void addAll(const VecTy &Vec) {
+    CacheVector.reserve(CacheVector.size() + Vec.size());
+    for (size_t I = 0, E = Vec.size(); I < E; ++I) {
       push_back(Vec[I]);
     }
   }
@@ -48,13 +50,13 @@ public:
   virtual void push() { CacheStack.push_back(CacheVector.size()); }
 
   virtual void pop(unsigned N = 1) {
-    size_t OrigSz = size();
-    size_t TargetSz = OrigSz;
-    while (N-- > 0) {
-      assert(!CacheStack.empty());
-      TargetSz = CacheStack.back();
-      CacheStack.pop_back();
-    }
+    if (N == 0)
+      return;
+    assert(CacheStack.size() >= N);
+    const size_t OrigSz = size();
+    const size_t TargetIdx = CacheStack.size() - N;
+    const size_t TargetSz = CacheStack[TargetIdx];
+    CacheStack.resize(TargetIdx);
 
     if (TargetSz != OrigSz) {
       assert(TargetSz < OrigSz);
@@ -74,7 +76,7 @@ public:
 
   size_t size() const { return CacheVector.size(); }
 
-  bool empty() const { return !size(); }
+  bool empty() const { return CacheVector.empty(); }
 
   const std::vector<T> &getCacheVector() const { return CacheVector; }
 
@@ -108,36 +110,40 @@ protected:
 public:
   virtual ~PushPopCache() {}
 
-  bool contains(T N) const { return CacheSet.count(N); }
+  bool contains(const T &N) const { return CacheSet.find(N) != CacheSet.end(); }
 
   virtual void add(T N) {
-    if (!contains(N)) {
-      CacheSet.insert(N);
-      PushPopVector<T>::add(N);
+    if (CacheSet.insert(N).second) {
+      PushPopVector<T>::add(std::move(N));
     }
 
-    // since we always test inCache(N) before calling this method
-    // it guarantees CacheVector.size() == CacheSet.size(),
-    // which means that element in the vector is unique.
+    // CacheSet.insert guarantees CacheVector.size() == CacheSet.size(),
+    // which means that every element in the vector is unique.
     assert(PushPopVector<T>::CacheVector.size() == CacheSet.size());
   }
 
   virtual void pop(unsigned N = 1) {
-    unsigned M = 0;
-    while (M < N) {
-      size_t P = PushPopVector<T>::CacheStack.back();
-      PushPopVector<T>::CacheStack.pop_back();
-      while (PushPopVector<T>::CacheVector.size() > P) {
-        auto Nd = PushPopVector<T>::CacheVector.back();
-        PushPopVector<T>::CacheVector.pop_back();
-        CacheSet.erase(Nd);
-      }
+    if (N == 0)
+      return;
+    auto &Stack = PushPopVector<T>::CacheStack;
+    auto &Vec = PushPopVector<T>::CacheVector;
+    assert(Stack.size() >= N);
+    const size_t TargetIdx = Stack.size() - N;
+    const size_t P = Stack[TargetIdx];
+    Stack.resize(TargetIdx);
 
-      M++;
+    if (P == 0) {
+      Vec.clear();
+      CacheSet.clear();
+    } else {
+      while (Vec.size() > P) {
+        CacheSet.erase(Vec.back());
+        Vec.pop_back();
+      }
     }
 
-    if (PushPopVector<T>::LastSz > CacheSet.size()) {
-      PushPopVector<T>::LastSz = CacheSet.size();
+    if (PushPopVector<T>::LastSz > Vec.size()) {
+      PushPopVector<T>::LastSz = Vec.size();
     }
   }
 
@@ -146,5 +152,5 @@ public:
     CacheSet.clear();
   }
 
-  const std::unordered_set<T> &getCacheSet() { return CacheSet; }
+  const std::unordered_set<T> &getCacheSet() const { return CacheSet; }
 };

@@ -15,6 +15,7 @@
 #include <ostream>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 /// @brief S-Expression representation
@@ -78,14 +79,14 @@ public:
 
   /// @brief Get the kind of this S-expression
   /// @return The Kind (TOKEN, INT, or LIST)
-  Kind kind() const { return m_kind; }
+  Kind kind() const { return static_cast<Kind>(m_value.index()); }
 
   /// @brief Get the token value
   /// @return Const reference to the token
   /// @pre kind() == TOKEN
   const Token &token() const {
     assert(kind() == TOKEN);
-    return m_token;
+    return std::get<TOKEN>(m_value);
   }
 
   /// @brief Get the integer value
@@ -93,7 +94,7 @@ public:
   /// @pre kind() == INT
   const Int &num() const {
     assert(kind() == INT);
-    return m_int;
+    return std::get<INT>(m_value);
   }
 
   /// @brief Get the list value (non-const)
@@ -101,7 +102,7 @@ public:
   /// @pre kind() == LIST
   List &list() {
     assert(kind() == LIST);
-    return m_list;
+    return std::get<LIST>(m_value);
   }
 
   /// @brief Get the list value (const)
@@ -109,18 +110,15 @@ public:
   /// @pre kind() == LIST
   const List &list() const {
     assert(kind() == LIST);
-    return m_list;
+    return std::get<LIST>(m_value);
   }
 
 private:
-  explicit SExpr(Token token) : m_kind(TOKEN), m_token(std::move(token)) {}
-  explicit SExpr(Int num) : m_kind(INT), m_int(std::move(num)) {}
-  explicit SExpr(List list) : m_kind(LIST), m_list(std::move(list)) {}
+  explicit SExpr(Token token) : m_value(std::move(token)) {}
+  explicit SExpr(Int num) : m_value(num) {}
+  explicit SExpr(List list) : m_value(std::move(list)) {}
 
-  Kind m_kind = LIST;
-  Token m_token;
-  Int m_int;
-  List m_list;
+  std::variant<Token, Int, List> m_value;
 };
 
 /// @brief Parse an S-expression from a stream

@@ -32,11 +32,10 @@ std::unique_ptr<Module> readModuleFromFile(const char *fileName) {
   SMDiagnostic error;
   auto module = parseIRFile(fileName, error, context);
 
-  auto errMsg = std::string();
-  llvm::raw_string_ostream os(errMsg);
-  error.print("", os);
-
   if (!module) {
+    std::string errMsg;
+    llvm::raw_string_ostream os(errMsg);
+    error.print("", os);
     // A failure here means that the test itself is buggy.
     report_fatal_error(os.str().c_str());
   }
@@ -50,11 +49,10 @@ std::unique_ptr<Module> parseAssembly(const char *assembly) {
   SMDiagnostic error;
   auto module = parseAssemblyString(assembly, error, context);
 
-  auto errMsg = std::string();
-  llvm::raw_string_ostream os(errMsg);
-  error.print("", os);
-
   if (!module) {
+    std::string errMsg;
+    llvm::raw_string_ostream os(errMsg);
+    error.print("", os);
     // A failure here means that the test itself is buggy.
     report_fatal_error(os.str().c_str());
   }

@@ -52,11 +52,11 @@ private:
   Node root;
 
   template <class Iterator, class Vector>
-  void findSubsets(Node *n, const std::set<K> &accum, Iterator begin,
-                   Iterator end, Vector &resultsOut);
+  void findSubsets(Node *n, std::set<K> &accum, Iterator begin, Iterator end,
+                   Vector &resultsOut);
   template <class Iterator, class Vector>
-  void findSupersets(Node *n, const std::set<K> &accum, Iterator begin,
-                     Iterator end, Vector &resultsOut);
+  void findSupersets(Node *n, std::set<K> &accum, Iterator begin, Iterator end,
+                     Vector &resultsOut);
   template <class Predicate>
   V *findSuperset(Node *n, typename std::set<K>::iterator begin,
                   typename std::set<K>::iterator end, const Predicate &p);
@@ -143,9 +143,9 @@ public:
     std::set<K> s;
     for (typename stack_ty::iterator it = stack.begin(), ie = stack.end();
          it != ie; ++it)
-      s.insert((*it)->first);
+      s.emplace_hint(s.end(), (*it)->first);
     Node *n = stack.empty() ? root : &stack.back()->second;
-    return std::make_pair(s, n->value);
+    return std::make_pair(std::move(s), n->value);
   }
 
   bool operator==(const iterator &b) {
@@ -166,7 +166,7 @@ template <class K, class V>
 void MapOfSets<K, V>::insert(const std::set<K> &set, const V &value) {
   Node *n = &root;
   for (auto const &element : set) {
-    n = &n->children.insert(std::make_pair(element, Node())).first->second;
+    n = &n->children.try_emplace(element).first->second;
   }
   n->isEndOfSet = true;
   n->value = value;
@@ -202,21 +202,20 @@ typename MapOfSets<K, V>::iterator MapOfSets<K, V>::end() {
 
 template <class K, class V>
 template <class Iterator, class Vector>
-void MapOfSets<K, V>::findSubsets(Node *n, const std::set<K> &accum,
-                                  Iterator begin, Iterator end,
-                                  Vector &resultsOut) {
+void MapOfSets<K, V>::findSubsets(Node *n, std::set<K> &accum, Iterator begin,
+                                  Iterator end, Vector &resultsOut) {
   if (n->isEndOfSet) {
-    resultsOut.push_back(std::make_pair(accum, n->value));
+    resultsOut.emplace_back(accum, n->value);
   }
 
   for (Iterator it = begin; it != end;) {
-    K elt = *it;
+    const K &elt = *it;
     typename Node::children_ty::iterator kit = n->children.find(elt);
-    it++;
+    ++it;
     if (kit != n->children.end()) {
-      std::set<K> nacc = accum;
-      nacc.insert(elt);
-      findSubsets(&kit->second, nacc, it, end, resultsOut);
+      auto inserted = accum.emplace_hint(accum.end(), elt);
+      findSubsets(&kit->second, accum, it, end, resultsOut);
+      accum.erase(inserted);
     }
   }
 }
@@ -224,37 +223,39 @@ void MapOfSets<K, V>::findSubsets(Node *n, const std::set<K> &accum,
 template <class K, class V>
 void MapOfSets<K, V>::subsets(
     const std::set<K> &set, std::vector<std::pair<std::set<K>, V>> &resultOut) {
-  findSubsets(&root, std::set<K>(), set.begin(), set.end(), resultOut);
+  std::set<K> accum;
+  findSubsets(&root, accum, set.begin(), set.end(), resultOut);
 }
 
 template <class K, class V>
 template <class Iterator, class Vector>
-void MapOfSets<K, V>::findSupersets(Node *n, const std::set<K> &accum,
-                                    Iterator begin, Iterator end,
-                                    Vector &resultsOut) {
+void MapOfSets<K, V>::findSupersets(Node *n, std::set<K> &accum, Iterator begin,
+                                    Iterator end, Vector &resultsOut) {
   if (begin == end) {
     if (n->isEndOfSet)
-      resultsOut.push_back(std::make_pair(accum, n->value));
+      resultsOut.emplace_back(accum, n->value);
     for (typename Node::children_ty::iterator it = n->children.begin(),
                                               ie = n->children.end();
          it != ie; ++it) {
-      std::set<K> nacc = accum;
-      nacc.insert(it->first);
-      findSupersets(&it->second, nacc, begin, end, resultsOut);
+      auto inserted = accum.emplace_hint(accum.end(), it->first);
+      findSupersets(&it->second, accum, begin, end, resultsOut);
+      accum.erase(inserted);
     }
   } else {
-    K elt = *begin;
+    const K &elt = *begin;
     Iterator next = begin;
     ++next;
     for (typename Node::children_ty::iterator it = n->children.begin(),
                                               ie = n->children.end();
          it != ie; ++it) {
-      std::set<K> nacc = accum;
-      nacc.insert(it->first);
       if (elt == it->first) {
-        findSupersets(&it->second, nacc, next, end, resultsOut);
+        auto inserted = accum.emplace_hint(accum.end(), it->first);
+        findSupersets(&it->second, accum, next, end, resultsOut);
+        accum.erase(inserted);
       } else if (it->first < elt) {
-        findSupersets(&it->second, nacc, begin, end, resultsOut);
+        auto inserted = accum.emplace_hint(accum.end(), it->first);
+        findSupersets(&it->second, accum, begin, end, resultsOut);
+        accum.erase(inserted);
       } else {
         break;
       }
@@ -265,7 +266,8 @@ void MapOfSets<K, V>::findSupersets(Node *n, const std::set<K> &accum,
 template <class K, class V>
 void MapOfSets<K, V>::supersets(
     const std::set<K> &set, std::vector<std::pair<std::set<K>, V>> &resultOut) {
-  findSupersets(&root, std::set<K>(), set.begin(), set.end(), resultOut);
+  std::set<K> accum;
+  findSupersets(&root, accum, set.begin(), set.end(), resultOut);
 }
 
 template <class K, class V>
@@ -322,9 +324,8 @@ V *MapOfSets<K, V>::findSuperset(Node *n, typename std::set<K>::iterator begin,
     }
   } else {
     typename Node::children_ty::iterator kmid = n->children.lower_bound(*begin);
-    for (typename Node::children_ty::iterator it = n->children.begin(),
-                                              ie = n->children.end();
-         it != ie; ++it) {
+    for (typename Node::children_ty::iterator it = n->children.begin();
+         it != kmid; ++it) {
       V *res = findSuperset(&it->second, begin, end, p);
       if (res)
         return res;

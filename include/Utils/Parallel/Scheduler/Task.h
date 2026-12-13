@@ -62,7 +62,7 @@ private:
 public:
   FunctionTask(const Function *F, std::function<void(const Function *)> CB,
                void *Ctx = nullptr)
-      : Task(TK_Function), Func(F), Callback(CB), Context(Ctx) {}
+      : Task(TK_Function), Func(F), Callback(std::move(CB)), Context(Ctx) {}
 
   virtual void run() override { Callback(Func); }
 
@@ -91,7 +91,7 @@ public:
   SCCFunctionTask(int SCCIdx, std::vector<const Function *> Functions,
                   std::function<void(const Function *)> CB, void *Ctx = nullptr)
       : Task(TK_SCC), SCCIndex(SCCIdx), Funcs(std::move(Functions)),
-        Callback(CB), Context(Ctx) {}
+        Callback(std::move(CB)), Context(Ctx) {}
 
   virtual void run() override {
     for (const Function *F : Funcs)
@@ -116,17 +116,23 @@ public:
  */
 class GCTask : public Task {
 private:
-  std::set<const Function *> FuncSet;
+  std::vector<const Function *> FuncVec;
   std::function<void(const Function *)> ReleaseCallback;
   void *Context;
 
 public:
   GCTask(const std::set<const Function *> &Funcs,
          std::function<void(const Function *)> CB, void *Ctx = nullptr)
-      : Task(TK_GC), FuncSet(Funcs), ReleaseCallback(CB), Context(Ctx) {}
+      : Task(TK_GC), FuncVec(Funcs.begin(), Funcs.end()),
+        ReleaseCallback(std::move(CB)), Context(Ctx) {}
+
+  GCTask(std::vector<const Function *> Funcs,
+         std::function<void(const Function *)> CB, void *Ctx = nullptr)
+      : Task(TK_GC), FuncVec(std::move(Funcs)), ReleaseCallback(std::move(CB)),
+        Context(Ctx) {}
 
   virtual void run() override {
-    for (auto *F : FuncSet) {
+    for (const Function *F : FuncVec) {
       ReleaseCallback(F);
     }
   }
@@ -148,8 +154,8 @@ private:
   std::string Name;
 
 public:
-  CustomTask(std::function<void()> CB, const std::string &Name = "CustomTask")
-      : Task(TK_Custom), Callback(CB), Name(Name) {}
+  CustomTask(std::function<void()> CB, std::string Name = "CustomTask")
+      : Task(TK_Custom), Callback(std::move(CB)), Name(std::move(Name)) {}
 
   virtual void run() override { Callback(); }
 

@@ -9,6 +9,8 @@
 
 
 #include <assert.h>
+#include <cstdint>
+#include <cstring>
 #include <vector>
 #include <algorithm>
 
@@ -16,7 +18,7 @@
 
 // Code by Daniel Müllner
 // workaround to make it usable as a standalone version (without R)
-bool fc_isnan(double x)
+inline bool fc_isnan(double)
 {
     return false;
 }
@@ -36,67 +38,57 @@ bool fc_isnan(double x)
 //
 void cutree_k(int n, const int* merge, int nclust, int* labels)
 {
-
-    int k,m1,m2,j,l;
-
     if (nclust > n || nclust < 2)
     {
-        for (j=0; j<n; j++) labels[j] = 0;
+        for (int j = 0; j < n; ++j) labels[j] = 0;
         return;
     }
 
-    // assign to each observable the number of its last merge step
-    // beware: indices of observables in merge start at 1 (R convention)
-    std::vector<int> last_merge(n, 0);
-    for (k=1; k<=(n-nclust); k++)
+    // Build parent links over the first m = n - nclust merges in O(n) time,
+    // then propagate each merge step's final root in a single reverse pass.
+    // This produces the exact same last_merge[j] as the O(n^2) scan.
+    const int m = n - nclust;
+    std::vector<int> leaf_parent(n, 0);
+    std::vector<int> merge_parent(m + 1, 0);
+    for (int k = 1; k <= m; ++k)
     {
-        // (m1,m2) = merge[k,]
-        m1 = merge[k-1];
-        m2 = merge[n-1+k-1];
-        if (m1 < 0 && m2 < 0)   // both single observables
-        {
-            last_merge[-m1-1] = last_merge[-m2-1] = k;
-        }
-        else if (m1 < 0 || m2 < 0)   // one is a cluster
-        {
-            if(m1 < 0)
-            {
-                j = -m1;
-                m1 = m2;
-            }
-            else j = -m2;
-            // merging single observable and cluster
-            for(l = 0; l < n; l++)
-                if (last_merge[l] == m1)
-                    last_merge[l] = k;
-            last_merge[j-1] = k;
-        }
-        else   // both cluster
-        {
-            for(l=0; l < n; l++)
-            {
-                if( last_merge[l] == m1 || last_merge[l] == m2 )
-                    last_merge[l] = k;
-            }
-        }
+        const int m1 = merge[k - 1];
+        const int m2 = merge[n - 1 + k - 1];
+        if (m1 < 0)
+            leaf_parent[-m1 - 1] = k;
+        else
+            merge_parent[m1] = k;
+        if (m2 < 0)
+            leaf_parent[-m2 - 1] = k;
+        else
+            merge_parent[m2] = k;
     }
 
-    // assign cluster labels
-    int label = 0;
-    std::vector<int> z(n,-1);
-    for (j=0; j<n; j++)
+    std::vector<int> root_merge(m + 1, 0);
+    for (int k = m; k >= 1; --k)
     {
-        if (last_merge[j] == 0)   // still singleton
+        const int p = merge_parent[k];
+        root_merge[k] = p ? root_merge[p] : k;
+    }
+
+    // Assign sequential cluster labels in ascending leaf order.
+    int label = 0;
+    std::vector<int> z(m + 1, -1);
+    for (int j = 0; j < n; ++j)
+    {
+        const int lp = leaf_parent[j];
+        if (lp == 0)   // still singleton
         {
             labels[j] = label++;
         }
         else
         {
-            if (z[last_merge[j]] < 0)
+            const int rm = root_merge[lp];
+            if (z[rm] < 0)
             {
-                z[last_merge[j]] = label++;
+                z[rm] = label++;
             }
-            labels[j] = z[last_merge[j]];
+            labels[j] = z[rm];
         }
     }
 }
@@ -171,10 +163,8 @@ int hclust_fast(int n, double* distmat, int method, int* merge, double* height)
     else if (method == HCLUST_METHOD_AVERAGE)
     {
         // best average distance
-        double* members = new double[n];
-        for (int i=0; i<n; i++) members[i] = 1;
-        NN_chain_core<METHOD_METR_AVERAGE, t_float>(n, distmat, members, Z2);
-        delete[] members;
+        std::vector<int32_t> members(n, 1);
+        NN_chain_core<METHOD_METR_AVERAGE, int32_t>(n, distmat, members.data(), Z2);
     }
     else if (method == HCLUST_METHOD_MEDIAN)
     {
@@ -186,17 +176,14 @@ int hclust_fast(int n, double* distmat, int method, int* merge, double* height)
         return 1;
     }
 
-    int* order = new int[n];
     if (method == HCLUST_METHOD_MEDIAN)
     {
-        generate_R_dendrogram<true>(merge, height, order, Z2, n);
+        generate_R_dendrogram<true>(merge, height, NULL, Z2, n);
     }
     else
     {
-        generate_R_dendrogram<false>(merge, height, order, Z2, n);
+        generate_R_dendrogram<false>(merge, height, NULL, Z2, n);
     }
-
-    delete[] order; // only needed for visualization
 
     return 0;
 }

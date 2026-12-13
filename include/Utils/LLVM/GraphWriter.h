@@ -19,45 +19,48 @@
 
 class ICFG;
 
-std::string EscapeString(const std::string &Label) {
-  std::string Str(Label);
-  for (unsigned i = 0; i != Str.length(); ++i)
-    switch (Str[i]) {
+inline std::string EscapeString(const std::string &Label) {
+  std::string Out;
+  Out.reserve(Label.size() + 8);
+  const std::size_t N = Label.size();
+  for (std::size_t i = 0; i < N; ++i) {
+    const char c = Label[i];
+    switch (c) {
     case '\n':
-      Str.insert(Str.begin() + i, '\\'); // Escape character...
-      ++i;
-      Str[i] = 'n';
+      Out.append("\\n", 2);
       break;
     case '\t':
-      Str.insert(Str.begin() + i, ' '); // Convert to two spaces
-      ++i;
-      Str[i] = ' ';
+      Out.append("  ", 2);
       break;
     case '\\':
-      if (i + 1 != Str.length())
-        switch (Str[i + 1]) {
-        case 'l':
-          continue; // don't disturb \l
-        case '|':
-        case '{':
-        case '}':
-          Str.erase(Str.begin() + i);
-          continue;
-        default:
+      if (i + 1 < N) {
+        const char next = Label[i + 1];
+        if (next == 'l') {
+          Out.push_back('\\');
           break;
         }
-      // LLVM_FALLTHROUGH;
+        if (next == '|' || next == '{' || next == '}') {
+          // Drop backslash before '|', '{', '}'.
+          break;
+        }
+      }
+      Out.append("\\\\", 2);
+      break;
     case '{':
     case '}':
     case '<':
     case '>':
     case '|':
     case '"':
-      Str.insert(Str.begin() + i, '\\'); // Escape character...
-      ++i;                               // don't infinite loop
+      Out.push_back('\\');
+      Out.push_back(c);
+      break;
+    default:
+      Out.push_back(c);
       break;
     }
-  return Str;
+  }
+  return Out;
 }
 
 class FunctionGraphWriter {
@@ -242,8 +245,8 @@ public:
   static std::string getCompleteNodeLabel(const llvm::BasicBlock *Node,
                                           const llvm::Function *) {
     enum { MaxColumns = 80 };
-    std::string Str;
-    llvm::raw_string_ostream OS(Str);
+    std::string RawStr;
+    llvm::raw_string_ostream OS(RawStr);
 
     if (Node->getName().empty()) {
       Node->printAsOperand(OS, false);
@@ -251,35 +254,46 @@ public:
     }
 
     OS << *Node;
-    std::string OutStr = OS.str();
-    if (OutStr[0] == '\n')
-      OutStr.erase(OutStr.begin());
+    OS.flush();
 
-    // Process string output to make it nicer...
+    std::size_t Start = (!RawStr.empty() && RawStr[0] == '\n') ? 1 : 0;
+    std::string OutStr;
+    OutStr.reserve(RawStr.size() + 32);
+
     unsigned ColNum = 0;
-    unsigned LastSpace = 0;
-    for (unsigned i = 0; i != OutStr.length(); ++i) {
-      if (OutStr[i] == '\n') { // Left justify
-        OutStr[i] = '\\';
-        OutStr.insert(OutStr.begin() + i + 1, 'l');
+    std::size_t LastSpaceOut = std::string::npos;
+    const std::size_t N = RawStr.size();
+    for (std::size_t i = Start; i < N; ++i) {
+      const char c = RawStr[i];
+      if (c == '\n') { // Left justify
+        OutStr.append("\\l", 2);
         ColNum = 0;
-        LastSpace = 0;
-      } else if (OutStr[i] == ';') {             // Delete comments!
-        unsigned Idx = OutStr.find('\n', i + 1); // Find end of line
-        OutStr.erase(OutStr.begin() + i, OutStr.begin() + Idx);
-        --i;
-      } else if (ColNum == MaxColumns) { // Wrap lines.
-        // Wrap very long names even though we can't find a space.
-        if (!LastSpace)
-          LastSpace = i;
-        OutStr.insert(LastSpace, "\\l...");
-        ColNum = i - LastSpace;
-        LastSpace = 0;
-        i += 3; // The loop will advance 'i' again.
-      } else
+        LastSpaceOut = std::string::npos;
+      } else if (c == ';') { // Delete comments to end of line
+        const std::size_t nl = RawStr.find('\n', i + 1);
+        if (nl == std::string::npos)
+          break;
+        i = nl - 1;
+      } else if (ColNum == MaxColumns) { // Wrap lines
+        if (LastSpaceOut != std::string::npos) {
+          const std::size_t tailLen = OutStr.size() - LastSpaceOut;
+          OutStr.insert(LastSpaceOut, "\\l...");
+          ColNum = static_cast<unsigned>(tailLen + 3);
+        } else {
+          OutStr.append("\\l...", 5);
+          ColNum = 3;
+        }
+        LastSpaceOut = std::string::npos;
+        OutStr.push_back(c);
+        if (c == ' ')
+          LastSpaceOut = OutStr.size() - 1;
         ++ColNum;
-      if (OutStr[i] == ' ')
-        LastSpace = i;
+      } else {
+        OutStr.push_back(c);
+        if (c == ' ')
+          LastSpaceOut = OutStr.size() - 1;
+        ++ColNum;
+      }
     }
     return OutStr;
   }

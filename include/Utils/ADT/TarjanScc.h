@@ -1,10 +1,12 @@
 #pragma once
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
 #include <cstdint>
+#include <iterator>
 #include <limits>
-#include <stack>
+#include <type_traits>
 #include <vector>
 
 /**
@@ -62,81 +64,144 @@ NodeType FindStronglyConnectedComponents(
   const NodeType SCC_FINISHED = NOT_VISITED - 1;
   assert(numNodes <= SCC_FINISHED);
 
-  // Non-recursive implementation of Tarjan's SCC
+  // Non-recursive single-pass implementation of Tarjan's SCC in strict O(V + E)
+  // time and O(V) auxiliary stack space.
   std::vector<NodeType> order(numNodes, NOT_VISITED);
   NodeType nextOrder = 0;
   // The lowest order seen through any path of edges that do not enter finished
   // SCCs
   std::vector<NodeType> lowLink(numNodes);
 
-  // The DFS stack is a regular DFS traversal stack.
-  // Note that the same element can be pushed many times, but will only be
-  // visited twice
-  std::stack<NodeType> dfsStack;
   // The SCC stack is only popped once an SCC is found
-  std::stack<NodeType> sccStack;
+  std::vector<NodeType> sccStack;
+  sccStack.reserve(numNodes);
 
-  // Find SCCs
-  for (NodeType startNode = 0; startNode < numNodes; startNode++) {
-    // Skip nodes that are not roots
-    if (unificationRoot(startNode) != startNode)
-      continue;
+  using SuccRangeRef = decltype(successors(std::declval<NodeType>()));
 
-    // Only start DFSs at unvisited nodes
-    if (order[startNode] != NOT_VISITED)
-      continue;
+  if constexpr (std::is_lvalue_reference_v<SuccRangeRef>) {
+    using Iter = decltype(std::begin(successors(std::declval<NodeType>())));
+    struct Frame {
+      NodeType node;
+      Iter it;
+      Iter end;
+    };
+    std::vector<Frame> dfsStack;
+    dfsStack.reserve(numNodes);
 
-    dfsStack.push(startNode);
-    while (!dfsStack.empty()) {
-      auto node = dfsStack.top();
+    for (NodeType startNode = 0; startNode < numNodes; ++startNode) {
+      if (unificationRoot(startNode) != startNode)
+        continue;
+      if (order[startNode] != NOT_VISITED)
+        continue;
 
-      if (order[node] == NOT_VISITED) // This is the first time node is visited
-      {
-        sccStack.push(node);
-        order[node] = nextOrder++;
-        lowLink[node] = order[node];
+      order[startNode] = nextOrder;
+      lowLink[startNode] = nextOrder;
+      ++nextOrder;
+      sccStack.push_back(startNode);
+      auto &startSuccs = successors(startNode);
+      dfsStack.push_back(
+          Frame{startNode, std::begin(startSuccs), std::end(startSuccs)});
 
-        for (auto next : successors(node)) {
-          next = unificationRoot(next);
-
-          // Visit nodes that have not been visited before
-          if (order[next] == NOT_VISITED)
-            dfsStack.push(next);
-        }
-      } else if (order[node] ==
-                 SCC_FINISHED) // This node has already been fully processed
-      {
-        dfsStack.pop();
-      } else // This node is being visited for the second time, i.e., the dfs
-             // post-visit
-      {
-        dfsStack.pop();
-
-        for (auto next : successors(node)) {
-          next = unificationRoot(next);
-
-          // Ignore edges to nodes that are already part of a finished SCC
-          if (order[next] == SCC_FINISHED)
-            continue;
-          lowLink[node] = std::min(lowLink[node], lowLink[next]);
-        }
-
-        // This node is the root of an SCC
-        if (lowLink[node] == order[node]) {
-          const auto thisSccIndex = sccsFinished;
-
-          while (true) {
-            auto top = sccStack.top();
-            sccStack.pop();
-            order[top] = SCC_FINISHED;
-            sccIndex[top] = thisSccIndex;
-            reverseTopologicalOrder.push_back(top);
-
-            if (top == node)
-              break;
+      while (!dfsStack.empty()) {
+        auto &frame = dfsStack.back();
+        const NodeType node = frame.node;
+        if (frame.it != frame.end) {
+          NodeType next = unificationRoot(*frame.it);
+          ++frame.it;
+          const NodeType nextOrd = order[next];
+          if (nextOrd == NOT_VISITED) {
+            order[next] = nextOrder;
+            lowLink[next] = nextOrder;
+            ++nextOrder;
+            sccStack.push_back(next);
+            auto &nextSuccs = successors(next);
+            dfsStack.push_back(
+                Frame{next, std::begin(nextSuccs), std::end(nextSuccs)});
+          } else if (nextOrd != SCC_FINISHED) {
+            if (nextOrd < lowLink[node])
+              lowLink[node] = nextOrd;
           }
+        } else {
+          dfsStack.pop_back();
+          if (lowLink[node] == order[node]) {
+            const auto thisSccIndex = sccsFinished++;
+            while (true) {
+              const auto top = sccStack.back();
+              sccStack.pop_back();
+              order[top] = SCC_FINISHED;
+              sccIndex[top] = thisSccIndex;
+              reverseTopologicalOrder.push_back(top);
+              if (top == node)
+                break;
+            }
+          } else if (!dfsStack.empty()) {
+            const NodeType parent = dfsStack.back().node;
+            if (lowLink[node] < lowLink[parent])
+              lowLink[parent] = lowLink[node];
+          }
+        }
+      }
+    }
+  } else {
+    struct Frame {
+      NodeType node;
+      std::size_t edgeStart;
+      std::size_t edgeIdx;
+      std::size_t edgeEnd;
+    };
+    std::vector<Frame> dfsStack;
+    dfsStack.reserve(numNodes);
+    std::vector<NodeType> edgeBuf;
 
-          sccsFinished++;
+    auto pushNode = [&](NodeType n) {
+      order[n] = nextOrder;
+      lowLink[n] = nextOrder;
+      ++nextOrder;
+      sccStack.push_back(n);
+      const std::size_t start = edgeBuf.size();
+      for (auto next : successors(n))
+        edgeBuf.push_back(unificationRoot(next));
+      dfsStack.push_back(Frame{n, start, start, edgeBuf.size()});
+    };
+
+    for (NodeType startNode = 0; startNode < numNodes; ++startNode) {
+      if (unificationRoot(startNode) != startNode)
+        continue;
+      if (order[startNode] != NOT_VISITED)
+        continue;
+
+      pushNode(startNode);
+      while (!dfsStack.empty()) {
+        auto &frame = dfsStack.back();
+        const NodeType node = frame.node;
+        if (frame.edgeIdx != frame.edgeEnd) {
+          const NodeType next = edgeBuf[frame.edgeIdx++];
+          const NodeType nextOrd = order[next];
+          if (nextOrd == NOT_VISITED) {
+            pushNode(next);
+          } else if (nextOrd != SCC_FINISHED) {
+            if (nextOrd < lowLink[node])
+              lowLink[node] = nextOrd;
+          }
+        } else {
+          edgeBuf.resize(frame.edgeStart);
+          dfsStack.pop_back();
+          if (lowLink[node] == order[node]) {
+            const auto thisSccIndex = sccsFinished++;
+            while (true) {
+              const auto top = sccStack.back();
+              sccStack.pop_back();
+              order[top] = SCC_FINISHED;
+              sccIndex[top] = thisSccIndex;
+              reverseTopologicalOrder.push_back(top);
+              if (top == node)
+                break;
+            }
+          } else if (!dfsStack.empty()) {
+            const NodeType parent = dfsStack.back().node;
+            if (lowLink[node] < lowLink[parent])
+              lowLink[parent] = lowLink[node];
+          }
         }
       }
     }

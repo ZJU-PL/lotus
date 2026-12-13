@@ -58,12 +58,12 @@ public:
 
   /// Set the analysis callback that will be invoked for each function
   void setAnalysisCallback(std::function<void(const Function *)> CB) {
-    AnalysisCallback = CB;
+    AnalysisCallback = std::move(CB);
   }
 
   /// Set the garbage collection callback for memory cleanup
   void setGCCallback(std::function<void(const Function *)> CB) {
-    GCCallback = CB;
+    GCCallback = std::move(CB);
   }
 
   /// Set analysis type.

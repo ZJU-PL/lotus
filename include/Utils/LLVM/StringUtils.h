@@ -12,6 +12,7 @@
 #pragma once
 
 #include <cstdio>
+#include <cstring>
 #include <memory>
 #include <string>
 
@@ -23,35 +24,38 @@ using namespace llvm;
 // An immediate-to-use string formatting function
 template <typename... Args>
 std::string format_str(const char *format, Args... args) {
-  // First we try it with a small stack buffer
-  const int BUF_SIZE = 256;
+  // First try a small stack buffer and construct using the known length.
+  constexpr int BUF_SIZE = 256;
   char stack_buf[BUF_SIZE];
-  size_t size = snprintf(stack_buf, BUF_SIZE, format, args...) + 1;
-  if (size <= BUF_SIZE)
-    return std::string(stack_buf);
+  const int written = std::snprintf(stack_buf, BUF_SIZE, format, args...);
+  if (written < 0)
+    return {};
+  const std::size_t len = static_cast<std::size_t>(written);
+  if (len < static_cast<std::size_t>(BUF_SIZE))
+    return std::string(stack_buf, len);
 
-  // Second we try it with a dynamic memory
-  std::unique_ptr<char[]> buf(new char[size]);
-  snprintf(buf.get(), size, format, args...);
-  return std::string(buf.get());
+  // Format directly into a single appropriately sized std::string.
+  std::string out(len, '\0');
+  std::snprintf(out.data(), len + 1, format, args...);
+  return out;
 }
 
-// Store the formated string into a string
+// Store the formatted string into a string
 template <typename... Args>
 void format_str(std::string &res_str, const char *format, Args... args) {
-  // First we try it with a small stack buffer
-  const int BUF_SIZE = 256;
+  constexpr int BUF_SIZE = 256;
   char stack_buf[BUF_SIZE];
-  size_t size = snprintf(stack_buf, BUF_SIZE, format, args...) + 1;
-
-  if (size <= BUF_SIZE) {
-    res_str.assign(stack_buf);
+  const int written = std::snprintf(stack_buf, BUF_SIZE, format, args...);
+  if (written < 0) {
+    res_str.clear();
+    return;
+  }
+  const std::size_t len = static_cast<std::size_t>(written);
+  if (len < static_cast<std::size_t>(BUF_SIZE)) {
+    res_str.assign(stack_buf, len);
   } else {
-    // Scale the string to enough memory size and try again.
-    res_str.resize(size);
-    // Directly writing to string internal buffer is not a good practice, but
-    // very efficient
-    snprintf(const_cast<char *>(res_str.data()), size, format, args...);
+    res_str.resize(len);
+    std::snprintf(res_str.data(), len + 1, format, args...);
   }
 }
 
@@ -60,23 +64,22 @@ void format_str(std::string &res_str, const char *format, Args... args) {
 // error
 template <class Allocator, typename... Args>
 StringRef hooked_format_str(Allocator &A, const char *fmt, Args... args) {
-  // First we try it with a small stack buffer
-  const int BUF_SIZE = 256;
+  constexpr int BUF_SIZE = 256;
   char stack_buf[BUF_SIZE];
-  size_t size = snprintf(stack_buf, BUF_SIZE, fmt, args...) + 1;
+  const int written = std::snprintf(stack_buf, BUF_SIZE, fmt, args...);
+  if (written < 0)
+    return StringRef();
+  const std::size_t len = static_cast<std::size_t>(written);
+  const std::size_t size = len + 1;
   char *buffer = A.template Allocate<char>(size);
 
-  if (size <= BUF_SIZE) {
-    // String copy is faster than calling snprintf again
-    strcpy(buffer, stack_buf);
+  if (size <= static_cast<std::size_t>(BUF_SIZE)) {
+    std::memcpy(buffer, stack_buf, size);
   } else {
-    snprintf(buffer, size, fmt, args...);
+    std::snprintf(buffer, size, fmt, args...);
   }
 
-  // Don't count the trailing zero, though the trailing zero is already there
-  // This is because printing the StringRef with trailing zero may have a
-  // strange character
-  return StringRef(buffer, size - 1);
+  return StringRef(buffer, len);
 }
 
 // Copy the input string into a char array
@@ -84,10 +87,11 @@ StringRef hooked_format_str(Allocator &A, const char *fmt, Args... args) {
 // error
 template <class Allocator>
 StringRef copy_string(const std::string &str, Allocator &A) {
-  int size = str.size();
+  const std::size_t size = str.size();
   char *new_str = A.template Allocate<char>(size + 1);
-  strncpy(new_str, str.data(), size);
-  new_str[size] = 0;
+  if (size > 0)
+    std::memcpy(new_str, str.data(), size);
+  new_str[size] = '\0';
   return StringRef(new_str, size);
 }
 
@@ -96,16 +100,33 @@ std::string html_escape_string(const std::string &);
 
 // Construct a markdown style emphasis of given string
 inline std::string emph_str(const std::string &str) {
-  return "<b>" + str + "</b>";
+  std::string out;
+  out.reserve(str.size() + 7);
+  out.append("<b>", 3);
+  out.append(str);
+  out.append("</b>", 4);
+  return out;
 }
 
 // A markdown style italic
 inline std::string italic_str(const std::string &str) {
-  return "<i>" + str + "</i>";
+  std::string out;
+  out.reserve(str.size() + 7);
+  out.append("<i>", 3);
+  out.append(str);
+  out.append("</i>", 4);
+  return out;
 }
 
-inline std::string color_str(const std::string &str, const std::string color) {
-  return "<font color=" + color + ">" + str + "</font>";
+inline std::string color_str(const std::string &str, const std::string &color) {
+  std::string out;
+  out.reserve(str.size() + color.size() + 20);
+  out.append("<font color=", 12);
+  out.append(color);
+  out.push_back('>');
+  out.append(str);
+  out.append("</font>", 7);
+  return out;
 }
 
 // Remove the string \p prefix from the prefix of string \p str

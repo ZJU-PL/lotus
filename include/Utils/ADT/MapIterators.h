@@ -130,7 +130,7 @@ public:
   pair_value_iterator(const pair_value_iterator &It) = default;
 
   pair_value_iterator &operator++() {
-    It++;
+    ++It;
     return *this;
   }
 

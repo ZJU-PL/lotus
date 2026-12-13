@@ -10,13 +10,14 @@
 #include <cstdint>
 #include <exception>
 #include <functional>
-#include <map>
 #include <memory>
 #include <mutex>
-#include <set>
 #include <string>
+#include <utility>
 #include <vector>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/CallGraph.h>
 #include <llvm/IR/Function.h>
 #include <llvm/IR/Module.h>
@@ -61,7 +62,7 @@ private:
   /// Mapping between functions and integers
   /// @{
   std::vector<const Function *> Functions;
-  std::map<const Function *, int> FunctionIndexMap;
+  llvm::DenseMap<const Function *, int> FunctionIndexMap;
   std::vector<int> FunctionToSCC;
   /// @}
 
@@ -78,26 +79,27 @@ private:
 
   /// Memory management utilities
   /// @{
-  /// Recording the callees of each function
-  std::vector<std::set<int>> FunctionCalleeIndexVec;
+  /// Recording the callees of each function (sorted, unique)
+  std::vector<llvm::SmallVector<int, 4>> FunctionCalleeIndexVec;
   /// Recording the functions to release memory
-  std::set<const Function *> FunctionToRelease;
+  std::vector<const Function *> FunctionToRelease;
   std::atomic<std::uint32_t> PendingReleaseCountForDump{0};
   std::atomic<std::uint32_t> SCCCountForDump{0};
   /// @}
 
   /// The finished task vector - pipe between workers and master
-  /// Workers push finished tasks, master pulls them to schedule new tasks
+  /// Workers push finished tasks, master batch-drains them to schedule new ones
   /// @{
   std::vector<std::shared_ptr<Task>> FinishedTaskVec;
   std::mutex FTVecMutex;
   std::condition_variable FTVecCond;
-  std::atomic<std::uint32_t> OutstandingTaskCount{0};
-  std::atomic<std::uint32_t> ActiveTaskCount{0};
+  alignas(64) std::atomic<std::uint32_t> OutstandingTaskCount{0};
+  alignas(64) std::atomic<std::uint32_t> ActiveTaskCount{0};
   std::atomic<std::uint32_t> FinishedTaskCountForDump{0};
   /// @}
 
   /// The first task failure observed on a worker thread.
+  std::atomic<bool> HasTaskFailure{false};
   std::exception_ptr TaskFailure;
   std::mutex FailureMutex;
   std::unique_ptr<ThreadPool::TaskGroup> ExecutionGroup;
@@ -137,7 +139,7 @@ private:
   void resetRunState();
 
   /// Post-process an SCC task after completion
-  std::size_t postProcessSCCFunctionTask(std::shared_ptr<SCCFunctionTask> T);
+  std::size_t postProcessSCCFunctionTask(int SCCIndex);
 
   /// Wait for tasks and schedule new ones
   void waitTask();
@@ -150,6 +152,10 @@ private:
 
   /// Build the SCC condensation DAG and initialize scheduler counters.
   void buildSCCDAG();
+
+  /// Reset SCC dependency/execution counters in O(|SCCs|) without rebuilding
+  /// the immutable condensation DAG.
+  void resetSCCRunCounters();
 
   /// Return the SCC functions in deterministic execution order.
   std::vector<const Function *> getOrderedSCCFunctions(int SCCIndex) const;
@@ -171,14 +177,14 @@ public:
   /// The callback may run concurrently on multiple worker threads and must be
   /// safe for parallel execution.
   void setTaskCallback(std::function<void(const Function *)> CB) {
-    TaskCallback = CB;
+    TaskCallback = std::move(CB);
   }
 
   /// Set the garbage collection callback for memory cleanup.
   /// The callback may run concurrently with analysis callbacks and must be safe
   /// for parallel execution.
   void setGCCallback(std::function<void(const Function *)> CB) {
-    GCCallback = CB;
+    GCCallback = std::move(CB);
   }
 
   /// Set opaque context pointer available to callbacks

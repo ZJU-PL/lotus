@@ -39,8 +39,9 @@ public:
 // If p0 succeeds, it returns what p0 returns; otherwise, it tries p1 and return
 // what p1 returns if it succeeds; otherwise, try p2, and so on
 template <typename... Parsers>
-class AltParser : public Parser<typename detail::AltOutputTypeImpl<
-                      std::tuple<Parsers...>, sizeof...(Parsers)>::type> {
+class AltParser final
+    : public Parser<typename detail::AltOutputTypeImpl<
+          std::tuple<Parsers...>, sizeof...(Parsers)>::type> {
 public:
   using OutputType =
       typename detail::AltOutputTypeImpl<std::tuple<Parsers...>,
@@ -50,30 +51,34 @@ public:
 private:
   std::tuple<Parsers...> parsers;
 
-  template <typename Tuple, size_t I> struct AltNParserImpl {
-    static auto parse(const Tuple &t, const InputStream &input) {
-      auto constexpr tupleId = std::tuple_size<Tuple>::value - I;
-      auto res = std::get<tupleId>(t).parse(input);
-      if (res.success())
+  template <size_t Idx>
+  ResultType parseStep(const InputStream &input) const {
+    auto res = std::get<Idx>(parsers).parse(input);
+    if constexpr (Idx + 1 == sizeof...(Parsers)) {
+      if constexpr (std::is_same<decltype(res), ResultType>::value)
         return res;
+      else if (res.success())
+        return ResultType(std::move(res).getInputStream(),
+                          OutputType(std::move(res).getOutput()));
       else
-        return AltNParserImpl<Tuple, I - 1>::parse(t, input);
+        return ResultType(std::move(res).getInputStream());
+    } else {
+      if (res.success()) {
+        if constexpr (std::is_same<decltype(res), ResultType>::value)
+          return res;
+        else
+          return ResultType(std::move(res).getInputStream(),
+                            OutputType(std::move(res).getOutput()));
+      }
+      return parseStep<Idx + 1>(input);
     }
-  };
-
-  template <typename Tuple> struct AltNParserImpl<Tuple, 1> {
-    static auto parse(const Tuple &t, const InputStream &input) {
-      auto constexpr tupleId = std::tuple_size<Tuple>::value - 1;
-      return std::get<tupleId>(t).parse(input);
-    }
-  };
+  }
 
 public:
-  AltParser(Parsers &&...ps) : parsers(std::forward_as_tuple(ps...)) {}
+  AltParser(Parsers &&...ps) : parsers(std::forward<Parsers>(ps)...) {}
 
-  ResultType parse(const InputStream &input) const {
-    return AltNParserImpl<std::tuple<Parsers...>, sizeof...(Parsers)>::parse(
-        parsers, input);
+  ResultType parse(const InputStream &input) const override {
+    return parseStep<0>(input);
   }
 };
 

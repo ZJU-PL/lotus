@@ -71,36 +71,45 @@ template <typename N, typename L> struct ILabeledGraph {
 /// Concrete labeled edge.
 template <typename N, typename L>
 class GenericLabeledEdge final : public ILabeledEdge<N, L> {
+  static std::size_t computeHash(const N &src, const L &lbl, const N &dst) {
+    constexpr std::size_t kMix =
+        sizeof(std::size_t) >= 8 ? static_cast<std::size_t>(0x9e3779b97f4a7c15ULL)
+                                 : static_cast<std::size_t>(0x9e3779b9U);
+    std::size_t h = std::hash<N>()(src);
+    h ^= std::hash<L>()(lbl) + kMix + (h << 6) + (h >> 2);
+    h ^= std::hash<N>()(dst) + kMix + (h << 6) + (h >> 2);
+    return h;
+  }
+
 public:
   GenericLabeledEdge(N source, L label, N target)
       : source_(std::move(source)), label_(std::move(label)),
-        target_(std::move(target)) {}
+        target_(std::move(target)),
+        hash_(computeHash(source_, label_, target_)) {}
 
   N getSource() const override { return source_; }
   N getTarget() const override { return target_; }
   L getLabel() const override { return label_; }
 
-  std::size_t hashCode() const override {
-    std::size_t h = std::hash<N>()(source_);
-    h ^= (std::hash<L>()(label_) << 1);
-    h ^= (std::hash<N>()(target_) << 2);
-    return h;
-  }
+  std::size_t hashCode() const override { return hash_; }
 
   bool isGenericEdge() const override { return true; }
 
   bool equals(const ILabeledEdge<N, L> &other) const override {
+    if (this == &other)
+      return true;
     if (!other.isGenericEdge())
       return false;
     const auto *o = static_cast<const GenericLabeledEdge<N, L> *>(&other);
-    return source_ == o->source_ && label_ == o->label_ &&
-           target_ == o->target_;
+    return hash_ == o->hash_ && source_ == o->source_ &&
+           label_ == o->label_ && target_ == o->target_;
   }
 
 private:
   N source_;
   L label_;
   N target_;
+  std::size_t hash_;
 };
 
 /// Concrete labeled graph with mutable nodes and edges.

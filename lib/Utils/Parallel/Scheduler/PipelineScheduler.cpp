@@ -88,15 +88,19 @@ PipelineScheduler::PipelineScheduler(Module &M, CallGraph &CG, AnalysisType AT)
       Prog("[Pipeline Scheduler]", ProgressBar::PBS_CharacterStyle),
       ClientContext(nullptr), TaskTimeout(::TaskTimeout.getValue()),
       EnableGC(true), GCBatchSize(100) {
+  const std::size_t NumModFns = M.size();
+  Functions.reserve(NumModFns);
+  FunctionIndexMap.reserve(NumModFns);
   int FuncIndex = 0;
   for (auto &F : M) {
     if (!shouldAnalyzeFunction(&F))
       continue;
     Functions.push_back(&F);
-    FunctionIndexMap[&F] = FuncIndex++;
+    FunctionIndexMap.try_emplace(&F, FuncIndex++);
   }
 
   FunctionCalleeIndexVec.resize(Functions.size());
+  FunctionToRelease.reserve(GCBatchSize);
 
   LLVM_DEBUG(dbgs() << "[PipelineScheduler] Total functions: "
                     << Functions.size() << "\n");
@@ -116,8 +120,10 @@ PipelineScheduler::~PipelineScheduler() = default;
 void PipelineScheduler::finishTask(std::shared_ptr<Task> T) {
   LLVM_DEBUG(dbgs() << "[PipelineScheduler] Task " << T->toString()
                     << " finished\n");
+  bool WasEmpty = false;
   {
     std::unique_lock<std::mutex> Lock(FTVecMutex);
+    WasEmpty = FinishedTaskVec.empty();
     FinishedTaskVec.push_back(std::move(T));
     FinishedTaskCountForDump.store(
         static_cast<std::uint32_t>(FinishedTaskVec.size()),
@@ -125,7 +131,8 @@ void PipelineScheduler::finishTask(std::shared_ptr<Task> T) {
   }
   OutstandingTaskCount.fetch_sub(1, std::memory_order_relaxed);
   ActiveTaskCount.fetch_sub(1, std::memory_order_relaxed);
-  FTVecCond.notify_one();
+  if (WasEmpty)
+    FTVecCond.notify_one();
 }
 
 void PipelineScheduler::recordTaskFailure(std::exception_ptr Failure) {
@@ -134,10 +141,13 @@ void PipelineScheduler::recordTaskFailure(std::exception_ptr Failure) {
 
   std::lock_guard<std::mutex> Lock(FailureMutex);
   if (!TaskFailure)
-    TaskFailure = Failure;
+    TaskFailure = std::move(Failure);
+  HasTaskFailure.store(true, std::memory_order_release);
 }
 
 std::exception_ptr PipelineScheduler::getTaskFailure() {
+  if (!HasTaskFailure.load(std::memory_order_acquire))
+    return nullptr;
   std::lock_guard<std::mutex> Lock(FailureMutex);
   return TaskFailure;
 }
@@ -153,6 +163,7 @@ void PipelineScheduler::resetRunState() {
   {
     std::lock_guard<std::mutex> Lock(FailureMutex);
     TaskFailure = nullptr;
+    HasTaskFailure.store(false, std::memory_order_release);
   }
 
   FunctionToRelease.clear();
@@ -162,7 +173,7 @@ void PipelineScheduler::resetRunState() {
   Prog.reset();
 
   if (AType != AT_Local)
-    buildSCCDAG();
+    resetSCCRunCounters();
 
   SCCCountForDump.store(static_cast<std::uint32_t>(SCCs.size()),
                         std::memory_order_relaxed);
@@ -182,18 +193,17 @@ void PipelineScheduler::run() {
 
   if (AType == AT_Local) {
     for (const auto *F : Functions) {
-      auto FTask =
-          std::make_shared<FunctionTask>(F, TaskCallback, ClientContext);
-      executeTask(FTask);
+      executeTask(
+          std::make_shared<FunctionTask>(F, TaskCallback, ClientContext));
     }
   } else {
     for (std::size_t SCCIndex = 0; SCCIndex < SCCs.size(); ++SCCIndex) {
       if (SCCs[SCCIndex].RemainingScheduleDeps != 0)
         continue;
-      auto SCCTask = std::make_shared<SCCFunctionTask>(
-          static_cast<int>(SCCIndex), getOrderedSCCFunctions(SCCIndex),
-          TaskCallback, ClientContext);
-      executeTask(SCCTask);
+      executeTask(std::make_shared<SCCFunctionTask>(
+          static_cast<int>(SCCIndex),
+          getOrderedSCCFunctions(static_cast<int>(SCCIndex)), TaskCallback,
+          ClientContext));
     }
   }
 
@@ -219,10 +229,10 @@ void PipelineScheduler::executeTask(std::shared_ptr<Task> T) {
   const lotus::CancellationToken Token = ExecutionCancellation.token();
   OutstandingTaskCount.fetch_add(1, std::memory_order_relaxed);
   try {
-    ExecutionGroup->async(Token, [T, this, Token]() {
+    ExecutionGroup->run(Token, [T = std::move(T), this, Token]() mutable {
       ActiveTaskCount.fetch_add(1, std::memory_order_relaxed);
       if (Token.isCancelled()) {
-        finishTask(T);
+        finishTask(std::move(T));
         return;
       }
 
@@ -232,10 +242,10 @@ void PipelineScheduler::executeTask(std::shared_ptr<Task> T) {
         recordTaskFailure(std::current_exception());
         ExecutionCancellation.cancel();
         ThreadPool::get()->cancelPendingTasks();
-        finishTask(T);
+        finishTask(std::move(T));
         throw;
       }
-      finishTask(T);
+      finishTask(std::move(T));
     });
   } catch (...) {
     OutstandingTaskCount.fetch_sub(1, std::memory_order_relaxed);
@@ -257,11 +267,15 @@ void PipelineScheduler::waitTask() {
     ThreadPool::get()->cancelPendingTasks();
   };
 
-  while (NumUnfinishedTasks || NumGCTasks) {
+  std::vector<std::shared_ptr<Task>> LocalBatch;
+  LocalBatch.reserve(64);
+  bool Aborted = false;
+
+  while ((NumUnfinishedTasks || NumGCTasks) && !Aborted) {
     LLVM_DEBUG(dbgs() << "[PipelineScheduler] Unfinished tasks: "
                       << NumUnfinishedTasks << "\n");
 
-    std::shared_ptr<Task> T;
+    LocalBatch.clear();
     {
       std::unique_lock<std::mutex> Lock(FTVecMutex);
       auto RemainingWait = WaitTimeout;
@@ -317,58 +331,63 @@ void PipelineScheduler::waitTask() {
         break;
       }
 
-      T = FinishedTaskVec.back();
-      FinishedTaskVec.pop_back();
-      FinishedTaskCountForDump.store(
-          static_cast<std::uint32_t>(FinishedTaskVec.size()),
-          std::memory_order_relaxed);
+      LocalBatch.swap(FinishedTaskVec);
+      FinishedTaskCountForDump.store(0, std::memory_order_relaxed);
       TrackingQueuedIdle = false;
     }
 
-    if (isa<GCTask>(T.get())) {
-      assert(NumGCTasks != 0 && "GC task accounting underflow");
-      --NumGCTasks;
-      if (getTaskFailure()) {
+    bool CompletedAnalysisTask = false;
+    for (auto &T : LocalBatch) {
+      if (isa<GCTask>(T.get())) {
+        assert(NumGCTasks != 0 && "GC task accounting underflow");
+        --NumGCTasks;
+        if (HasTaskFailure.load(std::memory_order_acquire)) {
+          CancelOutstandingWork();
+          Aborted = true;
+          break;
+        }
+        continue;
+      }
+
+      assert(NumUnfinishedTasks != 0 && "task accounting underflow");
+      --NumUnfinishedTasks;
+      CompletedAnalysisTask = true;
+
+      if (HasTaskFailure.load(std::memory_order_acquire)) {
         CancelOutstandingWork();
+        Aborted = true;
         break;
       }
-      continue;
+
+      if (AType == AT_Local) {
+        if (auto *FTask = dyn_cast<FunctionTask>(T.get()))
+          maybeReleaseFunction(FTask->getFunction(), NumGCTasks);
+      } else if (auto *SCCTask = dyn_cast<SCCFunctionTask>(T.get())) {
+        NumGCTasks += postProcessSCCFunctionTask(SCCTask->getSCCIndex());
+      }
+
+      if (HasTaskFailure.load(std::memory_order_acquire)) {
+        CancelOutstandingWork();
+        Aborted = true;
+        break;
+      }
     }
 
-    assert(NumUnfinishedTasks != 0 && "task accounting underflow");
-    --NumUnfinishedTasks;
-
-    if (getTaskFailure()) {
-      CancelOutstandingWork();
-      break;
+    if (!Aborted && CompletedAnalysisTask) {
+      if (NumAllTasks != 0)
+        Prog.showProgress(static_cast<float>(NumAllTasks - NumUnfinishedTasks) /
+                          static_cast<float>(NumAllTasks));
+      else
+        Prog.showProgress(1);
     }
-
-    if (AType == AT_Local) {
-      if (auto *FTask = dyn_cast<FunctionTask>(T.get()))
-        maybeReleaseFunction(FTask->getFunction(), NumGCTasks);
-    } else if (auto *SCCTask = dyn_cast<SCCFunctionTask>(T.get())) {
-      NumGCTasks += postProcessSCCFunctionTask(
-          std::static_pointer_cast<SCCFunctionTask>(T));
-    }
-
-    if (getTaskFailure()) {
-      CancelOutstandingWork();
-      break;
-    }
-
-    if (NumAllTasks != 0)
-      Prog.showProgress(static_cast<float>(NumAllTasks - NumUnfinishedTasks) /
-                        static_cast<float>(NumAllTasks));
-    else
-      Prog.showProgress(1);
   }
 
-  if (getTaskFailure())
+  if (HasTaskFailure.load(std::memory_order_acquire))
     CancelOutstandingWork();
 
-  if (!getTaskFailure() && EnableGC && GCCallback &&
-      !FunctionToRelease.empty()) {
-    GCTask TrailingGC(FunctionToRelease, GCCallback, ClientContext);
+  if (!HasTaskFailure.load(std::memory_order_acquire) && EnableGC &&
+      GCCallback && !FunctionToRelease.empty()) {
+    GCTask TrailingGC(std::move(FunctionToRelease), GCCallback, ClientContext);
     TrailingGC.run();
     FunctionToRelease.clear();
     PendingReleaseCountForDump.store(0, std::memory_order_relaxed);
@@ -377,9 +396,7 @@ void PipelineScheduler::waitTask() {
   llvm::outs() << "\n";
 }
 
-std::size_t PipelineScheduler::postProcessSCCFunctionTask(
-    std::shared_ptr<SCCFunctionTask> T) {
-  const int SCCIndex = T->getSCCIndex();
+std::size_t PipelineScheduler::postProcessSCCFunctionTask(int SCCIndex) {
   auto &Current = SCCs[static_cast<std::size_t>(SCCIndex)];
   std::size_t NumGCTasksAdded = 0;
 
@@ -392,10 +409,9 @@ std::size_t PipelineScheduler::postProcessSCCFunctionTask(
              "bottom-up dependency underflow");
       --Caller.RemainingScheduleDeps;
       if (Caller.RemainingScheduleDeps == 0) {
-        auto ReadyTask = std::make_shared<SCCFunctionTask>(
+        executeTask(std::make_shared<SCCFunctionTask>(
             CallerSCC, getOrderedSCCFunctions(CallerSCC), TaskCallback,
-            ClientContext);
-        executeTask(ReadyTask);
+            ClientContext));
       }
     }
   } else if (AType == AT_TopDown) {
@@ -405,10 +421,9 @@ std::size_t PipelineScheduler::postProcessSCCFunctionTask(
              "top-down dependency underflow");
       --Callee.RemainingScheduleDeps;
       if (Callee.RemainingScheduleDeps == 0) {
-        auto ReadyTask = std::make_shared<SCCFunctionTask>(
+        executeTask(std::make_shared<SCCFunctionTask>(
             CalleeSCC, getOrderedSCCFunctions(CalleeSCC), TaskCallback,
-            ClientContext);
-        executeTask(ReadyTask);
+            ClientContext));
       }
     }
   }
@@ -457,19 +472,26 @@ void PipelineScheduler::buildFunctionGraph() {
       if (CalleeIt == FunctionIndexMap.end())
         continue;
 
-      Callees.insert(CalleeIt->second);
+      Callees.push_back(CalleeIt->second);
+    }
+    if (Callees.size() > 1) {
+      std::sort(Callees.begin(), Callees.end());
+      Callees.erase(std::unique(Callees.begin(), Callees.end()), Callees.end());
     }
   }
 }
 
 void PipelineScheduler::computeSCCs() {
+  const std::size_t NumFns = Functions.size();
   SCCs.clear();
-  FunctionToSCC.assign(Functions.size(), -1);
+  SCCs.reserve(NumFns);
+  FunctionToSCC.assign(NumFns, -1);
 
-  std::vector<int> Indices(Functions.size(), -1);
-  std::vector<int> LowLinks(Functions.size(), -1);
+  std::vector<int> Indices(NumFns, -1);
+  std::vector<int> LowLinks(NumFns, -1);
   std::vector<int> Stack;
-  std::vector<bool> OnStack(Functions.size(), false);
+  Stack.reserve(NumFns);
+  std::vector<std::uint8_t> OnStack(NumFns, 0);
   int NextIndex = 0;
 
   auto FunctionOrder = [this](int LHS, int RHS) {
@@ -480,86 +502,130 @@ void PipelineScheduler::computeSCCs() {
     if (LF->hasName() && RF->hasName() && LF->getName() != RF->getName()) {
       return LF->getName() < RF->getName();
     }
-    return FunctionIndexMap.at(LF) < FunctionIndexMap.at(RF);
+    return LHS < RHS;
   };
 
-  std::function<void(int)> StrongConnect = [&](int V) {
-    Indices[V] = NextIndex;
-    LowLinks[V] = NextIndex;
-    ++NextIndex;
-    Stack.push_back(V);
-    OnStack[V] = true;
+  // Iterative Tarjan avoids std::function overhead and stack overflow on deep
+  // call graphs.
+  struct Frame {
+    int Node;
+    std::size_t EdgeIdx;
+  };
+  std::vector<Frame> DFSStack;
+  DFSStack.reserve(NumFns);
 
-    for (int W : FunctionCalleeIndexVec[static_cast<std::size_t>(V)]) {
-      if (Indices[W] == -1) {
-        StrongConnect(W);
-        LowLinks[V] = std::min(LowLinks[V], LowLinks[W]);
-      } else if (OnStack[W]) {
-        LowLinks[V] = std::min(LowLinks[V], Indices[W]);
+  for (std::size_t FunctionIndex = 0; FunctionIndex < NumFns; ++FunctionIndex) {
+    const int Start = static_cast<int>(FunctionIndex);
+    if (Indices[FunctionIndex] != -1)
+      continue;
+
+    Indices[FunctionIndex] = NextIndex;
+    LowLinks[FunctionIndex] = NextIndex;
+    ++NextIndex;
+    Stack.push_back(Start);
+    OnStack[FunctionIndex] = 1;
+    DFSStack.push_back(Frame{Start, 0});
+
+    while (!DFSStack.empty()) {
+      auto &F = DFSStack.back();
+      const int V = F.Node;
+      const auto &Callees = FunctionCalleeIndexVec[static_cast<std::size_t>(V)];
+      if (F.EdgeIdx < Callees.size()) {
+        const int W = Callees[F.EdgeIdx++];
+        if (Indices[W] == -1) {
+          Indices[W] = NextIndex;
+          LowLinks[W] = NextIndex;
+          ++NextIndex;
+          Stack.push_back(W);
+          OnStack[W] = 1;
+          DFSStack.push_back(Frame{W, 0});
+        } else if (OnStack[W]) {
+          if (Indices[W] < LowLinks[V])
+            LowLinks[V] = Indices[W];
+        }
+      } else {
+        DFSStack.pop_back();
+        if (LowLinks[V] == Indices[V]) {
+          SCCNode Node;
+          const int SCCIndex = static_cast<int>(SCCs.size());
+          while (true) {
+            const int W = Stack.back();
+            Stack.pop_back();
+            OnStack[W] = 0;
+            Node.Members.push_back(W);
+            FunctionToSCC[static_cast<std::size_t>(W)] = SCCIndex;
+            if (W == V)
+              break;
+          }
+          if (Node.Members.size() > 1)
+            std::sort(Node.Members.begin(), Node.Members.end(), FunctionOrder);
+          SCCs.push_back(std::move(Node));
+        }
+        if (!DFSStack.empty()) {
+          const int Parent = DFSStack.back().Node;
+          if (LowLinks[V] < LowLinks[Parent])
+            LowLinks[Parent] = LowLinks[V];
+        }
       }
     }
-
-    if (LowLinks[V] != Indices[V])
-      return;
-
-    SCCNode Node;
-    const int SCCIndex = static_cast<int>(SCCs.size());
-    while (true) {
-      int W = Stack.back();
-      Stack.pop_back();
-      OnStack[W] = false;
-      Node.Members.push_back(W);
-      FunctionToSCC[static_cast<std::size_t>(W)] = SCCIndex;
-      if (W == V)
-        break;
-    }
-
-    std::sort(Node.Members.begin(), Node.Members.end(), FunctionOrder);
-    SCCs.push_back(std::move(Node));
-  };
-
-  for (std::size_t FunctionIndex = 0; FunctionIndex < Functions.size();
-       ++FunctionIndex) {
-    if (Indices[FunctionIndex] == -1)
-      StrongConnect(static_cast<int>(FunctionIndex));
   }
 }
 
 void PipelineScheduler::buildSCCDAG() {
-  std::vector<std::set<int>> SCCCallers(SCCs.size());
-  std::vector<std::set<int>> SCCCallees(SCCs.size());
+  const std::size_t NumSCCs = SCCs.size();
+  std::vector<int> LastSeen(NumSCCs, -1);
+  std::vector<std::size_t> CallerCounts(NumSCCs, 0);
 
-  for (std::size_t CallerIndex = 0; CallerIndex < Functions.size();
-       ++CallerIndex) {
-    const int CallerSCC = FunctionToSCC[CallerIndex];
-    for (int CalleeIndex : FunctionCalleeIndexVec[CallerIndex]) {
-      const int CalleeSCC =
-          FunctionToSCC[static_cast<std::size_t>(CalleeIndex)];
-      if (CallerSCC == CalleeSCC)
-        continue;
-      SCCCallees[CallerSCC].insert(CalleeSCC);
-      SCCCallers[CalleeSCC].insert(CallerSCC);
+  for (std::size_t SCCIndex = 0; SCCIndex < NumSCCs; ++SCCIndex) {
+    auto &Node = SCCs[SCCIndex];
+    Node.Callees.clear();
+    Node.Callers.clear();
+    const int CallerSCC = static_cast<int>(SCCIndex);
+    for (int FnIdx : Node.Members) {
+      for (int CalleeIndex :
+           FunctionCalleeIndexVec[static_cast<std::size_t>(FnIdx)]) {
+        const int CalleeSCC =
+            FunctionToSCC[static_cast<std::size_t>(CalleeIndex)];
+        if (CallerSCC == CalleeSCC)
+          continue;
+        if (LastSeen[static_cast<std::size_t>(CalleeSCC)] != CallerSCC) {
+          LastSeen[static_cast<std::size_t>(CalleeSCC)] = CallerSCC;
+          Node.Callees.push_back(CalleeSCC);
+          ++CallerCounts[static_cast<std::size_t>(CalleeSCC)];
+        }
+      }
     }
+    if (Node.Callees.size() > 1)
+      std::sort(Node.Callees.begin(), Node.Callees.end());
   }
 
-  for (std::size_t SCCIndex = 0; SCCIndex < SCCs.size(); ++SCCIndex) {
-    auto &Node = SCCs[SCCIndex];
-    Node.Callers.assign(SCCCallers[SCCIndex].begin(),
-                        SCCCallers[SCCIndex].end());
-    Node.Callees.assign(SCCCallees[SCCIndex].begin(),
-                        SCCCallees[SCCIndex].end());
-    Node.RemainingGCDeps =
-        (AType == AT_BottomUp) ? Node.Callers.size() : Node.Callees.size();
-    Node.RemainingScheduleDeps =
-        (AType == AT_BottomUp) ? Node.Callees.size() : Node.Callers.size();
+  for (std::size_t SCCIndex = 0; SCCIndex < NumSCCs; ++SCCIndex)
+    SCCs[SCCIndex].Callers.reserve(CallerCounts[SCCIndex]);
+  for (std::size_t SCCIndex = 0; SCCIndex < NumSCCs; ++SCCIndex) {
+    const int CallerSCC = static_cast<int>(SCCIndex);
+    for (int CalleeSCC : SCCs[SCCIndex].Callees)
+      SCCs[static_cast<std::size_t>(CalleeSCC)].Callers.push_back(CallerSCC);
+  }
+
+  resetSCCRunCounters();
+}
+
+void PipelineScheduler::resetSCCRunCounters() {
+  for (auto &Node : SCCs) {
+    Node.RemainingGCDeps = static_cast<unsigned>(
+        (AType == AT_BottomUp) ? Node.Callers.size() : Node.Callees.size());
+    Node.RemainingScheduleDeps = static_cast<unsigned>(
+        (AType == AT_BottomUp) ? Node.Callees.size() : Node.Callers.size());
     Node.Executed = false;
   }
 }
 
 std::vector<const Function *>
 PipelineScheduler::getOrderedSCCFunctions(int SCCIndex) const {
+  const auto &Members = SCCs[static_cast<std::size_t>(SCCIndex)].Members;
   std::vector<const Function *> OrderedFunctions;
-  for (int FunctionIndex : SCCs[static_cast<std::size_t>(SCCIndex)].Members)
+  OrderedFunctions.reserve(Members.size());
+  for (int FunctionIndex : Members)
     OrderedFunctions.push_back(
         Functions[static_cast<std::size_t>(FunctionIndex)]);
   return OrderedFunctions;
@@ -568,7 +634,7 @@ PipelineScheduler::getOrderedSCCFunctions(int SCCIndex) const {
 void PipelineScheduler::maybeReleaseSCC(int SCCIndex,
                                         std::size_t &NumGCTasksAdded) {
   for (int FunctionIndex : SCCs[static_cast<std::size_t>(SCCIndex)].Members)
-    FunctionToRelease.insert(
+    FunctionToRelease.push_back(
         Functions[static_cast<std::size_t>(FunctionIndex)]);
 
   PendingReleaseCountForDump.store(
@@ -580,7 +646,7 @@ void PipelineScheduler::maybeReleaseSCC(int SCCIndex,
 
 void PipelineScheduler::maybeReleaseFunction(
     const Function *F, std::size_t &NumGCTasksAdded) {
-  FunctionToRelease.insert(F);
+  FunctionToRelease.push_back(F);
   PendingReleaseCountForDump.store(
       static_cast<std::uint32_t>(FunctionToRelease.size()),
       std::memory_order_relaxed);
@@ -592,10 +658,11 @@ void PipelineScheduler::scheduleGCBatch(std::size_t &NumGCTasksAdded) {
   if (FunctionToRelease.empty())
     return;
 
-  auto GTask =
-      std::make_shared<GCTask>(FunctionToRelease, GCCallback, ClientContext);
-  executeTask(GTask);
-  FunctionToRelease.clear();
+  std::vector<const Function *> Batch;
+  Batch.swap(FunctionToRelease);
+  FunctionToRelease.reserve(GCBatchSize);
+  executeTask(
+      std::make_shared<GCTask>(std::move(Batch), GCCallback, ClientContext));
   PendingReleaseCountForDump.store(0, std::memory_order_relaxed);
   ++NumGCTasksAdded;
 }

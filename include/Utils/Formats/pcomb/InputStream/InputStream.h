@@ -23,19 +23,24 @@ public:
   bool isEOF() const { return str.empty(); }
 
   const char *getRawBuffer() const { return str.data(); }
+  llvm::StringRef getStringRef() const { return str; }
+  size_t size() const { return str.size(); }
 
   InputStream consume(size_t n) const {
     assert(n <= str.size());
+    if (n == 0)
+      return *this;
     auto newPos = pos;
-    for (auto i = 0u; i < n; ++i) {
-      auto ch = str[i];
-      if (ch == '\n') {
+    const char *data = str.data();
+    for (size_t i = 0; i < n; ++i) {
+      if (data[i] == '\n') {
         ++newPos.row;
         newPos.col = 1;
-      } else
+      } else {
         ++newPos.col;
+      }
     }
-    return InputStream(str.substr(n), newPos);
+    return InputStream(str.drop_front(n), newPos);
   }
 
   size_t getLineNumber() const { return pos.row; }

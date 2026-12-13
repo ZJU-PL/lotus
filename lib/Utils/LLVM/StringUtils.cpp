@@ -1,5 +1,7 @@
 #include "Utils/LLVM/StringUtils.h"
 
+#include <charconv>
+
 using namespace std;
 
 // Removes the given prefix from the string if present. Returns true if removed.
@@ -14,23 +16,20 @@ bool remove_prefix(StringRef &str, StringRef prefix) {
 
 // Draws a line of the given length using the specified character.
 static void draw_line_with(raw_ostream &O, int length, char sym) {
-  const int BUF_SIZE = 64;
+  if (length <= 0)
+    return;
+  constexpr int BUF_SIZE = 64;
   char buf[BUF_SIZE];
+  std::memset(buf, sym, BUF_SIZE);
 
-  int times = length / (BUF_SIZE - 1);
-  int remainder = length - (BUF_SIZE - 1) * times;
+  int times = length / BUF_SIZE;
+  int remainder = length - BUF_SIZE * times;
 
-  // Fill the buffer quickly
-  memset(buf, sym, BUF_SIZE - 1);
-  buf[BUF_SIZE - 1] = 0;
-
-  // Batch output to save time for generating long separate line
   for (; times > 0; --times)
-    O << buf;
+    O.write(buf, BUF_SIZE);
 
-  // Output the remaining section
-  buf[remainder] = 0;
-  O << buf;
+  if (remainder > 0)
+    O.write(buf, static_cast<size_t>(remainder));
 }
 
 // Draws a separator line with optional newline.
@@ -105,49 +104,68 @@ const char *ordinal_suffix(int n) {
 
 // Returns a number with its ordinal suffix as a string.
 std::string ordinal_string(int n) {
-  return format_str("%d%s", n, ordinal_suffix(n));
+  char buf[24];
+  auto [ptr, ec] = std::to_chars(buf, buf + 16, n);
+  const char *suffix = ordinal_suffix(n);
+  ptr[0] = suffix[0];
+  ptr[1] = suffix[1];
+  return std::string(buf, static_cast<size_t>((ptr - buf) + 2));
 }
 
 // Converts an integer to its binary string representation.
 std::string to_binary_string(int n) {
-  std::string r;
+  char buf[64];
+  char *p = buf + sizeof(buf);
   while (n != 0) {
-    r.insert(0, (n % 2 == 0 ? "0" : "1"));
+    *--p = (n % 2 == 0) ? '0' : '1';
     n /= 2;
   }
-  return r;
+  return std::string(p, buf + sizeof(buf));
 }
 
 // Escapes special characters in a string for HTML output.
 string html_escape_string(const string &data) {
-  std::string buffer;
-  buffer.reserve(data.size() * 1.5);
+  size_t pos = data.find_first_of(" &\"'<>");
+  if (pos == std::string::npos)
+    return data;
 
-  for (size_t pos = 0; pos != data.size(); ++pos) {
+  std::string buffer;
+  buffer.reserve(data.size() + (data.size() >> 1));
+  size_t last = 0;
+  const size_t len = data.size();
+
+  while (pos != std::string::npos) {
+    if (pos > last)
+      buffer.append(data.data() + last, pos - last);
     switch (data[pos]) {
     case ' ':
-      buffer.append("&nbsp;");
+      buffer.append("&nbsp;", 6);
       break;
     case '&':
-      buffer.append("&amp;");
+      buffer.append("&amp;", 5);
       break;
     case '\"':
-      buffer.append("&quot;");
+      buffer.append("&quot;", 6);
       break;
     case '\'':
-      buffer.append("&#39;");
+      buffer.append("&#39;", 5);
       break;
     case '<':
-      buffer.append("&lt;");
+      buffer.append("&lt;", 4);
       break;
     case '>':
-      buffer.append("&gt;");
+      buffer.append("&gt;", 4);
       break;
     default:
-      buffer.append(&data[pos], 1);
+      buffer.push_back(data[pos]);
       break;
     }
+    last = pos + 1;
+    pos = data.find_first_of(" &\"'<>", last);
   }
+
+  if (last < len)
+    buffer.append(data.data() + last, len - last);
 
   return buffer;
 }

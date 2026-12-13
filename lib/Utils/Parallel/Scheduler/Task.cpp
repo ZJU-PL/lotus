@@ -1,30 +1,36 @@
 #include "Utils/Parallel/Scheduler/Task.h"
 
-#include <sstream>
-
 using namespace llvm;
 
 std::string FunctionTask::toString() {
-  std::ostringstream Oss;
   if (Func && Func->hasName()) {
-    Oss << "FunctionTask[" << Func->getName().str() << "]";
-  } else {
-    Oss << "FunctionTask[anonymous]";
+    llvm::StringRef Name = Func->getName();
+    std::string Out;
+    Out.reserve(14 + Name.size());
+    Out.append("FunctionTask[");
+    Out.append(Name.data(), Name.size());
+    Out.push_back(']');
+    return Out;
   }
-  return Oss.str();
+  return "FunctionTask[anonymous]";
 }
 
 std::string SCCFunctionTask::toString() {
-  std::ostringstream Oss;
-  Oss << "SCCFunctionTask[" << Funcs.size() << " functions";
-  if (!Funcs.empty() && Funcs.front() && Funcs.front()->hasName())
-    Oss << ", first=" << Funcs.front()->getName().str();
-  Oss << "]";
-  return Oss.str();
+  std::string Out = "SCCFunctionTask[";
+  Out += std::to_string(Funcs.size());
+  Out += " functions";
+  if (!Funcs.empty() && Funcs.front() && Funcs.front()->hasName()) {
+    llvm::StringRef Name = Funcs.front()->getName();
+    Out += ", first=";
+    Out.append(Name.data(), Name.size());
+  }
+  Out.push_back(']');
+  return Out;
 }
 
 std::string GCTask::toString() {
-  std::ostringstream Oss;
-  Oss << "GCTask[" << FuncSet.size() << " functions]";
-  return Oss.str();
+  std::string Out = "GCTask[";
+  Out += std::to_string(FuncVec.size());
+  Out += " functions]";
+  return Out;
 }

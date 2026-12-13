@@ -10,14 +10,31 @@
 
 #include <algorithm>
 #include <array>
+#include <cstdint>
 #include <functional>
+#include <iterator>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace lotus {
+
+namespace detail {
+inline size_t mixShardHash(size_t h) noexcept {
+  // Avalanche bits so aligned pointers (whose low 3-4 bits are always 0)
+  // distribute uniformly across power-of-two shard counts.
+  uint64_t x = static_cast<uint64_t>(h);
+  x ^= x >> 33;
+  x *= 0xff51afd7ed558ccdULL;
+  x ^= x >> 33;
+  x *= 0xc4ceb9fe1a85ec53ULL;
+  x ^= x >> 33;
+  return static_cast<size_t>(x);
+}
+} // namespace detail
 
 // ============================================================================
 // Thread-Safe Set
@@ -32,6 +49,11 @@ public:
   bool insert(const T &value) {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_set.insert(value).second;
+  }
+
+  bool insert(T &&value) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_set.insert(std::move(value)).second;
   }
 
   bool erase(const T &value) {
@@ -50,13 +72,20 @@ public:
   }
 
   void clear() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_set.clear();
+    std::unordered_set<T> old;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      old.swap(m_set);
+    }
   }
 
   std::vector<T> snapshot() const {
     std::lock_guard<std::mutex> lock(m_mutex);
-    return std::vector<T>(m_set.begin(), m_set.end());
+    std::vector<T> result;
+    result.reserve(m_set.size());
+    for (const auto &item : m_set)
+      result.push_back(item);
+    return result;
   }
 
   // For iteration (read-only operations). The callback executes while the set
@@ -81,14 +110,12 @@ private:
 public:
   bool insert_or_assign(const K &key, const V &value) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_map.find(key);
-    if (it != m_map.end()) {
-      it->second = value;
-      return false; // Updated existing
-    } else {
-      m_map[key] = value;
-      return true; // Inserted new
-    }
+    return m_map.insert_or_assign(key, value).second;
+  }
+
+  bool insert_or_assign(const K &key, V &&value) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return m_map.insert_or_assign(key, std::move(value)).second;
   }
 
   bool erase(const K &key) {
@@ -113,8 +140,11 @@ public:
   }
 
   void clear() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_map.clear();
+    std::unordered_map<K, V> old;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      old.swap(m_map);
+    }
   }
 
   std::unordered_map<K, V> snapshot() const {
@@ -144,18 +174,7 @@ public:
   // Returns true if any new element was added
   template <typename T> bool union_with(const K &key, const T &new_element) {
     std::lock_guard<std::mutex> lock(m_mutex);
-    auto it = m_map.find(key);
-    if (it != m_map.end()) {
-      // Key exists - perform set union
-      auto result = it->second.insert(new_element);
-      return result.second; // true if element was newly inserted
-    } else {
-      // Key doesn't exist - create new set with element
-      V new_set;
-      new_set.insert(new_element);
-      m_map[key] = new_set;
-      return true;
-    }
+    return m_map.try_emplace(key).first->second.insert(new_element).second;
   }
 };
 
@@ -174,6 +193,16 @@ public:
     m_vector.push_back(value);
   }
 
+  void push_back(T &&value) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_vector.push_back(std::move(value));
+  }
+
+  template <typename... Args> void emplace_back(Args &&...args) {
+    std::lock_guard<std::mutex> lock(m_mutex);
+    m_vector.emplace_back(std::forward<Args>(args)...);
+  }
+
   size_t size() const {
     std::lock_guard<std::mutex> lock(m_mutex);
     return m_vector.size();
@@ -189,7 +218,7 @@ public:
     if (m_vector.empty()) {
       return std::nullopt;
     }
-    T value = m_vector.back();
+    T value = std::move(m_vector.back());
     m_vector.pop_back();
     return value;
   }
@@ -202,15 +231,19 @@ public:
     if (count > 0) {
       batch.reserve(count);
       auto begin_it = m_vector.end() - count;
-      batch.insert(batch.end(), begin_it, m_vector.end());
+      batch.insert(batch.end(), std::make_move_iterator(begin_it),
+                   std::make_move_iterator(m_vector.end()));
       m_vector.erase(begin_it, m_vector.end());
     }
     return batch;
   }
 
   void clear() {
-    std::lock_guard<std::mutex> lock(m_mutex);
-    m_vector.clear();
+    std::vector<T> old;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      old.swap(m_vector);
+    }
   }
 
   std::vector<T> snapshot() const {
@@ -223,12 +256,11 @@ public:
 // Sharded Map for Reduced Lock Contention
 // ============================================================================
 
-// Sharded map uses multiple independent locks to reduce contention
-// in highly concurrent scenarios. The template parameter NumShards
-// controls the number of shards (default: 64).
+// Sharded map uses multiple independent cache-line-isolated locks to reduce
+// contention in highly concurrent scenarios.
 template <typename K, typename V, size_t NumShards = 64> class ShardedMap {
 private:
-  struct Shard {
+  struct alignas(64) Shard {
     mutable std::mutex mutex;
     std::unordered_map<K, V> map;
   };
@@ -236,7 +268,7 @@ private:
   std::array<Shard, NumShards> m_shards;
 
   size_t get_shard_index(const K &key) const {
-    return std::hash<K>{}(key) % NumShards;
+    return detail::mixShardHash(std::hash<K>{}(key)) % NumShards;
   }
 
   Shard &get_shard(const K &key) { return m_shards[get_shard_index(key)]; }
@@ -249,14 +281,13 @@ public:
   bool insert_or_assign(const K &key, const V &value) {
     auto &shard = get_shard(key);
     std::lock_guard<std::mutex> lock(shard.mutex);
-    auto it = shard.map.find(key);
-    if (it != shard.map.end()) {
-      it->second = value;
-      return false;
-    } else {
-      shard.map[key] = value;
-      return true;
-    }
+    return shard.map.insert_or_assign(key, value).second;
+  }
+
+  bool insert_or_assign(const K &key, V &&value) {
+    auto &shard = get_shard(key);
+    std::lock_guard<std::mutex> lock(shard.mutex);
+    return shard.map.insert_or_assign(key, std::move(value)).second;
   }
 
   std::optional<V> get(const K &key) const {
@@ -283,8 +314,11 @@ public:
 
   void clear() {
     for (auto &shard : m_shards) {
-      std::lock_guard<std::mutex> lock(shard.mutex);
-      shard.map.clear();
+      std::unordered_map<K, V> old;
+      {
+        std::lock_guard<std::mutex> lock(shard.mutex);
+        old.swap(shard.map);
+      }
     }
   }
 
@@ -301,16 +335,7 @@ public:
   template <typename T> bool union_with(const K &key, const T &new_element) {
     auto &shard = get_shard(key);
     std::lock_guard<std::mutex> lock(shard.mutex);
-    auto it = shard.map.find(key);
-    if (it != shard.map.end()) {
-      auto result = it->second.insert(new_element);
-      return result.second;
-    } else {
-      V new_set;
-      new_set.insert(new_element);
-      shard.map[key] = new_set;
-      return true;
-    }
+    return shard.map.try_emplace(key).first->second.insert(new_element).second;
   }
 };
 

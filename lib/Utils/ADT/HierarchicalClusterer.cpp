@@ -3,11 +3,9 @@
 #include "Utils/FastCluster/FastCluster.h"
 
 #include <algorithm>
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <numeric>
-#include <unordered_set>
 #include <vector>
 
 namespace lotus {
@@ -15,39 +13,34 @@ namespace utils {
 namespace {
 
 constexpr double kOccurrenceEpsilon = 0.0001;
+constexpr std::uint32_t kInvalidIndex = std::numeric_limits<std::uint32_t>::max();
 
-/// Index into the condensed (upper triangle) distance matrix. Requires i < j.
-std::size_t condensedIndex(std::size_t n, std::size_t i, std::size_t j) {
-  return n * (n - 1) / 2 - (n - i) * (n - i - 1) / 2 + j - i - 1;
+/// Row base in the condensed (upper triangle) distance matrix such that
+/// entry (i, j) with i < j is at rowBase + j.
+inline std::size_t condensedRowBase(std::size_t n, std::size_t i) {
+  return n * (n - 1) / 2 - (n - i) * (n - i - 1) / 2 - i - 1;
 }
 
-std::size_t wordsFor(std::size_t count, std::size_t wordBits) {
+inline std::size_t wordsFor(std::size_t count, std::size_t wordBits) {
   return count == 0 ? 0 : (count - 1) / wordBits + 1;
 }
 
-double
-wordSpanForSet(const HierarchicalClusterer::Set &set,
-               const std::unordered_map<std::uint32_t, std::uint32_t> &denseOf,
-               const std::vector<std::uint32_t> &rankOfDense,
-               std::size_t wordBits) {
-  if (set.objects.empty())
-    return 0.0;
-  std::uint32_t low = std::numeric_limits<std::uint32_t>::max();
-  std::uint32_t high = 0;
-  for (std::uint32_t object : set.objects) {
-    const std::uint32_t rank = rankOfDense[denseOf.at(object)];
-    low = std::min(low, rank);
-    high = std::max(high, rank);
-  }
-  const double words =
-      static_cast<double>(high / wordBits - low / wordBits + 1);
-  return words * static_cast<double>(set.occurrences);
-}
+/// Set with object IDs mapped to ascending dense indices 0..N-1.
+struct DenseSet {
+  std::vector<std::uint32_t> objects;
+  std::size_t occurrences = 1;
+};
 
 /// One connected component of the co-occurrence graph.
 struct Region {
   std::vector<std::uint32_t> objects;  // global dense indices, ascending
   std::vector<std::size_t> setIndices; // indices into the unique set table
+};
+
+struct LocalSetSpan {
+  std::size_t offset;
+  std::size_t length;
+  std::size_t occurrences;
 };
 
 int toFastClusterMethod(HierarchicalClusterer::Linkage linkage) {
@@ -69,37 +62,39 @@ int toFastClusterMethod(HierarchicalClusterer::Linkage linkage) {
 /// SVF's distance matrix: sets that need fewer words are more similar, and
 /// repeated occurrences slightly reduce the distance so that frequently seen
 /// combinations win ties.
-std::vector<double> buildDistanceMatrix(
-    const std::vector<HierarchicalClusterer::Set> &sets,
-    const std::vector<std::size_t> &setIndices,
-    const std::unordered_map<std::uint32_t, std::uint32_t> &denseOf,
-    const std::unordered_map<std::uint32_t, std::uint32_t> &localOf,
-    std::size_t regionSize, std::size_t wordBits) {
+/// Each span in localData is strictly ascending in [0, regionSize).
+std::vector<double>
+buildDistanceMatrix(const std::vector<LocalSetSpan> &spans,
+                    const std::vector<std::uint32_t> &localData,
+                    std::size_t regionSize, std::size_t wordBits) {
   std::vector<double> distances(regionSize * (regionSize - 1) / 2,
                                 static_cast<double>(regionSize * regionSize));
 
-  for (std::size_t setIndex : setIndices) {
-    const auto &objects = sets[setIndex].objects;
-    const std::size_t occurrences =
-        std::max<std::size_t>(1, sets[setIndex].occurrences);
+  for (const LocalSetSpan &span : spans) {
+    if (span.length < 2)
+      continue;
     const double distance =
-        static_cast<double>(wordsFor(objects.size(), wordBits));
+        static_cast<double>(wordsFor(span.length, wordBits));
+    const double floorVal = distance - 1.0;
+    const double initVal = distance - kOccurrenceEpsilon;
+    const double delta =
+        static_cast<double>(span.occurrences) * kOccurrenceEpsilon;
+    const double clampMin = floorVal + kOccurrenceEpsilon;
+    const std::uint32_t *objs = localData.data() + span.offset;
+    const std::size_t len = span.length;
 
-    for (std::size_t i = 0; i < objects.size(); ++i) {
-      const std::uint32_t ii = localOf.at(denseOf.at(objects[i]));
-      for (std::size_t j = i + 1; j < objects.size(); ++j) {
-        const std::uint32_t jj = localOf.at(denseOf.at(objects[j]));
-        const std::size_t low = std::min(ii, jj);
-        const std::size_t high = std::max(ii, jj);
-        double &existing = distances[condensedIndex(regionSize, low, high)];
+    for (std::size_t i = 0; i + 1 < len; ++i) {
+      const std::uint32_t ii = objs[i];
+      double *row = distances.data() + condensedRowBase(regionSize, ii);
+      for (std::size_t j = i + 1; j < len; ++j) {
+        double &existing = row[objs[j]];
         if (distance < existing)
-          existing = distance - kOccurrenceEpsilon;
-        if (distance == std::ceil(existing)) {
-          if (existing - static_cast<double>(occurrences) * kOccurrenceEpsilon >
-              std::floor(existing)) {
-            existing -= static_cast<double>(occurrences) * kOccurrenceEpsilon;
+          existing = initVal;
+        if (existing > floorVal && existing <= distance) {
+          if (existing - delta > floorVal) {
+            existing -= delta;
           } else {
-            existing = std::floor(existing) + kOccurrenceEpsilon;
+            existing = clampMin;
           }
         }
       }
@@ -113,11 +108,12 @@ std::vector<double> buildDistanceMatrix(
 /// and merge[(n-1)+i] the right child. Negative children are leaves
 /// (-1 .. -n).
 bool traverseDendrogram(const std::vector<int> &merge, std::size_t n,
-                        std::vector<std::uint32_t> &localRank) {
+                        std::vector<std::uint32_t> &localRank,
+                        std::vector<char> &visited, std::vector<int> &stack) {
   if (n < 2)
     return false;
-  std::vector<char> visited(n, 0);
-  std::vector<int> stack;
+  visited.assign(n, 0);
+  stack.clear();
   stack.push_back(static_cast<int>(n - 1));
   std::uint32_t next = 0;
 
@@ -154,7 +150,12 @@ HierarchicalClusterer::cluster(const std::vector<Set> &sets,
 
   // Universal object universe, ascending. Objects outside all sets still get a
   // rank so the caller can remap them without special cases.
-  std::vector<ObjectId> universe = objects;
+  std::size_t totalObjects = objects.size();
+  for (const Set &set : sets)
+    totalObjects += set.objects.size();
+  std::vector<ObjectId> universe;
+  universe.reserve(totalObjects);
+  universe.insert(universe.end(), objects.begin(), objects.end());
   for (const Set &set : sets)
     universe.insert(universe.end(), set.objects.begin(), set.objects.end());
   std::sort(universe.begin(), universe.end());
@@ -165,134 +166,168 @@ HierarchicalClusterer::cluster(const std::vector<Set> &sets,
     return result;
   }
 
-  // Dense indexes: ascending original ID order, SVF's DENSE allocation.
-  std::unordered_map<ObjectId, std::uint32_t> denseOf;
-  denseOf.reserve(universe.size() * 2);
-  for (std::size_t i = 0; i < universe.size(); ++i)
-    denseOf.emplace(universe[i], static_cast<std::uint32_t>(i));
+  const std::size_t numUniverse = universe.size();
+  const ObjectId minId = universe.front();
+  const std::uint64_t idSpan =
+      static_cast<std::uint64_t>(universe.back()) - minId + 1ULL;
+  const bool useDirectDense = idSpan <= static_cast<std::uint64_t>(numUniverse) * 4ULL &&
+                              idSpan <= (1ULL << 26);
 
-  // Deduplicate sets (defensively) and accumulate occurrences.
-  std::vector<Set> uniqueSets;
+  std::vector<std::uint32_t> directDense;
+  std::unordered_map<ObjectId, std::uint32_t> denseMap;
+  if (useDirectDense) {
+    directDense.assign(static_cast<std::size_t>(idSpan), kInvalidIndex);
+    for (std::size_t i = 0; i < numUniverse; ++i)
+      directDense[universe[i] - minId] = static_cast<std::uint32_t>(i);
+  } else {
+    denseMap.reserve(numUniverse * 2);
+    for (std::size_t i = 0; i < numUniverse; ++i)
+      denseMap.emplace(universe[i], static_cast<std::uint32_t>(i));
+  }
+
+  auto toDense = [&](ObjectId id) -> std::uint32_t {
+    if (useDirectDense)
+      return directDense[id - minId];
+    return denseMap.find(id)->second;
+  };
+
+  // Canonicalize sets directly into ascending dense indices and merge duplicates.
+  std::vector<DenseSet> uniqueSets;
   uniqueSets.reserve(sets.size());
   {
-    // Map from canonical (sorted) set to its position in uniqueSets.
-    struct VectorLess {
-      bool operator()(const std::vector<ObjectId> &lhs,
-                      const std::vector<ObjectId> &rhs) const {
-        return std::lexicographical_compare(lhs.begin(), lhs.end(), rhs.begin(),
-                                            rhs.end());
-      }
-    };
-    std::vector<std::pair<std::vector<ObjectId>, std::size_t>> canonical;
+    std::vector<DenseSet> canonical;
     canonical.reserve(sets.size());
     for (const Set &set : sets) {
       if (set.objects.empty())
         continue;
-      std::vector<ObjectId> sorted = set.objects;
-      std::sort(sorted.begin(), sorted.end());
-      sorted.erase(std::unique(sorted.begin(), sorted.end()), sorted.end());
-      // Drop IDs that are not part of the universe (defensive).
-      sorted.erase(std::remove_if(sorted.begin(), sorted.end(),
-                                  [&](ObjectId id) {
-                                    return denseOf.find(id) == denseOf.end();
-                                  }),
-                   sorted.end());
-      if (sorted.empty())
-        continue;
-      canonical.emplace_back(std::move(sorted),
-                             std::max<std::size_t>(1, set.occurrences));
+      std::vector<std::uint32_t> denseObjs;
+      denseObjs.reserve(set.objects.size());
+      for (ObjectId id : set.objects)
+        denseObjs.push_back(toDense(id));
+      std::sort(denseObjs.begin(), denseObjs.end());
+      denseObjs.erase(std::unique(denseObjs.begin(), denseObjs.end()),
+                      denseObjs.end());
+      canonical.push_back(
+          DenseSet{std::move(denseObjs), std::max<std::size_t>(1, set.occurrences)});
     }
 
-    std::stable_sort(canonical.begin(), canonical.end(),
-                     [](const auto &lhs, const auto &rhs) {
-                       return VectorLess{}(lhs.first, rhs.first);
-                     });
+    std::sort(canonical.begin(), canonical.end(),
+              [](const DenseSet &lhs, const DenseSet &rhs) {
+                return lhs.objects < rhs.objects;
+              });
     for (auto &entry : canonical) {
-      if (!uniqueSets.empty() && uniqueSets.back().objects == entry.first) {
-        uniqueSets.back().occurrences += entry.second;
+      if (!uniqueSets.empty() && uniqueSets.back().objects == entry.objects) {
+        uniqueSets.back().occurrences += entry.occurrences;
       } else {
-        uniqueSets.push_back(Set{entry.first, entry.second});
+        uniqueSets.push_back(std::move(entry));
       }
     }
   }
 
-  result.stats.objects = universe.size();
+  // Free denseMap early if used; all subsequent steps operate on dense indices.
+  std::unordered_map<ObjectId, std::uint32_t>().swap(denseMap);
+  std::vector<std::uint32_t>().swap(directDense);
+
+  result.stats.objects = numUniverse;
   result.stats.uniqueSets = uniqueSets.size();
   result.stats.bestLinkage = Linkage::Complete;
 
-  // Co-occurrence graph over dense indexes. A star per set is enough for
-  // connected components and avoids a quadratic blow-up on large sets.
-  std::vector<std::vector<std::uint32_t>> neighbours(universe.size());
-  for (const Set &set : uniqueSets) {
-    if (set.objects.size() < 2)
-      continue;
-    const std::uint32_t first = denseOf.at(set.objects.front());
-    for (std::size_t i = 1; i < set.objects.size(); ++i) {
-      const std::uint32_t other = denseOf.at(set.objects[i]);
-      neighbours[first].push_back(other);
-      neighbours[other].push_back(first);
-    }
-  }
-
+  // Connected components over dense indices using flat Union-Find.
   std::vector<Region> regions;
-  std::vector<std::uint32_t> regionOf(
-      universe.size(), std::numeric_limits<std::uint32_t>::max());
+  std::vector<std::uint32_t> regionOf(numUniverse, 0);
   if (options.regionObjects) {
-    std::vector<std::uint32_t> stack;
-    for (std::size_t start = 0; start < universe.size(); ++start) {
-      if (regionOf[start] != std::numeric_limits<std::uint32_t>::max())
+    std::vector<std::uint32_t> ufParent(numUniverse);
+    std::iota(ufParent.begin(), ufParent.end(), 0u);
+    std::vector<std::uint8_t> ufRank(numUniverse, 0);
+
+    auto ufFind = [&](std::uint32_t x) -> std::uint32_t {
+      while (ufParent[x] != x) {
+        ufParent[x] = ufParent[ufParent[x]];
+        x = ufParent[x];
+      }
+      return x;
+    };
+
+    for (const DenseSet &set : uniqueSets) {
+      if (set.objects.size() < 2)
         continue;
-      const std::uint32_t label = static_cast<std::uint32_t>(regions.size());
-      Region region;
-      stack.clear();
-      stack.push_back(static_cast<std::uint32_t>(start));
-      regionOf[start] = label;
-      while (!stack.empty()) {
-        const std::uint32_t current = stack.back();
-        stack.pop_back();
-        region.objects.push_back(current);
-        for (std::uint32_t next : neighbours[current]) {
-          if (regionOf[next] == std::numeric_limits<std::uint32_t>::max()) {
-            regionOf[next] = label;
-            stack.push_back(next);
-          }
+      std::uint32_t rootA = ufFind(set.objects.front());
+      for (std::size_t i = 1; i < set.objects.size(); ++i) {
+        std::uint32_t rootB = ufFind(set.objects[i]);
+        if (rootA == rootB)
+          continue;
+        if (ufRank[rootA] < ufRank[rootB]) {
+          ufParent[rootA] = rootB;
+          rootA = rootB;
+        } else {
+          ufParent[rootB] = rootA;
+          if (ufRank[rootA] == ufRank[rootB])
+            ++ufRank[rootA];
         }
       }
-      std::sort(region.objects.begin(), region.objects.end());
-      regions.push_back(std::move(region));
     }
+
+    std::vector<std::uint32_t> rootToRegion(numUniverse, kInvalidIndex);
+    std::vector<std::uint32_t> regionSizes;
+    for (std::size_t i = 0; i < numUniverse; ++i) {
+      const std::uint32_t root = ufFind(static_cast<std::uint32_t>(i));
+      std::uint32_t label = rootToRegion[root];
+      if (label == kInvalidIndex) {
+        label = static_cast<std::uint32_t>(regionSizes.size());
+        rootToRegion[root] = label;
+        regionSizes.push_back(0);
+      }
+      regionOf[i] = label;
+      ++regionSizes[label];
+    }
+
+    regions.resize(regionSizes.size());
+    for (std::size_t r = 0; r < regionSizes.size(); ++r)
+      regions[r].objects.reserve(regionSizes[r]);
+    for (std::size_t i = 0; i < numUniverse; ++i)
+      regions[regionOf[i]].objects.push_back(static_cast<std::uint32_t>(i));
   } else {
-    Region region;
-    region.objects.resize(universe.size());
-    std::iota(region.objects.begin(), region.objects.end(), 0u);
-    regions.push_back(std::move(region));
+    regions.resize(1);
+    regions[0].objects.resize(numUniverse);
+    std::iota(regions[0].objects.begin(), regions[0].objects.end(), 0u);
   }
 
   // Attach each set to the region its objects belong to.
   for (std::size_t setIndex = 0; setIndex < uniqueSets.size(); ++setIndex) {
-    const std::uint32_t first =
-        denseOf.at(uniqueSets[setIndex].objects.front());
+    const std::uint32_t first = uniqueSets[setIndex].objects.front();
     regions[regionOf[first]].setIndices.push_back(setIndex);
   }
 
-  regions.erase(std::remove_if(regions.begin(), regions.end(),
-                               [](const Region &region) {
-                                 return region.objects.empty();
-                               }),
-                regions.end());
-
-  std::vector<std::uint32_t> rankOf(universe.size(), 0);
+  std::vector<std::uint32_t> rankOf(numUniverse, 0);
+  std::vector<std::uint32_t> localOf(numUniverse, 0);
   std::uint32_t allocCounter = 0;
+
+  // Reusable scratch buffers across regions/linkages.
+  std::vector<LocalSetSpan> localSpans;
+  std::vector<std::uint32_t> localData;
+  std::vector<int> merge;
+  std::vector<double> height;
+  std::vector<double> scratch;
+  std::vector<std::uint32_t> localRank;
+  std::vector<char> visited;
+  std::vector<int> dfsStack;
+
+  Linkage methodsBuf[3];
+  std::size_t numMethods = 0;
+  if (options.linkage == Linkage::Best) {
+    methodsBuf[0] = Linkage::Single;
+    methodsBuf[1] = Linkage::Complete;
+    methodsBuf[2] = Linkage::Average;
+    numMethods = 3;
+  } else {
+    methodsBuf[0] = options.linkage;
+    numMethods = 1;
+  }
 
   for (Region &region : regions) {
     const std::size_t regionSize = region.objects.size();
-
-    // Local index within the region, ascending original object ID. Keyed by
-    // dense index and sized by the region, not the whole universe.
-    std::unordered_map<std::uint32_t, std::uint32_t> localOf;
-    localOf.reserve(region.objects.size() * 2);
-    for (std::size_t i = 0; i < region.objects.size(); ++i)
-      localOf.emplace(region.objects[i], static_cast<std::uint32_t>(i));
+    if (regionSize == 0)
+      continue;
 
     auto assignIdentity = [&]() {
       for (std::uint32_t dense : region.objects)
@@ -315,51 +350,64 @@ HierarchicalClusterer::cluster(const std::vector<Set> &sets,
     result.stats.largestClusteredRegion =
         std::max(result.stats.largestClusteredRegion, regionSize);
 
-    std::vector<double> distances = buildDistanceMatrix(
-        uniqueSets, region.setIndices, denseOf, localOf, regionSize, wordBits);
+    // Map dense index -> local index [0, regionSize) in flat array (no hash table).
+    for (std::size_t i = 0; i < regionSize; ++i)
+      localOf[region.objects[i]] = static_cast<std::uint32_t>(i);
 
-    std::vector<Linkage> methods;
-    if (options.linkage == Linkage::Best)
-      methods = {Linkage::Single, Linkage::Complete, Linkage::Average};
-    else
-      methods = {options.linkage};
+    // Flatten sets for this region into contiguous ascending local indices once.
+    localSpans.clear();
+    localSpans.reserve(region.setIndices.size());
+    std::size_t totalLocalElems = 0;
+    for (std::size_t setIndex : region.setIndices)
+      totalLocalElems += uniqueSets[setIndex].objects.size();
+    localData.clear();
+    localData.reserve(totalLocalElems);
+    for (std::size_t setIndex : region.setIndices) {
+      const DenseSet &set = uniqueSets[setIndex];
+      const std::size_t offset = localData.size();
+      for (std::uint32_t dense : set.objects)
+        localData.push_back(localOf[dense]);
+      localSpans.push_back(
+          LocalSetSpan{offset, set.objects.size(), set.occurrences});
+    }
 
-    bool found = false;
-    std::vector<std::uint32_t> bestLocal;
-    double bestWords = std::numeric_limits<double>::infinity();
-    Linkage bestMethod = Linkage::Complete;
+    std::vector<double> distances =
+        buildDistanceMatrix(localSpans, localData, regionSize, wordBits);
 
     // The ascending order is always a candidate: clustering must not make a
     // region worse than the allocation order it started from.
-    {
-      std::vector<std::uint32_t> identityLocal(regionSize);
-      std::iota(identityLocal.begin(), identityLocal.end(), 0u);
-      double words = 0.0;
-      for (std::size_t setIndex : region.setIndices) {
-        const Set &set = uniqueSets[setIndex];
-        std::uint32_t low = std::numeric_limits<std::uint32_t>::max();
-        std::uint32_t high = 0;
-        for (ObjectId object : set.objects) {
-          const std::uint32_t local = localOf.at(denseOf.at(object));
-          low = std::min(low, local);
-          high = std::max(high, local);
-        }
-        words += static_cast<double>(high / wordBits - low / wordBits + 1) *
-                 static_cast<double>(set.occurrences);
-      }
-      bestWords = words;
-      bestLocal = std::move(identityLocal);
-      found = true;
+    // Since each localSpan is sorted ascending, its identity min/max are O(1).
+    double bestWords = 0.0;
+    for (const LocalSetSpan &span : localSpans) {
+      const std::uint32_t low = localData[span.offset];
+      const std::uint32_t high = localData[span.offset + span.length - 1];
+      bestWords += static_cast<double>(high / wordBits - low / wordBits + 1) *
+                   static_cast<double>(span.occurrences);
     }
 
-    for (Linkage method : methods) {
-      std::vector<int> merge(2 * (regionSize - 1));
-      std::vector<double> height(regionSize - 1);
-      std::vector<double> scratch =
-          distances; // fastcluster consumes the matrix
+    bool bestIsIdentity = true;
+    std::vector<std::uint32_t> bestLocal;
+    Linkage bestMethod = Linkage::Complete;
+
+    merge.resize(2 * (regionSize - 1));
+    height.resize(regionSize - 1);
+    localRank.resize(regionSize);
+
+    for (std::size_t mIdx = 0; mIdx < numMethods; ++mIdx) {
+      const Linkage method = methodsBuf[mIdx];
+      // Single linkage (MST_linkage_core) does not mutate distmat, and the last
+      // method may consume distances in place.
+      const bool mutatesDist = (method != Linkage::Single);
+      const bool needCopy = mutatesDist && (mIdx + 1 < numMethods);
+      double *distPtr = distances.data();
+      if (needCopy) {
+        scratch.assign(distances.begin(), distances.end());
+        distPtr = scratch.data();
+      }
+
       int status = 0;
       try {
-        status = hclust_fast(static_cast<int>(regionSize), scratch.data(),
+        status = hclust_fast(static_cast<int>(regionSize), distPtr,
                              toFastClusterMethod(method), merge.data(),
                              height.data());
       } catch (const std::exception &) {
@@ -368,64 +416,75 @@ HierarchicalClusterer::cluster(const std::vector<Set> &sets,
       if (status != 0)
         continue;
 
-      std::vector<std::uint32_t> localRank(regionSize, 0);
-      if (!traverseDendrogram(merge, regionSize, localRank))
+      if (!traverseDendrogram(merge, regionSize, localRank, visited, dfsStack))
         continue;
 
       // Evaluate: total words for the sets attached to this region.
       double words = 0.0;
-      for (std::size_t setIndex : region.setIndices) {
-        const Set &set = uniqueSets[setIndex];
-        std::uint32_t low = std::numeric_limits<std::uint32_t>::max();
-        std::uint32_t high = 0;
-        for (ObjectId object : set.objects) {
-          const std::uint32_t local = localOf.at(denseOf.at(object));
-          const std::uint32_t rank = localRank[local];
-          low = std::min(low, rank);
-          high = std::max(high, rank);
+      for (const LocalSetSpan &span : localSpans) {
+        const std::uint32_t *objs = localData.data() + span.offset;
+        std::uint32_t low = localRank[objs[0]];
+        std::uint32_t high = low;
+        for (std::size_t k = 1; k < span.length; ++k) {
+          const std::uint32_t rank = localRank[objs[k]];
+          if (rank < low)
+            low = rank;
+          if (rank > high)
+            high = rank;
         }
         words += static_cast<double>(high / wordBits - low / wordBits + 1) *
-                 static_cast<double>(set.occurrences);
+                 static_cast<double>(span.occurrences);
       }
 
       if (words < bestWords) {
         bestWords = words;
-        bestLocal = std::move(localRank);
+        bestLocal.swap(localRank);
+        localRank.resize(regionSize);
         bestMethod = method;
-        found = true;
+        bestIsIdentity = false;
       }
     }
 
-    if (!found) {
-      result.stats.fellBackToIdentity = true;
+    if (bestIsIdentity) {
       assignIdentity();
-      continue;
+    } else {
+      for (std::size_t i = 0; i < regionSize; ++i) {
+        const std::uint32_t dense = region.objects[i];
+        rankOf[dense] = allocCounter + bestLocal[i];
+      }
+      allocCounter += static_cast<std::uint32_t>(regionSize);
     }
-
-    for (std::size_t i = 0; i < regionSize; ++i) {
-      const std::uint32_t dense = region.objects[i];
-      rankOf[dense] = allocCounter + bestLocal[i];
-    }
-    allocCounter += static_cast<std::uint32_t>(regionSize);
     result.stats.bestLinkage = bestMethod;
   }
 
-
   // Original (ascending-order) span versus the clustered span.
-  std::vector<std::uint32_t> identityRank(universe.size());
-  std::iota(identityRank.begin(), identityRank.end(), 0u);
   double originalWords = 0.0;
   double clusteredWords = 0.0;
-  for (const Set &set : uniqueSets) {
-    originalWords += wordSpanForSet(set, denseOf, identityRank, wordBits);
-    clusteredWords += wordSpanForSet(set, denseOf, rankOf, wordBits);
+  for (const DenseSet &set : uniqueSets) {
+    const double occ = static_cast<double>(set.occurrences);
+    const std::uint32_t origLow = set.objects.front();
+    const std::uint32_t origHigh = set.objects.back();
+    originalWords +=
+        static_cast<double>(origHigh / wordBits - origLow / wordBits + 1) * occ;
+
+    std::uint32_t clLow = rankOf[set.objects[0]];
+    std::uint32_t clHigh = clLow;
+    for (std::size_t k = 1; k < set.objects.size(); ++k) {
+      const std::uint32_t r = rankOf[set.objects[k]];
+      if (r < clLow)
+        clLow = r;
+      if (r > clHigh)
+        clHigh = r;
+    }
+    clusteredWords +=
+        static_cast<double>(clHigh / wordBits - clLow / wordBits + 1) * occ;
   }
   result.stats.originalWordSpan = originalWords;
   result.stats.clusteredWordSpan = clusteredWords;
 
-  result.newToOld.resize(universe.size());
-  result.oldToNew.reserve(universe.size() * 2);
-  for (std::size_t dense = 0; dense < universe.size(); ++dense) {
+  result.newToOld.resize(numUniverse);
+  result.oldToNew.reserve(numUniverse * 2);
+  for (std::size_t dense = 0; dense < numUniverse; ++dense) {
     const std::uint32_t rank = rankOf[dense];
     const ObjectId oldId = universe[dense];
     result.newToOld[rank] = oldId;

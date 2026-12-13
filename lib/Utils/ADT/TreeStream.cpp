@@ -81,9 +81,8 @@ void TreeStreamWriter::readStream(TreeStreamID streamID,
 
   std::ifstream is(path.c_str(), std::ios::in | std::ios::binary);
   assert(is.good());
-  llvm::errs() << "finding chain for: " << streamID << "\n";
 
-  std::map<unsigned, unsigned> parents;
+  std::vector<unsigned> parents(ids, 0);
   std::vector<unsigned> roots;
   for (;;) {
     assert(is.good());
@@ -91,33 +90,24 @@ void TreeStreamWriter::readStream(TreeStreamID streamID,
     unsigned tag;
     is.read(reinterpret_cast<char *>(&id), 4);
     is.read(reinterpret_cast<char *>(&tag), 4);
-    if (tag & (1 << 31)) { // fork
-      unsigned child = tag ^ (1 << 31);
+    if (tag & (1U << 31)) { // fork
+      unsigned child = tag ^ (1U << 31);
 
       if (child == streamID) {
         roots.push_back(child);
         while (id) {
           roots.push_back(id);
-          std::map<unsigned, unsigned>::iterator it = parents.find(id);
-          assert(it != parents.end());
-          id = it->second;
+          assert(id < parents.size());
+          id = parents[id];
         }
         break;
       } else {
-        parents.insert(std::make_pair(child, id));
+        assert(child < parents.size());
+        parents[child] = id;
       }
     } else {
-      unsigned size = tag;
-      while (size--)
-        is.get();
+      is.seekg(static_cast<std::streamoff>(tag), std::ios::cur);
     }
-  }
-  {
-    llvm::errs() << "roots: ";
-    for (size_t i = 0, e = roots.size(); i < e; ++i) {
-      llvm::errs() << roots[i] << " ";
-    }
-    llvm::errs() << "\n";
   }
   is.seekg(0, std::ios::beg);
   for (;;) {
@@ -127,19 +117,20 @@ void TreeStreamWriter::readStream(TreeStreamID streamID,
     is.read(reinterpret_cast<char *>(&tag), 4);
     if (!is.good())
       break;
-    if (tag & (1 << 31)) { // fork
-      unsigned child = tag ^ (1 << 31);
+    if (tag & (1U << 31)) { // fork
+      unsigned child = tag ^ (1U << 31);
       if (id == roots.back() && roots.size() > 1 &&
           child == roots[roots.size() - 2])
         roots.pop_back();
     } else {
       unsigned size = tag;
       if (id == roots.back()) {
-        while (size--)
-          out.push_back(is.get());
+        const size_t oldSize = out.size();
+        out.resize(oldSize + size);
+        is.read(reinterpret_cast<char *>(out.data() + oldSize),
+                static_cast<std::streamsize>(size));
       } else {
-        while (size--)
-          is.get();
+        is.seekg(static_cast<std::streamoff>(size), std::ios::cur);
       }
     }
   }

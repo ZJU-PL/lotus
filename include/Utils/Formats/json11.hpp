@@ -54,6 +54,7 @@
 #include <map>
 #include <memory>
 #include <string>
+#include <variant>
 #include <vector>
 
 #ifdef _MSC_VER
@@ -88,18 +89,19 @@ public:
     using object = std::map<std::string, Json>;
 
     // Constructors for the various types of JSON value.
-    Json() noexcept;                // NUL
-    Json(std::nullptr_t) noexcept;  // NUL
-    Json(double value);             // NUMBER
-    Json(int value);                // NUMBER
-    Json(bool value);               // BOOL
-    Json(const std::string &value); // STRING
-    Json(std::string &&value);      // STRING
-    Json(const char * value);       // STRING
-    Json(const array &values);      // ARRAY
-    Json(array &&values);           // ARRAY
-    Json(const object &values);     // OBJECT
-    Json(object &&values);          // OBJECT
+    Json() noexcept : m_value(NullValue{}) {}                // NUL
+    Json(std::nullptr_t) noexcept : m_value(NullValue{}) {}  // NUL
+    Json(double value) : m_value(value) {}                   // NUMBER
+    Json(int value) : m_value(value) {}                      // NUMBER
+    Json(bool value) : m_value(value) {}                     // BOOL
+    Json(const std::string &value) : m_value(value) {}       // STRING
+    Json(std::string &&value) : m_value(std::move(value)) {} // STRING
+    Json(const char * value)
+        : m_value(std::in_place_type<std::string>, value) {} // STRING
+    Json(const array &values);                               // ARRAY
+    Json(array &&values);                                    // ARRAY
+    Json(const object &values);                              // OBJECT
+    Json(object &&values);                                   // OBJECT
 
     // Implicit constructor: anything with a to_json() function.
     template <class T, class = decltype(&T::to_json)>
@@ -123,7 +125,12 @@ public:
     Json(void *) = delete;
 
     // Accessors
-    Type type() const;
+    Type type() const {
+        static constexpr Type kTypes[] = {
+            NUL, NUMBER, NUMBER, BOOL, STRING, ARRAY, OBJECT
+        };
+        return kTypes[m_value.index()];
+    }
 
     bool is_null()   const { return type() == NUL; }
     bool is_number() const { return type() == NUMBER; }
@@ -166,14 +173,7 @@ public:
                       JsonParse strategy = JsonParse::STANDARD);
     static Json parse(const char * in,
                       std::string & err,
-                      JsonParse strategy = JsonParse::STANDARD) {
-        if (in) {
-            return parse(std::string(in), err, strategy);
-        } else {
-            err = "null input";
-            return nullptr;
-        }
-    }
+                      JsonParse strategy = JsonParse::STANDARD);
     // Parse multiple objects, concatenated or separated by whitespace
     static std::vector<Json> parse_multi(
         const std::string & in,
@@ -205,28 +205,16 @@ public:
     bool has_shape(const shape & types, std::string & err) const;
 
 private:
-    std::shared_ptr<JsonValue> m_ptr;
-};
-
-// Internal class hierarchy - JsonValue objects are not exposed to users of this API.
-class JsonValue {
-protected:
-    friend class Json;
-    friend class JsonInt;
-    friend class JsonDouble;
-    virtual Json::Type type() const = 0;
-    virtual bool equals(const JsonValue * other) const = 0;
-    virtual bool less(const JsonValue * other) const = 0;
-    virtual void dump(std::string &out) const = 0;
-    virtual double number_value() const;
-    virtual int int_value() const;
-    virtual bool bool_value() const;
-    virtual const std::string &string_value() const;
-    virtual const Json::array &array_items() const;
-    virtual const Json &operator[](size_t i) const;
-    virtual const Json::object &object_items() const;
-    virtual const Json &operator[](const std::string &key) const;
-    virtual ~JsonValue() {}
+    struct NullValue {};
+    using Storage = std::variant<
+        NullValue,
+        int,
+        double,
+        bool,
+        std::string,
+        std::shared_ptr<const array>,
+        std::shared_ptr<const object>>;
+    Storage m_value;
 };
 
 } // namespace json11

@@ -11,6 +11,7 @@ lotus_collect_test_sources(utils_tests
   StringUtilsTest.cpp
   PathExpressionsTest.cpp
   HierarchicalClustererTest.cpp
+  UtilsOptimizationCorrectnessTest.cpp
   Graph/DotWriterTest.cpp)
 
 set(LOTUS_UTILS_TEST_INCLUDE_DIRS)

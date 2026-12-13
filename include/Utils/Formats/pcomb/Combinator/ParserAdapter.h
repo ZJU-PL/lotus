@@ -10,7 +10,7 @@ namespace pcomb {
 // convert p0's result to T using the function specified by the user if
 // succeeds.
 template <typename Converter, typename ParserA>
-class ParserAdapter
+class ParserAdapter final
     : public Parser<
           std::invoke_result_t<Converter, typename ParserA::OutputType>> {
 private:
@@ -30,10 +30,10 @@ public:
 
   ResultType parse(const InputStream &input) const override {
     auto pResult = pa.parse(input);
-    auto ret = ResultType(pResult.getInputStream());
     if (pResult.success())
-      ret.setOutput(conv(std::move(pResult).getOutput()));
-    return ret;
+      return ResultType(std::move(pResult).getInputStream(),
+                        conv(std::move(pResult).getOutput()));
+    return ResultType(std::move(pResult).getInputStream());
   }
 };
 

@@ -6,7 +6,8 @@ namespace pcomb {
 
 // PredicateCharParser matches a char that satisfies a predicate and returns
 // that char as its attribute
-template <typename Pred> class PredicateCharParser : public Parser<char> {
+template <typename Pred>
+class PredicateCharParser final : public Parser<char> {
 private:
   Pred pred;
 
@@ -18,15 +19,12 @@ public:
   PredicateCharParser(Pred &&p) : pred(std::move(p)) {}
 
   ResultType parse(const InputStream &input) const override {
-    auto ret = ResultType(input);
-
     if (!input.isEOF()) {
-      auto firstChar = input.getRawBuffer()[0];
+      const char firstChar = input.getRawBuffer()[0];
       if (pred(firstChar))
-        ret = ResultType(input.consume(1), firstChar);
+        return ResultType(input.consume(1), firstChar);
     }
-
-    return ret;
+    return ResultType(input);
   }
 };
 

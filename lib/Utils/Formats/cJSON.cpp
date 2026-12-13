@@ -469,18 +469,6 @@ static unsigned char *ensure(printbuffer *const p, size_t needed) {
   return newbuffer + p->offset;
 }
 
-/* calculate the new length of the string in a printbuffer and update the offset
- */
-static void update_offset(printbuffer *const buffer) {
-  const unsigned char *buffer_pointer = NULL;
-  if ((buffer == NULL) || (buffer->buffer == NULL)) {
-    return;
-  }
-  buffer_pointer = buffer->buffer + buffer->offset;
-
-  buffer->offset += strlen((const char *)buffer_pointer);
-}
-
 /* securely comparison of floating-point variables */
 static cJSON_bool compare_double(double a, double b) {
   double maxVal = fabs(a) > fabs(b) ? fabs(a) : fabs(b);
@@ -493,10 +481,8 @@ static cJSON_bool print_number(const cJSON *const item,
   unsigned char *output_pointer = NULL;
   double d = item->valuedouble;
   int length = 0;
-  size_t i = 0;
   unsigned char number_buffer[26] = {
       0}; /* temporary buffer to print the number into */
-  unsigned char decimal_point = get_decimal_point();
   double test = 0.0;
 
   if (output_buffer == NULL) {
@@ -505,23 +491,50 @@ static cJSON_bool print_number(const cJSON *const item,
 
   /* This checks for NaN and Infinity */
   if (isnan(d) || isinf(d)) {
-    length = snprintf((char *)number_buffer, sizeof(number_buffer), "null");
-  } else if (d == (double)item->valueint) {
-    length = snprintf((char *)number_buffer, sizeof(number_buffer), "%d",
-                      item->valueint);
-  } else {
-    /* Try 15 decimal places of precision to avoid nonsignificant nonzero digits
-     */
-    length =
-        snprintf((char *)number_buffer, sizeof(number_buffer), "%1.15g", d);
-
-    /* Check whether the original double can be recovered */
-    if ((sscanf((char *)number_buffer, "%lg", &test) != 1) ||
-        !compare_double((double)test, d)) {
-      /* If not, print with 17 decimal places of precision */
-      length =
-          snprintf((char *)number_buffer, sizeof(number_buffer), "%1.17g", d);
+    output_pointer = ensure(output_buffer, 5);
+    if (output_pointer == NULL) {
+      return false;
     }
+    memcpy(output_pointer, "null", 5);
+    output_buffer->offset += 4;
+    return true;
+  }
+
+  if (d == (double)item->valueint) {
+    int v = item->valueint;
+    unsigned char rev[12];
+    int digits = 0;
+    unsigned int u =
+        (v < 0) ? (0u - (unsigned int)v) : (unsigned int)v;
+    do {
+      rev[digits++] = (unsigned char)('0' + (u % 10u));
+      u /= 10u;
+    } while (u != 0u);
+    if (v < 0) {
+      number_buffer[length++] = '-';
+    }
+    while (digits > 0) {
+      number_buffer[length++] = rev[--digits];
+    }
+    output_pointer = ensure(output_buffer, (size_t)length + 1);
+    if (output_pointer == NULL) {
+      return false;
+    }
+    memcpy(output_pointer, number_buffer, (size_t)length);
+    output_pointer[length] = '\0';
+    output_buffer->offset += (size_t)length;
+    return true;
+  }
+
+  /* Try 15 decimal places of precision to avoid nonsignificant nonzero digits */
+  length = snprintf((char *)number_buffer, sizeof(number_buffer), "%1.15g", d);
+
+  /* Check whether the original double can be recovered */
+  if ((sscanf((char *)number_buffer, "%lg", &test) != 1) ||
+      !compare_double((double)test, d)) {
+    /* If not, print with 17 decimal places of precision */
+    length =
+        snprintf((char *)number_buffer, sizeof(number_buffer), "%1.17g", d);
   }
 
   /* sprintf failed or buffer overrun occurred */
@@ -535,17 +548,18 @@ static cJSON_bool print_number(const cJSON *const item,
     return false;
   }
 
-  /* copy the printed number to the output and replace locale
-   * dependent decimal point with '.' */
-  for (i = 0; i < ((size_t)length); i++) {
-    if (number_buffer[i] == decimal_point) {
-      output_pointer[i] = '.';
-      continue;
+  {
+    unsigned char decimal_point = get_decimal_point();
+    if (decimal_point == '.') {
+      memcpy(output_pointer, number_buffer, (size_t)length);
+    } else {
+      for (size_t i = 0; i < ((size_t)length); i++) {
+        output_pointer[i] =
+            (number_buffer[i] == decimal_point) ? '.' : number_buffer[i];
+      }
     }
-
-    output_pointer[i] = number_buffer[i];
   }
-  output_pointer[i] = '\0';
+  output_pointer[length] = '\0';
 
   output_buffer->offset += (size_t)length;
 
@@ -827,7 +841,8 @@ static cJSON_bool print_string_ptr(const unsigned char *const input,
     if (output == NULL) {
       return false;
     }
-    strcpy((char *)output, "\"\"");
+    memcpy(output, "\"\"", 3);
+    output_buffer->offset += 2;
 
     return true;
   }
@@ -866,6 +881,7 @@ static cJSON_bool print_string_ptr(const unsigned char *const input,
     memcpy(output + 1, input, output_length);
     output[output_length + 1] = '\"';
     output[output_length + 2] = '\0';
+    output_buffer->offset += output_length + 2;
 
     return true;
   }
@@ -904,17 +920,24 @@ static cJSON_bool print_string_ptr(const unsigned char *const input,
       case '\t':
         *output_pointer = 't';
         break;
-      default:
+      default: {
         /* escape and print as unicode codepoint */
-        snprintf((char *)output_pointer, sizeof(output_pointer), "u%04x",
-                 *input_pointer);
+        static const unsigned char hex_digits[] = "0123456789abcdef";
+        unsigned char c = *input_pointer;
+        output_pointer[0] = 'u';
+        output_pointer[1] = '0';
+        output_pointer[2] = '0';
+        output_pointer[3] = hex_digits[c >> 4];
+        output_pointer[4] = hex_digits[c & 0x0f];
         output_pointer += 4;
         break;
+      }
       }
     }
   }
   output[output_length + 1] = '\"';
   output[output_length + 2] = '\0';
+  output_buffer->offset += output_length + 2;
 
   return true;
 }
@@ -1097,7 +1120,6 @@ static unsigned char *print(const cJSON *const item, cJSON_bool format,
   if (!print_value(item, buffer)) {
     goto fail;
   }
-  update_offset(buffer);
 
   /* check if reallocate is available */
   if (hooks->reallocate != NULL) {
@@ -1262,7 +1284,8 @@ static cJSON_bool print_value(const cJSON *const item,
     if (output == NULL) {
       return false;
     }
-    strcpy((char *)output, "null");
+    memcpy(output, "null", 5);
+    output_buffer->offset += 4;
     return true;
 
   case cJSON_False:
@@ -1270,7 +1293,8 @@ static cJSON_bool print_value(const cJSON *const item,
     if (output == NULL) {
       return false;
     }
-    strcpy((char *)output, "false");
+    memcpy(output, "false", 6);
+    output_buffer->offset += 5;
     return true;
 
   case cJSON_True:
@@ -1278,7 +1302,8 @@ static cJSON_bool print_value(const cJSON *const item,
     if (output == NULL) {
       return false;
     }
-    strcpy((char *)output, "true");
+    memcpy(output, "true", 5);
+    output_buffer->offset += 4;
     return true;
 
   case cJSON_Number:
@@ -1290,12 +1315,13 @@ static cJSON_bool print_value(const cJSON *const item,
       return false;
     }
 
-    raw_length = strlen(item->valuestring) + sizeof("");
-    output = ensure(output_buffer, raw_length);
+    raw_length = strlen(item->valuestring);
+    output = ensure(output_buffer, raw_length + 1);
     if (output == NULL) {
       return false;
     }
-    memcpy(output, item->valuestring, raw_length);
+    memcpy(output, item->valuestring, raw_length + 1);
+    output_buffer->offset += raw_length;
     return true;
   }
 
@@ -1427,7 +1453,6 @@ static cJSON_bool print_array(const cJSON *const item,
     if (!print_value(current_element, output_buffer)) {
       return false;
     }
-    update_offset(output_buffer);
     if (current_element->next) {
       length = (size_t)(output_buffer->format ? 2 : 1);
       output_pointer = ensure(output_buffer, length + 1);
@@ -1450,6 +1475,7 @@ static cJSON_bool print_array(const cJSON *const item,
   }
   *output_pointer++ = ']';
   *output_pointer = '\0';
+  output_buffer->offset++;
   output_buffer->depth--;
 
   return true;
@@ -1601,7 +1627,6 @@ static cJSON_bool print_object(const cJSON *const item,
                           output_buffer)) {
       return false;
     }
-    update_offset(output_buffer);
 
     length = (size_t)(output_buffer->format ? 2 : 1);
     output_pointer = ensure(output_buffer, length);
@@ -1618,7 +1643,6 @@ static cJSON_bool print_object(const cJSON *const item,
     if (!print_value(current_item, output_buffer)) {
       return false;
     }
-    update_offset(output_buffer);
 
     /* print comma if not last */
     length = ((size_t)(output_buffer->format ? 1 : 0) +
@@ -1653,6 +1677,7 @@ static cJSON_bool print_object(const cJSON *const item,
   }
   *output_pointer++ = '}';
   *output_pointer = '\0';
+  output_buffer->offset += output_buffer->format ? output_buffer->depth : 1;
   output_buffer->depth--;
 
   return true;

@@ -72,10 +72,10 @@ public:
 
   // Element access
   mapped_type &operator[](const key_type &key) {
-    return vec.insert(value_type(key, mapped_type())).first->second;
+    return try_emplace(key).first->second;
   }
   mapped_type &operator[](key_type &&key) {
-    return vec.insert(value_type(std::move(key), mapped_type())).first->second;
+    return try_emplace(std::move(key)).first->second;
   }
   mapped_type &at(const key_type &key) {
     auto itr = find(key);
@@ -118,11 +118,17 @@ public:
                             });
   }
   std::pair<iterator, iterator> equal_range(const key_type &k) {
-    return std::make_pair(lower_bound(k), upper_bound(k));
+    auto lb = lower_bound(k);
+    if (lb != end() && !key_comp()(k, lb->first))
+      return std::make_pair(lb, lb + 1);
+    return std::make_pair(lb, lb);
   }
   std::pair<const_iterator, const_iterator>
   equal_range(const key_type &k) const {
-    return std::make_pair(lower_bound(k), upper_bound(k));
+    auto lb = lower_bound(k);
+    if (lb != end() && !key_comp()(k, lb->first))
+      return std::make_pair(lb, lb + 1);
+    return std::make_pair(lb, lb);
   }
 
   iterator find(const key_type &key) {
@@ -169,7 +175,7 @@ public:
     bool newKey = false;
     auto itr = lower_bound(key);
     if (itr == end() || key_comp()(key, itr->first)) {
-      itr = vec.insert(itr, value_type(key, std::forward<M>(obj)));
+      itr = vec.insert(itr, value_type(std::move(key), std::forward<M>(obj)));
       newKey = true;
     } else
       itr->second = std::forward<M>(obj);

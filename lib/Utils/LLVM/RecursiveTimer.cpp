@@ -4,30 +4,34 @@
 static unsigned DepthOfTimeRecorder = 0;
 bool RecursiveTimer::Enabled = true;
 
-// Returns a string of N indentation spaces.
-static inline std::string Tab(unsigned N) {
-  std::string Ret;
-  while (N-- > 0)
-    Ret.append("    ");
-  return Ret;
-}
-
 // Constructs a timer with a C-string prefix.
-RecursiveTimer::RecursiveTimer(const char *Prefix)
-    : Begin(std::chrono::steady_clock::now()), Prefix(Prefix) {
+RecursiveTimer::RecursiveTimer(const char *PrefixStr) {
   if (!Enabled)
     return;
+  Begin = std::chrono::steady_clock::now();
+  Prefix = PrefixStr;
   Active = true;
-  outs() << Tab(DepthOfTimeRecorder++) << Prefix << "...\n";
+  outs().indent(DepthOfTimeRecorder++ * 4) << Prefix << "...\n";
 }
 
 // Constructs a timer with a string prefix.
-RecursiveTimer::RecursiveTimer(const std::string &Prefix)
-    : Begin(std::chrono::steady_clock::now()), Prefix(Prefix) {
+RecursiveTimer::RecursiveTimer(const std::string &PrefixStr) {
   if (!Enabled)
     return;
+  Begin = std::chrono::steady_clock::now();
+  Prefix = PrefixStr;
   Active = true;
-  outs() << Tab(DepthOfTimeRecorder++) << Prefix << "...\n";
+  outs().indent(DepthOfTimeRecorder++ * 4) << Prefix << "...\n";
+}
+
+// Constructs a timer moving from an rvalue string prefix.
+RecursiveTimer::RecursiveTimer(std::string &&PrefixStr) {
+  if (!Enabled)
+    return;
+  Begin = std::chrono::steady_clock::now();
+  Prefix = std::move(PrefixStr);
+  Active = true;
+  outs().indent(DepthOfTimeRecorder++ * 4) << Prefix << "...\n";
 }
 
 // Destructor prints the elapsed time.
@@ -40,8 +44,8 @@ RecursiveTimer::~RecursiveTimer() {
           .count();
   auto Time = Milli > 1000 ? Milli / 1000 : Milli;
   const auto *Unit = Milli > 1000 ? "s" : "ms";
-  outs() << Tab(--DepthOfTimeRecorder) << Prefix << " takes " << Time << Unit
-         << "!\n";
+  outs().indent(--DepthOfTimeRecorder * 4)
+      << Prefix << " takes " << Time << Unit << "!\n";
 }
 
 // LLVM pass ID for RecursiveTimerPass.

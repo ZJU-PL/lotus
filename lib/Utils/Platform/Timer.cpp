@@ -3,7 +3,7 @@
 // Suspends the timer, recording the suspend time.
 void Timer::suspend() {
   if (!Suspended) {
-    time(&SuspendStartTime);
+    SuspendStartTime = Clock::now();
     Suspended = true;
   }
 }
@@ -11,57 +11,36 @@ void Timer::suspend() {
 // Resumes the timer, adding suspend time to total.
 void Timer::resume() {
   if (Suspended) {
-    time_t CurrTime;
-    time(&CurrTime);
-    double TimeElapsed = difftime(CurrTime, SuspendStartTime);
-    SuspendTime += TimeElapsed;
+    const TimePoint CurrTime = Clock::now();
+    const DurationT Delta = CurrTime - SuspendStartTime;
+    SuspendDuration += Delta;
+    if (HasFiniteDeadline) {
+      Deadline += Delta;
+    }
     Suspended = false;
   }
 }
 
-// Returns true if the timer has exceeded its duration or step limit.
-bool Timer::isTimeOut() {
-  if (StepsCounter == 0) {
-    StepsCounter = Steps;
+// Slow path invoked once every (Steps + 1) calls when StepsCounter reaches 0.
+bool Timer::checkTimeOutSlow() {
+  StepsCounter = Steps;
 
-    double TimeElapsed;
-
-    if (Suspended) {
-      TimeElapsed = difftime(SuspendStartTime, StartTime);
-    } else {
-      time_t CurrTime;
-      time(&CurrTime);
-      TimeElapsed = difftime(CurrTime, StartTime);
-    }
-
-    if (TimeElapsed > (Duration + SuspendTime)) {
-      return true;
-    }
-  } else {
-    StepsCounter--;
+  if (!Suspended && HasFiniteDeadline) {
+    return Clock::now() > Deadline;
   }
 
-  return false;
+  const TimePoint Ref = Suspended ? SuspendStartTime : Clock::now();
+  const double ActiveElapsed =
+      std::chrono::duration<double>(Ref - StartTime - SuspendDuration).count();
+  return ActiveElapsed > Duration;
 }
 
 double Timer::remainingSeconds() const {
-  double TimeElapsed;
-  if (Suspended) {
-    TimeElapsed = difftime(SuspendStartTime, StartTime);
-  } else {
-    time_t CurrTime;
-    time(&CurrTime);
-    TimeElapsed = difftime(CurrTime, StartTime);
-  }
-  double Remaining = (Duration + SuspendTime) - TimeElapsed;
+  const TimePoint Ref = Suspended ? SuspendStartTime : Clock::now();
+  const double ActiveElapsed =
+      std::chrono::duration<double>(Ref - StartTime - SuspendDuration).count();
+  const double Remaining = Duration - ActiveElapsed;
   return Remaining > 0.0 ? Remaining : 0.0;
-}
-
-// Checks for timeout and executes callback if needed.
-void Timer::check() {
-  if (isTimeOut()) {
-    TaskAfterTimeout();
-  }
 }
 
 void Timer::checkNow() {

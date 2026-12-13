@@ -11,6 +11,7 @@
 
 #include <charconv>
 #include <string>
+#include <string_view>
 
 namespace lotus {
 namespace pathexpressions {
@@ -54,7 +55,12 @@ public:
   }
 
   RegexToCompactTgf<L> &visit(const Literal<L> &re, Arg *arg) override {
-    addNodeLinkedToParent(re.toString(), arg);
+    linkNextNodeToParent(arg);
+    appendInt(nodeList_, nextNodeId_);
+    nodeList_.push_back(' ');
+    re.appendToString(nodeList_);
+    nodeList_.push_back('\n');
+    ++nextNodeId_;
     return *this;
   }
 
@@ -68,7 +74,14 @@ public:
     return *this;
   }
 
-  std::string toString() const { return nodeList_ + "#\n" + edgeList_; }
+  std::string toString() const {
+    std::string out;
+    out.reserve(nodeList_.size() + 2 + edgeList_.size());
+    out.append(nodeList_);
+    out.append("#\n", 2);
+    out.append(edgeList_);
+    return out;
+  }
 
 private:
   int nextNodeId_ = 0;
@@ -97,7 +110,7 @@ private:
     ++arg->childOffset_;
   }
 
-  int addNodeLinkedToParent(const std::string &label, Arg *arg) {
+  int addNodeLinkedToParent(std::string_view label, Arg *arg) {
     linkNextNodeToParent(arg);
     appendInt(nodeList_, nextNodeId_);
     nodeList_.push_back(' ');
@@ -106,7 +119,7 @@ private:
     return nextNodeId_++;
   }
 
-  RegexToCompactTgf<L> &visitAndCompact(const std::string &nodeLabel,
+  RegexToCompactTgf<L> &visitAndCompact(std::string_view nodeLabel,
                                         const IRegex<L> &node, Arg *arg,
                                         const RegexRef<L> &leftChild,
                                         const RegexRef<L> &rightChild) {

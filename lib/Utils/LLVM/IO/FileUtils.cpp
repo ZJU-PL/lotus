@@ -1,9 +1,10 @@
 #include "Utils/LLVM/FileUtils.h"
 
-#include <fstream>
+#include <cstring>
 
 #include <llvm/Support/Debug.h>
 #include <llvm/Support/FileSystem.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/Path.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -21,14 +22,11 @@ bool FileUtil::createDirectory(llvm::StringRef Directory) {
 // Writes content to a file, optionally creating parent directories.
 bool FileUtil::writeToFile(llvm::StringRef Path, llvm::StringRef ContentToWrite,
                            bool IsCreateDir) {
-  if (llvm::sys::path::has_parent_path(Path)) {
-    if (IsCreateDir) {
-      std::string Directory = llvm::sys::path::parent_path(Path).str();
-      if (!createDirectory(Directory)) {
-        errs() << "\nFailed to write to the file: " << Path
-               << " (fail to create parent directory)\n";
-        return false;
-      }
+  if (IsCreateDir && llvm::sys::path::has_parent_path(Path)) {
+    if (!createDirectory(llvm::sys::path::parent_path(Path))) {
+      errs() << "\nFailed to write to the file: " << Path
+             << " (fail to create parent directory)\n";
+      return false;
     }
   }
   int FD;
@@ -36,42 +34,42 @@ bool FileUtil::writeToFile(llvm::StringRef Path, llvm::StringRef ContentToWrite,
     errs() << "\nFailed to write to the file: " << Path
            << "(fail to create file)\n";
     return false;
-  } else {
-    llvm::raw_fd_ostream os(FD, true);
-    os << ContentToWrite;
-    os.flush();
-    os.close();
   }
+  llvm::raw_fd_ostream os(FD, true);
+  os << ContentToWrite;
+  os.close();
   return true;
 }
 
 // Gets all subdirectories of the given path.
 bool FileUtil::getSubDirectories(llvm::StringRef Path,
                                  std::vector<std::string> &SubDirectories) {
-  bool IsDir;
+  bool IsDir = false;
   if (llvm::sys::fs::is_directory(Path, IsDir)) {
     errs() << "\nFailed to judge the path " << Path << " is a directory\n";
     return false;
-  } else {
-    if (!IsDir) {
-      errs() << "\n The path " << Path << " is not a directory\n";
-      return false;
-    }
+  }
+  if (!IsDir) {
+    errs() << "\n The path " << Path << " is not a directory\n";
+    return false;
   }
 
   std::error_code EC;
   llvm::sys::fs::directory_iterator DirIt(Path, EC);
   llvm::sys::fs::directory_iterator EndIt;
-  while (!EC) {
-    bool IsDirResult;
-    llvm::sys::fs::is_directory(DirIt.operator->()->path(), IsDirResult);
+  while (!EC && DirIt != EndIt) {
+    bool IsDirResult = false;
+    const auto Type = DirIt->type();
+    if (Type == llvm::sys::fs::file_type::directory_file) {
+      IsDirResult = true;
+    } else if (Type == llvm::sys::fs::file_type::type_unknown ||
+               Type == llvm::sys::fs::file_type::symlink_file) {
+      llvm::sys::fs::is_directory(DirIt->path(), IsDirResult);
+    }
     if (IsDirResult) {
-      SubDirectories.push_back(std::string(DirIt.operator->()->path()));
+      SubDirectories.push_back(DirIt->path());
     }
     DirIt.increment(EC);
-    if (DirIt == EndIt) {
-      break;
-    }
   }
   return true;
 }
@@ -79,59 +77,30 @@ bool FileUtil::getSubDirectories(llvm::StringRef Path,
 // Reads the entire contents of a file as a string.
 std::string FileUtil::readStringFromFile(llvm::StringRef Path,
                                          bool &IsSuccess) {
-  int FD;
-  if (llvm::sys::fs::openFileForRead(Path, FD)) {
+  auto BufferOrErr = llvm::MemoryBuffer::getFile(Path);
+  if (!BufferOrErr) {
     errs() << "\nFailed to read the file: " << Path
-           << "(opening for reading)\n";
+           << " (" << BufferOrErr.getError().message() << ")\n";
     IsSuccess = false;
     return "";
   }
-
-  std::uint64_t FileSize;
-  if (llvm::sys::fs::file_size(Path, FileSize)) {
-    errs() << "\nFailed to read the file: " << Path << " (reading file size)\n";
-    IsSuccess = false;
-    return "";
-  }
-
-  if (!FileSize) {
-    IsSuccess = true;
-    return "";
-  }
-
-  std::error_code EC;
-  llvm::sys::fs::mapped_file_region MappedFile(
-      FD, llvm::sys::fs::mapped_file_region::mapmode::readonly, FileSize, 0,
-      EC);
-  if (EC) {
-    errs() << "\nFailed to read the file: " << Path
-           << " (reading file content)\n";
-    IsSuccess = false;
-    return "";
-  }
-  const char *Data = MappedFile.const_data();
+  const llvm::StringRef Content = (*BufferOrErr)->getBuffer();
   IsSuccess = true;
-  return std::string(Data);
+  return std::string(Content.data(), Content.size());
 }
 
 // Reads the entire contents of a file as a vector of characters.
 bool FileUtil::readCharVectorFromFile(llvm::StringRef Path,
                                       std::vector<char> &CharVector) {
-
-  if (!llvm::sys::fs::exists(Path)) {
+  auto BufferOrErr = llvm::MemoryBuffer::getFile(Path);
+  if (!BufferOrErr) {
     return false;
   }
-
-  std::uint64_t FileSize;
-  if (llvm::sys::fs::file_size(Path, FileSize)) {
-    return false;
+  const llvm::StringRef Content = (*BufferOrErr)->getBuffer();
+  CharVector.resize(Content.size());
+  if (!Content.empty()) {
+    std::memcpy(CharVector.data(), Content.data(), Content.size());
   }
-
-  std::ifstream File(Path.str(), std::ios::binary);
-  CharVector.reserve(FileSize);
-  CharVector.assign(std::istreambuf_iterator<char>(File),
-                    std::istreambuf_iterator<char>());
-  File.close();
   return true;
 }
 

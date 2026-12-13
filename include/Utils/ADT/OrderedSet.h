@@ -18,16 +18,16 @@ public:
   using iterator = typename vector<T>::iterator;
   using const_iterator = typename vector<T>::const_iterator;
 
-  OrderedSet() {}
+  OrderedSet() = default;
+  OrderedSet(const OrderedSet &other) = default;
+  OrderedSet(OrderedSet &&other) noexcept = default;
+  OrderedSet &operator=(const OrderedSet &other) = default;
+  OrderedSet &operator=(OrderedSet &&other) noexcept = default;
 
-  OrderedSet(const OrderedSet &other) {
-    this->vectors = std::move(other.vectors);
-  }
-
-  void erase(T v) {
-    for (auto It = vectors.begin(); It != vectors.end(); It++) {
+  void erase(const T &v) {
+    for (auto It = vectors.begin(); It != vectors.end(); ++It) {
       if ((*It) == v) {
-        It = vectors.erase(It);
+        vectors.erase(It);
         return;
       }
     }
@@ -37,8 +37,8 @@ public:
 
   iterator erase(iterator iter) { return vectors.erase(iter); }
 
-  bool insert(T v) {
-    for (auto vec : vectors) {
+  bool insert(const T &v) {
+    for (const auto &vec : vectors) {
       if (vec == v) {
         return false;
       }
@@ -47,8 +47,18 @@ public:
     return true;
   }
 
-  const_iterator find(const T v) const {
-    for (auto It = vectors.begin(); It != vectors.end(); It++) {
+  bool insert(T &&v) {
+    for (const auto &vec : vectors) {
+      if (vec == v) {
+        return false;
+      }
+    }
+    vectors.push_back(std::move(v));
+    return true;
+  }
+
+  const_iterator find(const T &v) const {
+    for (auto It = vectors.begin(); It != vectors.end(); ++It) {
       if ((*It) == v) {
         return It;
       }
@@ -56,19 +66,18 @@ public:
     return vectors.end();
   }
 
-  int count(const T v) const {
-    int counter = 0;
-    for (auto It = vectors.begin(); It != vectors.end(); It++) {
-      if ((*It) == v) {
-        counter++;
+  int count(const T &v) const {
+    for (const auto &elem : vectors) {
+      if (elem == v) {
+        return 1;
       }
     }
-    return counter;
+    return 0;
   }
 
   void pop_back() { vectors.pop_back(); }
 
-  int size() { return vectors.size(); }
+  int size() const { return static_cast<int>(vectors.size()); }
 
   inline iterator begin() { return vectors.begin(); }
 

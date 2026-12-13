@@ -84,7 +84,6 @@ private:
 
   const Graph &graph_;
   std::unordered_map<N, int> nodeToInt_;
-  std::vector<N> intToNode_;
   std::vector<RegexRefT> denseP_;
   std::unordered_map<std::uint64_t, RegexRefT, detail::UInt64Hash> sparseP_;
   std::vector<std::vector<int>> outSuccs_;
@@ -203,6 +202,11 @@ private:
     }
 
     std::vector<std::size_t> livePreds, liveSuccs;
+    std::vector<std::uint8_t> oldTier(n, 0);
+    std::vector<std::size_t> oldScore(n, 0);
+    std::vector<std::uint32_t> pushedMark(n, 0);
+    std::uint32_t stepStamp = 0;
+
     while (order.size() < n && !pq.empty()) {
       const HeapEntry top = pq.top();
       pq.pop();
@@ -223,11 +227,15 @@ private:
       for (std::size_t u : preds[best]) {
         if (!eliminated[u]) {
           livePreds.push_back(u);
+          oldTier[u] = computeTier(u);
+          oldScore[u] = inDeg[u] * outDeg[u];
         }
       }
       for (std::size_t w : succs[best]) {
         if (!eliminated[w]) {
           liveSuccs.push_back(w);
+          oldTier[w] = computeTier(w);
+          oldScore[w] = inDeg[w] * outDeg[w];
         }
       }
       for (std::size_t u : livePreds) {
@@ -241,6 +249,12 @@ private:
         }
       }
       for (std::size_t u : livePreds) {
+        if (!useDenseAdj && succs[u].size() > outDeg[u] * 2 + 16) {
+          succs[u].erase(
+              std::remove_if(succs[u].begin(), succs[u].end(),
+                             [&](std::size_t v) { return eliminated[v] != 0; }),
+              succs[u].end());
+        }
         for (std::size_t w : liveSuccs) {
           if (u == w) {
             continue;
@@ -264,19 +278,27 @@ private:
           }
         }
       }
+      ++stepStamp;
+      auto maybePush = [&](std::size_t v) {
+        if (pushedMark[v] == stepStamp)
+          return;
+        pushedMark[v] = stepStamp;
+        const std::uint8_t newTier = computeTier(v);
+        const std::size_t newScore = inDeg[v] * outDeg[v];
+        if (newTier != oldTier[v] || newScore != oldScore[v]) {
+          pq.push({newTier, newScore, v});
+        }
+      };
       for (std::size_t u : livePreds) {
-        pq.push({computeTier(u), inDeg[u] * outDeg[u], u});
+        maybePush(u);
       }
       for (std::size_t w : liveSuccs) {
-        pq.push({computeTier(w), inDeg[w] * outDeg[w], w});
+        maybePush(w);
       }
     }
 
-    intToNode_.reserve(n);
     for (std::size_t i = 0; i < n; ++i) {
-      const N &node = nodes[order[i]];
-      nodeToInt_[node] = static_cast<int>(i);
-      intToNode_.push_back(node);
+      nodeToInt_[nodes[order[i]]] = static_cast<int>(i);
     }
   }
 
@@ -333,6 +355,41 @@ private:
     }
   }
 
+  void mergeOrSetPathExpr(const int source, const int target, RegexRefT expr,
+                          const bool newFirst) {
+    if (useDenseP()) {
+      RegexRefT &slot =
+          denseP_[static_cast<std::size_t>(source) * numNodes_ +
+                  static_cast<std::size_t>(target)];
+      if (!slot) {
+        if (source != target) {
+          outSuccs_[static_cast<std::size_t>(source)].push_back(target);
+          inPreds_[static_cast<std::size_t>(target)].push_back(source);
+        }
+        slot = std::move(expr);
+      } else {
+        slot = newFirst
+                   ? Regex<L>::simplifiedUnion(std::move(expr), std::move(slot))
+                   : Regex<L>::simplifiedUnion(std::move(slot), std::move(expr));
+      }
+    } else {
+      auto [it, inserted] =
+          sparseP_.try_emplace(packPair(source, target), nullptr);
+      if (inserted) {
+        if (source != target) {
+          outSuccs_[static_cast<std::size_t>(source)].push_back(target);
+          inPreds_[static_cast<std::size_t>(target)].push_back(source);
+        }
+        it->second = std::move(expr);
+      } else {
+        it->second = newFirst ? Regex<L>::simplifiedUnion(
+                                    std::move(expr), std::move(it->second))
+                              : Regex<L>::simplifiedUnion(
+                                    std::move(it->second), std::move(expr));
+      }
+    }
+  }
+
   /// Tarjan's elimination phase: fill P(u,v) for all u,v.
   void eliminate() {
     if (eliminated_)
@@ -351,14 +408,8 @@ private:
     auto insertEdge = [&](const auto &edge) {
       const int head = intOf(edge->getSource());
       const int tail = intOf(edge->getTarget());
-      auto lit = Regex<L>::literal(edge->getLabel());
-      if (const RegexRefT *existing = findPathExpr(head, tail)) {
-        updatePathExpr(
-            head, tail,
-            Regex<L>::simplifiedUnion(std::move(lit), *existing));
-      } else {
-        updatePathExpr(head, tail, std::move(lit));
-      }
+      mergeOrSetPathExpr(head, tail, Regex<L>::literal(edge->getLabel()),
+                         /*newFirst=*/true);
     };
     if (const auto *orderedEdges = graph_.getOrderedEdges()) {
       for (const auto &edge : *orderedEdges) {
@@ -370,6 +421,7 @@ private:
       }
     }
 
+    std::vector<std::pair<int, RegexRefT>> highSuccs;
     for (int v = 0; v < n; v++) {
       RegexRefT pvv = Regex<L>::simplifiedStar(pathExpr(v, v));
       const bool pvvIsEps = (pvv->getKind() == RegexKind::Epsilon);
@@ -379,6 +431,22 @@ private:
 
       const auto &predsV = inPreds_[static_cast<std::size_t>(v)];
       const auto &succsV = outSuccs_[static_cast<std::size_t>(v)];
+
+      // Hoist high successors (w > v) and their P(v, w) lookups out of the u loop.
+      highSuccs.clear();
+      for (int w : succsV) {
+        if (w <= v) {
+          continue;
+        }
+        if (const RegexRefT *pvwPtr = findPathExpr(v, w)) {
+          highSuccs.emplace_back(w, *pvwPtr);
+        }
+      }
+
+      if (highSuccs.empty() && pvvIsEps) {
+        continue;
+      }
+
       for (int u : predsV) {
         if (u <= v) {
           continue;
@@ -388,26 +456,20 @@ private:
           puv = Regex<L>::simplifiedConcatenation(std::move(puv), pvv);
           updatePathExpr(u, v, puv);
         }
-        for (int w : succsV) {
-          if (w <= v) {
-            continue;
-          }
-          const RegexRefT *pvwPtr = findPathExpr(v, w);
-          if (!pvwPtr) {
-            continue;
-          }
-          RegexRefT a = Regex<L>::simplifiedConcatenation(puv, *pvwPtr);
-          if (const RegexRefT *oldPuwPtr = findPathExpr(u, w)) {
-            updatePathExpr(
-                u, w,
-                Regex<L>::simplifiedUnion(*oldPuwPtr, std::move(a)));
-          } else {
-            updatePathExpr(u, w, std::move(a));
-          }
+        for (const auto &hw : highSuccs) {
+          RegexRefT a = Regex<L>::simplifiedConcatenation(puv, hw.second);
+          mergeOrSetPathExpr(u, hw.first, std::move(a), /*newFirst=*/false);
         }
       }
     }
     buildPathSequence();
+
+    // Release temporary elimination tables; only pathSequence_ is needed by solve().
+    std::vector<RegexRefT>().swap(denseP_);
+    std::unordered_map<std::uint64_t, RegexRefT, detail::UInt64Hash>().swap(
+        sparseP_);
+    std::vector<std::vector<int>>().swap(outSuccs_);
+    std::vector<std::vector<int>>().swap(inPreds_);
     eliminated_ = true;
   }
 
@@ -436,11 +498,12 @@ private:
     }
     for (int u = n - 1; u >= 0; u--) {
       for (int w : outSuccs_[static_cast<std::size_t>(u)]) {
-        if (w < u) {
-          if (const RegexRefT *reg = findPathExpr(u, w)) {
-            if ((*reg)->getKind() != RegexKind::EmptySet) {
-              pathSequence_.push_back({*reg, u, w});
-            }
+        if (w >= u) {
+          break;
+        }
+        if (const RegexRefT *reg = findPathExpr(u, w)) {
+          if ((*reg)->getKind() != RegexKind::EmptySet) {
+            pathSequence_.push_back({*reg, u, w});
           }
         }
       }

@@ -10,6 +10,7 @@
 
 #include <charconv>
 #include <string>
+#include <string_view>
 
 namespace lotus {
 namespace pathexpressions {
@@ -49,7 +50,11 @@ public:
   }
 
   RegexToTgf<L> &visit(const Literal<L> &re, std::nullptr_t) override {
-    addNode(re.toString());
+    appendInt(nodeList_, nextNodeId_);
+    nodeList_.push_back(' ');
+    re.appendToString(nodeList_);
+    nodeList_.push_back('\n');
+    ++nextNodeId_;
     return *this;
   }
 
@@ -63,7 +68,14 @@ public:
     return *this;
   }
 
-  std::string toString() const { return nodeList_ + "#\n" + edgeList_; }
+  std::string toString() const {
+    std::string out;
+    out.reserve(nodeList_.size() + 2 + edgeList_.size());
+    out.append(nodeList_);
+    out.append("#\n", 2);
+    out.append(edgeList_);
+    return out;
+  }
 
 private:
   int nextNodeId_ = 0;
@@ -76,7 +88,7 @@ private:
     out.append(buf, ptr);
   }
 
-  int addNode(const std::string &label) {
+  int addNode(std::string_view label) {
     appendInt(nodeList_, nextNodeId_);
     nodeList_.push_back(' ');
     nodeList_.append(label);
@@ -84,8 +96,7 @@ private:
     return nextNodeId_++;
   }
 
-  void addEdge(const int sourceId, const int targetId,
-               const std::string &label) {
+  void addEdge(const int sourceId, const int targetId, std::string_view label) {
     appendInt(edgeList_, sourceId);
     edgeList_.push_back(' ');
     appendInt(edgeList_, targetId);

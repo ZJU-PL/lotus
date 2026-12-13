@@ -40,6 +40,8 @@ public:
   explicit RecursiveTimer(const char *Prefix);
 
   explicit RecursiveTimer(const std::string &Prefix);
+
+  explicit RecursiveTimer(std::string &&Prefix);
   /// @}
 
   static void setEnabled(bool Enable) { Enabled = Enable; }

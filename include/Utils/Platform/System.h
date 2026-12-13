@@ -32,10 +32,7 @@
 /// infinite large number
 #define INF 999999999999
 
-template <typename T> void releaseContainer(T &c) {
-  c.clear();
-  T().swap(c);
-}
+template <typename T> void releaseContainer(T &c) { T().swap(c); }
 
 bool isTraced();
 bool isLittleEndian();

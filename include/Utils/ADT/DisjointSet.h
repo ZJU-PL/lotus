@@ -1,34 +1,37 @@
 #pragma once
 
+#include <deque>
 #include <unordered_map>
+#include <utility>
 
 template <typename T> struct Node {
   T _val;
   int _rank;
   Node *_parent;
 
-  Node(T val, int rank, Node *parent = nullptr)
+  Node(const T &val, int rank, Node *parent = nullptr)
       : _val(val), _rank(rank), _parent(parent) {}
+  Node(T &&val, int rank, Node *parent = nullptr)
+      : _val(std::move(val)), _rank(rank), _parent(parent) {}
 };
 
 template <typename T> class DisjointSet {
 private:
+  std::deque<Node<T>> _nodes;
   std::unordered_map<T, Node<T> *> _map;
 
 public:
   DisjointSet() = default;
-
-  ~DisjointSet() {
-    for (auto &it : _map)
-      delete it.second;
-  }
+  ~DisjointSet() = default;
 
   void makeSet(const T &data) {
-    if (contains(data))
+    auto [it, inserted] = _map.try_emplace(data, nullptr);
+    if (!inserted)
       return;
-    auto node = new Node<T>(data, 0);
+    _nodes.emplace_back(data, 0);
+    Node<T> *node = &_nodes.back();
     node->_parent = node;
-    _map[data] = node;
+    it->second = node;
   }
 
   void doUnion(const T &data1, const T &data2) {
@@ -36,7 +39,7 @@ public:
     Node<T> *node2 = _map.at(data2);
 
     Node<T> *parent1 = findSet(node1), *parent2 = findSet(node2);
-    if (parent1->_val == parent2->_val)
+    if (parent1 == parent2)
       return;
 
     if (parent1->_rank >= parent2->_rank) {
@@ -53,10 +56,11 @@ public:
   bool contains(const T &data) const { return _map.find(data) != _map.end(); }
 
   Node<T> *findSet(Node<T> *node) {
-    if (node == node->_parent)
-      return node;
-    node->_parent = findSet(node->_parent);
-    return node->_parent;
+    while (node != node->_parent) {
+      node->_parent = node->_parent->_parent;
+      node = node->_parent;
+    }
+    return node;
   }
 
   typename std::unordered_map<T, Node<T> *>::const_iterator begin() const {

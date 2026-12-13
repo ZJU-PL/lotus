@@ -2,8 +2,8 @@
 
 #include "Utils/LLVM/Debug.h"
 
-#include <vector>
-
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringSet.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/ManagedStatic.h>
 
@@ -13,17 +13,14 @@ using namespace llvm;
 bool PopeyeDebugFlag = false;
 
 // Currently enabled debug types.
-static ManagedStatic<std::vector<std::string>> PopeyeCurrentDebugType;
+static ManagedStatic<llvm::StringSet<>> PopeyeCurrentDebugType;
 
 // Returns true if the given debug type is currently enabled.
 bool isPopeyeCurrentDebugType(const char *DebugType) {
   if (PopeyeCurrentDebugType->empty())
     return true; // debug everything
 
-  for (auto &D : *PopeyeCurrentDebugType)
-    if (D == DebugType)
-      return true;
-  return false;
+  return PopeyeCurrentDebugType->count(DebugType) != 0;
 }
 
 // Command line option handler for debug types.
@@ -35,7 +32,7 @@ struct PopeyeDebugOpt {
     SmallVector<StringRef, 8> DbgTypes;
     StringRef(Val).split(DbgTypes, ',', -1, false);
     for (auto DbgType : DbgTypes)
-      PopeyeCurrentDebugType->push_back(std::string(DbgType));
+      PopeyeCurrentDebugType->insert(DbgType);
   }
 };
 

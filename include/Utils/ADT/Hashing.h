@@ -6,7 +6,10 @@
 namespace util {
 
 template <typename T> inline void hash_combine(std::size_t &seed, const T &v) {
-  seed ^= std::hash<T>()(v) + 0x9e3779b9 + (seed << 6) + (seed >> 2);
+  constexpr std::size_t kGoldenRatio =
+      sizeof(std::size_t) >= 8 ? static_cast<std::size_t>(0x9e3779b97f4a7c15ULL)
+                               : static_cast<std::size_t>(0x9e3779b9U);
+  seed ^= std::hash<T>()(v) + kGoldenRatio + (seed << 6) + (seed >> 2);
 }
 
 // This is a generalize hasher for all STL containers (and all custom containers
@@ -19,7 +22,7 @@ public:
 
   std::size_t operator()(const ContainerType &c) const {
     std::size_t seed = 0;
-    for (auto elem : c)
+    for (const auto &elem : c)
       hash_combine(seed, elem);
     return seed;
   }

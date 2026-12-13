@@ -43,7 +43,7 @@ void SetWarn(bool v);
 
 class warn_ostream : public llvm::raw_svector_ostream {
   llvm::raw_ostream &m_os;
-  llvm::SmallVector<char, 0> m_buffer;
+  llvm::SmallVector<char, 256> m_buffer;
   std::string m_prefix;
   std::string m_suffix;
 
@@ -56,8 +56,8 @@ public:
     m_prefix = v;
     return *this;
   }
-  warn_ostream &prefix(const std::string &&v) {
-    m_prefix = v;
+  warn_ostream &prefix(std::string &&v) {
+    m_prefix = std::move(v);
     return *this;
   }
 
@@ -65,8 +65,8 @@ public:
     m_suffix = v;
     return *this;
   }
-  warn_ostream &suffix(const std::string &&v) {
-    m_suffix = v;
+  warn_ostream &suffix(std::string &&v) {
+    m_suffix = std::move(v);
     return *this;
   }
   warn_ostream &suffix(const llvm::Twine &v) {

@@ -18,9 +18,12 @@
 #include "Utils/ADT/MapIterators.h"
 #include "Utils/Parallel/Cancellation.h"
 
+#include <algorithm>
+#include <atomic>
 #include <cassert>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <deque>
 #include <functional>
 #include <future>
@@ -28,7 +31,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
-#include <queue>
+#include <optional>
 #include <set>
 #include <thread>
 #include <type_traits>
@@ -59,9 +62,19 @@ private:
   friend struct llvm::object_creator<ThreadPool>;
   friend struct llvm::object_deleter<ThreadPool>;
 
+  struct WorkerThreadContext {
+    const ThreadPool *Pool = nullptr;
+    unsigned Index = 0;
+  };
+
+  static WorkerThreadContext &currentWorkerContext() noexcept {
+    thread_local WorkerThreadContext Ctx;
+    return Ctx;
+  }
+
   ThreadPool();
   void initWorkers(unsigned numWorkers);
-  bool runOnePendingTaskOrWait();
+  bool tryRunOnePendingTask();
 
 public:
   explicit ThreadPool(unsigned numWorkers);
@@ -69,11 +82,33 @@ public:
   class TaskGroup {
   private:
     struct SharedState {
+      alignas(64) std::atomic<std::size_t> PendingTasks{0};
+      std::atomic<bool> HasFailure{false};
       std::mutex Mutex;
       std::condition_variable Condition;
-      std::size_t PendingTasks = 0;
       std::exception_ptr Failure;
       bool FailureObserved = false;
+
+      void recordFailure(std::exception_ptr Ex) {
+        if (!Ex)
+          return;
+        std::lock_guard<std::mutex> Lock(Mutex);
+        if (!Failure)
+          Failure = std::move(Ex);
+        HasFailure.store(true, std::memory_order_release);
+      }
+
+      void finishOne() {
+        const std::size_t Prev =
+            PendingTasks.fetch_sub(1, std::memory_order_acq_rel);
+        assert(Prev != 0 && "TaskGroup pending count underflow");
+        if (Prev == 1) {
+          {
+            std::lock_guard<std::mutex> Lock(Mutex);
+          }
+          Condition.notify_all();
+        }
+      }
     };
 
     ThreadPool *Owner;
@@ -95,12 +130,22 @@ public:
       if (!GroupState)
         return;
 
-      std::unique_lock<std::mutex> Lock(GroupState->Mutex);
-      assert(GroupState->PendingTasks == 0 &&
+      assert(GroupState->PendingTasks.load(std::memory_order_acquire) == 0 &&
              "TaskGroup destroyed with pending tasks; call wait()");
-      assert((!GroupState->Failure || GroupState->FailureObserved) &&
-             "TaskGroup destroyed with unobserved task failure; call wait()");
+      if (GroupState->HasFailure.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> Lock(GroupState->Mutex);
+        assert((!GroupState->Failure || GroupState->FailureObserved) &&
+               "TaskGroup destroyed with unobserved task failure; call wait()");
+      }
     }
+
+    /// Fire-and-forget task submission (avoids packaged_task/future overhead).
+    template <class F, class... Args>
+    void run(F &&Func, Args &&...Arguments);
+
+    template <class F, class... Args>
+    void run(const lotus::CancellationToken &Token, F &&Func,
+             Args &&...Arguments);
 
     template <class F, class... Args>
     auto async(F &&Func, Args &&...Arguments)
@@ -115,33 +160,39 @@ public:
       assert(GroupState && "waiting on a moved-from TaskGroup");
 
       while (true) {
-        std::exception_ptr Failure;
-        {
-          std::unique_lock<std::mutex> Lock(GroupState->Mutex);
-          if (GroupState->PendingTasks == 0) {
+        if (GroupState->PendingTasks.load(std::memory_order_acquire) == 0) {
+          if (!GroupState->HasFailure.load(std::memory_order_acquire))
+            return;
+          std::exception_ptr Failure;
+          {
+            std::unique_lock<std::mutex> Lock(GroupState->Mutex);
             Failure = GroupState->Failure;
             GroupState->FailureObserved = true;
-            if (Failure)
-              std::rethrow_exception(Failure);
-            return;
           }
+          if (Failure)
+            std::rethrow_exception(Failure);
+          return;
         }
 
         if (Owner && Owner->hasWorkers() && Owner->isWorkerThread()) {
-          if (!Owner->runOnePendingTaskOrWait()) {
-            std::unique_lock<std::mutex> Lock(GroupState->Mutex);
-            if (GroupState->PendingTasks != 0)
-              GroupState->Condition.wait_for(Lock,
-                                             std::chrono::milliseconds(1));
-          }
+          if (Owner->tryRunOnePendingTask())
+            continue;
+          std::unique_lock<std::mutex> Lock(GroupState->Mutex);
+          GroupState->Condition.wait_for(
+              Lock, std::chrono::milliseconds(1), [this] {
+                return GroupState->PendingTasks.load(
+                           std::memory_order_acquire) == 0;
+              });
           continue;
         }
 
         std::unique_lock<std::mutex> Lock(GroupState->Mutex);
-        GroupState->Condition.wait(
-            Lock, [this] { return GroupState->PendingTasks == 0; });
-        Failure = GroupState->Failure;
+        GroupState->Condition.wait(Lock, [this] {
+          return GroupState->PendingTasks.load(std::memory_order_acquire) == 0;
+        });
+        std::exception_ptr Failure = GroupState->Failure;
         GroupState->FailureObserved = true;
+        Lock.unlock();
         if (Failure)
           std::rethrow_exception(Failure);
         return;
@@ -151,14 +202,41 @@ public:
 
   template <class T> class ThreadLocalSlot {
   private:
+    struct alignas(64) PaddedSlot {
+      std::atomic<T *> Ptr{nullptr};
+      std::unique_ptr<T> Owned;
+    };
+
     struct SharedState {
+      const ThreadPool *Owner;
       std::function<T()> Factory;
+      std::size_t NumWorkerSlots;
+      std::unique_ptr<PaddedSlot[]> WorkerSlots;
       mutable std::mutex Mutex;
       std::map<std::thread::id, std::unique_ptr<T>> Values;
 
-      explicit SharedState(std::function<T()> F) : Factory(std::move(F)) {}
+      SharedState(const ThreadPool *Pool, std::size_t WorkerCount,
+                  std::function<T()> F)
+          : Owner(Pool), Factory(std::move(F)), NumWorkerSlots(WorkerCount),
+            WorkerSlots(WorkerCount ? std::make_unique<PaddedSlot[]>(WorkerCount)
+                                    : nullptr) {}
 
       T &getForCurrentThread() {
+        const auto &Ctx = ThreadPool::currentWorkerContext();
+        if (Ctx.Pool == Owner && Ctx.Index < NumWorkerSlots) {
+          PaddedSlot &Slot = WorkerSlots[Ctx.Index];
+          if (T *P = Slot.Ptr.load(std::memory_order_acquire))
+            return *P;
+          std::lock_guard<std::mutex> Lock(Mutex);
+          if (T *P = Slot.Ptr.load(std::memory_order_relaxed))
+            return *P;
+          auto Created = std::make_unique<T>(Factory());
+          T *Raw = Created.get();
+          Slot.Owned = std::move(Created);
+          Slot.Ptr.store(Raw, std::memory_order_release);
+          return *Raw;
+        }
+
         std::lock_guard<std::mutex> Lock(Mutex);
         auto Id = std::this_thread::get_id();
         auto &Value = Values[Id];
@@ -188,7 +266,12 @@ public:
       std::vector<const T *> Snapshot;
       {
         std::lock_guard<std::mutex> Lock(SlotState->Mutex);
-        Snapshot.reserve(SlotState->Values.size());
+        Snapshot.reserve(SlotState->NumWorkerSlots + SlotState->Values.size());
+        for (std::size_t I = 0; I < SlotState->NumWorkerSlots; ++I) {
+          if (const T *P =
+                  SlotState->WorkerSlots[I].Ptr.load(std::memory_order_relaxed))
+            Snapshot.push_back(P);
+        }
         for (const auto &Entry : SlotState->Values) {
           if (Entry.second)
             Snapshot.push_back(Entry.second.get());
@@ -219,13 +302,12 @@ public:
     }
   };
 
-  unsigned workerCount() const { return Workers.size(); }
+  unsigned workerCount() const { return static_cast<unsigned>(Workers.size()); }
 
-  bool hasWorkers() const { return workerCount() != 0; }
+  bool hasWorkers() const { return !Workers.empty(); }
 
-  bool isWorkerThread() const {
-    std::lock_guard<std::mutex> Lock(WorkerStateMutex);
-    return WorkerIds.find(std::this_thread::get_id()) != WorkerIds.end();
+  bool isWorkerThread() const noexcept {
+    return currentWorkerContext().Pool == this;
   }
 
   TaskGroup makeTaskGroup() { return TaskGroup(this); }
@@ -269,8 +351,8 @@ public:
   /// Wait until no tasks remain
   void wait();
 
-  /// Execute and remove any queued tasks whose cancellation predicates now
-  /// report that they can be completed without a worker thread.
+  /// Execute and remove any queued tasks whose cancellation tokens now report
+  /// cancellation without waiting for a worker thread.
   void cancelPendingTasks();
 
   /// Legacy raw thread-local support. New code should prefer makeThreadLocal()
@@ -319,8 +401,7 @@ public:
 private:
   struct PendingTask {
     std::function<void()> Run;
-    std::function<bool()> CanCancel;
-    std::function<void()> RunOnCancel;
+    lotus::CancellationToken CancelToken;
   };
 
   void enqueuePendingTask(PendingTask Task);
@@ -333,11 +414,12 @@ private:
   /// The task queue containing tasks.
   std::deque<PendingTask> TaskQueue;
 
-  std::mutex QueueMutex;             ///< The lock
-  std::condition_variable Condition; ///< the wait cond
+  std::mutex QueueMutex;                     ///< The lock
+  std::condition_variable WorkAvailableCond; ///< Wakes idle workers
+  std::condition_variable IdleCond;          ///< Wakes ThreadPool::wait()
 
   bool IsStop;        ///< identifying if the thread pool is running
-  int NumRunningTask; /// < number of running task
+  int NumRunningTask; ///< number of running tasks
 
   mutable std::mutex WorkerStateMutex;
   std::map<std::thread::id, void *> ThreadLocals;
@@ -352,17 +434,138 @@ auto ThreadPool::enqueue(F &&Func, Args &&...Arguments)
     -> std::future<decltype(std::declval<F>()(std::declval<Args>()...))> {
   using return_type = decltype(std::declval<F>()(std::declval<Args>()...));
 
+  if (!hasWorkers()) {
+    std::packaged_task<return_type()> LocalTask(
+        std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...));
+    std::future<return_type> Res = LocalTask.get_future();
+    LocalTask();
+    return Res;
+  }
+
   auto Task = std::make_shared<std::packaged_task<return_type()>>(
       std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...));
   std::future<return_type> Res = Task->get_future();
 
-  if (!hasWorkers()) {
-    (*Task)();
-    return Res;
+  enqueuePendingTask(PendingTask{[Task = std::move(Task)]() { (*Task)(); }, {}});
+  return Res;
+}
+
+template <class F, class... Args>
+void ThreadPool::TaskGroup::run(F &&Func, Args &&...Arguments) {
+  assert(Owner && GroupState && "scheduling work on a moved-from TaskGroup");
+
+  if (!Owner->hasWorkers()) {
+    try {
+      if constexpr (sizeof...(Args) == 0) {
+        auto LocalFunc = std::forward<F>(Func);
+        LocalFunc();
+      } else {
+        auto BoundTask =
+            std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...);
+        BoundTask();
+      }
+    } catch (...) {
+      GroupState->recordFailure(std::current_exception());
+    }
+    return;
   }
 
-  enqueuePendingTask(PendingTask{[Task]() { (*Task)(); }, {}, {}});
-  return Res;
+  auto State = GroupState;
+  std::function<void()> Work;
+  if constexpr (sizeof...(Args) == 0) {
+    auto LocalFunc = std::forward<F>(Func);
+    Work = [State, LocalFunc = std::move(LocalFunc)]() mutable {
+      try {
+        LocalFunc();
+      } catch (...) {
+        State->recordFailure(std::current_exception());
+      }
+      State->finishOne();
+    };
+  } else {
+    auto BoundTask =
+        std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...);
+    Work = [State, BoundTask = std::move(BoundTask)]() mutable {
+      try {
+        BoundTask();
+      } catch (...) {
+        State->recordFailure(std::current_exception());
+      }
+      State->finishOne();
+    };
+  }
+
+  State->PendingTasks.fetch_add(1, std::memory_order_relaxed);
+  try {
+    Owner->enqueuePendingTask(PendingTask{std::move(Work), {}});
+  } catch (...) {
+    State->finishOne();
+    throw;
+  }
+}
+
+template <class F, class... Args>
+void ThreadPool::TaskGroup::run(const lotus::CancellationToken &Token, F &&Func,
+                                Args &&...Arguments) {
+  assert(Owner && GroupState && "scheduling work on a moved-from TaskGroup");
+
+  if (!Owner->hasWorkers()) {
+    if (Token.isCancelled())
+      return;
+    try {
+      if constexpr (sizeof...(Args) == 0) {
+        auto LocalFunc = std::forward<F>(Func);
+        LocalFunc();
+      } else {
+        auto BoundTask =
+            std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...);
+        BoundTask();
+      }
+    } catch (...) {
+      GroupState->recordFailure(std::current_exception());
+    }
+    return;
+  }
+
+  if (Token.isCancelled())
+    return;
+
+  auto State = GroupState;
+  std::function<void()> Work;
+  if constexpr (sizeof...(Args) == 0) {
+    auto LocalFunc = std::forward<F>(Func);
+    Work = [State, LocalFunc = std::move(LocalFunc), Token]() mutable {
+      if (!Token.isCancelled()) {
+        try {
+          LocalFunc();
+        } catch (...) {
+          State->recordFailure(std::current_exception());
+        }
+      }
+      State->finishOne();
+    };
+  } else {
+    auto BoundTask =
+        std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...);
+    Work = [State, BoundTask = std::move(BoundTask), Token]() mutable {
+      if (!Token.isCancelled()) {
+        try {
+          BoundTask();
+        } catch (...) {
+          State->recordFailure(std::current_exception());
+        }
+      }
+      State->finishOne();
+    };
+  }
+
+  State->PendingTasks.fetch_add(1, std::memory_order_relaxed);
+  try {
+    Owner->enqueuePendingTask(PendingTask{std::move(Work), Token});
+  } catch (...) {
+    State->finishOne();
+    throw;
+  }
 }
 
 template <class F, class... Args>
@@ -375,47 +578,48 @@ auto ThreadPool::TaskGroup::async(F &&Func, Args &&...Arguments)
   auto State = GroupState;
   auto BoundTask =
       std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...);
+
+  if (!Owner->hasWorkers()) {
+    std::packaged_task<return_type()> LocalTask(
+        [State, BoundTask = std::move(BoundTask)]() mutable -> return_type {
+          try {
+            return BoundTask();
+          } catch (...) {
+            State->recordFailure(std::current_exception());
+            throw;
+          }
+        });
+    std::future<return_type> Res = LocalTask.get_future();
+    LocalTask();
+    return Res;
+  }
+
   auto Task = std::make_shared<std::packaged_task<return_type()>>(
-      [State, BoundTask]() mutable -> return_type {
+      [State, BoundTask = std::move(BoundTask)]() mutable -> return_type {
         try {
           return BoundTask();
         } catch (...) {
-          std::lock_guard<std::mutex> Lock(State->Mutex);
-          if (!State->Failure)
-            State->Failure = std::current_exception();
+          State->recordFailure(std::current_exception());
           throw;
         }
       });
 
   std::future<return_type> Res = Task->get_future();
-  {
-    std::lock_guard<std::mutex> Lock(State->Mutex);
-    ++State->PendingTasks;
-  }
+  State->PendingTasks.fetch_add(1, std::memory_order_relaxed);
 
   try {
-    auto CompleteTask = [State, Task]() mutable {
+    auto CompleteTask = [State, Task = std::move(Task)]() mutable {
       try {
         (*Task)();
       } catch (...) {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
-        assert(State->PendingTasks != 0 && "TaskGroup pending count underflow");
-        --State->PendingTasks;
-        State->Condition.notify_all();
+        State->finishOne();
         throw;
       }
-
-      std::lock_guard<std::mutex> Lock(State->Mutex);
-      assert(State->PendingTasks != 0 && "TaskGroup pending count underflow");
-      --State->PendingTasks;
-      State->Condition.notify_all();
+      State->finishOne();
     };
-    Owner->enqueuePendingTask(PendingTask{CompleteTask, {}, {}});
+    Owner->enqueuePendingTask(PendingTask{std::move(CompleteTask), {}});
   } catch (...) {
-    std::lock_guard<std::mutex> Lock(State->Mutex);
-    assert(State->PendingTasks != 0 && "TaskGroup pending count underflow");
-    --State->PendingTasks;
-    State->Condition.notify_all();
+    State->finishOne();
     throw;
   }
   return Res;
@@ -432,52 +636,54 @@ auto ThreadPool::TaskGroup::async(const lotus::CancellationToken &Token,
   auto State = GroupState;
   auto BoundTask =
       std::bind(std::forward<F>(Func), std::forward<Args>(Arguments)...);
+
+  if (!Owner->hasWorkers()) {
+    std::packaged_task<return_type()> LocalTask(
+        [State, BoundTask = std::move(BoundTask),
+         Token]() mutable -> return_type {
+          try {
+            if (Token.isCancelled())
+              return lotus::detail::cancelledReturnValue<return_type>();
+            return BoundTask();
+          } catch (...) {
+            State->recordFailure(std::current_exception());
+            throw;
+          }
+        });
+    std::future<return_type> Res = LocalTask.get_future();
+    LocalTask();
+    return Res;
+  }
+
   auto Task = std::make_shared<std::packaged_task<return_type()>>(
-      [State, BoundTask, Token]() mutable -> return_type {
+      [State, BoundTask = std::move(BoundTask),
+       Token]() mutable -> return_type {
         try {
           if (Token.isCancelled())
             return lotus::detail::cancelledReturnValue<return_type>();
           return BoundTask();
         } catch (...) {
-          std::lock_guard<std::mutex> Lock(State->Mutex);
-          if (!State->Failure)
-            State->Failure = std::current_exception();
+          State->recordFailure(std::current_exception());
           throw;
         }
       });
 
   std::future<return_type> Res = Task->get_future();
-  {
-    std::lock_guard<std::mutex> Lock(State->Mutex);
-    ++State->PendingTasks;
-  }
+  State->PendingTasks.fetch_add(1, std::memory_order_relaxed);
 
   try {
-    auto CompleteTask = [State, Task]() mutable {
+    auto CompleteTask = [State, Task = std::move(Task)]() mutable {
       try {
         (*Task)();
       } catch (...) {
-        std::lock_guard<std::mutex> Lock(State->Mutex);
-        assert(State->PendingTasks != 0 && "TaskGroup pending count underflow");
-        --State->PendingTasks;
-        State->Condition.notify_all();
+        State->finishOne();
         throw;
       }
-
-      std::lock_guard<std::mutex> Lock(State->Mutex);
-      assert(State->PendingTasks != 0 && "TaskGroup pending count underflow");
-      --State->PendingTasks;
-      State->Condition.notify_all();
+      State->finishOne();
     };
-    Owner->enqueuePendingTask(PendingTask{
-        CompleteTask,
-        [Token]() { return Token.isCancelled(); },
-        CompleteTask});
+    Owner->enqueuePendingTask(PendingTask{std::move(CompleteTask), Token});
   } catch (...) {
-    std::lock_guard<std::mutex> Lock(State->Mutex);
-    assert(State->PendingTasks != 0 && "TaskGroup pending count underflow");
-    --State->PendingTasks;
-    State->Condition.notify_all();
+    State->finishOne();
     throw;
   }
   return Res;
@@ -487,8 +693,8 @@ template <class T, class Factory>
 auto ThreadPool::makeThreadLocal(Factory &&FactoryFn) -> ThreadLocalSlot<T> {
   using SlotState = typename ThreadPool::ThreadLocalSlot<T>::SharedState;
   auto State = std::make_shared<SlotState>(
-      std::function<T()>(std::forward<Factory>(FactoryFn)));
-  ThreadLocalSlot<T> Slot(State);
+      this, Workers.size(), std::function<T()>(std::forward<Factory>(FactoryFn)));
+  ThreadLocalSlot<T> Slot(std::move(State));
   (void)Slot.get();
   return Slot;
 }
@@ -526,7 +732,8 @@ void ThreadPool::parallelFor(Index Begin, Index End, std::size_t GrainSize,
   static_assert(std::is_integral<Index>::value,
                 "parallelFor requires an integral index type");
 
-  if (End <= Begin || Token.isCancelled())
+  const bool HasToken = static_cast<bool>(Token);
+  if (End <= Begin || (HasToken && Token.isCancelled()))
     return;
 
   const std::size_t Total = static_cast<std::size_t>(
@@ -535,23 +742,55 @@ void ThreadPool::parallelFor(Index Begin, Index End, std::size_t GrainSize,
     GrainSize = 1;
 
   if (!hasWorkers() || Total <= GrainSize) {
-    for (Index I = Begin; I < End && !Token.isCancelled(); ++I)
-      Fn(I);
+    if (!HasToken) {
+      for (Index I = Begin; I < End; ++I)
+        Fn(I);
+    } else {
+      for (Index I = Begin; I < End && !Token.isCancelled(); ++I)
+        Fn(I);
+    }
     return;
   }
 
+  const std::size_t ChunkCount = (Total + GrainSize - 1) / GrainSize;
+  const std::size_t NumTasks =
+      std::min<std::size_t>(ChunkCount, Workers.size());
+  std::atomic<std::size_t> NextChunk{0};
+  std::atomic<bool> Failed{false};
+
   TaskGroup Group = makeTaskGroup();
-  for (Index ChunkBegin = Begin; ChunkBegin < End;) {
-    const std::size_t Remaining = static_cast<std::size_t>(
-        static_cast<long long>(End) - static_cast<long long>(ChunkBegin));
-    const std::size_t ChunkSize = std::min(GrainSize, Remaining);
-    const Index ChunkEnd = static_cast<Index>(
-        static_cast<long long>(ChunkBegin) + static_cast<long long>(ChunkSize));
-    Group.async(Token, [ChunkBegin, ChunkEnd, &Fn, Token]() {
-      for (Index I = ChunkBegin; I < ChunkEnd && !Token.isCancelled(); ++I)
-        Fn(I);
+  for (std::size_t Worker = 0; Worker < NumTasks; ++Worker) {
+    Group.run(Token, [Begin, Total, GrainSize, ChunkCount, HasToken, &NextChunk,
+                      &Failed, &Fn, Token]() {
+      while (!Failed.load(std::memory_order_relaxed)) {
+        if (HasToken && Token.isCancelled())
+          return;
+        const std::size_t ChunkIdx =
+            NextChunk.fetch_add(1, std::memory_order_relaxed);
+        if (ChunkIdx >= ChunkCount)
+          return;
+        const std::size_t Offset = ChunkIdx * GrainSize;
+        const std::size_t ChunkSize = std::min(GrainSize, Total - Offset);
+        const Index ChunkBegin = static_cast<Index>(
+            static_cast<long long>(Begin) + static_cast<long long>(Offset));
+        const Index ChunkEnd = static_cast<Index>(
+            static_cast<long long>(ChunkBegin) +
+            static_cast<long long>(ChunkSize));
+        try {
+          if (!HasToken) {
+            for (Index I = ChunkBegin; I < ChunkEnd; ++I)
+              Fn(I);
+          } else {
+            for (Index I = ChunkBegin; I < ChunkEnd && !Token.isCancelled();
+                 ++I)
+              Fn(I);
+          }
+        } catch (...) {
+          Failed.store(true, std::memory_order_relaxed);
+          throw;
+        }
+      }
     });
-    ChunkBegin = ChunkEnd;
   }
 
   Group.wait();
@@ -567,14 +806,40 @@ template <class Range, class Body>
 void ThreadPool::parallelForEach(Range &&R, std::size_t GrainSize,
                                  const lotus::CancellationToken &Token,
                                  Body &&Fn) {
+  if (Token.isCancelled())
+    return;
+
   auto Begin = std::begin(R);
   auto End = std::end(R);
   using Iterator = decltype(Begin);
   using IteratorCategory =
       typename std::iterator_traits<Iterator>::iterator_category;
+  using RefType = typename std::iterator_traits<Iterator>::reference;
 
-  static_assert(std::is_base_of<std::forward_iterator_tag, IteratorCategory>::value,
-                "parallelForEach requires at least forward iterators");
+  static_assert(
+      std::is_base_of<std::forward_iterator_tag, IteratorCategory>::value,
+      "parallelForEach requires at least forward iterators");
+
+  // Proxy-reference containers (such as std::vector<bool>) pack multiple
+  // elements into a single machine word; align grain size to at least 64
+  // elements so distinct chunks never race on the same word.
+  if constexpr (!std::is_reference_v<RefType>) {
+    GrainSize = std::max<std::size_t>(GrainSize, 64);
+  }
+
+  if constexpr (std::is_base_of_v<std::random_access_iterator_tag,
+                                  IteratorCategory>) {
+    const std::size_t Count = static_cast<std::size_t>(End - Begin);
+    parallelFor<std::size_t>(0, Count, GrainSize, Token,
+                             [&](std::size_t Index) { Fn(*(Begin + Index)); });
+    return;
+  }
+
+  if (!hasWorkers()) {
+    for (auto It = Begin; It != End && !Token.isCancelled(); ++It)
+      Fn(*It);
+    return;
+  }
 
   std::vector<Iterator> Elements;
   for (auto It = Begin; It != End; ++It)
@@ -608,46 +873,64 @@ Accumulator ThreadPool::parallelReduce(Index Begin, Index End,
   }
 
   const std::size_t ChunkCount = (Total + GrainSize - 1) / GrainSize;
-  std::vector<std::unique_ptr<std::vector<MappedTy>>> Partials(ChunkCount);
-  std::mutex ErrorMutex;
-  std::exception_ptr Error;
+  const std::size_t NumTasks =
+      std::min<std::size_t>(ChunkCount, Workers.size());
+
+  using SlotTy = std::conditional_t<std::is_default_constructible_v<MappedTy>,
+                                    MappedTy, std::optional<MappedTy>>;
+  std::vector<SlotTy> Results(Total);
+  std::atomic<std::size_t> NextChunk{0};
+  std::atomic<bool> Failed{false};
+
   TaskGroup Group = makeTaskGroup();
-  std::size_t ChunkIndex = 0;
-  for (Index ChunkBegin = Begin; ChunkBegin < End; ++ChunkIndex) {
-    const std::size_t Remaining = static_cast<std::size_t>(
-        static_cast<long long>(End) - static_cast<long long>(ChunkBegin));
-    const std::size_t ChunkSize = std::min(GrainSize, Remaining);
-    const Index ChunkEnd = static_cast<Index>(
-        static_cast<long long>(ChunkBegin) + static_cast<long long>(ChunkSize));
-    Group.async([ChunkBegin, ChunkEnd, ChunkIndex, ChunkSize, &Partials, &Error,
-                 &ErrorMutex, &Map]() mutable {
-      try {
-        auto Local = std::make_unique<std::vector<MappedTy>>();
-        Local->reserve(ChunkSize);
-        for (Index I = ChunkBegin; I < ChunkEnd; ++I)
-          Local->emplace_back(Map(I));
-        Partials[ChunkIndex] = std::move(Local);
-      } catch (...) {
-        std::lock_guard<std::mutex> Lock(ErrorMutex);
-        if (!Error)
-          Error = std::current_exception();
+  for (std::size_t Worker = 0; Worker < NumTasks; ++Worker) {
+    Group.run([Begin, Total, GrainSize, ChunkCount, &Results, &NextChunk,
+               &Failed, &Map]() {
+      const bool UseLocalBuf = (GrainSize * sizeof(SlotTy) < 64);
+      std::vector<MappedTy> LocalChunk;
+      if (UseLocalBuf)
+        LocalChunk.reserve(GrainSize);
+
+      while (!Failed.load(std::memory_order_relaxed)) {
+        const std::size_t ChunkIdx =
+            NextChunk.fetch_add(1, std::memory_order_relaxed);
+        if (ChunkIdx >= ChunkCount)
+          return;
+        const std::size_t Offset = ChunkIdx * GrainSize;
+        const std::size_t ChunkSize = std::min(GrainSize, Total - Offset);
+        const Index ChunkBegin = static_cast<Index>(
+            static_cast<long long>(Begin) + static_cast<long long>(Offset));
+        try {
+          if (UseLocalBuf) {
+            LocalChunk.clear();
+            for (std::size_t K = 0; K < ChunkSize; ++K)
+              LocalChunk.emplace_back(Map(static_cast<Index>(
+                  static_cast<long long>(ChunkBegin) +
+                  static_cast<long long>(K))));
+            for (std::size_t K = 0; K < ChunkSize; ++K)
+              Results[Offset + K] = std::move(LocalChunk[K]);
+          } else {
+            for (std::size_t K = 0; K < ChunkSize; ++K)
+              Results[Offset + K] = Map(static_cast<Index>(
+                  static_cast<long long>(ChunkBegin) +
+                  static_cast<long long>(K)));
+          }
+        } catch (...) {
+          Failed.store(true, std::memory_order_relaxed);
+          throw;
+        }
       }
     });
-    ChunkBegin = ChunkEnd;
   }
 
   Group.wait();
 
-  if (Error)
-    std::rethrow_exception(Error);
-
-  for (std::size_t PartialIndex = 0; PartialIndex < Partials.size();
-       ++PartialIndex) {
-    assert(Partials[PartialIndex] && "parallelReduce partial chunk missing");
-    for (std::size_t ValueIndex = 0; ValueIndex < Partials[PartialIndex]->size();
-         ++ValueIndex) {
-      MappedTy Value = std::move((*Partials[PartialIndex])[ValueIndex]);
-      Init = Reduce(std::move(Init), std::move(Value));
+  for (std::size_t I = 0; I < Total; ++I) {
+    if constexpr (std::is_default_constructible_v<MappedTy>) {
+      Init = Reduce(std::move(Init), std::move(Results[I]));
+    } else {
+      assert(Results[I].has_value() && "parallelReduce element missing");
+      Init = Reduce(std::move(Init), std::move(*Results[I]));
     }
   }
   return Init;

@@ -44,8 +44,9 @@ public:
 // (p1, p2, ...). If one of the parsers fails, the entire combinator fails.
 // Otherwise, return the result in a tuple
 template <typename... Parsers>
-class SeqParser : public Parser<typename detail::SeqOutputTypeImpl<
-                      std::tuple<Parsers...>, sizeof...(Parsers)>::type> {
+class SeqParser final
+    : public Parser<typename detail::SeqOutputTypeImpl<
+          std::tuple<Parsers...>, sizeof...(Parsers)>::type> {
 public:
   using OutputType =
       typename detail::SeqOutputTypeImpl<std::tuple<Parsers...>,
@@ -55,45 +56,27 @@ public:
 private:
   std::tuple<Parsers...> parsers;
 
-  template <typename Tuple, size_t I> struct SeqNParserImpl {
-    static auto parse(const Tuple &t, const InputStream &input) {
-      auto prevRes = SeqNParserImpl<Tuple, I - 1>::parse(t, input);
-
-      using RetType = typename detail::SeqOutputTypeImpl<Tuple, I>::type;
-      auto ret = ParseResult<RetType>(prevRes.getInputStream());
-      if (prevRes.success()) {
-        auto curRes = std::get<I - 1>(t).parse(prevRes.getInputStream());
-        if (curRes.success())
-          ret = ParseResult<RetType>(
-              std::move(curRes).getInputStream(),
-              std::tuple_cat(std::move(prevRes).getOutput(),
-                             std::make_tuple(std::move(curRes).getOutput())));
-      }
-
-      return ret;
+  template <size_t Idx, typename... Acc>
+  ResultType parseStep(const InputStream &curInput, Acc &&...acc) const {
+    auto curRes = std::get<Idx>(parsers).parse(curInput);
+    if (!curRes.success())
+      return ResultType(curInput);
+    if constexpr (Idx + 1 == sizeof...(Parsers)) {
+      return ResultType(std::move(curRes).getInputStream(),
+                        OutputType(std::forward<Acc>(acc)...,
+                                   std::move(curRes).getOutput()));
+    } else {
+      auto nextInput = std::move(curRes).getInputStream();
+      return parseStep<Idx + 1>(nextInput, std::forward<Acc>(acc)...,
+                                std::move(curRes).getOutput());
     }
-  };
-
-  template <typename Tuple> struct SeqNParserImpl<Tuple, 1> {
-    static auto parse(const Tuple &t, const InputStream &input) {
-
-      auto res = std::get<0>(t).parse(input);
-      using RetType = typename detail::SeqOutputTypeImpl<Tuple, 1>::type;
-      auto ret = ParseResult<RetType>(input);
-      if (res.success())
-        ret = ParseResult<RetType>(std::move(res).getInputStream(),
-                                   std::make_tuple(std::move(res).getOutput()));
-
-      return ret;
-    }
-  };
+  }
 
 public:
-  SeqParser(Parsers &&...ps) : parsers(std::forward_as_tuple(ps...)) {}
+  SeqParser(Parsers &&...ps) : parsers(std::forward<Parsers>(ps)...) {}
 
-  ResultType parse(const InputStream &input) const {
-    return SeqNParserImpl<std::tuple<Parsers...>, sizeof...(Parsers)>::parse(
-        parsers, input);
+  ResultType parse(const InputStream &input) const override {
+    return parseStep<0>(input);
   }
 };
 

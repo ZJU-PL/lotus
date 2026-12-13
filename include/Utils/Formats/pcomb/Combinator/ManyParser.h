@@ -11,7 +11,8 @@ namespace pcomb {
 // entire combinator. If nonEmpty is true, the combinator will fail if the
 // vector is empty.
 template <typename ParserA>
-class ManyParser : Parser<std::vector<typename ParserA::OutputType>> {
+class ManyParser final
+    : public Parser<std::vector<typename ParserA::OutputType>> {
 private:
   static_assert(
       std::is_base_of<Parser<typename ParserA::OutputType>, ParserA>::value,
@@ -29,7 +30,7 @@ public:
       : pa(std::move(a)), minOccurrence(n) {}
 
   ResultType parse(const InputStream &input) const override {
-    auto retVec = OutputType();
+    OutputType retVec;
     auto resStream = input;
 
     while (true) {
@@ -41,10 +42,9 @@ public:
       resStream = std::move(paResult).getInputStream();
     }
 
-    ResultType ret(resStream);
     if (retVec.size() >= minOccurrence)
-      ret.setOutput(std::move(retVec));
-    return ret;
+      return ResultType(std::move(resStream), std::move(retVec));
+    return ResultType(std::move(resStream));
   }
 };
 
