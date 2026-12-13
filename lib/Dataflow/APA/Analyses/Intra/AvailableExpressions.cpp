@@ -52,12 +52,12 @@ class ElimAvailableExpressionsProblem
                                          AvailableExpressionsDomain> {
 public:
   explicit ElimAvailableExpressionsProblem(
-      llvm::Function *F, llvm::AAResults *AA = nullptr,
+      llvm::Function *F, const AliasOracle &Alias,
       llvm::DominatorTree *DT = nullptr, llvm::TargetLibraryInfo *TLI = nullptr,
       llvm::MemorySSA *MSSA = nullptr)
       : LLVMIntraEliminationProblem<AvailableExpressionsFact,
                                     AvailableExpressionsDomain>(F),
-        AA(AA), DT(DT), TLI(TLI), MSSA(MSSA) {
+        Alias(Alias), DT(DT), TLI(TLI), MSSA(MSSA) {
     buildUniverseAndTransferCache(F);
   }
 
@@ -76,7 +76,7 @@ public:
   }
 
 private:
-  llvm::AAResults *AA = nullptr;
+  AliasOracle Alias;
   llvm::DominatorTree *DT = nullptr;
   llvm::TargetLibraryInfo *TLI = nullptr;
   llvm::MemorySSA *MSSA = nullptr;
@@ -115,6 +115,35 @@ private:
     this->getAbstractDomain().setUniverse(AllExprs);
 
     auto *Walker = MSSA != nullptr ? MSSA->getWalker() : nullptr;
+    const bool UseClassBuckets =
+        (MSSA == nullptr && Alias.isEnabled() && !Alias.usesLLVMAA());
+    llvm::DenseMap<std::uint32_t, AvailableExpressionsFact> LoadKillByClass;
+    std::vector<std::pair<std::uint32_t, const llvm::Value *>> LoadClassReps;
+    AvailableExpressionsFact UnknownClassLoads = Empty;
+    std::vector<std::size_t> UnknownLoadIndices;
+
+    if (UseClassBuckets) {
+      for (std::size_t E = 0; E < LoadEntries.size(); ++E) {
+        const auto *Ptr = getLoadPointerOperand(LoadEntries[E].first);
+        if (Ptr == nullptr) {
+          UnknownClassLoads.setIndex(LoadEntries[E].second);
+          UnknownLoadIndices.push_back(E);
+          continue;
+        }
+        const std::uint32_t Cid = Alias.getClassId(Ptr);
+        if (Cid == AliasOracle::kUnknownClassId) {
+          UnknownClassLoads.setIndex(LoadEntries[E].second);
+          UnknownLoadIndices.push_back(E);
+          continue;
+        }
+        auto It = LoadKillByClass.find(Cid);
+        if (It == LoadKillByClass.end()) {
+          It = LoadKillByClass.try_emplace(Cid, Empty).first;
+          LoadClassReps.emplace_back(Cid, Ptr);
+        }
+        It->second.setIndex(LoadEntries[E].second);
+      }
+    }
 
     for (auto &BB : *F) {
       for (auto &I : BB) {
@@ -144,24 +173,22 @@ private:
                   Info.Kill.setIndex(Entry.second);
               }
             }
-          } else if (AA == nullptr) {
+          } else if (!Alias.isEnabled()) {
             Info.Kill = AllLoads;
           } else if (auto *Store = llvm::dyn_cast<llvm::StoreInst>(&I)) {
-            auto StoreLoc = llvm::MemoryLocation::get(Store);
-            for (const auto &Entry : LoadEntries) {
-              const auto *Ptr = getLoadPointerOperand(Entry.first);
-              if (Ptr == nullptr) {
-                Info.Kill.setIndex(Entry.second);
-                continue;
+            auto *StorePtr = Store->getPointerOperand();
+            const std::uint32_t Cid =
+                UseClassBuckets ? Alias.getClassId(StorePtr)
+                                : AliasOracle::kUnknownClassId;
+            if (UseClassBuckets && Cid != AliasOracle::kUnknownClassId) {
+              if (auto ClassIt = LoadKillByClass.find(Cid);
+                  ClassIt != LoadKillByClass.end()) {
+                Info.Kill = ClassIt->second;
               }
-              llvm::MemoryLocation LoadLoc(
-                  Ptr, llvm::LocationSize::beforeOrAfterPointer(),
-                  Entry.first.AATags);
-              if (AA->alias(StoreLoc, LoadLoc) != llvm::AliasResult::NoAlias)
-                Info.Kill.setIndex(Entry.second);
-            }
-          } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
-            if (Call->mayWriteToMemory()) {
+              if (!UnknownClassLoads.empty())
+                Info.Kill.unionWith(UnknownClassLoads);
+            } else {
+              auto StoreLoc = llvm::MemoryLocation::get(Store);
               for (const auto &Entry : LoadEntries) {
                 const auto *Ptr = getLoadPointerOperand(Entry.first);
                 if (Ptr == nullptr) {
@@ -171,8 +198,42 @@ private:
                 llvm::MemoryLocation LoadLoc(
                     Ptr, llvm::LocationSize::beforeOrAfterPointer(),
                     Entry.first.AATags);
-                if (llvm::isModSet(AA->getModRefInfo(Call, LoadLoc)))
+                if (Alias.mayAlias(StorePtr, StoreLoc, Ptr, LoadLoc))
                   Info.Kill.setIndex(Entry.second);
+              }
+            }
+          } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
+            if (Call->mayWriteToMemory()) {
+              if (UseClassBuckets) {
+                for (const auto &Rep : LoadClassReps) {
+                  if (Alias.mayCallModify(Call, Rep.second))
+                    Info.Kill.unionWith(LoadKillByClass.find(Rep.first)->second);
+                }
+                for (std::size_t E : UnknownLoadIndices) {
+                  const auto *Ptr = getLoadPointerOperand(LoadEntries[E].first);
+                  if (Ptr == nullptr) {
+                    Info.Kill.setIndex(LoadEntries[E].second);
+                    continue;
+                  }
+                  llvm::MemoryLocation LoadLoc(
+                      Ptr, llvm::LocationSize::beforeOrAfterPointer(),
+                      LoadEntries[E].first.AATags);
+                  if (Alias.mayCallModify(Call, Ptr, LoadLoc))
+                    Info.Kill.setIndex(LoadEntries[E].second);
+                }
+              } else {
+                for (const auto &Entry : LoadEntries) {
+                  const auto *Ptr = getLoadPointerOperand(Entry.first);
+                  if (Ptr == nullptr) {
+                    Info.Kill.setIndex(Entry.second);
+                    continue;
+                  }
+                  llvm::MemoryLocation LoadLoc(
+                      Ptr, llvm::LocationSize::beforeOrAfterPointer(),
+                      Entry.first.AATags);
+                  if (Alias.mayCallModify(Call, Ptr, LoadLoc))
+                    Info.Kill.setIndex(Entry.second);
+                }
               }
             }
           } else {
@@ -203,7 +264,9 @@ private:
 
 AvailableExpressionsResult
 runIntraElimAvailableExpressions(llvm::Function *F, EliminationOptions Opts) {
-  return runIntraElimAvailableExpressions(F, nullptr, Opts);
+  return runIntraElimAvailableExpressions(
+      F, AliasOracle::defaultDyckAA(F != nullptr ? F->getParent() : nullptr),
+      nullptr, nullptr, nullptr, Opts);
 }
 
 AvailableExpressionsResult
@@ -222,11 +285,20 @@ AvailableExpressionsResult runIntraElimAvailableExpressions(
     llvm::Function *F, llvm::AAResults *AA, llvm::DominatorTree *DT,
     llvm::TargetLibraryInfo *TLI, llvm::MemorySSA *MSSA,
     EliminationOptions Opts) {
+  return runIntraElimAvailableExpressions(
+      F, AliasOracle::resolve(AA, F != nullptr ? F->getParent() : nullptr), DT,
+      TLI, MSSA, Opts);
+}
+
+AvailableExpressionsResult runIntraElimAvailableExpressions(
+    llvm::Function *F, const AliasOracle &Alias, llvm::DominatorTree *DT,
+    llvm::TargetLibraryInfo *TLI, llvm::MemorySSA *MSSA,
+    EliminationOptions Opts) {
   if (F == nullptr || F->isDeclaration()) {
     return AvailableExpressionsResult{};
   }
 
-  ElimAvailableExpressionsProblem Problem(F, AA, DT, TLI, MSSA);
+  ElimAvailableExpressionsProblem Problem(F, Alias, DT, TLI, MSSA);
   IntraEliminationSolver<LLVMAnalysisTypes<AvailableExpressionsFact,
                                            AvailableExpressionsDomain>>
       Solver(Problem, Opts);

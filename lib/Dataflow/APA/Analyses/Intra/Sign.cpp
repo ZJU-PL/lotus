@@ -1,7 +1,10 @@
 #include "Dataflow/APA/Analyses/Intra/Sign.h"
 
+#include "Dataflow/APA/LLVM/AliasClobberCache.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -157,6 +160,29 @@ SignValue evalCast(unsigned Opcode, bool IsI1, SignValue Src) {
   }
 }
 
+bool isMutableMemoryKey(const llvm::Value *V) {
+  return V != nullptr && V->getType()->isPointerTy() &&
+         !AliasOracle::isImmutableMemory(V);
+}
+
+bool isExactScalarIntSlot(const llvm::Value *Ptr) {
+  if (Ptr == nullptr)
+    return false;
+  const llvm::Value *Stripped = Ptr->stripPointerCasts();
+  if (const auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(Stripped)) {
+    if (!GEP->hasAllZeroIndices())
+      return false;
+    Stripped = GEP->getPointerOperand()->stripPointerCasts();
+  }
+  if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(Stripped)) {
+    return AI->getAllocatedType()->isIntegerTy() && !AI->isArrayAllocation();
+  }
+  if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(Stripped)) {
+    return GV->getValueType()->isIntegerTy();
+  }
+  return llvm::isa<llvm::Argument>(Stripped);
+}
+
 void markPointerMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
   const std::size_t PageIdx = Idx / SignMap::PAGE_SIZE;
   if (PageIdx >= Mask.size())
@@ -165,28 +191,11 @@ void markPointerMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
       static_cast<std::uint16_t>(std::uint16_t{1} << (Idx % SignMap::PAGE_SIZE));
 }
 
-void clobberMemoryByCall(const SignMap::universe_ptr &U,
-                         const std::vector<std::uint16_t> &PointerMaskPages,
-                         SignMap &Out) {
-  if (Out.empty())
-    return;
-  if (Out.universe() == U) {
-    Out.setMatchingPresent(PointerMaskPages, SignValue::top());
-    return;
-  }
-  llvm::SmallVector<const llvm::Value *, 16> Keys;
-  for (const auto &Entry : Out)
-    if (Entry.first != nullptr && Entry.first->getType()->isPointerTy())
-      Keys.push_back(Entry.first);
-  for (auto *Key : Keys)
-    Out.set(Key, SignValue::top());
-}
-
 class ElimSignAnalysisProblem
     : public LLVMIntraEliminationProblem<SignMap, SignDomain> {
 public:
-  explicit ElimSignAnalysisProblem(llvm::Function *F)
-      : LLVMIntraEliminationProblem<SignMap, SignDomain>(F) {
+  ElimSignAnalysisProblem(llvm::Function *F, const AliasOracle &Alias)
+      : LLVMIntraEliminationProblem<SignMap, SignDomain>(F), Alias(Alias) {
     buildTransferCache(F);
   }
 
@@ -235,10 +244,45 @@ public:
     case TransferKind::AllocaInt:
       return WithDef(Act.DefIdx, T, SignValue::bottom());
 
-    case TransferKind::Store:
-      return WithDef(Act.MemKeyIdx, Act.MemKeyRaw, ResolveOp(Act.Op0));
+    case TransferKind::Store: {
+      const SignValue Stored =
+          Act.ExactScalarSlot ? ResolveOp(Act.Op0) : SignValue::top();
+      if (!Alias.isEnabled())
+        return WithDef(Act.MemKeyIdx, Act.MemKeyRaw, Stored);
+
+      const auto *Store = llvm::cast<llvm::StoreInst>(T);
+      if (!Alias.usesLLVMAA() && SameUniverse) {
+        const auto &Mask = ClobberCache.getStoreClobberMask(
+            Alias, Store, Act.MemKeyIdx, U->Keys, isMutableMemoryKey);
+        if (Mask.empty()) {
+          return AliasOracle::isImmutableMemory(Act.MemKeyRaw)
+                     ? In
+                     : WithDef(Act.MemKeyIdx, Act.MemKeyRaw, Stored);
+        }
+        SignMap Out = In;
+        if (!AliasOracle::isImmutableMemory(Act.MemKeyRaw))
+          Out.setByIndex(Act.MemKeyIdx, Stored);
+        Out.setMatchingPresent(Mask, SignValue::top());
+        return Out;
+      }
+
+      SignMap Out = In;
+      if (!AliasOracle::isImmutableMemory(Act.MemKeyRaw)) {
+        if (SameUniverse)
+          Out.setByIndex(Act.MemKeyIdx, Stored);
+        else
+          Out.set(Act.MemKeyRaw, Stored);
+      }
+      ClobberCache.clobberStoreAliases(
+          Alias, Store, Act.MemKeyIdx, Act.MemKeyRaw, Out, U, SameUniverse,
+          isMutableMemoryKey, SignValue::top(),
+          [](const SignValue &V) { return V == SignValue::top(); });
+      return Out;
+    }
 
     case TransferKind::Load: {
+      if (!Act.ExactScalarSlot)
+        return WithDef(Act.DefIdx, T, SignValue::top());
       const auto *Existing =
           SameUniverse ? In.lookupByIndex(Act.MemKeyIdx) : In.lookup(Act.MemKeyRaw);
       return WithDef(Act.DefIdx, T,
@@ -286,9 +330,12 @@ public:
     case TransferKind::Call: {
       SignMap Out = In;
       if (Act.MayWriteMemory) {
-        if (SameUniverse)
+        if (SameUniverse && !Alias.isEnabled())
           syncPointerMask();
-        clobberMemoryByCall(U, PointerMaskPages, Out);
+        ClobberCache.clobberCall(
+            Alias, llvm::cast<llvm::CallBase>(T), Out, U, PointerMaskPages,
+            isMutableMemoryKey, SignValue::top(),
+            [](const SignValue &V) { return V == SignValue::top(); });
       }
       if (Act.CallReturnsInt) {
         if (SameUniverse)
@@ -332,6 +379,7 @@ private:
     TransferKind Kind = TransferKind::AssignConst;
     unsigned SubOpcode = 0;
     bool IsI1 = false;
+    bool ExactScalarSlot = true;
     bool MayWriteMemory = false;
     bool CallReturnsInt = false;
     SignValue StaticVal;
@@ -344,9 +392,11 @@ private:
     llvm::SmallVector<OperandRef, 4> Ops;
   };
 
+  AliasOracle Alias;
   llvm::DenseMap<const llvm::Instruction *, CompiledTransfer> Transfers;
   mutable std::vector<std::uint16_t> PointerMaskPages;
   mutable std::size_t SyncedUniverseCount = 0;
+  mutable AliasClobberCache ClobberCache;
 
   void syncPointerMask() const {
     const auto U = this->getAbstractDomain().universe();
@@ -355,7 +405,7 @@ private:
       return;
     for (std::size_t Idx = SyncedUniverseCount; Idx < CurSize; ++Idx) {
       const llvm::Value *V = U->Keys[Idx];
-      if (V != nullptr && V->getType()->isPointerTy())
+      if (V != nullptr && isMutableMemoryKey(V))
         markPointerMaskBit(PointerMaskPages, Idx);
     }
     SyncedUniverseCount = CurSize;
@@ -367,7 +417,7 @@ private:
     const auto U = this->getAbstractDomain().universe();
     auto InternKey = [&](const llvm::Value *V) -> std::size_t {
       const std::size_t Idx = U->intern(V);
-      if (V != nullptr && V->getType()->isPointerTy())
+      if (V != nullptr && isMutableMemoryKey(V))
         markPointerMaskBit(PointerMaskPages, Idx);
       return Idx;
     };
@@ -412,6 +462,7 @@ private:
             Act.Kind = TransferKind::Store;
             Act.MemKeyRaw = getMemKey(Ptr);
             Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+            Act.ExactScalarSlot = isExactScalarIntSlot(Ptr);
             Act.Op0 = CompileOp(Store->getValueOperand());
             Transfers.try_emplace(&I, std::move(Act));
           }
@@ -425,6 +476,7 @@ private:
             Act.DefIdx = InternKey(Load);
             Act.MemKeyRaw = getMemKey(Load->getPointerOperand());
             Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+            Act.ExactScalarSlot = isExactScalarIntSlot(Load->getPointerOperand());
             Transfers.try_emplace(&I, std::move(Act));
           }
           continue;
@@ -533,11 +585,25 @@ private:
 } // namespace
 
 SignResult runIntraElimSign(llvm::Function *F, EliminationOptions Opts) {
+  return runIntraElimSign(
+      F, AliasOracle::defaultDyckAA(F != nullptr ? F->getParent() : nullptr),
+      Opts);
+}
+
+SignResult runIntraElimSign(llvm::Function *F, llvm::AAResults *AA,
+                            EliminationOptions Opts) {
+  return runIntraElimSign(
+      F, AliasOracle::resolve(AA, F != nullptr ? F->getParent() : nullptr),
+      Opts);
+}
+
+SignResult runIntraElimSign(llvm::Function *F, const AliasOracle &Alias,
+                            EliminationOptions Opts) {
   if (F == nullptr || F->isDeclaration()) {
     return SignResult{};
   }
 
-  ElimSignAnalysisProblem Problem(F);
+  ElimSignAnalysisProblem Problem(F, Alias);
   IntraEliminationSolver<LLVMAnalysisTypes<SignMap, SignDomain>> Solver(Problem,
                                                                         Opts);
   auto Status = Solver.solve();

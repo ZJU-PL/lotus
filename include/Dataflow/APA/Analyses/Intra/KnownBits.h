@@ -5,6 +5,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/KnownBitsDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/ForwardProblem.h"
 
 namespace llvm {
@@ -20,6 +21,10 @@ KnownBitsResult runIntraElimKnownBits(llvm::Function *F,
                                         EliminationOptions Opts = {});
 
 KnownBitsResult runIntraElimKnownBits(llvm::Function *F, llvm::AAResults *AA,
+                                        EliminationOptions Opts = {});
+
+KnownBitsResult runIntraElimKnownBits(llvm::Function *F,
+                                        const AliasOracle &Alias,
                                         EliminationOptions Opts = {});
 
 } // namespace elimination

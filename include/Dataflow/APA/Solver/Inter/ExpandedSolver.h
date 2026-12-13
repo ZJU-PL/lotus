@@ -273,11 +273,9 @@ private:
       }
       auto Transfer = Problem.edgeTransfer(CallSite, RetSite);
       auto Bypass = rawNormalExpr(Transfer);
-      if (Problem.transferSuccessor(Transfer) != n_t{}) {
-        auto CallToRet =
-            Graph.exprs().atom(atom_t::callToRet(CallSite, RetSite, Callees));
-        Bypass = concat(Bypass, CallToRet);
-      }
+      auto CallToRet =
+          Graph.exprs().atom(atom_t::callToRet(CallSite, RetSite, Callees));
+      Bypass = concat(Bypass, CallToRet);
       addEquationEdge({RetSite, Key.Ctx}, Key, Bypass, Worklist);
     }
 

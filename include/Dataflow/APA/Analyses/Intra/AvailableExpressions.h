@@ -9,6 +9,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/AvailableExpressionsDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/ForwardProblem.h"
 
 namespace elimination {
@@ -33,5 +34,10 @@ AvailableExpressionsResult runIntraElimAvailableExpressions(
     llvm::Function *F, llvm::AAResults *AA, llvm::DominatorTree *DT,
     llvm::TargetLibraryInfo *TLI, llvm::MemorySSA *MSSA,
     EliminationOptions Opts = {});
+
+AvailableExpressionsResult runIntraElimAvailableExpressions(
+    llvm::Function *F, const AliasOracle &Alias,
+    llvm::DominatorTree *DT = nullptr, llvm::TargetLibraryInfo *TLI = nullptr,
+    llvm::MemorySSA *MSSA = nullptr, EliminationOptions Opts = {});
 
 } // namespace elimination

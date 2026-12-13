@@ -551,6 +551,67 @@ public:
     }
   }
 
+  void eraseMatchingPresent(const std::vector<std::uint16_t> &MaskPages) {
+    if (Table == nullptr || MaskPages.empty())
+      return;
+    const std::size_t MaskSize = MaskPages.size();
+    const std::uint32_t MaxChunkIdx =
+        static_cast<std::uint32_t>((MaskSize - 1) / CHUNK_PAGES);
+    std::size_t SlotPos = 0;
+    while (SlotPos < Table->Chunks.size()) {
+      const std::uint32_t CIdx = Table->Chunks[SlotPos].ChunkIdx;
+      if (CIdx > MaxChunkIdx)
+        break;
+      const Chunk *C = Table->Chunks[SlotPos].Ptr;
+      unsigned CM = C->NonNullMask;
+      const std::size_t BasePageIdx =
+          static_cast<std::size_t>(CIdx) * CHUNK_PAGES;
+      Chunk *MutC = nullptr;
+      bool ChunkRemoved = false;
+      while (CM != 0) {
+        const unsigned Sub = static_cast<unsigned>(__builtin_ctz(CM));
+        CM &= (CM - 1);
+        const std::size_t PageIdx = BasePageIdx + Sub;
+        if (PageIdx >= MaskSize)
+          break;
+        const std::uint16_t Mask = MaskPages[PageIdx];
+        if (Mask == 0)
+          continue;
+        const Page *P = MutC != nullptr ? MutC->Pages[Sub] : C->Pages[Sub];
+        const std::uint16_t Remaining =
+            static_cast<std::uint16_t>(P->Present & ~Mask);
+        if (Remaining == P->Present)
+          continue;
+        if (MutC == nullptr) {
+          MutC = mutableChunkAtPos(SlotPos);
+          C = MutC;
+        }
+        if (Remaining == 0) {
+          if (P->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+            delete const_cast<Page *>(P);
+          MutC->Pages[Sub] = nullptr;
+          MutC->NonNullMask &= ~(std::uint32_t{1} << Sub);
+          if (MutC->NonNullMask == 0) {
+            if (MutC->RefCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+              delete MutC;
+            Table->Chunks.erase(Table->Chunks.begin() + SlotPos);
+            ChunkRemoved = true;
+            if (Table->Chunks.empty()) {
+              releaseTable();
+              return;
+            }
+            break;
+          }
+        } else {
+          Page *MutP = mutablePageInChunk(MutC, Sub);
+          MutP->Present = Remaining;
+        }
+      }
+      if (!ChunkRemoved)
+        ++SlotPos;
+    }
+  }
+
   static CopyOnWriteMap
   filterByMask(const CopyOnWriteMap &In,
                const std::vector<std::uint16_t> &MaskPages) {

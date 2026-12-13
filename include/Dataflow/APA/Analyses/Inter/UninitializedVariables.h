@@ -9,6 +9,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/UninitializedVariablesDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 
 namespace elimination {
 
@@ -24,8 +25,20 @@ InterUninitializedVariablesResult runInterElimUninitializedVariables(
     const dataflow::controlflow::InterCFG *ICF = nullptr,
     EliminationOptions Options = defaultContextOptions());
 
+InterUninitializedVariablesResult runInterElimUninitializedVariables(
+    llvm::Function *Entry, const AliasOracle &Alias,
+    llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
+    const dataflow::controlflow::InterCFG *ICF = nullptr,
+    EliminationOptions Options = defaultContextOptions());
+
 InterUninitializedVariablesResult runInterSummaryElimUninitializedVariables(
     llvm::Function *Entry, llvm::AAResults *AA = nullptr,
+    llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
+    const dataflow::controlflow::InterCFG *ICF = nullptr,
+    PathSummaryEquationOptions Options = {});
+
+InterUninitializedVariablesResult runInterSummaryElimUninitializedVariables(
+    llvm::Function *Entry, const AliasOracle &Alias,
     llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
     const dataflow::controlflow::InterCFG *ICF = nullptr,
     PathSummaryEquationOptions Options = {});

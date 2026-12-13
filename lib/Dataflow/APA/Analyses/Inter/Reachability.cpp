@@ -1,5 +1,6 @@
 #include "Dataflow/APA/Analyses/Inter/Reachability.h"
 
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
@@ -63,8 +64,7 @@ runInterElimReachability(llvm::Function *Entry,
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 
@@ -91,8 +91,7 @@ runInterSummaryElimReachability(llvm::Function *Entry,
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 

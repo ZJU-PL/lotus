@@ -5,6 +5,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/KnownBitsDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 
 namespace llvm {
 class AAResults;
@@ -29,12 +30,22 @@ runInterElimKnownBits(llvm::Function *Entry, llvm::AAResults *AA,
                       EliminationOptions Options = defaultContextOptions());
 
 InterKnownBitsResult
+runInterElimKnownBits(llvm::Function *Entry, const AliasOracle &Alias,
+                      const dataflow::controlflow::InterCFG *ICF = nullptr,
+                      EliminationOptions Options = defaultContextOptions());
+
+InterKnownBitsResult
 runInterSummaryElimKnownBits(llvm::Function *Entry,
                              const dataflow::controlflow::InterCFG *ICF = nullptr,
                              PathSummaryEquationOptions Options = {});
 
 InterKnownBitsResult
 runInterSummaryElimKnownBits(llvm::Function *Entry, llvm::AAResults *AA,
+                             const dataflow::controlflow::InterCFG *ICF = nullptr,
+                             PathSummaryEquationOptions Options = {});
+
+InterKnownBitsResult
+runInterSummaryElimKnownBits(llvm::Function *Entry, const AliasOracle &Alias,
                              const dataflow::controlflow::InterCFG *ICF = nullptr,
                              PathSummaryEquationOptions Options = {});
 

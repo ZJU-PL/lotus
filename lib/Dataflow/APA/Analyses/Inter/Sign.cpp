@@ -1,14 +1,20 @@
 #include "Dataflow/APA/Analyses/Inter/Sign.h"
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
+#include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/Operator.h"
 
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
+#include "Dataflow/APA/LLVM/AliasClobberCache.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
@@ -151,6 +157,29 @@ SignValue evalCast(unsigned Opcode, bool IsI1, SignValue Src) {
   }
 }
 
+bool isMutableMemoryKey(const llvm::Value *V) {
+  return V != nullptr && V->getType()->isPointerTy() &&
+         !AliasOracle::isImmutableMemory(V);
+}
+
+bool isExactScalarIntSlot(const llvm::Value *Ptr) {
+  if (Ptr == nullptr)
+    return false;
+  const llvm::Value *Stripped = Ptr->stripPointerCasts();
+  if (const auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(Stripped)) {
+    if (!GEP->hasAllZeroIndices())
+      return false;
+    Stripped = GEP->getPointerOperand()->stripPointerCasts();
+  }
+  if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(Stripped)) {
+    return AI->getAllocatedType()->isIntegerTy() && !AI->isArrayAllocation();
+  }
+  if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(Stripped)) {
+    return GV->getValueType()->isIntegerTy();
+  }
+  return llvm::isa<llvm::Argument>(Stripped);
+}
+
 void markMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
   const std::size_t PageIdx = Idx / SignMap::PAGE_SIZE;
   if (PageIdx >= Mask.size())
@@ -159,31 +188,14 @@ void markMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
       static_cast<std::uint16_t>(std::uint16_t{1} << (Idx % SignMap::PAGE_SIZE));
 }
 
-void clobberMemoryByCall(const SignMap::universe_ptr &U,
-                         const std::vector<std::uint16_t> &PointerMaskPages,
-                         SignMap &Out) {
-  if (Out.empty())
-    return;
-  if (Out.universe() == U) {
-    Out.setMatchingPresent(PointerMaskPages, SignValue::top());
-    return;
-  }
-  llvm::SmallVector<const llvm::Value *, 16> Keys;
-  for (const auto &Entry : Out) {
-    if (Entry.first != nullptr && Entry.first->getType()->isPointerTy())
-      Keys.push_back(Entry.first);
-  }
-  for (auto *Key : Keys)
-    Out.set(Key, SignValue::top());
-}
-
 class InterSignProblem final
     : public LLVMInterEliminationProblem<InterSignAnalysisTypes> {
 public:
-  InterSignProblem(llvm::Function *Entry,
+  InterSignProblem(llvm::Function *Entry, const AliasOracle &Alias,
                    const dataflow::controlflow::InterCFG *ICF)
       : LLVMInterEliminationProblem<InterSignAnalysisTypes>(
-            std::vector<llvm::Function *>{Entry}, ICF) {
+            std::vector<llvm::Function *>{Entry}, ICF),
+        Alias(Alias) {
     buildTransferCache(Entry != nullptr ? Entry->getParent() : nullptr);
   }
 
@@ -235,10 +247,45 @@ public:
     case TransferKind::AllocaInt:
       return WithDef(Act.DefIdx, Inst, SignValue::bottom());
 
-    case TransferKind::Store:
-      return WithDef(Act.MemKeyIdx, Act.MemKeyRaw, ResolveOp(Act.Op0));
+    case TransferKind::Store: {
+      const SignValue Stored =
+          Act.ExactScalarSlot ? ResolveOp(Act.Op0) : SignValue::top();
+      if (!Alias.isEnabled())
+        return WithDef(Act.MemKeyIdx, Act.MemKeyRaw, Stored);
+
+      const auto *Store = llvm::cast<llvm::StoreInst>(Inst);
+      if (!Alias.usesLLVMAA() && SameUniverse) {
+        const auto &Mask = ClobberCache.getStoreClobberMask(
+            Alias, Store, Act.MemKeyIdx, U->Keys, isMutableMemoryKey);
+        if (Mask.empty()) {
+          return AliasOracle::isImmutableMemory(Act.MemKeyRaw)
+                     ? In
+                     : WithDef(Act.MemKeyIdx, Act.MemKeyRaw, Stored);
+        }
+        fact_t Out = In;
+        if (!AliasOracle::isImmutableMemory(Act.MemKeyRaw))
+          Out.setByIndex(Act.MemKeyIdx, Stored);
+        Out.setMatchingPresent(Mask, SignValue::top());
+        return Out;
+      }
+
+      fact_t Out = In;
+      if (!AliasOracle::isImmutableMemory(Act.MemKeyRaw)) {
+        if (SameUniverse)
+          Out.setByIndex(Act.MemKeyIdx, Stored);
+        else
+          Out.set(Act.MemKeyRaw, Stored);
+      }
+      ClobberCache.clobberStoreAliases(
+          Alias, Store, Act.MemKeyIdx, Act.MemKeyRaw, Out, U, SameUniverse,
+          isMutableMemoryKey, SignValue::top(),
+          [](const SignValue &V) { return V == SignValue::top(); });
+      return Out;
+    }
 
     case TransferKind::Load: {
+      if (!Act.ExactScalarSlot)
+        return WithDef(Act.DefIdx, Inst, SignValue::top());
       const auto *Existing =
           SameUniverse ? In.lookupByIndex(Act.MemKeyIdx) : In.lookup(Act.MemKeyRaw);
       return WithDef(Act.DefIdx, Inst,
@@ -280,15 +327,8 @@ public:
     case TransferKind::Freeze:
       return WithDef(Act.DefIdx, Inst, ResolveOp(Act.Op0));
 
-    case TransferKind::CallClobber: {
-      if (In.empty())
-        return In;
-      fact_t Out = In;
-      if (SameUniverse)
-        syncUniverseMasks();
-      clobberMemoryByCall(U, PointerMaskPages, Out);
-      return Out;
-    }
+    case TransferKind::CallClobber:
+      return In;
     }
     return In;
   }
@@ -401,60 +441,94 @@ public:
   fact_t callToRetFlow(n_t CallSite, n_t, const std::vector<f_t> &Callees,
                        const fact_t &In) override {
     auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
-    if (Call == nullptr || Call->getType()->isVoidTy())
+    if (Call == nullptr)
       return In;
+
+    const auto U = this->getAbstractDomain().universe();
+    const bool SameUniverse = (In.universe() == U);
+    if (const auto *II = llvm::dyn_cast<llvm::IntrinsicInst>(Call)) {
+      if (llvm::isa<llvm::MemIntrinsic>(II)) {
+        fact_t Out = In;
+        if (SameUniverse && !Alias.isEnabled())
+          syncUniverseMasks();
+        ClobberCache.clobberCall(
+            Alias, Call, Out, U, PointerMaskPages, isMutableMemoryKey,
+            SignValue::top(),
+            [](const SignValue &V) { return V == SignValue::top(); });
+        return Out;
+      }
+    }
+
     bool AllDefined = !Callees.empty();
     for (auto *Callee : Callees)
       AllDefined &=
           Callee != nullptr && !Callee->isDeclaration() && !Callee->empty();
 
-    const auto U = this->getAbstractDomain().universe();
-    const bool SameUniverse = (In.universe() == U);
     auto CallIdxIt = CallSiteIndices.find(Call);
     const bool HaveCallIdx = (CallIdxIt != CallSiteIndices.end());
 
     if (AllDefined) {
       if (In.empty())
         return In;
-      if (SameUniverse && HaveCallIdx) {
-        if (In.lookupByIndex(CallIdxIt->second) == nullptr)
-          return In;
-        fact_t Out = In;
-        Out.eraseByIndex(CallIdxIt->second);
-        return Out;
-      }
-      if (In.lookup(CallSite) == nullptr)
-        return In;
       fact_t Out = In;
-      Out.erase(CallSite);
+      if (!Call->getType()->isVoidTy()) {
+        if (SameUniverse && HaveCallIdx)
+          Out.eraseByIndex(CallIdxIt->second);
+        else
+          Out.erase(CallSite);
+      }
+      if (Call->mayWriteToMemory()) {
+        llvm::SmallPtrSet<const llvm::Value *, 8> HandledKeys;
+        ClobberCache.eraseModifiedGlobals(Alias, Call, Out, U, SameUniverse,
+                                          isMutableMemoryKey, HandledKeys);
+
+        if (auto DirectIt = DirectCalls.find(Call);
+            DirectIt != DirectCalls.end()) {
+          for (const auto &Arg : DirectIt->second.Args) {
+            if (Arg.FormalIsPtr && Arg.ActualIsExactScalarPtr) {
+              HandledKeys.insert(Arg.ActualMemKeyRaw);
+              if (SameUniverse && Arg.ActualMemKeyIdx != kInvalidIdx)
+                Out.eraseByIndex(Arg.ActualMemKeyIdx);
+              else
+                Out.erase(Arg.ActualMemKeyRaw);
+            }
+          }
+        } else {
+          for (const auto &ArgOp : Call->args()) {
+            const llvm::Value *Actual = ArgOp.get();
+            if (Actual != nullptr && Actual->getType()->isPointerTy() &&
+                isExactScalarIntSlot(Actual)) {
+              const llvm::Value *Key = getMemKey(Actual);
+              HandledKeys.insert(Key);
+              Out.erase(Key);
+            }
+          }
+        }
+
+        ClobberCache.clobberNonHandledCallAliases(
+            Alias, Call, Out, U, SameUniverse, isMutableMemoryKey, HandledKeys,
+            SignValue::top(),
+            [](const SignValue &V) { return V == SignValue::top(); });
+      }
       return Out;
     }
 
-    const auto TopVal = SignValue::top();
-    if (SameUniverse && HaveCallIdx) {
-      if (const auto *Existing = In.lookupByIndex(CallIdxIt->second)) {
-        if (*Existing == TopVal)
-          return In;
-      }
-      fact_t Out = In;
-      Out.setByIndex(CallIdxIt->second, TopVal);
-      return Out;
+    fact_t Out = In;
+    if (Call->mayWriteToMemory()) {
+      if (SameUniverse && !Alias.isEnabled())
+        syncUniverseMasks();
+      ClobberCache.clobberCall(
+          Alias, Call, Out, U, PointerMaskPages, isMutableMemoryKey,
+          SignValue::top(),
+          [](const SignValue &V) { return V == SignValue::top(); });
     }
-
-    if (!SameUniverse && In.empty()) {
-      fact_t Out = this->bottom();
-      if (HaveCallIdx)
+    if (!Call->getType()->isVoidTy()) {
+      const auto TopVal = SignValue::top();
+      if (SameUniverse && HaveCallIdx)
         Out.setByIndex(CallIdxIt->second, TopVal);
       else
         Out.set(CallSite, TopVal);
-      return Out;
     }
-    if (const auto *Existing = In.lookup(CallSite)) {
-      if (*Existing == TopVal)
-        return In;
-    }
-    fact_t Out = In;
-    Out.set(CallSite, TopVal);
     return Out;
   }
 
@@ -494,6 +568,7 @@ private:
     TransferKind Kind = TransferKind::AssignConst;
     unsigned SubOpcode = 0;
     bool IsI1 = false;
+    bool ExactScalarSlot = true;
     SignValue StaticVal;
     std::size_t DefIdx = kInvalidIdx;
     std::size_t MemKeyIdx = kInvalidIdx;
@@ -511,6 +586,7 @@ private:
     const llvm::Argument *FormalRaw = nullptr;
     std::size_t FormalIdx = kInvalidIdx;
     bool FormalIsPtr = false;
+    bool ActualIsExactScalarPtr = false;
   };
 
   struct DirectCallInfo {
@@ -518,6 +594,7 @@ private:
     llvm::SmallVector<DirectCallArg, 4> Args;
   };
 
+  AliasOracle Alias;
   llvm::DenseMap<const llvm::Instruction *, CompiledTransfer> Transfers;
   llvm::DenseMap<const llvm::CallBase *, DirectCallInfo> DirectCalls;
   llvm::DenseMap<const llvm::CallBase *, std::size_t> CallSiteIndices;
@@ -525,6 +602,7 @@ private:
   mutable std::vector<std::uint16_t> PointerMaskPages;
   mutable std::vector<std::uint16_t> GlobalMaskPages;
   mutable std::size_t SyncedUniverseCount = 0;
+  mutable AliasClobberCache ClobberCache;
 
   void syncUniverseMasks() const {
     const auto U = this->getAbstractDomain().universe();
@@ -535,7 +613,7 @@ private:
       const llvm::Value *V = U->Keys[Idx];
       if (V == nullptr)
         continue;
-      if (V->getType()->isPointerTy())
+      if (isMutableMemoryKey(V))
         markMaskBit(PointerMaskPages, Idx);
       if (llvm::isa<llvm::GlobalValue>(V))
         markMaskBit(GlobalMaskPages, Idx);
@@ -563,7 +641,7 @@ private:
     auto InternKey = [&](const llvm::Value *V) -> std::size_t {
       const std::size_t Idx = U->intern(V);
       if (V != nullptr) {
-        if (V->getType()->isPointerTy())
+        if (isMutableMemoryKey(V))
           markMaskBit(PointerMaskPages, Idx);
         if (llvm::isa<llvm::GlobalValue>(V))
           markMaskBit(GlobalMaskPages, Idx);
@@ -627,6 +705,8 @@ private:
                     if (Arg.FormalIsPtr) {
                       Arg.ActualMemKeyRaw = getMemKey(Actual);
                       Arg.ActualMemKeyIdx = InternKey(Arg.ActualMemKeyRaw);
+                      Arg.ActualIsExactScalarPtr =
+                          isExactScalarIntSlot(Actual);
                     }
                     Info.Args.push_back(Arg);
                   });
@@ -656,6 +736,8 @@ private:
               Act.Kind = TransferKind::Store;
               Act.MemKeyRaw = getMemKey(Store->getPointerOperand());
               Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+              Act.ExactScalarSlot =
+                  isExactScalarIntSlot(Store->getPointerOperand());
               Act.Op0 = CompileOp(Store->getValueOperand());
               Transfers.try_emplace(&I, std::move(Act));
             }
@@ -669,6 +751,8 @@ private:
               Act.DefIdx = InternKey(Load);
               Act.MemKeyRaw = getMemKey(Load->getPointerOperand());
               Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+              Act.ExactScalarSlot =
+                  isExactScalarIntSlot(Load->getPointerOperand());
               Transfers.try_emplace(&I, std::move(Act));
             }
             continue;
@@ -761,17 +845,38 @@ private:
 } // namespace
 
 InterSignResult runInterElimSign(llvm::Function *Entry,
-                                 const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
+                                 const dataflow::controlflow::InterCFG *ICF,
+                                 EliminationOptions Options) {
+  return runInterElimSign(
+      Entry,
+      AliasOracle::defaultDyckAA(Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, std::move(Options));
+}
+
+InterSignResult runInterElimSign(llvm::Function *Entry, llvm::AAResults *AA,
+                                 const dataflow::controlflow::InterCFG *ICF,
+                                 EliminationOptions Options) {
+  return runInterElimSign(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, std::move(Options));
+}
+
+InterSignResult runInterElimSign(llvm::Function *Entry,
+                                 const AliasOracle &Alias,
+                                 const dataflow::controlflow::InterCFG *ICF,
+                                 EliminationOptions Options) {
   InterSignResult Out;
   if (Entry == nullptr || Entry->isDeclaration())
     return Out;
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry->getParent());
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
-  InterSignProblem Problem(Entry, ICF);
+  InterSignProblem Problem(Entry, Alias, ICF);
   InterEliminationSolver<InterSignAnalysisTypes,
                          kDefaultInterElimSignCallStringLength>
       Solver(Problem, Options);
@@ -786,16 +891,37 @@ InterSignResult
 runInterSummaryElimSign(llvm::Function *Entry,
                         const dataflow::controlflow::InterCFG *ICF,
                         PathSummaryEquationOptions Options) {
+  return runInterSummaryElimSign(
+      Entry,
+      AliasOracle::defaultDyckAA(Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, std::move(Options));
+}
+
+InterSignResult
+runInterSummaryElimSign(llvm::Function *Entry, llvm::AAResults *AA,
+                        const dataflow::controlflow::InterCFG *ICF,
+                        PathSummaryEquationOptions Options) {
+  return runInterSummaryElimSign(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, std::move(Options));
+}
+
+InterSignResult
+runInterSummaryElimSign(llvm::Function *Entry, const AliasOracle &Alias,
+                        const dataflow::controlflow::InterCFG *ICF,
+                        PathSummaryEquationOptions Options) {
   InterSignResult Out;
   if (Entry == nullptr || Entry->isDeclaration())
     return Out;
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry->getParent());
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
-  InterSignProblem Problem(Entry, ICF);
+  InterSignProblem Problem(Entry, Alias, ICF);
   ForwardInterSummarySolver<InterSignAnalysisTypes,
                             kDefaultInterElimSignCallStringLength>
       Solver(Problem, Options);

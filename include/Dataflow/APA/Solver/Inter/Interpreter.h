@@ -102,6 +102,13 @@ public:
       const auto &Callees = Lookup->GetCallees(Lookup->Host, CallSite);
       if (RetSite != n_t{}) {
         Out = applyCallToRet(CallSite, RetSite, Callees, Out);
+      } else {
+        const auto &RetSites = Lookup->GetReturnSites(Lookup->Host, CallSite);
+        if (!RetSites.empty()) {
+          Out = applyCallToRet(
+              CallSite, RetSites.size() == 1 ? RetSites.front() : n_t{},
+              Callees, Out);
+        }
       }
       if (Callees.empty()) {
         return Out;
@@ -142,14 +149,25 @@ public:
       return Out;
     }
 
+    const auto Callees = ICF.getCalleesOfCallAt(CallSite);
     if (RetSite != n_t{}) {
-      Out = applyCallToRet(CallSite, RetSite, ICF.getCalleesOfCallAt(CallSite),
-                           Out);
+      Out = applyCallToRet(CallSite, RetSite, Callees, Out);
+    } else {
+      const auto RetSites = ICF.getReturnSitesOfCallAt(CallSite);
+      if (!RetSites.empty()) {
+        Out = applyCallToRet(
+            CallSite, RetSites.size() == 1 ? RetSites.front() : n_t{}, Callees,
+            Out);
+      }
+    }
+
+    if (Callees.empty()) {
+      return Out;
     }
 
     Context CalleeCtx = Ctx;
     CalleeCtx.push_back_capped(CallSite, ContextK);
-    for (auto Callee : ICF.getCalleesOfCallAt(CallSite)) {
+    for (auto Callee : Callees) {
       auto Starts = ICF.getStartPointsOf(Callee);
       auto Exits = ICF.getExitPointsOf(Callee);
       if (Starts.empty() || Exits.empty()) {

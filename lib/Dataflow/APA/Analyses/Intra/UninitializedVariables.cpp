@@ -22,20 +22,13 @@ class ElimUninitializedVariablesProblem
     : public LLVMIntraEliminationProblem<UninitializedVariablesFact,
                                          UninitializedVariablesDomain> {
 public:
-  explicit ElimUninitializedVariablesProblem(llvm::Function *F)
-      : LLVMIntraEliminationProblem<UninitializedVariablesFact,
-                                    UninitializedVariablesDomain>(F),
-        DL(F != nullptr ? &F->getParent()->getDataLayout() : nullptr) {
-    buildTransferCache(F);
-  }
-
-  ElimUninitializedVariablesProblem(llvm::Function *F, llvm::AAResults *AA,
+  ElimUninitializedVariablesProblem(llvm::Function *F, const AliasOracle &Alias,
                                     llvm::AssumptionCache *AC,
                                     llvm::DominatorTree *DT)
       : LLVMIntraEliminationProblem<UninitializedVariablesFact,
                                     UninitializedVariablesDomain>(F),
-        DL(F != nullptr ? &F->getParent()->getDataLayout() : nullptr), AA(AA),
-        AC(AC), DT(DT) {
+        DL(F != nullptr ? &F->getParent()->getDataLayout() : nullptr),
+        Alias(Alias), AC(AC), DT(DT) {
     buildTransferCache(F);
   }
 
@@ -170,7 +163,7 @@ private:
   };
 
   const llvm::DataLayout *DL;
-  llvm::AAResults *AA = nullptr;
+  AliasOracle Alias;
   llvm::AssumptionCache *AC = nullptr;
   llvm::DominatorTree *DT = nullptr;
   llvm::DenseMap<const llvm::Instruction *, TransferAction> Transfers;
@@ -254,23 +247,44 @@ private:
       It->second.setIndex(IndexOf(Norm));
     }
 
+    llvm::DenseMap<const llvm::Value *, UninitializedVariablesFact>
+        StrippedPtrClear;
+    if (Alias.isEnabled() && !Alias.usesLLVMAA()) {
+      for (llvm::Value *Candidate : PointerValues) {
+        const llvm::Value *Stripped = Candidate->stripPointerCasts();
+        auto It = StrippedPtrClear.find(Stripped);
+        if (It == StrippedPtrClear.end())
+          It = StrippedPtrClear.try_emplace(Stripped, Empty).first;
+        It->second.setIndex(IndexOf(Candidate));
+      }
+    }
+
     llvm::DenseMap<const llvm::Value *, UninitializedVariablesFact> AliasClear;
     auto GetAliasClear =
         [&](llvm::Value *Ptr) -> const UninitializedVariablesFact * {
-      if (AA == nullptr || Ptr == nullptr)
+      if (!Alias.isEnabled() || Ptr == nullptr)
         return nullptr;
       auto It = AliasClear.find(Ptr);
       if (It != AliasClear.end())
         return &It->second;
       UninitializedVariablesFact Kill = Empty;
-      llvm::MemoryLocation StoreLoc(
-          Ptr, llvm::LocationSize::beforeOrAfterPointer(), llvm::AAMDNodes());
-      for (llvm::Value *Candidate : PointerValues) {
-        llvm::MemoryLocation CandLoc(Candidate,
-                                     llvm::LocationSize::beforeOrAfterPointer(),
-                                     llvm::AAMDNodes());
-        if (AA->alias(StoreLoc, CandLoc) != llvm::AliasResult::NoAlias)
-          Kill.setIndex(IndexOf(Candidate));
+      if (Alias.usesLLVMAA()) {
+        llvm::MemoryLocation StoreLoc(
+            Ptr, llvm::LocationSize::beforeOrAfterPointer(), llvm::AAMDNodes());
+        for (llvm::Value *Candidate : PointerValues) {
+          llvm::MemoryLocation CandLoc(
+              Candidate, llvm::LocationSize::beforeOrAfterPointer(),
+              llvm::AAMDNodes());
+          if (Alias.mayAlias(Ptr, StoreLoc, Candidate, CandLoc))
+            Kill.setIndex(IndexOf(Candidate));
+        }
+      } else {
+        // UninitializedVariables is a may-analysis; clearing on MayAlias
+        // under unification PTA (e.g. DyckAA) is unsound. Only clear exact
+        // must-alias pointers (plus BaseClear when underlying object matches).
+        auto StrippedIt = StrippedPtrClear.find(Ptr->stripPointerCasts());
+        if (StrippedIt != StrippedPtrClear.end())
+          Kill.unionWith(StrippedIt->second);
       }
       return &AliasClear.try_emplace(Ptr, std::move(Kill)).first->second;
     };
@@ -460,7 +474,9 @@ private:
 
 UninitializedVariablesResult
 runIntraElimUninitializedVariables(llvm::Function *F, EliminationOptions Opts) {
-  return runIntraElimUninitializedVariables(F, nullptr, Opts);
+  return runIntraElimUninitializedVariables(
+      F, AliasOracle::defaultDyckAA(F != nullptr ? F->getParent() : nullptr),
+      nullptr, nullptr, Opts);
 }
 
 UninitializedVariablesResult
@@ -472,11 +488,19 @@ runIntraElimUninitializedVariables(llvm::Function *F, llvm::AAResults *AA,
 UninitializedVariablesResult runIntraElimUninitializedVariables(
     llvm::Function *F, llvm::AAResults *AA, llvm::AssumptionCache *AC,
     llvm::DominatorTree *DT, EliminationOptions Opts) {
+  return runIntraElimUninitializedVariables(
+      F, AliasOracle::resolve(AA, F != nullptr ? F->getParent() : nullptr), AC,
+      DT, Opts);
+}
+
+UninitializedVariablesResult runIntraElimUninitializedVariables(
+    llvm::Function *F, const AliasOracle &Alias, llvm::AssumptionCache *AC,
+    llvm::DominatorTree *DT, EliminationOptions Opts) {
   if (F == nullptr || F->isDeclaration()) {
     return UninitializedVariablesResult{};
   }
 
-  ElimUninitializedVariablesProblem Problem(F, AA, AC, DT);
+  ElimUninitializedVariablesProblem Problem(F, Alias, AC, DT);
   IntraEliminationSolver<LLVMAnalysisTypes<UninitializedVariablesFact,
                                            UninitializedVariablesDomain>>
       Solver(Problem, Opts);

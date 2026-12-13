@@ -194,6 +194,11 @@ static cl::opt<std::string> InterpOpt(
         "(closed-form Gen/Kill semiring baseline). Applies to the reachable "
         "and reachdef clients."),
     cl::init("generic"));
+static cl::opt<std::string> AAOpt(
+    "aa",
+    cl::desc("Whole-program pointer analysis for ICFG and memory-modeling "
+             "clients: dyck (default), none, anders, seadsa, ..."),
+    cl::init("dyck"));
 
 int main(int argc, char **argv) {
   InitLLVM X(argc, argv);
@@ -251,6 +256,7 @@ int main(int argc, char **argv) {
   Opts.InterpretationMemoBudgetSpecified =
       InterpretationMemoBudgetOpt.getNumOccurrences() != 0;
   Opts.Interp = InterpOpt;
+  Opts.AA = AAOpt;
 
   try {
     elimination::tooling::validateDriverOptions(Opts);

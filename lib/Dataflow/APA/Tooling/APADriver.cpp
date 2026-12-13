@@ -4,6 +4,7 @@
 #include "llvm/IR/CFG.h"
 #include "llvm/Support/raw_ostream.h"
 
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Dataflow/APA/Analyses/Inter/AffineEqualities.h"
 #include "Dataflow/APA/Analyses/Inter/AvailableExpressions.h"
 #include "Dataflow/APA/Analyses/Inter/ConstantPropagation.h"
@@ -259,6 +260,9 @@ void validateDriverOptions(APADriverOptions &Opts) {
   if (Opts.OrderTrace) {
     Opts.DumpProfile = true;
   }
+  if (!elimination::isValidAASpec(Opts.AA)) {
+    throw std::invalid_argument("unknown APA alias analysis: " + Opts.AA);
+  }
 }
 
 namespace {
@@ -372,7 +376,8 @@ void runInterSummaryReachable(raw_ostream &OS, Module &M, Function &Entry,
   runInterSummaryAnalysis(
       OS, M, Entry, Opts, State,
       [&](Function &F) {
-        return elimination::runInterSummaryElimReachability(&F, nullptr, SummaryOpts);
+        return elimination::runInterSummaryElimReachability(
+            &F, State.ICF.get(), SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &) {
         OS << (Result.IN(Key) ? "true" : "false");
@@ -388,7 +393,7 @@ void runInterSummaryReachingDefinitions(raw_ostream &OS, Module &M,
       OS, M, Entry, Opts, State,
       [&](Function &F) {
         return elimination::runInterSummaryElimReachingDefinitions(
-            &F, nullptr, nullptr, nullptr, SummaryOpts);
+            &F, State.Alias, nullptr, State.ICF.get(), SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &ValueToId) {
         lotus::dataflow_tool::formatValueSet(OS, Result.IN(Key), ValueToId);
@@ -403,7 +408,7 @@ void runInterSummaryUninitialized(raw_ostream &OS, Module &M, Function &Entry,
       OS, M, Entry, Opts, State,
       [&](Function &F) {
         return elimination::runInterSummaryElimUninitializedVariables(
-            &F, nullptr, nullptr, nullptr, nullptr, SummaryOpts);
+            &F, State.Alias, nullptr, nullptr, State.ICF.get(), SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &ValueToId) {
         lotus::dataflow_tool::formatValueSet(OS, Result.IN(Key), ValueToId);
@@ -419,7 +424,8 @@ void runInterSummaryConstantPropagation(raw_ostream &OS, Module &M,
       OS, M, Entry, Opts, State,
       [&](Function &F) {
         return elimination::runInterSummaryElimConstantPropagation(
-            &F, nullptr, nullptr, nullptr, nullptr, nullptr, SummaryOpts);
+            &F, State.Alias, nullptr, nullptr, nullptr, State.ICF.get(),
+            SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &ValueToId) {
         lotus::dataflow_tool::formatValueMap(
@@ -438,8 +444,8 @@ void runInterSummaryAvailableExpressions(raw_ostream &OS, Module &M,
   runInterSummaryAnalysis(
       OS, M, Entry, Opts, State,
       [&](Function &F) {
-        return elimination::runInterSummaryElimAvailableExpressions(&F, nullptr,
-                                                                    SummaryOpts);
+        return elimination::runInterSummaryElimAvailableExpressions(
+            &F, State.Alias, State.ICF.get(), SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &) {
         std::vector<std::string> Expressions;
@@ -461,7 +467,8 @@ void runInterSummaryLockset(raw_ostream &OS, Module &M, Function &Entry,
   runInterSummaryAnalysis(
       OS, M, Entry, Opts, State,
       [&](Function &F) {
-        return elimination::runInterSummaryElimLockset(&F, nullptr, SummaryOpts);
+        return elimination::runInterSummaryElimLockset(&F, State.ICF.get(),
+                                                       SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &ValueToId) {
         lotus::dataflow_tool::formatValueSet(OS, Result.IN(Key), ValueToId);
@@ -476,7 +483,8 @@ void runInterSummaryNonNull(raw_ostream &OS, Module &M, Function &Entry,
       OS, M, Entry, Opts, State,
       [&](Function &F) {
         return elimination::runInterSummaryElimNonNull(&F, nullptr, nullptr,
-                                                       nullptr, SummaryOpts);
+                                                       State.ICF.get(),
+                                                       SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &ValueToId) {
         lotus::dataflow_tool::formatValueSet(OS, Result.IN(Key), ValueToId);
@@ -490,7 +498,9 @@ void runInterSummarySign(raw_ostream &OS, Module &M, Function &Entry,
   runInterSummaryAnalysis(
       OS, M, Entry, Opts, State,
       [&](Function &F) {
-        return elimination::runInterSummaryElimSign(&F, nullptr, SummaryOpts);
+        return elimination::runInterSummaryElimSign(&F, State.Alias,
+                                                    State.ICF.get(),
+                                                    SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &ValueToId) {
         lotus::dataflow_tool::formatValueMap(OS, Result.IN(Key), ValueToId,
@@ -507,7 +517,8 @@ void runInterSummaryKnownBits(raw_ostream &OS, Module &M, Function &Entry,
   runInterSummaryAnalysis(
       OS, M, Entry, Opts, State,
       [&](Function &F) {
-        return elimination::runInterSummaryElimKnownBits(&F, nullptr,
+        return elimination::runInterSummaryElimKnownBits(&F, State.Alias,
+                                                         State.ICF.get(),
                                                          SummaryOpts);
       },
       [&](const auto &Key, const auto &Result, const auto &ValueToId) {
@@ -586,11 +597,12 @@ void runReachingDefinitions(raw_ostream &OS, const FunctionView &View,
     emitInterpreterMode(OS, TranslApa, ElimOpts);
   runSetIntraAnalysis(
       OS, View, ElimOpts, Opts, State,
-      [TranslApa](Function &F, const elimination::EliminationOptions &EliminationOpts) {
+      [TranslApa, &State](Function &F,
+                          const elimination::EliminationOptions &EliminationOpts) {
         return TranslApa ? elimination::runIntraTranslApaReachingDefinitions(
-                               &F, nullptr, EliminationOpts)
+                               &F, State.Alias, EliminationOpts)
                          : elimination::runIntraElimReachingDefinitions(
-                               &F, nullptr, EliminationOpts);
+                               &F, State.Alias, nullptr, EliminationOpts);
       });
 }
 
@@ -599,9 +611,10 @@ void runUninitialized(raw_ostream &OS, const FunctionView &View,
                       const APADriverOptions &Opts, APADriverState &State) {
   runSetIntraAnalysis(
       OS, View, ElimOpts, Opts, State,
-      [](Function &F, const elimination::EliminationOptions &EliminationOpts) {
-        return elimination::runIntraElimUninitializedVariables(&F, nullptr,
-                                                               EliminationOpts);
+      [&State](Function &F,
+               const elimination::EliminationOptions &EliminationOpts) {
+        return elimination::runIntraElimUninitializedVariables(
+            &F, State.Alias, nullptr, nullptr, EliminationOpts);
       });
 }
 
@@ -624,8 +637,10 @@ void runConstantPropagation(raw_ostream &OS, const FunctionView &View,
                             APADriverState &State) {
   runAnalysis(
       OS, View, ElimOpts, Opts, State,
-      [](Function &F, const elimination::EliminationOptions &EliminationOpts) {
-        return elimination::runIntraElimConstantPropagation(&F, nullptr, EliminationOpts);
+      [&State](Function &F,
+               const elimination::EliminationOptions &EliminationOpts) {
+        return elimination::runIntraElimConstantPropagation(
+            &F, State.Alias, nullptr, nullptr, nullptr, EliminationOpts);
       },
       [&](Instruction *I, auto &Result) {
         lotus::dataflow_tool::formatValueMap(
@@ -642,8 +657,10 @@ void runAvailableExpressions(raw_ostream &OS, const FunctionView &View,
                              APADriverState &State) {
   runAnalysis(
       OS, View, ElimOpts, Opts, State,
-      [](Function &F, const elimination::EliminationOptions &EliminationOpts) {
-        return elimination::runIntraElimAvailableExpressions(&F, nullptr, EliminationOpts);
+      [&State](Function &F,
+               const elimination::EliminationOptions &EliminationOpts) {
+        return elimination::runIntraElimAvailableExpressions(
+            &F, State.Alias, nullptr, nullptr, nullptr, EliminationOpts);
       },
       [&](Instruction *I, auto &Result) {
         std::vector<std::string> Exprs;
@@ -683,8 +700,9 @@ void runSign(raw_ostream &OS, const FunctionView &View,
              const APADriverOptions &Opts, APADriverState &State) {
   runAnalysis(
       OS, View, ElimOpts, Opts, State,
-      [](Function &F, const elimination::EliminationOptions &EliminationOpts) {
-        return elimination::runIntraElimSign(&F, EliminationOpts);
+      [&State](Function &F,
+               const elimination::EliminationOptions &EliminationOpts) {
+        return elimination::runIntraElimSign(&F, State.Alias, EliminationOpts);
       },
       [&](Instruction *I, auto &Result) {
         lotus::dataflow_tool::formatValueMap(OS, Result.IN(I), View.ValueToId,
@@ -699,8 +717,10 @@ void runKnownBits(raw_ostream &OS, const FunctionView &View,
                   const APADriverOptions &Opts, APADriverState &State) {
   runAnalysis(
       OS, View, ElimOpts, Opts, State,
-      [](Function &F, const elimination::EliminationOptions &EliminationOpts) {
-        return elimination::runIntraElimKnownBits(&F, EliminationOpts);
+      [&State](Function &F,
+               const elimination::EliminationOptions &EliminationOpts) {
+        return elimination::runIntraElimKnownBits(&F, State.Alias,
+                                                  EliminationOpts);
       },
       [&](Instruction *I, auto &Result) {
         lotus::dataflow_tool::formatValueMap(
@@ -733,9 +753,9 @@ void runInterReachingDefinitions(raw_ostream &OS, Module &M, Function &Entry,
     runInterSummaryReachingDefinitions(OS, M, Entry, Opts, State);
     return;
   }
-  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts](Function &F) {
+  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts, &State](Function &F) {
     return elimination::runInterElimReachingDefinitions(
-        &F, nullptr, nullptr, nullptr, buildElimOpts(Opts));
+        &F, State.Alias, nullptr, State.ICF.get(), buildElimOpts(Opts));
   });
 }
 
@@ -746,9 +766,10 @@ void runInterUninitialized(raw_ostream &OS, Module &M, Function &Entry,
     runInterSummaryUninitialized(OS, M, Entry, Opts, State);
     return;
   }
-  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts](Function &F) {
+  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts, &State](Function &F) {
     return elimination::runInterElimUninitializedVariables(
-        &F, nullptr, nullptr, nullptr, nullptr, buildElimOpts(Opts));
+        &F, State.Alias, nullptr, nullptr, State.ICF.get(),
+        buildElimOpts(Opts));
   });
 }
 
@@ -761,9 +782,10 @@ void runInterConstantPropagation(raw_ostream &OS, Module &M, Function &Entry,
   }
   runMapInterAnalysis(
       OS, M, Entry, Opts, State,
-      [&Opts](Function &F) {
+      [&Opts, &State](Function &F) {
         return elimination::runInterElimConstantPropagation(
-            &F, nullptr, nullptr, nullptr, nullptr, nullptr, buildElimOpts(Opts));
+            &F, State.Alias, nullptr, nullptr, nullptr, State.ICF.get(),
+            buildElimOpts(Opts));
       },
       [&](const elimination::ConstantPropagationValue &Value) {
         return formatValueLatticeElement(Value);
@@ -779,9 +801,9 @@ void runInterAvailableExpressions(raw_ostream &OS, Module &M, Function &Entry,
   }
   runInterproceduralAnalysis(
       OS, M, Entry, Opts, State,
-      [&Opts](Function &F) {
-        return elimination::runInterElimAvailableExpressions(&F, nullptr,
-                                                             buildElimOpts(Opts));
+      [&Opts, &State](Function &F) {
+        return elimination::runInterElimAvailableExpressions(
+            &F, State.Alias, State.ICF.get(), buildElimOpts(Opts));
       },
       [&](const auto &Key, const auto &Result, const auto &) {
         std::vector<std::string> Expressions;
@@ -802,8 +824,9 @@ void runInterLockset(raw_ostream &OS, Module &M, Function &Entry,
     runInterSummaryLockset(OS, M, Entry, Opts, State);
     return;
   }
-  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts](Function &F) {
-    return elimination::runInterElimLockset(&F, nullptr, buildElimOpts(Opts));
+  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts, &State](Function &F) {
+    return elimination::runInterElimLockset(&F, State.ICF.get(),
+                                            buildElimOpts(Opts));
   });
 }
 
@@ -813,8 +836,9 @@ void runInterNonNull(raw_ostream &OS, Module &M, Function &Entry,
     runInterSummaryNonNull(OS, M, Entry, Opts, State);
     return;
   }
-  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts](Function &F) {
-    return elimination::runInterElimNonNull(&F, nullptr, nullptr, nullptr,
+  runSetInterAnalysis(OS, M, Entry, Opts, State, [&Opts, &State](Function &F) {
+    return elimination::runInterElimNonNull(&F, nullptr, nullptr,
+                                            State.ICF.get(),
                                             buildElimOpts(Opts));
   });
 }
@@ -827,8 +851,9 @@ void runInterSign(raw_ostream &OS, Module &M, Function &Entry,
   }
   runMapInterAnalysis(
       OS, M, Entry, Opts, State,
-      [&Opts](Function &F) {
-        return elimination::runInterElimSign(&F, nullptr, buildElimOpts(Opts));
+      [&Opts, &State](Function &F) {
+        return elimination::runInterElimSign(&F, State.Alias, State.ICF.get(),
+                                             buildElimOpts(Opts));
       },
       [](elimination::SignValue Value) { return formatSignValue(Value); });
 }
@@ -841,8 +866,9 @@ void runInterKnownBits(raw_ostream &OS, Module &M, Function &Entry,
   }
   runMapInterAnalysis(
       OS, M, Entry, Opts, State,
-      [&Opts](Function &F) {
-        return elimination::runInterElimKnownBits(&F, nullptr,
+      [&Opts, &State](Function &F) {
+        return elimination::runInterElimKnownBits(&F, State.Alias,
+                                                  State.ICF.get(),
                                                   buildElimOpts(Opts));
       },
       [](const elimination::KnownBitsValue &Value) {
@@ -856,8 +882,9 @@ void runInterReachable(raw_ostream &OS, Module &M, Function &Entry,
     runInterSummaryReachable(OS, M, Entry, Opts, State);
     return;
   }
-  runBoolInterAnalysis(OS, M, Entry, Opts, State, [&Opts](Function &F) {
-    return elimination::runInterElimReachability(&F, nullptr, buildElimOpts(Opts));
+  runBoolInterAnalysis(OS, M, Entry, Opts, State, [&Opts, &State](Function &F) {
+    return elimination::runInterElimReachability(&F, State.ICF.get(),
+                                                 buildElimOpts(Opts));
   });
 }
 
@@ -881,6 +908,7 @@ void runInterAffine(raw_ostream &OS, Module &M, Function &,
   Options.eanExtract = ElimOpts.EANExtract;
   Options.eanMinNodes = ElimOpts.EANMinNodes;
   Options.eanMonotone = ElimOpts.EANMonotone;
+  Options.ICF = State.ICF.get();
   auto Result = elimination::runInterElimAffineEqualities(M, Options);
   State.HadSolveError |= Result.status == elimination::SolveStatus::InvalidProblem ||
                          Result.status == elimination::SolveStatus::NonConvergentStar;
@@ -929,7 +957,7 @@ const AnalysisHandler Handlers[] = {
     {"inter_affine", true, nullptr, &runInterAffine},
 };
 
-}
+} // namespace
 
 ArrayRef<AnalysisHandler> getAvailableAnalyses() {
   return llvm::makeArrayRef(Handlers);
@@ -969,12 +997,34 @@ int runApaDriver(Module &M, raw_ostream &OS, const APADriverOptions &Opts) {
      << ", ordering=" << Opts.Ordering << ", ean=" << (Opts.Ean ? "on" : "off")
      << ", ean_laws=" << Opts.EanLaws
      << ", ean_min_nodes=" << Opts.EanMinNodes
-     << ", interp_repeat=" << Opts.InterpRepeat << "\n";
+     << ", interp_repeat=" << Opts.InterpRepeat << ", aa=" << Opts.AA << "\n";
+
+  auto needsAliasOracle = [](StringRef Name) {
+    return Name == "reaching_defs" || Name == "uninitialized" ||
+           Name == "constant_prop" || Name == "available_exprs" ||
+           Name == "sign" || Name == "known_bits" ||
+           Name == "inter_reaching_defs" || Name == "inter_uninitialized" ||
+           Name == "inter_constant_prop" || Name == "inter_available_exprs" ||
+           Name == "inter_sign" || Name == "inter_known_bits";
+  };
 
   APADriverState State;
   const bool AnyModule =
       std::any_of(Clients.begin(), Clients.end(),
                   [](const AnalysisHandler *H) { return H->ModuleScoped; });
+  const bool AnyTransferAlias =
+      std::any_of(Clients.begin(), Clients.end(), [&](const AnalysisHandler *H) {
+        return needsAliasOracle(H->Name);
+      });
+  if (AnyModule || AnyTransferAlias) {
+    State.PTA = elimination::createConfiguredPTA(M, Opts.AA);
+    if (State.PTA && AnyTransferAlias)
+      State.Alias = elimination::AliasOracle::fromWrapper(State.PTA.get(), &M);
+    if (AnyModule) {
+      State.ICF = std::shared_ptr<dataflow::controlflow::LLVMInterCFG>(
+          elimination::makeInterCFG(&M, State.PTA.get()));
+    }
+  }
   if (AnyModule) {
     if (Clients.size() != 1) {
       errs() << "error: module-scoped analyses must be run one at a time\n";
@@ -1000,4 +1050,4 @@ int runApaDriver(Module &M, raw_ostream &OS, const APADriverOptions &Opts) {
   return State.HadSolveError ? 1 : 0;
 }
 
-}
+} // namespace elimination::tooling

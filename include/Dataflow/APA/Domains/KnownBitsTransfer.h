@@ -1,6 +1,8 @@
 #pragma once
 
 #include "Dataflow/APA/Domains/KnownBitsDomain.h"
+#include "Dataflow/APA/LLVM/AliasClobberCache.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/Optional.h"
@@ -36,8 +38,15 @@ public:
                        const KnownBitsDomain::universe_ptr &U,
                        llvm::AAResults *AA = nullptr);
 
+  void compileFunction(llvm::Function *F,
+                       const KnownBitsDomain::universe_ptr &U,
+                       const AliasOracle &Alias);
+
   void compileModule(llvm::Module *M, const KnownBitsDomain::universe_ptr &U,
                      llvm::AAResults *AA = nullptr);
+
+  void compileModule(llvm::Module *M, const KnownBitsDomain::universe_ptr &U,
+                     const AliasOracle &Alias);
 
   KnownBitsState makeEntryState(llvm::Function *F) const;
 
@@ -137,7 +146,7 @@ private:
 
   KnownBitsDomain::universe_ptr U;
   const llvm::DataLayout *DL = nullptr;
-  llvm::AAResults *AA = nullptr;
+  AliasOracle Alias;
   llvm::DenseMap<const llvm::Instruction *, CompiledTransfer> Transfers;
   llvm::DenseMap<const llvm::CallBase *, DirectCallInfo> DirectCalls;
   llvm::DenseMap<const llvm::CallBase *, std::size_t> CallSiteIndices;
@@ -148,6 +157,7 @@ private:
   mutable std::vector<std::uint16_t> PointerMaskPages;
   mutable std::vector<std::uint16_t> GlobalMaskPages;
   mutable std::size_t SyncedUniverseCount = 0;
+  mutable AliasClobberCache ClobberCache;
 
   void reset();
   void compileFunctionBody(llvm::Function &F, bool CollectInterMetadata);

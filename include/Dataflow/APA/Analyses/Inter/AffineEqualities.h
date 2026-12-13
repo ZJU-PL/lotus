@@ -3,6 +3,7 @@
 #include "Dataflow/APA/Core/Options.h"
 #include "Dataflow/APA/Domains/AffineExpression.h"
 #include "Dataflow/APA/Domains/AffineRelationDomain.h"
+#include "Dataflow/ControlFlow/InterCFG.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -63,6 +64,7 @@ struct InterAffineEqualitiesOptions {
   ean::ExtractOptions eanExtract = {};
   std::size_t eanMinNodes = 0;
   bool eanMonotone = false;
+  const dataflow::controlflow::InterCFG *ICF = nullptr;
 };
 
 struct InterAffineEqualitiesResult : AffineResultContext {

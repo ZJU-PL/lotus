@@ -7,6 +7,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/ReachingDefinitionsDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/ForwardProblem.h"
 
 namespace elimination {
@@ -28,6 +29,11 @@ runIntraElimReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
                                 llvm::MemorySSA *MSSA,
                                 EliminationOptions Opts = {});
 
+ReachingDefinitionsResult
+runIntraElimReachingDefinitions(llvm::Function *F, const AliasOracle &Alias,
+                                llvm::MemorySSA *MSSA = nullptr,
+                                EliminationOptions Opts = {});
+
 // TranslAPA baseline: same front-end (path-expression DAG), but interpret each
 // summary with the closed-form Gen/Kill semiring (paper §4) instead of the
 // generic fixpoint interpreter. Records the fold time in
@@ -37,6 +43,11 @@ runIntraElimReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
 ReachingDefinitionsResult
 runIntraTranslApaReachingDefinitions(llvm::Function *F,
                                      llvm::AAResults *AA = nullptr,
+                                     EliminationOptions Opts = {});
+
+ReachingDefinitionsResult
+runIntraTranslApaReachingDefinitions(llvm::Function *F,
+                                     const AliasOracle &Alias,
                                      EliminationOptions Opts = {});
 
 } // namespace elimination

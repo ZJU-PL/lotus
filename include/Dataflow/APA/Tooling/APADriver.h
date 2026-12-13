@@ -7,9 +7,11 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "Dataflow/APA/Core/Options.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/Solver/Equations/Options.h"
 #include "Dataflow/Tooling/ToolSupport.h"
 
+#include <memory>
 #include <optional>
 #include <string>
 
@@ -68,10 +70,14 @@ struct APADriverOptions {
   bool InterCallEdgeCache = false;
   std::optional<unsigned> InterContextK;
   bool ElimMethodSpecified = false;
+  std::string AA = "dyck";
 };
 
 struct APADriverState {
   bool HadSolveError = false;
+  std::shared_ptr<lotus::AliasAnalysisWrapper> PTA;
+  elimination::AliasOracle Alias = elimination::AliasOracle::none();
+  std::shared_ptr<dataflow::controlflow::LLVMInterCFG> ICF;
 };
 
 elimination::OrderingPolicy parseOrderingPolicy(llvm::StringRef OrderingOpt);

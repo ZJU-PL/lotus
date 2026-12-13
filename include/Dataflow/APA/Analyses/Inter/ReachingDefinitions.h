@@ -7,6 +7,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/ReachingDefinitionsDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 
 namespace elimination {
 
@@ -22,8 +23,20 @@ InterReachingDefinitionsResult runInterElimReachingDefinitions(
     const dataflow::controlflow::InterCFG *ICF = nullptr,
     EliminationOptions Options = defaultContextOptions());
 
+InterReachingDefinitionsResult runInterElimReachingDefinitions(
+    llvm::Function *Entry, const AliasOracle &Alias,
+    llvm::MemorySSA *MSSA = nullptr,
+    const dataflow::controlflow::InterCFG *ICF = nullptr,
+    EliminationOptions Options = defaultContextOptions());
+
 InterReachingDefinitionsResult runInterSummaryElimReachingDefinitions(
     llvm::Function *Entry, llvm::AAResults *AA = nullptr,
+    llvm::MemorySSA *MSSA = nullptr,
+    const dataflow::controlflow::InterCFG *ICF = nullptr,
+    PathSummaryEquationOptions Options = {});
+
+InterReachingDefinitionsResult runInterSummaryElimReachingDefinitions(
+    llvm::Function *Entry, const AliasOracle &Alias,
     llvm::MemorySSA *MSSA = nullptr,
     const dataflow::controlflow::InterCFG *ICF = nullptr,
     PathSummaryEquationOptions Options = {});

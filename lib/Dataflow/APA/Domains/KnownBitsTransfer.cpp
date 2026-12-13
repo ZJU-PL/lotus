@@ -396,6 +396,7 @@ void KnownBitsCompiledProgram::reset() {
   PointerMaskPages.clear();
   GlobalMaskPages.clear();
   SyncedUniverseCount = 0;
+  ClobberCache.clear();
 }
 
 void KnownBitsCompiledProgram::syncUniverseMasks() const {
@@ -419,9 +420,17 @@ void KnownBitsCompiledProgram::syncUniverseMasks() const {
 void KnownBitsCompiledProgram::compileFunction(
     llvm::Function *F, const KnownBitsDomain::universe_ptr &DomainU,
     llvm::AAResults *AliasAA) {
+  compileFunction(
+      F, DomainU,
+      AliasOracle::resolve(AliasAA, F != nullptr ? F->getParent() : nullptr));
+}
+
+void KnownBitsCompiledProgram::compileFunction(
+    llvm::Function *F, const KnownBitsDomain::universe_ptr &DomainU,
+    const AliasOracle &AliasIn) {
   reset();
   U = DomainU ? DomainU : KnownBitsDomain::value_type::makeUniverse();
-  AA = AliasAA;
+  Alias = AliasIn;
   DL = (F != nullptr && F->getParent() != nullptr)
            ? &F->getParent()->getDataLayout()
            : nullptr;
@@ -434,9 +443,15 @@ void KnownBitsCompiledProgram::compileFunction(
 void KnownBitsCompiledProgram::compileModule(
     llvm::Module *M, const KnownBitsDomain::universe_ptr &DomainU,
     llvm::AAResults *AliasAA) {
+  compileModule(M, DomainU, AliasOracle::resolve(AliasAA, M));
+}
+
+void KnownBitsCompiledProgram::compileModule(
+    llvm::Module *M, const KnownBitsDomain::universe_ptr &DomainU,
+    const AliasOracle &AliasIn) {
   reset();
   U = DomainU ? DomainU : KnownBitsDomain::value_type::makeUniverse();
-  AA = AliasAA;
+  Alias = AliasIn;
   DL = M != nullptr ? &M->getDataLayout() : nullptr;
   if (M == nullptr)
     return;
@@ -854,35 +869,12 @@ void KnownBitsCompiledProgram::clobberMemoryByCall(
     const llvm::CallBase *Call, KnownBitsState &Out) const {
   if (Call == nullptr || !Out.isReachable() || Out.empty())
     return;
-  const KnownBitsValue TopAny = KnownBitsValue::topAny();
-  if (AA == nullptr) {
-    if (Out.universe() == U) {
-      syncUniverseMasks();
-      Out.setMatchingPresent(PointerMaskPages, TopAny);
-      return;
-    }
-    llvm::SmallVector<const llvm::Value *, 16> Keys;
-    for (const auto &Entry : Out) {
-      if (isMutablePointerMaskKey(Entry.first))
-        Keys.push_back(Entry.first);
-    }
-    for (auto *Key : Keys)
-      Out.set(Key, TopAny);
-    return;
-  }
-
-  llvm::SmallVector<const llvm::Value *, 16> Keys;
-  for (const auto &Entry : Out) {
-    const auto *Key = Entry.first;
-    if (!isMutablePointerMaskKey(Key) || Entry.second.isTopAny())
-      continue;
-    llvm::MemoryLocation Loc(Key, llvm::LocationSize::beforeOrAfterPointer(),
-                             llvm::AAMDNodes());
-    if (llvm::isModSet(AA->getModRefInfo(Call, Loc)))
-      Keys.push_back(Key);
-  }
-  for (auto *Key : Keys)
-    Out.set(Key, TopAny);
+  if (!Alias.isEnabled() && U && Out.universe() == U)
+    syncUniverseMasks();
+  ClobberCache.clobberCall(
+      Alias, Call, Out, U, PointerMaskPages, isMutablePointerMaskKey,
+      KnownBitsValue::topAny(),
+      [](const KnownBitsValue &V) { return V.isTopAny(); });
 }
 
 KnownBitsState KnownBitsCompiledProgram::filterGlobals(
@@ -1201,28 +1193,35 @@ KnownBitsState KnownBitsCompiledProgram::applyNormalInst(
             : KnownBitsValue::topAny();
     if (Stored.isBottom())
       return In;
-    if (AA == nullptr || !Act.ExactScalarSlot)
+    if (!Alias.isEnabled())
       return withDef(In, Act.MemKeyIdx, Act.MemKeyRaw, Stored, SameUniverse);
 
-    KnownBitsState Out = withDef(In, Act.MemKeyIdx, Act.MemKeyRaw, Stored,
-                                 SameUniverse);
     const auto *Store = llvm::cast<llvm::StoreInst>(Inst);
-    const llvm::MemoryLocation StoreLoc = llvm::MemoryLocation::get(Store);
-    llvm::SmallVector<const llvm::Value *, 16> AliasKeys;
-    for (const auto &Entry : Out) {
-      const auto *Cand = Entry.first;
-      if (Cand == Act.MemKeyRaw || !isMutablePointerMaskKey(Cand) ||
-          Entry.second.isTopAny()) {
-        continue;
+    if (U && !Alias.usesLLVMAA() && SameUniverse) {
+      const auto &Mask = ClobberCache.getStoreClobberMask(
+          Alias, Store, Act.MemKeyIdx, U->Keys, isMutablePointerMaskKey);
+      if (Mask.empty()) {
+        return AliasOracle::isImmutableMemory(Act.MemKeyRaw)
+                   ? In
+                   : withDef(In, Act.MemKeyIdx, Act.MemKeyRaw, Stored,
+                             SameUniverse);
       }
-      llvm::MemoryLocation CandLoc(Cand,
-                                   llvm::LocationSize::beforeOrAfterPointer(),
-                                   llvm::AAMDNodes());
-      if (AA->alias(StoreLoc, CandLoc) != llvm::AliasResult::NoAlias)
-        AliasKeys.push_back(Cand);
+      KnownBitsState Out =
+          AliasOracle::isImmutableMemory(Act.MemKeyRaw)
+              ? In
+              : withDef(In, Act.MemKeyIdx, Act.MemKeyRaw, Stored, SameUniverse);
+      Out.setMatchingPresent(Mask, KnownBitsValue::topAny());
+      return Out;
     }
-    for (auto *Cand : AliasKeys)
-      Out.set(Cand, KnownBitsValue::topAny());
+
+    KnownBitsState Out =
+        AliasOracle::isImmutableMemory(Act.MemKeyRaw)
+            ? In
+            : withDef(In, Act.MemKeyIdx, Act.MemKeyRaw, Stored, SameUniverse);
+    ClobberCache.clobberStoreAliases(
+        Alias, Store, Act.MemKeyIdx, Act.MemKeyRaw, Out, U, SameUniverse,
+        isMutablePointerMaskKey, KnownBitsValue::topAny(),
+        [](const KnownBitsValue &V) { return V.isTopAny(); });
     return Out;
   }
 
@@ -1599,26 +1598,36 @@ KnownBitsState KnownBitsCompiledProgram::applyCallToRetFlow(
     if (Call->mayWriteToMemory()) {
       // Globals and passed-in pointer memory slots updated by the callee will
       // arrive from returnFlow; erasing stale pre-call mutable globals/arg
-      // memory avoids diluting post-call updates on join.
-      llvm::SmallVector<const llvm::Value *, 16> GlobalKeys;
-      for (const auto &Entry : Out) {
-        if (llvm::isa_and_nonnull<llvm::GlobalVariable>(Entry.first) &&
-            isMutablePointerMaskKey(Entry.first)) {
-          GlobalKeys.push_back(Entry.first);
-        }
-      }
-      for (auto *K : GlobalKeys)
-        Out.erase(K);
+      // memory avoids diluting post-call updates on join. Non-direct aliasing
+      // slots are weakly clobbered to topAny.
+      llvm::SmallPtrSet<const llvm::Value *, 8> HandledKeys;
+      ClobberCache.eraseModifiedGlobals(Alias, Call, Out, U, SameUniverse,
+                                        isMutablePointerMaskKey, HandledKeys);
       if (auto DirectIt = DirectCalls.find(Call); DirectIt != DirectCalls.end()) {
         for (const auto &Arg : DirectIt->second.Args) {
           if (Arg.FormalIsPtr && Arg.ActualIsExactScalarPtr) {
+            HandledKeys.insert(Arg.ActualMemKeyRaw);
             if (SameUniverse && Arg.ActualMemKeyIdx != kInvalidIdx)
               Out.eraseByIndex(Arg.ActualMemKeyIdx);
             else
               Out.erase(Arg.ActualMemKeyRaw);
           }
         }
+      } else {
+        for (const auto &ArgOp : Call->args()) {
+          const llvm::Value *Actual = ArgOp.get();
+          if (Actual != nullptr && Actual->getType()->isPointerTy() &&
+              isExactScalarMemorySlot(Actual)) {
+            const llvm::Value *Key = getMemKey(Actual);
+            HandledKeys.insert(Key);
+            Out.erase(Key);
+          }
+        }
       }
+      ClobberCache.clobberNonHandledCallAliases(
+          Alias, Call, Out, U, SameUniverse, isMutablePointerMaskKey,
+          HandledKeys, KnownBitsValue::topAny(),
+          [](const KnownBitsValue &V) { return V.isTopAny(); });
     }
     return Out;
   }

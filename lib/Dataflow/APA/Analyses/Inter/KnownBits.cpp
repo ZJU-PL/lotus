@@ -1,6 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/KnownBits.h"
 
 #include "Dataflow/APA/Domains/KnownBitsTransfer.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
@@ -22,12 +23,12 @@ struct InterKnownBitsAnalysisTypes {
 class InterKnownBitsProblem final
     : public LLVMInterEliminationProblem<InterKnownBitsAnalysisTypes> {
 public:
-  InterKnownBitsProblem(llvm::Function *Entry, llvm::AAResults *AA,
+  InterKnownBitsProblem(llvm::Function *Entry, const AliasOracle &Alias,
                         const dataflow::controlflow::InterCFG *ICF)
       : LLVMInterEliminationProblem<InterKnownBitsAnalysisTypes>(
             std::vector<llvm::Function *>{Entry}, ICF) {
     Program.compileModule(Entry != nullptr ? Entry->getParent() : nullptr,
-                          this->getAbstractDomain().universe(), AA);
+                          this->getAbstractDomain().universe(), Alias);
   }
 
   transfer_t edgeTransfer(n_t Src, n_t Dst) const override {
@@ -90,11 +91,24 @@ InterKnownBitsResult
 runInterElimKnownBits(llvm::Function *Entry,
                       const dataflow::controlflow::InterCFG *ICF,
                       EliminationOptions Options) {
-  return runInterElimKnownBits(Entry, nullptr, ICF, Options);
+  return runInterElimKnownBits(
+      Entry,
+      AliasOracle::defaultDyckAA(Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, Options);
 }
 
 InterKnownBitsResult
 runInterElimKnownBits(llvm::Function *Entry, llvm::AAResults *AA,
+                      const dataflow::controlflow::InterCFG *ICF,
+                      EliminationOptions Options) {
+  return runInterElimKnownBits(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, Options);
+}
+
+InterKnownBitsResult
+runInterElimKnownBits(llvm::Function *Entry, const AliasOracle &Alias,
                       const dataflow::controlflow::InterCFG *ICF,
                       EliminationOptions Options) {
   InterKnownBitsResult Out;
@@ -102,11 +116,12 @@ runInterElimKnownBits(llvm::Function *Entry, llvm::AAResults *AA,
     return Out;
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry->getParent());
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
-  InterKnownBitsProblem Problem(Entry, AA, ICF);
+  InterKnownBitsProblem Problem(Entry, Alias, ICF);
   InterEliminationSolver<InterKnownBitsAnalysisTypes,
                          kDefaultInterElimKnownBitsCallStringLength>
       Solver(Problem, Options);
@@ -121,11 +136,24 @@ InterKnownBitsResult
 runInterSummaryElimKnownBits(llvm::Function *Entry,
                              const dataflow::controlflow::InterCFG *ICF,
                              PathSummaryEquationOptions Options) {
-  return runInterSummaryElimKnownBits(Entry, nullptr, ICF, Options);
+  return runInterSummaryElimKnownBits(
+      Entry,
+      AliasOracle::defaultDyckAA(Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, Options);
 }
 
 InterKnownBitsResult
 runInterSummaryElimKnownBits(llvm::Function *Entry, llvm::AAResults *AA,
+                             const dataflow::controlflow::InterCFG *ICF,
+                             PathSummaryEquationOptions Options) {
+  return runInterSummaryElimKnownBits(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      ICF, Options);
+}
+
+InterKnownBitsResult
+runInterSummaryElimKnownBits(llvm::Function *Entry, const AliasOracle &Alias,
                              const dataflow::controlflow::InterCFG *ICF,
                              PathSummaryEquationOptions Options) {
   InterKnownBitsResult Out;
@@ -133,11 +161,12 @@ runInterSummaryElimKnownBits(llvm::Function *Entry, llvm::AAResults *AA,
     return Out;
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry->getParent());
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
-  InterKnownBitsProblem Problem(Entry, AA, ICF);
+  InterKnownBitsProblem Problem(Entry, Alias, ICF);
   ForwardInterSummarySolver<InterKnownBitsAnalysisTypes,
                             kDefaultInterElimKnownBitsCallStringLength>
       Solver(Problem, Options);

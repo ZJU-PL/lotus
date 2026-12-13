@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Intra/ConstantPropagation.h"
 
+#include "Dataflow/APA/LLVM/AliasClobberCache.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
@@ -68,7 +70,27 @@ ConstantPropagationValue resolveValue(const ConstantPropagationMap &In,
 }
 
 bool isMemoryKey(const llvm::Value *V) {
-  return V != nullptr && V->getType()->isPointerTy();
+  return V != nullptr && V->getType()->isPointerTy() &&
+         !AliasOracle::isImmutableMemory(V);
+}
+
+bool isExactScalarMemorySlot(const llvm::Value *Ptr) {
+  if (Ptr == nullptr)
+    return false;
+  const llvm::Value *Stripped = Ptr->stripPointerCasts();
+  if (const auto *GEP = llvm::dyn_cast<llvm::GEPOperator>(Stripped)) {
+    if (!GEP->hasAllZeroIndices())
+      return false;
+    Stripped = GEP->getPointerOperand()->stripPointerCasts();
+  }
+  if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(Stripped)) {
+    return !AI->getAllocatedType()->isAggregateType() &&
+           !AI->isArrayAllocation();
+  }
+  if (const auto *GV = llvm::dyn_cast<llvm::GlobalVariable>(Stripped)) {
+    return !GV->getValueType()->isAggregateType();
+  }
+  return llvm::isa<llvm::Argument>(Stripped);
 }
 
 void markPointerMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
@@ -77,45 +99,6 @@ void markPointerMaskBit(std::vector<std::uint16_t> &Mask, std::size_t Idx) {
     Mask.resize(PageIdx + 1, 0);
   Mask[PageIdx] |= static_cast<std::uint16_t>(
       std::uint16_t{1} << (Idx % ConstantPropagationMap::PAGE_SIZE));
-}
-
-void clobberMemoryByCall(
-    const llvm::CallBase *Call, ConstantPropagationMap &Out,
-    llvm::AAResults *AA,
-    const std::vector<std::uint16_t> &PointerMaskPages,
-    const ConstantPropagationMap::universe_ptr &U) {
-  if (Call == nullptr || Out.empty()) {
-    return;
-  }
-  const auto Overdefined = makeOverdefined();
-  if (AA == nullptr) {
-    if (Out.universe() == U) {
-      Out.setMatchingPresent(PointerMaskPages, Overdefined);
-      return;
-    }
-    llvm::SmallVector<const llvm::Value *, 16> Keys;
-    for (const auto &Entry : Out)
-      if (isMemoryKey(Entry.first))
-        Keys.push_back(Entry.first);
-    for (auto *Key : Keys)
-      Out.set(Key, Overdefined);
-    return;
-  }
-
-  llvm::SmallVector<const llvm::Value *, 16> Keys;
-  for (const auto &Entry : Out) {
-    const auto *Key = Entry.first;
-    if (!isMemoryKey(Key) || Entry.second.isOverdefined()) {
-      continue;
-    }
-    llvm::MemoryLocation Loc(Key, llvm::LocationSize::beforeOrAfterPointer(),
-                             llvm::AAMDNodes());
-    if (llvm::isModSet(AA->getModRefInfo(Call, Loc))) {
-      Keys.push_back(Key);
-    }
-  }
-  for (auto *Key : Keys)
-    Out.set(Key, Overdefined);
 }
 
 ConstantPropagationValue evalBinaryOp(const llvm::Instruction *Inst,
@@ -201,13 +184,13 @@ class ElimConstantPropagationProblem
                                          ConstantPropagationDomain> {
 public:
   explicit ElimConstantPropagationProblem(
-      llvm::Function *F, llvm::AAResults *AA = nullptr,
+      llvm::Function *F, const AliasOracle &Alias,
       llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
       llvm::TargetLibraryInfo *TLI = nullptr)
       : LLVMIntraEliminationProblem<ConstantPropagationMap,
                                     ConstantPropagationDomain>(F),
-        DL(F != nullptr ? &F->getParent()->getDataLayout() : nullptr), AA(AA),
-        AC(AC), DT(DT), TLI(TLI) {
+        DL(F != nullptr ? &F->getParent()->getDataLayout() : nullptr),
+        Alias(Alias), AC(AC), DT(DT), TLI(TLI) {
     buildTransferCache(F);
   }
 
@@ -261,38 +244,44 @@ public:
 
     case TransferKind::Store: {
       const auto Val = ResolveOp(Act.Op0);
-      const auto Stored = Val.isConstant() ? Val : makeOverdefined();
-      if (AA == nullptr)
+      const auto Stored =
+          (Act.ExactScalarSlot && Val.isConstant()) ? Val : makeOverdefined();
+      if (!Alias.isEnabled())
         return WithDef(Act.MemKeyIdx, Act.MemKeyRaw, Stored);
 
-      ConstantPropagationMap Out = In;
-      if (SameUniverse)
-        Out.setByIndex(Act.MemKeyIdx, Stored);
-      else
-        Out.set(Act.MemKeyRaw, Stored);
       const auto *Store = llvm::cast<llvm::StoreInst>(T);
-      llvm::MemoryLocation StoreLoc = llvm::MemoryLocation::get(Store);
-      llvm::SmallVector<const llvm::Value *, 16> Keys;
-      for (const auto &Entry : Out) {
-        const auto *Cand = Entry.first;
-        if (Cand == Act.MemKeyRaw || !isMemoryKey(Cand) ||
-            Entry.second.isOverdefined()) {
-          continue;
+      if (!Alias.usesLLVMAA() && SameUniverse) {
+        const auto &Mask = ClobberCache.getStoreClobberMask(
+            Alias, Store, Act.MemKeyIdx, U->Keys, isMemoryKey);
+        if (Mask.empty()) {
+          return AliasOracle::isImmutableMemory(Act.MemKeyRaw)
+                     ? In
+                     : WithDef(Act.MemKeyIdx, Act.MemKeyRaw, Stored);
         }
-        llvm::MemoryLocation CandLoc(
-            Cand, llvm::LocationSize::beforeOrAfterPointer(),
-            llvm::AAMDNodes());
-        if (AA->alias(StoreLoc, CandLoc) != llvm::AliasResult::NoAlias) {
-          Keys.push_back(Cand);
-        }
+        ConstantPropagationMap Out = In;
+        if (!AliasOracle::isImmutableMemory(Act.MemKeyRaw))
+          Out.setByIndex(Act.MemKeyIdx, Stored);
+        Out.setMatchingPresent(Mask, makeOverdefined());
+        return Out;
       }
-      const auto Overdefined = makeOverdefined();
-      for (auto *Cand : Keys)
-        Out.set(Cand, Overdefined);
+
+      ConstantPropagationMap Out = In;
+      if (!AliasOracle::isImmutableMemory(Act.MemKeyRaw)) {
+        if (SameUniverse)
+          Out.setByIndex(Act.MemKeyIdx, Stored);
+        else
+          Out.set(Act.MemKeyRaw, Stored);
+      }
+      ClobberCache.clobberStoreAliases(
+          Alias, Store, Act.MemKeyIdx, Act.MemKeyRaw, Out, U, SameUniverse,
+          isMemoryKey, makeOverdefined(),
+          [](const ConstantPropagationValue &V) { return V.isOverdefined(); });
       return Out;
     }
 
     case TransferKind::Load: {
+      if (!Act.ExactScalarSlot)
+        return WithDef(Act.DefIdx, T, makeOverdefined());
       const auto *Existing =
           SameUniverse ? In.lookupByIndex(Act.MemKeyIdx) : In.lookup(Act.MemKeyRaw);
       if (Existing != nullptr)
@@ -367,10 +356,12 @@ public:
     case TransferKind::CallOrGeneric: {
       ConstantPropagationMap Out = In;
       if (Act.MayWriteMemory) {
-        if (SameUniverse && AA == nullptr)
+        if (SameUniverse && !Alias.isEnabled())
           syncPointerMask();
-        clobberMemoryByCall(llvm::cast<llvm::CallBase>(T), Out, AA,
-                            PointerMaskPages, U);
+        ClobberCache.clobberCall(
+            Alias, llvm::cast<llvm::CallBase>(T), Out, U, PointerMaskPages,
+            isMemoryKey, makeOverdefined(),
+            [](const ConstantPropagationValue &V) { return V.isOverdefined(); });
       }
       if (Act.NeedsGenericFold) {
         llvm::SmallVector<llvm::Constant *, 4> Ops;
@@ -451,6 +442,7 @@ private:
     std::size_t MemKeyIdx = kInvalidIdx;
     const llvm::Value *MemKeyRaw = nullptr;
     bool IsGlobalMemKey = false;
+    bool ExactScalarSlot = true;
     bool MayWriteMemory = false;
     bool NeedsGenericFold = false;
     bool HasStaticConstant = false;
@@ -462,13 +454,14 @@ private:
   };
 
   const llvm::DataLayout *DL;
-  llvm::AAResults *AA = nullptr;
+  AliasOracle Alias;
   llvm::AssumptionCache *AC = nullptr;
   llvm::DominatorTree *DT = nullptr;
   llvm::TargetLibraryInfo *TLI = nullptr;
   llvm::DenseMap<const llvm::Instruction *, CompiledTransfer> Transfers;
   mutable std::vector<std::uint16_t> PointerMaskPages;
   mutable std::size_t SyncedUniverseCount = 0;
+  mutable AliasClobberCache ClobberCache;
 
   void syncPointerMask() const {
     const auto U = this->getAbstractDomain().universe();
@@ -535,6 +528,7 @@ private:
           Act.Kind = TransferKind::Store;
           Act.MemKeyRaw = getMemKey(Ptr);
           Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+          Act.ExactScalarSlot = isExactScalarMemorySlot(Ptr);
           Act.Op0 = CompileOp(Store->getValueOperand());
           Transfers.try_emplace(&I, std::move(Act));
           continue;
@@ -546,6 +540,8 @@ private:
           Act.DefIdx = InternKey(Load);
           Act.MemKeyRaw = getMemKey(Load->getPointerOperand());
           Act.MemKeyIdx = InternKey(Act.MemKeyRaw);
+          Act.ExactScalarSlot =
+              isExactScalarMemorySlot(Load->getPointerOperand());
           if (llvm::isa<llvm::GlobalVariable>(Act.MemKeyRaw)) {
             Act.IsGlobalMemKey = true;
             Act.Op0 = CompileOp(Act.MemKeyRaw);
@@ -660,7 +656,9 @@ private:
 
 ConstantPropagationResult
 runIntraElimConstantPropagation(llvm::Function *F, EliminationOptions Opts) {
-  return runIntraElimConstantPropagation(F, nullptr, Opts);
+  return runIntraElimConstantPropagation(
+      F, AliasOracle::defaultDyckAA(F != nullptr ? F->getParent() : nullptr),
+      nullptr, nullptr, nullptr, Opts);
 }
 
 ConstantPropagationResult
@@ -674,11 +672,20 @@ ConstantPropagationResult runIntraElimConstantPropagation(
     llvm::Function *F, llvm::AAResults *AA, llvm::AssumptionCache *AC,
     llvm::DominatorTree *DT, llvm::TargetLibraryInfo *TLI,
     EliminationOptions Opts) {
+  return runIntraElimConstantPropagation(
+      F, AliasOracle::resolve(AA, F != nullptr ? F->getParent() : nullptr), AC,
+      DT, TLI, Opts);
+}
+
+ConstantPropagationResult runIntraElimConstantPropagation(
+    llvm::Function *F, const AliasOracle &Alias, llvm::AssumptionCache *AC,
+    llvm::DominatorTree *DT, llvm::TargetLibraryInfo *TLI,
+    EliminationOptions Opts) {
   if (F == nullptr || F->isDeclaration()) {
     return ConstantPropagationResult{};
   }
 
-  ElimConstantPropagationProblem Problem(F, AA, AC, DT, TLI);
+  ElimConstantPropagationProblem Problem(F, Alias, AC, DT, TLI);
   IntraEliminationSolver<
       LLVMAnalysisTypes<ConstantPropagationMap, ConstantPropagationDomain>>
       Solver(Problem, Opts);

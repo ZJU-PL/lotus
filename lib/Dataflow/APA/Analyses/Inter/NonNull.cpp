@@ -11,6 +11,7 @@
 #include "llvm/IR/Module.h"
 
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
@@ -436,8 +437,7 @@ runInterElimNonNull(llvm::Function *Entry, llvm::AssumptionCache *AC,
     Options.ShareNonNullProcedurePlans = false;
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry->getParent());
+    OwnedICF = makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
   detail::InterNonNullProblem Problem(Entry, AC, DT, ICF);
@@ -454,8 +454,7 @@ runInterSummaryElimNonNull(llvm::Function *Entry, llvm::AssumptionCache *AC,
     return Out;
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry->getParent());
+    OwnedICF = makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
   detail::InterNonNullProblem Problem(Entry, AC, DT, ICF);

@@ -10,6 +10,7 @@
 #include "llvm/IR/IntrinsicInst.h"
 
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
@@ -35,13 +36,13 @@ class InterElimUninitializedVariablesProblem
           InterUninitializedVariablesAnalysisTypes> {
 public:
   explicit InterElimUninitializedVariablesProblem(
-      llvm::Function *Entry, llvm::AAResults *AA = nullptr,
+      llvm::Function *Entry, const AliasOracle &Alias,
       llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
       const dataflow::controlflow::InterCFG *ICF = nullptr)
       : LLVMInterEliminationProblem<InterUninitializedVariablesAnalysisTypes>(
             std::vector<llvm::Function *>{Entry}, ICF),
         DL(Entry != nullptr ? &Entry->getParent()->getDataLayout() : nullptr),
-        AA(AA), AC(AC), DT(DT) {
+        Alias(Alias), AC(AC), DT(DT) {
     buildTransferCache(Entry != nullptr ? Entry->getParent() : nullptr);
   }
 
@@ -281,7 +282,7 @@ private:
   };
 
   const llvm::DataLayout *DL = nullptr;
-  llvm::AAResults *AA = nullptr;
+  AliasOracle Alias;
   llvm::AssumptionCache *AC = nullptr;
   llvm::DominatorTree *DT = nullptr;
   llvm::DenseMap<const llvm::Value *, std::size_t> ValIndices;
@@ -384,22 +385,39 @@ private:
       It->second.setIndex(IndexOf(Norm));
     }
 
+    llvm::DenseMap<const llvm::Value *, fact_t> StrippedPtrClear;
+    if (Alias.isEnabled() && !Alias.usesLLVMAA()) {
+      for (llvm::Value *Candidate : PointerValues) {
+        const llvm::Value *Stripped = Candidate->stripPointerCasts();
+        auto It = StrippedPtrClear.find(Stripped);
+        if (It == StrippedPtrClear.end())
+          It = StrippedPtrClear.try_emplace(Stripped, Empty).first;
+        It->second.setIndex(IndexOf(Candidate));
+      }
+    }
+
     llvm::DenseMap<const llvm::Value *, fact_t> AliasClear;
     auto GetAliasClear = [&](llvm::Value *Ptr) -> const fact_t * {
-      if (AA == nullptr || Ptr == nullptr)
+      if (!Alias.isEnabled() || Ptr == nullptr)
         return nullptr;
       auto It = AliasClear.find(Ptr);
       if (It != AliasClear.end())
         return &It->second;
       fact_t Kill = Empty;
-      llvm::MemoryLocation StoreLoc(
-          Ptr, llvm::LocationSize::beforeOrAfterPointer(), llvm::AAMDNodes());
-      for (llvm::Value *Candidate : PointerValues) {
-        llvm::MemoryLocation CandLoc(Candidate,
-                                     llvm::LocationSize::beforeOrAfterPointer(),
-                                     llvm::AAMDNodes());
-        if (AA->alias(StoreLoc, CandLoc) != llvm::AliasResult::NoAlias)
-          Kill.setIndex(IndexOf(Candidate));
+      if (Alias.usesLLVMAA()) {
+        llvm::MemoryLocation StoreLoc(
+            Ptr, llvm::LocationSize::beforeOrAfterPointer(), llvm::AAMDNodes());
+        for (llvm::Value *Candidate : PointerValues) {
+          llvm::MemoryLocation CandLoc(
+              Candidate, llvm::LocationSize::beforeOrAfterPointer(),
+              llvm::AAMDNodes());
+          if (Alias.mayAlias(Ptr, StoreLoc, Candidate, CandLoc))
+            Kill.setIndex(IndexOf(Candidate));
+        }
+      } else {
+        auto StrippedIt = StrippedPtrClear.find(Ptr->stripPointerCasts());
+        if (StrippedIt != StrippedPtrClear.end())
+          Kill.unionWith(StrippedIt->second);
       }
       return &AliasClear.try_emplace(Ptr, std::move(Kill)).first->second;
     };
@@ -613,6 +631,16 @@ InterUninitializedVariablesResult runInterElimUninitializedVariables(
     llvm::Function *Entry, llvm::AAResults *AA, llvm::AssumptionCache *AC,
     llvm::DominatorTree *DT, const dataflow::controlflow::InterCFG *ICF,
     EliminationOptions Options) {
+  return runInterElimUninitializedVariables(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      AC, DT, ICF, std::move(Options));
+}
+
+InterUninitializedVariablesResult runInterElimUninitializedVariables(
+    llvm::Function *Entry, const AliasOracle &Alias,
+    llvm::AssumptionCache *AC, llvm::DominatorTree *DT,
+    const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
   InterUninitializedVariablesResult Out;
   if (Entry == nullptr || Entry->isDeclaration()) {
     return Out;
@@ -620,12 +648,13 @@ InterUninitializedVariablesResult runInterElimUninitializedVariables(
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 
-  InterElimUninitializedVariablesProblem Problem(Entry, AA, AC, DT, ICF);
+  InterElimUninitializedVariablesProblem Problem(Entry, Alias, AC, DT, ICF);
   InterEliminationSolver<
       InterUninitializedVariablesAnalysisTypes,
       kDefaultInterElimUninitializedVariablesCallStringLength>
@@ -642,6 +671,17 @@ InterUninitializedVariablesResult runInterSummaryElimUninitializedVariables(
     llvm::Function *Entry, llvm::AAResults *AA, llvm::AssumptionCache *AC,
     llvm::DominatorTree *DT, const dataflow::controlflow::InterCFG *ICF,
     PathSummaryEquationOptions Options) {
+  return runInterSummaryElimUninitializedVariables(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      AC, DT, ICF, std::move(Options));
+}
+
+InterUninitializedVariablesResult runInterSummaryElimUninitializedVariables(
+    llvm::Function *Entry, const AliasOracle &Alias,
+    llvm::AssumptionCache *AC, llvm::DominatorTree *DT,
+    const dataflow::controlflow::InterCFG *ICF,
+    PathSummaryEquationOptions Options) {
   InterUninitializedVariablesResult Out;
   if (Entry == nullptr || Entry->isDeclaration()) {
     return Out;
@@ -649,12 +689,13 @@ InterUninitializedVariablesResult runInterSummaryElimUninitializedVariables(
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 
-  InterElimUninitializedVariablesProblem Problem(Entry, AA, AC, DT, ICF);
+  InterElimUninitializedVariablesProblem Problem(Entry, Alias, AC, DT, ICF);
   ForwardInterSummarySolver<
       InterUninitializedVariablesAnalysisTypes,
       kDefaultInterElimUninitializedVariablesCallStringLength>

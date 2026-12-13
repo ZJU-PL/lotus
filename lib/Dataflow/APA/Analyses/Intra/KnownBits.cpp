@@ -9,12 +9,11 @@ class ElimKnownBitsProblem final
     : public LLVMIntraEliminationProblem<KnownBitsState, KnownBitsDomain,
                                          KnownBitsEdgeTransfer> {
 public:
-  explicit ElimKnownBitsProblem(llvm::Function *F,
-                                llvm::AAResults *AA = nullptr)
+  explicit ElimKnownBitsProblem(llvm::Function *F, const AliasOracle &Alias)
       : LLVMIntraEliminationProblem<KnownBitsState, KnownBitsDomain,
                                     KnownBitsEdgeTransfer>(F),
         F(F) {
-    Program.compileFunction(F, this->getAbstractDomain().universe(), AA);
+    Program.compileFunction(F, this->getAbstractDomain().universe(), Alias);
   }
 
   KnownBitsState applyTransfer(const KnownBitsEdgeTransfer &T,
@@ -35,16 +34,26 @@ private:
 
 KnownBitsResult runIntraElimKnownBits(llvm::Function *F,
                                         EliminationOptions Opts) {
-  return runIntraElimKnownBits(F, nullptr, Opts);
+  return runIntraElimKnownBits(
+      F, AliasOracle::defaultDyckAA(F != nullptr ? F->getParent() : nullptr),
+      Opts);
 }
 
 KnownBitsResult runIntraElimKnownBits(llvm::Function *F, llvm::AAResults *AA,
+                                        EliminationOptions Opts) {
+  return runIntraElimKnownBits(
+      F, AliasOracle::resolve(AA, F != nullptr ? F->getParent() : nullptr),
+      Opts);
+}
+
+KnownBitsResult runIntraElimKnownBits(llvm::Function *F,
+                                        const AliasOracle &Alias,
                                         EliminationOptions Opts) {
   if (F == nullptr || F->isDeclaration()) {
     return KnownBitsResult{};
   }
 
-  ElimKnownBitsProblem Problem(F, AA);
+  ElimKnownBitsProblem Problem(F, Alias);
   IntraEliminationSolver<
       LLVMAnalysisTypes<KnownBitsState, KnownBitsDomain, KnownBitsEdgeTransfer>>
       Solver(Problem, Opts);

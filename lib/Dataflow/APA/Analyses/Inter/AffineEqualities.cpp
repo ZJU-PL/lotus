@@ -5,6 +5,7 @@
 #include "Dataflow/APA/Analyses/Inter/AffineEqualities.h"
 
 #include "Dataflow/APA/Domains/AffineTransfer.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ContextSolver.h"
 
@@ -53,9 +54,9 @@ public:
       std::size_t MaxTrackedValues,
       const dataflow::controlflow::InterCFG *ICF = nullptr)
       : LLVMInterEliminationProblem<AffineInterAnalysisTypes>(
-            findEntryPoints(M), ICF),
+            findEntryPoints(M, ICF), ICF),
         VocabularyMode(VocabularyMode), MaxTrackedValues(MaxTrackedValues) {
-    buildVocabulary(M);
+    buildVocabulary(M, ICF);
     D::configure(&Vocabulary);
   }
 
@@ -209,7 +210,8 @@ private:
       CallReturnCache;
   mutable llvm::DenseMap<const llvm::Value *, Relation> ForgetCache;
 
-  static std::vector<llvm::Function *> findEntryPoints(llvm::Module &M) {
+  static std::vector<llvm::Function *>
+  findEntryPoints(llvm::Module &M, const dataflow::controlflow::InterCFG *ICF) {
     std::vector<llvm::Function *> Entries;
     if (auto *Main = M.getFunction("main"); Main != nullptr && !Main->empty())
       Entries.push_back(Main);
@@ -220,11 +222,18 @@ private:
           continue;
         for (auto &BB : F) {
           for (auto &I : BB) {
-            auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-            auto *Callee =
-                Call != nullptr ? Call->getCalledFunction() : nullptr;
-            if (Callee != nullptr && !Callee->isDeclaration())
-              Called.insert(Callee);
+            if (!llvm::isa<llvm::CallBase>(&I))
+              continue;
+            if (ICF != nullptr) {
+              for (auto *Callee : ICF->getCalleesOfCallAt(&I)) {
+                if (Callee != nullptr && !Callee->isDeclaration())
+                  Called.insert(Callee);
+              }
+            } else if (auto *Callee =
+                           llvm::cast<llvm::CallBase>(&I)->getCalledFunction()) {
+              if (!Callee->isDeclaration())
+                Called.insert(Callee);
+            }
           }
         }
       }
@@ -243,9 +252,10 @@ private:
     return Entries;
   }
 
-  void buildVocabulary(llvm::Module &M) {
+  void buildVocabulary(llvm::Module &M,
+                       const dataflow::controlflow::InterCFG *ICF) {
     std::unordered_set<const llvm::Function *> Reachable;
-    const auto EntryPoints = findEntryPoints(M);
+    const auto EntryPoints = findEntryPoints(M, ICF);
     std::unordered_set<const llvm::Function *> EntryFunctions(
         EntryPoints.begin(), EntryPoints.end());
     std::vector<llvm::Function *> Worklist = EntryPoints;
@@ -256,10 +266,18 @@ private:
         continue;
       for (auto &BB : *F) {
         for (auto &I : BB) {
-          auto *Call = llvm::dyn_cast<llvm::CallBase>(&I);
-          auto *Callee = Call != nullptr ? Call->getCalledFunction() : nullptr;
-          if (Callee != nullptr && !Callee->isDeclaration())
-            Worklist.push_back(Callee);
+          if (!llvm::isa<llvm::CallBase>(&I))
+            continue;
+          if (ICF != nullptr) {
+            for (auto *Callee : ICF->getCalleesOfCallAt(&I)) {
+              if (Callee != nullptr && !Callee->isDeclaration())
+                Worklist.push_back(Callee);
+            }
+          } else if (auto *Callee =
+                         llvm::cast<llvm::CallBase>(&I)->getCalledFunction()) {
+            if (!Callee->isDeclaration())
+              Worklist.push_back(Callee);
+          }
         }
       }
     }
@@ -310,17 +328,32 @@ private:
           if (const auto *Call = llvm::dyn_cast<llvm::CallBase>(&I)) {
             if (isAssumeLikeCall(*Call) && !Call->arg_empty())
               seed(Call->getArgOperand(0));
-            auto *Callee = Call->getCalledFunction();
-            if (Callee == nullptr || Callee->isDeclaration())
-              continue;
-            auto *Formal = Callee->arg_begin();
-            for (unsigned Index = 0;
-                 Index < Call->arg_size() && Formal != Callee->arg_end();
-                 ++Index, ++Formal) {
-              if (!isTrackedScalar(&*Formal))
-                continue;
-              seed(&*Formal);
-              seed(Call->getArgOperand(Index));
+            if (ICF != nullptr) {
+              for (auto *Callee : ICF->getCalleesOfCallAt(
+                       const_cast<llvm::Instruction *>(&I))) {
+                if (Callee == nullptr || Callee->isDeclaration())
+                  continue;
+                auto *Formal = Callee->arg_begin();
+                for (unsigned Index = 0;
+                     Index < Call->arg_size() && Formal != Callee->arg_end();
+                     ++Index, ++Formal) {
+                  if (!isTrackedScalar(&*Formal))
+                    continue;
+                  seed(&*Formal);
+                  seed(Call->getArgOperand(Index));
+                }
+              }
+            } else if (auto *Callee = Call->getCalledFunction();
+                       Callee != nullptr && !Callee->isDeclaration()) {
+              auto *Formal = Callee->arg_begin();
+              for (unsigned Index = 0;
+                   Index < Call->arg_size() && Formal != Callee->arg_end();
+                   ++Index, ++Formal) {
+                if (!isTrackedScalar(&*Formal))
+                  continue;
+                seed(&*Formal);
+                seed(Call->getArgOperand(Index));
+              }
             }
           }
         }
@@ -394,10 +427,14 @@ InterAffineEqualitiesResult runInterElimAffineEqualities(llvm::Module &M,
                              kDefaultInterAffineEqualitiesCallStringLength>;
   using ResultT = Solver::result_t;
 
-  std::unique_ptr<dataflow::controlflow::LLVMInterCFG> ICF =
-      std::make_unique<dataflow::controlflow::LLVMInterCFG>(&M);
+  std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
+  const dataflow::controlflow::InterCFG *ICF = options.ICF;
+  if (ICF == nullptr) {
+    OwnedICF = makeDefaultInterCFG(&M);
+    ICF = OwnedICF.get();
+  }
   InterAffineEqualitiesProblem Problem(M, options.vocabulary,
-                                       options.maxTrackedValues, ICF.get());
+                                       options.maxTrackedValues, ICF);
   if (options.verbose)
     llvm::errs() << "[inter-affine] tracked-values=" << Problem.vocabularySize()
                  << "\n";

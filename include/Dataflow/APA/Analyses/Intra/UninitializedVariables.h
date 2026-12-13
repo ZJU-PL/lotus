@@ -9,6 +9,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/UninitializedVariablesDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/ForwardProblem.h"
 
 namespace elimination {
@@ -28,5 +29,10 @@ runIntraElimUninitializedVariables(llvm::Function *F, llvm::AAResults *AA,
 UninitializedVariablesResult runIntraElimUninitializedVariables(
     llvm::Function *F, llvm::AAResults *AA, llvm::AssumptionCache *AC,
     llvm::DominatorTree *DT, EliminationOptions Opts = {});
+
+UninitializedVariablesResult runIntraElimUninitializedVariables(
+    llvm::Function *F, const AliasOracle &Alias,
+    llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
+    EliminationOptions Opts = {});
 
 } // namespace elimination

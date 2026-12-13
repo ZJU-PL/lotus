@@ -5,6 +5,7 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
@@ -214,8 +215,7 @@ runInterElimLockset(llvm::Function *Entry,
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 
@@ -242,8 +242,7 @@ runInterSummaryElimLockset(llvm::Function *Entry,
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 

@@ -7,6 +7,7 @@ lotus_collect_test_sources(dataflow_tests
   EliminationInterproceduralTest.cpp
   InterStandardAnalysesTest.cpp
   KnownBitsTest.cpp
+  PTAAliasIntegrationTest.cpp
   AffineRelationDomainTest.cpp
   AffineHardeningTest.cpp
   StandardDomainTest.cpp

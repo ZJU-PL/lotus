@@ -511,6 +511,12 @@ public:
     Map.setMatchingPresent(MaskPages, Val);
   }
 
+  void eraseMatchingPresent(const std::vector<std::uint16_t> &MaskPages) {
+    if (!Reachable)
+      return;
+    Map.eraseMatchingPresent(MaskPages);
+  }
+
   friend bool operator==(const KnownBitsState &Lhs, const KnownBitsState &Rhs) {
     if (Lhs.Reachable != Rhs.Reachable)
       return false;

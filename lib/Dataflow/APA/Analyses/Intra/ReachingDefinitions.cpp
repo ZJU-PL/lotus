@@ -19,11 +19,11 @@ class ElimReachingDefinitionsProblem
                                          ReachingDefinitionsDomain> {
 public:
   explicit ElimReachingDefinitionsProblem(llvm::Function *F,
-                                          llvm::AAResults *AA = nullptr,
+                                          const AliasOracle &Alias,
                                           llvm::MemorySSA *MSSA = nullptr)
       : LLVMIntraEliminationProblem<ReachingDefinitionsFact,
                                     ReachingDefinitionsDomain>(F),
-        AA(AA), MSSA(MSSA) {
+        Alias(Alias), MSSA(MSSA) {
     buildTransferCache(F);
   }
 
@@ -54,7 +54,7 @@ public:
   }
 
 private:
-  llvm::AAResults *AA = nullptr;
+  AliasOracle Alias;
   llvm::MemorySSA *MSSA = nullptr;
   struct TransferInfo {
     ReachingDefinitionsFact Gen;
@@ -95,6 +95,30 @@ private:
     }
 
     auto *Walker = MSSA != nullptr ? MSSA->getWalker() : nullptr;
+    const bool UseClassBuckets =
+        (MSSA == nullptr && Alias.isEnabled() && !Alias.usesLLVMAA());
+    llvm::DenseMap<std::uint32_t, ReachingDefinitionsFact> StoreKillByClass;
+    std::vector<std::pair<std::uint32_t, const llvm::Value *>> StoreClassReps;
+    ReachingDefinitionsFact UnknownClassStores = Empty;
+    std::vector<std::size_t> UnknownStoreIndices;
+
+    if (UseClassBuckets) {
+      for (std::size_t S = 0; S < StoreFacts.size(); ++S) {
+        const llvm::Value *Ptr = StoreFacts[S].first->getPointerOperand();
+        const std::uint32_t Cid = Alias.getClassId(Ptr);
+        if (Cid == AliasOracle::kUnknownClassId) {
+          UnknownClassStores.setIndex(StoreFacts[S].second);
+          UnknownStoreIndices.push_back(S);
+          continue;
+        }
+        auto It = StoreKillByClass.find(Cid);
+        if (It == StoreKillByClass.end()) {
+          It = StoreKillByClass.try_emplace(Cid, Empty).first;
+          StoreClassReps.emplace_back(Cid, Ptr);
+        }
+        It->second.setIndex(StoreFacts[S].second);
+      }
+    }
 
     for (auto &BB : *F) {
       for (auto &I : BB) {
@@ -125,21 +149,50 @@ private:
                   Info.Kill.setIndex(Entry.second);
               }
             }
-          } else if (AA == nullptr) {
+          } else if (!Alias.isEnabled()) {
             Info.Kill = AllStores;
           } else if (IsStore) {
-            auto StoreLoc =
-                llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(&I));
-            for (const auto &Entry : StoreFacts) {
-              auto DefLoc = llvm::MemoryLocation::get(Entry.first);
-              if (AA->alias(StoreLoc, DefLoc) != llvm::AliasResult::NoAlias)
-                Info.Kill.setIndex(Entry.second);
+            const auto *Store = llvm::cast<llvm::StoreInst>(&I);
+            const llvm::Value *StorePtr = Store->getPointerOperand();
+            const std::uint32_t Cid =
+                UseClassBuckets ? Alias.getClassId(StorePtr)
+                                : AliasOracle::kUnknownClassId;
+            if (UseClassBuckets && Cid != AliasOracle::kUnknownClassId) {
+              if (auto ClassIt = StoreKillByClass.find(Cid);
+                  ClassIt != StoreKillByClass.end()) {
+                Info.Kill = ClassIt->second;
+              }
+              if (!UnknownClassStores.empty())
+                Info.Kill.unionWith(UnknownClassStores);
+            } else {
+              auto StoreLoc = llvm::MemoryLocation::get(Store);
+              for (const auto &Entry : StoreFacts) {
+                auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+                if (Alias.mayAlias(StorePtr, StoreLoc,
+                                   Entry.first->getPointerOperand(), DefLoc)) {
+                  Info.Kill.setIndex(Entry.second);
+                }
+              }
+            }
+          } else if (UseClassBuckets) {
+            for (const auto &Rep : StoreClassReps) {
+              if (Alias.mayCallModify(Call, Rep.second))
+                Info.Kill.unionWith(StoreKillByClass.find(Rep.first)->second);
+            }
+            for (std::size_t S : UnknownStoreIndices) {
+              auto DefLoc = llvm::MemoryLocation::get(StoreFacts[S].first);
+              if (Alias.mayCallModify(
+                      Call, StoreFacts[S].first->getPointerOperand(), DefLoc)) {
+                Info.Kill.setIndex(StoreFacts[S].second);
+              }
             }
           } else {
             for (const auto &Entry : StoreFacts) {
               auto DefLoc = llvm::MemoryLocation::get(Entry.first);
-              if (llvm::isModSet(AA->getModRefInfo(Call, DefLoc)))
+              if (Alias.mayCallModify(
+                      Call, Entry.first->getPointerOperand(), DefLoc)) {
                 Info.Kill.setIndex(Entry.second);
+              }
             }
           }
         }
@@ -154,7 +207,9 @@ private:
 
 ReachingDefinitionsResult
 runIntraElimReachingDefinitions(llvm::Function *F, EliminationOptions Opts) {
-  return runIntraElimReachingDefinitions(F, nullptr, Opts);
+  return runIntraElimReachingDefinitions(
+      F, AliasOracle::defaultDyckAA(F != nullptr ? F->getParent() : nullptr),
+      nullptr, Opts);
 }
 
 ReachingDefinitionsResult
@@ -167,15 +222,33 @@ ReachingDefinitionsResult
 runIntraElimReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
                                 llvm::MemorySSA *MSSA,
                                 EliminationOptions Opts) {
+  return runIntraElimReachingDefinitions(
+      F, AliasOracle::resolve(AA, F != nullptr ? F->getParent() : nullptr),
+      MSSA, Opts);
+}
+
+ReachingDefinitionsResult
+runIntraElimReachingDefinitions(llvm::Function *F, const AliasOracle &Alias,
+                                llvm::MemorySSA *MSSA,
+                                EliminationOptions Opts) {
   if (F == nullptr || F->isDeclaration()) {
     return ReachingDefinitionsResult{};
   }
 
-  return detail::ElimReachingDefinitionsProblem(F, AA, MSSA).solve(Opts);
+  return detail::ElimReachingDefinitionsProblem(F, Alias, MSSA).solve(Opts);
 }
 
 ReachingDefinitionsResult
 runIntraTranslApaReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
+                                     EliminationOptions Opts) {
+  return runIntraTranslApaReachingDefinitions(
+      F, AliasOracle::resolve(AA, F != nullptr ? F->getParent() : nullptr),
+      Opts);
+}
+
+ReachingDefinitionsResult
+runIntraTranslApaReachingDefinitions(llvm::Function *F,
+                                     const AliasOracle &Alias,
                                      EliminationOptions Opts) {
   if (F == nullptr || F->isDeclaration()) {
     return ReachingDefinitionsResult{};
@@ -194,7 +267,7 @@ runIntraTranslApaReachingDefinitions(llvm::Function *F, llvm::AAResults *AA,
     Opts.InterpMemo = true;
   }
 
-  detail::ElimReachingDefinitionsProblem Problem(F, AA, nullptr);
+  detail::ElimReachingDefinitionsProblem Problem(F, Alias, nullptr);
   IntraEliminationSolver<
       LLVMAnalysisTypes<ReachingDefinitionsFact, ReachingDefinitionsDomain>>
       Solver(Problem, Opts);

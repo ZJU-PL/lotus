@@ -11,6 +11,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/ConstantPropagationDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/ForwardProblem.h"
 
 namespace elimination {
@@ -31,5 +32,10 @@ ConstantPropagationResult runIntraElimConstantPropagation(
     llvm::Function *F, llvm::AAResults *AA, llvm::AssumptionCache *AC,
     llvm::DominatorTree *DT, llvm::TargetLibraryInfo *TLI,
     EliminationOptions Opts = {});
+
+ConstantPropagationResult runIntraElimConstantPropagation(
+    llvm::Function *F, const AliasOracle &Alias,
+    llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
+    llvm::TargetLibraryInfo *TLI = nullptr, EliminationOptions Opts = {});
 
 } // namespace elimination

@@ -6,6 +6,7 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
 #include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
@@ -30,12 +31,12 @@ class InterElimReachingDefinitionsProblem
           InterReachingDefinitionsAnalysisTypes> {
 public:
   explicit InterElimReachingDefinitionsProblem(
-      llvm::Function *Entry, llvm::AAResults *AA = nullptr,
+      llvm::Function *Entry, const AliasOracle &Alias,
       llvm::MemorySSA *MSSA = nullptr,
       const dataflow::controlflow::InterCFG *ICF = nullptr)
       : LLVMInterEliminationProblem<InterReachingDefinitionsAnalysisTypes>(
             std::vector<llvm::Function *>{Entry}, ICF),
-        AA(AA), MSSA(MSSA) {
+        Alias(Alias), MSSA(MSSA) {
     buildTransferCache(Entry != nullptr ? Entry->getParent() : nullptr);
   }
 
@@ -100,7 +101,7 @@ public:
   }
 
 private:
-  llvm::AAResults *AA = nullptr;
+  AliasOracle Alias;
   llvm::MemorySSA *MSSA = nullptr;
   struct TransferInfo {
     fact_t Gen;
@@ -179,6 +180,30 @@ private:
     syncRetainMask();
 
     auto *Walker = MSSA != nullptr ? MSSA->getWalker() : nullptr;
+    const bool UseClassBuckets =
+        (MSSA == nullptr && Alias.isEnabled() && !Alias.usesLLVMAA());
+    llvm::DenseMap<std::uint32_t, fact_t> StoreKillByClass;
+    std::vector<std::pair<std::uint32_t, const llvm::Value *>> StoreClassReps;
+    fact_t UnknownClassStores = Empty;
+    std::vector<std::size_t> UnknownStoreIndices;
+
+    if (UseClassBuckets) {
+      for (std::size_t S = 0; S < StoreFacts.size(); ++S) {
+        const llvm::Value *Ptr = StoreFacts[S].first->getPointerOperand();
+        const std::uint32_t Cid = Alias.getClassId(Ptr);
+        if (Cid == AliasOracle::kUnknownClassId) {
+          UnknownClassStores.setIndex(StoreFacts[S].second);
+          UnknownStoreIndices.push_back(S);
+          continue;
+        }
+        auto It = StoreKillByClass.find(Cid);
+        if (It == StoreKillByClass.end()) {
+          It = StoreKillByClass.try_emplace(Cid, Empty).first;
+          StoreClassReps.emplace_back(Cid, Ptr);
+        }
+        It->second.setIndex(StoreFacts[S].second);
+      }
+    }
 
     for (auto &F : *M) {
       if (F.isDeclaration())
@@ -210,21 +235,50 @@ private:
                     Info.Kill.setIndex(Entry.second);
                 }
               }
-            } else if (AA == nullptr) {
+            } else if (!Alias.isEnabled()) {
               Info.Kill = AllStores;
             } else if (IsStore) {
-              auto StoreLoc =
-                  llvm::MemoryLocation::get(llvm::cast<llvm::StoreInst>(&I));
-              for (const auto &Entry : StoreFacts) {
-                auto DefLoc = llvm::MemoryLocation::get(Entry.first);
-                if (AA->alias(StoreLoc, DefLoc) != llvm::AliasResult::NoAlias)
-                  Info.Kill.setIndex(Entry.second);
+              const auto *Store = llvm::cast<llvm::StoreInst>(&I);
+              const llvm::Value *StorePtr = Store->getPointerOperand();
+              const std::uint32_t Cid =
+                  UseClassBuckets ? Alias.getClassId(StorePtr)
+                                  : AliasOracle::kUnknownClassId;
+              if (UseClassBuckets && Cid != AliasOracle::kUnknownClassId) {
+                if (auto ClassIt = StoreKillByClass.find(Cid);
+                    ClassIt != StoreKillByClass.end()) {
+                  Info.Kill = ClassIt->second;
+                }
+                if (!UnknownClassStores.empty())
+                  Info.Kill.unionWith(UnknownClassStores);
+              } else {
+                auto StoreLoc = llvm::MemoryLocation::get(Store);
+                for (const auto &Entry : StoreFacts) {
+                  auto DefLoc = llvm::MemoryLocation::get(Entry.first);
+                  if (Alias.mayAlias(StorePtr, StoreLoc,
+                                     Entry.first->getPointerOperand(), DefLoc)) {
+                    Info.Kill.setIndex(Entry.second);
+                  }
+                }
+              }
+            } else if (UseClassBuckets) {
+              for (const auto &Rep : StoreClassReps) {
+                if (Alias.mayCallModify(Call, Rep.second))
+                  Info.Kill.unionWith(StoreKillByClass.find(Rep.first)->second);
+              }
+              for (std::size_t S : UnknownStoreIndices) {
+                auto DefLoc = llvm::MemoryLocation::get(StoreFacts[S].first);
+                if (Alias.mayCallModify(
+                        Call, StoreFacts[S].first->getPointerOperand(), DefLoc)) {
+                  Info.Kill.setIndex(StoreFacts[S].second);
+                }
               }
             } else {
               for (const auto &Entry : StoreFacts) {
                 auto DefLoc = llvm::MemoryLocation::get(Entry.first);
-                if (llvm::isModSet(AA->getModRefInfo(Call, DefLoc)))
+                if (Alias.mayCallModify(
+                        Call, Entry.first->getPointerOperand(), DefLoc)) {
                   Info.Kill.setIndex(Entry.second);
+                }
               }
             }
           }
@@ -241,6 +295,15 @@ private:
 InterReachingDefinitionsResult runInterElimReachingDefinitions(
     llvm::Function *Entry, llvm::AAResults *AA, llvm::MemorySSA *MSSA,
     const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
+  return runInterElimReachingDefinitions(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      MSSA, ICF, std::move(Options));
+}
+
+InterReachingDefinitionsResult runInterElimReachingDefinitions(
+    llvm::Function *Entry, const AliasOracle &Alias, llvm::MemorySSA *MSSA,
+    const dataflow::controlflow::InterCFG *ICF, EliminationOptions Options) {
   InterReachingDefinitionsResult Out;
   if (Entry == nullptr || Entry->isDeclaration()) {
     return Out;
@@ -248,12 +311,13 @@ InterReachingDefinitionsResult runInterElimReachingDefinitions(
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 
-  InterElimReachingDefinitionsProblem Problem(Entry, AA, MSSA, ICF);
+  InterElimReachingDefinitionsProblem Problem(Entry, Alias, MSSA, ICF);
   InterEliminationSolver<InterReachingDefinitionsAnalysisTypes,
                          kDefaultInterElimReachingDefinitionsCallStringLength>
       Solver(Problem, Options);
@@ -269,6 +333,16 @@ InterReachingDefinitionsResult runInterSummaryElimReachingDefinitions(
     llvm::Function *Entry, llvm::AAResults *AA, llvm::MemorySSA *MSSA,
     const dataflow::controlflow::InterCFG *ICF,
     PathSummaryEquationOptions Options) {
+  return runInterSummaryElimReachingDefinitions(
+      Entry,
+      AliasOracle::resolve(AA, Entry != nullptr ? Entry->getParent() : nullptr),
+      MSSA, ICF, std::move(Options));
+}
+
+InterReachingDefinitionsResult runInterSummaryElimReachingDefinitions(
+    llvm::Function *Entry, const AliasOracle &Alias, llvm::MemorySSA *MSSA,
+    const dataflow::controlflow::InterCFG *ICF,
+    PathSummaryEquationOptions Options) {
   InterReachingDefinitionsResult Out;
   if (Entry == nullptr || Entry->isDeclaration()) {
     return Out;
@@ -276,12 +350,13 @@ InterReachingDefinitionsResult runInterSummaryElimReachingDefinitions(
 
   std::unique_ptr<dataflow::controlflow::LLVMInterCFG> OwnedICF;
   if (ICF == nullptr) {
-    OwnedICF = std::make_unique<dataflow::controlflow::LLVMInterCFG>(
-        Entry != nullptr ? Entry->getParent() : nullptr);
+    OwnedICF = (Alias.usesWrapper() || !Alias.isEnabled())
+                   ? makeInterCFG(Entry->getParent(), Alias.wrapper())
+                   : makeDefaultInterCFG(Entry->getParent());
     ICF = OwnedICF.get();
   }
 
-  InterElimReachingDefinitionsProblem Problem(Entry, AA, MSSA, ICF);
+  InterElimReachingDefinitionsProblem Problem(Entry, Alias, MSSA, ICF);
   ForwardInterSummarySolver<
       InterReachingDefinitionsAnalysisTypes,
       kDefaultInterElimReachingDefinitionsCallStringLength>

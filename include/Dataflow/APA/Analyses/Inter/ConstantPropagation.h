@@ -9,6 +9,7 @@
 
 #include "Dataflow/APA/APA.h"
 #include "Dataflow/APA/Domains/ConstantPropagationDomain.h"
+#include "Dataflow/APA/LLVM/AliasSupport.h"
 
 namespace elimination {
 
@@ -25,8 +26,22 @@ InterConstantPropagationResult runInterElimConstantPropagation(
     const dataflow::controlflow::InterCFG *ICF = nullptr,
     EliminationOptions Options = defaultContextOptions());
 
+InterConstantPropagationResult runInterElimConstantPropagation(
+    llvm::Function *Entry, const AliasOracle &Alias,
+    llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
+    llvm::TargetLibraryInfo *TLI = nullptr,
+    const dataflow::controlflow::InterCFG *ICF = nullptr,
+    EliminationOptions Options = defaultContextOptions());
+
 InterConstantPropagationResult runInterSummaryElimConstantPropagation(
     llvm::Function *Entry, llvm::AAResults *AA = nullptr,
+    llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
+    llvm::TargetLibraryInfo *TLI = nullptr,
+    const dataflow::controlflow::InterCFG *ICF = nullptr,
+    PathSummaryEquationOptions Options = {});
+
+InterConstantPropagationResult runInterSummaryElimConstantPropagation(
+    llvm::Function *Entry, const AliasOracle &Alias,
     llvm::AssumptionCache *AC = nullptr, llvm::DominatorTree *DT = nullptr,
     llvm::TargetLibraryInfo *TLI = nullptr,
     const dataflow::controlflow::InterCFG *ICF = nullptr,

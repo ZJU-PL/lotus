@@ -34,6 +34,9 @@ public:
       : Base(std::move(EntryPoints), ICF, std::move(Domain)) {}
 
   std::vector<f_t> getCalleesOfCallAt(n_t CallSite) const override {
+    if (const auto *ICF = this->getICFG()) {
+      return ICF->getCalleesOfCallAt(CallSite);
+    }
     std::vector<f_t> Callees;
     auto *Call = llvm::dyn_cast_or_null<llvm::CallBase>(CallSite);
     if (Call == nullptr) {
