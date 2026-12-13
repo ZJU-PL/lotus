@@ -11,6 +11,7 @@ DefectReport makeReport(const TraceFlowGraph &graph, DefectKind kind, QueryResul
   report.kind = kind; report.result = std::move(result);
   if (!report.result.nodes.empty())
     report.sink = report.result.nodes.back();
+  report.nativeWitness.reserve(report.result.nodes.size());
   for (auto id : report.result.nodes) {
     NativeID native = graph.node(id).native;
     if (native != NoNativeID) report.nativeWitness.push_back(native);
@@ -21,11 +22,16 @@ ObjectUniverse candidates(const TraceFlowGraph &graph) {
   auto objects = graph.resourceCandidates();
   // Generic resource annotations have no finite guard. Keep an anonymous
   // candidate for these clients as well as for unknown resource effects.
-  for (const auto &n : graph.nodes())
-    if (hasEvent(n.events, Event::Allocate | Event::Release |
-                               Event::Dereference | Event::Open | Event::Close)) {
-      objects.push_back(UnknownResource); break;
+  const Event genericMask = Event::Allocate | Event::Release |
+                            Event::Dereference | Event::Open | Event::Close;
+  if (objects.empty() || objects.back() != UnknownResource) {
+    for (const auto &n : graph.nodes()) {
+      if (hasEvent(n.events, genericMask)) {
+        objects.push_back(UnknownResource);
+        break;
+      }
     }
+  }
   return ObjectUniverse(std::move(objects));
 }
 } // namespace
@@ -117,9 +123,15 @@ DefectScan DefectDetector::scanImpl(DefectKind kind, bool firstOnly,
   q.contextLimit = ContextLimit;
   q.context = Context;
   Limits.apply(q);
-  const Event required = kind == DefectKind::FileLeak ? Event::Open :
-      kind == DefectKind::MemoryLeak ? Event::Allocate : Event::Release;
-  if (Graph.select(required).empty() || q.sinks.empty()) {
+  // Reuse already-selected sources/sinks where identical to required events.
+  bool hasRequired = false;
+  if (kind == DefectKind::DoubleFree)
+    hasRequired = !q.sinks.empty();
+  else if (kind == DefectKind::MemoryLeak || kind == DefectKind::FileLeak)
+    hasRequired = !q.sources.empty();
+  else
+    hasRequired = Graph.hasAnyEvent(Event::Release);
+  if (!hasRequired || q.sinks.empty()) {
     scan.status = QueryStatus::Unknown; scan.exhaustive = false;
     scan.completion.modelComplete = false;
     scan.message = "required defect facts were not supplied";
@@ -148,6 +160,7 @@ DefectScan DefectDetector::scanImpl(DefectKind kind, bool firstOnly,
   scan.exhaustive = batch.complete;
   if (!options.retainObjects && !options.materializeWitnesses &&
       !options.retainWitnesses) {
+    scan.findings.reserve(batch.sinks.size());
     for (const auto &sink : batch.sinks) {
       DefectReport report;
       report.kind = kind;
@@ -173,14 +186,14 @@ DefectScan DefectDetector::scanImpl(DefectKind kind, bool firstOnly,
     scan.WitnessQuery = q;
   std::map<ObjectID, std::vector<FlowNodeID>> witnessSinks;
   std::map<FlowNodeID, std::vector<ObjectID>> objectsAtSink;
+  const auto &uniObjs = batch.universe.objects();
   for (const auto &sink : batch.foundAt) {
     // Query::sinkEvents already restricted acceptance to this object's target
     // event. Do not repeat effect/guard evaluation for every accepted bit.
     std::vector<ObjectID> atSink;
-    for (auto bit : sink.second.set_bits()) {
-      ObjectID object = batch.universe.objects()[bit];
-      atSink.push_back(object);
-    }
+    atSink.reserve(sink.second.count());
+    for (auto bit : sink.second.set_bits())
+      atSink.push_back(uniObjs[bit]);
     if (atSink.empty()) continue;
     ObjectID object = atSink.front();
     if (!options.materializeWitnesses) {

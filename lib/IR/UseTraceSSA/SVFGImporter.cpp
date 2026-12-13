@@ -1,7 +1,10 @@
 #include "IR/UseTraceSSA/SVFGImporter.h"
+
 #include <algorithm>
-#include <set>
 #include <stdexcept>
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
 
 namespace lotus {
 namespace usetracessa {
@@ -36,27 +39,36 @@ FlowNodeID Port::resolve(const TraceFlowGraph &g) const {
 
 SVFGImportResult SVFGImporter::append(TraceFlowGraph &graph, const SVFGSnapshot &view) {
   SVFGImportResult result;
-  std::map<NativeID, Port> outputs;
+  llvm::DenseMap<NativeID, FlowNodeID> resolvedNodes;
+  resolvedNodes.reserve(view.nodes.size());
   for (const auto &n : view.nodes) {
-    if (n.id == NoNativeID || !outputs.emplace(n.id, n.output).second)
+    if (n.id == NoNativeID)
       throw std::invalid_argument("UseTraceSSA: duplicate/invalid SVFG node ID");
-    result.nodes.emplace(n.id, n.output.resolve(graph));
+    FlowNodeID resolved = n.output.resolve(graph);
+    if (!resolvedNodes.try_emplace(n.id, resolved).second)
+      throw std::invalid_argument("UseTraceSSA: duplicate/invalid SVFG node ID");
+    result.nodes.emplace(n.id, resolved);
   }
-  std::map<NativeID, FlowEdge> pending;
+  llvm::DenseSet<NativeID> seenEdges;
+  seenEdges.reserve(view.edges.size());
+  std::vector<std::pair<NativeID, FlowEdge>> pending;
+  pending.reserve(view.edges.size());
   for (const auto &e : view.edges) {
-    if (e.id == NoNativeID || pending.count(e.id))
+    if (e.id == NoNativeID || !seenEdges.insert(e.id).second)
       throw std::invalid_argument("UseTraceSSA: duplicate/invalid SVFG edge ID");
-    if (!result.nodes.count(e.from) || !result.nodes.count(e.to))
+    auto fromIt = resolvedNodes.find(e.from);
+    auto toIt = resolvedNodes.find(e.to);
+    if (fromIt == resolvedNodes.end() || toIt == resolvedNodes.end())
       throw std::invalid_argument("UseTraceSSA: SVFG edge references an unmapped node");
-    FlowNodeID from = result.nodes.at(e.from), to = result.nodes.at(e.to);
+    FlowNodeID from = fromIt->second, to = toIt->second;
     if (e.consumption) {
       const Port &use = *e.consumption;
       if (use.kind != PortKind::AfterUse)
         throw std::invalid_argument("UseTraceSSA: a consumer must bind an AFTER-use port");
+      const FlowNodeID originNode = from;
       from = use.resolve(graph);
       auto def = graph.definition(use.function, use.value);
-      const Port &origin = outputs.at(e.from);
-      if (origin.resolve(graph) != def)
+      if (originNode != def)
         throw std::invalid_argument("UseTraceSSA: consumer uses a different source channel");
     } else if (!e.sourceIsBoundary) {
       throw std::invalid_argument("UseTraceSSA: missing consumer binding; raw def-use bypass forbidden");
@@ -68,8 +80,10 @@ SVFGImportResult SVFGImporter::append(TraceFlowGraph &graph, const SVFGSnapshot 
     edge.from = from; edge.to = to; edge.kind = e.kind; edge.callSite = e.callSite;
     edge.objects = e.objects; edge.native = e.id; edge.nativeKind = e.nativeKind;
     edge.guard = e.guard;
-    pending.emplace(e.id, std::move(edge));
+    pending.emplace_back(e.id, std::move(edge));
   }
+  std::sort(pending.begin(), pending.end(),
+            [](const auto &a, const auto &b) { return a.first < b.first; });
   for (auto &p : pending)
     result.edges.emplace(p.first, graph.addEdge(std::move(p.second)));
   for (const auto &issue : view.issues) graph.addIssue(issue);
@@ -82,70 +96,113 @@ SVFGImportResult SVFGImporter::append(TraceFlowGraph &graph, const SVFGSnapshot 
 
 SVFGHistoryResult SVFGImporter::build(const SVFGConstructionInput &in) {
   SVFGHistoryResult out;
-  std::map<FunctionID, const FunctionLayout *> functions;
-  std::map<NativeID, const LocatedSVFGNode *> nodes;
-  std::map<FunctionID, std::vector<const LocatedSVFGNode *>> functionNodes;
-  std::map<FunctionID, std::vector<const LocatedSVFGEdge *>> functionEdges;
-  std::set<NativeID> edgeIDs;
-  for (const auto &f : in.functions)
-    if (f.id == InvalidID || !functions.emplace(f.id, &f).second)
+  llvm::DenseMap<FunctionID, const FunctionLayout *> functions;
+  functions.reserve(in.functions.size());
+  std::vector<const FunctionLayout *> sortedFunctions;
+  sortedFunctions.reserve(in.functions.size());
+  for (const auto &f : in.functions) {
+    if (f.id == InvalidID || !functions.try_emplace(f.id, &f).second)
       throw std::invalid_argument("UseTraceSSA: duplicate/invalid function layout");
+    sortedFunctions.push_back(&f);
+  }
+  std::sort(sortedFunctions.begin(), sortedFunctions.end(),
+            [](const FunctionLayout *a, const FunctionLayout *b) {
+              return a->id < b->id;
+            });
+
+  llvm::DenseMap<NativeID, const LocatedSVFGNode *> nodes;
+  nodes.reserve(in.nodes.size());
+  std::vector<const LocatedSVFGNode *> sortedNodes;
+  sortedNodes.reserve(in.nodes.size());
   for (const auto &n : in.nodes) {
-    if (n.id == NoNativeID || !nodes.emplace(n.id, &n).second || !functions.count(n.function))
+    auto fnIt = functions.find(n.function);
+    if (n.id == NoNativeID || fnIt == functions.end() ||
+        !nodes.try_emplace(n.id, &n).second)
       throw std::invalid_argument("UseTraceSSA: invalid located SVFG node");
     if (n.definitionSite != InvalidID &&
-        n.definitionSite >= functions.at(n.function)->control.operations().size())
+        n.definitionSite >= fnIt->second->control.operations().size())
       throw std::invalid_argument("UseTraceSSA: definition site outside function");
+    sortedNodes.push_back(&n);
   }
-  for (const auto &entry : nodes)
-    functionNodes[entry.second->function].push_back(entry.second);
-  std::map<NativeID, SiteID> consumers;
+  std::sort(sortedNodes.begin(), sortedNodes.end(),
+            [](const LocatedSVFGNode *a, const LocatedSVFGNode *b) {
+              return a->id < b->id;
+            });
+
+  llvm::DenseMap<FunctionID, std::vector<const LocatedSVFGNode *>> functionNodes;
+  for (const LocatedSVFGNode *n : sortedNodes)
+    functionNodes[n->function].push_back(n);
+
+  llvm::DenseSet<NativeID> edgeIDs;
+  edgeIDs.reserve(in.edges.size());
+  llvm::DenseMap<NativeID, SiteID> consumers;
+  llvm::DenseMap<FunctionID, std::vector<const LocatedSVFGEdge *>> functionEdges;
   for (const auto &e : in.edges) {
-    if (e.id == NoNativeID || !edgeIDs.insert(e.id).second ||
-        !nodes.count(e.from) || !nodes.count(e.to))
+    if (e.id == NoNativeID || !edgeIDs.insert(e.id).second)
       throw std::invalid_argument("UseTraceSSA: invalid located SVFG edge");
-    const auto &from = *nodes.at(e.from), &to = *nodes.at(e.to);
+    auto fromIt = nodes.find(e.from);
+    auto toIt = nodes.find(e.to);
+    if (fromIt == nodes.end() || toIt == nodes.end())
+      throw std::invalid_argument("UseTraceSSA: invalid located SVFG edge");
+    const auto &from = *fromIt->second, &to = *toIt->second;
     if (!e.boundary) {
       if (from.function != to.function)
         throw std::invalid_argument("UseTraceSSA: cross-function edge lacks boundary semantics");
       SiteID site = e.consumerSite == InvalidID ? to.definitionSite : e.consumerSite;
-      if (site == InvalidID || site >= functions.at(to.function)->control.operations().size())
+      if (site == InvalidID || site >= functions[to.function]->control.operations().size())
         throw std::invalid_argument("UseTraceSSA: local transfer has no consumer site");
-      consumers[e.id] = site;
+      consumers.try_emplace(e.id, site);
       functionEdges[from.function].push_back(&e);
     } else if (e.useEvents != Event::None || !e.useEffects.empty()) {
       throw std::invalid_argument("UseTraceSSA: boundary edge cannot invent a local use event");
     }
   }
-  for (const auto &pair : functions) {
-    const auto &f = *pair.second;
+
+  llvm::DenseMap<NativeID, ValueID> fastChannels;
+  fastChannels.reserve(sortedNodes.size());
+  llvm::DenseMap<FunctionID, std::vector<SiteID>> fastSites;
+
+  for (const FunctionLayout *fPtr : sortedFunctions) {
+    const auto &f = *fPtr;
     Program p;
     for (const auto &b : f.control.blocks()) p.addBlock(b.name);
     if (!f.control.blocks().empty()) p.setEntry(f.control.entry());
     for (const auto &e : f.control.edges()) p.addEdge(e.from, e.to, e.label);
-    std::vector<std::vector<ValueID>> definitions(f.control.operations().size());
-    std::vector<std::vector<ValueID>> uses(f.control.operations().size());
+    const std::size_t numOps = f.control.operations().size();
+    std::vector<std::vector<ValueID>> definitions(numOps);
+    std::vector<std::vector<ValueID>> uses(numOps);
     std::vector<ValueID> entry;
-    for (const auto *node : functionNodes[f.id]) {
-      const auto &n = *node;
-      auto value = p.addValue(n.label.empty() ? "svfg:" + std::to_string(n.id) : n.label);
-      out.channels.emplace(n.id, value);
-      if (n.definitionSite == InvalidID) entry.push_back(value);
-      else definitions[n.definitionSite].push_back(value);
+    auto fnNodesIt = functionNodes.find(f.id);
+    if (fnNodesIt != functionNodes.end()) {
+      for (const auto *node : fnNodesIt->second) {
+        const auto &n = *node;
+        auto value = p.addValue(n.label.empty() ? "svfg:" + std::to_string(n.id) : n.label);
+        out.channels.emplace(n.id, value);
+        fastChannels.try_emplace(n.id, value);
+        if (n.definitionSite == InvalidID) entry.push_back(value);
+        else definitions[n.definitionSite].push_back(value);
+      }
     }
     if (p.blocks().empty() && !entry.empty())
       throw std::invalid_argument("UseTraceSSA: entry definitions in an empty layout");
-    if (!p.blocks().empty()) p.addOperation(p.entry(), "SVFG live-on-entry", {}, entry);
-    for (const auto *e : functionEdges[f.id])
-      uses[consumers.at(e->id)].push_back(out.channels.at(e->from));
+    if (!p.blocks().empty()) p.addOperation(p.entry(), "SVFG live-on-entry", {}, std::move(entry));
+    auto fnEdgesIt = functionEdges.find(f.id);
+    if (fnEdgesIt != functionEdges.end()) {
+      for (const auto *e : fnEdgesIt->second)
+        uses[consumers[e->id]].push_back(fastChannels[e->from]);
+    }
+    auto &siteMap = out.sites[f.id];
+    auto &denseSiteMap = fastSites[f.id];
+    denseSiteMap.assign(numOps, InvalidID);
     auto add = [&](SiteID old, BlockID block, EdgeID edge) {
-      const auto &label = f.control.operations().at(old).label;
+      const auto &label = f.control.operations()[old].label;
       auto now = edge == InvalidID
                      ? p.addOperation(block, label, std::move(uses[old]),
                                       std::move(definitions[old]))
                      : p.addEdgeOperation(edge, label, std::move(uses[old]),
                                           std::move(definitions[old]));
-      out.sites[f.id][old] = now;
+      siteMap.emplace(old, now);
+      denseSiteMap[old] = now;
     };
     for (BlockID b = 0; b < f.control.blocks().size(); ++b)
       for (auto s : f.control.blocks()[b].operations) add(s, b, InvalidID);
@@ -153,20 +210,27 @@ SVFGHistoryResult SVFGImporter::build(const SVFGConstructionInput &in) {
       for (auto s : f.control.edges()[e].operations) add(s, InvalidID, e);
     out.graph.addHistory(f.id, f.name, Graph::build(std::move(p)));
   }
+
   SVFGSnapshot snapshot;
-  std::set<NativeID> reachable;
-  for (const auto &np : nodes) {
-    const auto &n = *np.second;
-    auto value = out.channels.at(n.id);
-    if (out.graph.layer(n.function).history.definition(value) == InvalidID) continue;
+  snapshot.nodes.reserve(sortedNodes.size());
+  snapshot.edges.reserve(in.edges.size());
+  llvm::DenseSet<NativeID> reachable;
+  reachable.reserve(sortedNodes.size());
+  for (const LocatedSVFGNode *np : sortedNodes) {
+    const auto &n = *np;
+    ValueID value = fastChannels[n.id];
+    const HistoryLayer &layer = out.graph.layer(n.function);
+    VersionID defVer = layer.history.definition(value);
+    if (defVer == InvalidID) continue;
     reachable.insert(n.id);
     Port port = Port::definition(n.function, value);
     snapshot.nodes.push_back({n.id, port});
-    out.graph.setNative(port.resolve(out.graph), n.id);
+    FlowNodeID nodeID = layer.versions[defVer];
+    out.graph.setNative(nodeID, n.id);
     if (n.definitionEvents != Event::None)
-      out.graph.annotate(port.resolve(out.graph), n.definitionEvents, n.certainty);
+      out.graph.annotate(nodeID, n.definitionEvents, n.certainty);
     for (const auto &effect : n.definitionEffects)
-      out.graph.annotate(port.resolve(out.graph), effect.events, effect.objects, effect.certainty);
+      out.graph.annotate(nodeID, effect.events, effect.objects, effect.certainty);
   }
   for (const auto &e : in.edges) {
     if (!reachable.count(e.from) || !reachable.count(e.to)) continue;
@@ -175,16 +239,18 @@ SVFGHistoryResult SVFGImporter::build(const SVFGConstructionInput &in) {
     edge.callSite = e.callSite; edge.objects = e.objects; edge.nativeKind = e.nativeKind;
     edge.guard = e.guard; edge.sourceIsBoundary = e.boundary;
     if (!e.boundary) {
-      auto function = nodes.at(e.from)->function;
-      auto site = out.sites.at(function).at(consumers.at(e.id));
-      auto value = out.channels.at(e.from);
-      if (!out.graph.layer(function).history.use(site, value)) continue; // proven dead CFG site
+      FunctionID function = nodes[e.from]->function;
+      SiteID site = fastSites[function][consumers[e.id]];
+      ValueID value = fastChannels[e.from];
+      const HistoryLayer &layer = out.graph.layer(function);
+      const UseVersion *u = layer.history.use(site, value);
+      if (!u) continue; // proven dead CFG site
       edge.consumption = Port::afterUse(function, site, value);
+      FlowNodeID afterNode = layer.versions[u->after];
       if (e.useEvents != Event::None)
-        out.graph.annotate(edge.consumption->resolve(out.graph), e.useEvents, e.certainty);
+        out.graph.annotate(afterNode, e.useEvents, e.certainty);
       for (const auto &effect : e.useEffects)
-        out.graph.annotate(edge.consumption->resolve(out.graph), effect.events,
-                           effect.objects, effect.certainty);
+        out.graph.annotate(afterNode, effect.events, effect.objects, effect.certainty);
     }
     snapshot.edges.push_back(std::move(edge));
   }

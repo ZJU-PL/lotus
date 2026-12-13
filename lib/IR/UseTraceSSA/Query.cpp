@@ -1,12 +1,13 @@
 #include "IR/UseTraceSSA/Query.h"
 #include "IR/UseTraceSSA/QueryContext.h"
+
 #include <algorithm>
-#include <deque>
+#include <cstdint>
 #include <map>
-#include <set>
 #include <stdexcept>
-#include <unordered_map>
-#include <unordered_set>
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 
 namespace lotus {
 namespace usetracessa {
@@ -21,20 +22,26 @@ ID asID(std::size_t n) {
 void bound(std::size_t n, std::size_t max, SearchStopReason reason) {
   detail::checkSearchBudget(n, max, reason);
 }
+struct EffectStates {
+  ID states[2];
+  std::uint8_t count = 0;
+};
 struct ProductNode { FlowNodeID node; ID state; };
 struct ProductEdge { ID from, to; FlowEdgeID original; };
 struct ProductTransition {
   FlowNodeID node;
   ID state;
   FlowEdgeID original;
+  CallSiteID callSite;
+  FlowKind kind;
   ID edge = InvalidID;
 };
-enum class RecipeKind { Epsilon, Edge, Concat, Match };
+enum class RecipeKind : std::uint8_t { Epsilon, Edge, Concat, Match };
 struct Recipe {
   ID from, to;
   RecipeKind kind;
-  ID left = InvalidID, right = InvalidID, middle = InvalidID;
   bool positive = false;
+  ID left = InvalidID, right = InvalidID, middle = InvalidID;
 };
 struct Step { ID to; ID recipe = InvalidID; ID edge = InvalidID; bool positive = false; };
 } // namespace
@@ -103,103 +110,164 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
   QueryResult result;
   if (!q.automaton.states || q.automaton.initial >= q.automaton.states)
     throw std::invalid_argument("UseTraceSSA: invalid automaton initial state");
-  std::vector<bool> accepts(q.automaton.states);
+  llvm::SmallVector<std::uint8_t, 8> accepts(q.automaton.states, 0);
   for (ID s : q.automaton.accepting) {
     if (s >= accepts.size()) throw std::invalid_argument("UseTraceSSA: invalid accepting state");
-    accepts[s] = true;
+    accepts[s] = 1;
   }
-  std::vector<bool> sinks(G.nodes().size()), traps(G.nodes().size());
-  for (auto n : q.sinks) { G.node(n); sinks[n] = true; }
+  const std::size_t numNodes = G.nodes().size();
+  llvm::SmallVector<std::uint8_t, 64> sinks(numNodes, 0);
+  llvm::SmallVector<std::uint8_t, 64> traps(numNodes, 0);
+  std::size_t sinkCount = 0;
+  for (auto n : q.sinks) {
+    G.node(n);
+    if (!sinks[n]) {
+      sinks[n] = 1;
+      ++sinkCount;
+    }
+  }
   for (auto n : q.sources) G.node(n);
-  for (auto n : q.traps) { G.node(n); traps[n] = true; }
-  const auto sinkCount = std::count(sinks.begin(), sinks.end(), true);
-  auto effects = [&](FlowNodeID id, ID state) {
-    const auto &n = G.node(id);
-    std::vector<ID> out;
+  for (auto n : q.traps) { G.node(n); traps[n] = 1; }
+
+  const auto &allNodes = G.nodes();
+  const auto &allEdges = G.edges();
+  const bool hasMemObj = q.memoryObject.has_value();
+  const ObjectID memObj = hasMemObj ? *q.memoryObject : 0;
+
+  auto effects = [&](FlowNodeID id, ID state) -> EffectStates {
+    EffectStates out;
     if (traps[id]) return out;
+    const auto &n = allNodes[id];
     // One constant object is checked everywhere: this is the old lane's
     // path-wide predicate, not independent pairwise existential overlap.
-    auto effective = q.memoryObject ? G.effectiveEvent(id, *q.memoryObject) :
-                                     EffectiveEvent{n.events, n.certainty};
+    EffectiveEvent effective{n.events, n.certainty};
+    if (hasMemObj && !n.effects.empty()) {
+      for (const auto &effect : n.effects) {
+        if (effect.objects.contains(memObj)) {
+          effective.events = effective.events | effect.events;
+          if (effect.certainty == Certainty::May || effect.objects.isUnknown())
+            effective.certainty = Certainty::May;
+        }
+      }
+    }
     bool blocked = hasEvent(effective.events, q.trapEvents);
     if (!blocked) {
       ID next = q.automaton.transition ? q.automaton.transition(state, effective.events) : state;
       if (next >= q.automaton.states)
         throw std::invalid_argument("UseTraceSSA: automaton transition out of range");
-      out.push_back(next);
+      out.states[out.count++] = next;
     }
     if (effective.certainty == Certainty::May &&
-        std::find(out.begin(), out.end(), state) == out.end()) out.push_back(state);
+        (out.count == 0 || out.states[0] != state)) {
+      out.states[out.count++] = state;
+    }
     return out;
   };
   auto validSink = [&](FlowNodeID id) {
-    return q.sinkEvents == Event::None ||
-           hasEvent(q.memoryObject
-                        ? G.effectiveEvent(id, *q.memoryObject).events
-                        : G.node(id).events,
-                    q.sinkEvents);
+    if (q.sinkEvents == Event::None)
+      return true;
+    const auto &n = allNodes[id];
+    if (hasEvent(n.events, q.sinkEvents))
+      return true;
+    if (!hasMemObj || n.effects.empty())
+      return false;
+    for (const auto &effect : n.effects)
+      if (hasEvent(effect.events, q.sinkEvents) && effect.objects.contains(memObj))
+        return true;
+    return false;
   };
-  std::vector<ProductNode> pn;
-  std::vector<ProductEdge> pe;
-  std::vector<std::vector<ID>> pout;
-  std::vector<std::vector<ProductTransition>> transitions;
-  std::vector<bool> expanded;
-  std::unordered_map<detail::FlowStateKey, ID, detail::FlowStateHash> products;
-  std::vector<ID> roots;
+
+  llvm::SmallVector<ProductNode, 64> pn;
+  llvm::SmallVector<ProductEdge, 64> pe;
+  std::vector<llvm::SmallVector<ID, 2>> pout;
+  llvm::SmallVector<llvm::SmallVector<ProductTransition, 1>, 64> transitions;
+  llvm::SmallVector<std::uint8_t, 64> expanded;
+  const std::size_t denseProductSlots =
+      numNodes <= 1024 ? numNodes * static_cast<std::size_t>(q.automaton.states)
+                       : 1025;
+  const bool useDenseProducts = denseProductSlots <= 1024;
+  llvm::SmallVector<ID, 256> denseProducts;
+  if (useDenseProducts)
+    denseProducts.assign(denseProductSlots, InvalidID);
+  llvm::DenseMap<detail::FlowStateKey, ID, detail::FlowStateKeyInfo> products;
+  llvm::SmallVector<ID, 8> roots;
   bool incomplete = !G.complete(), limited = false, hasContext = false;
   const bool directTraversal =
       q.contextLimit || q.context == ContextMode::Insensitive;
   auto product = [&](FlowNodeID node, ID state) -> ID {
+    if (useDenseProducts) {
+      ID &slot = denseProducts[node * q.automaton.states + state];
+      if (slot != InvalidID)
+        return slot;
+      bound(pn.size(), q.maxProductStates, SearchStopReason::ProductStates);
+      ID id = asID(pn.size());
+      slot = id;
+      pn.push_back({node, state});
+      if (!directTraversal)
+        pout.emplace_back();
+      transitions.emplace_back();
+      expanded.push_back(0);
+      return id;
+    }
     detail::FlowStateKey k{node, state};
     auto it = products.find(k);
     if (it != products.end())
       return it->second;
     bound(pn.size(), q.maxProductStates, SearchStopReason::ProductStates);
     ID id = asID(pn.size());
-    products.emplace(k, id);
+    products.try_emplace(k, id);
     pn.push_back({node, state});
-    pout.emplace_back();
+    if (!directTraversal)
+      pout.emplace_back();
     transitions.emplace_back();
-    expanded.push_back(false);
+    expanded.push_back(0);
     return id;
   };
   auto expand = [&](ID id) {
     if (expanded[id])
       return;
-    expanded[id] = true;
+    expanded[id] = 1;
     ProductNode n = pn[id];
+    auto &outTrans = transitions[id];
     for (auto eid : G.outgoing(n.node)) {
       ++result.edgesExamined;
-      const auto &e = G.edge(eid);
+      const auto &e = allEdges[eid];
       if (!e.enabled || e.objects.empty() || (q.edgeFilter && !q.edgeFilter(e)))
         continue;
-      if (q.memoryObject && !e.objects.contains(*q.memoryObject))
+      if (hasMemObj && !e.objects.contains(memObj))
         continue;
       if (e.kind == FlowKind::Thread && !q.includeThreadEdges) {
         incomplete = true;
         continue;
       }
-      for (auto state : effects(e.to, n.state))
-        transitions[id].push_back({e.to, state, eid});
+      EffectStates nextStates = effects(e.to, n.state);
+      for (std::uint8_t si = 0; si < nextStates.count; ++si)
+        outTrans.push_back({e.to, nextStates.states[si], eid, e.callSite, e.kind, InvalidID});
     }
   };
   auto materialize = [&](ID from, std::size_t index) -> ID {
-    ProductTransition transition = transitions[from][index];
-    if (transition.edge != InvalidID)
-      return transition.edge;
-    ID target = product(transition.node, transition.state),
-       id = asID(pe.size());
-    pe.push_back({from, target, transition.original});
-    pout[from].push_back(id);
+    ID existing = transitions[from][index].edge;
+    if (existing != InvalidID)
+      return existing;
+    const FlowNodeID tNode = transitions[from][index].node;
+    const ID tState = transitions[from][index].state;
+    const FlowEdgeID tOrig = transitions[from][index].original;
+    const FlowKind tKind = transitions[from][index].kind;
+    ID target = product(tNode, tState);
+    ID id = asID(pe.size());
+    pe.push_back({from, target, tOrig});
+    if (!directTraversal)
+      pout[from].push_back(id);
     transitions[from][index].edge = id;
-    auto kind = G.edge(transition.original).kind;
-    hasContext |= kind == FlowKind::Call || kind == FlowKind::Return;
+    hasContext |= (tKind == FlowKind::Call || tKind == FlowKind::Return);
     return id;
   };
   try {
-    for (auto src : q.sources)
-      for (auto state : effects(src, q.automaton.initial))
-        roots.push_back(product(src, state));
+    for (auto src : q.sources) {
+      EffectStates initStates = effects(src, q.automaton.initial);
+      for (std::uint8_t si = 0; si < initStates.count; ++si)
+        roots.push_back(product(src, initStates.states[si]));
+    }
     for (std::size_t i = 0; !directTraversal && i < pn.size(); ++i) {
       expand(i);
       for (std::size_t index = 0; index < transitions[i].size(); ++index)
@@ -215,55 +283,70 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
     using ContextState = detail::InternedContextState;
     detail::CallStrings calls(q.contextLimit.value_or(0));
     struct ContextParent { ID previous = InvalidID, edge = InvalidID; };
-    std::unordered_map<ContextState, ID, detail::InternedContextHash> known;
-    std::vector<ContextState> states;
-    std::vector<ContextParent> parents;
-    std::deque<ID> queue;
+    llvm::DenseMap<ContextState, ID, detail::InternedContextStateInfo> known;
+    llvm::SmallVector<std::pair<ID, ID>, 64> baseCtx;
+    llvm::SmallVector<ContextState, 64> states;
+    llvm::SmallVector<ContextParent, 64> parents;
+    llvm::SmallVector<ID, 64> queue;
+    std::size_t qHead = 0;
     auto insert = [&](ContextState state, ID previous, ID edge) {
+      if (state.stack == 0 && !state.truncated) {
+        if (baseCtx.size() <= state.product)
+          baseCtx.resize(pn.size(), {InvalidID, InvalidID});
+        ID &slot = state.positive ? baseCtx[state.product].second
+                                  : baseCtx[state.product].first;
+        if (slot != InvalidID) return;
+        bound(states.size(), q.maxSummaryPairs, SearchStopReason::SummaryPairs);
+        ID id = asID(states.size());
+        slot = id;
+        states.push_back(state);
+        parents.push_back({previous, edge});
+        queue.push_back(id);
+        return;
+      }
       auto found = known.find(state);
       if (found != known.end()) return;
       bound(states.size(), q.maxSummaryPairs, SearchStopReason::SummaryPairs);
       ID id = asID(states.size());
-      known.emplace(state, id);
+      known.try_emplace(state, id);
       states.push_back(state);
       parents.push_back({previous, edge});
       queue.push_back(id);
     };
     ID accepted = InvalidID;
     std::map<FlowNodeID, ID> acceptedSinks;
+    const bool sensitive = q.context != ContextMode::Insensitive;
+    const bool balanced = q.context == ContextMode::Balanced;
     try {
       for (ID root : roots)
         insert({root, 0, false, false}, InvalidID, InvalidID);
-      while (!queue.empty()) {
-        ID id = queue.front(); queue.pop_front();
+      while (qHead < queue.size()) {
+        ID id = queue[qHead++];
         ContextState current = states[id];
         ProductNode productNode = pn[current.product];
         if (sinks[productNode.node] && accepts[productNode.state] &&
             validSink(productNode.node) &&
             (!q.requireNonEmpty || current.positive) &&
-            (q.context != ContextMode::Balanced ||
-             calls.empty(current.stack))) {
+            (!balanced || calls.empty(current.stack))) {
           if (accepted == InvalidID) accepted = id;
           if (!scan) break;
           acceptedSinks.emplace(productNode.node, id);
-          if (acceptedSinks.size() == static_cast<std::size_t>(sinkCount)) break;
+          if (acceptedSinks.size() == sinkCount) break;
         }
         expand(current.product);
-        for (std::size_t index = 0; index < transitions[current.product].size();
-             ++index) {
-          auto original = transitions[current.product][index].original;
-          const FlowEdge &edge = G.edge(original);
+        const std::size_t tCount = transitions[current.product].size();
+        for (std::size_t index = 0; index < tCount; ++index) {
+          const FlowKind eKind = transitions[current.product][index].kind;
+          const CallSiteID eCallSite = transitions[current.product][index].callSite;
           ContextState next = current;
           next.positive = q.requireNonEmpty;
-          if (q.context != ContextMode::Insensitive &&
-              edge.kind == FlowKind::Call) {
-            next.stack = calls.push(next.stack, edge.callSite, next.truncated);
-          } else if (q.context != ContextMode::Insensitive &&
-                     edge.kind == FlowKind::Return) {
+          if (sensitive && eKind == FlowKind::Call) {
+            next.stack = calls.push(next.stack, eCallSite, next.truncated);
+          } else if (sensitive && eKind == FlowKind::Return) {
             if (calls.empty(next.stack)) {
-              if (q.context == ContextMode::Balanced && !next.truncated) continue;
+              if (balanced && !next.truncated) continue;
             } else {
-              if (calls.top(next.stack) != edge.callSite)
+              if (calls.top(next.stack) != eCallSite)
                 continue;
               next.stack = calls.pop(next.stack);
             }
@@ -292,13 +375,16 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
     result.message = "witness in the bounded-context abstraction";
     auto witness = [&](ID endpoint) {
       QueryResult evidence = result;
-      std::vector<ID> path;
+      llvm::SmallVector<ID, 32> path;
       for (ID id = endpoint; parents[id].previous != InvalidID;
            id = parents[id].previous)
         path.push_back(parents[id].edge);
       std::reverse(path.begin(), path.end());
       ID root = states[endpoint].product;
       if (!path.empty()) root = pe[path.front()].from;
+      evidence.nodes.reserve(path.size() + 1);
+      evidence.edges.reserve(path.size());
+      evidence.automatonStates.reserve(path.size() + 1);
       evidence.nodes.push_back(pn[root].node);
       evidence.automatonStates.push_back(pn[root].state);
       for (ID edgeID : path) {
@@ -324,19 +410,20 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
   // Sparse Dyck saturation: D ::= epsilon | local | D D | call_c D return_c.
   // Recipes only refer to previously inserted recipes, forming a witness DAG.
   std::vector<Recipe> recipes;
-  std::vector<std::vector<ID>> rout(pn.size());
+  std::vector<llvm::SmallVector<ID, 2>> rout(pn.size());
   bool context = hasContext && q.context != ContextMode::Insensitive;
   if (context) {
     struct Fact {
       ID entry, node, recipe;
     };
     std::vector<Fact> facts;
-    std::vector<std::vector<ID>> factsAt(pn.size()), callsIn(pn.size());
-    std::vector<std::unordered_map<CallSiteID, std::vector<ID>>> returnsBySite(
-        pn.size());
-    std::unordered_map<std::uint64_t, ID> rows, matched;
+    std::vector<llvm::SmallVector<ID, 2>> factsAt(pn.size()), callsIn(pn.size());
+    llvm::DenseMap<ID, llvm::SmallDenseMap<CallSiteID, llvm::SmallVector<ID, 2>, 2>>
+        returnsBySite;
+    llvm::DenseMap<std::uint64_t, ID> rows, matched;
     std::vector<ID> edgeRecipes(pe.size(), InvalidID);
-    std::deque<ID> queue;
+    std::vector<ID> queue;
+    std::size_t qHead = 0;
     auto recipe = [&](Recipe r) {
       ID id = asID(recipes.size());
       recipes.push_back(r);
@@ -349,7 +436,7 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
       bound(facts.size() + matched.size(), q.maxSummaryPairs,
             SearchStopReason::SummaryPairs);
       ID evidence = recipe(r), id = asID(facts.size());
-      rows.emplace(k, id);
+      rows.try_emplace(k, id);
       facts.push_back({r.from, r.to, evidence});
       factsAt[r.to].push_back(id);
       queue.push_back(id);
@@ -362,57 +449,62 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
       bound(facts.size() + matched.size(), q.maxSummaryPairs,
             SearchStopReason::SummaryPairs);
       ID evidence = recipe(r);
-      matched.emplace(k, evidence);
+      matched.try_emplace(k, evidence);
       rout[r.from].push_back(evidence);
       ++result.summaryPairs;
       auto count = factsAt[r.from].size();
       for (std::size_t i = 0; i < count; ++i) {
         Fact fact = facts[factsAt[r.from][i]];
-        insert({fact.entry, r.to, RecipeKind::Concat, fact.recipe, evidence,
-                InvalidID, true});
+        insert({fact.entry, r.to, RecipeKind::Concat, true, fact.recipe,
+                evidence, InvalidID});
       }
     };
     try {
       // Only callee entry rows are needed to derive matched-call edges. The
       // final search takes ordinary edges and those summaries directly.
       for (ID i = 0; i < pe.size(); ++i) {
-        const auto &e = pe[i]; auto kind = G.edge(e.original).kind;
-        if (kind == FlowKind::Call) {
+        const auto &e = pe[i];
+        const auto &orig = allEdges[e.original];
+        if (orig.kind == FlowKind::Call) {
           callsIn[e.to].push_back(i);
-          insert({e.to, e.to, RecipeKind::Epsilon});
-        } else if (kind == FlowKind::Return)
-          returnsBySite[e.from][G.edge(e.original).callSite].push_back(i);
+          insert({e.to, e.to, RecipeKind::Epsilon, false});
+        } else if (orig.kind == FlowKind::Return) {
+          returnsBySite[e.from][orig.callSite].push_back(i);
+        }
       }
-      while (!queue.empty()) {
-        ID id = queue.front();
-        queue.pop_front();
+      while (qHead < queue.size()) {
+        ID id = queue[qHead++];
         Fact fact = facts[id];
         for (ID edgeID : pout[fact.node]) {
           const auto &e = pe[edgeID];
-          auto kind = G.edge(e.original).kind;
+          auto kind = allEdges[e.original].kind;
           if (kind == FlowKind::Call || kind == FlowKind::Return)
             continue;
           if (edgeRecipes[edgeID] == InvalidID)
             edgeRecipes[edgeID] = recipe({e.from, e.to, RecipeKind::Edge,
-                                          edgeID, InvalidID, InvalidID, true});
-          insert({fact.entry, e.to, RecipeKind::Concat, fact.recipe,
-                  edgeRecipes[edgeID], InvalidID, true});
+                                          true, edgeID, InvalidID, InvalidID});
+          insert({fact.entry, e.to, RecipeKind::Concat, true, fact.recipe,
+                  edgeRecipes[edgeID], InvalidID});
         }
         auto count = rout[fact.node].size();
         for (std::size_t i = 0; i < count; ++i) {
           ID summary = rout[fact.node][i];
           ID target = recipes[summary].to;
-          insert({fact.entry, target, RecipeKind::Concat, fact.recipe, summary,
-                  InvalidID, true});
+          insert({fact.entry, target, RecipeKind::Concat, true, fact.recipe,
+                  summary, InvalidID});
         }
-        for (ID call : callsIn[fact.entry]) {
-          auto site = G.edge(pe[call].original).callSite;
-          auto returns = returnsBySite[fact.node].find(site);
-          if (returns == returnsBySite[fact.node].end())
-            continue;
-          for (auto ret : returns->second)
-            match({pe[call].from, pe[ret].to, RecipeKind::Match, call, ret,
-                   fact.recipe, true});
+        auto retNodeIt = returnsBySite.find(fact.node);
+        if (retNodeIt != returnsBySite.end()) {
+          const auto &retMap = retNodeIt->second;
+          for (ID call : callsIn[fact.entry]) {
+            auto site = allEdges[pe[call].original].callSite;
+            auto returns = retMap.find(site);
+            if (returns == retMap.end())
+              continue;
+            for (auto ret : returns->second)
+              match({pe[call].from, pe[ret].to, RecipeKind::Match, true, call,
+                     ret, fact.recipe});
+          }
         }
       }
     } catch (const Budget &budget) {
@@ -426,33 +518,34 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
   // The positive bit also allows a genuine cycle when source == sink.
   struct Parent { ID previous = InvalidID; Step step{}; };
   const std::size_t states = pn.size() * 4;
-  std::vector<bool> visited(states);
+  std::vector<std::uint8_t> visited(states, 0);
   std::vector<Parent> parents(states);
-  std::deque<ID> queue;
+  llvm::SmallVector<ID, 64> queue;
+  std::size_t qHead = 0;
   auto encode = [&](ID p, unsigned phase, bool positive) {
     return asID(std::size_t(p) * 4 + std::size_t(phase) * 2 + unsigned(positive));
   };
   for (ID root : roots) {
     ID state = encode(root, 0, false);
-    if (!visited[state]) { visited[state] = true; queue.push_back(state); }
+    if (!visited[state]) { visited[state] = 1; queue.push_back(state); }
   }
   ID accepted = InvalidID;
   std::map<FlowNodeID, ID> acceptedSinks;
-  while (!queue.empty()) {
-    ID s = queue.front(); queue.pop_front();
+  while (qHead < queue.size()) {
+    ID s = queue[qHead++];
     ID p = s / 4; unsigned phase = (s % 4) / 2; bool positive = s % 2;
     if (sinks[pn[p].node] && accepts[pn[p].state] && validSink(pn[p].node) &&
         (!q.requireNonEmpty || positive)) {
       if (accepted == InvalidID) accepted = s;
       if (!scan) break;
       acceptedSinks.emplace(pn[p].node, s);
-      if (acceptedSinks.size() == static_cast<std::size_t>(sinkCount)) break;
+      if (acceptedSinks.size() == sinkCount) break;
     }
     auto push = [&](Step step, unsigned nextPhase) {
       ID t = encode(step.to, nextPhase,
                     q.requireNonEmpty && (positive || step.positive));
       if (!visited[t]) {
-        visited[t] = true;
+        visited[t] = 1;
         parents[t] = {s, step};
         queue.push_back(t);
       }
@@ -463,7 +556,7 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
       for (auto r : rout[p]) push({recipes[r].to, r, InvalidID, recipes[r].positive}, phase);
       if (q.context == ContextMode::Realizable)
         for (auto eid : pout[p]) {
-          const auto &e = pe[eid]; auto kind = G.edge(e.original).kind;
+          const auto &e = pe[eid]; auto kind = allEdges[e.original].kind;
           if (kind == FlowKind::Call) push({e.to, InvalidID, eid, true}, 1);
           else if (kind == FlowKind::Return && phase == 0)
             push({e.to, InvalidID, eid, true}, 0);
@@ -471,7 +564,7 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
       // Local edges are also available directly; this shortens witnesses.
       // The relation retains a positive summary as well as epsilon on cycles.
       for (auto eid : pout[p]) {
-        auto kind = G.edge(pe[eid].original).kind;
+        auto kind = allEdges[pe[eid].original].kind;
         if (kind != FlowKind::Call && kind != FlowKind::Return)
           push({pe[eid].to, InvalidID, eid, true}, phase);
       }
@@ -490,7 +583,7 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
   result.message = "witness in the supplied graph abstraction; feasibility not proven";
   auto witness = [&](ID endpoint) {
     QueryResult evidence = result;
-    std::vector<Step> path;
+    llvm::SmallVector<Step, 32> path;
     ID state = endpoint;
     while (parents[state].previous != InvalidID) {
       path.push_back(parents[state].step); state = parents[state].previous;
@@ -505,8 +598,9 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
       evidence.automatonStates.push_back(pn[pe[edge].to].state);
     };
     try {
+      llvm::SmallVector<std::pair<bool, ID>, 32> stack;
       for (auto step : path) {
-        std::vector<std::pair<bool, ID>> stack;
+        stack.clear();
         stack.push_back({step.recipe != InvalidID,
                          step.recipe != InvalidID ? step.recipe : step.edge});
         while (!stack.empty()) {
@@ -538,6 +632,7 @@ QueryResult QueryEngine::runImpl(const Query &q, QueryScanResult *scan) const {
 }
 std::vector<QueryResult> QueryEngine::runBatch(const std::vector<Query> &queries) const {
   std::vector<QueryResult> results;
+  results.reserve(queries.size());
   for (const auto &q : queries) results.push_back(run(q));
   return results;
 }
@@ -554,26 +649,34 @@ CoverageResult QueryEngine::allPathsHitTraps(const Query &query) const {
   return {status, std::move(untrapped)};
 }
 std::vector<FlowNodeID> QueryEngine::slice(const std::vector<FlowNodeID> &seeds,
-                                        bool backward,
-                                        const std::vector<FlowNodeID> &traps) const {
-  std::vector<bool> visited(G.nodes().size()), blocked(G.nodes().size());
-  for (auto n : traps) { G.node(n); blocked[n] = true; }
-  std::deque<FlowNodeID> queue;
-  for (auto n : seeds) { G.node(n); if (!blocked[n] && !visited[n]) {
-    visited[n] = true; queue.push_back(n);
-  }}
-  while (!queue.empty()) {
-    auto n = queue.front(); queue.pop_front();
+                                           bool backward,
+                                           const std::vector<FlowNodeID> &traps) const {
+  const std::size_t numNodes = G.nodes().size();
+  llvm::SmallVector<std::uint8_t, 64> visited(numNodes, 0), blocked(numNodes, 0);
+  for (auto n : traps) { G.node(n); blocked[n] = 1; }
+  llvm::SmallVector<FlowNodeID, 64> queue;
+  std::size_t qHead = 0;
+  for (auto n : seeds) {
+    G.node(n);
+    if (!blocked[n] && !visited[n]) {
+      visited[n] = 1; queue.push_back(n);
+    }
+  }
+  const auto &allEdges = G.edges();
+  while (qHead < queue.size()) {
+    auto n = queue[qHead++];
     for (auto id : backward ? G.incoming(n) : G.outgoing(n)) {
-      const auto &e = G.edge(id);
+      const auto &e = allEdges[id];
       auto target = backward ? e.from : e.to;
       if (e.enabled && !e.objects.empty() && !blocked[target] && !visited[target]) {
-        visited[target] = true; queue.push_back(target);
+        visited[target] = 1; queue.push_back(target);
       }
     }
   }
   std::vector<FlowNodeID> result;
-  for (FlowNodeID i = 0; i < visited.size(); ++i) if (visited[i]) result.push_back(i);
+  result.reserve(queue.size());
+  for (FlowNodeID i = 0; i < numNodes; ++i)
+    if (visited[i]) result.push_back(i);
   return result;
 }
 } // namespace usetracessa

@@ -2,7 +2,9 @@
 
 #include "IR/UseTraceSSA/TraceFlowGraph.h"
 #include "IR/UseTraceSSA/UseTraceSSA.h"
-#include <unordered_map>
+
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 
 namespace llvm {
 class BasicBlock;
@@ -81,10 +83,10 @@ private:
   std::vector<const llvm::Value *> Values;
   std::vector<LLVMEdge> Edges;
   std::vector<LLVMNullGuard> NullGuards;
-  std::unordered_map<const llvm::Instruction *, SiteID> InstructionSites;
-  std::unordered_map<const llvm::Value *, ValueID> ValueIDs;
-  std::unordered_map<const llvm::BasicBlock *, BlockID> BlockIDs;
-  std::unordered_map<const llvm::Use *, std::vector<Binding>> Bindings;
+  llvm::DenseMap<const llvm::Instruction *, SiteID> InstructionSites;
+  llvm::DenseMap<const llvm::Value *, ValueID> ValueIDs;
+  llvm::DenseMap<const llvm::BasicBlock *, BlockID> BlockIDs;
+  llvm::DenseMap<const llvm::Use *, llvm::SmallVector<Binding, 2>> Bindings;
   friend class LLVMHistoryBuilder;
 };
 

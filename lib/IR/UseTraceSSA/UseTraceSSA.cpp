@@ -1,15 +1,15 @@
 #include "IR/UseTraceSSA/UseTraceSSA.h"
 
 #include <algorithm>
+#include <cstdint>
 #include <deque>
-#include <map>
 #include <ostream>
-#include <queue>
-#include <set>
 #include <sstream>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
+
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 
 namespace lotus {
 namespace usetracessa {
@@ -21,11 +21,18 @@ ID nextID(std::size_t size) {
   return static_cast<ID>(size);
 }
 
-std::vector<ValueID> uniqueValues(const std::vector<ValueID> &values) {
+std::vector<ValueID> uniqueValues(std::vector<ValueID> values) {
+  if (values.size() <= 1)
+    return values;
+  if (values.size() == 2) {
+    if (values[0] == values[1])
+      values.pop_back();
+    return values;
+  }
   std::vector<ValueID> result;
   result.reserve(values.size());
   if (values.size() > 8) {
-    std::unordered_set<ValueID> seen;
+    llvm::DenseSet<ValueID> seen;
     seen.reserve(values.size());
     for (auto value : values)
       if (seen.insert(value).second)
@@ -40,13 +47,35 @@ std::vector<ValueID> uniqueValues(const std::vector<ValueID> &values) {
         break;
       }
     }
-    if (!found) result.push_back(v);
+    if (!found)
+      result.push_back(v);
   }
   return result;
 }
 
+bool hasDuplicateValues(const std::vector<ValueID> &values) {
+  if (values.size() <= 1)
+    return false;
+  if (values.size() == 2)
+    return values[0] == values[1];
+  if (values.size() <= 8) {
+    for (std::size_t i = 0; i < values.size(); ++i)
+      for (std::size_t j = i + 1; j < values.size(); ++j)
+        if (values[i] == values[j])
+          return true;
+    return false;
+  }
+  llvm::DenseSet<ValueID> seen;
+  seen.reserve(values.size());
+  for (ValueID v : values)
+    if (!seen.insert(v).second)
+      return true;
+  return false;
+}
+
 std::string escape(const std::string &text) {
   std::string result;
+  result.reserve(text.size());
   for (unsigned char ch : text) {
     switch (ch) {
     case '"': result += "\\\""; break;
@@ -100,45 +129,46 @@ EdgeID Program::addEdge(BlockID from, BlockID to, std::string label) {
 }
 
 SiteID Program::makeOperation(std::string label, std::vector<ValueID> uses,
-                             std::vector<ValueID> definitions) {
+                              std::vector<ValueID> definitions) {
+  const std::size_t numValues = Values.size();
   for (ValueID v : uses)
-    if (v >= Values.size())
+    if (v >= numValues)
       throw std::out_of_range("UseTraceSSA: invalid used value");
   for (ValueID v : definitions)
-    if (v >= Values.size())
+    if (v >= numValues)
       throw std::out_of_range("UseTraceSSA: invalid defined value");
-  if (uniqueValues(definitions).size() != definitions.size())
+  if (hasDuplicateValues(definitions))
     throw std::invalid_argument("UseTraceSSA: duplicate definition in an operation");
   SiteID id = nextID(Operations.size());
-  Operations.push_back({id, std::move(label), uniqueValues(uses),
+  Operations.push_back({id, std::move(label), uniqueValues(std::move(uses)),
                         std::move(definitions)});
   return id;
 }
 
 SiteID Program::addOperation(BlockID block, std::string label,
-                            std::vector<ValueID> uses,
-                            std::vector<ValueID> definitions) {
+                             std::vector<ValueID> uses,
+                             std::vector<ValueID> definitions) {
   if (block >= Blocks.size())
     throw std::out_of_range("UseTraceSSA: invalid block");
   SiteID id = makeOperation(std::move(label), std::move(uses),
-                           std::move(definitions));
+                            std::move(definitions));
   Blocks[block].operations.push_back(id);
   return id;
 }
 
 SiteID Program::addEdgeOperation(EdgeID edge, std::string label,
-                                std::vector<ValueID> uses,
-                                std::vector<ValueID> definitions) {
+                                 std::vector<ValueID> uses,
+                                 std::vector<ValueID> definitions) {
   if (edge >= Edges.size())
     throw std::out_of_range("UseTraceSSA: invalid edge");
   SiteID id = makeOperation(std::move(label), std::move(uses),
-                           std::move(definitions));
+                            std::move(definitions));
   Edges[edge].operations.push_back(id);
   return id;
 }
 
 VersionID Graph::addNode(NodeKind kind, ValueID value, RegionID region,
-                        SiteID site) {
+                         SiteID site) {
   VersionID id = nextID(Nodes.size());
   Nodes.push_back({id, kind, value, region, site, {}});
   return id;
@@ -168,19 +198,21 @@ public:
     checkOriginalSSA();
     placePhis();
     rename();
+    // Nodes are iterated in strictly increasing node.id order, so each Users[v]
+    // is already sorted; deduplicating adjacent identical IDs avoids sorting.
     G.Users.resize(G.Nodes.size());
-    for (const Node &node : G.Nodes)
-      for (const Incoming &input : node.incoming)
-        G.Users.at(input.version).push_back(node.id);
-    // A repeated phi input needs only one reachability adjacency entry.
-    for (auto &users : G.Users) {
-      std::sort(users.begin(), users.end());
-      users.erase(std::unique(users.begin(), users.end()), users.end());
+    for (const Node &node : G.Nodes) {
+      for (const Incoming &input : node.incoming) {
+        auto &users = G.Users[input.version];
+        if (users.empty() || users.back() != node.id)
+          users.push_back(node.id);
+      }
     }
     for (SiteID site = 0; site < G.Uses.size(); ++site) {
       if (G.Uses[site].size() <= 8)
         continue;
       auto &index = G.WideUses[site];
+      index.reserve(G.Uses[site].size());
       for (ID i = 0; i < G.Uses[site].size(); ++i)
         index.push_back({G.Uses[site][i].value, i});
       std::sort(index.begin(), index.end());
@@ -198,21 +230,25 @@ private:
   std::vector<std::vector<std::pair<ValueID, VersionID>>> Phis;
   std::vector<std::vector<std::pair<ValueID, VersionID>>> Psis;
   std::vector<SiteID> OriginalDefs;
+  std::size_t ReachableUseCount = 0;
 
   void expandEdges() {
-    nextID(P.blocks().size() + P.edges().size());
-    G.Regions.resize(P.blocks().size() + P.edges().size());
+    const std::size_t numBlocks = P.blocks().size();
+    const std::size_t numEdges = P.edges().size();
+    const std::size_t numRegions = numBlocks + numEdges;
+    nextID(numRegions);
+    G.Regions.resize(numRegions);
     G.Uses.resize(P.operations().size());
     G.Definitions.assign(P.values().size(), InvalidID);
     G.SiteRegion.assign(P.operations().size(), InvalidID);
     G.SitePosition.assign(P.operations().size(), InvalidID);
-    for (BlockID b = 0; b < P.blocks().size(); ++b) {
+    for (BlockID b = 0; b < numBlocks; ++b) {
       G.Regions[b].block = b;
       G.Regions[b].operations = P.blocks()[b].operations;
     }
-    for (EdgeID e = 0; e < P.edges().size(); ++e) {
+    for (EdgeID e = 0; e < numEdges; ++e) {
       const Edge &edge = P.edges()[e];
-      RegionID r = static_cast<RegionID>(P.blocks().size()) + e;
+      RegionID r = static_cast<RegionID>(numBlocks) + e;
       G.Regions[r].edge = e;
       G.Regions[r].operations = edge.operations;
       G.Regions[edge.from].successors.push_back(r);
@@ -220,23 +256,28 @@ private:
       G.Regions[r].successors.push_back(edge.to);
       G.Regions[edge.to].predecessors.push_back(r);
     }
-    for (RegionID r = 0; r < G.Regions.size(); ++r)
-      for (ID pos = 0; pos < G.Regions[r].operations.size(); ++pos) {
-        SiteID s = G.Regions[r].operations[pos];
+    for (RegionID r = 0; r < numRegions; ++r) {
+      const auto &ops = G.Regions[r].operations;
+      for (ID pos = 0; pos < ops.size(); ++pos) {
+        SiteID s = ops[pos];
         G.SiteRegion[s] = r;
         G.SitePosition[s] = pos;
       }
-    if (!G.Regions.empty() && P.entry() >= P.blocks().size())
+    }
+    if (!G.Regions.empty() && P.entry() >= numBlocks)
       throw std::invalid_argument("UseTraceSSA: missing entry block");
   }
 
   void computeDominators() {
+    const std::size_t numRegions = G.Regions.size();
     // Nonrecursive DFS: very deep generated CFGs must not exhaust the stack.
     std::vector<std::pair<RegionID, std::size_t>> stack;
+    stack.reserve(numRegions);
     RegionID entry = P.entry();
     G.Regions[entry].reachable = true;
     stack.push_back({entry, 0});
     std::vector<RegionID> postorder;
+    postorder.reserve(numRegions);
     while (!stack.empty()) {
       auto &frame = stack.back();
       Region &r = G.Regions[frame.first];
@@ -257,10 +298,10 @@ private:
         throw std::invalid_argument("UseTraceSSA: entry has a reachable predecessor; "
                                     "add a pre-entry block");
     RPO.assign(postorder.rbegin(), postorder.rend());
-    RPOIndex.assign(G.Regions.size(), InvalidID);
+    RPOIndex.assign(numRegions, InvalidID);
     for (ID i = 0; i < RPO.size(); ++i)
       RPOIndex[RPO[i]] = i;
-    G.IDom.assign(G.Regions.size(), InvalidID);
+    G.IDom.assign(numRegions, InvalidID);
     G.IDom[entry] = entry;
     auto intersect = [&](RegionID a, RegionID b) {
       while (a != b) {
@@ -269,30 +310,38 @@ private:
       }
       return a;
     };
-    // Cooper-style immediate dominators. No claim of linear worst-case time.
+    // Cooper-style immediate dominators. Single-predecessor regions (including
+    // every virtual edge region) bypass intersect().
     bool changed = true;
     while (changed) {
       changed = false;
       for (std::size_t i = 1; i < RPO.size(); ++i) {
         RegionID r = RPO[i], newIDom = InvalidID;
-        for (RegionID pred : G.Regions[r].predecessors)
+        const auto &preds = G.Regions[r].predecessors;
+        if (preds.size() == 1) {
+          RegionID pred = preds[0];
           if (G.IDom[pred] != InvalidID)
-            newIDom = newIDom == InvalidID ? pred : intersect(pred, newIDom);
+            newIDom = pred;
+        } else {
+          for (RegionID pred : preds)
+            if (G.IDom[pred] != InvalidID)
+              newIDom = newIDom == InvalidID ? pred : intersect(pred, newIDom);
+        }
         if (G.IDom[r] != newIDom) {
           G.IDom[r] = newIDom;
           changed = true;
         }
       }
     }
-    DomChildren.resize(G.Regions.size());
-    DomDepth.resize(G.Regions.size());
+    DomChildren.resize(numRegions);
+    DomDepth.resize(numRegions);
     for (RegionID r : RPO)
       if (r != entry) {
         DomChildren[G.IDom[r]].push_back(r);
         DomDepth[r] = DomDepth[G.IDom[r]] + 1;
       }
-    G.DomIn.assign(G.Regions.size(), InvalidID);
-    G.DomOut.assign(G.Regions.size(), InvalidID);
+    G.DomIn.assign(numRegions, InvalidID);
+    G.DomOut.assign(numRegions, InvalidID);
     ID clock = 0;
     stack.push_back({entry, 0});
     G.DomIn[entry] = clock++;
@@ -317,29 +366,37 @@ private:
     Psis.resize(P.operations().size());
     Phis.resize(G.Regions.size());
     // Region order, not hash iteration order, controls all generated IDs.
-    std::vector<bool> defined(P.values().size(), false);
+    std::vector<std::uint8_t> defined(P.values().size(), 0);
     std::vector<ValueID> reset_defined;
     for (RegionID r = 0; r < G.Regions.size(); ++r) {
       if (!G.Regions[r].reachable) continue;
       for (SiteID s : G.Regions[r].operations) {
         const Operation &op = P.operations()[s];
+        ReachableUseCount += op.uses.size();
         for (ValueID v : op.uses) {
           if (!defined[v]) {
-            if (LiveSeeds[v].empty() || LiveSeeds[v].back() != r) LiveSeeds[v].push_back(r);
+            if (LiveSeeds[v].empty() || LiveSeeds[v].back() != r)
+              LiveSeeds[v].push_back(r);
+            defined[v] = 1;
+            reset_defined.push_back(v);
           }
-          if (DefBlocks[v].empty() || DefBlocks[v].back() != r) DefBlocks[v].push_back(r);
-          if (!defined[v]) { defined[v] = true; reset_defined.push_back(v); }
+          if (DefBlocks[v].empty() || DefBlocks[v].back() != r)
+            DefBlocks[v].push_back(r);
         }
         for (ValueID v : op.definitions) {
           if (OriginalDefs[v] != InvalidID)
             throw std::invalid_argument("UseTraceSSA: multiple SSA definitions of " +
                                         P.values()[v]);
           OriginalDefs[v] = s;
-          if (DefBlocks[v].empty() || DefBlocks[v].back() != r) DefBlocks[v].push_back(r);
-          if (!defined[v]) { defined[v] = true; reset_defined.push_back(v); }
+          if (DefBlocks[v].empty() || DefBlocks[v].back() != r)
+            DefBlocks[v].push_back(r);
+          if (!defined[v]) {
+            defined[v] = 1;
+            reset_defined.push_back(v);
+          }
         }
       }
-      for (ValueID v : reset_defined) defined[v] = false;
+      for (ValueID v : reset_defined) defined[v] = 0;
       reset_defined.clear();
     }
   }
@@ -356,6 +413,7 @@ private:
                                         "of " + P.values()[v] + " at " +
                                         P.operations()[s].label);
         }
+    G.Nodes.reserve(P.values().size() + ReachableUseCount);
     for (ValueID v = 0; v < P.values().size(); ++v) {
       SiteID s = OriginalDefs[v];
       if (s != InvalidID)
@@ -365,111 +423,143 @@ private:
   }
 
   void placePhis() {
-    std::vector<bool> isDef(G.Regions.size(), false);
-    std::vector<bool> isLive(G.Regions.size(), false);
-    std::vector<bool> visitedTree(G.Regions.size(), false);
-    std::vector<bool> hasPhi(G.Regions.size(), false);
+    const std::size_t numRegions = G.Regions.size();
+    // Generation stamps avoid per-value reset loops and bool-vector bit-packing.
+    std::vector<std::uint32_t> defStamp(numRegions, 0);
+    std::vector<std::uint32_t> liveStamp(numRegions, 0);
+    std::vector<std::uint32_t> treeStamp(numRegions, 0);
+    std::vector<std::uint32_t> phiStamp(numRegions, 0);
+    std::uint32_t gen = 0;
+
+    using Priority = std::pair<ID, RegionID>;
+    std::vector<Priority> pending;
+    std::vector<RegionID> liveWork;
+    std::vector<RegionID> work;
 
     for (ValueID v = 0; v < P.values().size(); ++v) {
-      // Sparse backward liveness, killed by original definitions and psis.
-      for (RegionID r : DefBlocks[v]) isDef[r] = true;
-      for (RegionID r : LiveSeeds[v]) isLive[r] = true;
+      // If a value is never live across a region entry, no history phi can be
+      // live for it.
+      if (LiveSeeds[v].empty())
+        continue;
 
-      std::vector<RegionID> liveWork = LiveSeeds[v];
+      ++gen;
+      if (gen == 0) {
+        std::fill(defStamp.begin(), defStamp.end(), 0);
+        std::fill(liveStamp.begin(), liveStamp.end(), 0);
+        std::fill(treeStamp.begin(), treeStamp.end(), 0);
+        std::fill(phiStamp.begin(), phiStamp.end(), 0);
+        gen = 1;
+      }
+
+      // Sparse backward liveness, killed by original definitions and psis.
+      for (RegionID r : DefBlocks[v]) defStamp[r] = gen;
+      liveWork.clear();
+      for (RegionID r : LiveSeeds[v]) {
+        liveStamp[r] = gen;
+        liveWork.push_back(r);
+      }
+
       for (std::size_t i = 0; i < liveWork.size(); ++i) {
         for (RegionID pred : G.Regions[liveWork[i]].predecessors)
-          if (G.Regions[pred].reachable && !isDef[pred] && !isLive[pred]) {
-            isLive[pred] = true;
+          if (G.Regions[pred].reachable && defStamp[pred] != gen &&
+              liveStamp[pred] != gen) {
+            liveStamp[pred] = gen;
             liveWork.push_back(pred);
           }
       }
 
       // Compute the live iterated frontier directly, bottom-up on the
-      // dominator tree. Materializing every block's full frontier is costly
-      // for large CFGs even when there is only one execution-token variable.
-      using Priority = std::pair<ID, RegionID>;
-      std::priority_queue<Priority> pending;
-      std::vector<RegionID> touchedTree, touchedPhi, work;
+      // dominator tree.
+      pending.clear();
       for (auto r : DefBlocks[v]) {
-        pending.push({DomDepth[r], r});
-        visitedTree[r] = true;
-        touchedTree.push_back(r);
+        pending.push_back({DomDepth[r], r});
+        treeStamp[r] = gen;
       }
+      std::make_heap(pending.begin(), pending.end());
+
       while (!pending.empty()) {
-        auto root = pending.top();
-        pending.pop();
+        std::pop_heap(pending.begin(), pending.end());
+        auto root = pending.back();
+        pending.pop_back();
+        work.clear();
         work.push_back(root.second);
         while (!work.empty()) {
           auto current = work.back();
           work.pop_back();
           for (auto join : G.Regions[current].successors) {
             if (!G.Regions[join].reachable || DomDepth[join] > root.first ||
-                hasPhi[join])
+                phiStamp[join] == gen)
               continue;
-            hasPhi[join] = true;
-            touchedPhi.push_back(join);
-            if (!isLive[join])
+            phiStamp[join] = gen;
+            if (liveStamp[join] != gen)
               continue;
             VersionID phi = G.addNode(NodeKind::Phi, v, join, InvalidID);
             Phis[join].push_back({v, phi});
-            if (!isDef[join])
-              pending.push({DomDepth[join], join});
+            if (defStamp[join] != gen) {
+              pending.push_back({DomDepth[join], join});
+              std::push_heap(pending.begin(), pending.end());
+            }
           }
           for (auto child : DomChildren[current])
-            if (!visitedTree[child]) {
-              visitedTree[child] = true;
-              touchedTree.push_back(child);
+            if (treeStamp[child] != gen) {
+              treeStamp[child] = gen;
               work.push_back(child);
             }
         }
       }
-
-      for (RegionID r : DefBlocks[v]) isDef[r] = false;
-      for (RegionID r : liveWork) isLive[r] = false;
-      for (auto r : touchedTree)
-        visitedTree[r] = false;
-      for (auto r : touchedPhi)
-        hasPhi[r] = false;
     }
     // Preallocate psis; renaming fills operands, including backedge operands.
-    for (RegionID r = 0; r < G.Regions.size(); ++r)
+    for (RegionID r = 0; r < numRegions; ++r)
       if (G.Regions[r].reachable)
-        for (SiteID s : G.Regions[r].operations)
-          for (ValueID v : P.operations()[s].uses)
+        for (SiteID s : G.Regions[r].operations) {
+          const auto &uses = P.operations()[s].uses;
+          if (uses.empty()) continue;
+          Psis[s].reserve(uses.size());
+          for (ValueID v : uses)
             Psis[s].push_back({v, G.addNode(NodeKind::Psi, v, r, s)});
+        }
   }
 
   void rename() {
     std::vector<std::vector<VersionID>> versions(P.values().size());
+    std::vector<ValueID> pushedStack;
+    pushedStack.reserve(G.Nodes.size());
     struct Frame {
       RegionID region;
       std::size_t child = 0;
+      std::size_t pushedMark = 0;
       bool entered = false;
-      std::vector<ValueID> pushed;
     };
     std::vector<Frame> stack;
-    stack.push_back({P.entry(), 0, false, {}});
+    stack.reserve(RPO.size());
+    stack.push_back({P.entry(), 0, 0, false});
     while (!stack.empty()) {
       Frame &frame = stack.back();
       RegionID r = frame.region;
       if (!frame.entered) {
         frame.entered = true;
+        frame.pushedMark = pushedStack.size();
         auto push = [&](ValueID v, VersionID n) {
           versions[v].push_back(n);
-          frame.pushed.push_back(v);
+          pushedStack.push_back(v);
         };
         for (const auto &phi : Phis[r]) push(phi.first, phi.second);
         for (SiteID s : G.Regions[r].operations) {
           const Operation &op = P.operations()[s];
-          for (std::size_t index = 0; index < op.uses.size(); ++index) {
-            ValueID v = op.uses[index];
-            if (versions[v].empty())
-              throw std::logic_error("UseTraceSSA: missing history during renaming");
-            VersionID before = versions[v].back(),
-                      after = Psis[s][index].second;
-            G.Nodes[after].incoming.push_back({before, InvalidID});
-            G.Uses[s].push_back({s, v, before, after});
-            push(v, after);
+          if (!op.uses.empty()) {
+            auto &siteUses = G.Uses[s];
+            siteUses.reserve(op.uses.size());
+            const auto &sitePsis = Psis[s];
+            for (std::size_t index = 0; index < op.uses.size(); ++index) {
+              ValueID v = op.uses[index];
+              if (versions[v].empty())
+                throw std::logic_error("UseTraceSSA: missing history during renaming");
+              VersionID before = versions[v].back(),
+                        after = sitePsis[index].second;
+              G.Nodes[after].incoming.push_back({before, InvalidID});
+              siteUses.push_back({s, v, before, after});
+              push(v, after);
+            }
           }
           for (ValueID v : op.definitions) push(v, G.Definitions[v]);
         }
@@ -483,19 +573,23 @@ private:
       }
       if (frame.child < DomChildren[r].size()) {
         RegionID child = DomChildren[r][frame.child++];
-        stack.push_back({child, 0, false, {}});
+        stack.push_back({child, 0, 0, false});
       } else {
-        for (auto it = frame.pushed.rbegin(); it != frame.pushed.rend(); ++it)
-          versions[*it].pop_back();
+        while (pushedStack.size() > frame.pushedMark) {
+          versions[pushedStack.back()].pop_back();
+          pushedStack.pop_back();
+        }
         stack.pop_back();
       }
     }
-    for (Node &node : G.Nodes)
-      if (node.kind == NodeKind::Phi)
+    for (Node &node : G.Nodes) {
+      if (node.kind == NodeKind::Phi && node.incoming.size() > 1) {
         std::sort(node.incoming.begin(), node.incoming.end(),
                   [](const Incoming &a, const Incoming &b) {
                     return a.predecessor < b.predecessor;
                   });
+      }
+    }
   }
 };
 
@@ -503,23 +597,26 @@ Graph Graph::build(Program program) {
   Graph graph;
   graph.Input = std::move(program);
   Constructor(graph).run();
+#ifndef NDEBUG
   std::string error;
   if (!graph.verify(&error))
     throw std::logic_error("UseTraceSSA construction invariant: " + error);
+#endif
   return graph;
 }
 
 const UseVersion *Graph::use(SiteID site, ValueID value) const {
   if (site >= Uses.size()) return nullptr;
-  if (Uses[site].size() > 8) {
+  const auto &siteUses = Uses[site];
+  if (siteUses.size() > 8) {
     const auto &index = WideUses.at(site);
     auto found = std::lower_bound(index.begin(), index.end(),
                                   std::make_pair(value, ID(0)));
     return found != index.end() && found->first == value
-               ? &Uses[site][found->second]
+               ? &siteUses[found->second]
                : nullptr;
   }
-  for (const UseVersion &u : Uses[site])
+  for (const UseVersion &u : siteUses)
     if (u.value == value) return &u;
   return nullptr;
 }
@@ -541,27 +638,34 @@ Graph::findPath(VersionID source, VersionID sink,
                 const std::vector<VersionID> &traps) const {
   if (source >= Nodes.size() || sink >= Nodes.size())
     throw std::out_of_range("UseTraceSSA: invalid reachability endpoint");
-  std::vector<bool> blocked(Nodes.size(), false);
-  for (VersionID t : traps) {
-    if (t >= Nodes.size()) throw std::out_of_range("UseTraceSSA: invalid trap");
-    blocked[t] = true;
+  std::vector<std::uint8_t> blocked;
+  if (!traps.empty()) {
+    blocked.assign(Nodes.size(), 0);
+    for (VersionID t : traps) {
+      if (t >= Nodes.size()) throw std::out_of_range("UseTraceSSA: invalid trap");
+      blocked[t] = 1;
+    }
+    if (blocked[source] || blocked[sink]) return {};
   }
-  if (blocked[source] || blocked[sink]) return {};
-  std::vector<VersionID> parent(Nodes.size(), InvalidID), queue{source};
+  if (source == sink) return {source};
+  std::vector<VersionID> parent(Nodes.size(), InvalidID);
+  std::vector<VersionID> queue;
+  queue.push_back(source);
   parent[source] = source;
   for (std::size_t i = 0; i < queue.size(); ++i) {
     VersionID current = queue[i];
-    if (current == sink) {
-      std::vector<VersionID> path{sink};
-      while (path.back() != source) path.push_back(parent[path.back()]);
-      std::reverse(path.begin(), path.end());
-      return path;
-    }
-    for (VersionID next : Users[current])
-      if (!blocked[next] && parent[next] == InvalidID) {
-        parent[next] = current;
-        queue.push_back(next);
+    for (VersionID next : Users[current]) {
+      if ((!blocked.empty() && blocked[next]) || parent[next] != InvalidID)
+        continue;
+      parent[next] = current;
+      if (next == sink) {
+        std::vector<VersionID> path{sink};
+        while (path.back() != source) path.push_back(parent[path.back()]);
+        std::reverse(path.begin(), path.end());
+        return path;
       }
+      queue.push_back(next);
+    }
   }
   return {};
 }
@@ -576,7 +680,11 @@ bool Graph::verify(std::string *error) const {
       Definitions.size() != Input.values().size())
     return fail("inconsistent graph tables");
   std::vector<unsigned> psiBindings(Nodes.size(), 0);
-  std::vector<std::vector<VersionID>> expectedUsers(Nodes.size());
+  // Check reverse adjacency in-place by tracking the next expected cursor in
+  // each Users[v] vector (Nodes are visited in ascending ID order).
+  std::vector<std::size_t> userCursor(Nodes.size(), 0);
+  llvm::SmallVector<RegionID, 8> expectedPreds;
+  llvm::SmallVector<RegionID, 8> actualPreds;
   for (VersionID id = 0; id < Nodes.size(); ++id) {
     const Node &n = Nodes[id];
     if (n.id != id || n.value >= Input.values().size() ||
@@ -592,13 +700,14 @@ bool Graph::verify(std::string *error) const {
       return fail("psi must have one input");
     if (n.kind == NodeKind::Phi) {
       if (n.site != InvalidID) return fail("history phi has an original site");
-      std::vector<RegionID> expected, actual;
+      expectedPreds.clear();
+      actualPreds.clear();
       for (RegionID p : Regions[n.region].predecessors)
-        if (Regions[p].reachable) expected.push_back(p);
-      for (const Incoming &in : n.incoming) actual.push_back(in.predecessor);
-      std::sort(expected.begin(), expected.end());
-      std::sort(actual.begin(), actual.end());
-      if (expected != actual || expected.size() < 2)
+        if (Regions[p].reachable) expectedPreds.push_back(p);
+      for (const Incoming &in : n.incoming) actualPreds.push_back(in.predecessor);
+      std::sort(expectedPreds.begin(), expectedPreds.end());
+      std::sort(actualPreds.begin(), actualPreds.end());
+      if (expectedPreds != actualPreds || expectedPreds.size() < 2)
         return fail("phi does not cover the reachable predecessor edges");
     }
     for (const Incoming &in : n.incoming) {
@@ -615,13 +724,18 @@ bool Graph::verify(std::string *error) const {
             SitePosition[src.site] >= SitePosition[n.site])
           return fail("psi reads a future version");
       }
-      auto &users = expectedUsers[in.version];
-      if (users.empty() || users.back() != id)
-        users.push_back(id);
+      const auto &users = Users[in.version];
+      std::size_t &cursor = userCursor[in.version];
+      if (cursor > 0 && users[cursor - 1] == id)
+        continue;
+      if (cursor >= users.size() || users[cursor] != id)
+        return fail("reverse adjacency mismatch");
+      ++cursor;
     }
   }
-  if (expectedUsers != Users)
-    return fail("reverse adjacency mismatch");
+  for (VersionID id = 0; id < Nodes.size(); ++id)
+    if (userCursor[id] != Users[id].size())
+      return fail("reverse adjacency mismatch");
   for (SiteID s = 0; s < Uses.size(); ++s) {
     if (!Regions[SiteRegion[s]].reachable) {
       if (!Uses[s].empty()) return fail("analyzed an unreachable use");

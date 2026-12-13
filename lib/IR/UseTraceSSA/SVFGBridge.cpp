@@ -5,14 +5,16 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <iterator>
 #include <map>
-#include <set>
 #include <stdexcept>
 #include <tuple>
-#include <unordered_map>
+#include <utility>
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Dominators.h>
@@ -53,13 +55,22 @@ struct Placement {
 
 struct Layout {
   FunctionLayout function;
-  std::map<const llvm::BasicBlock *, BlockID> blocks;
+  llvm::DenseMap<const llvm::BasicBlock *, BlockID> blocks;
   std::vector<const llvm::BasicBlock *> nativeBlocks;
-  std::map<const llvm::Instruction *, SiteID> before, returned, after;
-  std::map<const llvm::BasicBlock *, SiteID> phi;
-  std::map<std::pair<const llvm::BasicBlock *, unsigned>, EdgeID> edges;
-  std::map<SiteID, Placement> placements;
+  llvm::DenseMap<const llvm::Instruction *, SiteID> before, returned, after;
+  llvm::DenseMap<const llvm::BasicBlock *, SiteID> phi;
+  llvm::DenseMap<std::pair<const llvm::BasicBlock *, unsigned>, EdgeID> edges;
+  std::vector<Placement> placements;
+  llvm::DenseMap<const llvm::BasicBlock *,
+                 llvm::SmallVector<std::pair<const llvm::BasicBlock *, unsigned>, 4>>
+      incomingEdges;
   SiteID exit = InvalidID;
+
+  void recordPlacement(SiteID site, Placement placement) {
+    if (placements.size() <= site)
+      placements.resize(site + 1);
+    placements[site] = placement;
+  }
 };
 
 const llvm::Function *owner(const NativeNode &node) {
@@ -103,41 +114,45 @@ Layout makeLayout(const llvm::Function &function, FunctionID id,
   Program &program = layout.function.control;
   auto addBlockSite = [&](BlockID block, std::string label) {
     SiteID site = program.addOperation(block, std::move(label));
-    layout.placements.emplace(site, Placement{block, InvalidID,
-                                      program.blocks()[block].operations.size() - 1});
+    layout.recordPlacement(
+        site, Placement{block, InvalidID,
+                        program.blocks()[block].operations.size() - 1});
     return site;
   };
+  layout.blocks.reserve(function.size());
+  layout.nativeBlocks.reserve(function.size());
+  layout.phi.reserve(function.size());
   for (const auto &block : function) {
-    layout.blocks.emplace(&block, program.addBlock(block.getName().str()));
+    layout.blocks.try_emplace(&block, program.addBlock(block.getName().str()));
     layout.nativeBlocks.push_back(&block);
   }
   for (const auto &block : function) {
     const auto *terminator = block.getTerminator();
+    const BlockID fromID = layout.blocks.lookup(&block);
     for (unsigned index = 0; index < terminator->getNumSuccessors(); ++index) {
       const auto *successor = terminator->getSuccessor(index);
-      EdgeID edge = program.addEdge(layout.blocks.at(&block),
-                                    layout.blocks.at(successor),
+      EdgeID edge = program.addEdge(fromID, layout.blocks.lookup(successor),
                                     "successor " + std::to_string(index));
-      layout.edges.emplace(std::make_pair(&block, index), edge);
+      layout.edges.try_emplace(std::make_pair(&block, index), edge);
     }
   }
   BlockID exit = program.addBlock("usetracessa.exit");
   for (const auto &block : function)
     if (llvm::isa<llvm::ReturnInst>(block.getTerminator()))
-      program.addEdge(layout.blocks.at(&block), exit, "return");
+      program.addEdge(layout.blocks.lookup(&block), exit, "return");
   for (const auto &block : function) {
-    BlockID current = layout.blocks.at(&block);
-    layout.phi.emplace(&block, addBlockSite(current, "phi definitions"));
+    BlockID current = layout.blocks.lookup(&block);
+    layout.phi.try_emplace(&block, addBlockSite(current, "phi definitions"));
     for (const auto &instruction : block) {
       if (llvm::isa<llvm::PHINode>(instruction)) continue;
       const std::string &description = labels.get(instruction);
-      layout.before.emplace(&instruction,
-                            addBlockSite(current, "before " + description));
+      layout.before.try_emplace(&instruction,
+                                addBlockSite(current, "before " + description));
       if (llvm::isa<llvm::CallBase>(instruction))
-        layout.returned.emplace(&instruction,
-                                addBlockSite(current, "returned " + description));
-      layout.after.emplace(&instruction,
-                           addBlockSite(current, "after " + description));
+        layout.returned.try_emplace(
+            &instruction, addBlockSite(current, "returned " + description));
+      layout.after.try_emplace(&instruction,
+                               addBlockSite(current, "after " + description));
     }
   }
   layout.exit = addBlockSite(exit, "function exit");
@@ -183,10 +198,10 @@ Event resourceEvent(const llvm::Instruction &instruction, const ResourceProperty
   auto name = callee->getName();
   Event event = Event::None;
   if (name == "free" && call->arg_size()) event = Event::Release;
-  if ((name == "malloc" || name == "calloc") && call->getType()->isPointerTy())
+  else if ((name == "malloc" || name == "calloc") && call->getType()->isPointerTy())
     event = Event::Allocate;
-  if (name == "fopen" && call->getType()->isPointerTy()) event = Event::Open;
-  if (name == "fclose" && call->arg_size()) event = Event::Close;
+  else if (name == "fopen" && call->getType()->isPointerTy()) event = Event::Open;
+  else if (name == "fclose" && call->arg_size()) event = Event::Close;
   return hasEvent(property.events, event) ? event : Event::None;
 }
 
@@ -204,14 +219,23 @@ bool structuralCall(const llvm::Instruction &instruction) {
 }
 
 struct ResourcePlan {
+  explicit ResourcePlan(ResourceProperty prop) : property(prop) {}
   ResourceProperty property;
   bool hasRequired = false;
   ObjectSet universe = ObjectSet::unknown();
-  std::map<const llvm::Instruction *, GuardedEventEffect> effects = {};
+  std::vector<std::pair<const llvm::Instruction *, GuardedEventEffect>> effectList = {};
+  llvm::DenseMap<const llvm::Instruction *, std::size_t> effectIndex;
   std::vector<const llvm::CallBase *> calls = {};
   std::vector<std::string> issues = {};
+  void addEffect(const llvm::Instruction *inst, GuardedEventEffect effect) {
+    if (effectIndex.try_emplace(inst, effectList.size()).second)
+      effectList.emplace_back(inst, std::move(effect));
+  }
+  bool hasEffect(const llvm::Instruction *inst) const {
+    return effectIndex.count(inst) != 0;
+  }
   bool keeps(const llvm::Instruction &instruction) const {
-    return effects.count(&instruction) || structuralCall(instruction);
+    return hasEffect(&instruction) || structuralCall(instruction);
   }
 };
 
@@ -226,72 +250,80 @@ Layout makeResourceLayout(const llvm::Function &function, FunctionID id,
   // entry. An all-empty cycle gets a representative self-loop, never a return
   // port.
   std::vector<const llvm::BasicBlock *> blocks;
+  blocks.reserve(function.size());
   llvm::DenseMap<const llvm::BasicBlock *, ID> numbers;
+  numbers.reserve(function.size());
   for (const auto &block : function) {
-    numbers[&block] = blocks.size();
+    numbers[&block] = static_cast<ID>(blocks.size());
     blocks.push_back(&block);
   }
   std::vector<BlockID> resolved(blocks.size(), InvalidID);
-  std::vector<bool> visiting(blocks.size());
+  std::vector<std::uint8_t> visiting(blocks.size(), 0);
   auto retain = [&](ID index) {
     const auto *block = blocks[index];
-    auto id = program.addBlock(block->getName().str());
-    layout.blocks.emplace(block, id);
+    auto blockId = program.addBlock(block->getName().str());
+    layout.blocks.try_emplace(block, blockId);
     layout.nativeBlocks.push_back(block);
-    resolved[index] = id;
+    resolved[index] = blockId;
   };
   for (ID index = 0; index < blocks.size(); ++index) {
     const auto &block = *blocks[index];
     bool keep = index == 0 || block.getTerminator()->getNumSuccessors() != 1;
-    for (const auto &instruction : block)
-      keep |= plan.keeps(instruction);
+    if (!keep) {
+      for (const auto &instruction : block) {
+        if (plan.keeps(instruction)) {
+          keep = true;
+          break;
+        }
+      }
+    }
     if (keep)
       retain(index);
   }
+  llvm::SmallVector<ID, 16> path;
   for (ID index = 0; index < blocks.size(); ++index) {
     if (resolved[index] != InvalidID)
       continue;
-    std::vector<ID> path;
+    path.clear();
     ID current = index;
     while (resolved[current] == InvalidID && !visiting[current]) {
-      visiting[current] = true;
+      visiting[current] = 1;
       path.push_back(current);
       current =
           numbers.lookup(blocks[current]->getTerminator()->getSuccessor(0));
     }
     if (resolved[current] == InvalidID)
       retain(current);
+    const BlockID target = resolved[current];
     for (auto member : path) {
-      resolved[member] = resolved[current];
-      visiting[member] = false;
+      resolved[member] = target;
+      visiting[member] = 0;
     }
   }
   for (const auto *block : layout.nativeBlocks) {
     const auto *terminator = block->getTerminator();
+    const BlockID fromID = layout.blocks.lookup(block);
     for (unsigned successor = 0; successor < terminator->getNumSuccessors(); ++successor)
       program.addEdge(
-          layout.blocks.at(block),
+          fromID,
           resolved[numbers.lookup(terminator->getSuccessor(successor))]);
   }
-  for (const auto &block : function) {
-    auto retained = layout.blocks.find(&block);
-    if (retained == layout.blocks.end())
-      continue;
-    BlockID current = retained->second;
-    for (const auto &instruction : block) {
+  for (const auto *block : layout.nativeBlocks) {
+    BlockID current = layout.blocks.lookup(block);
+    for (const auto &instruction : *block) {
       if (!plan.keeps(instruction)) continue;
       bool dereference = llvm::isa<llvm::LoadInst>(instruction) ||
                          llvm::isa<llvm::StoreInst>(instruction);
       SiteID returned = InvalidID;
-      if (structuralCall(instruction) && plan.effects.count(&instruction))
+      if (structuralCall(instruction) && plan.hasEffect(&instruction))
         returned = program.addOperation(current, "returned " + labels.get(instruction));
       SiteID site = program.addOperation(current,
                            std::string(dereference ? "before " : "after ") +
                            labels.get(instruction));
-      if (dereference) layout.before.emplace(&instruction, site);
+      if (dereference) layout.before.try_emplace(&instruction, site);
       else {
-        layout.after.emplace(&instruction, site);
-        layout.returned.emplace(&instruction, returned == InvalidID ? site : returned);
+        layout.after.try_emplace(&instruction, site);
+        layout.returned.try_emplace(&instruction, returned == InvalidID ? site : returned);
       }
     }
   }
@@ -315,7 +347,7 @@ SiteID definitionSite(const NativeNode &node, const Layout &layout) {
   }
   if (const auto *instruction = anchor(node)) {
     if (llvm::isa<llvm::PHINode>(instruction))
-      return layout.phi.at(instruction->getParent());
+      return layout.phi.lookup(instruction->getParent());
     bool before = node.getNodeKind() == SVFGK::LoadMu ||
                   node.getNodeKind() == SVFGK::ActualIn ||
                   node.getNodeKind() == SVFGK::ActualParm ||
@@ -323,8 +355,9 @@ SiteID definitionSite(const NativeNode &node, const Layout &layout) {
     if (node.getNodeKind() == SVFGK::ActualRet ||
         node.getNodeKind() == SVFGK::ActualOut ||
         node.getNodeKind() == SVFGK::CallChi)
-      return layout.returned.at(instruction);
-    return before ? layout.before.at(instruction) : layout.after.at(instruction);
+      return layout.returned.lookup(instruction);
+    return before ? layout.before.lookup(instruction)
+                  : layout.after.lookup(instruction);
   }
   if (const auto *icfg = node.getICFGNode()) {
     if (const auto *block = icfg->getBasicBlock()) {
@@ -336,65 +369,71 @@ SiteID definitionSite(const NativeNode &node, const Layout &layout) {
   return InvalidID;
 }
 
-std::vector<SiteID> phiConsumers(const NativeNode &from, const NativeNode &to,
-                                  Layout &layout) {
+void phiConsumers(const NativeNode &from, const NativeNode &to, Layout &layout,
+                  llvm::SmallVectorImpl<SiteID> &result) {
   const auto *phi = llvm::dyn_cast_or_null<llvm::PHINode>(to.getInstruction());
-  if (!phi) return {};
-  std::vector<SiteID> result;
-  for (unsigned index = 0; index < phi->getNumIncomingValues(); ++index) {
-    if (phi->getIncomingValue(index) != from.getValue()) continue;
+  if (!phi) return;
+  const llvm::Value *fromVal = from.getValue();
+  const llvm::BasicBlock *phiBB = phi->getParent();
+  llvm::SmallDenseMap<const llvm::BasicBlock *, unsigned, 4> predCount;
+  for (unsigned index = 0, n = phi->getNumIncomingValues(); index < n; ++index) {
     const auto *predecessor = phi->getIncomingBlock(index);
-    unsigned occurrence = 0;
-    for (unsigned earlier = 0; earlier < index; ++earlier)
-      if (phi->getIncomingBlock(earlier) == predecessor) ++occurrence;
+    unsigned occurrence = predCount[predecessor]++;
+    if (phi->getIncomingValue(index) != fromVal) continue;
     unsigned seen = 0;
     const auto *terminator = predecessor->getTerminator();
-    for (unsigned successor = 0; successor < terminator->getNumSuccessors(); ++successor) {
-      if (terminator->getSuccessor(successor) != phi->getParent()) continue;
+    for (unsigned successor = 0, ns = terminator->getNumSuccessors();
+         successor < ns; ++successor) {
+      if (terminator->getSuccessor(successor) != phiBB) continue;
       if (seen++ != occurrence) continue;
-      EdgeID edge = layout.edges.at({predecessor, successor});
+      EdgeID edge = layout.edges.lookup({predecessor, successor});
       SiteID site = layout.function.control.addEdgeOperation(edge, "phi input");
-      layout.placements.emplace(site, Placement{InvalidID, edge,
-                             layout.function.control.edges()[edge].operations.size() - 1});
+      layout.recordPlacement(
+          site, Placement{InvalidID, edge,
+                          layout.function.control.edges()[edge].operations.size() - 1});
       result.push_back(site);
       break;
     }
   }
-  return result;
 }
 
-std::vector<SiteID> memoryPhiConsumers(const NativeNode &from,
-                                        const NativeNode &to, Layout &layout) {
+void memoryPhiConsumers(const NativeNode &from, const NativeNode &to,
+                        Layout &layout, llvm::SmallVectorImpl<SiteID> &result) {
   const auto *phi = llvm::dyn_cast<analysis::MSSAPhiSVFGNode>(&to);
   const auto *icfg = to.getICFGNode();
   const auto *block = icfg ? icfg->getBasicBlock() : nullptr;
-  if (!phi || !block) return {};
-  std::vector<SiteID> result;
-  std::vector<std::pair<const llvm::BasicBlock *, unsigned>> incoming;
-  for (const auto *predecessor : llvm::predecessors(block)) {
-    const auto *terminator = predecessor->getTerminator();
-    for (unsigned successor = 0; successor < terminator->getNumSuccessors(); ++successor)
-      if (terminator->getSuccessor(successor) == block)
-        incoming.emplace_back(predecessor, successor);
+  if (!phi || !block) return;
+  auto incIt = layout.incomingEdges.find(block);
+  if (incIt == layout.incomingEdges.end()) {
+    auto &vec = layout.incomingEdges[block];
+    for (const auto *predecessor : llvm::predecessors(block)) {
+      const auto *terminator = predecessor->getTerminator();
+      for (unsigned successor = 0, ns = terminator->getNumSuccessors();
+           successor < ns; ++successor)
+        if (terminator->getSuccessor(successor) == block)
+          vec.emplace_back(predecessor, successor);
+    }
+    incIt = layout.incomingEdges.find(block);
   }
+  const auto &incoming = incIt->second;
   for (auto it = phi->opVerBegin(); it != phi->opVerEnd(); ++it) {
     if (it->second.memReg != from.getMemReg() ||
         it->second.version != from.getSSAVersion() || it->first >= incoming.size())
       continue;
-    EdgeID edge = layout.edges.at(incoming[it->first]);
+    EdgeID edge = layout.edges.lookup(incoming[it->first]);
     SiteID site = layout.function.control.addEdgeOperation(edge, "memory phi input");
-    layout.placements.emplace(site, Placement{InvalidID, edge,
-                           layout.function.control.edges()[edge].operations.size() - 1});
+    layout.recordPlacement(
+        site, Placement{InvalidID, edge,
+                        layout.function.control.edges()[edge].operations.size() - 1});
     result.push_back(site);
   }
-  return result;
 }
 
 bool dominatesUse(const Layout &layout, const llvm::DominatorTree &dominators,
                   SiteID definition, SiteID consumer) {
   if (definition == InvalidID) return true;
-  Placement from = layout.placements.at(definition);
-  Placement to = layout.placements.at(consumer);
+  Placement from = layout.placements[definition];
+  Placement to = layout.placements[consumer];
   if (from.edge != InvalidID)
     return from.edge == to.edge && from.position < to.position;
   if (to.edge != InvalidID) {
@@ -415,6 +454,7 @@ ObjectSet resourceObjects(const analysis::SVFG &svfg, const llvm::Value *pointer
   const auto &pointsTo = svfg.getObjectIds(pointer);
   if (pointsTo.empty()) return ObjectSet::unknown();
   std::vector<ObjectID> objects;
+  objects.reserve(pointsTo.size());
   for (auto object : pointsTo) {
     if (svfg.isUnknownObject(object)) return ObjectSet::unknown();
     objects.push_back(object);
@@ -426,35 +466,38 @@ ResourcePlan planResources(const analysis::SVFG &svfg, const llvm::Module &modul
                            NativeHistoryMode mode) {
   ResourcePlan plan{resourceProperty(mode)};
   plan.hasRequired = mode == NativeHistoryMode::Full;
-  std::set<const llvm::Function *> called;
-  std::map<const llvm::Instruction *, ObjectID> synthetic;
+  llvm::DenseSet<const llvm::Function *> called;
+  llvm::DenseMap<const llvm::Instruction *, ObjectID> synthetic;
   ObjectID nextSynthetic = ObjectID(1) << 63;
   std::vector<std::pair<const llvm::Instruction *, Event>> eventSites;
-  for (const auto &function : module) for (const auto &block : function)
-    for (const auto &instruction : block) {
-      const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
-      const auto *callee = call ? call->getCalledFunction() : nullptr;
-      if (call) {
-        plan.calls.push_back(call);
-        if (!callee || (callee->isDeclaration() && !callee->isIntrinsic()))
-          plan.issues.push_back("call in " + function.getName().str() +
-                                " has no complete native effect model");
+  for (const auto &function : module) {
+    for (const auto &block : function) {
+      for (const auto &instruction : block) {
+        const auto *call = llvm::dyn_cast<llvm::CallBase>(&instruction);
+        const auto *callee = call ? call->getCalledFunction() : nullptr;
+        if (call) {
+          plan.calls.push_back(call);
+          if (!callee || (callee->isDeclaration() && !callee->isIntrinsic()))
+            plan.issues.push_back("call in " + function.getName().str() +
+                                  " has no complete native effect model");
+        }
+        if (callee && !callee->isDeclaration()) called.insert(callee);
+        auto event = resourceEvent(instruction, plan.property);
+        if (event != Event::None)
+          eventSites.emplace_back(&instruction, event);
+        if (mode != NativeHistoryMode::Full && plan.property.exits &&
+            hasEvent(event, plan.property.sources))
+          synthetic.try_emplace(&instruction, nextSynthetic++);
       }
-      if (callee && !callee->isDeclaration()) called.insert(callee);
-      auto event = resourceEvent(instruction, plan.property);
-      if (event != Event::None)
-        eventSites.emplace_back(&instruction, event);
-      if (mode != NativeHistoryMode::Full && plan.property.exits &&
-          hasEvent(event, plan.property.sources))
-        synthetic.emplace(&instruction, nextSynthetic++);
     }
+  }
   auto directAcquisition = [](const llvm::Value *pointer, llvm::StringRef name) {
     const auto *call = llvm::dyn_cast<llvm::CallBase>(pointer->stripPointerCasts());
     const auto *callee = call ? call->getCalledFunction() : nullptr;
     return callee && callee->getName() == name;
   };
-  std::unordered_map<const llvm::Value *, ObjectSet> objectGuards;
-  std::unordered_map<const llvm::Value *, ObjectSet> projectedGuards;
+  llvm::DenseMap<const llvm::Value *, ObjectSet> objectGuards;
+  llvm::DenseMap<const llvm::Value *, ObjectSet> projectedGuards;
   auto effectFor = [&](const llvm::Instruction &instruction, Event event) {
     const llvm::Value *pointer = nullptr;
     Certainty certainty = Certainty::May;
@@ -491,13 +534,27 @@ ResourcePlan planResources(const analysis::SVFG &svfg, const llvm::Module &modul
       }
       if (project && !objects.isUnknown()) {
         std::vector<ObjectID> relevant;
+        const auto &objs = objects.objects();
         const auto &universe = plan.universe.objects();
-        std::set_intersection(objects.objects().begin(),
-                              objects.objects().end(), universe.begin(),
-                              universe.end(), std::back_inserter(relevant));
+        if (objs.size() * 8 < universe.size()) {
+          relevant.reserve(objs.size());
+          auto lo = universe.begin(), end = universe.end();
+          for (ObjectID oid : objs) {
+            lo = std::lower_bound(lo, end, oid);
+            if (lo == end) break;
+            if (*lo == oid) {
+              relevant.push_back(oid);
+              ++lo;
+            }
+          }
+        } else {
+          relevant.reserve(std::min(objs.size(), universe.size()));
+          std::set_intersection(objs.begin(), objs.end(), universe.begin(),
+                                universe.end(), std::back_inserter(relevant));
+        }
         objects = ObjectSet::known(std::move(relevant));
       }
-      cached = cache.emplace(pointer, std::move(objects)).first;
+      cached = cache.try_emplace(pointer, std::move(objects)).first;
     }
     return GuardedEventEffect{event, cached->second, certainty};
   };
@@ -513,9 +570,9 @@ ResourcePlan planResources(const analysis::SVFG &svfg, const llvm::Module &modul
     plan.hasRequired |=
         hasEvent(event, plan.property.required) && !effect.objects.empty();
     unknownSources |= effect.objects.isUnknown();
-    candidates.insert(candidates.end(), effect.objects.objects().begin(),
-                      effect.objects.objects().end());
-    plan.effects.emplace(&instruction, std::move(effect));
+    const auto &objs = effect.objects.objects();
+    candidates.insert(candidates.end(), objs.begin(), objs.end());
+    plan.addEffect(&instruction, std::move(effect));
   }
   if (!plan.hasRequired) return plan;
   if (!unknownSources) plan.universe = ObjectSet::known(std::move(candidates));
@@ -531,82 +588,90 @@ ResourcePlan planResources(const analysis::SVFG &svfg, const llvm::Module &modul
       continue;
     auto effect = effectFor(instruction, event);
     if (!effect.objects.empty())
-      plan.effects.emplace(&instruction, std::move(effect));
+      plan.addEffect(&instruction, std::move(effect));
   }
   return plan;
 }
 
 void appendTemporalFacts(
     SVFGHistoryResult &result, const analysis::SVFG &svfg,
-    const std::map<const llvm::Function *, Layout> &layouts,
+    const std::vector<std::pair<const llvm::Function *, Layout>> &layoutList,
+    const llvm::DenseMap<const llvm::Function *, std::size_t> &layoutIndex,
     FunctionID firstLayer, const ResourcePlan &plan,
     const NativeHistoryOptions &options) {
   PhaseTimer timer(options);
-  std::map<const llvm::Function *, std::vector<TemporalEffect>> effects;
+  std::vector<std::vector<TemporalEffect>> effects(layoutList.size());
   // Only event sites consume native provenance. A sparse resource check must
   // not allocate a tree entry for every instruction in a multi-million-node
   // SVFG.
-  std::unordered_map<const llvm::Instruction *, NativeID> provenance;
-  provenance.reserve(plan.effects.size());
-  for (const auto &effect : plan.effects)
-    provenance.emplace(effect.first, NoNativeID);
-  if (!provenance.empty())
-    for (const auto &item : svfg)
+  llvm::DenseMap<const llvm::Instruction *, NativeID> provenance;
+  provenance.reserve(plan.effectList.size());
+  for (const auto &effect : plan.effectList)
+    provenance.try_emplace(effect.first, NoNativeID);
+  if (!provenance.empty()) {
+    for (const auto &item : svfg) {
       if (const auto *instruction = anchor(*item.second)) {
         auto it = provenance.find(instruction);
         if (it != provenance.end())
           it->second = std::min<NativeID>(it->second, item.second->getId());
       }
-  for (const auto &entry : plan.effects) {
+    }
+  }
+  for (const auto &entry : plan.effectList) {
     const auto *instruction = entry.first;
     const auto &effect = entry.second;
-    const auto &layout = layouts.at(instruction->getFunction());
-    SiteID site = effect.events == Event::Dereference ? layout.before.at(instruction) :
-                                                       layout.after.at(instruction);
+    std::size_t lIdx = layoutIndex.lookup(instruction->getFunction());
+    const auto &layout = layoutList[lIdx].second;
+    SiteID site = effect.events == Event::Dereference
+                      ? layout.before.lookup(instruction)
+                      : layout.after.lookup(instruction);
     auto native = provenance.find(instruction);
-    effects[instruction->getFunction()].push_back({site, effect.objects, effect.events,
+    effects[lIdx].push_back({site, effect.objects, effect.events,
         effect.certainty, native == provenance.end() ? NoNativeID : native->second});
   }
-  std::map<const llvm::Function *, TemporalHistory> histories;
+  std::vector<TemporalHistory> histories;
+  histories.reserve(layoutList.size());
   timer.finish("usetracessa_provenance");
-  for (const auto &item : layouts) {
+  for (std::size_t i = 0; i < layoutList.size(); ++i) {
+    const Layout &layout = layoutList[i].second;
     auto history = TemporalHistory::append(
-        result.graph, firstLayer++, item.second.function.name + ".temporal",
-        item.second.function.control, effects[item.first], false);
+        result.graph, firstLayer++, layout.function.name + ".temporal",
+        layout.function.control, effects[i], false);
     // A CFG sink such as unreachable/resume is not a normal return port.
     // Full layouts also have one explicit synthetic join of normal returns.
+    const HistoryLayer &layer = result.graph.layer(history.id);
     for (auto exit = history.exits.begin(); exit != history.exits.end();) {
-      bool normal = item.second.function.control.blocks()[exit->first].name == "usetracessa.exit";
-      if (exit->first < item.second.nativeBlocks.size())
+      bool normal = layout.function.control.blocks()[exit->first].name == "usetracessa.exit";
+      if (exit->first < layout.nativeBlocks.size())
         normal = llvm::isa<llvm::ReturnInst>(
-            item.second.nativeBlocks[exit->first]->getTerminator());
+            layout.nativeBlocks[exit->first]->getTerminator());
       if (normal) {
-        if (plan.property.exits &&
-            result.graph.layer(history.id)
-                .history.use(exit->second, history.execution))
-          result.graph.annotate(
-              result.graph.after(history.id, exit->second, history.execution),
-              Event::Exit);
+        if (plan.property.exits) {
+          if (const UseVersion *u = layer.history.use(exit->second, history.execution))
+            result.graph.annotate(layer.versions[u->after], Event::Exit);
+        }
         ++exit;
-      } else
+      } else {
         exit = history.exits.erase(exit);
+      }
     }
-    histories.emplace(item.first, std::move(history));
+    histories.push_back(std::move(history));
   }
-  for (const auto &effect : plan.effects) {
+  for (const auto &effect : plan.effectList) {
     const auto *instruction = effect.first;
     const auto &location = instruction->getDebugLoc();
     if (!location)
       continue;
-    const auto &layout = layouts.at(instruction->getFunction());
-    const auto &history = histories.at(instruction->getFunction());
+    std::size_t lIdx = layoutIndex.lookup(instruction->getFunction());
+    const auto &layout = layoutList[lIdx].second;
+    const auto &history = histories[lIdx];
     SiteID site = effect.second.events == Event::Dereference
-                      ? layout.before.at(instruction)
-                      : layout.after.at(instruction);
-    if (!result.graph.layer(history.id)
-             .history.use(history.sites.at(site), history.execution))
-      continue;
-    result.graph.setSourceLocation(history.after(result.graph, site),
+                      ? layout.before.lookup(instruction)
+                      : layout.after.lookup(instruction);
+    const HistoryLayer &layer = result.graph.layer(history.id);
+    const UseVersion *u = layer.history.use(history.sites.at(site), history.execution);
+    if (!u) continue;
+    result.graph.setSourceLocation(layer.versions[u->after],
                                    location->getFilename().str() + ':' +
                                        std::to_string(location.getLine()) +
                                        ':' + std::to_string(location.getCol()));
@@ -614,10 +679,13 @@ void appendTemporalFacts(
   timer.finish("usetracessa_history");
   for (const auto *call : plan.calls) {
     const auto *callee = call->getCalledFunction();
-    if (!callee || !histories.count(callee))
+    if (!callee) continue;
+    auto calleeIt = layoutIndex.find(callee);
+    if (calleeIt == layoutIndex.end())
       continue;
-    const auto &caller = histories.at(call->getFunction());
-    SiteID site = layouts.at(call->getFunction()).returned.at(call);
+    std::size_t callerIdx = layoutIndex.lookup(call->getFunction());
+    const auto &caller = histories[callerIdx];
+    SiteID site = layoutList[callerIdx].second.returned.lookup(call);
     if (!result.graph.layer(caller.id).history.use(caller.sites.at(site),
                                                    caller.execution))
       continue; // Unreachable CFG site.
@@ -628,7 +696,7 @@ void appendTemporalFacts(
     }
     TemporalHistory::connectDirectCall(result.graph, caller, site,
                                        reinterpret_cast<std::uintptr_t>(call),
-                                       histories.at(callee));
+                                       histories[calleeIt->second]);
   }
   timer.finish("usetracessa_calls");
 }
@@ -640,7 +708,8 @@ SVFGHistoryResult buildUseTraceSSAFromLotusSVFG(const analysis::SVFG &svfg,
                                                 NativeHistoryMode mode,
                                                 const NativeHistoryOptions &options) {
   SVFGConstructionInput input;
-  std::map<const llvm::Function *, Layout> layouts;
+  std::vector<std::pair<const llvm::Function *, Layout>> layoutList;
+  llvm::DenseMap<const llvm::Function *, std::size_t> layoutIndex;
   PhaseTimer timer(options);
   const auto plan = planResources(svfg, module, mode);
   timer.finish("usetracessa_plan");
@@ -662,26 +731,28 @@ SVFGHistoryResult buildUseTraceSSAFromLotusSVFG(const analysis::SVFG &svfg,
     timer.finish("usetracessa_labels");
     for (const auto &function : module) {
       if (function.isDeclaration()) continue;
+      layoutIndex.try_emplace(&function, layoutList.size());
       if (mode == NativeHistoryMode::Full)
-        layouts.emplace(&function, makeLayout(function, nextFunction++, labels));
+        layoutList.emplace_back(&function, makeLayout(function, nextFunction++, labels));
       else
-        layouts.emplace(&function, makeResourceLayout(function, nextFunction++, plan, labels));
+        layoutList.emplace_back(&function, makeResourceLayout(function, nextFunction++, plan, labels));
     }
   }
   timer.finish("usetracessa_layout");
-  std::map<const llvm::Function *, llvm::DominatorTree> dominators;
-  if (mode == NativeHistoryMode::Full)
-    for (const auto &entry : layouts)
-      dominators[entry.first].recalculate(*const_cast<llvm::Function *>(entry.first));
   if (mode != NativeHistoryMode::Full) {
     SVFGHistoryResult result;
-    appendTemporalFacts(result, svfg, layouts, 1, plan, options);
+    appendTemporalFacts(result, svfg, layoutList, layoutIndex, 1, plan, options);
     for (const auto &issue : plan.issues)
       result.graph.addIssue(issue);
     if (!plan.universe.isUnknown())
       result.graph.setResourceUniverse(plan.universe.objects());
     return result;
   }
+
+  std::vector<llvm::DominatorTree> dominators(layoutList.size());
+  for (std::size_t i = 0; i < layoutList.size(); ++i)
+    dominators[i].recalculate(*const_cast<llvm::Function *>(layoutList[i].first));
+
   FunctionLayout globals;
   globals.id = 0;
   globals.name = "module constants";
@@ -691,19 +762,27 @@ SVFGHistoryResult buildUseTraceSSAFromLotusSVFG(const analysis::SVFG &svfg,
   for (const auto &item : svfg) nodes.push_back(item.second);
   std::sort(nodes.begin(), nodes.end(),
             [](const NativeNode *a, const NativeNode *b) { return a->getId() < b->getId(); });
+  input.nodes.reserve(nodes.size());
+  std::vector<const llvm::Function *> nodeOwners;
+  std::vector<SiteID> nodeDefSites;
+  nodeOwners.reserve(nodes.size());
+  nodeDefSites.reserve(nodes.size());
   for (const NativeNode *node : nodes) {
     const llvm::Function *function = owner(*node);
-    auto found = layouts.find(function);
+    auto found = layoutIndex.find(function);
     LocatedSVFGNode located;
     located.id = node->getId();
-    located.function = found == layouts.end() ? 0 : found->second.function.id;
-    located.definitionSite = found == layouts.end() ? InvalidID :
-                             definitionSite(*node, found->second);
+    located.function = found == layoutIndex.end() ? 0 : layoutList[found->second].second.function.id;
+    located.definitionSite = found == layoutIndex.end()
+                                 ? InvalidID
+                                 : definitionSite(*node, layoutList[found->second].second);
     located.label = "SVFG " + std::to_string(node->getId());
-    if (function && found == layouts.end())
+    nodeOwners.push_back(function);
+    nodeDefSites.push_back(located.definitionSite);
+    if (function && found == layoutIndex.end())
       input.issues.push_back("SVFG node " + std::to_string(node->getId()) +
                              " belongs to a function without a body");
-    if (found != layouts.end() && located.definitionSite == InvalidID &&
+    if (found != layoutIndex.end() && located.definitionSite == InvalidID &&
         !expectedEntry(*node))
       input.issues.push_back("SVFG node " + std::to_string(node->getId()) +
                              " has no precise definition site");
@@ -716,47 +795,86 @@ SVFGHistoryResult buildUseTraceSSAFromLotusSVFG(const analysis::SVFG &svfg,
   input.issues = plan.issues;
 
   NativeID nextEdge = 1;
-  for (const NativeNode *node : nodes) {
-    std::vector<const NativeEdge *> edges(node->getOutEdges().begin(),
-                                           node->getOutEdges().end());
-    std::sort(edges.begin(), edges.end(), [](const NativeEdge *a, const NativeEdge *b) {
-      return std::make_tuple(a->getDstNode()->getId(), a->getEdgeKind()) <
-             std::make_tuple(b->getDstNode()->getId(), b->getEdgeKind());
-    });
+  std::vector<const NativeEdge *> edges;
+  llvm::SmallVector<SiteID, 4> sites;
+  for (std::size_t ni = 0; ni < nodes.size(); ++ni) {
+    const NativeNode *node = nodes[ni];
+    const llvm::Function *sourceFunction = nodeOwners[ni];
+    const SiteID sourceDefSite = nodeDefSites[ni];
+    const auto &outEdges = node->getOutEdges();
+    if (outEdges.empty())
+      continue;
+    edges.assign(outEdges.begin(), outEdges.end());
+    if (edges.size() > 1) {
+      std::sort(edges.begin(), edges.end(), [](const NativeEdge *a, const NativeEdge *b) {
+        return std::make_tuple(a->getDstNode()->getId(), a->getEdgeKind()) <
+               std::make_tuple(b->getDstNode()->getId(), b->getEdgeKind());
+      });
+    }
     for (const NativeEdge *edge : edges) {
       const NativeNode &target = *edge->getDstNode();
-      const llvm::Function *sourceFunction = owner(*node);
       const llvm::Function *targetFunction = owner(target);
-      auto layout = layouts.find(targetFunction);
-      std::vector<SiteID> sites;
-      if (sourceFunction == targetFunction && layout != layouts.end()) {
-        sites = phiConsumers(*node, target, layout->second);
-        if (sites.empty()) sites = memoryPhiConsumers(*node, target, layout->second);
+      auto layoutIt = layoutIndex.find(targetFunction);
+      sites.clear();
+      if (sourceFunction == targetFunction && layoutIt != layoutIndex.end()) {
+        Layout &targetLayout = layoutList[layoutIt->second].second;
+        phiConsumers(*node, target, targetLayout, sites);
+        if (sites.empty()) memoryPhiConsumers(*node, target, targetLayout, sites);
         if (sites.empty() &&
             (llvm::isa_and_nonnull<llvm::PHINode>(target.getInstruction()) ||
              llvm::isa<analysis::MSSAPhiSVFGNode>(&target)))
           input.issues.push_back("SVFG edge into phi " +
                                  std::to_string(target.getId()) +
                                  " has no matched incoming CFG edge");
-        if (sites.empty()) sites.push_back(definitionSite(target, layout->second));
+        if (sites.empty()) sites.push_back(definitionSite(target, targetLayout));
       } else {
         sites.push_back(InvalidID);
       }
+
+      // Build the edge's ObjectSet once across all consumer sites.
+      ObjectSet edgeObjects = ObjectSet::unknown();
+      const auto &pts = edge->getPointsTo();
+      if (!pts.empty()) {
+        bool hasUnknown = false;
+        for (auto object : pts) {
+          if (svfg.isUnknownObject(object)) {
+            hasUnknown = true;
+            break;
+          }
+        }
+        if (!hasUnknown) {
+          std::vector<ObjectID> objVec(pts.begin(), pts.end());
+          edgeObjects = ObjectSet::known(std::move(objVec));
+        }
+      }
+
       for (SiteID site : sites) {
         bool boundary = sourceFunction != targetFunction || site == InvalidID;
         bool nonDominating = false;
         if (!boundary &&
-            !dominatesUse(layout->second, dominators.at(targetFunction),
-                          definitionSite(*node, layout->second), site)) {
+            !dominatesUse(layoutList[layoutIt->second].second,
+                          dominators[layoutIt->second], sourceDefSite, site)) {
           input.issues.push_back("SVFG edge " + std::to_string(nextEdge) +
                                  " has a path-specific non-dominating source");
           boundary = true;
           nonDominating = true;
           site = InvalidID;
         }
-        auto located = locateLotusSVFGEdge(*edge, nextEdge++, site, boundary);
-        for (auto object : edge->getPointsTo())
-          if (svfg.isUnknownObject(object)) located.objects = ObjectSet::unknown();
+        LocatedSVFGEdge located;
+        located.id = nextEdge++;
+        located.from = node->getId();
+        located.to = target.getId();
+        located.nativeKind = static_cast<std::uint64_t>(edge->getEdgeKind());
+        located.consumerSite = site;
+        located.boundary = boundary;
+        if (edge->isThreadMHPEdge()) located.kind = FlowKind::Thread;
+        else if (edge->isCallEdge()) located.kind = FlowKind::Call;
+        else if (edge->isRetEdge()) located.kind = FlowKind::Return;
+        else if (edge->isMemoryEdge() || edge->isIndirectEdge())
+          located.kind = FlowKind::Memory;
+        if (const auto *call = edge->getCallSite())
+          located.callSite = reinterpret_cast<std::uintptr_t>(call);
+        located.objects = edgeObjects;
         if (sourceFunction && targetFunction && sourceFunction != targetFunction &&
             located.kind != FlowKind::Call && located.kind != FlowKind::Return)
           input.issues.push_back("cross-function SVFG edge " +
@@ -779,12 +897,13 @@ SVFGHistoryResult buildUseTraceSSAFromLotusSVFG(const analysis::SVFG &svfg,
       }
     }
   }
+  input.functions.reserve(1 + layoutList.size());
   input.functions.push_back(std::move(globals));
-  for (const auto &item : layouts) input.functions.push_back(item.second.function);
+  for (const auto &item : layoutList) input.functions.push_back(item.second.function);
   timer.finish("usetracessa_native");
   auto result = SVFGImporter::build(input);
   timer.finish("usetracessa_import");
-  appendTemporalFacts(result, svfg, layouts, nextFunction, plan, options);
+  appendTemporalFacts(result, svfg, layoutList, layoutIndex, nextFunction, plan, options);
   return result;
 }
 

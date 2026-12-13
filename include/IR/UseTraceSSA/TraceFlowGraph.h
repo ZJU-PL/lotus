@@ -3,11 +3,14 @@
 
 #include "IR/UseTraceSSA/UseTraceSSA.h"
 
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
 #include <optional>
 #include <utility>
+
+#include <llvm/ADT/DenseMap.h>
 
 namespace lotus {
 namespace usetracessa {
@@ -117,6 +120,12 @@ struct FlowStatistics {
 /// closure of may-alias, nor a new pointer analysis.
 class TraceFlowGraph {
 public:
+  TraceFlowGraph() = default;
+  TraceFlowGraph(const TraceFlowGraph &other);
+  TraceFlowGraph &operator=(const TraceFlowGraph &other);
+  TraceFlowGraph(TraceFlowGraph &&other) noexcept = default;
+  TraceFlowGraph &operator=(TraceFlowGraph &&other) noexcept = default;
+
   FlowNodeID addNode(FlowNode node);
   FlowEdgeID addEdge(FlowEdge edge);
   /// One layer per channel family; no layer or value encodes object identity.
@@ -151,15 +160,22 @@ public:
   const std::vector<FlowEdgeID> &outgoing(FlowNodeID id) const { return Out.at(id); }
   const std::vector<FlowEdgeID> &incoming(FlowNodeID id) const { return In.at(id); }
   std::vector<FlowNodeID> select(Event events) const;
+  bool hasAnyEvent(Event events) const;
   std::uint64_t revision() const { return Revision; }
   bool verify(std::string *error = nullptr) const;
   void printDOT(std::ostream &out) const;
   void printJSON(std::ostream &out) const;
 private:
+  static constexpr FunctionID DenseLayerLimit = 65536;
+  const HistoryLayer *findLayer(FunctionID function) const;
+  void rebuildLayerIndices();
+
   std::vector<FlowNode> Nodes;
   std::vector<FlowEdge> Edges;
   std::vector<std::vector<FlowEdgeID>> Out, In;
-  std::map<FunctionID, HistoryLayer> Layers;
+  std::deque<HistoryLayer> LayerStorage;
+  std::vector<HistoryLayer *> DenseLayers;
+  llvm::DenseMap<FunctionID, HistoryLayer *> SparseLayers;
   std::vector<std::string> Issues;
   std::optional<std::vector<ObjectID>> ResourceUniverse;
   std::uint64_t Revision = 0;

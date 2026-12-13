@@ -1,6 +1,9 @@
 #include "IR/UseTraceSSA/Models.h"
-#include <set>
+
 #include <stdexcept>
+
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/StringRef.h>
 
 namespace lotus {
 namespace usetracessa {
@@ -13,7 +16,7 @@ void connect(TraceFlowGraph &g, const std::vector<FlowNodeID> &from,
              const std::vector<FlowNodeID> &to, FlowKind kind, CallSiteID site) {
   for (auto a : from) for (auto b : to) {
     FlowEdge e; e.from = a; e.to = b; e.kind = kind; e.callSite = site;
-    g.addEdge(e);
+    g.addEdge(std::move(e));
   }
 }
 bool need(TraceFlowGraph &g, const CallPorts &c, std::size_t args) {
@@ -89,13 +92,17 @@ void LibraryModels::apply(TraceFlowGraph &g, const CallPorts &call) const {
     for (const auto &port : a.resourceEffects) g.node(port.node);
   }
   auto found = Models.find(call.callee);
-  // LLVM intrinsic suffixes carry overload types. Only recognized memcpy /
-  // memmove / memset families are canonicalized, not arbitrary name prefixes.
-  std::string canonical;
-  for (const char *name : {"memcpy", "memmove", "memset"})
-    if (call.callee.compare(0, std::string("llvm.").size() + std::string(name).size() + 1,
-                            std::string("llvm.") + name + ".") == 0) canonical = name;
-  if (found == Models.end() && !canonical.empty()) found = Models.find(canonical);
+  if (found == Models.end()) {
+    // LLVM intrinsic suffixes carry overload types. Only recognized memcpy /
+    // memmove / memset families are canonicalized, not arbitrary name prefixes.
+    llvm::StringRef callee(call.callee);
+    if (callee.startswith("llvm.memcpy."))
+      found = Models.find("memcpy");
+    else if (callee.startswith("llvm.memmove."))
+      found = Models.find("memmove");
+    else if (callee.startswith("llvm.memset."))
+      found = Models.find("memset");
+  }
   if (found != Models.end()) { found->second(g, call); return; }
   std::vector<FlowNodeID> inputs, outputs = call.returnValue;
   for (const auto &a : call.arguments) {
@@ -128,13 +135,14 @@ Query useAfterFree(const TraceFlowGraph &g) {
 }
 namespace {
 std::vector<FlowNodeID> rootExits(const TraceFlowGraph &g) {
-  std::set<FunctionID> called;
+  llvm::DenseSet<FunctionID> called;
+  const auto &nodes = g.nodes();
   for (const auto &edge : g.edges())
     if (edge.enabled && edge.kind == FlowKind::Call)
-      called.insert(g.node(edge.to).function);
+      called.insert(nodes[edge.to].function);
   std::vector<FlowNodeID> exits;
   for (auto id : g.select(Event::Exit))
-    if (!called.count(g.node(id).function)) exits.push_back(id);
+    if (!called.count(nodes[id].function)) exits.push_back(id);
   return exits;
 }
 } // namespace

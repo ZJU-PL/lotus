@@ -1,12 +1,13 @@
 #pragma once
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/AssemblyAnnotationWriter.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/Support/FormattedStream.h>
 #include <functional>
-#include <unordered_map>
+#include <string>
 
 namespace lotus {
 namespace usetracessa {
@@ -14,8 +15,9 @@ namespace detail {
 
 // Value::print creates an AssemblyWriter for every instruction, even with a
 // shared slot tracker. Its constructor scans all global objects. Capture labels
-// during one module print instead, discarding everything outside selected
-// instructions. Annotation boundaries also handle multiline instructions.
+// during one module or function print instead, discarding everything outside
+// selected instructions. Annotation boundaries also handle multiline
+// instructions.
 class InstructionLabels : private llvm::AssemblyAnnotationWriter {
   class CaptureStream : public llvm::raw_ostream {
     std::uint64_t Position = 0;
@@ -27,7 +29,7 @@ class InstructionLabels : private llvm::AssemblyAnnotationWriter {
   public:
     std::string *Current = nullptr;
   } Output;
-  std::unordered_map<const llvm::Instruction *, std::string> Labels;
+  llvm::DenseMap<const llvm::Instruction *, std::string> Labels;
   bool SourceLocations = true;
 
   void emitInstructionAnnot(const llvm::Instruction *instruction,
@@ -50,38 +52,48 @@ class InstructionLabels : private llvm::AssemblyAnnotationWriter {
     Output.Current = nullptr;
   }
 
+  void collectFunction(
+      const llvm::Function &function,
+      const std::function<bool(const llvm::Instruction &)> &select,
+      bool instructionText) {
+    std::size_t site = 0;
+    for (const auto &block : function) {
+      for (const auto &instruction : block) {
+        ++site;
+        if (!select(instruction))
+          continue;
+        std::string label;
+        if (!instructionText) {
+          llvm::raw_string_ostream out(label);
+          out << instruction.getOpcodeName() << " site " << site;
+          if (const llvm::DebugLoc &location = instruction.getDebugLoc();
+              SourceLocations && location)
+            out << " [" << location->getFilename() << ':'
+                << location.getLine() << ':' << location.getCol() << ']';
+        }
+        Labels.try_emplace(&instruction, std::move(label));
+      }
+    }
+  }
+
 public:
   InstructionLabels(
       const llvm::Module &module,
       const std::function<bool(const llvm::Instruction &)> &select,
       bool instructionText = true, bool sourceLocations = true)
       : SourceLocations(sourceLocations) {
-    for (const auto &function : module) {
-      std::size_t site = 0;
-      for (const auto &block : function)
-        for (const auto &instruction : block) {
-          ++site;
-          if (!select(instruction))
-            continue;
-          std::string label;
-          if (!instructionText) {
-            llvm::raw_string_ostream out(label);
-            out << instruction.getOpcodeName() << " site " << site;
-            if (const llvm::DebugLoc &location = instruction.getDebugLoc();
-                SourceLocations && location)
-              out << " [" << location->getFilename() << ':'
-                  << location.getLine() << ':' << location.getCol() << ']';
-          }
-          Labels.emplace(&instruction, std::move(label));
-        }
-    }
+    for (const auto &function : module)
+      collectFunction(function, select, instructionText);
     if (!instructionText || Labels.empty())
       return;
     module.print(Output, this);
     Output.flush();
   }
   const std::string &get(const llvm::Instruction &instruction) const {
-    return Labels.at(&instruction);
+    auto found = Labels.find(&instruction);
+    if (found == Labels.end())
+      throw std::out_of_range("UseTraceSSA: missing instruction label");
+    return found->second;
   }
 };
 

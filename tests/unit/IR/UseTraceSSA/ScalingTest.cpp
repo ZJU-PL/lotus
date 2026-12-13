@@ -1,4 +1,5 @@
 #include "IR/UseTraceSSA/Models.h"
+#include "IR/UseTraceSSA/QueryMask.h"
 #include "IR/UseTraceSSA/SVFGImporter.h"
 #include "IR/UseTraceSSA/TemporalHistory.h"
 #include <gtest/gtest.h>
@@ -99,5 +100,85 @@ TEST(UseTraceSSAObjects, Performance) {
                 << ',' << s.summaryPairs << ',' << s.nonemptyDeltas << ',' << ms << '\n';
     }
   }
+}
+
+TEST(UseTraceSSAObjects, LargeLocalSSAAndLayerCopySemantics) {
+  // Build a diamond CFG chain with many block-local SSA values (LiveSeeds empty)
+  // and one cross-block value, verifying both construction speed and invariants.
+  Program p;
+  constexpr unsigned Stages = 200;
+  std::vector<BlockID> joinBlocks;
+  joinBlocks.reserve(Stages + 1);
+  joinBlocks.push_back(p.addBlock("entry"));
+  ValueID liveAcross = p.addValue("live_across");
+  p.addOperation(joinBlocks[0], "def_live", {}, {liveAcross});
+  for (unsigned s = 0; s < Stages; ++s) {
+    BlockID l = p.addBlock("l");
+    BlockID r = p.addBlock("r");
+    BlockID j = p.addBlock("j");
+    p.addEdge(joinBlocks[s], l);
+    p.addEdge(joinBlocks[s], r);
+    p.addEdge(l, j);
+    p.addEdge(r, j);
+    for (unsigned k = 0; k < 5; ++k) {
+      ValueID local = p.addValue("local");
+      p.addOperation(l, "def_local", {}, {local});
+      p.addOperation(l, "use_local", {local}, {});
+    }
+    p.addOperation(r, "use_live", {liveAcross}, {});
+    joinBlocks.push_back(j);
+  }
+  p.addOperation(joinBlocks.back(), "final_use", {liveAcross}, {});
+
+  auto start = std::chrono::steady_clock::now();
+  Graph g = Graph::build(std::move(p));
+  auto ms = std::chrono::duration<double, std::milli>(
+                std::chrono::steady_clock::now() - start)
+                .count();
+  EXPECT_LT(ms, 1000.0);
+  std::string err;
+  EXPECT_TRUE(g.verify(&err)) << err;
+
+  TraceFlowGraph tfg;
+  tfg.addHistory(0, "fn", g);
+  TraceFlowGraph copy = tfg;
+  EXPECT_EQ(copy.layer(0).versions.size(), tfg.layer(0).versions.size());
+  EXPECT_EQ(copy.definition(0, liveAcross), tfg.definition(0, liveAcross));
+  EXPECT_TRUE(copy.verify(&err)) << err;
+}
+
+TEST(UseTraceSSAObjects, LargeSparseAndInvertedMaskOperations) {
+  constexpr unsigned Size = 2048;
+  auto invA = detail::AdaptiveMask::sparseFromSorted(Size, {3, 64, 1025}, true);
+  auto invB = detail::AdaptiveMask::sparseFromSorted(Size, {64, 1025, 2047}, true);
+  detail::AdaptiveMask dense(Size, false);
+  for (unsigned i = 0; i < Size; i += 2)
+    dense.set(i);
+
+  EXPECT_TRUE(invA.test(dense));
+  EXPECT_TRUE(invA.anyCommon(dense));
+  EXPECT_TRUE(invA.anyCommon(invB));
+
+  auto denseSub = detail::AdaptiveMask::sparseFromSorted(Size, {0, 2, 4, 6}, false);
+  EXPECT_FALSE(denseSub.test(dense));
+  EXPECT_TRUE(dense.test(denseSub));
+
+  // Verify dense &= invA and dense |= denseSub match bitVector semantics.
+  auto refA = invA.bitVector();
+  auto refDense = dense.bitVector();
+  auto expectedAnd = refDense;
+  expectedAnd &= refA;
+  auto mutDense = dense;
+  mutDense &= invA;
+  EXPECT_EQ(mutDense.bitVector(), expectedAnd);
+
+  // Normalize a dense mask with only 2 zeros into inverted sparse.
+  detail::AdaptiveMask almostAll(Size, true);
+  almostAll.reset(detail::AdaptiveMask::sparseFromSorted(Size, {17, 1999}, false));
+  almostAll.normalize();
+  EXPECT_EQ(almostAll.count(), Size - 2);
+  EXPECT_FALSE(almostAll.test(17));
+  EXPECT_FALSE(almostAll.test(1999));
+  EXPECT_TRUE(almostAll.test(18));
 }
 } // namespace
