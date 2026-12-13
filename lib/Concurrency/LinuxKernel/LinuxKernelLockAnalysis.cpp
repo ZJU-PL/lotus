@@ -111,9 +111,11 @@ void LinuxKernelLockAnalysis::analyzeLocks() {
   lock_without_unlock_.clear();
   sleep_in_spinlock_.clear();
   lock_dependency_cycles_.clear();
+  inst_must_held_.clear();
+  inst_must_exclusive_.clear();
 
   using OrderKey = std::tuple<LockClassID, LockClassID, DependencyKind>;
-  std::map<OrderKey, const Instruction *> order_evidence;
+  std::map<OrderKey, std::vector<const Instruction *>> order_evidence;
   std::map<std::pair<const Function *, LockID>, const Instruction *>
       acquire_evidence;
 
@@ -345,6 +347,15 @@ void LinuxKernelLockAnalysis::analyzeLocks() {
       }
     }
 
+    // Pre-populate acquire_evidence across the whole function before checking
+    // ReturnInst blocks so basic-block IR order never drops lock leaks.
+    for (const KernelOperation *op :
+         process_model_.getOperationsInFunction(&function)) {
+      if (op->lock != nullptr && isLockAcquire(op->kind)) {
+        acquire_evidence.emplace(std::make_pair(&function, op->lock), op->inst);
+      }
+    }
+
     // Collect diagnostics only after the fixed point so transient worklist
     // states cannot leak into results.
     for (const BasicBlock &block : function) {
@@ -353,6 +364,12 @@ void LinuxKernelLockAnalysis::analyzeLocks() {
       }
       LockFlowState state = in_states[&block];
       for (const Instruction &instruction : block) {
+        if (!state.must_held.empty()) {
+          inst_must_held_[&instruction] = state.must_held;
+        }
+        if (!state.must_exclusive.empty()) {
+          inst_must_exclusive_[&instruction] = state.must_exclusive;
+        }
         for (const KernelOperation *op :
              process_model_.getOperationsForInstruction(&instruction)) {
 
@@ -408,8 +425,9 @@ void LinuxKernelLockAnalysis::analyzeLocks() {
                 dependency =
                     target_recursive ? DependencyKind::SR : DependencyKind::SN;
               }
-              order_evidence.emplace(
-                  std::make_tuple(held_class, op->lock_class, dependency),
+              appendUnique(
+                  order_evidence[std::make_tuple(held_class, op->lock_class,
+                                                 dependency)],
                   op->inst);
             }
             acquire_evidence[{&function, op->lock}] = op->inst;
@@ -464,12 +482,15 @@ void LinuxKernelLockAnalysis::analyzeLocks() {
     LockClassID from;
     LockClassID to;
     DependencyKind kind;
-    const Instruction *evidence = nullptr;
+    std::vector<const Instruction *> evidence;
   };
   std::vector<DependencyEdge> edges;
   std::map<LockClassID, std::vector<const DependencyEdge *>> adjacency;
   edges.reserve(order_evidence.size());
   for (const auto &entry : order_evidence) {
+    if (entry.second.empty()) {
+      continue;
+    }
     edges.push_back({std::get<0>(entry.first), std::get<1>(entry.first),
                      std::get<2>(entry.first), entry.second});
   }
@@ -506,9 +527,11 @@ void LinuxKernelLockAnalysis::analyzeLocks() {
               LockDependencyCycle cycle;
               cycle.classes = std::move(signature);
               for (const DependencyEdge *path_edge : edge_path) {
-                cycle.evidence.push_back(path_edge->evidence);
+                cycle.evidence.push_back(path_edge->evidence.front());
+                cycle.edge_evidence.push_back(path_edge->evidence);
               }
-              cycle.evidence.push_back(edge->evidence);
+              cycle.evidence.push_back(edge->evidence.front());
+              cycle.edge_evidence.push_back(edge->evidence);
               lock_dependency_cycles_.push_back(std::move(cycle));
               continue;
             }
@@ -609,6 +632,20 @@ LinuxKernelLockAnalysis::getLockChain(const Instruction *inst) const {
   return chain;
 }
 
+const std::set<LockID> &
+LinuxKernelLockAnalysis::getMustHeldLocks(const Instruction *inst) const {
+  static const std::set<LockID> kEmpty;
+  auto found = inst_must_held_.find(inst);
+  return found != inst_must_held_.end() ? found->second : kEmpty;
+}
+
+const std::set<LockID> &
+LinuxKernelLockAnalysis::getMustExclusiveLocks(const Instruction *inst) const {
+  static const std::set<LockID> kEmpty;
+  auto found = inst_must_exclusive_.find(inst);
+  return found != inst_must_exclusive_.end() ? found->second : kEmpty;
+}
+
 std::vector<std::pair<const Instruction *, const Instruction *>>
 LinuxKernelLockAnalysis::findPotentialDeadlocks() const {
   std::vector<std::pair<const Instruction *, const Instruction *>> result;
@@ -616,19 +653,35 @@ LinuxKernelLockAnalysis::findPotentialDeadlocks() const {
     return result;
   }
   for (const LockDependencyCycle &cycle : lock_dependency_cycles_) {
-    if (cycle.evidence.size() < 2) {
+    const size_t n = cycle.edge_evidence.size();
+    if (n < 2) {
       continue;
     }
-    bool pairwise_parallel = true;
-    for (size_t first = 0; first < cycle.evidence.size(); ++first) {
-      for (size_t second = first + 1; second < cycle.evidence.size();
-           ++second) {
-        pairwise_parallel &= execution_graph_->mayHappenInParallel(
-            cycle.evidence[first], cycle.evidence[second]);
+    std::vector<const Instruction *> chosen(n, nullptr);
+    std::function<bool(size_t)> findParallelWitness = [&](size_t idx) -> bool {
+      if (idx == n) {
+        return true;
       }
-    }
-    if (pairwise_parallel) {
-      result.emplace_back(cycle.evidence[0], cycle.evidence[1]);
+      for (const Instruction *candidate : cycle.edge_evidence[idx]) {
+        bool ok = true;
+        for (size_t prev = 0; prev < idx; ++prev) {
+          if (!execution_graph_->mayHappenInParallel(chosen[prev], candidate)) {
+            ok = false;
+            break;
+          }
+        }
+        if (!ok) {
+          continue;
+        }
+        chosen[idx] = candidate;
+        if (findParallelWitness(idx + 1)) {
+          return true;
+        }
+      }
+      return false;
+    };
+    if (findParallelWitness(0)) {
+      result.emplace_back(chosen[0], chosen[1]);
     }
   }
   return result;

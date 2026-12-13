@@ -20,7 +20,9 @@
 #include <vector>
 
 #include <llvm/Analysis/PostDominators.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
+#include <llvm/IR/Instructions.h>
 
 using namespace llvm;
 
@@ -29,6 +31,7 @@ namespace kernel {
 void LinuxKernelRCUAnalysis::analyzeRCU() {
   read_sections_.clear();
   grace_periods_.clear();
+  inst_must_rcu_sections_.clear();
   rcu_diagnostics_.clear();
 
   identifyReadSections();
@@ -40,6 +43,113 @@ void LinuxKernelRCUAnalysis::analyzeRCU() {
 }
 
 void LinuxKernelRCUAnalysis::identifyReadSections() {
+  // Compute CFG-sensitive minimum RCU nesting depth per (flavor, domain) so
+  // temporary unlock/relock gaps or branch-only locks never mask missing RCU
+  // read-side sections.
+  using RCUKey = std::pair<RCUFlavor, const Value *>;
+  using DepthMap = std::map<RCUKey, unsigned>;
+
+  auto intersectDepths = [](const DepthMap &lhs, const DepthMap &rhs) {
+    DepthMap merged;
+    for (const auto &entry : lhs) {
+      auto it = rhs.find(entry.first);
+      if (it != rhs.end()) {
+        unsigned depth = std::min(entry.second, it->second);
+        if (depth > 0) {
+          merged[entry.first] = depth;
+        }
+      }
+    }
+    return merged;
+  };
+
+  for (const Function &function : process_model_.getModule()) {
+    if (function.isDeclaration() || function.empty()) {
+      continue;
+    }
+    std::map<const BasicBlock *, DepthMap> in_depths;
+    std::map<const BasicBlock *, DepthMap> out_depths;
+    std::set<const BasicBlock *> initialized;
+    std::vector<const BasicBlock *> worklist;
+    const BasicBlock *entry = &function.getEntryBlock();
+    in_depths[entry] = {};
+    initialized.insert(entry);
+    worklist.push_back(entry);
+
+    while (!worklist.empty()) {
+      const BasicBlock *block = worklist.back();
+      worklist.pop_back();
+      DepthMap state = in_depths[block];
+      for (const Instruction &inst : *block) {
+        for (const KernelOperation *op :
+             process_model_.getOperationsForInstruction(&inst)) {
+          RCUKey key{op->rcu_flavor, op->rcu_domain};
+          if (op->kind == OperationKind::RCU_READ_LOCK) {
+            state[key] = std::min(state[key] + 1U, 16U);
+          } else if (op->kind == OperationKind::RCU_READ_UNLOCK) {
+            auto it = state.find(key);
+            if (it != state.end()) {
+              if (it->second <= 1U) {
+                state.erase(it);
+              } else {
+                --it->second;
+              }
+            }
+          }
+        }
+      }
+      if (out_depths.count(block) != 0 && out_depths[block] == state) {
+        continue;
+      }
+      out_depths[block] = state;
+      for (const BasicBlock *succ : successors(block)) {
+        if (initialized.insert(succ).second) {
+          in_depths[succ] = state;
+          worklist.push_back(succ);
+        } else {
+          DepthMap merged = intersectDepths(in_depths[succ], state);
+          if (merged != in_depths[succ]) {
+            in_depths[succ] = std::move(merged);
+            worklist.push_back(succ);
+          }
+        }
+      }
+    }
+
+    for (const BasicBlock &block : function) {
+      if (initialized.count(&block) == 0) {
+        continue;
+      }
+      DepthMap state = in_depths[&block];
+      for (const Instruction &inst : block) {
+        if (!state.empty()) {
+          auto &active = inst_must_rcu_sections_[&inst];
+          for (const auto &entry_kv : state) {
+            if (entry_kv.second > 0) {
+              active.insert(entry_kv.first);
+            }
+          }
+        }
+        for (const KernelOperation *op :
+             process_model_.getOperationsForInstruction(&inst)) {
+          RCUKey key{op->rcu_flavor, op->rcu_domain};
+          if (op->kind == OperationKind::RCU_READ_LOCK) {
+            state[key] = std::min(state[key] + 1U, 16U);
+          } else if (op->kind == OperationKind::RCU_READ_UNLOCK) {
+            auto it = state.find(key);
+            if (it != state.end()) {
+              if (it->second <= 1U) {
+                state.erase(it);
+              } else {
+                --it->second;
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
   struct OpenSection {
     const KernelOperation *outer = nullptr;
     unsigned depth = 0;
@@ -140,8 +250,33 @@ void LinuxKernelRCUAnalysis::matchCallbacksToGracePeriods() {
   }
 }
 
-bool LinuxKernelRCUAnalysis::isWithinRCUSection(const Instruction *inst) const {
-  return getEnclosingSection(inst) != nullptr;
+bool LinuxKernelRCUAnalysis::isWithinRCUSection(
+    const Instruction *inst, RCUFlavor required_flavor,
+    const Value *required_domain) const {
+  if (inst == nullptr) {
+    return false;
+  }
+  auto found = inst_must_rcu_sections_.find(inst);
+  if (found == inst_must_rcu_sections_.end()) {
+    return false;
+  }
+  for (const auto &active : found->second) {
+    const RCUFlavor active_flavor = active.first;
+    const Value *active_domain = active.second;
+    if (required_flavor != RCUFlavor::UNKNOWN &&
+        active_flavor != RCUFlavor::UNKNOWN &&
+        active_flavor != required_flavor) {
+      continue;
+    }
+    if (required_flavor == RCUFlavor::SRCU || required_domain != nullptr) {
+      if (active_domain == nullptr || required_domain == nullptr ||
+          !process_model_.mustAlias(active_domain, required_domain)) {
+        continue;
+      }
+    }
+    return true;
+  }
+  return false;
 }
 
 const LinuxKernelRCUAnalysis::RCUCriticalSection *
@@ -208,11 +343,56 @@ LinuxKernelRCUAnalysis::findUnsafeReclamation() const {
       continue;
     }
 
-    const auto *unpublish_inst = dyn_cast<Instruction>(reclaim.rcu_target);
-    const KernelOperation *unpublish =
-        process_model_.getOperationForInstruction(unpublish_inst);
-    if (unpublish == nullptr || unpublish->kind != OperationKind::RCU_ASSIGN ||
-        !unpublish->returns_retired_pointer) {
+    auto findRetiredUnpublish = [&](const Value *target)
+        -> const KernelOperation * {
+      std::vector<const Value *> worklist;
+      std::set<const Value *> visited;
+      if (target != nullptr) {
+        worklist.push_back(target);
+      }
+      while (!worklist.empty()) {
+        const Value *curr = worklist.back();
+        worklist.pop_back();
+        if (curr == nullptr) {
+          continue;
+        }
+        curr = curr->stripPointerCasts();
+        if (!visited.insert(curr).second) {
+          continue;
+        }
+        if (const auto *inst = dyn_cast<Instruction>(curr)) {
+          const KernelOperation *op =
+              process_model_.getOperationForInstruction(inst);
+          if (op != nullptr && op->kind == OperationKind::RCU_ASSIGN &&
+              op->returns_retired_pointer) {
+            return op;
+          }
+        }
+        if (const auto *phi = dyn_cast<PHINode>(curr)) {
+          for (const Value *incoming : phi->incoming_values()) {
+            worklist.push_back(incoming);
+          }
+        } else if (const auto *sel = dyn_cast<SelectInst>(curr)) {
+          worklist.push_back(sel->getTrueValue());
+          worklist.push_back(sel->getFalseValue());
+        } else if (const auto *load = dyn_cast<LoadInst>(curr)) {
+          if (const auto *slot =
+                  dyn_cast<AllocaInst>(load->getPointerOperand()->stripPointerCasts())) {
+            for (const User *user : slot->users()) {
+              if (const auto *store = dyn_cast<StoreInst>(user)) {
+                if (store->getPointerOperand()->stripPointerCasts() == slot) {
+                  worklist.push_back(store->getValueOperand());
+                }
+              }
+            }
+          }
+        }
+      }
+      return nullptr;
+    };
+
+    const KernelOperation *unpublish = findRetiredUnpublish(reclaim.rcu_target);
+    if (unpublish == nullptr) {
       continue;
     }
 
@@ -249,7 +429,7 @@ LinuxKernelRCUAnalysis::findDerefInWrongSection() const {
   std::vector<const Instruction *> result;
   for (const auto &op : process_model_.getAllOperations()) {
     if (op.kind == OperationKind::RCU_DEREFERENCE && op.requires_rcu_section &&
-        !isWithinRCUSection(op.inst)) {
+        !isWithinRCUSection(op.inst, op.rcu_flavor, op.rcu_domain)) {
       result.push_back(op.inst);
     }
   }

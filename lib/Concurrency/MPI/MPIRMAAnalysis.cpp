@@ -14,6 +14,7 @@
 
 #include <map>
 #include <set>
+#include <tuple>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -46,6 +47,7 @@ bool isLockAllOperation(const MPIOperation &op) {
 }
 
 struct EpochKey {
+  const Function *function = nullptr;
   size_t participant_class_id = 0;
   WindowID window = nullptr;
   int target_rank_min = -1;
@@ -53,9 +55,9 @@ struct EpochKey {
   bool all_targets = false;
 
   bool operator<(const EpochKey &other) const {
-    return std::tie(participant_class_id, window, target_rank_min,
+    return std::tie(function, participant_class_id, window, target_rank_min,
                     target_rank_max, all_targets) <
-           std::tie(other.participant_class_id, other.window,
+           std::tie(other.function, other.participant_class_id, other.window,
                     other.target_rank_min, other.target_rank_max,
                     other.all_targets);
   }
@@ -73,6 +75,7 @@ std::pair<int, int> normalizedTargetRange(const MPIOperation &op) {
 
 EpochKey makeEpochKey(const MPIOperation &op, bool all_targets) {
   EpochKey key;
+  key.function = op.function;
   key.participant_class_id = op.participant_class_id;
   key.window = op.window;
   key.all_targets = all_targets;
@@ -477,9 +480,13 @@ void MPIRMAAnalysis::analyzeRMA() {
       rma_operations_.push_back(rma_op);
 
       bool attached = false;
+      auto isOpenAccessEpoch = [](EpochState state) {
+        return state != EpochState::Idle &&
+               state != EpochState::PSCWExposureOpen;
+      };
       auto exact_it = epoch_machines.find(makeEpochKey(op, /*all_targets=*/false));
       if (exact_it != epoch_machines.end() &&
-          exact_it->second.state != EpochState::Idle) {
+          isOpenAccessEpoch(exact_it->second.state)) {
         exact_it->second.op_indices.push_back(op_index);
         attached = true;
       }
@@ -487,7 +494,7 @@ void MPIRMAAnalysis::analyzeRMA() {
         auto all_targets_it =
             epoch_machines.find(makeEpochKey(op, /*all_targets=*/true));
         if (all_targets_it != epoch_machines.end() &&
-            all_targets_it->second.state != EpochState::Idle) {
+            isOpenAccessEpoch(all_targets_it->second.state)) {
           all_targets_it->second.op_indices.push_back(op_index);
         }
       }
@@ -531,7 +538,8 @@ void MPIRMAAnalysis::analyzeRMA() {
       std::vector<EpochMachine *> candidate_machines;
       if (all_targets) {
         for (auto &entry : epoch_machines) {
-          if (entry.first.participant_class_id != op.participant_class_id ||
+          if (entry.first.function != op.function ||
+              entry.first.participant_class_id != op.participant_class_id ||
               entry.first.window != op.window ||
               entry.second.state == EpochState::Idle) {
             continue;
@@ -758,10 +766,6 @@ bool MPIRMAAnalysis::areRMAOpsConflicting(const RMAOperation &op1,
   }
   if (op1.window != op2.window)
     return false;
-  if (fact1 && fact2 &&
-      !participantsMayOverlap(fact1->participants, fact2->participants)) {
-    return false;
-  }
   const int lhs_target = fact1 ? fact1->target_rank : op1.target_rank;
   const int rhs_target = fact2 ? fact2->target_rank : op2.target_rank;
   const int lhs_target_min = fact1 ? fact1->target_rank_min : op1.target_rank_min;
@@ -812,11 +816,6 @@ bool MPIRMAAnalysis::areRMAOpsConflicting(const RMAOperation &op1,
     return false;
 
   if (fact1 && fact2) {
-    if (fact1->completion == MPIRMACompletionStrength::Remote &&
-        fact2->completion == MPIRMACompletionStrength::Remote &&
-        fact1->epoch_id != 0 && fact1->epoch_id == fact2->epoch_id) {
-      return false;
-    }
     if (fact1->completion == MPIRMACompletionStrength::Local ||
         fact2->completion == MPIRMACompletionStrength::Local) {
       return true;
@@ -828,18 +827,9 @@ bool MPIRMAAnalysis::areRMAOpsConflicting(const RMAOperation &op1,
     }
   }
 
-  if (op1.sync_model == SyncModel::NONE || op2.sync_model == SyncModel::NONE) {
-    return true;
-  }
-  if (op1.sync_model != op2.sync_model) {
-    return true;
-  }
-  if (op1.local_completion_only || op2.local_completion_only) {
-    return true;
-  }
-  if (op1.epoch_id != 0 && op1.epoch_id == op2.epoch_id) {
-    return false;
-  }
+  // Conflicting accesses targeting the same window, target rank, and
+  // overlapping displacement remain a potential race even inside the same
+  // epoch under MPI-3.1 §11.7.
   return true;
 }
 

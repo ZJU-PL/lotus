@@ -393,6 +393,32 @@ TEST_F(EscapeAnalysisTest, BitcastedInternalHelperPropagatesEscapedFormalBackToC
   EXPECT_TRUE(analysis.isEscaped(slot));
 }
 
+TEST_F(EscapeAnalysisTest, BitcastedAllocaStoredIntoGlobalEscapes) {
+  const char *source = R"(
+    @published = global i8* null, align 8
+
+    define void @main() {
+    entry:
+      %slot = alloca i32, align 4
+      %raw = bitcast i32* %slot to i8*
+      store i8* %raw, i8** @published, align 8
+      ret void
+    }
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+
+  EscapeAnalysis analysis(*module);
+  analysis.analyze();
+
+  const Function *main_func = module->getFunction("main");
+  ASSERT_NE(main_func, nullptr);
+  const auto *slot = dyn_cast<AllocaInst>(&main_func->getEntryBlock().front());
+  ASSERT_NE(slot, nullptr);
+  EXPECT_TRUE(analysis.isEscaped(slot));
+}
+
 #ifndef LOTUS_GTEST_NO_MAIN
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);

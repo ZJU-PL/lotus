@@ -52,6 +52,7 @@ private:
   struct AccessInfo {
     std::set<const llvm::Function *> Readers; // Thread Entry Functions
     std::set<const llvm::Function *> Writers; // Thread Entry Functions
+    uint64_t MaxAccessBytes = 1;
   };
 
   // Map from Allocation Site -> Field Offset -> AccessInfo
@@ -74,6 +75,9 @@ private:
   // Set of thread entry functions
   std::vector<const llvm::Function *> m_threads;
   std::unordered_map<const llvm::Function *, unsigned> m_thread_spawn_counts;
+  std::set<const llvm::Function *> m_fork_functions;
+  std::set<const llvm::Function *> m_visited_functions;
+  std::unordered_set<const llvm::Value *> m_non_escaping_allocas;
   bool m_threads_complete = true;
   bool m_access_paths_complete = true;
 
@@ -83,7 +87,8 @@ private:
                    std::set<const llvm::Function *> &Visited);
 
   void recordAccess(const llvm::Value *Ptr, bool isWrite,
-                    const llvm::Function *ThreadEntry, seadsa::Graph &G);
+                    const llvm::Function *ThreadEntry, seadsa::Graph &G,
+                    bool forceSummary = false, uint64_t accessBytes = 1);
 
   // Helper to check if a thread runs multiple times (heuristic)
   bool isMultiRunThread(const llvm::Function *ThreadEntry) const;

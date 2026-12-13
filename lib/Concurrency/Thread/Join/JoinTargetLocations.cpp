@@ -448,13 +448,30 @@ LocationSet resolveReadLocationsImpl(
   }
 
   if (const auto *phi = dyn_cast<PHINode>(stripped)) {
+    bool hitCycle = false;
     for (const Value *incoming : phi->incoming_values()) {
+      const Value *incStripped = incoming ? incoming->stripPointerCasts() : nullptr;
+      if (incStripped && visiting.count(incStripped)) {
+        hitCycle = true;
+        continue;
+      }
       auto incomingLocations = resolveReadLocationsImpl(
           incoming, layout, visiting, readMemo, writeMemo);
       locations.insert(incomingLocations.begin(), incomingLocations.end());
     }
+    if (hitCycle) {
+      LocationSet widened;
+      for (HandleLocation loc : locations) {
+        loc.offsets.clear();
+        loc.is_base_wildcard = true;
+        widened.insert(std::move(loc));
+      }
+      locations = std::move(widened);
+    }
     visiting.erase(stripped);
-    readMemo.emplace(stripped, locations);
+    if (!hitCycle) {
+      readMemo.emplace(stripped, locations);
+    }
     return locations;
   }
 

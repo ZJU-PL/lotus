@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <memory>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -93,7 +94,10 @@ private:
   /// Applies lock-span pruning to one lock-protected candidate pair and
   /// returns the surviving object labels of `guard`.
   SVFGNodeBS refineGuardForSpan(StoreSVFGNode &source, SVFGNode &destination,
+                                const std::set<const llvm::Value *> &excludingLocks,
                                 const SVFGNodeBS &guard);
+  bool isStrongUpdateStoreForObject(const StoreSVFGNode *store, uint32_t obj,
+                                    const llvm::Type *overwrittenType = nullptr) const;
   /// Stores reachable from `node` through base (non-interference) indirect
   /// value-flow edges, stopping at statement nodes.
   const std::vector<StoreSVFGNode *> &baseSuccessorStores(SVFGNode &node);

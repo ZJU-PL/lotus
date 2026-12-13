@@ -70,6 +70,24 @@ MultiStageSlicer::expandSynchronizationAndCallDependence(NodeSet nodes) {
         if (functions.insert(relation.site->getFunction()).second)
           changed = true;
       }
+      for (const ThreadCallGraph::Edge &edge :
+           threadTree_->threadCallGraph().edges()) {
+        if (!edge.source || !edge.target || functions.count(edge.target) == 0)
+          continue;
+        if (functions.insert(edge.source).second)
+          changed = true;
+      }
+      for (const llvm::CallBase *join :
+           threadTree_->threadCallGraph().joinSites()) {
+        if (!join || !join->getFunction())
+          continue;
+        for (const llvm::Function *joined : threadTree_->joinedFunctions(join)) {
+          if (functions.count(joined) != 0 &&
+              functions.insert(join->getFunction()).second) {
+            changed = true;
+          }
+        }
+      }
     }
     for (const auto &entry : *graph_) {
       const SVFGNode *node = entry.second;

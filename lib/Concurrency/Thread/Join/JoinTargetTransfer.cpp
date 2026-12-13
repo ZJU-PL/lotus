@@ -102,14 +102,29 @@ bool transitionLocationFamily(JoinTargetStateMap &state,
     if (keepJoinable) {
       handleState.path_sensitivity_lost = true;
     }
+    if (terminal == ThreadLifecycle::Joined ||
+        terminal == ThreadLifecycle::Detached) {
+      if (!handleState.may_have_terminated) {
+        handleState.may_have_terminated = true;
+        changed = true;
+      }
+    }
     changed |= transitionHandleState(handleState, terminal, keepJoinable);
   };
 
   if (location.is_base_wildcard) {
+    bool foundAny = false;
     for (auto &entry : state) {
       if (entry.first.base == location.base) {
+        foundAny = true;
         transitionEntry(entry.second);
       }
+    }
+    if (!foundAny && location.base &&
+        (terminal == ThreadLifecycle::Joined ||
+         terminal == ThreadLifecycle::Detached)) {
+      HandleState &created = state[location];
+      transitionEntry(created);
     }
     return changed;
   }
@@ -117,6 +132,13 @@ bool transitionLocationFamily(JoinTargetStateMap &state,
   auto it = state.find(location);
   if (it != state.end()) {
     transitionEntry(it->second);
+  } else if (location.base &&
+             (terminal == ThreadLifecycle::Joined ||
+              terminal == ThreadLifecycle::Detached)) {
+    // Record terminal transitions on struct/array fields of arguments or
+    // globals even when not pre-populated in the callee entry state.
+    HandleState &created = state[location];
+    transitionEntry(created);
   }
 
   HandleLocation wildcard = location;
@@ -196,7 +218,53 @@ void setCanonicalOffset(std::vector<int64_t> &offsets, int64_t offset) {
 bool isEmptyHandleState(const HandleState &state) {
   return state.instances.empty() && state.preserved_arg_inputs.empty() &&
          state.provenance_roots.empty() && !state.has_unknown_live_fork &&
-         !state.path_sensitivity_lost;
+         !state.path_sensitivity_lost && !state.may_have_terminated;
+}
+
+bool allocaAddressMayEscape(const AllocaInst *alloca, ThreadAPI *threadAPI) {
+  if (!alloca) {
+    return true;
+  }
+  SmallVector<const Value *, 8> worklist{alloca};
+  SmallPtrSet<const Value *, 16> visited{alloca};
+  while (!worklist.empty()) {
+    const Value *cur = worklist.pop_back_val();
+    for (const Use &use : cur->uses()) {
+      const User *user = use.getUser();
+      if (isa<LoadInst>(user)) {
+        continue;
+      }
+      if (const auto *st = dyn_cast<StoreInst>(user)) {
+        if (st->getPointerOperand() == cur) {
+          continue;
+        }
+        // Storing the address of `alloca` into memory escapes it.
+        return true;
+      }
+      if (isa<BitCastInst>(user) || isa<AddrSpaceCastInst>(user) ||
+          isa<GetElementPtrInst>(user)) {
+        if (visited.insert(user).second) {
+          worklist.push_back(user);
+        }
+        continue;
+      }
+      if (const auto *cb = dyn_cast<CallBase>(user)) {
+        if (threadAPI && (threadAPI->isTDFork(cb) || threadAPI->isTDJoin(cb) ||
+                          threadAPI->getType(cb) == ThreadAPI::TD_DETACH)) {
+          continue;
+        }
+        if (cb->doesNotAccessMemory() || cb->onlyReadsMemory()) {
+          continue;
+        }
+        return true;
+      }
+      if (isa<ICmpInst>(user)) {
+        continue;
+      }
+      return true;
+    }
+  }
+  return false;
 }
 
 bool isCppThreadMove(const Function *callee) {
@@ -302,28 +370,14 @@ void JoinTargetAnalysis::buildFunctionSummaries() {
     }
   }
 
-  // Keep every function that transitively reaches a thread lifecycle operation
-  // OR can read/write pointer arguments/globals/return values. Functions that
-  // neither reach any thread operation nor accept/return pointers and do not
-  // touch globals cannot affect thread handle states.
+  // Summarize every memory-writing function reachable from join-containing
+  // functions so helpers touching globals or making indirect/external calls
+  // are never silently treated as no-ops.
   std::unordered_set<const Function *> summaryFuncs;
   summaryFuncs.reserve(neededFuncs.size());
   for (const Function *func : neededFuncs) {
-    if (threadOpReachable.count(func)) {
-      summaryFuncs.insert(func);
-      continue;
-    }
-    bool canTransportHandle = func->getReturnType()->isPointerTy() ||
-                              func->getReturnType()->isIntegerTy(64);
-    if (!canTransportHandle) {
-      for (const Argument &arg : func->args()) {
-        if (arg.getType()->isPointerTy()) {
-          canTransportHandle = true;
-          break;
-        }
-      }
-    }
-    if (canTransportHandle && !func->doesNotAccessMemory()) {
+    if (threadOpReachable.count(func) ||
+        (!func->doesNotAccessMemory() && !func->onlyReadsMemory())) {
       summaryFuncs.insert(func);
     }
   }
@@ -447,7 +501,9 @@ void JoinTargetAnalysis::buildFunctionSummaries() {
     FunctionSummary summary;
     if (stateOverflow || bbEvals > kMaxBlockEvalsPerFunction) {
       // Conservative widening if an unusually large helper exceeds the block
-      // evaluation budget: mark pointer args as unknown/escaped.
+      // evaluation budget: mark pointer args, globals, and escaped allocas unknown.
+      summary.may_clobber_globals = true;
+      summary.may_clobber_escaped = true;
       for (const Argument &arg : func.args()) {
         if (!arg.getType()->isPointerTy()) {
           continue;
@@ -463,6 +519,35 @@ void JoinTargetAnalysis::buildFunctionSummaries() {
       summary.return_state.has_unknown_live_fork = true;
       summary.return_state.path_sensitivity_lost = true;
     } else {
+      for (const Instruction &inst : instructions(func)) {
+        const auto *cb = dyn_cast<CallBase>(&inst);
+        if (!cb || cb->doesNotAccessMemory() || cb->onlyReadsMemory()) {
+          continue;
+        }
+        const Function *directCallee = m_threadAPI->getCallee(cb);
+        if (m_threadAPI->isTDFork(cb) || m_threadAPI->isTDJoin(cb) ||
+            m_threadAPI->getType(cb) == ThreadAPI::TD_DETACH ||
+            (directCallee && isCppThreadMove(directCallee))) {
+          continue;
+        }
+        if (!directCallee || directCallee->isDeclaration()) {
+          if (!cb->onlyAccessesArgMemory()) {
+            summary.may_clobber_globals = true;
+            summary.may_clobber_escaped = true;
+          }
+        } else {
+          auto calleeSummaryIt = m_functionSummaries.find(directCallee);
+          if (calleeSummaryIt != m_functionSummaries.end()) {
+            summary.may_clobber_globals |=
+                calleeSummaryIt->second.may_clobber_globals;
+            summary.may_clobber_escaped |=
+                calleeSummaryIt->second.may_clobber_escaped;
+          } else if (!summaryFuncs.count(directCallee)) {
+            summary.may_clobber_globals = true;
+            summary.may_clobber_escaped = true;
+          }
+        }
+      }
       for (const BasicBlock &block : func) {
         const Instruction *term = block.getTerminator();
         if (!isa<ReturnInst>(term) && !isa<ResumeInst>(term)) {
@@ -503,6 +588,8 @@ void JoinTargetAnalysis::buildFunctionSummaries() {
         summaryIt->second.location_exit_states !=
             summary.location_exit_states ||
         summaryIt->second.global_exit_states != summary.global_exit_states ||
+        summaryIt->second.may_clobber_globals != summary.may_clobber_globals ||
+        summaryIt->second.may_clobber_escaped != summary.may_clobber_escaped ||
         !(summaryIt->second.return_state == summary.return_state)) {
       m_functionSummaries[&func] = std::move(summary);
       auto callersIt = callers.find(&func);
@@ -597,6 +684,19 @@ void JoinTargetAnalysis::analyzeFunction(const Function &func) {
           bbWorklist.push_back(succ);
         }
       }
+    }
+  }
+
+  if (!bbWorklist.empty()) {
+    // Budget exceeded before convergence: fail closed on every join in `func`.
+    for (const Instruction &inst : instructions(func)) {
+      if (!m_threadAPI->isTDJoin(&inst)) {
+        continue;
+      }
+      JoinResolution &res = m_joinResolutions[&inst];
+      res.has_unknown_live_instance = true;
+      addAmbiguityReason(res, JoinAmbiguityReason::UnknownExternalEffect);
+      res.unambiguous = false;
     }
   }
 }
@@ -803,7 +903,11 @@ bool JoinTargetAnalysis::applyCallEffect(const Instruction &inst,
   }
   if (!call->onlyAccessesArgMemory()) {
     for (auto &entry : state) {
-      if (!isa<GlobalValue>(entry.first.base)) {
+      const bool isGlobal = isa_and_nonnull<GlobalValue>(entry.first.base);
+      const bool isEscapedAlloca =
+          isa_and_nonnull<AllocaInst>(entry.first.base) &&
+          allocaAddressMayEscape(cast<AllocaInst>(entry.first.base), m_threadAPI);
+      if (!isGlobal && !isEscapedAlloca) {
         continue;
       }
       const HandleState before = entry.second;
@@ -821,7 +925,18 @@ bool JoinTargetAnalysis::applyDirectCallSummary(const CallBase &call,
                                                 StateMap &state) const {
   auto summaryIt = m_functionSummaries.find(&callee);
   if (summaryIt == m_functionSummaries.end()) {
-    return false;
+    if (callee.doesNotAccessMemory() || callee.onlyReadsMemory()) {
+      return false;
+    }
+    bool changed = false;
+    for (auto &entry : state) {
+      const HandleState before = entry.second;
+      entry.second.has_unknown_live_fork = true;
+      entry.second.path_sensitivity_lost = true;
+      transitionHandleState(entry.second, ThreadLifecycle::Escaped, true);
+      changed |= !(before == entry.second);
+    }
+    return changed;
   }
 
   struct MappedEffect {
@@ -846,6 +961,13 @@ bool JoinTargetAnalysis::applyDirectCallSummary(const CallBase &call,
     }
 
     mergeHandleState(resolved, entry.second);
+    if (entry.second.may_have_terminated &&
+        !entry.second.preserved_arg_inputs.empty()) {
+      // Terminated on some paths and preserved on others: keep instances
+      // joinable but mark path sensitivity lost and lifecycle transitioned.
+      resolved.path_sensitivity_lost = true;
+      transitionHandleState(resolved, ThreadLifecycle::Detached, true);
+    }
 
     for (const HandleLocation &location :
          resolveWriteLocations(call.getArgOperand(argNo))) {
@@ -896,10 +1018,37 @@ bool JoinTargetAnalysis::applyDirectCallSummary(const CallBase &call,
     if (uncertainEffect) {
       entry.second.path_sensitivity_lost = true;
       changed |= weakUpdateLocation(state, entry.first, entry.second);
+    } else if (entry.second.may_have_terminated &&
+               entry.second.instances.empty() &&
+               entry.second.preserved_arg_inputs.empty() &&
+               !entry.second.has_unknown_live_fork) {
+      changed |= transitionLocationFamily(state, entry.first,
+                                          ThreadLifecycle::Detached,
+                                          entry.second.path_sensitivity_lost);
     } else {
       changed |= overwriteLocation(state, entry.first, entry.second);
     }
     changed |= weakenMayAliasLocations(state, entry.first, entry.second);
+  }
+
+  if (summaryIt->second.may_clobber_globals ||
+      summaryIt->second.may_clobber_escaped) {
+    for (auto &entry : state) {
+      const bool clobberGlobal = summaryIt->second.may_clobber_globals &&
+                                 isa_and_nonnull<GlobalValue>(entry.first.base);
+      const bool clobberEscaped =
+          summaryIt->second.may_clobber_escaped &&
+          isa_and_nonnull<AllocaInst>(entry.first.base) &&
+          allocaAddressMayEscape(cast<AllocaInst>(entry.first.base), m_threadAPI);
+      if (!clobberGlobal && !clobberEscaped) {
+        continue;
+      }
+      const HandleState before = entry.second;
+      entry.second.has_unknown_live_fork = true;
+      entry.second.path_sensitivity_lost = true;
+      transitionHandleState(entry.second, ThreadLifecycle::Escaped, true);
+      changed |= !(before == entry.second);
+    }
   }
 
   if (!call.getType()->isVoidTy()) {
@@ -959,12 +1108,19 @@ JoinResolution JoinTargetAnalysis::buildJoinResolution(const Instruction *joinIn
   };
 
   if (const auto *phi = dyn_cast_or_null<PHINode>(stripped)) {
+    const bool canUseIncomingBlockStates =
+        phi->getParent() == joinInst->getParent() && [&]() {
+          auto inIt = m_blockInStates.find(phi->getParent());
+          return inIt != m_blockInStates.end() && inIt->second == state;
+        }();
     for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
       const BasicBlock *incomingBlock = phi->getIncomingBlock(i);
       const StateMap *incomingState = &state;
-      auto outIt = m_blockOutStates.find(incomingBlock);
-      if (outIt != m_blockOutStates.end()) {
-        incomingState = &outIt->second;
+      if (canUseIncomingBlockStates) {
+        auto outIt = m_blockOutStates.find(incomingBlock);
+        if (outIt != m_blockOutStates.end()) {
+          incomingState = &outIt->second;
+        }
       }
       JoinResolution altResolution =
           buildResolutionFromState(getStateForValue(phi->getIncomingValue(i),
@@ -1191,9 +1347,30 @@ bool JoinTargetAnalysis::locationsMayAlias(const HandleLocation &lhs,
     return lhs.is_base_wildcard || rhs.is_base_wildcard ||
            lhs.offsets == rhs.offsets;
   }
-  if (!m_aliasAnalysis || !lhs.base->getType()->isPointerTy() ||
+  if (!lhs.base->getType()->isPointerTy() ||
       !rhs.base->getType()->isPointerTy()) {
     return false;
+  }
+  if (!m_aliasAnalysis) {
+    const bool lhsAlloca = isa<AllocaInst>(lhs.base);
+    const bool rhsAlloca = isa<AllocaInst>(rhs.base);
+    const bool lhsGlobal = isa<GlobalVariable>(lhs.base);
+    const bool rhsGlobal = isa<GlobalVariable>(rhs.base);
+    if ((lhsAlloca && rhsAlloca) || (lhsGlobal && rhsGlobal) ||
+        (lhsAlloca && rhsGlobal) || (lhsGlobal && rhsAlloca)) {
+      return false;
+    }
+    if (lhsAlloca && isa<Argument>(rhs.base) &&
+        cast<AllocaInst>(lhs.base)->getFunction() ==
+            cast<Argument>(rhs.base)->getParent()) {
+      return false;
+    }
+    if (rhsAlloca && isa<Argument>(lhs.base) &&
+        cast<AllocaInst>(rhs.base)->getFunction() ==
+            cast<Argument>(lhs.base)->getParent()) {
+      return false;
+    }
+    return true;
   }
   return m_aliasAnalysis->mayAlias(lhs.base, rhs.base);
 }
@@ -1205,7 +1382,13 @@ bool JoinTargetAnalysis::weakenMayAliasLocations(
   HandleState uncertain = written_state;
   uncertain.path_sensitivity_lost = true;
   for (auto &entry : state) {
-    if (entry.first == written_location ||
+    if (entry.first == written_location) {
+      continue;
+    }
+    const bool carriesWrittenRoot =
+        written_location.base &&
+        entry.second.provenance_roots.count(written_location.base) != 0;
+    if (!carriesWrittenRoot &&
         !locationsMayAlias(entry.first, written_location)) {
       continue;
     }
@@ -1224,7 +1407,9 @@ bool JoinTargetAnalysis::transitionMayAliasLocations(
   for (auto &entry : state) {
     bool mayAlias = false;
     for (const HandleLocation &location : locations) {
-      if (locationsMayAlias(entry.first, location)) {
+      if (locationsMayAlias(entry.first, location) ||
+          (location.base &&
+           entry.second.provenance_roots.count(location.base) != 0)) {
         mayAlias = true;
         break;
       }
@@ -1342,6 +1527,10 @@ bool JoinTargetAnalysis::mergeHandleState(HandleState &dst,
       changed |= mergeInstanceState(it->second, entry.second);
     }
   }
+  const bool dstHadPreserved = !dst.preserved_arg_inputs.empty();
+  const bool srcHadPreserved = !src.preserved_arg_inputs.empty();
+  const bool dstHadTerminated = dst.may_have_terminated;
+  const bool srcHadTerminated = src.may_have_terminated;
   for (unsigned arg : src.preserved_arg_inputs) {
     changed |= dst.preserved_arg_inputs.insert(arg).second;
   }
@@ -1350,6 +1539,16 @@ bool JoinTargetAnalysis::mergeHandleState(HandleState &dst,
   }
   if (src.has_unknown_live_fork && !dst.has_unknown_live_fork) {
     dst.has_unknown_live_fork = true;
+    changed = true;
+  }
+  if (src.may_have_terminated && !dst.may_have_terminated) {
+    dst.may_have_terminated = true;
+    changed = true;
+  }
+  if (((dstHadPreserved && srcHadTerminated) ||
+       (srcHadPreserved && dstHadTerminated)) &&
+      !dst.path_sensitivity_lost) {
+    dst.path_sensitivity_lost = true;
     changed = true;
   }
   if (src.path_sensitivity_lost && !dst.path_sensitivity_lost) {

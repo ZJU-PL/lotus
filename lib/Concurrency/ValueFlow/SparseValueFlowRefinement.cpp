@@ -99,11 +99,23 @@ bool SparseValueFlowRefinement::inScope(const SVFGNode *node) const {
 
 bool SparseValueFlowRefinement::isStrongUpdate(
     const StoreSVFGNode &store) const {
+  const StoreInst *instruction =
+      dyn_cast_or_null<StoreInst>(store.getInstruction());
+  if (!instruction || !instruction->getValueOperand()->getType()->isPointerTy())
+    return false;
   const SVFGNodeBS &targets = store.getMemoryPointsTo();
   if (targets.size() != 1 || containsUnknown(targets))
     return false;
 
-  return graph_->isSingletonObject(*targets.begin());
+  const uint32_t obj = *targets.begin();
+  const SVFG::ObjectInfo *info = graph_->getObjectInfo(obj);
+  if (!info || !info->isSingleton || info->isUnknown || info->isHeap ||
+      info->isArray || info->isFieldInsensitive)
+    return false;
+  if (info->baseObjId != 0 &&
+      graph_->isFieldInsensitiveObject(info->baseObjId))
+    return false;
+  return true;
 }
 
 const SparseValueFlowRefinement::Statistics &
@@ -156,7 +168,9 @@ SparseValueFlowRefinement::solve() {
             dyn_cast_or_null<StoreInst>(store->getInstruction());
         const Value *storedValue =
             instruction ? instruction->getValueOperand() : nullptr;
-        if (storedValue && storedValue->getType()->isPointerTy()) {
+        const bool isPointerStore =
+            storedValue && storedValue->getType()->isPointerTy();
+        if (isPointerStore) {
           const SVFGNode *storedNode = graph_->getValueNode(storedValue);
           if (!storedNode || !hasCompletePointsTo(storedNode))
             complete = false;
@@ -165,22 +179,36 @@ SparseValueFlowRefinement::solve() {
         }
 
         const bool strong = isStrongUpdate(*store);
+        const uint32_t strongTarget =
+            strong ? *store->getMemoryPointsTo().begin() : 0U;
         bool sawStrongSequentialInput = false;
+        bool sawIndirectInput = false;
         for (const SVFGEdge *edge : store->getInEdges()) {
           if (!edge || !isIndirectVFGEdge(edge->getEdgeKind()))
             continue;
           const SVFGNode *source = edge->getSrcNode();
-          if (!inScope(source))
-            continue;
           const bool threadEdge = edge->isThreadMHPEdge();
-          if (!threadEdge && strong) {
+          const SVFGNodeBS &edgePts = edge->getPointsTo();
+          const bool edgeKilledByStrongUpdate =
+              !threadEdge && strong && edgePts.size() == 1 &&
+              *edgePts.begin() == strongTarget;
+          if (edgeKilledByStrongUpdate) {
             sawStrongSequentialInput = true;
             continue;
           }
+          if (!inScope(source)) {
+            complete = false;
+            continue;
+          }
+          sawIndirectInput = true;
           mergeSet(transfer, memorySet(source));
           if (!memoryComplete_[source->getId()])
             complete = false;
         }
+        // A weak or non-pointer store with no incoming memory edge cannot prove
+        // completeness (prior memory state / global initializers are unknown).
+        if (!strong && !sawIndirectInput)
+          complete = false;
         if (strong && sawStrongSequentialInput)
           strongUpdateNodes.insert(nodeId);
 
@@ -200,8 +228,10 @@ SparseValueFlowRefinement::solve() {
           if (!edge || !isIndirectVFGEdge(edge->getEdgeKind()))
             continue;
           const SVFGNode *source = edge->getSrcNode();
-          if (!inScope(source))
+          if (!inScope(source)) {
+            complete = false;
             continue;
+          }
           sawMemoryInput = true;
           mergeSet(transfer, memorySet(source));
           if (!memoryComplete_[source->getId()])
@@ -223,8 +253,10 @@ SparseValueFlowRefinement::solve() {
           if (!edge || !isIndirectVFGEdge(edge->getEdgeKind()))
             continue;
           const SVFGNode *source = edge->getSrcNode();
-          if (!inScope(source))
+          if (!inScope(source)) {
+            complete = false;
             continue;
+          }
           sawMemoryInput = true;
           mergeSet(transfer, memorySet(source));
           if (!memoryComplete_[source->getId()])
@@ -242,14 +274,18 @@ SparseValueFlowRefinement::solve() {
         continue;
 
       WorkingSet transfer;
-      bool complete = true;
+      // GEPs shift object identity/offsets and cannot inherit the base
+      // object's exact complete points-to set.
+      bool complete = !isa<GepSVFGNode>(node);
       bool sawDirectInput = false;
       for (const SVFGEdge *edge : node->getInEdges()) {
         if (!edge || !isDirectVFGEdge(edge->getEdgeKind()))
           continue;
         const SVFGNode *source = edge->getSrcNode();
-        if (!inScope(source))
+        if (!inScope(source)) {
+          complete = false;
           continue;
+        }
         sawDirectInput = true;
         mergeSet(transfer, nodeSet(source));
         if (!hasCompletePointsTo(source))
@@ -261,6 +297,13 @@ SparseValueFlowRefinement::solve() {
         changed = true;
       }
     }
+  }
+
+  // If the fixpoint did not converge within the iteration budget, no partial
+  // result may be reported as complete.
+  if (changed) {
+    nodeComplete_.clear();
+    memoryComplete_.clear();
   }
 
   for (const auto &entry : nodePointsTo_)

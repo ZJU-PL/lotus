@@ -6,9 +6,11 @@
 #include <queue>
 #include <set>
 
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 
 using namespace llvm;
 using namespace mhp;
@@ -154,13 +156,31 @@ void LockSetAnalysis::trackLockOrdering() {
       for (const auto *held_lock : order_sources) {
         if (held_lock != new_lock) {
           m_observed_lock_orders.insert({held_lock, new_lock});
-          const bool held_only_shared = held_read.count(held_lock) != 0 &&
-                                        held_write.count(held_lock) == 0;
-          const bool request_only_shared =
-              newly_acquired_read.count(new_lock) != 0 &&
-              newly_acquired_write.count(new_lock) == 0;
-          if (!nonblocking && !(held_only_shared && request_only_shared)) {
-            m_deadlock_wait_orders.insert({held_lock, new_lock});
+          if (!nonblocking) {
+            const bool held_can_be_exclusive =
+                held_write.count(held_lock) != 0 ||
+                held_read.count(held_lock) == 0;
+            const bool held_can_be_shared = held_read.count(held_lock) != 0;
+            const bool req_can_be_exclusive =
+                newly_acquired_write.count(new_lock) != 0 ||
+                newly_acquired_read.count(new_lock) == 0;
+            const bool req_can_be_shared =
+                newly_acquired_read.count(new_lock) != 0;
+            if (held_can_be_exclusive && req_can_be_exclusive) {
+              m_deadlock_wait_edges.insert({held_lock, true, new_lock, true});
+            }
+            if (held_can_be_exclusive && req_can_be_shared) {
+              m_deadlock_wait_edges.insert({held_lock, true, new_lock, false});
+            }
+            if (held_can_be_shared && req_can_be_exclusive) {
+              m_deadlock_wait_edges.insert({held_lock, false, new_lock, true});
+            }
+            if (held_can_be_shared && req_can_be_shared) {
+              m_deadlock_wait_edges.insert({held_lock, false, new_lock, false});
+            }
+            if (held_can_be_exclusive || req_can_be_exclusive) {
+              m_deadlock_wait_orders.insert({held_lock, new_lock});
+            }
           }
         }
       }
@@ -227,13 +247,33 @@ LockID LockSetAnalysis::getCanonicalLock(LockID lock) const {
     return result;
   };
 
+  auto canCanonicalizeViaAA = [&](const Value *ptr,
+                                  const Value *&singleton_target) -> bool {
+    if (!m_alias_analysis || !ptr) {
+      return false;
+    }
+    std::vector<const Value *> pts;
+    if (!m_alias_analysis->getPointsToSet(ptr, pts) || pts.size() != 1 ||
+        !pts.front()) {
+      return false;
+    }
+    const Value *candidate = pts.front()->stripPointerCasts();
+    // Only collapse to a singleton GlobalVariable when AA proves mustAlias,
+    // avoiding field-insensitive struct/array/heap collapse.
+    if (!isa<GlobalVariable>(candidate)) {
+      return false;
+    }
+    if (!m_alias_analysis->mustAlias(ptr, candidate)) {
+      return false;
+    }
+    singleton_target = candidate;
+    return true;
+  };
+
   if (const auto *LI = dyn_cast<LoadInst>(lock)) {
-    if (m_alias_analysis) {
-      std::vector<const Value *> pts;
-      if (m_alias_analysis->getPointsToSet(lock, pts) && pts.size() == 1 &&
-          pts.front()) {
-        return cacheAndReturn(pts.front()->stripPointerCasts());
-      }
+    const Value *singleton = nullptr;
+    if (canCanonicalizeViaAA(lock, singleton)) {
+      return cacheAndReturn(singleton);
     }
     return cacheAndReturn(LI);
   }
@@ -251,12 +291,10 @@ LockID LockSetAnalysis::getCanonicalLock(LockID lock) const {
           detail::getConstantOffsetPointerInfo(GEP, module, base, offset,
                                                size) &&
           base) {
-        if (m_alias_analysis && !isa<GlobalVariable>(base) &&
-            !isa<AllocaInst>(base)) {
-          std::vector<const Value *> pts;
-          if (m_alias_analysis->getPointsToSet(base, pts) && pts.size() == 1 &&
-              pts.front()) {
-            base = pts.front()->stripPointerCasts();
+        if (!isa<GlobalVariable>(base) && !isa<AllocaInst>(base)) {
+          const Value *singleton = nullptr;
+          if (canCanonicalizeViaAA(base, singleton)) {
+            base = singleton;
           }
         }
         auto rep_it = m_access_path_lock_reps.find({base, offset});
@@ -267,7 +305,9 @@ LockID LockSetAnalysis::getCanonicalLock(LockID lock) const {
       }
       return cacheAndReturn(lock);
     }
-    lock = GEP->getPointerOperand()->stripPointerCasts();
+    // Non-constant-index GEP: do NOT strip to base pointer (distinct dynamic
+    // indices like &locks[i] and &locks[j] must not collapse to one LockID).
+    return cacheAndReturn(GEP);
   } else if (const auto *CE = dyn_cast<GEPOperator>(lock)) {
     const Module *module =
         m_module
@@ -293,12 +333,9 @@ LockID LockSetAnalysis::getCanonicalLock(LockID lock) const {
     lock = base->stripPointerCasts();
   }
 
-  if (m_alias_analysis) {
-    std::vector<const Value *> pts;
-    if (m_alias_analysis->getPointsToSet(lock, pts) && pts.size() == 1 &&
-        pts.front()) {
-      return cacheAndReturn(pts.front()->stripPointerCasts());
-    }
+  const Value *singleton = nullptr;
+  if (canCanonicalizeViaAA(lock, singleton)) {
+    return cacheAndReturn(singleton);
   }
 
   return cacheAndReturn(lock);
@@ -384,24 +421,72 @@ LockSetAnalysis::getRAIILocksReleasedAt(const Instruction *inst,
     return locks;
   }
 
+  auto extractDtorWrapper = [](const Instruction *inst) -> const Value * {
+    if (const auto *intr = dyn_cast<IntrinsicInst>(inst)) {
+      if (intr->getIntrinsicID() == Intrinsic::lifetime_end &&
+          intr->arg_size() >= 2) {
+        return intr->getArgOperand(1)->stripPointerCasts();
+      }
+    }
+    const auto *dtor = dyn_cast<CallBase>(inst);
+    return dtor && dtor->arg_size() > 0
+               ? dtor->getArgOperand(0)->stripPointerCasts()
+               : nullptr;
+  };
+
+  // Collect equivalence classes of wrappers connected by swap / move so that
+  // destroying a swapped/moved wrapper releases all potentially swapped mutexes
+  // when computing must-releases (`include_maybe_owned == true`).
+  auto collectRelatedWrappers = [&](const Value *wrapper) {
+    SmallVector<const Value *, 4> related;
+    if (!wrapper || !parent_func) {
+      return related;
+    }
+    related.push_back(wrapper);
+    SmallPtrSet<const Value *, 8> seen{wrapper};
+    bool grew = true;
+    while (grew) {
+      grew = false;
+      for (const Instruction &fi : instructions(*parent_func)) {
+        const auto *cb = dyn_cast<CallBase>(&fi);
+        if (!cb || cb->arg_size() < 2) {
+          continue;
+        }
+        const ThreadAPI::TD_TYPE ty = m_thread_api->getType(cb);
+        if (ty != ThreadAPI::TD_CPP_LOCK_SWAP &&
+            ty != ThreadAPI::TD_CPP_LOCK_MOVE_CTOR &&
+            ty != ThreadAPI::TD_CPP_LOCK_MOVE_ASSIGN) {
+          continue;
+        }
+        const Value *a = cb->getArgOperand(0)->stripPointerCasts();
+        const Value *b = cb->getArgOperand(1)->stripPointerCasts();
+        if (seen.count(a) && seen.insert(b).second) {
+          related.push_back(b);
+          grew = true;
+        } else if (seen.count(b) && seen.insert(a).second) {
+          related.push_back(a);
+          grew = true;
+        }
+      }
+    }
+    return related;
+  };
+
+  const Value *dtor_wrapper = extractDtorWrapper(inst);
+  const auto &ownership_facts = include_maybe_owned
+                                    ? m_may_raii_ownership_entry
+                                    : m_must_raii_ownership_entry;
+  auto ownership_it = ownership_facts.find(inst);
+  const bool owns_at_destruction =
+      dtor_wrapper && ownership_it != ownership_facts.end() &&
+      ownership_it->second.count(dtor_wrapper) != 0;
+
   for (const auto &entry : raii_it->second) {
     const RAIILock::LockLifetime &lifetime = entry.second;
     if (std::find(lifetime.destructors.begin(), lifetime.destructors.end(),
                   inst) == lifetime.destructors.end()) {
       continue;
     }
-
-    const CallBase *dtor = dyn_cast<CallBase>(inst);
-    const Value *wrapper =
-        dtor && dtor->arg_size() ? dtor->getArgOperand(0)->stripPointerCasts()
-                                 : nullptr;
-    const auto &ownership_facts = include_maybe_owned
-                                      ? m_may_raii_ownership_entry
-                                      : m_must_raii_ownership_entry;
-    auto ownership_it = ownership_facts.find(inst);
-    const bool owns_at_destruction =
-        wrapper && ownership_it != ownership_facts.end() &&
-        ownership_it->second.count(wrapper) != 0;
     if (!owns_at_destruction)
       continue;
 
@@ -412,16 +497,35 @@ LockSetAnalysis::getRAIILocksReleasedAt(const Instruction *inst,
     }
   }
 
-  const CallBase *dtor = dyn_cast<CallBase>(inst);
-  const Value *wrapper =
-      dtor && dtor->arg_size() ? dtor->getArgOperand(0)->stripPointerCasts()
-                               : nullptr;
-  if (wrapper) {
-    if (const Value *underlying = getUnderlyingObject(wrapper, 32))
-      wrapper = underlying->stripPointerCasts();
+  if (include_maybe_owned && owns_at_destruction && dtor_wrapper) {
+    for (const Value *peer : collectRelatedWrappers(dtor_wrapper)) {
+      if (peer == dtor_wrapper) {
+        continue;
+      }
+      for (const auto &entry : raii_it->second) {
+        if (entry.first == peer ||
+            entry.second.lockObject == peer) {
+          for (const Value *lock : entry.second.underlyingLocks) {
+            if (LockID canonical = getCanonicalLock(lock)) {
+              if (std::find(locks.begin(), locks.end(), canonical) ==
+                  locks.end()) {
+                locks.push_back(canonical);
+              }
+            }
+          }
+        }
+      }
+    }
   }
+
+  const Value *wrapper = dtor_wrapper;
   const bool has_tracked_lifetime =
-      wrapper && raii_it->second.find(wrapper) != raii_it->second.end();
+      wrapper &&
+      (raii_it->second.find(wrapper) != raii_it->second.end() ||
+       (getUnderlyingObject(wrapper, 32) &&
+        raii_it->second.find(
+            getUnderlyingObject(wrapper, 32)->stripPointerCasts()) !=
+            raii_it->second.end()));
   if (locks.empty() && !has_tracked_lifetime &&
       m_thread_api->cppWrapperDestructorReleases(inst)) {
     for (const Value *lock : m_thread_api->getAnalysisLockIdentities(inst)) {
@@ -474,6 +578,16 @@ LockSetAnalysis::transferRAIIOwnership(const Instruction *inst,
   }
   case ThreadAPI::TD_UNIQUE_LOCK_LOCK:
     out.insert(first);
+    break;
+  case ThreadAPI::TD_SHARED_RDLOCK:
+    if (first && getUnderlyingRAIILock(inst, first) != nullptr) {
+      out.insert(first);
+    }
+    break;
+  case ThreadAPI::TD_SHARED_UNLOCK:
+    if (first && getUnderlyingRAIILock(inst, first) != nullptr) {
+      out.erase(first);
+    }
     break;
   case ThreadAPI::TD_CPP_LOCK_TRY:
     if (!is_must) {
@@ -597,6 +711,10 @@ LockID LockSetAnalysis::getCppWrapperLockValue(const Instruction *inst) const {
   case ThreadAPI::TD_SHARED_WRLOCK:
   case ThreadAPI::TD_SHARED_UNLOCK:
     if (call->arg_size() >= 1) {
+      if (LockID tracked =
+              getUnderlyingRAIILock(inst, call->getArgOperand(0))) {
+        return tracked;
+      }
       return getCanonicalLock(call->getArgOperand(0));
     }
     return nullptr;
@@ -622,8 +740,19 @@ LockID LockSetAnalysis::getCppWrapperLockValue(const Instruction *inst) const {
   case ThreadAPI::TD_SHARED_LOCK_DTOR:
   case ThreadAPI::TD_UNIQUE_LOCK_LOCK:
   case ThreadAPI::TD_UNIQUE_LOCK_UNLOCK:
+  case ThreadAPI::TD_CPP_LOCK_MOVE_ASSIGN:
     if (call->arg_size() >= 1) {
       return getUnderlyingRAIILock(inst, call->getArgOperand(0));
+    }
+    return nullptr;
+
+  case ThreadAPI::TD_CPP_LOCK_TRY:
+    if (call->arg_size() >= 1) {
+      if (LockID tracked =
+              getUnderlyingRAIILock(inst, call->getArgOperand(0))) {
+        return tracked;
+      }
+      return getCanonicalLock(call->getArgOperand(0));
     }
     return nullptr;
 
@@ -666,7 +795,9 @@ bool LockSetAnalysis::isLockOperation(const Instruction *inst) const {
 }
 
 LockID LockSetAnalysis::getLockValue(const Instruction *inst) const {
-  if (m_thread_api->isTDAcquire(inst) || m_thread_api->isTDRelease(inst)) {
+  if (m_thread_api->isTDAcquire(inst) || m_thread_api->isTDRelease(inst) ||
+      m_thread_api->isReadLockAcquire(inst) ||
+      m_thread_api->isWriteLockAcquire(inst)) {
     const auto *call = dyn_cast<CallBase>(inst);
     ThreadAPI::TD_TYPE type =
         call ? m_thread_api->getType(call) : ThreadAPI::TD_DUMMY;
@@ -681,12 +812,25 @@ LockID LockSetAnalysis::getLockValue(const Instruction *inst) const {
     case ThreadAPI::TD_SCOPED_LOCK_DTOR:
     case ThreadAPI::TD_SHARED_LOCK_CTOR:
     case ThreadAPI::TD_SHARED_LOCK_DTOR:
-      return getCanonicalLock(m_thread_api->getLockVal(inst));
+    case ThreadAPI::TD_CPP_LOCK_TRY:
+      if (LockID wrapper_lock = getCppWrapperLockValue(inst)) {
+        return wrapper_lock;
+      }
+      if (const Value *raw = m_thread_api->getLockVal(inst)) {
+        return getCanonicalLock(raw);
+      }
+      if (const Value *identity = m_thread_api->getAnalysisLockIdentity(inst)) {
+        return getCanonicalLock(identity);
+      }
+      return nullptr;
     default:
       if (const Value *identity = m_thread_api->getAnalysisLockIdentity(inst)) {
         return getCanonicalLock(identity);
       }
-      return getCanonicalLock(m_thread_api->getLockVal(inst));
+      if (const Value *raw = m_thread_api->getLockVal(inst)) {
+        return getCanonicalLock(raw);
+      }
+      return getCppWrapperLockValue(inst);
     }
   }
   return getCppWrapperLockValue(inst);

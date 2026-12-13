@@ -129,3 +129,38 @@ TEST_F(LockSetAnalysisTest, FailedTryDoesNotCreateSubsequentOrderEdge) {
             successors.end());
 }
 
+TEST_F(LockSetAnalysisTest, ReadReadAgainstWriteWriteRWLockReportsDeadlock) {
+  const char *source = R"(
+    declare i32 @pthread_rwlock_rdlock(i8*)
+    declare i32 @pthread_rwlock_wrlock(i8*)
+    declare i32 @pthread_rwlock_unlock(i8*)
+
+    @a = global i8 0
+    @b = global i8 0
+
+    define void @reader_pair() {
+    entry:
+      call i32 @pthread_rwlock_rdlock(i8* @a)
+      call i32 @pthread_rwlock_rdlock(i8* @b)
+      call i32 @pthread_rwlock_unlock(i8* @b)
+      call i32 @pthread_rwlock_unlock(i8* @a)
+      ret void
+    }
+
+    define void @writer_pair() {
+    entry:
+      call i32 @pthread_rwlock_wrlock(i8* @b)
+      call i32 @pthread_rwlock_wrlock(i8* @a)
+      call i32 @pthread_rwlock_unlock(i8* @a)
+      call i32 @pthread_rwlock_unlock(i8* @b)
+      ret void
+    }
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+  LockSetAnalysis lsa(*module);
+  lsa.analyze();
+  EXPECT_FALSE(lsa.detectDeadlockCycles().empty());
+}
+

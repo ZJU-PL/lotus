@@ -80,13 +80,18 @@ private:
   const LinuxKernelProcessModel &process_model_;
   std::vector<RCUCriticalSection> read_sections_;
   std::vector<RCUGracePeriod> grace_periods_;
+  std::map<const llvm::Instruction *,
+           std::set<std::pair<RCUFlavor, const llvm::Value *>>>
+      inst_must_rcu_sections_;
   mutable std::unordered_map<std::string, size_t> rcu_diagnostics_;
 
   void identifyReadSections();
   void identifyGracePeriods();
   void matchCallbacksToGracePeriods();
 
-  bool isWithinRCUSection(const llvm::Instruction *inst) const;
+  bool isWithinRCUSection(const llvm::Instruction *inst,
+                          RCUFlavor required_flavor = RCUFlavor::UNKNOWN,
+                          const llvm::Value *required_domain = nullptr) const;
   const RCUCriticalSection *
   getEnclosingSection(const llvm::Instruction *inst) const;
 };

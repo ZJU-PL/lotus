@@ -11,6 +11,7 @@
 
 #include "Concurrency/Core/ThreadFlowGraph.h"
 
+#include <algorithm>
 #include <cassert>
 #include <functional>
 #include <queue>
@@ -264,11 +265,15 @@ const Function *ThreadFlowGraph::getThreadEntry(ThreadID tid) const {
 
 std::vector<ThreadID> ThreadFlowGraph::getAllThreads() const {
   std::vector<ThreadID> threads;
-  threads.reserve(m_thread_entries.size());
+  threads.reserve(m_thread_entries.size() + m_thread_nodes.size());
   for (const auto &pair : m_thread_entries) {
     threads.push_back(pair.first);
   }
+  for (const auto &pair : m_thread_nodes) {
+    threads.push_back(pair.first);
+  }
   std::sort(threads.begin(), threads.end());
+  threads.erase(std::unique(threads.begin(), threads.end()), threads.end());
   return threads;
 }
 
@@ -906,7 +911,7 @@ bool ThreadFlowGraph::canNodeReachThread(const SyncNode *node,
   if (!m_scc_reachable_thread_mask.empty()) {
     auto bit_it = m_thread_to_bit.find(target_tid);
     if (bit_it == m_thread_to_bit.end()) {
-      return false;
+      return canThreadReach(src_tid, target_tid);
     }
     const size_t id = node->getNodeID();
     if (id < m_global_scc_id.size()) {

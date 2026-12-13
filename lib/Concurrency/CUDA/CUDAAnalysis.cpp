@@ -297,10 +297,11 @@ static bool isFullWarpMask(const CallBase *call) {
   return *mask == -1 || static_cast<uint64_t>(*mask) == 0xffffffffULL;
 }
 
-static const Instruction *getFirstBarrierInBlock(const BasicBlock *bb,
-                                                 ThreadAPI *thread_api) {
+static SmallVector<const Instruction *, 4>
+collectBarriersInBlock(const BasicBlock *bb, ThreadAPI *thread_api) {
+  SmallVector<const Instruction *, 4> barriers;
   if (!bb) {
-    return nullptr;
+    return barriers;
   }
   for (const Instruction &inst : *bb) {
     const auto *call = dyn_cast<CallBase>(&inst);
@@ -310,15 +311,42 @@ static const Instruction *getFirstBarrierInBlock(const BasicBlock *bb,
     ThreadAPI::TD_TYPE type = thread_api->getType(call);
     if (type == ThreadAPI::TD_CUDA_BARRIER ||
         type == ThreadAPI::TD_CUDA_WARP_BARRIER) {
-      return &inst;
+      barriers.push_back(&inst);
     }
   }
-  return nullptr;
+  return barriers;
 }
 
-static std::optional<uint32_t> getBranchLaneMask(const BranchInst *branch,
-                                                 bool take_true,
-                                                 uint32_t warp_size) {
+static bool isSingleWarpBlock(const LaunchDimensions &dimensions,
+                              uint32_t warp_size) {
+  if (warp_size == 0 || dimensions.hasSymbolicBlock()) {
+    return false;
+  }
+  const auto has_concrete_extent = [](const SymbolicDimension &dim,
+                                      uint64_t &extent) {
+    if (dim.kind != SymbolicValueKind::Constant || dim.constant == 0) {
+      return false;
+    }
+    extent = dim.constant;
+    return true;
+  };
+  uint64_t bx = 0;
+  uint64_t by = 0;
+  uint64_t bz = 0;
+  if (!has_concrete_extent(dimensions.block[0], bx) ||
+      !has_concrete_extent(dimensions.block[1], by) ||
+      !has_concrete_extent(dimensions.block[2], bz)) {
+    return false;
+  }
+  if (by != 1 || bz != 1) {
+    return false;
+  }
+  return bx <= warp_size;
+}
+
+static std::optional<uint32_t>
+getBranchLaneMask(const BranchInst *branch, bool take_true, uint32_t warp_size,
+                  const LaunchDimensions &dimensions) {
   const auto *compare = branch && branch->isConditional()
                             ? dyn_cast<ICmpInst>(branch->getCondition())
                             : nullptr;
@@ -334,8 +362,10 @@ static std::optional<uint32_t> getBranchLaneMask(const BranchInst *branch,
     predicate = ICmpInst::getSwappedPredicate(predicate);
   }
   const BuiltinKind kind = CUDASymbolicModel::classifyBuiltin(builtin);
+  const bool thread_idx_matches_lane =
+      kind == BuiltinKind::ThreadIdxX && isSingleWarpBlock(dimensions, warp_size);
   if (!constant ||
-      (kind != BuiltinKind::ThreadIdxX && kind != BuiltinKind::LaneId)) {
+      (kind != BuiltinKind::LaneId && !thread_idx_matches_lane)) {
     return std::nullopt;
   }
   uint32_t mask = 0;
@@ -996,28 +1026,106 @@ void CUDAAnalysis::analyzeKernel(const Function *kernel,
       }
       const BaseObjectInfo formal_info =
           CUDAMemoryModel::getBaseObjectInfo(pointer);
-      auto mapped = arguments.find(formal_info.primary());
-      if (mapped == arguments.end()) {
+      bool any_mapped = false;
+      BaseObjectInfo remapped_info;
+      SmallPtrSet<const Value *, 8> seen_objects;
+      const Value *single_actual = nullptr;
+      unsigned mapped_count = 0;
+
+      auto merge_base_info = [&](const BaseObjectInfo &src) {
+        for (const Value *obj : src.objects) {
+          if (obj && seen_objects.insert(obj).second) {
+            remapped_info.objects.push_back(obj);
+          }
+        }
+        remapped_info.ambiguous |= src.ambiguous;
+        remapped_info.unresolved |= src.unresolved;
+      };
+
+      for (const Value *formal_obj : formal_info.objects) {
+        auto mapped = arguments.find(formal_obj);
+        if (mapped != arguments.end()) {
+          any_mapped = true;
+          ++mapped_count;
+          single_actual = mapped->second;
+          merge_base_info(CUDAMemoryModel::getBaseObjectInfo(mapped->second));
+        } else if (formal_obj && seen_objects.insert(formal_obj).second) {
+          remapped_info.objects.push_back(formal_obj);
+        }
+      }
+      remapped_info.ambiguous |= formal_info.ambiguous;
+      remapped_info.unresolved |= formal_info.unresolved;
+      if (remapped_info.objects.size() > 1) {
+        remapped_info.ambiguous = true;
+      }
+      if (!any_mapped) {
         return;
       }
 
       AccessInfo &access = summary.accesses.back();
-      const Value *actual = mapped->second;
-      const BaseObjectInfo actual_info =
-          CUDAMemoryModel::getBaseObjectInfo(actual);
-      access.base_objects = actual_info.objects;
-      access.has_ambiguous_base = actual_info.ambiguous;
-      access.has_unresolved_base = actual_info.unresolved;
-      access.base = actual_info.primary();
-      access.pointer = actual;
-      const MemorySpaceInfo actual_space = CUDAMemoryModel::classify(actual);
-      access.space = actual_space.space;
-      access.exact_space = actual_space.exact;
-      access.address_space = actual_space.address_space;
-      access.alias_precision = actual_info.ambiguous || actual_info.unresolved
-                                   ? AliasPrecision::Ambiguous
-                                   : std::max(access.alias_precision,
-                                              AliasPrecision::SymbolicAffine);
+      access.base_objects = remapped_info.objects;
+      access.has_ambiguous_base = remapped_info.ambiguous;
+      access.has_unresolved_base = remapped_info.unresolved;
+      access.base = remapped_info.primary();
+      const bool single_unambiguous_mapping =
+          mapped_count == 1 && formal_info.objects.size() == 1 &&
+          !formal_info.ambiguous && !formal_info.unresolved && single_actual;
+      if (single_unambiguous_mapping) {
+        access.pointer = single_actual;
+        const MemorySpaceInfo actual_space =
+            CUDAMemoryModel::classify(single_actual);
+        access.space = actual_space.space;
+        access.exact_space = actual_space.exact;
+        access.address_space = actual_space.address_space;
+
+        const AffineAccessPattern actual_pattern =
+            CUDASymbolicModel::analyzeAddressPattern(
+                single_actual, m_module.getDataLayout());
+        if (!remapped_info.ambiguous && !remapped_info.unresolved &&
+            access.address_pattern.valid && access.address_pattern.exact &&
+            actual_pattern.valid && actual_pattern.exact) {
+          access.address_pattern.constant += actual_pattern.constant;
+          access.address_pattern.thread_idx_x += actual_pattern.thread_idx_x;
+          access.address_pattern.thread_idx_y += actual_pattern.thread_idx_y;
+          access.address_pattern.thread_idx_z += actual_pattern.thread_idx_z;
+          access.address_pattern.block_idx_x += actual_pattern.block_idx_x;
+          access.address_pattern.block_idx_y += actual_pattern.block_idx_y;
+          access.address_pattern.block_idx_z += actual_pattern.block_idx_z;
+          access.address_pattern.lane_id += actual_pattern.lane_id;
+          access.depends_on_thread_idx |=
+              actual_pattern.thread_idx_x != 0 ||
+              actual_pattern.thread_idx_y != 0 ||
+              actual_pattern.thread_idx_z != 0;
+          access.depends_on_block_idx |=
+              actual_pattern.block_idx_x != 0 ||
+              actual_pattern.block_idx_y != 0 ||
+              actual_pattern.block_idx_z != 0;
+          access.depends_on_lane_id |= actual_pattern.lane_id != 0;
+        } else {
+          access.address_pattern.valid = false;
+          access.address_pattern.exact = false;
+          access.exact_address = false;
+        }
+      } else {
+        access.address_pattern.valid = false;
+        access.address_pattern.exact = false;
+        access.exact_address = false;
+        access.has_ambiguous_base = true;
+        if (access.base) {
+          const MemorySpaceInfo remapped_space =
+              CUDAMemoryModel::classify(access.base);
+          if (remapped_space.space != MemorySpace::Unknown) {
+            access.space = remapped_space.space;
+            access.exact_space = false;
+            access.address_space = remapped_space.address_space;
+          }
+        }
+      }
+      access.alias_precision =
+          access.has_ambiguous_base || access.has_unresolved_base
+              ? AliasPrecision::Ambiguous
+              : std::max(access.alias_precision,
+                         AliasPrecision::SymbolicAffine);
       if (!m_abstract_state.access_facts.empty()) {
         CUDAAccessFact &fact = m_abstract_state.access_facts.back();
         fact.pointer = access.pointer;
@@ -1359,8 +1467,8 @@ void CUDAAnalysis::analyzeDivergence(KernelSummary &summary,
       for (const BasicBlock *reachable : collectReachableBlocks(
                branch->getSuccessor(succ_index), region.merge_block)) {
         region.region_blocks.push_back(reachable);
-        if (const Instruction *barrier =
-                getFirstBarrierInBlock(reachable, m_thread_api)) {
+        for (const Instruction *barrier :
+             collectBarriersInBlock(reachable, m_thread_api)) {
           region.nested_barriers.push_back(barrier);
           const auto *call = dyn_cast<CallBase>(barrier);
           const bool is_warp_barrier =
@@ -1383,7 +1491,8 @@ void CUDAAnalysis::analyzeDivergence(KernelSummary &summary,
           if (is_warp_barrier && m_device_config.sm_major >= 7 &&
               barrier_mask) {
             const auto branch_mask = getBranchLaneMask(
-                branch, succ_index == 0, m_device_config.warp_size);
+                branch, succ_index == 0, m_device_config.warp_size,
+                summary.dimensions);
             if (branch_mask && *branch_mask == *barrier_mask) {
               continue;
             }
@@ -1406,13 +1515,81 @@ void CUDAAnalysis::analyzeDivergence(KernelSummary &summary,
   }
 }
 
+static bool hasBarrierFreePath(
+    const Instruction *from, const Instruction *to,
+    const SmallPtrSetImpl<const Instruction *> &barriers) {
+  if (!from || !to) {
+    return true;
+  }
+  const BasicBlock *from_bb = from->getParent();
+  const BasicBlock *to_bb = to->getParent();
+  if (!from_bb || !to_bb || from_bb->getParent() != to_bb->getParent()) {
+    return true;
+  }
+
+  for (auto it = std::next(from->getIterator()), end = from_bb->end();
+       it != end; ++it) {
+    const Instruction *inst = &*it;
+    if (inst == to) {
+      return true;
+    }
+    if (barriers.count(inst)) {
+      return false;
+    }
+  }
+
+  SmallVector<const BasicBlock *, 16> worklist;
+  SmallPtrSet<const BasicBlock *, 32> visited;
+  for (const BasicBlock *succ : successors(from_bb)) {
+    if (visited.insert(succ).second) {
+      worklist.push_back(succ);
+    }
+  }
+
+  while (!worklist.empty()) {
+    const BasicBlock *bb = worklist.pop_back_val();
+    bool hit_barrier = false;
+    for (const Instruction &inst : *bb) {
+      if (&inst == to) {
+        return true;
+      }
+      if (barriers.count(&inst)) {
+        hit_barrier = true;
+        break;
+      }
+    }
+    if (hit_barrier) {
+      continue;
+    }
+    for (const BasicBlock *succ : successors(bb)) {
+      if (visited.insert(succ).second) {
+        worklist.push_back(succ);
+      }
+    }
+  }
+  return false;
+}
+
 static bool isOrderedBySynchronization(const AccessInfo &lhs,
                                        const AccessInfo &rhs,
                                        const KernelSummary &summary,
                                        SynchronizationScope required_scope,
-                                       const SyncControlInfo &control) {
+                                       const SyncControlInfo &control,
+                                       const DeviceConfig &device_config) {
+  if (!lhs.inst || !rhs.inst || lhs.inst == rhs.inst ||
+      lhs.inst->getFunction() != rhs.inst->getFunction()) {
+    return false;
+  }
+  const bool single_warp_block =
+      isSingleWarpBlock(summary.dimensions, device_config.warp_size);
+  SmallPtrSet<const Instruction *, 8> sufficient_barriers;
+  bool found_ordering_sync = false;
   for (const auto &sync : summary.synchronizations) {
-    if (!sync.inst || !sync.orders_memory) {
+    if (!sync.inst || !sync.orders_memory || !sync.execution_rendezvous ||
+        sync.participation != ParticipationKind::Exact) {
+      continue;
+    }
+    if (sync.inst->getFunction() != lhs.inst->getFunction()) {
       continue;
     }
     if (required_scope == SynchronizationScope::Device &&
@@ -1421,27 +1598,26 @@ static bool isOrderedBySynchronization(const AccessInfo &lhs,
       continue;
     }
     if (required_scope == SynchronizationScope::Block &&
-        sync.scope == SynchronizationScope::Warp &&
-        (lhs.space == MemorySpace::Shared ||
-         rhs.space == MemorySpace::Shared)) {
+        sync.scope == SynchronizationScope::Warp && !single_warp_block) {
       continue;
     }
     if (!ordersMemorySpace(sync.primitive, lhs.space) ||
         !ordersMemorySpace(sync.primitive, rhs.space)) {
       continue;
     }
-
-    const bool lhs_before = isBeforeSynchronization(lhs, sync, control);
-    const bool rhs_after = isAfterSynchronization(rhs, sync, control);
-    if (!lhs_before || !rhs_after) {
-      continue;
-    }
-    if (sync.execution_rendezvous &&
-        sync.participation == ParticipationKind::Exact) {
-      return true;
+    sufficient_barriers.insert(sync.inst);
+    if (isBeforeSynchronization(lhs, sync, control) &&
+        isAfterSynchronization(rhs, sync, control)) {
+      found_ordering_sync = true;
     }
   }
-  return false;
+  if (!found_ordering_sync) {
+    return false;
+  }
+  // Both directions must be separated by sufficient barriers so loop back-edges
+  // cannot allow iteration k+1 of lhs to race with iteration k of rhs.
+  return !hasBarrierFreePath(lhs.inst, rhs.inst, sufficient_barriers) &&
+         !hasBarrierFreePath(rhs.inst, lhs.inst, sufficient_barriers);
 }
 
 static bool hasWarpOnlyOrderingBetween(const AccessInfo &lhs,
@@ -1513,9 +1689,11 @@ static bool isSingleThreadGuarded(const AccessInfo &access,
     }
     const Value *builtin = compare->getOperand(0);
     const auto *constant = dyn_cast<ConstantInt>(compare->getOperand(1));
+    ICmpInst::Predicate predicate = compare->getPredicate();
     if (!constant) {
       builtin = compare->getOperand(1);
       constant = dyn_cast<ConstantInt>(compare->getOperand(0));
+      predicate = ICmpInst::getSwappedPredicate(predicate);
     }
     if (!constant || CUDASymbolicModel::classifyBuiltin(builtin) !=
                          BuiltinKind::ThreadIdxX) {
@@ -1528,7 +1706,6 @@ static bool isSingleThreadGuarded(const AccessInfo &access,
     if (in_true == in_false) {
       continue;
     }
-    const ICmpInst::Predicate predicate = compare->getPredicate();
     if ((in_true && predicate == ICmpInst::ICMP_EQ) ||
         (in_false && predicate == ICmpInst::ICMP_NE) ||
         (in_true && predicate == ICmpInst::ICMP_ULT &&
@@ -1728,10 +1905,12 @@ void CUDAAnalysis::analyzeRaces(KernelSummary &summary) {
         RaceDecision decision = evaluateRaceDecision(
             lhs, rhs, summary.dimensions, m_device_config, false, alias);
         if (decision.aliases) {
-          if (isOrderedBySynchronization(
-                  lhs, rhs, summary, SynchronizationScope::Block, control) ||
-              isOrderedBySynchronization(
-                  rhs, lhs, summary, SynchronizationScope::Block, control)) {
+          if (isOrderedBySynchronization(lhs, rhs, summary,
+                                         SynchronizationScope::Block, control,
+                                         m_device_config) ||
+              isOrderedBySynchronization(rhs, lhs, summary,
+                                         SynchronizationScope::Block, control,
+                                         m_device_config)) {
             continue;
           }
           if (lhs.is_atomic && rhs.is_atomic &&
@@ -1810,9 +1989,9 @@ void CUDAAnalysis::analyzeRaces(KernelSummary &summary) {
               cross_block ? SynchronizationScope::Device
                           : SynchronizationScope::Block;
           if (isOrderedBySynchronization(lhs, rhs, summary, required_scope,
-                                         control) ||
+                                         control, m_device_config) ||
               isOrderedBySynchronization(rhs, lhs, summary, required_scope,
-                                         control)) {
+                                         control, m_device_config)) {
             continue;
           }
           if (lhs.is_atomic && rhs.is_atomic &&

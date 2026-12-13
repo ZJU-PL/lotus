@@ -574,3 +574,44 @@ TEST_F(LinuxKernelAnalysisTest, RefinesConditionalLocksAndHonorsRWLockModes) {
   EXPECT_EQ(analysis.getResults().lock_order_inversions.size(), 3U);
   EXPECT_TRUE(analysis.getResults().lock_deadlocks.empty());
 }
+
+TEST_F(LinuxKernelAnalysisTest, ConditionalLockDoesNotProtectSharedDataRace) {
+  const char *source = R"(
+    @lock = global i8 0
+    @shared = global i32 0
+
+    declare void @spin_lock(i8*)
+    declare void @spin_unlock(i8*)
+
+    define void @writer(i1 %take_lock) {
+    entry:
+      br i1 %take_lock, label %locked, label %join
+    locked:
+      call void @spin_lock(i8* @lock)
+      br label %join
+    join:
+      store i32 1, i32* @shared, align 4
+      br i1 %take_lock, label %unlock, label %done
+    unlock:
+      call void @spin_unlock(i8* @lock)
+      br label %done
+    done:
+      ret void
+    }
+
+    define void @reader() {
+    entry:
+      call void @spin_lock(i8* @lock)
+      %v = load i32, i32* @shared, align 4
+      call void @spin_unlock(i8* @lock)
+      ret void
+    }
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+  LinuxKernelAnalysis analysis(*module);
+  analysis.runAnalysis();
+
+  EXPECT_FALSE(analysis.getResults().data_races.empty());
+}

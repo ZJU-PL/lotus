@@ -1,5 +1,6 @@
 #include "Concurrency/OpenMP/DataSharingAnalysis.h"
 
+#include <cctype>
 #include <deque>
 #include <set>
 
@@ -115,21 +116,29 @@ void DataSharingAnalysis::analyze() {
 
 DataSharingAttribute
 DataSharingAnalysis::parseAttribute(const std::string &attr_str) {
-  if (attr_str.find("firstprivate") != std::string::npos)
+  StringRef s(attr_str);
+  s = s.ltrim(" \t\r\n");
+  size_t end = 0;
+  while (end < s.size() && (std::isalnum(static_cast<unsigned char>(s[end])) ||
+                            s[end] == '_')) {
+    ++end;
+  }
+  StringRef keyword = s.slice(0, end);
+  if (keyword.equals_insensitive("firstprivate"))
     return DataSharingAttribute::Firstprivate;
-  if (attr_str.find("lastprivate") != std::string::npos)
+  if (keyword.equals_insensitive("lastprivate"))
     return DataSharingAttribute::Lastprivate;
-  if (attr_str.find("private") != std::string::npos)
+  if (keyword.equals_insensitive("private"))
     return DataSharingAttribute::Private;
-  if (attr_str.find("shared") != std::string::npos)
+  if (keyword.equals_insensitive("shared"))
     return DataSharingAttribute::Shared;
-  if (attr_str.find("copyin") != std::string::npos)
+  if (keyword.equals_insensitive("copyin"))
     return DataSharingAttribute::Copyin;
-  if (attr_str.find("copyout") != std::string::npos)
+  if (keyword.equals_insensitive("copyout"))
     return DataSharingAttribute::Copyout;
-  if (attr_str.find("linear") != std::string::npos)
+  if (keyword.equals_insensitive("linear"))
     return DataSharingAttribute::Linear;
-  if (attr_str.find("reduction") != std::string::npos)
+  if (keyword.equals_insensitive("reduction"))
     return DataSharingAttribute::Reduction;
   return DataSharingAttribute::None;
 }
@@ -261,7 +270,23 @@ void DataSharingAnalysis::addEntry(const Value *variable,
     return;
   }
 
-  m_variable_attributes[canonical] = attribute;
+  auto existing = m_variable_attributes.find(canonical);
+  if (existing == m_variable_attributes.end() ||
+      existing->second == DataSharingAttribute::None) {
+    m_variable_attributes[canonical] = attribute;
+  } else if (existing->second != attribute) {
+    auto isSharedLike = [](DataSharingAttribute attr) {
+      return attr == DataSharingAttribute::Shared ||
+             attr == DataSharingAttribute::SharedNoModify;
+    };
+    // Merge conflicting attributes conservatively: never downgrade a variable
+    // known to be shared in some region to Private/Firstprivate/Lastprivate.
+    if (isSharedLike(existing->second) || isSharedLike(attribute)) {
+      m_variable_attributes[canonical] = DataSharingAttribute::Shared;
+    } else if (attribute != DataSharingAttribute::None) {
+      m_variable_attributes[canonical] = DataSharingAttribute::Shared;
+    }
+  }
   int64_t offset = 0;
   bool precise = false;
   const Value *base =

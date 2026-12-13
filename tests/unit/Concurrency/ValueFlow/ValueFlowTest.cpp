@@ -931,4 +931,65 @@ TEST_F(ValueFlowTest,
   EXPECT_TRUE(sawJoinToFork);
 }
 
+TEST_F(ValueFlowTest, ThreadOverlayRequiresExcludingLockToMatchSpanLock) {
+  auto module = parseModule(R"(
+    declare i32 @pthread_mutex_lock(i8*)
+    declare i32 @pthread_mutex_unlock(i8*)
+
+    @lock_a = global i8 0
+    @lock_b = global i8 0
+    @slot = global i8* null
+    @first = global i8 0
+    @second = global i8 0
+
+    define void @writer() {
+    entry:
+      call i32 @pthread_mutex_lock(i8* @lock_b)
+      call i32 @pthread_mutex_lock(i8* @lock_a)
+      store i8* @first, i8** @slot
+      call i32 @pthread_mutex_unlock(i8* @lock_a)
+      call i32 @pthread_mutex_lock(i8* @lock_a)
+      store i8* @second, i8** @slot
+      call i32 @pthread_mutex_unlock(i8* @lock_a)
+      call i32 @pthread_mutex_unlock(i8* @lock_b)
+      ret void
+    }
+
+    define i8* @reader() {
+    entry:
+      call i32 @pthread_mutex_lock(i8* @lock_a)
+      %value = load i8*, i8** @slot
+      call i32 @pthread_mutex_unlock(i8* @lock_a)
+      ret i8* %value
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  auto built = buildThreadGraph(*module);
+  ASSERT_NE(built->graph, nullptr);
+
+  mhp::LockSetAnalysis locks(*module);
+  locks.analyze();
+
+  Function &writer = *module->getFunction("writer");
+  const StoreInst *firstStore = nthStore(writer, 0);
+  const LoadInst *load = firstLoad(*module->getFunction("reader"));
+  ASSERT_NE(firstStore, nullptr);
+  ASSERT_NE(load, nullptr);
+
+  auto *firstNode = findAccessNode<StoreSVFGNode>(*built->graph, firstStore);
+  auto *loadNode = findAccessNode<LoadSVFGNode>(*built->graph, load);
+  ASSERT_NE(firstNode, nullptr);
+  ASSERT_NE(loadNode, nullptr);
+
+  CrossFunctionMHP parallel;
+  ThreadAwareSVFGBuilder overlay(*built->graph, parallel, &locks);
+  overlay.build();
+
+  // Reader only holds @lock_a, which writer releases between the two stores.
+  // @lock_b spans both stores in writer, but does NOT exclude reader, so the
+  // first store's value can be observed by reader and must NOT be pruned.
+  EXPECT_TRUE(hasInterferenceEdge(firstNode, loadNode));
+}
+
 } // namespace

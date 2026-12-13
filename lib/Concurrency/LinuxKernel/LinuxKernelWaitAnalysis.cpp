@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include <llvm/Analysis/PostDominators.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 
@@ -217,15 +218,24 @@ LinuxKernelWaitAnalysis::findMissingWakeUps() const {
             continue;
           }
 
+          PostDominatorTree pdt;
+          pdt.recalculate(*const_cast<Function *>(&function));
           bool producer_wakes_queue = false;
           for (const KernelOperation &wake :
                process_model_.getAllOperations()) {
             if (wake.kind != OperationKind::WAKE_UP ||
                 wake.inst->getFunction() != &function ||
-                !process_model_.mayAlias(wait.wait_queue, wake.wait_queue)) {
+                !process_model_.mustAlias(wait.wait_queue, wake.wait_queue)) {
               continue;
             }
-            if (execution_graph_->happensBefore(&writer, wake.inst)) {
+            const bool wake_follows_writer =
+                wake.inst->getParent() == writer.getParent()
+                    ? writer.comesBefore(wake.inst)
+                    : (pdt.getNode(wake.inst->getParent()) != nullptr &&
+                       pdt.getNode(writer.getParent()) != nullptr &&
+                       pdt.dominates(wake.inst->getParent(),
+                                     writer.getParent()));
+            if (wake_follows_writer) {
               producer_wakes_queue = true;
               break;
             }

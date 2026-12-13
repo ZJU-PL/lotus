@@ -11,11 +11,13 @@
 #include <limits>
 #include <map>
 #include <set>
+#include <tuple>
 
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/Support/raw_ostream.h>
 
 using namespace llvm;
@@ -50,8 +52,8 @@ bool hasBranchWitness(const Instruction *inst) {
         }
         continue;
       }
-      if (isa<CastInst>(user) || isa<BinaryOperator>(user) ||
-          isa<SelectInst>(user) || isa<PHINode>(user)) {
+      if (isa<ZExtInst>(user) || isa<SExtInst>(user) ||
+          isa<BitCastInst>(user)) {
         worklist.push_back(user);
       }
     }
@@ -184,8 +186,8 @@ const BranchInst *getBranchWitness(const Instruction *inst) {
         }
         continue;
       }
-      if (isa<CastInst>(user) || isa<BinaryOperator>(user) ||
-          isa<SelectInst>(user) || isa<PHINode>(user)) {
+      if (isa<ZExtInst>(user) || isa<SExtInst>(user) ||
+          isa<BitCastInst>(user)) {
         worklist.push_back(user);
       }
     }
@@ -236,8 +238,8 @@ const ICmpInst *getAssumeWitnessCmp(const Instruction *inst) {
         }
       }
 
-      if (isa<CastInst>(user) || isa<BinaryOperator>(user) ||
-          isa<SelectInst>(user) || isa<PHINode>(user)) {
+      if (isa<ZExtInst>(user) || isa<SExtInst>(user) ||
+          isa<BitCastInst>(user)) {
         worklist.push_back(user);
       }
     }
@@ -605,6 +607,7 @@ void HappensBeforeAnalysis::analyze() {
   m_atomic_instructions.clear();
   m_sync_with.clear();
   m_extra_hb_successors.clear();
+  m_call_once_hb_edges.clear();
   m_post_dom_cache.clear();
   m_has_custom_hb_index = false;
   m_hb_topo_order.clear();
@@ -719,6 +722,7 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
     AtomicLocationKey location;
     mhp::ThreadID tid = std::numeric_limits<mhp::ThreadID>::max();
     bool is_store_like = false;
+    bool may_write_location = false;
     bool is_load_like = false;
     bool is_rmw = false;
     bool is_cmpxchg = false;
@@ -895,6 +899,9 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
         event.location = getExactAtomicLocation(inst);
         event.tid = m_mhp.getThreadID(inst);
         event.is_store_like = isStore(inst);
+        event.may_write_location =
+            isStore(inst) || isReadModifyWrite(inst) ||
+            isa<AtomicCmpXchgInst>(inst);
         event.is_load_like = isLoad(inst);
         event.is_rmw = isReadModifyWrite(inst);
         event.is_cmpxchg = isa<AtomicCmpXchgInst>(inst);
@@ -1169,6 +1176,46 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
     const Instruction *representative =
         atomic_events[loc_it->second.front()].inst;
 
+    auto mayAliasAtomicPointers = [&](const Value *p1,
+                                      const Value *p2) -> bool {
+      if (!p1 || !p2) {
+        return true;
+      }
+      const Value *s1 = p1->stripPointerCasts();
+      const Value *s2 = p2->stripPointerCasts();
+      if (s1 == s2) {
+        return true;
+      }
+      const DataLayout &DL = m_module.getDataLayout();
+      int64_t off1 = 0, off2 = 0;
+      const Value *b1 = GetPointerBaseWithConstantOffset(s1, off1, DL);
+      const Value *b2 = GetPointerBaseWithConstantOffset(s2, off2, DL);
+      if (b1 && b2) {
+        b1 = b1->stripPointerCasts();
+        b2 = b2->stripPointerCasts();
+        if (b1 == b2 && off1 != off2) {
+          return false;
+        }
+        const bool d1 = isa<AllocaInst>(b1) || isa<GlobalVariable>(b1);
+        const bool d2 = isa<AllocaInst>(b2) || isa<GlobalVariable>(b2);
+        if (d1 && d2 && b1 != b2) {
+          return false;
+        }
+      }
+      if (m_alias_analysis) {
+        return m_alias_analysis->mayAlias(p1, p2);
+      }
+      return true;
+    };
+    auto mayAliasAtomicLocation = [&](const Instruction *i1,
+                                      const Instruction *i2) -> bool {
+      if (i1 == i2 || sameAtomicLocation(i1, i2)) {
+        return true;
+      }
+      return mayAliasAtomicPointers(CppAtomics::getAtomicPointer(i1),
+                                    CppAtomics::getAtomicPointer(i2));
+    };
+
     const AtomicEvent *release_head = nullptr;
     std::vector<const AtomicEvent *> release_rmw_events;
     std::vector<const AtomicEvent *> release_sequence_tails;
@@ -1179,13 +1226,23 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
       }
       const Instruction *bucket_rep = atomic_events[bucket.second.front()].inst;
       if (representative != bucket_rep &&
-          !sameAtomicLocation(representative, bucket_rep)) {
+          !mayAliasAtomicLocation(representative, bucket_rep)) {
         continue;
       }
       for (size_t idx : bucket.second) {
         const AtomicEvent &event = atomic_events[idx];
-        if (!event.is_store_like ||
-            event.tid == std::numeric_limits<mhp::ThreadID>::max()) {
+        if (!event.may_write_location) {
+          continue;
+        }
+        if (event.tid == std::numeric_limits<mhp::ThreadID>::max()) {
+          // Unknown-thread competing writer prevents proving a unique release.
+          candidates.clear();
+          return candidates;
+        }
+        if (!event.is_store_like) {
+          // Non-modeled competing writer (e.g., cmpxchg with conditional
+          // outcome) cannot be ignored when proving uniqueness of the release.
+          non_release_stores.push_back(&event);
           continue;
         }
         if (!event.has_release) {
@@ -1275,6 +1332,19 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
         candidates.clear();
         return candidates;
       }
+      // Enforce same-thread release-sequence ordering for fence-anchored
+      // release stores as well, so cross-thread monotonic RMWs cannot piggyback.
+      const mhp::ThreadID anchor_tid = m_mhp.getThreadID(entry.second);
+      for (const AtomicEvent *rmw_candidate : release_sequence_tails) {
+        if (rmw_candidate->inst == entry.second) {
+          continue;
+        }
+        if (rmw_candidate->tid != anchor_tid ||
+            !hasProgramOrder(entry.second, rmw_candidate->inst)) {
+          candidates.clear();
+          return candidates;
+        }
+      }
       candidates.emplace_back(entry.first, entry.second);
     }
 
@@ -1293,23 +1363,73 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
           const ConstantInt *witness_value) {
         if (!release || !witness_value)
           return true;
+        const Instruction *location_rep =
+            atomic_events[events_by_location.at(location).front()].inst;
+        const Value *loc_ptr = CppAtomics::getAtomicPointer(location_rep);
+        auto mayAliasPtr = [&](const Value *p1, const Value *p2) -> bool {
+          if (!p1 || !p2) {
+            return true;
+          }
+          const Value *s1 = p1->stripPointerCasts();
+          const Value *s2 = p2->stripPointerCasts();
+          if (s1 == s2) {
+            return true;
+          }
+          const DataLayout &DL = m_module.getDataLayout();
+          int64_t off1 = 0, off2 = 0;
+          const Value *b1 = GetPointerBaseWithConstantOffset(s1, off1, DL);
+          const Value *b2 = GetPointerBaseWithConstantOffset(s2, off2, DL);
+          if (b1 && b2) {
+            b1 = b1->stripPointerCasts();
+            b2 = b2->stripPointerCasts();
+            if (b1 == b2 && off1 != off2) {
+              return false;
+            }
+            const bool d1 = isa<AllocaInst>(b1) || isa<GlobalVariable>(b1);
+            const bool d2 = isa<AllocaInst>(b2) || isa<GlobalVariable>(b2);
+            if (d1 && d2 && b1 != b2) {
+              return false;
+            }
+          }
+          return !m_alias_analysis || m_alias_analysis->mayAlias(p1, p2);
+        };
         for (const auto &bucket : events_by_location) {
           if (bucket.second.empty())
             continue;
           const Instruction *bucket_rep =
               atomic_events[bucket.second.front()].inst;
-          const Instruction *location_rep =
-              atomic_events[events_by_location.at(location).front()].inst;
           if (bucket_rep != location_rep &&
-              !sameAtomicLocation(bucket_rep, location_rep))
+              !sameAtomicLocation(bucket_rep, location_rep) &&
+              !mayAliasPtr(CppAtomics::getAtomicPointer(bucket_rep), loc_ptr))
             continue;
           for (size_t idx : bucket.second) {
             const AtomicEvent &event = atomic_events[idx];
-            if (!event.is_store_like || event.inst == release)
+            if (!event.may_write_location || event.inst == release)
               continue;
             const ConstantInt *stored = getAtomicStoredConstant(event.inst);
             if (!stored || constantIntsEqual(stored, witness_value))
               return true;
+          }
+        }
+        // Check non-atomic stores in the module that may write the witness
+        // value to the same atomic location.
+        for (const Function &F : m_module) {
+          if (F.isDeclaration()) {
+            continue;
+          }
+          for (const Instruction &inst : instructions(F)) {
+            const auto *store = dyn_cast<StoreInst>(&inst);
+            if (!store || store->isAtomic() || &inst == release) {
+              continue;
+            }
+            if (!mayAliasPtr(store->getPointerOperand(), loc_ptr)) {
+              continue;
+            }
+            const ConstantInt *stored =
+                dyn_cast<ConstantInt>(store->getValueOperand());
+            if (!stored || constantIntsEqual(stored, witness_value)) {
+              return true;
+            }
           }
         }
         return false;
@@ -1578,10 +1698,13 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
                   for (mhp::SyncNode *suffix_node :
                        tfg.getNodes(suffix, target_tid)) {
                     if (suffix_node->getCallContextID() !=
-                        target_node->getCallContextID()) {
+                            target_node->getCallContextID() ||
+                        !m_mhp.joinEdgeMustOrderTarget(target_node,
+                                                       suffix_node)) {
                       continue;
                     }
                     addExtraHBEdge(callback_node, suffix_node);
+                    m_call_once_hb_edges.insert({callback_node, suffix_node});
                     emitted = true;
                   }
                 }
@@ -1605,12 +1728,39 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
 
   size_t latch_edges = 0;
   size_t deferred_latch_relations = 0;
+  auto mayAliasLatch = [&](const Instruction *inst1,
+                           const Instruction *inst2) -> bool {
+    if (sameLatch(inst1, inst2)) {
+      return true;
+    }
+    const auto *c1 = dyn_cast_or_null<CallBase>(inst1);
+    const auto *c2 = dyn_cast_or_null<CallBase>(inst2);
+    if (!c1 || !c2 || c1->arg_size() < 1 || c2->arg_size() < 1) {
+      return true;
+    }
+    const Value *l1 = c1->getArgOperand(0)->stripPointerCasts();
+    const Value *l2 = c2->getArgOperand(0)->stripPointerCasts();
+    if (l1 == l2) {
+      return true;
+    }
+    const Value *b1 = getUnderlyingObject(l1);
+    const Value *b2 = getUnderlyingObject(l2);
+    if (b1 && b2) {
+      b1 = b1->stripPointerCasts();
+      b2 = b2->stripPointerCasts();
+      if ((isa<AllocaInst>(b1) || isa<GlobalVariable>(b1)) &&
+          (isa<AllocaInst>(b2) || isa<GlobalVariable>(b2)) && b1 != b2) {
+        return false;
+      }
+    }
+    return !m_alias_analysis || m_alias_analysis->mayAlias(l1, l2);
+  };
   auto countMatchingLatches =
       [&](const Instruction *inst,
           const std::vector<const Instruction *> &candidates) {
         size_t count = 0;
         for (const Instruction *candidate : candidates) {
-          if (sameLatch(inst, candidate)) {
+          if (mayAliasLatch(inst, candidate)) {
             ++count;
           }
         }
@@ -1680,6 +1830,64 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
       continue;
     }
 
+    auto mayAliasLockIdentity = [&](const Instruction *lhs,
+                                    const Instruction *rhs) -> bool {
+      if (sameLockIdentity(lhs, rhs)) {
+        return true;
+      }
+      if (!lhs || !rhs) {
+        return true;
+      }
+      auto getLockPtr = [&](const Instruction *inst) -> const Value * {
+        if (threadAPI->isTDCondWait(inst)) {
+          return threadAPI->getCondMutex(inst);
+        }
+        if (const Value *id = threadAPI->getAnalysisLockIdentity(inst)) {
+          return id;
+        }
+        return threadAPI->getLockVal(inst);
+      };
+      const Value *p1 = getLockPtr(lhs);
+      const Value *p2 = getLockPtr(rhs);
+      if (!p1 || !p2) {
+        return true;
+      }
+      p1 = p1->stripPointerCasts();
+      p2 = p2->stripPointerCasts();
+      if (p1 == p2) {
+        return true;
+      }
+      const Value *b1 = getUnderlyingObject(p1);
+      const Value *b2 = getUnderlyingObject(p2);
+      if (b1 && b2) {
+        b1 = b1->stripPointerCasts();
+        b2 = b2->stripPointerCasts();
+        if ((isa<AllocaInst>(b1) || isa<GlobalVariable>(b1)) &&
+            (isa<AllocaInst>(b2) || isa<GlobalVariable>(b2)) && b1 != b2) {
+          return false;
+        }
+      }
+      return !m_alias_analysis || m_alias_analysis->mayAlias(p1, p2);
+    };
+
+    auto dominatesInThread = [&](const Instruction *dom_inst,
+                                 const Instruction *target_inst,
+                                 mhp::ThreadID tid) -> bool {
+      auto dom_nodes = tfg.getNodes(dom_inst, tid);
+      auto target_nodes = tfg.getNodes(target_inst, tid);
+      if (dom_nodes.empty() || target_nodes.empty()) {
+        return false;
+      }
+      for (const mhp::SyncNode *dn : dom_nodes) {
+        for (const mhp::SyncNode *tn : target_nodes) {
+          if (!m_mhp.joinEdgeMustOrderTarget(dn, tn)) {
+            return false;
+          }
+        }
+      }
+      return true;
+    };
+
     std::vector<const Instruction *> child_acquires;
     std::vector<const Instruction *> parent_acquires;
     std::vector<const Instruction *> parent_releases;
@@ -1693,7 +1901,7 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
       if (candidate_tid == child_tid) {
         child_acquires.push_back(candidate);
       } else if (candidate_tid == parent_tid &&
-                 hasProgramOrder(candidate, fork_inst)) {
+                 dominatesInThread(candidate, fork_inst, parent_tid)) {
         parent_acquires.push_back(candidate);
       }
     }
@@ -1714,19 +1922,35 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
       continue;
     }
 
-    bool parent_released_before_fork = false;
+    bool parent_released_before_release = false;
     for (const Instruction *candidate : lock_releases) {
-      if (!sameLockIdentity(candidate, acquire) ||
+      if (candidate == parent_releases.front() ||
+          !mayAliasLockIdentity(candidate, acquire) ||
           m_mhp.getThreadID(candidate) != parent_tid) {
         continue;
       }
       if (hasProgramOrder(parent_acquires.front(), candidate) &&
-          hasProgramOrder(candidate, fork_inst)) {
-        parent_released_before_fork = true;
+          hasProgramOrder(candidate, parent_releases.front())) {
+        parent_released_before_release = true;
         break;
       }
     }
-    if (parent_released_before_fork) {
+    // pthread_cond_wait atomically releases the mutex while waiting, allowing
+    // the child to acquire the mutex BEFORE parent_releases.front()!
+    if (!parent_released_before_release) {
+      for (const Instruction *wait_inst : cond_waits) {
+        if (!wait_inst || m_mhp.getThreadID(wait_inst) != parent_tid ||
+            !mayAliasLockIdentity(wait_inst, acquire)) {
+          continue;
+        }
+        if (hasProgramOrder(parent_acquires.front(), wait_inst) &&
+            hasProgramOrder(wait_inst, parent_releases.front())) {
+          parent_released_before_release = true;
+          break;
+        }
+      }
+    }
+    if (parent_released_before_release) {
       ++deferred_mutex_relations;
       continue;
     }
@@ -1734,7 +1958,7 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
     bool parent_reacquired_after_fork = false;
     for (const Instruction *candidate : lock_acquires) {
       if (candidate == parent_acquires.front() ||
-          !sameLockIdentity(candidate, acquire) ||
+          !mayAliasLockIdentity(candidate, acquire) ||
           m_mhp.getThreadID(candidate) != parent_tid) {
         continue;
       }
@@ -1753,8 +1977,7 @@ void HappensBeforeAnalysis::buildSynchronizesWith() {
     for (const Instruction *candidate : lock_acquires) {
       if (candidate == child_acquires.front() ||
           candidate == parent_acquires.front() ||
-          !sameLockIdentity(candidate, acquire) ||
-          !isSingleExecutionSite(candidate)) {
+          !mayAliasLockIdentity(candidate, acquire)) {
         continue;
       }
       if (!hasProgramOrder(candidate, fork_inst)) {
@@ -2184,24 +2407,70 @@ bool HappensBeforeAnalysis::canReach(const mhp::SyncNode *start,
   const int end_topo =
       tfg.hasReachabilityIndex() ? tfg.getGlobalTopologicalOrder(end) : -1;
 
-  m_bfs_queue.clear();
-  m_bfs_queue.push_back(start);
-  m_visit_stamp[start->getNodeID()] = stamp;
+  constexpr uint64_t kMergedContextBit = uint64_t{1} << 63;
+  auto mustOrderNode = [&](const mhp::SyncNode *dom,
+                           const mhp::SyncNode *target) -> bool {
+    if (!dom) {
+      return true;
+    }
+    if (dom == target) {
+      return true;
+    }
+    return m_mhp.joinEdgeMustOrderTarget(dom, target);
+  };
+  auto isSyncOrderedTFGEdge = [&](const mhp::SyncNode *from,
+                                  const mhp::SyncNode *to) -> bool {
+    return tfg.hasEdgeKind(from, to, mhp::EdgeKind::Join) ||
+           tfg.hasEdgeKind(from, to, mhp::EdgeKind::Barrier) ||
+           tfg.hasEdgeKind(from, to, mhp::EdgeKind::TaskWait) ||
+           tfg.hasEdgeKind(from, to, mhp::EdgeKind::TaskCompletion);
+  };
+  auto createEdgeAllowed = [&](const mhp::SyncNode *from) -> bool {
+    if ((start->getCallContextID() & kMergedContextBit) != 0 ||
+        (from->getCallContextID() & kMergedContextBit) != 0) {
+      return false;
+    }
+    if (m_mhp.isMultiInstanceThread(from->getThreadID())) {
+      return false;
+    }
+    return !tfg.canReach(from, start);
+  };
 
-  for (size_t head = 0; head < m_bfs_queue.size(); ++head) {
-    const mhp::SyncNode *current = m_bfs_queue[head];
-    const bool has_join_out =
-        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Join);
+  struct BFSState {
+    const mhp::SyncNode *node = nullptr;
+    const mhp::SyncNode *req_dom = nullptr;
+  };
+  std::vector<BFSState> queue;
+  std::set<std::pair<size_t, const mhp::SyncNode *>> visited;
+  queue.push_back({start, nullptr});
+  visited.insert({start->getNodeID(), nullptr});
+
+  for (size_t head = 0; head < queue.size(); ++head) {
+    const mhp::SyncNode *current = queue[head].node;
+    const mhp::SyncNode *req_dom = queue[head].req_dom;
+    const bool has_create_out =
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Create);
+    const bool has_sync_out =
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Join) ||
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Barrier) ||
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::TaskWait) ||
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::TaskCompletion);
     for (mhp::SyncNode *succ : current->getSuccessors()) {
-      if (has_join_out && tfg.hasEdgeKind(current, succ, mhp::EdgeKind::Join) &&
-          !m_mhp.joinEdgeMustOrderTarget(succ, end)) {
+      const bool is_create =
+          has_create_out && tfg.hasEdgeKind(current, succ, mhp::EdgeKind::Create);
+      const bool is_sync = has_sync_out && isSyncOrderedTFGEdge(current, succ);
+      if (is_create && !createEdgeAllowed(current)) {
         continue;
       }
-      if (succ == end) {
-        return true;
+      if ((is_create || is_sync) && !mustOrderNode(req_dom, current)) {
+        continue;
       }
-      const size_t sid = succ->getNodeID();
-      if (m_visit_stamp[sid] == stamp) {
+      const mhp::SyncNode *next_req_dom =
+          is_sync ? succ : (is_create ? nullptr : req_dom);
+      if (succ == end) {
+        if (mustOrderNode(next_req_dom, end)) {
+          return true;
+        }
         continue;
       }
       if (tfg.hasReachabilityIndex()) {
@@ -2215,8 +2484,9 @@ bool HappensBeforeAnalysis::canReach(const mhp::SyncNode *start,
           }
         }
       }
-      m_visit_stamp[sid] = stamp;
-      m_bfs_queue.push_back(succ);
+      if (visited.insert({succ->getNodeID(), next_req_dom}).second) {
+        queue.push_back({succ, next_req_dom});
+      }
     }
   }
 
@@ -2248,35 +2518,83 @@ bool HappensBeforeAnalysis::canReachWithHB(const mhp::SyncNode *start,
     }
   }
 
-  const size_t max_id = tfg.getMaxNodeID();
-  if (m_visit_stamp.size() < max_id) {
-    m_visit_stamp.assign(max_id, 0);
-  }
-  if (++m_current_stamp == 0) {
-    std::fill(m_visit_stamp.begin(), m_visit_stamp.end(), 0);
-    m_current_stamp = 1;
-  }
-  const uint32_t stamp = m_current_stamp;
   const int end_topo = m_has_custom_hb_index ? getHBTopologicalOrder(end) : -1;
+  ThreadAPI *threadAPI = ThreadAPI::getThreadAPI();
+  constexpr uint64_t kMergedContextBit = uint64_t{1} << 63;
 
-  m_bfs_queue.clear();
-  m_bfs_queue.push_back(start);
-  m_visit_stamp[start->getNodeID()] = stamp;
+  auto mustOrderNode = [&](const mhp::SyncNode *dom,
+                           const mhp::SyncNode *target) -> bool {
+    if (!dom || dom == target) {
+      return true;
+    }
+    return m_mhp.joinEdgeMustOrderTarget(dom, target);
+  };
+  auto isSyncOrderedTFGEdge = [&](const mhp::SyncNode *from,
+                                  const mhp::SyncNode *to) -> bool {
+    return tfg.hasEdgeKind(from, to, mhp::EdgeKind::Join) ||
+           tfg.hasEdgeKind(from, to, mhp::EdgeKind::Barrier) ||
+           tfg.hasEdgeKind(from, to, mhp::EdgeKind::TaskWait) ||
+           tfg.hasEdgeKind(from, to, mhp::EdgeKind::TaskCompletion);
+  };
+  auto createEdgeAllowed = [&](const mhp::SyncNode *from) -> bool {
+    if ((start->getCallContextID() & kMergedContextBit) != 0 ||
+        (from->getCallContextID() & kMergedContextBit) != 0) {
+      return false;
+    }
+    if (m_mhp.isMultiInstanceThread(from->getThreadID())) {
+      return false;
+    }
+    return !tfg.canReach(from, start);
+  };
 
-  for (size_t head = 0; head < m_bfs_queue.size(); ++head) {
-    const mhp::SyncNode *current = m_bfs_queue[head];
-    const bool has_join_out =
-        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Join);
+  struct HBState {
+    const mhp::SyncNode *node = nullptr;
+    const mhp::SyncNode *req_dom = nullptr;
+    bool via_call_once_call = false;
+  };
+  std::vector<HBState> queue;
+  std::set<std::tuple<size_t, const mhp::SyncNode *, bool>> visited;
+  queue.push_back({start, nullptr, false});
+  visited.insert({start->getNodeID(), nullptr, false});
+
+  for (size_t head = 0; head < queue.size(); ++head) {
+    const mhp::SyncNode *current = queue[head].node;
+    const mhp::SyncNode *req_dom = queue[head].req_dom;
+    const bool via_call_once_call = queue[head].via_call_once_call;
+    const bool current_is_call_once =
+        threadAPI && current->getInstruction() &&
+        threadAPI->getType(current->getInstruction()) ==
+            ThreadAPI::TD_CALL_ONCE;
+    const bool has_create_out =
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Create);
+    const bool has_sync_out =
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Join) ||
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Barrier) ||
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::TaskWait) ||
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::TaskCompletion);
+    const bool has_call_out =
+        current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Call);
+
     for (mhp::SyncNode *succ : current->getSuccessors()) {
-      if (has_join_out && tfg.hasEdgeKind(current, succ, mhp::EdgeKind::Join) &&
-          !m_mhp.joinEdgeMustOrderTarget(succ, end)) {
+      const bool is_create =
+          has_create_out && tfg.hasEdgeKind(current, succ, mhp::EdgeKind::Create);
+      const bool is_sync = has_sync_out && isSyncOrderedTFGEdge(current, succ);
+      if (is_create && !createEdgeAllowed(current)) {
         continue;
       }
-      if (succ == end) {
-        return true;
+      if ((is_create || is_sync) && !mustOrderNode(req_dom, current)) {
+        continue;
       }
-      const size_t sid = succ->getNodeID();
-      if (m_visit_stamp[sid] == stamp) {
+      const mhp::SyncNode *next_req_dom =
+          is_sync ? succ : (is_create ? nullptr : req_dom);
+      const bool next_via_call_once =
+          via_call_once_call ||
+          (current_is_call_once && has_call_out &&
+           tfg.hasEdgeKind(current, succ, mhp::EdgeKind::Call));
+      if (succ == end) {
+        if (mustOrderNode(next_req_dom, end)) {
+          return true;
+        }
         continue;
       }
       if (m_has_custom_hb_index) {
@@ -2287,21 +2605,28 @@ bool HappensBeforeAnalysis::canReachWithHB(const mhp::SyncNode *start,
           continue;
         }
       }
-      m_visit_stamp[sid] = stamp;
-      m_bfs_queue.push_back(succ);
+      if (visited
+              .insert({succ->getNodeID(), next_req_dom, next_via_call_once})
+              .second) {
+        queue.push_back({succ, next_req_dom, next_via_call_once});
+      }
     }
 
     auto extra_it = m_extra_hb_successors.find(current);
     if (extra_it == m_extra_hb_successors.end()) {
       continue;
     }
+    if (!mustOrderNode(req_dom, current)) {
+      continue;
+    }
     for (const mhp::SyncNode *succ : extra_it->second) {
+      if (via_call_once_call &&
+          m_call_once_hb_edges.count({current, succ}) != 0) {
+        continue;
+      }
+      const mhp::SyncNode *next_req_dom = succ;
       if (succ == end) {
         return true;
-      }
-      const size_t sid = succ->getNodeID();
-      if (m_visit_stamp[sid] == stamp) {
-        continue;
       }
       if (m_has_custom_hb_index) {
         if (!canThreadReachHB(succ->getThreadID(), end->getThreadID())) {
@@ -2311,8 +2636,9 @@ bool HappensBeforeAnalysis::canReachWithHB(const mhp::SyncNode *start,
           continue;
         }
       }
-      m_visit_stamp[sid] = stamp;
-      m_bfs_queue.push_back(succ);
+      if (visited.insert({succ->getNodeID(), next_req_dom, false}).second) {
+        queue.push_back({succ, next_req_dom, false});
+      }
     }
   }
 
@@ -2605,6 +2931,17 @@ bool HappensBeforeAnalysis::samePromiseFuturePair(
   if (promise_state == future_state) {
     return true;
   }
+  const DataLayout &DL = m_module.getDataLayout();
+  int64_t p_off = 0;
+  int64_t f_off = 0;
+  const Value *p_base =
+      GetPointerBaseWithConstantOffset(promise_state, p_off, DL);
+  const Value *f_base =
+      GetPointerBaseWithConstantOffset(future_state, f_off, DL);
+  if (p_base && f_base && p_off == f_off &&
+      p_base->stripPointerCasts() == f_base->stripPointerCasts()) {
+    return true;
+  }
   return m_alias_analysis &&
          m_alias_analysis->mustAlias(promise_state, future_state);
 }
@@ -2778,14 +3115,49 @@ const Value *HappensBeforeAnalysis::traceSharedState(const Value *value) const {
     } else if (const auto *select = dyn_cast<SelectInst>(current)) {
       worklist.push_back(select->getTrueValue());
       worklist.push_back(select->getFalseValue());
+    } else if (const auto *gep = dyn_cast<GEPOperator>(current)) {
+      const DataLayout &DL = m_module.getDataLayout();
+      int64_t offset = 0;
+      const Value *base = GetPointerBaseWithConstantOffset(gep, offset, DL);
+      if (!base || !gep->hasAllConstantIndices()) {
+        ambiguous = true;
+        break;
+      }
+      if (offset == 0) {
+        worklist.push_back(base);
+      } else {
+        // Non-zero constant-offset field/element: preserve distinct identity
+        // instead of collapsing to the aggregate base.
+        const Value *candidate = gep->stripPointerCasts();
+        if (!resolved) {
+          resolved = candidate;
+        } else if (resolved != candidate) {
+          int64_t res_off = 0;
+          const Value *res_base =
+              GetPointerBaseWithConstantOffset(resolved, res_off, DL);
+          if (!(res_base &&
+                res_base->stripPointerCasts() == base->stripPointerCasts() &&
+                res_off == offset) &&
+              !(m_alias_analysis &&
+                m_alias_analysis->mustAlias(resolved, candidate))) {
+            ambiguous = true;
+          }
+        }
+      }
     } else if (const auto *cb = dyn_cast<CallBase>(current)) {
-      if (cb->arg_size() >= 1) {
+      const Function *callee = cb->getCalledFunction();
+      const StringRef name = callee ? callee->getName() : StringRef{};
+      if (cb->arg_size() >= 1 &&
+          (name.contains("promise") || name.contains("future") ||
+           name.contains("get_future") || name.contains("share"))) {
         worklist.push_back(cb->getArgOperand(0));
+      } else {
+        ambiguous = true;
       }
-    } else if (const auto *inst = dyn_cast<Instruction>(current)) {
-      for (const Use &operand : inst->operands()) {
-        worklist.push_back(operand.get());
-      }
+    } else if (const auto *cast_inst = dyn_cast<CastInst>(current)) {
+      worklist.push_back(cast_inst->getOperand(0));
+    } else if (isa<Instruction>(current)) {
+      ambiguous = true;
     }
   }
 

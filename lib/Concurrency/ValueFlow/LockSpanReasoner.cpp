@@ -1,5 +1,6 @@
 #include "Concurrency/ValueFlow/LockSpanReasoner.h"
 
+#include "Concurrency/API/ThreadAPI.h"
 #include "Concurrency/LockSet/LockSetAnalysis.h"
 
 #include <utility>
@@ -11,7 +12,10 @@
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Function.h>
+#include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instruction.h>
+#include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 
 using namespace llvm;
 
@@ -24,25 +28,30 @@ LockSpanReasoner::~LockSpanReasoner() = default;
 
 bool LockSpanReasoner::inSameSpan(const Instruction *lhs,
                                   const Instruction *rhs) {
+  return inSameSpan(lhs, rhs, nullptr);
+}
+
+bool LockSpanReasoner::inSameSpan(const Instruction *lhs,
+                                  const Instruction *rhs,
+                                  const Value *lock) {
   if (!locks_ || !lhs || !rhs)
     return false;
-  if (lhs == rhs)
-    return true;
 
   const bool lhsFirst = std::less<const Instruction *>()(lhs, rhs);
-  const auto key =
-      lhsFirst ? std::make_pair(lhs, rhs) : std::make_pair(rhs, lhs);
+  const auto key = lhsFirst ? std::make_tuple(lhs, rhs, lock)
+                            : std::make_tuple(rhs, lhs, lock);
   auto cached = sameSpanCache_.find(key);
   if (cached != sameSpanCache_.end())
     return cached->second;
 
-  const bool sameSpan = computeSameSpan(lhs, rhs);
+  const bool sameSpan = computeSameSpan(lhs, rhs, lock);
   sameSpanCache_.emplace(key, sameSpan);
   return sameSpan;
 }
 
 bool LockSpanReasoner::computeSameSpan(const Instruction *lhs,
-                                       const Instruction *rhs) {
+                                       const Instruction *rhs,
+                                       const Value *requiredLock) {
   if (!lhs->getFunction() || lhs->getFunction() != rhs->getFunction())
     return false;
 
@@ -53,7 +62,9 @@ bool LockSpanReasoner::computeSameSpan(const Instruction *lhs,
   if (rhsKeys.empty())
     return false;
 
-  for (const SpanKey &lhsKey : lhsKeys)
+  for (const SpanKey &lhsKey : lhsKeys) {
+    if (requiredLock && !locks_->locksMustAlias(lhsKey.lock, requiredLock))
+      continue;
     for (const SpanKey &rhsKey : rhsKeys) {
       if (!(lhsKey == rhsKey))
         continue;
@@ -61,24 +72,138 @@ bool LockSpanReasoner::computeSameSpan(const Instruction *lhs,
         continue;
       return true;
     }
+  }
   return false;
+}
+
+bool LockSpanReasoner::calleeMayReleaseLock(const Function *callee,
+                                            const Value *lock) {
+  if (!callee)
+    return true;
+  const auto cacheKey = std::make_pair(callee, lock);
+  auto cached = calleeMayReleaseCache_.find(cacheKey);
+  if (cached != calleeMayReleaseCache_.end())
+    return cached->second;
+
+  ThreadAPI *api = ThreadAPI::getThreadAPI();
+  std::unordered_set<const Function *> visited;
+  SmallVector<const Function *, 16> worklist;
+  worklist.push_back(callee);
+  visited.insert(callee);
+
+  bool mayRelease = false;
+  while (!worklist.empty() && !mayRelease) {
+    const Function *fn = worklist.pop_back_val();
+    if (!fn || fn->isDeclaration()) {
+      mayRelease = true;
+      break;
+    }
+    for (const Instruction &inst : instructions(fn)) {
+      const auto *call = dyn_cast<CallBase>(&inst);
+      if (!call)
+        continue;
+      if (api->isTDCondWait(call)) {
+        const Value *condMutex = api->getCondMutex(call);
+        if (!condMutex || locks_->locksMayAlias(lock, condMutex)) {
+          mayRelease = true;
+          break;
+        }
+        continue;
+      }
+      if (api->isTDRelease(call)) {
+        const Value *relLock = api->getAnalysisLockIdentity(call);
+        if (!relLock || locks_->locksMayAlias(lock, relLock)) {
+          mayRelease = true;
+          break;
+        }
+        continue;
+      }
+      if (api->isTDAcquire(call) || api->isTDCondSignal(call) ||
+          api->isTDCondBroadcast(call)) {
+        continue;
+      }
+      const Function *nested = api->getCallee(call);
+      if (!nested) {
+        mayRelease = true;
+        break;
+      }
+      if (nested->isDeclaration()) {
+        if (isa<DbgInfoIntrinsic>(call) || call->doesNotAccessMemory() ||
+            call->onlyReadsMemory() || nested->doesNotAccessMemory() ||
+            nested->onlyReadsMemory()) {
+          continue;
+        }
+        mayRelease = true;
+        break;
+      }
+      if (visited.insert(nested).second)
+        worklist.push_back(nested);
+    }
+  }
+
+  calleeMayReleaseCache_.emplace(cacheKey, mayRelease);
+  return mayRelease;
 }
 
 bool LockSpanReasoner::hasInterveningRelease(const Value *lock,
                                              const Instruction *lhs,
                                              const Instruction *rhs) {
-  for (const Instruction *release : locks_->getLockReleases(lock)) {
-    if (!release || release == lhs || release == rhs)
+  const Function *func = lhs->getFunction();
+  auto isBetween = [&](const Instruction *inst) -> bool {
+    if (!inst || inst == lhs || inst == rhs || inst->getFunction() != func)
+      return false;
+    return (mayReach(lhs, inst) && mayReach(inst, rhs)) ||
+           (mayReach(rhs, inst) && mayReach(inst, lhs));
+  };
+
+  for (const mhp::LockID otherLock : locks_->getAllLocks()) {
+    if (!locks_->locksMayAlias(lock, otherLock))
       continue;
-    if (release->getFunction() != lhs->getFunction())
+    for (const Instruction *release : locks_->getLockReleases(otherLock)) {
+      if (isBetween(release))
+        return true;
+    }
+  }
+
+  // Also check any intervening call that may drop/reacquire the lock (e.g.,
+  // cond_wait, helper functions containing releases, indirect calls, or
+  // unknown external calls).
+  ThreadAPI *api = ThreadAPI::getThreadAPI();
+  for (const Instruction &inst : instructions(func)) {
+    const auto *call = dyn_cast<CallBase>(&inst);
+    if (!call || !isBetween(call))
       continue;
-    // The lock can only be dropped and re-taken between the two accesses if
-    // some release is reachable from the first access and can still reach the
-    // second one (that is exactly what the back edge of a loop, or a repeated
-    // call into the same worker function, provides).
-    if (mayReach(lhs, release) && mayReach(release, rhs))
+    if (api->isTDCondWait(call)) {
+      const Value *condMutex = api->getCondMutex(call);
+      if (!condMutex || locks_->locksMayAlias(lock, condMutex))
+        return true;
+      continue;
+    }
+    if (api->isTDRelease(call)) {
+      const Value *relLock = api->getAnalysisLockIdentity(call);
+      if (!relLock || locks_->locksMayAlias(lock, relLock))
+        return true;
+      continue;
+    }
+    if (api->isTDAcquire(call) || api->isTDCondSignal(call) ||
+        api->isTDCondBroadcast(call)) {
+      continue;
+    }
+    const Function *callee = api->getCallee(call);
+    if (!callee)
+      return true;
+    if (callee->isDeclaration()) {
+      if (isa<DbgInfoIntrinsic>(call) || call->doesNotAccessMemory() ||
+          call->onlyReadsMemory() || callee->doesNotAccessMemory() ||
+          callee->onlyReadsMemory()) {
+        continue;
+      }
+      return true;
+    }
+    if (calleeMayReleaseLock(callee, lock))
       return true;
   }
+
   return false;
 }
 

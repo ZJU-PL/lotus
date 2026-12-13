@@ -1024,3 +1024,45 @@ TEST_F(MPIAnalysisTest, PrintResultsIncludesDetailedCounters) {
   EXPECT_NE(output.find("Deferred MPI semantic lowering total: 1"),
             std::string::npos);
 }
+
+TEST_F(MPIAnalysisTest, SingleFunctionSPMDCyclicBlockingSendsReportDeadlock) {
+  const char *source = R"(
+    declare i32 @MPI_Comm_rank(i8*, i32*)
+    declare i32 @MPI_Send(i8*, i32, i32, i32, i32, i8*)
+    declare i32 @MPI_Recv(i8*, i32, i32, i32, i32, i8*, i8*)
+
+    define i32 @main(i8* %comm) {
+    entry:
+      %rank_slot = alloca i32, align 4
+      call i32 @MPI_Comm_rank(i8* %comm, i32* %rank_slot)
+      %rank = load i32, i32* %rank_slot, align 4
+      %is_zero = icmp eq i32 %rank, 0
+      br i1 %is_zero, label %rank0, label %check1
+
+    rank0:
+      call i32 @MPI_Send(i8* null, i32 1, i32 0, i32 1, i32 7, i8* %comm)
+      call i32 @MPI_Recv(i8* null, i32 1, i32 0, i32 1, i32 7, i8* %comm, i8* null)
+      br label %exit
+
+    check1:
+      %is_one = icmp eq i32 %rank, 1
+      br i1 %is_one, label %rank1, label %exit
+
+    rank1:
+      call i32 @MPI_Send(i8* null, i32 1, i32 0, i32 0, i32 7, i8* %comm)
+      call i32 @MPI_Recv(i8* null, i32 1, i32 0, i32 0, i32 7, i8* %comm, i8* null)
+      br label %exit
+
+    exit:
+      ret i32 0
+    }
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+
+  MPIAnalysis analysis(*module);
+  analysis.runAnalysis();
+
+  EXPECT_FALSE(analysis.getResults().potential_deadlocks.empty());
+}

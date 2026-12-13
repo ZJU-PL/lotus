@@ -172,6 +172,35 @@ TEST_F(DataSharingAnalysisTest,
   EXPECT_EQ(analysis.getAttribute(g), DataSharingAttribute::Firstprivate);
 }
 
+TEST_F(DataSharingAnalysisTest,
+       SharedAnnotationWithPrivateSubstringInIdentifierStaysShared) {
+  const char *source = R"(
+    @private_var = global i32 0, align 4
+    @.str = private unnamed_addr constant [24 x i8] c"omp shared(private_var)\00", align 1
+    @.str.1 = private unnamed_addr constant [1 x i8] c"\00", align 1
+
+    @llvm.global.annotations = appending global [1 x { i8*, i8*, i8*, i32, i8* }] [
+      { i8*, i8*, i8*, i32, i8* } {
+        i8* bitcast (i32* @private_var to i8*),
+        i8* getelementptr inbounds ([24 x i8], [24 x i8]* @.str, i32 0, i32 0),
+        i8* getelementptr inbounds ([1 x i8], [1 x i8]* @.str.1, i32 0, i32 0),
+        i32 1,
+        i8* null
+      }
+    ], section "llvm.metadata"
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+
+  DataSharingAnalysis analysis(*module);
+  analysis.analyze();
+
+  const GlobalVariable *v = module->getGlobalVariable("private_var");
+  ASSERT_NE(v, nullptr);
+  EXPECT_EQ(analysis.getAttribute(v), DataSharingAttribute::Shared);
+}
+
 #ifndef LOTUS_GTEST_NO_MAIN
 int main(int argc, char **argv) {
   ::testing::InitGoogleTest(&argc, argv);

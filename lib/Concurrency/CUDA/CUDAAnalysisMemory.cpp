@@ -288,6 +288,18 @@ void CUDAAnalysis::analyzeMemoryTransfers() {
           } else if (name.contains("FromSymbol")) {
             transfer.kind = TransferKind::DeviceToHost;
             transfer.src_space = MemorySpace::Constant;
+          } else if (name.contains("HtoD")) {
+            transfer.kind = TransferKind::HostToDevice;
+            transfer.src_space = MemorySpace::Host;
+            transfer.dst_space = MemorySpace::Device;
+          } else if (name.contains("DtoH")) {
+            transfer.kind = TransferKind::DeviceToHost;
+            transfer.src_space = MemorySpace::Device;
+            transfer.dst_space = MemorySpace::Host;
+          } else if (name.contains("DtoD")) {
+            transfer.kind = TransferKind::DeviceToDevice;
+            transfer.src_space = MemorySpace::Device;
+            transfer.dst_space = MemorySpace::Device;
           } else if (name.contains("Peer")) {
             transfer.kind = TransferKind::DeviceToDevice;
             transfer.src_space = MemorySpace::Device;

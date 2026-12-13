@@ -359,6 +359,7 @@ private:
   struct BarrierParticipant {
     SyncNode *arrival = nullptr;
     std::vector<SyncNode *> continuations;
+    bool is_arrival = true;
   };
   std::unordered_map<
       const llvm::Value *,
@@ -369,7 +370,16 @@ private:
   std::unordered_map<const llvm::Value *, std::unordered_map<ThreadID, size_t>>
       m_pending_split_barrier_phase_by_thread;
   std::unordered_map<const llvm::Value *, size_t> m_barrier_expected_counts;
+  std::unordered_set<const llvm::Value *> m_uncertain_barrier_counts;
   std::unordered_set<ThreadID> m_multi_instance_threads;
+  std::unordered_set<ThreadID> m_cuda_kernel_threads;
+  struct PendingJoin {
+    const llvm::Instruction *inst = nullptr;
+    SyncNode *node = nullptr;
+    ThreadID tid = 0;
+  };
+  std::vector<PendingJoin> m_pending_joins;
+  std::vector<const llvm::Instruction *> m_pending_detaches;
 
   // Indirect fork handling (conservative)
   bool m_has_unresolved_fork = false;

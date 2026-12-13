@@ -210,4 +210,39 @@ TEST_F(LockSpanReasonerTest, ReadLockDoesNotDefineASpan) {
   EXPECT_FALSE(spans.inSameSpan(first, second));
 }
 
+TEST_F(LockSpanReasonerTest, CondWaitSplitsCriticalSectionSpan) {
+  auto module = parseModule(R"(
+    declare i32 @pthread_mutex_lock(i8*)
+    declare i32 @pthread_mutex_unlock(i8*)
+    declare i32 @pthread_cond_wait(i8*, i8*)
+
+    @lock = global i8 0
+    @cond = global i8 0
+    @cell = global i8 0
+
+    define void @writer() {
+    entry:
+      call i32 @pthread_mutex_lock(i8* @lock)
+      store i8 1, i8* @cell
+      call i32 @pthread_cond_wait(i8* @cond, i8* @lock)
+      store i8 2, i8* @cell
+      call i32 @pthread_mutex_unlock(i8* @lock)
+      ret void
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  mhp::LockSetAnalysis locks(*module);
+  locks.analyze();
+  LockSpanReasoner spans(locks);
+
+  std::vector<const StoreInst *> stores;
+  std::vector<const LoadInst *> loads;
+  collectAccesses(*module->getFunction("writer"), stores, loads);
+  ASSERT_EQ(stores.size(), 2u);
+
+  EXPECT_FALSE(spans.inSameSpan(stores[0], stores[1]));
+  EXPECT_FALSE(spans.inSameSpan(stores[1], stores[0]));
+}
+
 } // namespace

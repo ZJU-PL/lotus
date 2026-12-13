@@ -118,7 +118,8 @@ private:
                     std::unordered_set<const llvm::Function *> ancestors);
   void walkCalls(ThreadID id, const llvm::Function *function,
                  std::vector<const llvm::CallBase *> context,
-                 std::unordered_set<const llvm::Function *> &activeCalls);
+                 std::unordered_set<const llvm::Function *> &activeCalls,
+                 bool repeatedContext = false);
   ThreadID addChild(ThreadID parent, const ThreadCallGraph::Edge &edge,
                     const std::vector<const llvm::CallBase *> &context,
                     bool repeatedContext);

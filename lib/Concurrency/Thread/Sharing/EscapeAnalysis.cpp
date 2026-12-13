@@ -65,9 +65,13 @@ bool EscapeAnalysis::isThreadLocal(const Value *val) const {
 void EscapeAnalysis::runEscapeAnalysis() {
   std::deque<const Value *> worklist;
   auto enqueueEscaped = [&](const Value *value) {
-    if (!value) return;
+    if (!value)
+      return;
+    if (m_escaped_values.insert(value).second) {
+      worklist.push_back(value);
+    }
     const Value *stripped = value->stripPointerCasts();
-    if (m_escaped_values.insert(stripped).second) {
+    if (stripped != value && m_escaped_values.insert(stripped).second) {
       worklist.push_back(stripped);
     }
     const Value *obj = getUnderlyingObject(stripped);
@@ -90,14 +94,47 @@ void EscapeAnalysis::runEscapeAnalysis() {
           enqueueEscaped(arg);
         }
       }
+      if (const Value *forked = threadAPI->getForkedFun(call)) {
+        if (const auto *worker =
+                dyn_cast<Function>(forked->stripPointerCasts())) {
+          if (!worker->isDeclaration()) {
+            for (const Argument &formal : worker->args()) {
+              if (formal.getType()->isPointerTy()) {
+                enqueueEscaped(&formal);
+              }
+            }
+          }
+        }
+      }
       return;
     }
 
     const Function *callee = resolveInternalCallee(call);
-    if (callee && callee->isIntrinsic()) {
+    if (const auto *memTransfer = dyn_cast<MemTransferInst>(call)) {
+      // Handled bidirectionally in the worklist; do not blindly seed both ends.
+      (void)memTransfer;
       return;
     }
+    if (callee && callee->isIntrinsic()) {
+      const auto *intr = dyn_cast<IntrinsicInst>(call);
+      if (intr && (intr->getIntrinsicID() == Intrinsic::lifetime_start ||
+                   intr->getIntrinsicID() == Intrinsic::lifetime_end ||
+                   isa<DbgInfoIntrinsic>(intr) || isa<MemSetInst>(intr) ||
+                   intr->getIntrinsicID() == Intrinsic::assume ||
+                   call->getType()->isPointerTy())) {
+        return;
+      }
+      // Fall through to mark pointer args of unknown side-effecting intrinsics.
+    }
     if (callee && !callee->isDeclaration()) {
+      // Defined variadic callees: extra arguments beyond formal parameters may
+      // escape via va_arg.
+      for (unsigned i = callee->arg_size(); i < call->arg_size(); ++i) {
+        const Value *arg = call->getArgOperand(i);
+        if (arg && arg->getType()->isPointerTy()) {
+          enqueueEscaped(arg);
+        }
+      }
       return;
     }
     if (callee &&
@@ -107,9 +144,6 @@ void EscapeAnalysis::runEscapeAnalysis() {
     }
 
     for (unsigned i = 0; i < call->arg_size(); ++i) {
-      if (call->doesNotCapture(i)) {
-        continue;
-      }
       const Value *arg = call->getArgOperand(i);
       if (arg && arg->getType()->isPointerTy()) {
         enqueueEscaped(arg);
@@ -145,10 +179,13 @@ void EscapeAnalysis::runEscapeAnalysis() {
   while (!worklist.empty()) {
     const Value *curr = worklist.front();
     worklist.pop_front();
-    curr = curr->stripPointerCasts();
 
     if (const auto *cast = dyn_cast<CastInst>(curr)) {
       enqueueEscaped(cast->getOperand(0));
+    } else if (const auto *ce = dyn_cast<ConstantExpr>(curr)) {
+      if (ce->isCast() || ce->getOpcode() == Instruction::GetElementPtr) {
+        enqueueEscaped(ce->getOperand(0));
+      }
     } else if (const auto *gep = dyn_cast<GetElementPtrInst>(curr)) {
       enqueueEscaped(gep->getPointerOperand());
     } else if (const auto *phi = dyn_cast<PHINode>(curr)) {
@@ -158,6 +195,16 @@ void EscapeAnalysis::runEscapeAnalysis() {
     } else if (const auto *select = dyn_cast<SelectInst>(curr)) {
       enqueueEscaped(select->getTrueValue());
       enqueueEscaped(select->getFalseValue());
+    } else if (const auto *iv = dyn_cast<InsertValueInst>(curr)) {
+      enqueueEscaped(iv->getAggregateOperand());
+      enqueueEscaped(iv->getInsertedValueOperand());
+    } else if (const auto *ev = dyn_cast<ExtractValueInst>(curr)) {
+      enqueueEscaped(ev->getAggregateOperand());
+    } else if (const auto *ie = dyn_cast<InsertElementInst>(curr)) {
+      enqueueEscaped(ie->getOperand(0));
+      enqueueEscaped(ie->getOperand(1));
+    } else if (const auto *ee = dyn_cast<ExtractElementInst>(curr)) {
+      enqueueEscaped(ee->getVectorOperand());
     } else if (const auto *load = dyn_cast<LoadInst>(curr)) {
       enqueueEscaped(load->getPointerOperand());
       const Value *pointer = load->getPointerOperand();
@@ -168,6 +215,12 @@ void EscapeAnalysis::runEscapeAnalysis() {
           }
         }
       }
+    } else if (const auto *rmw = dyn_cast<AtomicRMWInst>(curr)) {
+      enqueueEscaped(rmw->getPointerOperand());
+      enqueueEscaped(rmw->getValOperand());
+    } else if (const auto *cas = dyn_cast<AtomicCmpXchgInst>(curr)) {
+      enqueueEscaped(cas->getPointerOperand());
+      enqueueEscaped(cas->getNewValOperand());
     } else if (const auto *call = dyn_cast<CallBase>(curr)) {
       const Function *callee = resolveInternalCallee(call);
       if (callee && !callee->isDeclaration()) {
@@ -176,10 +229,27 @@ void EscapeAnalysis::runEscapeAnalysis() {
             enqueueEscaped(ret->getReturnValue());
           }
         }
+      } else {
+        for (unsigned i = 0; i < call->arg_size(); ++i) {
+          const Value *arg = call->getArgOperand(i);
+          if (arg && arg->getType()->isPointerTy()) {
+            enqueueEscaped(arg);
+          }
+        }
       }
     }
 
     for (const User *U : curr->users()) {
+      if (const auto *ce = dyn_cast<ConstantExpr>(U)) {
+        enqueueEscaped(ce);
+        continue;
+      }
+      if (const auto *constant = dyn_cast<Constant>(U)) {
+        if (!isa<Function>(constant)) {
+          enqueueEscaped(constant);
+        }
+        continue;
+      }
       if (const auto *inst = dyn_cast<Instruction>(U)) {
         if (const auto *store = dyn_cast<StoreInst>(inst)) {
           if (store->getValueOperand() == curr) {
@@ -189,22 +259,53 @@ void EscapeAnalysis::runEscapeAnalysis() {
             // pointer is escaped, so any value stored in it escapes
             enqueueEscaped(store->getValueOperand());
           }
+        } else if (const auto *rmw = dyn_cast<AtomicRMWInst>(inst)) {
+          enqueueEscaped(rmw);
+          if (rmw->getPointerOperand() == curr) {
+            enqueueEscaped(rmw->getValOperand());
+          } else if (rmw->getValOperand() == curr) {
+            enqueueEscaped(rmw->getPointerOperand());
+          }
+        } else if (const auto *cas = dyn_cast<AtomicCmpXchgInst>(inst)) {
+          enqueueEscaped(cas);
+          if (cas->getPointerOperand() == curr) {
+            enqueueEscaped(cas->getNewValOperand());
+          } else if (cas->getNewValOperand() == curr) {
+            enqueueEscaped(cas->getPointerOperand());
+          }
         } else if (const auto *load = dyn_cast<LoadInst>(inst)) {
           // loading from escaped pointer makes result escaped
           enqueueEscaped(load);
-        } else if (isa<GetElementPtrInst>(inst) || isa<BitCastInst>(inst) ||
-                   isa<PHINode>(inst) || isa<SelectInst>(inst) || isa<AddrSpaceCastInst>(inst)) {
+        } else if (isa<GetElementPtrInst>(inst) || isa<CastInst>(inst) ||
+                   isa<PHINode>(inst) || isa<SelectInst>(inst) ||
+                   isa<InsertValueInst>(inst) || isa<ExtractValueInst>(inst) ||
+                   isa<InsertElementInst>(inst) ||
+                   isa<ExtractElementInst>(inst)) {
           enqueueEscaped(inst);
+        } else if (const auto *memTransfer = dyn_cast<MemTransferInst>(inst)) {
+          if (memTransfer->getRawDest() == curr) {
+            enqueueEscaped(memTransfer->getRawSource());
+          }
+          if (memTransfer->getRawSource() == curr) {
+            enqueueEscaped(memTransfer->getRawDest());
+          }
         } else if (const auto *cb = dyn_cast<CallBase>(inst)) {
           // Argument passing
           const Function *callee = resolveInternalCallee(cb);
           if (callee && !callee->isDeclaration()) {
             for (unsigned i = 0; i < cb->arg_size(); ++i) {
-              if (cb->getArgOperand(i) == curr && i < callee->arg_size()) {
-                enqueueEscaped(callee->getArg(i));
+              if (cb->getArgOperand(i) == curr) {
+                if (i < callee->arg_size()) {
+                  enqueueEscaped(callee->getArg(i));
+                } else {
+                  enqueueEscaped(cb);
+                }
               }
             }
           } else {
+            if (cb->getType()->isPointerTy()) {
+              enqueueEscaped(cb);
+            }
             for (unsigned i = 0; i < cb->arg_size(); ++i) {
               if (cb->getArgOperand(i) == curr &&
                   cb->getArgOperand(i)->getType()->isPointerTy()) {

@@ -22,6 +22,8 @@ shared data.
 */
 #include "Concurrency/Thread/Sharing/StaticThreadSharingAnalysis.h"
 
+#include <algorithm>
+
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CallGraph.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -37,6 +39,7 @@ shared data.
 #include "Alias/UnificationBased/seadsa/Global.hh"
 #include "Alias/UnificationBased/seadsa/Graph.hh"
 #include "Concurrency/API/ThreadAPI.h"
+#include "Concurrency/Thread/Sharing/ThreadLocalAnalysis.h"
 #include "Concurrency/Thread/ThreadMultiplicity.h"
 
 using namespace llvm;
@@ -49,6 +52,8 @@ constexpr int kSummaryField = -1;
 struct MemoryAccess {
   const Value *Ptr = nullptr;
   bool IsWrite = false;
+  bool ForceSummary = false;
+  uint64_t AccessBytes = 1;
 };
 
 const Value *getGlobalAccessKey(const Value *V) {
@@ -150,41 +155,50 @@ std::vector<const Value *> collectAccessKeys(
   return keys;
 }
 
-bool isPerInstanceThreadLocalAllocSite(const Value *allocSite) {
-  if (!allocSite) {
-    return false;
+uint64_t getTypeStoreBytes(const DataLayout &DL, Type *Ty) {
+  if (!Ty || !Ty->isSized()) {
+    return 1;
   }
-  return isa<AllocaInst>(allocSite->stripPointerCasts());
+  uint64_t bytes = DL.getTypeStoreSize(Ty);
+  return bytes > 0 ? bytes : 1;
 }
 
 SmallVector<MemoryAccess, 2> collectMemoryAccesses(const Instruction &I) {
   SmallVector<MemoryAccess, 2> accesses;
+  const DataLayout &DL = I.getModule()->getDataLayout();
 
   if (const auto *LI = dyn_cast<LoadInst>(&I)) {
-    accesses.push_back({LI->getPointerOperand(), false});
+    accesses.push_back(
+        {LI->getPointerOperand(), false, false,
+         getTypeStoreBytes(DL, LI->getType())});
     return accesses;
   }
   if (const auto *SI = dyn_cast<StoreInst>(&I)) {
-    accesses.push_back({SI->getPointerOperand(), true});
+    accesses.push_back(
+        {SI->getPointerOperand(), true, false,
+         getTypeStoreBytes(DL, SI->getValueOperand()->getType())});
     return accesses;
   }
   if (const auto *RMW = dyn_cast<AtomicRMWInst>(&I)) {
-    accesses.push_back({RMW->getPointerOperand(), false});
-    accesses.push_back({RMW->getPointerOperand(), true});
+    uint64_t bytes = getTypeStoreBytes(DL, RMW->getType());
+    accesses.push_back({RMW->getPointerOperand(), false, false, bytes});
+    accesses.push_back({RMW->getPointerOperand(), true, false, bytes});
     return accesses;
   }
   if (const auto *CmpXchg = dyn_cast<AtomicCmpXchgInst>(&I)) {
-    accesses.push_back({CmpXchg->getPointerOperand(), false});
-    accesses.push_back({CmpXchg->getPointerOperand(), true});
+    uint64_t bytes =
+        getTypeStoreBytes(DL, CmpXchg->getCompareOperand()->getType());
+    accesses.push_back({CmpXchg->getPointerOperand(), false, false, bytes});
+    accesses.push_back({CmpXchg->getPointerOperand(), true, false, bytes});
     return accesses;
   }
   if (const auto *MemSet = dyn_cast<MemSetInst>(&I)) {
-    accesses.push_back({MemSet->getDest(), true});
+    accesses.push_back({MemSet->getDest(), true, true, 1});
     return accesses;
   }
   if (const auto *Transfer = dyn_cast<MemTransferInst>(&I)) {
-    accesses.push_back({Transfer->getSource(), false});
-    accesses.push_back({Transfer->getDest(), true});
+    accesses.push_back({Transfer->getSource(), false, true, 1});
+    accesses.push_back({Transfer->getDest(), true, true, 1});
     return accesses;
   }
 
@@ -246,10 +260,30 @@ bool StaticThreadSharingAnalysis::runOnModule(Module &M) {
   m_allocAccesses.clear();
   m_threads.clear();
   m_thread_spawn_counts.clear();
+  m_fork_functions.clear();
+  m_visited_functions.clear();
+  m_non_escaping_allocas.clear();
   m_graph_global_keys_cache.clear();
   m_alloc_classification_cache.clear();
   m_threads_complete = true;
   m_access_paths_complete = true;
+
+  // Identify provably non-escaping stack allocas so escaped stack slots in
+  // multi-run threads are not falsely treated as per-instance thread-local.
+  ThreadLocal::ThreadLocalAnalysis tla(M);
+  tla.analyze();
+  for (const Function &F : M) {
+    if (F.isDeclaration()) {
+      continue;
+    }
+    for (const Instruction &I : instructions(F)) {
+      if (const auto *AI = dyn_cast<AllocaInst>(&I)) {
+        if (tla.isThreadLocal(AI)) {
+          m_non_escaping_allocas.insert(AI);
+        }
+      }
+    }
+  }
 
   // Get SeaDSA analysis
   DsaAnalysis &dsaPass = getAnalysis<DsaAnalysis>();
@@ -262,6 +296,13 @@ bool StaticThreadSharingAnalysis::runOnModule(Module &M) {
 
   for (const Function *threadEntry : m_threads) {
     visitThread(threadEntry);
+  }
+
+  for (const Function *forkFunc : m_fork_functions) {
+    if (m_visited_functions.count(forkFunc) == 0) {
+      m_threads_complete = false;
+      break;
+    }
   }
 
   return false;
@@ -290,11 +331,14 @@ void StaticThreadSharingAnalysis::findStaticThreads(Module &M) {
   // Add main as a thread
   if (Function *Main = M.getFunction("main")) {
     m_threads.push_back(Main);
+  } else {
+    m_threads_complete = false;
   }
 
   for (Function &F : M) {
     for (inst_iterator I = inst_begin(F), E = inst_end(F); I != E; ++I) {
       if (api->isTDFork(&*I)) {
+        m_fork_functions.insert(&F);
         const Value *entry = api->getForkedFun(&*I);
         const bool may_repeat =
             multiplicity.instructionMayExecuteMultipleTimes(&*I);
@@ -332,6 +376,34 @@ void StaticThreadSharingAnalysis::visitMethod(
   if (!F || F->isDeclaration() || Visited.count(F))
     return;
   Visited.insert(F);
+  m_visited_functions.insert(F);
+
+  ThreadAPI *api = ThreadAPI::getThreadAPI();
+  SmallVector<const Function *, 8> directCallees;
+  auto isModeledOrPureExternal = [&](const CallBase *CB,
+                                     const Function *callee) {
+    if (CB->doesNotAccessMemory() || callee->doesNotAccessMemory()) {
+      return true;
+    }
+    if (api && api->getType(CB) != ThreadAPI::TD_DUMMY) {
+      return true;
+    }
+    if (isa<MemSetInst>(CB) || isa<MemTransferInst>(CB) ||
+        isa<DbgInfoIntrinsic>(CB)) {
+      return true;
+    }
+    if (const auto *intr = dyn_cast<IntrinsicInst>(CB)) {
+      if (intr->getIntrinsicID() == Intrinsic::lifetime_start ||
+          intr->getIntrinsicID() == Intrinsic::lifetime_end ||
+          intr->getIntrinsicID() == Intrinsic::assume) {
+        return true;
+      }
+    }
+    StringRef name = callee->getName();
+    return name == "malloc" || name == "calloc" || name == "realloc" ||
+           name == "free" || name == "aligned_alloc" || name == "_Znwm" ||
+           name == "_Znam" || name == "_ZdlPv" || name == "_ZdaPv";
+  };
 
   // Access analysis
   if (!m_dsa->hasGraph(*F)) {
@@ -349,13 +421,24 @@ void StaticThreadSharingAnalysis::visitMethod(
                         called ? called->stripPointerCasts() : nullptr);
           if (!direct) {
             m_access_paths_complete = false;
+          } else if (direct->isDeclaration()) {
+            if (!isModeledOrPureExternal(CB, direct)) {
+              m_access_paths_complete = false;
+            }
+          } else {
+            directCallees.push_back(direct);
           }
         }
         for (const MemoryAccess &access : collectMemoryAccesses(I)) {
-          recordAccess(access.Ptr, access.IsWrite, ThreadEntry, G);
+          recordAccess(access.Ptr, access.IsWrite, ThreadEntry, G,
+                       access.ForceSummary, access.AccessBytes);
         }
       }
     }
+  }
+
+  for (const Function *Callee : directCallees) {
+    visitMethod(Callee, ThreadEntry, Visited);
   }
 
   // Call graph traversal
@@ -376,7 +459,8 @@ void StaticThreadSharingAnalysis::visitMethod(
 
 void StaticThreadSharingAnalysis::recordAccess(const Value *Ptr, bool isWrite,
                                                const Function *ThreadEntry,
-                                               Graph &G) {
+                                               Graph &G, bool forceSummary,
+                                               uint64_t accessBytes) {
   if (!Ptr) {
     m_access_paths_complete = false;
     return;
@@ -393,7 +477,8 @@ void StaticThreadSharingAnalysis::recordAccess(const Value *Ptr, bool isWrite,
     return;
   }
 
-  const int fieldKey = getAccessFieldKey(Ptr, C, *N);
+  const int fieldKey =
+      forceSummary ? kSummaryField : getAccessFieldKey(Ptr, C, *N);
   std::vector<const Value *> accessKeys =
       collectAccessKeys(Ptr, N, G, m_graph_global_keys_cache);
   if (accessKeys.empty()) {
@@ -402,6 +487,7 @@ void StaticThreadSharingAnalysis::recordAccess(const Value *Ptr, bool isWrite,
   }
   for (const Value *Alloc : accessKeys) {
     AccessInfo &Info = m_allocAccesses[Alloc][fieldKey];
+    Info.MaxAccessBytes = std::max(Info.MaxAccessBytes, accessBytes);
     if (isWrite)
       Info.Writers.insert(ThreadEntry);
     else
@@ -442,18 +528,47 @@ StaticThreadSharingAnalysis::classify(const Value *AllocSite) const {
                               : SharingClassification::MaybeShared);
   }
 
-  // Check if any field is shared
-  const bool perInstanceLocal = isPerInstanceThreadLocalAllocSite(AllocSite);
-  for (auto &pair : it->second) {
-    const AccessInfo &info = pair.second;
-    const size_t writerCount = info.Writers.size();
+  // Check if any field (including kSummaryField and overlapping byte intervals)
+  // is shared.
+  const Value *strippedAlloc = AllocSite ? AllocSite->stripPointerCasts() : nullptr;
+  const bool perInstanceLocal =
+      strippedAlloc && isa<AllocaInst>(strippedAlloc) &&
+      m_non_escaping_allocas.count(strippedAlloc) != 0;
+
+  auto fieldsOverlap = [](int lhsKey, uint64_t lhsBytes, int rhsKey,
+                          uint64_t rhsBytes) {
+    if (lhsKey == kSummaryField || rhsKey == kSummaryField) {
+      return true;
+    }
+    const int64_t lhsStart = lhsKey;
+    const int64_t rhsStart = rhsKey;
+    const int64_t lhsEnd = lhsStart + static_cast<int64_t>(std::max<uint64_t>(1, lhsBytes));
+    const int64_t rhsEnd = rhsStart + static_cast<int64_t>(std::max<uint64_t>(1, rhsBytes));
+    return lhsStart < rhsEnd && rhsStart < lhsEnd;
+  };
+
+  for (const auto &pair : it->second) {
+    std::set<const Function *> mergedWriters;
+    std::set<const Function *> mergedReaders;
+    for (const auto &other : it->second) {
+      if (!fieldsOverlap(pair.first, pair.second.MaxAccessBytes, other.first,
+                         other.second.MaxAccessBytes)) {
+        continue;
+      }
+      mergedWriters.insert(other.second.Writers.begin(),
+                           other.second.Writers.end());
+      mergedReaders.insert(other.second.Readers.begin(),
+                           other.second.Readers.end());
+    }
+
+    const size_t writerCount = mergedWriters.size();
     if (writerCount == 0) {
       continue;
     }
 
     size_t distinctThreads = writerCount;
-    for (const Function *reader : info.Readers) {
-      if (info.Writers.count(reader) == 0) {
+    for (const Function *reader : mergedReaders) {
+      if (mergedWriters.count(reader) == 0) {
         ++distinctThreads;
         if (distinctThreads > 1) {
           break;
@@ -462,7 +577,7 @@ StaticThreadSharingAnalysis::classify(const Value *AllocSite) const {
     }
     bool multi_run_writer =
         !perInstanceLocal &&
-        std::any_of(info.Writers.begin(), info.Writers.end(),
+        std::any_of(mergedWriters.begin(), mergedWriters.end(),
                     [this](const Function *F) { return isMultiRunThread(F); });
 
     if (distinctThreads > 1 || multi_run_writer) {

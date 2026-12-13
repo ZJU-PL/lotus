@@ -3,9 +3,11 @@
 #include "Concurrency/API/ThreadAPI.h"
 #include "Concurrency/OpenMP/OpenMPModel.h"
 
+#include <algorithm>
 #include <deque>
 #include <optional>
 #include <set>
+#include <tuple>
 
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -225,6 +227,7 @@ bool isBeforeInBlock(const Instruction *lhs, const Instruction *rhs) {
   return false;
 }
 
+bool dominatesInFunction(const Instruction *lhs, const Instruction *rhs);
 bool mustHappenBefore(const Instruction *lhs, const Instruction *rhs);
 
 // OpenMP task entry points are occasionally kept in a local, function-pointer
@@ -248,7 +251,7 @@ const Function *resolveTaskEntryFromLocalSlot(const Value *task_arg,
     if (!store || getUnderlyingObject(store->getPointerOperand()) != storage) {
       continue;
     }
-    if (!mustHappenBefore(store, task_call)) {
+    if (!dominatesInFunction(store, task_call)) {
       return nullptr;
     }
 
@@ -262,12 +265,24 @@ const Function *resolveTaskEntryFromLocalSlot(const Value *task_arg,
   return entry;
 }
 
-bool mustHappenBefore(const Instruction *lhs, const Instruction *rhs) {
+bool dominatesInFunction(const Instruction *lhs, const Instruction *rhs) {
   if (!lhs || !rhs || lhs == rhs || lhs->getFunction() != rhs->getFunction()) {
     return false;
   }
   if (lhs->getParent() == rhs->getParent()) {
     return isBeforeInBlock(lhs, rhs);
+  }
+  const Function *func = lhs->getFunction();
+  if (!func || func->isDeclaration()) {
+    return false;
+  }
+  DominatorTree DT(*const_cast<Function *>(func));
+  return DT.dominates(lhs, rhs);
+}
+
+bool mustHappenBefore(const Instruction *lhs, const Instruction *rhs) {
+  if (!lhs || !rhs || lhs == rhs || lhs->getFunction() != rhs->getFunction()) {
+    return false;
   }
 
   const Function *func = lhs->getFunction();
@@ -276,11 +291,19 @@ bool mustHappenBefore(const Instruction *lhs, const Instruction *rhs) {
   }
 
   DominatorTree DT(*const_cast<Function *>(func));
-  if (!DT.dominates(lhs, rhs)) {
+  if (lhs->getParent() == rhs->getParent()) {
+    if (!isBeforeInBlock(lhs, rhs)) {
+      return false;
+    }
+  } else if (!DT.dominates(lhs, rhs)) {
     return false;
   }
 
   LoopInfo LI(DT);
+  if (lhs->getParent() == rhs->getParent() &&
+      LI.getLoopFor(lhs->getParent()) == nullptr) {
+    return true;
+  }
   return !isPotentiallyReachable(rhs, lhs, nullptr, &DT, &LI);
 }
 
@@ -451,22 +474,69 @@ resolveDependencyCount(const Value *value, const Instruction *before,
     }
 
     if (const auto *gv = dyn_cast<GlobalVariable>(storage)) {
-      if (const auto *init = dyn_cast<ConstantInt>(gv->getInitializer())) {
-        visiting.erase(value);
-        return init->getZExtValue();
+      if (gv->isConstant() && gv->hasInitializer()) {
+        if (const auto *init = dyn_cast<ConstantInt>(gv->getInitializer())) {
+          visiting.erase(value);
+          return init->getZExtValue();
+        }
       }
+      visiting.erase(value);
+      return std::nullopt;
     }
 
+    const auto *alloca = dyn_cast<AllocaInst>(storage);
     const Function *parent = before ? before->getFunction() : nullptr;
-    if (!parent) {
+    if (!alloca || !parent || alloca->getFunction() != parent) {
+      visiting.erase(value);
+      return std::nullopt;
+    }
+
+    // Reject if the stack slot escapes or can be written by calls/non-dominating
+    // stores that may intervene before `before`.
+    auto allocaMayBeClobbered = [&](const AllocaInst *slot) -> bool {
+      std::deque<const Value *> worklist;
+      std::set<const Value *> seen;
+      worklist.push_back(slot);
+      seen.insert(slot);
+      while (!worklist.empty()) {
+        const Value *cur = worklist.front();
+        worklist.pop_front();
+        for (const User *user : cur->users()) {
+          if (isa<LoadInst>(user) || isa<DbgInfoIntrinsic>(user)) {
+            continue;
+          }
+          if (const auto *ii = dyn_cast<IntrinsicInst>(user)) {
+            if (ii->isLifetimeStartOrEnd()) {
+              continue;
+            }
+          }
+          if (const auto *store = dyn_cast<StoreInst>(user)) {
+            if (store->getValueOperand() == cur) {
+              return true;
+            }
+            continue;
+          }
+          if (isa<CastInst>(user) || isa<GEPOperator>(user)) {
+            if (seen.insert(user).second) {
+              worklist.push_back(user);
+            }
+            continue;
+          }
+          return true;
+        }
+      }
+      return false;
+    };
+    if (allocaMayBeClobbered(alloca)) {
       visiting.erase(value);
       return std::nullopt;
     }
 
     const StoreInst *latest_store = nullptr;
+    std::vector<const StoreInst *> all_stores;
     for (const Instruction &inst : instructions(parent)) {
       const auto *store = dyn_cast<StoreInst>(&inst);
-      if (!store || !mustHappenBefore(store, before)) {
+      if (!store) {
         continue;
       }
       const Value *store_target =
@@ -477,12 +547,27 @@ resolveDependencyCount(const Value *value, const Instruction *before,
       if (store_target != storage) {
         continue;
       }
-      if (!latest_store || mustHappenBefore(latest_store, store)) {
+      all_stores.push_back(store);
+      if (!dominatesInFunction(store, before)) {
+        continue;
+      }
+      if (!latest_store || dominatesInFunction(latest_store, store)) {
         latest_store = store;
       }
     }
 
     if (latest_store) {
+      DominatorTree DT(*const_cast<Function *>(parent));
+      LoopInfo LI(DT);
+      for (const StoreInst *other : all_stores) {
+        if (other == latest_store || dominatesInFunction(other, latest_store)) {
+          continue;
+        }
+        if (isPotentiallyReachable(other, before, nullptr, &DT, &LI)) {
+          visiting.erase(value);
+          return std::nullopt;
+        }
+      }
       auto resolved = resolveDependencyCount(latest_store->getValueOperand(),
                                              before, visiting);
       visiting.erase(value);
@@ -1083,6 +1168,20 @@ void OpenMPSemantics::buildTaskRelations() {
       if (task_i->scheduling_context_id != task_j->scheduling_context_id) {
         continue;
       }
+      // OpenMP depend clauses only order sibling tasks generated by the same
+      // thread/parent task; tasks spawned directly by every thread in a
+      // parallel team outside single/master are not siblings.
+      if (task_i->spawned_in_multi_thread_team ||
+          task_j->spawned_in_multi_thread_team) {
+        if (!task_i->dependencies.empty() || !task_j->dependencies.empty()) {
+          ++m_deferred_reason_counts["omp_parallel_team_non_sibling_depend"];
+          recordRelation(
+              task_i, task_j, concurrency::RelationKind::UnknownDueToModelGap,
+              concurrency::ProofStrength::Unknown,
+              "omp_parallel_team_non_sibling_depend");
+        }
+        continue;
+      }
       bool saw_conflict = false;
       bool saw_mutex_exclusion = false;
       bool saw_unknown_conflict = false;
@@ -1209,6 +1308,18 @@ void OpenMPSemantics::buildTaskRelations() {
         }
         if (!boundary.is_taskgroup_end && !boundary.is_partial_wait &&
             rhs->phase_id <= boundary.phase_id) {
+          continue;
+        }
+        // Inside a multi-thread parallel team (outside single/master), only a
+        // team-wide Barrier orders tasks spawned by different team threads.
+        if ((lhs->spawned_in_multi_thread_team ||
+             rhs->spawned_in_multi_thread_team) &&
+            boundary.kind != OpenMPTaskEvent::Kind::Barrier) {
+          ++m_deferred_reason_counts["omp_parallel_team_thread_local_wait"];
+          recordRelation(lhs.get(), rhs.get(),
+                         concurrency::RelationKind::UnknownDueToModelGap,
+                         concurrency::ProofStrength::Unknown,
+                         "omp_parallel_team_thread_local_wait");
           continue;
         }
         if (boundary.is_partial_wait) {
@@ -1499,6 +1610,7 @@ void OpenMPSemantics::scanSchedulingContext(
                           frame.entity_id, frame.id, currentPhaseToken(), 0);
             fork_state.phase_stack.push_back(0);
             fork_state.anchor_inst = call;
+            fork_state.in_parallel_team = true;
             std::set<const Function *> nested_call_stack;
             scanSchedulingContext(fork_target, fork_state, nested_call_stack);
           }
@@ -1627,6 +1739,9 @@ void OpenMPSemantics::scanSchedulingContext(
 
         WaitBoundaryInfo boundary = recordBoundary(
             call, WaitBoundaryInfo::Kind::TaskwaitDeps, true);
+        if (unresolved_nowait) {
+          dependencies.clear();
+        }
         addTaskEvent(
             OpenMPTaskEvent::Kind::TaskwaitDeps, call,
             state.scheduling_context_id, state.sequence_index,
@@ -2004,11 +2119,21 @@ void OpenMPSemantics::scanSchedulingContext(
           } else if (existing_task->has_included_submission) {
             existing_task->execution_mode = TaskExecutionMode::Included;
           }
+          const bool in_single_or_master = std::any_of(
+              state.region_stack.begin(), state.region_stack.end(),
+              [](const TraversalState::RegionFrame &frame) {
+                return frame.kind == WaitBoundaryInfo::Kind::SingleEnd ||
+                       frame.kind == WaitBoundaryInfo::Kind::MasterEnd;
+              });
+          const bool multi_thread_team =
+              state.in_parallel_team && !in_single_or_master;
+          existing_task->spawned_in_multi_thread_team |= multi_thread_team;
           const bool site_may_repeat =
               isTaskSiteInLoop(call) || isRecursiveFunction(func);
-          existing_task->is_recurrent = state.executing_recurrent_task ||
-                                        (site_may_repeat &&
-                                         existing_task->has_deferred_submission);
+          existing_task->is_recurrent =
+              existing_task->is_recurrent || state.executing_recurrent_task ||
+              existing_task->spawned_in_multi_thread_team ||
+              (site_may_repeat && existing_task->has_deferred_submission);
           if (type == ThreadAPI::TD_OMP_TASK_WITH_DEPS) {
             existing_task->has_dependency_submission = true;
             if (existing_task->dependencies.empty()) {
@@ -2019,7 +2144,17 @@ void OpenMPSemantics::scanSchedulingContext(
                 existing_task->synchronization_objects.insert(
                     dep.canonical_base);
               }
+              const auto *dep_alloca =
+                  dyn_cast_or_null<AllocaInst>(dep.canonical_base);
+              const bool alloca_may_vary_across_instances =
+                  dep_alloca &&
+                  (isTaskSiteInLoop(dep_alloca) ||
+                   isRecursiveFunction(dep_alloca->getFunction()) ||
+                   (state.executing_recurrent_task &&
+                    dep_alloca->getFunction() == func));
               if (existing_task->is_recurrent &&
+                  !existing_task->spawned_in_multi_thread_team &&
+                  !alloca_may_vary_across_instances &&
                   classifyDependencyConflict(dep, dep) ==
                       DependencyConflict::MustConflict) {
                 if (dep.type == DependType::MUTEXINOUTSET) {
@@ -2029,6 +2164,10 @@ void OpenMPSemantics::scanSchedulingContext(
                 }
               }
             }
+          }
+          if (existing_task->spawned_in_multi_thread_team) {
+            existing_task->recurrent_instances_serialized = false;
+            existing_task->recurrent_instances_excluded = false;
           }
           existing_task->is_taskloop |= type == ThreadAPI::TD_OMP_TASKLOOP;
           m_inst_to_task[call] = existing_task;
@@ -2045,11 +2184,20 @@ void OpenMPSemantics::scanSchedulingContext(
             type == ThreadAPI::TD_OMP_TASK_WITH_DEPS;
         task->is_taskloop = type == ThreadAPI::TD_OMP_TASKLOOP;
         applyTaskExecutionHints(*task, call);
+        const bool in_single_or_master = std::any_of(
+            state.region_stack.begin(), state.region_stack.end(),
+            [](const TraversalState::RegionFrame &frame) {
+              return frame.kind == WaitBoundaryInfo::Kind::SingleEnd ||
+                     frame.kind == WaitBoundaryInfo::Kind::MasterEnd;
+            });
+        task->spawned_in_multi_thread_team =
+            state.in_parallel_team && !in_single_or_master;
         const bool site_may_repeat =
             isTaskSiteInLoop(call) || isRecursiveFunction(func);
-        task->is_recurrent = state.executing_recurrent_task ||
-                             (site_may_repeat &&
-                              task->has_deferred_submission);
+        task->is_recurrent =
+            state.executing_recurrent_task ||
+            task->spawned_in_multi_thread_team ||
+            (site_may_repeat && task->has_deferred_submission);
         if (state.executing_final_task) {
           task->is_final = true;
           task->is_untied = false;
@@ -2091,8 +2239,19 @@ void OpenMPSemantics::scanSchedulingContext(
             }
           }
         }
-        if (task->is_recurrent) {
+        if (task->is_recurrent && !task->spawned_in_multi_thread_team) {
           for (const Dependency &dep : task->dependencies) {
+            const auto *dep_alloca =
+                dyn_cast_or_null<AllocaInst>(dep.canonical_base);
+            const bool alloca_may_vary_across_instances =
+                dep_alloca &&
+                (isTaskSiteInLoop(dep_alloca) ||
+                 isRecursiveFunction(dep_alloca->getFunction()) ||
+                 (state.executing_recurrent_task &&
+                  dep_alloca->getFunction() == func));
+            if (alloca_may_vary_across_instances) {
+              continue;
+            }
             if (classifyDependencyConflict(dep, dep) ==
                 DependencyConflict::MustConflict) {
               if (dep.type == DependType::MUTEXINOUTSET) {
@@ -2150,9 +2309,14 @@ void OpenMPSemantics::scanSchedulingContext(
           !OpenMPModel::isOpenMP(callee->getName()) &&
           m_omp_relevant_functions.count(callee) != 0) {
         const Instruction *saved_anchor = state.anchor_inst;
+        const bool saved_recurrent = state.executing_recurrent_task;
         state.anchor_inst = call;
+        state.executing_recurrent_task =
+            saved_recurrent || isTaskSiteInLoop(call) ||
+            isRecursiveFunction(func);
         scanSchedulingContext(callee, state, call_stack);
         state.anchor_inst = saved_anchor;
+        state.executing_recurrent_task = saved_recurrent;
       }
     }
   }
@@ -2191,9 +2355,13 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
 
   const std::optional<uint64_t> resolved_ndeps =
       resolveDependencyCount(ndeps_val, task_call);
+  if (resolved_ndeps.has_value() && *resolved_ndeps == 0) {
+    return deps;
+  }
+  const bool dynamic_ndeps = !resolved_ndeps.has_value();
   uint64_t start_index = getDependencyStartIndex(dep_root, dep_base);
   uint64_t max_entries = resolved_ndeps.value_or(0);
-  if (max_entries == 0) {
+  if (dynamic_ndeps) {
     uint64_t capacity = getDependencyArrayCapacity(dep_base);
     if (capacity > start_index) {
       max_entries = capacity - start_index;
@@ -2202,6 +2370,12 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
   if (max_entries == 0) {
     return deps;
   }
+
+  auto downgradeIfImprecise = [&](Dependency &dep, bool imprecise) {
+    if (imprecise && dep.proof == DependencyProof::Definite) {
+      dep.proof = DependencyProof::Possible;
+    }
+  };
 
   if (const auto *gv = dyn_cast_or_null<GlobalVariable>(dep_base)) {
     if (const auto *init = gv->getInitializer()) {
@@ -2216,6 +2390,7 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
                                   : DependencySourceKind::RegionSummary;
             dep.proof = gv->isConstant() ? DependencyProof::Definite
                                          : DependencyProof::Possible;
+            downgradeIfImprecise(dep, dynamic_ndeps);
             dep.canonical_base = canonicalizeDependencyAddress(
                 dep.address, DL, dep.offset, dep.has_precise_offset);
             deps.push_back(dep);
@@ -2230,10 +2405,61 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
       return deps;
     }
 
+    bool alloca_imprecise = dynamic_ndeps;
+    DominatorTree DT(*const_cast<Function *>(parent));
+    LoopInfo LI(DT);
+
+    // Check for escaping calls (other than task_call/lifetime/memtransfer)
+    // that could mutate the stack dependency array before task_call.
+    {
+      std::deque<const Value *> worklist;
+      std::set<const Value *> seen;
+      worklist.push_back(alloca);
+      seen.insert(alloca);
+      while (!worklist.empty() && !alloca_imprecise) {
+        const Value *cur = worklist.front();
+        worklist.pop_front();
+        for (const User *user : cur->users()) {
+          if (user == task_call || isa<LoadInst>(user) ||
+              isa<DbgInfoIntrinsic>(user)) {
+            continue;
+          }
+          if (const auto *ii = dyn_cast<IntrinsicInst>(user)) {
+            if (ii->isLifetimeStartOrEnd() || isa<MemTransferInst>(ii)) {
+              continue;
+            }
+          }
+          if (const auto *store = dyn_cast<StoreInst>(user)) {
+            if (store->getValueOperand() == cur) {
+              alloca_imprecise = true;
+              break;
+            }
+            continue;
+          }
+          if (isa<CastInst>(user) || isa<GEPOperator>(user)) {
+            if (seen.insert(user).second) {
+              worklist.push_back(user);
+            }
+            continue;
+          }
+          if (const auto *cb = dyn_cast<CallBase>(user)) {
+            if (!cb->onlyReadsMemory() && !cb->doesNotAccessMemory() &&
+                isPotentiallyReachable(cb, task_call, nullptr, &DT, &LI)) {
+              alloca_imprecise = true;
+              break;
+            }
+            continue;
+          }
+          alloca_imprecise = true;
+          break;
+        }
+      }
+    }
+
     const MemTransferInst *latest_transfer = nullptr;
     for (const Instruction &inst : instructions(parent)) {
       const auto *transfer = dyn_cast<MemTransferInst>(&inst);
-      if (!transfer || !mustHappenBefore(transfer, task_call)) {
+      if (!transfer) {
         continue;
       }
       const Value *dest = getUnderlyingObject(transfer->getRawDest());
@@ -2243,7 +2469,13 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
       if (dest != alloca) {
         continue;
       }
-      if (!latest_transfer || mustHappenBefore(latest_transfer, transfer)) {
+      if (!dominatesInFunction(transfer, task_call)) {
+        if (isPotentiallyReachable(transfer, task_call, nullptr, &DT, &LI)) {
+          alloca_imprecise = true;
+        }
+        continue;
+      }
+      if (!latest_transfer || dominatesInFunction(latest_transfer, transfer)) {
         latest_transfer = transfer;
       }
     }
@@ -2291,19 +2523,29 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
       }
     }
 
+    std::map<std::pair<uint64_t, unsigned>, const StoreInst *> latest_field_store;
     for (const Instruction &inst : instructions(parent)) {
       const auto *store = dyn_cast<StoreInst>(&inst);
       if (!store) {
         continue;
       }
-      if (!mustHappenBefore(store, task_call)) {
+      const Value *ptr_base = getUnderlyingObject(store->getPointerOperand());
+      if (ptr_base != alloca) {
+        continue;
+      }
+      if (!dominatesInFunction(store, task_call)) {
+        if (isPotentiallyReachable(store, task_call, nullptr, &DT, &LI)) {
+          alloca_imprecise = true;
+        }
+        continue;
+      }
+      if (latest_transfer && dominatesInFunction(store, latest_transfer)) {
         continue;
       }
       const auto *gep = dyn_cast<GEPOperator>(store->getPointerOperand());
-      if (!gep || getUnderlyingObject(gep->getPointerOperand()) != alloca) {
-        continue;
-      }
-      if (gep->getNumIndices() < 2) {
+      if (!gep || getUnderlyingObject(gep->getPointerOperand()) != alloca ||
+          gep->getNumIndices() < 2) {
+        alloca_imprecise = true;
         continue;
       }
 
@@ -2318,6 +2560,7 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
         indices.push_back(ci->getZExtValue());
       }
       if (!all_constant) {
+        alloca_imprecise = true;
         continue;
       }
 
@@ -2326,6 +2569,13 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
       if (dep_idx < start_index || dep_idx >= start_index + max_entries) {
         continue;
       }
+
+      const auto field_key = std::make_pair(dep_idx, field_idx);
+      const StoreInst *prev_store = latest_field_store[field_key];
+      if (prev_store && !dominatesInFunction(prev_store, store)) {
+        continue;
+      }
+      latest_field_store[field_key] = store;
 
       PartialDependency &partial = partials[dep_idx];
       const Value *stored = store->getValueOperand();
@@ -2339,11 +2589,15 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
         if (const auto *len = dyn_cast<ConstantInt>(stored)) {
           partial.size = len->getZExtValue();
           partial.has_size = true;
+        } else {
+          partial.has_size = false;
         }
       } else if (field_idx == 2) {
         if (const auto *flags = dyn_cast<ConstantInt>(stored)) {
           partial.flags = flags->getZExtValue();
           partial.has_flags = true;
+        } else {
+          partial.has_flags = false;
         }
       }
     }
@@ -2356,11 +2610,12 @@ std::vector<Dependency> OpenMPSemantics::extractRuntimeDependencies(
       Dependency dep;
       dep.address = it->second.address;
       dep.size = it->second.has_size ? it->second.size : 0;
-      dep.type =
-          decodeDependType(it->second.has_flags ? it->second.flags : 0x3);
+      dep.type = it->second.has_flags ? decodeDependType(it->second.flags)
+                                      : DependType::UNKNOWN;
       dep.source_kind = it->second.source_kind;
       dep.proof =
           it->second.has_address ? it->second.proof : DependencyProof::Unknown;
+      downgradeIfImprecise(dep, alloca_imprecise);
       dep.canonical_base = canonicalizeDependencyAddress(
           dep.address, DL, dep.offset, dep.has_precise_offset);
       deps.push_back(dep);
@@ -2514,7 +2769,10 @@ void OpenMPSemantics::applyTaskExecutionHints(Task &task,
   }
 
   const uint64_t value = flags->getZExtValue();
-  const bool is_merged_if0 = (value & kLibompTaskMergedIf0Mask) != 0;
+  // Note: bit 0x4 (kLibompTaskMergedIf0Mask) indicates the OpenMP `mergeable`
+  // clause, which only permits merging if the task is undeferred; it does NOT
+  // make a deferred task run synchronously/included.
+  (void)kLibompTaskMergedIf0Mask;
   task.is_final = (value & kLibompTaskFinalMask) != 0;
   task.is_proxy = (value & kLibompTaskProxyMask) != 0;
   task.is_detached = (value & kLibompTaskDetachableMask) != 0;
@@ -2524,12 +2782,7 @@ void OpenMPSemantics::applyTaskExecutionHints(Task &task,
     task.is_untied = false;
   }
 
-  if (is_merged_if0) {
-    task.has_included_submission = true;
-    task.has_deferred_submission = false;
-  }
-
-  if (task.execution_mode == TaskExecutionMode::Included || is_merged_if0) {
+  if (task.execution_mode == TaskExecutionMode::Included) {
     task.execution_mode = TaskExecutionMode::Included;
   } else if (task.is_detached) {
     task.execution_mode = TaskExecutionMode::Detached;

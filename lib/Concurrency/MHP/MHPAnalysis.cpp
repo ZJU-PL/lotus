@@ -23,6 +23,8 @@
 
 #include "Concurrency/MHP/MHPAnalysis.h"
 
+#include <algorithm>
+
 #include <deque>
 
 #include <llvm/Analysis/CallGraph.h>
@@ -178,6 +180,7 @@ void MHPAnalysis::analyze() {
   m_pre_fork_main_nodes.clear();
   m_thread_entry_candidates.clear();
   m_has_unresolved_fork = false;
+  m_has_external_fork = false;
   m_has_multi_context_nodes = false;
   m_single_main_thread_only = false;
   m_module_may_spawn_threads =
@@ -188,6 +191,8 @@ void MHPAnalysis::analyze() {
   m_pending_joins.clear();
   m_pending_detaches.clear();
   m_multi_instance_threads.clear();
+  m_inherently_overlapping_threads.clear();
+  m_cuda_kernel_threads.clear();
   m_dom_cache.clear();
   m_openmp_task_threads.clear();
   m_openmp_task_exclusions.clear();
@@ -254,10 +259,8 @@ void MHPAnalysis::analyze() {
     if (!main_fn || main_fn->isDeclaration()) {
       main_fn = m_module.getFunction("MAIN__");
     }
-    const bool unresolved_may_spawn_defined =
-        m_has_unresolved_fork && !m_thread_entry_candidates.empty();
     m_single_main_thread_only =
-        m_tfg && !unresolved_may_spawn_defined &&
+        m_tfg && !m_has_unresolved_fork && !m_has_external_fork &&
         m_multi_instance_threads.empty() &&
         m_tfg->getAllThreads().size() <= 1 &&
         ((main_fn && !main_fn->isDeclaration()) ||
@@ -574,6 +577,10 @@ void MHPAnalysis::lowerOpenMPTasks(const OpenMP::OpenMPSemantics &semantics) {
       SyncNode *task_entry = m_tfg->getThreadEntryNode(task_tid);
       for (const OpenMP::Task *pred : task->predecessors) {
         for (ThreadID pred_tid : getTaskThreads(pred)) {
+          if (isMultiInstanceThread(pred_tid) ||
+              isMultiInstanceThread(task_tid)) {
+            continue;
+          }
           for (SyncNode *pred_exit : m_tfg->getThreadExitNodes(pred_tid)) {
             if (pred_exit && task_entry) {
               m_tfg->addInterThreadEdge(pred_exit, task_entry,
@@ -761,7 +768,7 @@ void MHPAnalysis::processFunction(const Function *root_func, ThreadID root_tid,
 
     if (item.kind == WorkKind::Exit) {
       auto &active_stack = m_active_call_stack_by_thread[tid];
-      if (!active_stack.empty() && active_stack.back() == func) {
+      if (!active_stack.empty() && active_stack.back().first == func) {
         active_stack.pop_back();
       }
       continue;
@@ -774,8 +781,8 @@ void MHPAnalysis::processFunction(const Function *root_func, ThreadID root_tid,
         (queued_node_estimate >= func_insts) ? (queued_node_estimate - func_insts) : 0;
 
     auto &active_stack = m_active_call_stack_by_thread[tid];
-    if (std::find(active_stack.begin(), active_stack.end(), func) !=
-        active_stack.end()) {
+    if (std::any_of(active_stack.begin(), active_stack.end(),
+                    [&](const auto &frame) { return frame.first == func; })) {
       continue;
     }
 
@@ -784,7 +791,7 @@ void MHPAnalysis::processFunction(const Function *root_func, ThreadID root_tid,
       continue;
     }
     m_visited_functions_by_thread[tid][ctx].insert(func);
-    active_stack.push_back(func);
+    active_stack.push_back({func, ctx});
     work_stack.push_back({WorkKind::Exit, func, tid, ctx});
 
     SmallVector<WorkItem, 8> children_to_visit;
@@ -802,24 +809,32 @@ void MHPAnalysis::processFunction(const Function *root_func, ThreadID root_tid,
 
           if (const CallBase *cb = dyn_cast<CallBase>(&inst)) {
             ThreadAPI::TD_TYPE type = m_thread_api->getType(cb);
-            if (type == ThreadAPI::TD_BAR_INIT && cb->arg_size() >= 3) {
+            if (type == ThreadAPI::TD_BAR_INIT) {
               if (const Value *barrier = m_thread_api->getBarrierVal(&inst)) {
-                if (const auto *count =
-                        dyn_cast<ConstantInt>(cb->getArgOperand(2))) {
-                  const Value *key = barrier->stripPointerCasts();
-                  const size_t value =
-                      static_cast<size_t>(count->getZExtValue());
-                  size_t &init_sites = m_barrier_init_sites[key];
-                  ++init_sites;
-                  auto expected = m_barrier_expected_counts.find(key);
-                  if (init_sites > 1 ||
-                      (expected != m_barrier_expected_counts.end() &&
-                       expected->second != value)) {
+                const Value *key = barrier->stripPointerCasts();
+                if (cb->arg_size() >= 3) {
+                  if (const auto *count =
+                          dyn_cast<ConstantInt>(cb->getArgOperand(2))) {
+                    const size_t value =
+                        static_cast<size_t>(count->getZExtValue());
+                    size_t &init_sites = m_barrier_init_sites[key];
+                    ++init_sites;
+                    auto expected = m_barrier_expected_counts.find(key);
+                    if (init_sites > 1 ||
+                        (expected != m_barrier_expected_counts.end() &&
+                         expected->second != value)) {
+                      m_uncertain_barrier_counts.insert(key);
+                      m_barrier_expected_counts.erase(key);
+                    } else {
+                      m_barrier_expected_counts[key] = value;
+                    }
+                  } else {
                     m_uncertain_barrier_counts.insert(key);
                     m_barrier_expected_counts.erase(key);
-                  } else {
-                    m_barrier_expected_counts[key] = value;
                   }
+                } else {
+                  m_uncertain_barrier_counts.insert(key);
+                  m_barrier_expected_counts.erase(key);
                 }
               }
             }
@@ -959,15 +974,6 @@ void MHPAnalysis::processFunction(const Function *root_func, ThreadID root_tid,
                 if (!target || target->isDeclaration()) {
                   return false;
                 }
-                const auto &active = m_active_call_stack_by_thread[tid];
-                if (std::find(active.begin(), active.end(), target) !=
-                    active.end()) {
-                  return false;
-                }
-                const CallContextID callee_ctx = chooseCalleeContext(
-                    tid, target, node, force_merged, queued_node_estimate);
-                m_has_multi_context_nodes = true;
-
                 SyncNode *normal_ret = nullptr;
                 SyncNode *unwind_ret = nullptr;
                 if (const Instruction *next_inst = inst.getNextNode()) {
@@ -984,6 +990,23 @@ void MHPAnalysis::processFunction(const Function *root_func, ThreadID root_tid,
                         local_nodes.lookup(&invoke->getUnwindDest()->front());
                   }
                 }
+                const auto &active = m_active_call_stack_by_thread[tid];
+                auto active_it = std::find_if(
+                    active.begin(), active.end(),
+                    [&](const auto &frame) { return frame.first == target; });
+                if (active_it != active.end()) {
+                  // Recursive call: record back-edge to the active frame's
+                  // entry without cloning a new context so pre-fork and
+                  // cycle checks observe recursive re-entry.
+                  pending_calls.push_back(
+                      {node, tid, target, active_it->second, normal_ret,
+                       unwind_ret});
+                  return true;
+                }
+                const CallContextID callee_ctx = chooseCalleeContext(
+                    tid, target, node, force_merged, queued_node_estimate);
+                m_has_multi_context_nodes = true;
+
                 pending_calls.push_back(
                     {node, tid, target, callee_ctx, normal_ret, unwind_ret});
                 if (!m_visited_functions_by_thread[tid][callee_ctx].count(
@@ -1158,13 +1181,28 @@ void MHPAnalysis::handleThreadFork(
   // Allocate new thread ID
   ThreadID new_tid = allocateThreadID();
 
+  const bool merged_context_fork =
+      (node->getCallContextID() & kMergedContextBit) != 0;
   const bool multi_instance =
-      ((node->getCallContextID() & kMergedContextBit) != 0) ||
+      merged_context_fork ||
       (fork_inst && m_thread_multiplicity &&
        m_thread_multiplicity->instructionMayExecuteMultipleTimes(fork_inst)) ||
       isMultiInstanceThread(parent_tid);
   if (multi_instance) {
     m_multi_instance_threads.insert(new_tid);
+  }
+  if (merged_context_fork) {
+    m_inherently_overlapping_threads.insert(new_tid);
+  }
+  const auto *fork_cb = dyn_cast_or_null<CallBase>(fork_inst);
+  const ThreadAPI::TD_TYPE fork_type =
+      fork_cb ? m_thread_api->getType(fork_cb) : ThreadAPI::TD_DUMMY;
+  const bool is_cuda_launch_site =
+      fork_type == ThreadAPI::TD_CUDA_KERNEL_LAUNCH ||
+      fork_type == ThreadAPI::TD_CUDA_MULTI_DEVICE_LAUNCH ||
+      (fork_cb && m_thread_api->isCUDAKernelCallImmediatelyAfterLaunch(fork_cb));
+  if (is_cuda_launch_site) {
+    m_cuda_kernel_threads.insert(new_tid);
   }
 
   node->setForkedThread(new_tid);
@@ -1199,8 +1237,19 @@ void MHPAnalysis::handleThreadFork(
   };
 
   auto launchTarget = [&](const Function *target, ThreadID target_tid) {
-    if (!target || target->isDeclaration()) {
+    if (!target) {
       return;
+    }
+    if (target->isDeclaration()) {
+      m_has_external_fork = true;
+      enableIndirectForkConservatism();
+      m_multi_instance_threads.insert(target_tid);
+      m_inherently_overlapping_threads.insert(target_tid);
+      return;
+    }
+    if (target->hasFnAttribute("nvvm.kernel") ||
+        target->getCallingConv() == CallingConv::PTX_Kernel) {
+      m_cuda_kernel_threads.insert(target_tid);
     }
     // Guard against recursive thread creation cycles (direct or indirect):
     // mark the ancestor thread multi-instance and link back to its entry
@@ -1209,6 +1258,8 @@ void MHPAnalysis::handleThreadFork(
     if (recursiveAnc != kUnknownThread) {
       m_multi_instance_threads.insert(recursiveAnc);
       m_multi_instance_threads.insert(target_tid);
+      m_inherently_overlapping_threads.insert(recursiveAnc);
+      m_inherently_overlapping_threads.insert(target_tid);
       if (SyncNode *entry = m_tfg->getThreadEntryNode(recursiveAnc)) {
         m_tfg->addInterThreadEdge(node, entry);
       }
@@ -1262,6 +1313,7 @@ void MHPAnalysis::handleThreadFork(
     if (resolved.targets.empty() || resolved.has_unresolved) {
       enableIndirectForkConservatism();
       m_multi_instance_threads.insert(new_tid);
+      m_inherently_overlapping_threads.insert(new_tid);
     }
   }
 }
@@ -1371,6 +1423,7 @@ void MHPAnalysis::enableIndirectForkConservatism() {
       !has_non_pthread_fork &&
       (!m_openmp_semantics || m_openmp_semantics->getTasks().empty());
 
+  std::deque<const Function *> fallback_worklist;
   for (Function &func : m_module) {
     if (func.isDeclaration()) {
       continue;
@@ -1379,7 +1432,38 @@ void MHPAnalysis::enableIndirectForkConservatism() {
         !isLikelyThreadEntryCandidate(func, pthread_only_forks)) {
       continue;
     }
-    markFunctionUnknown(&func);
+    fallback_worklist.push_back(&func);
+  }
+  while (!fallback_worklist.empty()) {
+    const Function *cur = fallback_worklist.front();
+    fallback_worklist.pop_front();
+    if (!cur || cur->isDeclaration() || marked_funcs.count(cur)) {
+      continue;
+    }
+    markFunctionUnknown(cur);
+    for (const Instruction &inst : instructions(*cur)) {
+      if (const auto *cb = dyn_cast<CallBase>(&inst)) {
+        if (const Function *callee = m_thread_api->getCallee(cb)) {
+          if (!callee->isDeclaration() && !marked_funcs.count(callee)) {
+            fallback_worklist.push_back(callee);
+          }
+        }
+      }
+    }
+    if (m_call_graph) {
+      if (CallGraphNode *cgNode =
+              (*m_call_graph)[const_cast<Function *>(cur)]) {
+        for (auto &record : *cgNode) {
+          if (record.second) {
+            if (const Function *callee = record.second->getFunction()) {
+              if (!callee->isDeclaration() && !marked_funcs.count(callee)) {
+                fallback_worklist.push_back(callee);
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1400,8 +1484,32 @@ void MHPAnalysis::handleThreadJoin(const Instruction *join_inst, SyncNode *node,
     for (const auto &fork_entry : m_thread_parents) {
       ThreadID child_tid = fork_entry.first;
       if (fork_entry.second != parent_tid ||
+          !m_cuda_kernel_threads.count(child_tid) ||
+          isMultiInstanceThread(child_tid) ||
           m_detached_threads.count(child_tid)) {
         continue;
+      }
+      auto fork_it = m_thread_fork_sites.find(child_tid);
+      if (fork_it == m_thread_fork_sites.end() || !fork_it->second) {
+        continue;
+      }
+      const Instruction *fork_inst = fork_it->second;
+      SyncNode *fork_node = nullptr;
+      for (const auto &fn_entry : m_fork_node_to_thread) {
+        if (fn_entry.second == child_tid) {
+          fork_node = const_cast<SyncNode *>(fn_entry.first);
+          break;
+        }
+      }
+      if (!fork_node || !joinEdgeMustOrderTarget(fork_node, node)) {
+        continue;
+      }
+      if (fork_inst->getFunction() == join_inst->getFunction()) {
+        const DominatorTree &DT = getDomTree(join_inst->getFunction());
+        LoopInfo LI(const_cast<DominatorTree &>(DT));
+        if (isPotentiallyReachable(join_inst, fork_inst, nullptr, &DT, &LI)) {
+          continue;
+        }
       }
       std::vector<SyncNode *> child_exits =
           m_tfg->getThreadExitNodes(child_tid);
@@ -1585,8 +1693,14 @@ void MHPAnalysis::handleBarrier(const Instruction *barrier_inst,
   const auto *call = dyn_cast<CallBase>(barrier_inst);
   const ThreadAPI::TD_TYPE type =
       call ? m_thread_api->getType(call) : ThreadAPI::TD_DUMMY;
+  current.is_arrival = (type != ThreadAPI::TD_BARRIER_WAIT_CPP20);
   if (type != ThreadAPI::TD_BARRIER_ARRIVE) {
     current.continuations = getBarrierContinuations(node);
+  }
+  // Intraprocedural phase ordinals are only sound at top-level thread context
+  // (call context 0); helper-nested barriers may be called across phases.
+  if (node->getCallContextID() != 0) {
+    return;
   }
   std::optional<size_t> phase = getBarrierPhaseOrdinal(barrier_inst, barrier);
   if (phase) {
@@ -1661,7 +1775,7 @@ void MHPAnalysis::finalizeBarrierPhases() {
       }
       for (size_t i = 0; i < participants.size(); ++i) {
         const BarrierParticipant &lhs = participants[i];
-        if (!lhs.arrival) {
+        if (!lhs.arrival || !lhs.is_arrival) {
           continue;
         }
         for (size_t j = 0; j < participants.size(); ++j) {
@@ -2040,6 +2154,7 @@ bool MHPAnalysis::hasStructuralOrderRelation(const Instruction *i1,
   }
 
   constexpr uint32_t kRestrictedMask =
+      (uint32_t{1} << static_cast<unsigned>(EdgeKind::Create)) |
       (uint32_t{1} << static_cast<unsigned>(EdgeKind::Join)) |
       (uint32_t{1} << static_cast<unsigned>(EdgeKind::Barrier)) |
       (uint32_t{1} << static_cast<unsigned>(EdgeKind::TaskDepend)) |
@@ -2099,15 +2214,32 @@ bool MHPAnalysis::hasStructuralOrderRelation(const Instruction *i1,
               current->getEdgeMaskTo(succ) & kRestrictedMask;
           if (edge_mask != 0) {
             bool usable_edge = true;
-            for (EdgeKind kind :
-                 {EdgeKind::Join, EdgeKind::Barrier, EdgeKind::TaskDepend,
-                  EdgeKind::TaskWait, EdgeKind::TaskCompletion}) {
-              if ((edge_mask &
-                   (uint32_t{1} << static_cast<unsigned>(kind))) != 0 &&
-                  !synchronizationEdgeMustOrderTarget(current, succ, end,
-                                                      kind)) {
+            if ((edge_mask &
+                 (uint32_t{1} << static_cast<unsigned>(EdgeKind::Create))) !=
+                0) {
+              // A Create edge `current -> succ` only orders `start` before
+              // `end` if `start` cannot be re-executed after `current` (e.g.
+              // loop/recursion back-edge), neither `start` nor `current` is in
+              // a merged call context, and `current`'s thread is not a
+              // self-overlapping multi-instance thread.
+              if ((start->getCallContextID() & kMergedContextBit) != 0 ||
+                  (current->getCallContextID() & kMergedContextBit) != 0 ||
+                  multiInstanceThreadMayOverlap(current->getThreadID()) ||
+                  m_tfg->canReach(current, start)) {
                 usable_edge = false;
-                break;
+              }
+            }
+            if (usable_edge) {
+              for (EdgeKind kind :
+                   {EdgeKind::Join, EdgeKind::Barrier, EdgeKind::TaskDepend,
+                    EdgeKind::TaskWait, EdgeKind::TaskCompletion}) {
+                if ((edge_mask &
+                     (uint32_t{1} << static_cast<unsigned>(kind))) != 0 &&
+                    !synchronizationEdgeMustOrderTarget(current, succ, end,
+                                                        kind)) {
+                  usable_edge = false;
+                  break;
+                }
               }
             }
             if (!usable_edge) {
@@ -2227,7 +2359,8 @@ bool MHPAnalysis::synchronizationEdgeMustOrderTarget(
     return false;
   }
   if (kind == EdgeKind::TaskDepend) {
-    return from && to;
+    return from && to && !isMultiInstanceThread(from->getThreadID()) &&
+           !isMultiInstanceThread(to->getThreadID());
   }
   return false;
 }
@@ -2304,6 +2437,14 @@ bool MHPAnalysis::multiInstanceThreadMayOverlap(ThreadID tid) const {
   if (cached != m_multi_instance_overlap_cache.end()) {
     return cached->second;
   }
+  if (m_inherently_overlapping_threads.count(tid) != 0) {
+    return (m_multi_instance_overlap_cache[tid] = true);
+  }
+  auto parent_it = m_thread_parents.find(tid);
+  if (parent_it != m_thread_parents.end() && parent_it->second != tid &&
+      multiInstanceThreadMayOverlap(parent_it->second)) {
+    return (m_multi_instance_overlap_cache[tid] = true);
+  }
 
   auto fork_it = m_thread_fork_sites.find(tid);
   const Instruction *fork_inst =
@@ -2318,6 +2459,14 @@ bool MHPAnalysis::multiInstanceThreadMayOverlap(ThreadID tid) const {
   Loop *fork_loop = loops.getLoopFor(fork_inst->getParent());
   if (!fork_loop) {
     return (m_multi_instance_overlap_cache[tid] = true);
+  }
+  const bool loop_may_reenter =
+      fork_loop->getParentLoop() != nullptr ||
+      (m_thread_multiplicity &&
+       m_thread_multiplicity->functionMayExecuteMultipleTimes(parent));
+  SmallVector<BasicBlock *, 4> exiting_blocks;
+  if (loop_may_reenter) {
+    fork_loop->getExitingBlocks(exiting_blocks);
   }
 
   for (const Instruction &inst : instructions(parent)) {
@@ -2356,6 +2505,18 @@ bool MHPAnalysis::multiInstanceThreadMayOverlap(ThreadID tid) const {
       if (!DT.dominates(&inst, latch->getTerminator())) {
         orders_every_backedge = false;
         break;
+      }
+    }
+    if (orders_every_backedge && loop_may_reenter) {
+      // If an outer loop or repeated caller can re-enter `fork_loop`, every
+      // exiting path reachable from `fork_inst` must also pass through `inst`.
+      for (BasicBlock *exiting : exiting_blocks) {
+        if (isPotentiallyReachable(fork_inst, exiting->getTerminator(), nullptr,
+                                   &DT, &loops) &&
+            !DT.dominates(&inst, exiting->getTerminator())) {
+          orders_every_backedge = false;
+          break;
+        }
       }
     }
     if (orders_every_backedge) {

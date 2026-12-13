@@ -848,9 +848,14 @@ bool FlowSensitivePTA::isStrongUpdate(const PointsToSet &targets) const {
   const Value *allocation = graph_->getObjectValue(object);
   if (!allocation && info->baseObjId != 0)
     allocation = graph_->getObjectValue(info->baseObjId);
-  if (const auto *instruction = dyn_cast_or_null<Instruction>(allocation))
+  if (const auto *instruction = dyn_cast_or_null<Instruction>(allocation)) {
     if (recursiveFunctions_.count(instruction->getFunction()) != 0)
       return false;
+    if (config_.threadAware && isa<AllocaInst>(instruction) &&
+        instruction->getFunction() &&
+        instruction->getFunction()->getName() != "main")
+      return false;
+  }
   return true;
 }
 
@@ -1087,7 +1092,13 @@ bool FlowSensitivePTA::transfer(const SVFGNode &node) {
         assignState(dfOut_[node.getId()], previous);
         return changed;
       }
-      const bool strong = isStrongUpdate(targetSet);
+      const bool hasIncomingThreadEdge =
+          std::any_of(node.getInEdges().begin(), node.getInEdges().end(),
+                      [&](const SVFGEdge *edge) {
+                        return edge && inScope(edge->getSrcNode()) &&
+                               edge->isThreadMHPEdge();
+                      });
+      const bool strong = !hasIncomingThreadEdge && isStrongUpdate(targetSet);
       bool updatedAny = false;
       for (ObjectID object : targetSet) {
         if (graph_->isConstantObject(object))

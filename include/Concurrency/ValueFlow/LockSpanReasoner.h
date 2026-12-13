@@ -7,6 +7,7 @@
 
 #include <map>
 #include <memory>
+#include <tuple>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -61,6 +62,11 @@ public:
   /// common exclusive lock.
   bool inSameSpan(const llvm::Instruction *lhs, const llvm::Instruction *rhs);
 
+  /// True when both accesses run inside one and the same critical section of
+  /// the specific exclusive `lock` (matching by lock identity).
+  bool inSameSpan(const llvm::Instruction *lhs, const llvm::Instruction *rhs,
+                  const llvm::Value *lock);
+
   /// True when `earlier` dominates `later`, i.e. every path to `later` executes
   /// `earlier` first. False for inter-procedural or unknown inputs.
   bool mustExecuteBefore(const llvm::Instruction *earlier,
@@ -90,10 +96,13 @@ private:
 
   const std::vector<SpanKey> &spanKeys(const llvm::Instruction *inst);
   bool computeSameSpan(const llvm::Instruction *lhs,
-                       const llvm::Instruction *rhs);
+                       const llvm::Instruction *rhs,
+                       const llvm::Value *requiredLock);
   bool hasInterveningRelease(const llvm::Value *lock,
                              const llvm::Instruction *lhs,
                              const llvm::Instruction *rhs);
+  bool calleeMayReleaseLock(const llvm::Function *callee,
+                            const llvm::Value *lock);
   const llvm::Instruction *innermostAcquire(const llvm::Instruction *inst,
                                             const llvm::Value *lock);
   const llvm::Instruction *nearestRelease(const llvm::Instruction *inst,
@@ -118,9 +127,12 @@ private:
   std::unordered_map<const llvm::BasicBlock *,
                      std::unordered_set<const llvm::BasicBlock *>>
       reachabilityCache_;
-  std::map<std::pair<const llvm::Instruction *, const llvm::Instruction *>,
+  std::map<std::tuple<const llvm::Instruction *, const llvm::Instruction *,
+                      const llvm::Value *>,
            bool>
       sameSpanCache_;
+  std::map<std::pair<const llvm::Function *, const llvm::Value *>, bool>
+      calleeMayReleaseCache_;
 };
 
 } // namespace lotus::analysis

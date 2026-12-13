@@ -3,16 +3,20 @@
 #include "Concurrency/LockSet/LockSetAnalysis.h"
 #include "Concurrency/LockSet/LockSetAnalysisSupport.h"
 
+#include <algorithm>
+#include <limits>
 #include <queue>
 #include <set>
 #include <stack>
 
 #include <llvm/Analysis/PostDominators.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Operator.h>
 
 using namespace llvm;
 using namespace mhp;
@@ -224,6 +228,8 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
   summary.exceptional_may_recursive_release_delta.clear();
   summary.exceptional_must_recursive_release_delta.clear();
   summary.has_exceptional_exit = false;
+  summary.may_invalidate_must_locks = false;
+  summary.exceptional_may_invalidate_must_locks = false;
 
   auto matchesLock = [this](LockID lhs, LockID rhs) {
     const LockID clhs = getCanonicalLock(lhs);
@@ -246,7 +252,7 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
     auto it = m_may_locksets_entry.find(inst);
     return it != m_may_locksets_entry.end() &&
            llvm::any_of(it->second,
-                        [&](LockID held) { return matchesLock(held, lock); });
+                        [&](LockID held) { return mayAlias(held, lock); });
   };
 
   std::unique_ptr<DominatorTree> dom;
@@ -276,6 +282,19 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
                    dyn_cast<CatchSwitchInst>(bb.getTerminator())) {
       if (catch_switch->unwindsToCaller()) {
         exceptional_exits.push_back(catch_switch);
+      }
+    }
+    for (const Instruction &inst : bb) {
+      if (const auto *ci = dyn_cast<CallInst>(&inst)) {
+        if (ci->doesNotThrow()) {
+          continue;
+        }
+        if (const Function *callee = ci->getCalledFunction()) {
+          if (callee->isIntrinsic() || callee->doesNotThrow()) {
+            continue;
+          }
+        }
+        exceptional_exits.push_back(ci);
       }
     }
   }
@@ -557,7 +576,30 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
       maybe_unmatched_releases;
   std::unordered_map<LockID, std::vector<const Instruction *>>
       must_unmatched_releases;
+  std::unordered_map<LockID, std::vector<const Instruction *>>
+      exc_maybe_unmatched_releases;
+  std::unordered_map<LockID, std::vector<const Instruction *>>
+      exc_must_unmatched_releases;
   LockSet recursive_release_locks;
+  RecursiveDepthMap recursive_release_upper_bound;
+  constexpr unsigned UNBOUNDED_RECURSIVE_DEPTH =
+      std::numeric_limits<unsigned>::max();
+
+  auto addRecursiveReleaseBound = [&](LockID lock, unsigned delta) {
+    if (!lock || delta == 0) {
+      return;
+    }
+    lock = getCanonicalLock(lock);
+    recursive_release_locks.insert(lock);
+    unsigned &cur = recursive_release_upper_bound[lock];
+    if (cur == UNBOUNDED_RECURSIVE_DEPTH || delta == UNBOUNDED_RECURSIVE_DEPTH ||
+        cur > UNBOUNDED_RECURSIVE_DEPTH - delta) {
+      cur = UNBOUNDED_RECURSIVE_DEPTH;
+    } else {
+      cur += delta;
+    }
+  };
+
   for (inst_iterator I = inst_begin(func), E = inst_end(func); I != E; ++I) {
     Instruction *inst = &*I;
     if (const auto *call = dyn_cast<CallBase>(inst)) {
@@ -565,7 +607,7 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
       if (callee && callee->getName().contains("recursive_mutex") &&
           m_thread_api->isTDRelease(inst)) {
         if (LockID lock = getLockValue(inst)) {
-          recursive_release_locks.insert(lock);
+          addRecursiveReleaseBound(lock, 1);
         }
       }
     }
@@ -598,6 +640,109 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
           must_unmatched_releases[getCanonicalLock(lock)].push_back(inst);
         }
       }
+      continue;
+    }
+
+    // Propagate transitive release summaries and must-invalidation flags from
+    // non-lock-API calls inside `func`.
+    if (const auto *call = dyn_cast<CallBase>(inst)) {
+      if (isLockOperation(inst)) {
+        continue;
+      }
+      if (shouldInvalidateMustLockState(call)) {
+        summary.may_invalidate_must_locks = true;
+        summary.exceptional_may_invalidate_must_locks = true;
+      }
+      auto callees = getCallees(call);
+      const bool unresolved = hasUnresolvedCalleeTarget(call);
+      bool seeded_all_must_releases = false;
+      LockSet common_must_releases;
+      bool seeded_all_exc_must_releases = false;
+      LockSet common_exc_must_releases;
+      for (Function *callee : callees) {
+        if (!callee || callee->isDeclaration()) {
+          continue;
+        }
+        auto callee_it = m_function_summaries.find(callee);
+        if (callee_it == m_function_summaries.end() ||
+            !callee_it->second.is_analyzed) {
+          continue;
+        }
+        const FunctionSummary &cs = callee_it->second;
+        if (cs.may_invalidate_must_locks) {
+          summary.may_invalidate_must_locks = true;
+        }
+        if (cs.exceptional_may_invalidate_must_locks) {
+          summary.exceptional_may_invalidate_must_locks = true;
+        }
+        for (LockID rel : cs.may_release_delta) {
+          LockID instantiated = instantiateSummaryLock(call, callee, rel);
+          if (!instantiated) {
+            summary.may_invalidate_must_locks = true;
+            continue;
+          }
+          if (!isDefinitelyHeldAt(inst, instantiated)) {
+            maybe_unmatched_releases[getCanonicalLock(instantiated)].push_back(
+                inst);
+          }
+          auto rec_it = cs.may_recursive_release_delta.find(rel);
+          if (rec_it != cs.may_recursive_release_delta.end()) {
+            addRecursiveReleaseBound(instantiated, rec_it->second);
+          }
+        }
+        for (LockID rel : cs.exceptional_may_release_delta) {
+          LockID instantiated = instantiateSummaryLock(call, callee, rel);
+          if (!instantiated) {
+            summary.exceptional_may_invalidate_must_locks = true;
+            continue;
+          }
+          if (!isDefinitelyHeldAt(inst, instantiated)) {
+            exc_maybe_unmatched_releases[getCanonicalLock(instantiated)]
+                .push_back(inst);
+          }
+        }
+        LockSet instantiated_must;
+        for (LockID rel : cs.must_release_delta) {
+          if (LockID instantiated = instantiateSummaryLock(call, callee, rel)) {
+            instantiated_must.insert(getCanonicalLock(instantiated));
+          }
+        }
+        if (!seeded_all_must_releases) {
+          common_must_releases = std::move(instantiated_must);
+          seeded_all_must_releases = true;
+        } else {
+          common_must_releases =
+              intersectMustSets(common_must_releases, instantiated_must);
+        }
+
+        LockSet instantiated_exc_must;
+        for (LockID rel : cs.exceptional_must_release_delta) {
+          if (LockID instantiated = instantiateSummaryLock(call, callee, rel)) {
+            instantiated_exc_must.insert(getCanonicalLock(instantiated));
+          }
+        }
+        if (!seeded_all_exc_must_releases) {
+          common_exc_must_releases = std::move(instantiated_exc_must);
+          seeded_all_exc_must_releases = true;
+        } else {
+          common_exc_must_releases = intersectMustSets(
+              common_exc_must_releases, instantiated_exc_must);
+        }
+      }
+      if (!unresolved && seeded_all_must_releases) {
+        for (LockID rel : common_must_releases) {
+          if (!isPossiblyHeldAt(inst, rel)) {
+            must_unmatched_releases[rel].push_back(inst);
+          }
+        }
+      }
+      if (!unresolved && seeded_all_exc_must_releases) {
+        for (LockID rel : common_exc_must_releases) {
+          if (!isPossiblyHeldAt(inst, rel)) {
+            exc_must_unmatched_releases[rel].push_back(inst);
+          }
+        }
+      }
     }
   }
 
@@ -621,22 +766,38 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
     }
   }
 
-  auto isRecursiveReleaseLock = [&](LockID lock) {
-    return llvm::any_of(recursive_release_locks, [&](LockID candidate) {
-      return matchesLock(lock, candidate);
-    });
+  auto getRecursiveReleaseUpperBound = [&](LockID lock) -> unsigned {
+    unsigned bound = 0;
+    for (const auto &[candidate, count] : recursive_release_upper_bound) {
+      if (matchesLock(lock, candidate)) {
+        if (count == UNBOUNDED_RECURSIVE_DEPTH) {
+          return UNBOUNDED_RECURSIVE_DEPTH;
+        }
+        bound = std::max(bound, count);
+      }
+    }
+    return bound;
   };
   for (LockID lock : summary.may_release_delta) {
-    if (isRecursiveReleaseLock(lock)) {
-      summary.may_recursive_release_delta[lock] = 1;
+    if (unsigned bound = getRecursiveReleaseUpperBound(lock)) {
+      summary.may_recursive_release_delta[lock] = bound;
     }
   }
   for (LockID lock : summary.must_release_delta) {
-    if (isRecursiveReleaseLock(lock)) {
+    if (getRecursiveReleaseUpperBound(lock) > 0) {
       summary.must_recursive_release_delta[lock] = 1;
     }
   }
   for (const auto &entry : maybe_unmatched_releases) {
+    bool reaches_any_exit = false;
+    for (const Instruction *exit : exceptional_exits) {
+      reaches_any_exit |= exitMayObserveUnmatchedRelease(exit, entry.second);
+    }
+    if (reaches_any_exit) {
+      summary.exceptional_may_release_delta.insert(entry.first);
+    }
+  }
+  for (const auto &entry : exc_maybe_unmatched_releases) {
     bool reaches_any_exit = false;
     for (const Instruction *exit : exceptional_exits) {
       reaches_any_exit |= exitMayObserveUnmatchedRelease(exit, entry.second);
@@ -654,13 +815,22 @@ void LockSetAnalysis::computeFunctionSummary(Function *func) {
       summary.exceptional_must_release_delta.insert(entry.first);
     }
   }
+  for (const auto &entry : exc_must_unmatched_releases) {
+    bool covers_all_exits = !exceptional_exits.empty();
+    for (const Instruction *exit : exceptional_exits) {
+      covers_all_exits &= exitMustObserveUnmatchedRelease(exit, entry.second);
+    }
+    if (covers_all_exits) {
+      summary.exceptional_must_release_delta.insert(entry.first);
+    }
+  }
   for (LockID lock : summary.exceptional_may_release_delta) {
-    if (isRecursiveReleaseLock(lock)) {
-      summary.exceptional_may_recursive_release_delta[lock] = 1;
+    if (unsigned bound = getRecursiveReleaseUpperBound(lock)) {
+      summary.exceptional_may_recursive_release_delta[lock] = bound;
     }
   }
   for (LockID lock : summary.exceptional_must_release_delta) {
-    if (isRecursiveReleaseLock(lock)) {
+    if (getRecursiveReleaseUpperBound(lock) > 0) {
       summary.exceptional_must_recursive_release_delta[lock] = 1;
     }
   }
@@ -696,19 +866,15 @@ bool LockSetAnalysis::applyExceptionalFunctionSummary(
   }
 
   const FunctionSummary &summary = it->second;
-  for (LockID lock : summary.exceptional_may_acquire_delta) {
-    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
-      may_locks.insert(instantiated);
-    }
-  }
-  for (LockID lock : summary.exceptional_must_acquire_delta) {
-    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
-      must_locks.insert(instantiated);
-    }
+  // Apply releases BEFORE acquires so drop-and-reacquire callees retain locks
+  // that are held on exceptional exit.
+  if (summary.exceptional_may_invalidate_must_locks) {
+    must_locks.clear();
   }
   for (LockID summary_lock : summary.exceptional_may_release_delta) {
     LockID lock = instantiateSummaryLock(call, callee, summary_lock);
     if (!lock) {
+      must_locks.clear();
       continue;
     }
     LockSet to_remove;
@@ -724,6 +890,7 @@ bool LockSetAnalysis::applyExceptionalFunctionSummary(
   for (LockID summary_lock : summary.exceptional_must_release_delta) {
     LockID lock = instantiateSummaryLock(call, callee, summary_lock);
     if (!lock) {
+      must_locks.clear();
       continue;
     }
     may_locks.erase(lock);
@@ -735,6 +902,16 @@ bool LockSetAnalysis::applyExceptionalFunctionSummary(
     }
     for (LockID held : to_remove) {
       must_locks.erase(held);
+    }
+  }
+  for (LockID lock : summary.exceptional_may_acquire_delta) {
+    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
+      may_locks.insert(instantiated);
+    }
+  }
+  for (LockID lock : summary.exceptional_must_acquire_delta) {
+    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
+      must_locks.insert(instantiated);
     }
   }
   return true;
@@ -755,20 +932,15 @@ void LockSetAnalysis::applyFunctionSummary(const CallBase *call,
 
   const FunctionSummary &summary = it->second;
 
-  for (LockID lock : summary.may_acquire_delta) {
-    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
-      may_locks.insert(instantiated);
-    }
+  // Apply releases BEFORE acquires so drop-and-reacquire callees retain locks
+  // that are held on normal return.
+  if (summary.may_invalidate_must_locks) {
+    must_locks.clear();
   }
-  for (LockID lock : summary.must_acquire_delta) {
-    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
-      must_locks.insert(instantiated);
-    }
-  }
-
   for (LockID summary_lock : summary.may_release_delta) {
     LockID lock = instantiateSummaryLock(call, callee, summary_lock);
     if (!lock) {
+      must_locks.clear();
       continue;
     }
     must_locks.erase(lock);
@@ -786,6 +958,7 @@ void LockSetAnalysis::applyFunctionSummary(const CallBase *call,
   for (LockID summary_lock : summary.must_release_delta) {
     LockID lock = instantiateSummaryLock(call, callee, summary_lock);
     if (!lock) {
+      must_locks.clear();
       continue;
     }
     may_locks.erase(lock);
@@ -798,6 +971,17 @@ void LockSetAnalysis::applyFunctionSummary(const CallBase *call,
     }
     for (const auto *l : to_remove) {
       must_locks.erase(l);
+    }
+  }
+
+  for (LockID lock : summary.may_acquire_delta) {
+    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
+      may_locks.insert(instantiated);
+    }
+  }
+  for (LockID lock : summary.must_acquire_delta) {
+    if (LockID instantiated = instantiateSummaryLock(call, callee, lock)) {
+      must_locks.insert(instantiated);
     }
   }
 }
@@ -815,6 +999,7 @@ LockID LockSetAnalysis::instantiateSummaryLock(const CallBase *call,
         argument->getArgNo() < call->arg_size()) {
       return getCanonicalLock(call->getArgOperand(argument->getArgNo()));
     }
+    return nullptr;
   }
 
   if (const auto *gep = dyn_cast<GetElementPtrInst>(lock)) {
@@ -866,7 +1051,24 @@ LockID LockSetAnalysis::instantiateSummaryLock(const CallBase *call,
     }
   }
 
-  return getCanonicalLock(lock);
+  // Never leak callee-local instructions (e.g., -O0 spilled parameter loads or
+  // stack allocas) verbatim into callers, which would falsely unify locks
+  // across distinct call sites. Only globals/constants can escape directly.
+  if (const auto *inst = dyn_cast<Instruction>(lock)) {
+    if (inst->getFunction() == callee) {
+      if (const auto *gep_op = dyn_cast<GEPOperator>(lock)) {
+        const Value *underlying = getUnderlyingObject(gep_op, 32);
+        if (underlying && isa<GlobalValue>(underlying->stripPointerCasts())) {
+          return getCanonicalLock(lock);
+        }
+      }
+      return nullptr;
+    }
+  }
+  if (isa<GlobalValue>(lock) || isa<Constant>(lock)) {
+    return getCanonicalLock(lock);
+  }
+  return nullptr;
 }
 
 void LockSetAnalysis::bottomUpTraversal() {
@@ -923,6 +1125,10 @@ void LockSetAnalysis::bottomUpTraversal() {
   auto summariesEqual = [](const FunctionSummary &lhs,
                            const FunctionSummary &rhs) {
     return lhs.is_analyzed == rhs.is_analyzed &&
+           lhs.has_exceptional_exit == rhs.has_exceptional_exit &&
+           lhs.may_invalidate_must_locks == rhs.may_invalidate_must_locks &&
+           lhs.exceptional_may_invalidate_must_locks ==
+               rhs.exceptional_may_invalidate_must_locks &&
            lhs.may_acquire_delta == rhs.may_acquire_delta &&
            lhs.may_read_acquire_delta == rhs.may_read_acquire_delta &&
            lhs.may_write_acquire_delta == rhs.may_write_acquire_delta &&

@@ -49,6 +49,7 @@ public:
   struct LockDependencyCycle {
     std::vector<LockClassID> classes;
     std::vector<const llvm::Instruction *> evidence;
+    std::vector<std::vector<const llvm::Instruction *>> edge_evidence;
   };
 
   std::vector<std::pair<const llvm::Instruction *, const llvm::Instruction *>>
@@ -73,6 +74,11 @@ public:
   const std::vector<LockDependencyCycle> &getDependencyCycles() const {
     return lock_dependency_cycles_;
   }
+
+  const std::set<LockID> &
+  getMustHeldLocks(const llvm::Instruction *inst) const;
+  const std::set<LockID> &
+  getMustExclusiveLocks(const llvm::Instruction *inst) const;
 
   const std::unordered_map<std::string, size_t> &getLockDiagnostics() const {
     return lock_diagnostics_;
@@ -110,6 +116,8 @@ private:
   std::vector<const llvm::Instruction *> lock_without_unlock_;
   std::vector<const llvm::Instruction *> sleep_in_spinlock_;
   std::vector<LockDependencyCycle> lock_dependency_cycles_;
+  std::map<const llvm::Instruction *, std::set<LockID>> inst_must_held_;
+  std::map<const llvm::Instruction *, std::set<LockID>> inst_must_exclusive_;
 
   bool isLockAcquire(OperationKind kind) const;
   bool isLockRelease(OperationKind kind) const;

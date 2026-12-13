@@ -237,8 +237,8 @@ bool LinuxKernelExecutionGraph::contextsMayOverlap(const Context &lhs,
   if (lhs.serializes_domain && rhs.serializes_domain &&
       lhs.serialization_domain != nullptr &&
       rhs.serialization_domain != nullptr &&
-      process_model_.mayAlias(lhs.serialization_domain,
-                              rhs.serialization_domain)) {
+      process_model_.mustAlias(lhs.serialization_domain,
+                               rhs.serialization_domain)) {
     return false;
   }
   return lhs.explicit_concurrency && rhs.explicit_concurrency;
@@ -333,42 +333,69 @@ bool LinuxKernelExecutionGraph::happensBefore(const Instruction *lhs,
   }
 
   if (lhs->getFunction() == rhs->getFunction()) {
+    const auto contexts = getContextsForFunction(lhs->getFunction());
+    for (size_t first = 0; first < contexts.size(); ++first) {
+      for (size_t second = first + 1; second < contexts.size(); ++second) {
+        if (contextsMayOverlap(*contexts[first], *contexts[second])) {
+          return false;
+        }
+      }
+    }
     DominatorTree dominators(*const_cast<Function *>(lhs->getFunction()));
     return dominators.dominates(lhs, rhs);
   }
 
   const auto lhs_contexts = getContextsForFunction(lhs->getFunction());
-  for (const Edge &edge : edges_) {
-    if (!edge.synchronous || edge.operation == nullptr) {
-      continue;
-    }
-    bool lhs_runs_in_context =
-        llvm::any_of(lhs_contexts, [&](const Context *context) {
-          return context->id == edge.context;
-        });
-    if (!lhs_runs_in_context) {
-      continue;
-    }
-    if (edge.operation == rhs) {
-      return true;
-    }
-    if (edge.operation->getFunction() == rhs->getFunction()) {
-      DominatorTree dominators(*const_cast<Function *>(rhs->getFunction()));
-      if (dominators.dominates(edge.operation, rhs)) {
-        return true;
+  if (!lhs_contexts.empty()) {
+    DominatorTree rhs_dt(*const_cast<Function *>(rhs->getFunction()));
+    bool all_lhs_contexts_joined = true;
+    for (const Context *context : lhs_contexts) {
+      bool this_context_joined = false;
+      for (const Edge &edge : edges_) {
+        if (!edge.synchronous || edge.operation == nullptr ||
+            edge.context != context->id) {
+          continue;
+        }
+        if (context->origin != nullptr &&
+            context->origin->getFunction() == edge.operation->getFunction()) {
+          DominatorTree edge_dt(
+              *const_cast<Function *>(edge.operation->getFunction()));
+          if (!edge_dt.dominates(context->origin, edge.operation)) {
+            continue;
+          }
+        }
+        if (edge.operation == rhs ||
+            (edge.operation->getFunction() == rhs->getFunction() &&
+             rhs_dt.dominates(edge.operation, rhs))) {
+          this_context_joined = true;
+          break;
+        }
       }
+      if (!this_context_joined) {
+        all_lhs_contexts_joined = false;
+        break;
+      }
+    }
+    if (all_lhs_contexts_joined) {
+      return true;
     }
   }
 
-  // Instructions that must precede an asynchronous submission also precede
-  // the callback body.
-  for (const Context *context : getContextsForFunction(rhs->getFunction())) {
-    if (context->origin == nullptr ||
-        context->origin->getFunction() != lhs->getFunction()) {
-      continue;
+  // Instructions that must precede every asynchronous submission of rhs's
+  // contexts also precede the callback body.
+  const auto rhs_contexts = getContextsForFunction(rhs->getFunction());
+  if (!rhs_contexts.empty()) {
+    DominatorTree lhs_dt(*const_cast<Function *>(lhs->getFunction()));
+    bool all_rhs_origins_after_lhs = true;
+    for (const Context *context : rhs_contexts) {
+      if (context->origin == nullptr ||
+          context->origin->getFunction() != lhs->getFunction() ||
+          !lhs_dt.dominates(lhs, context->origin)) {
+        all_rhs_origins_after_lhs = false;
+        break;
+      }
     }
-    DominatorTree dominators(*const_cast<Function *>(lhs->getFunction()));
-    if (dominators.dominates(lhs, context->origin)) {
+    if (all_rhs_origins_after_lhs) {
       return true;
     }
   }

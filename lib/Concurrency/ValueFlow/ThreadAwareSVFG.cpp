@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <cassert>
+#include <optional>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
@@ -134,30 +135,50 @@ bool ThreadAwareSVFGBuilder::addOwnedEdge(SVFGNode &source,
   return true;
 }
 
+bool ThreadAwareSVFGBuilder::isStrongUpdateStoreForObject(
+    const StoreSVFGNode *store, uint32_t obj,
+    const Type *overwrittenType) const {
+  if (!store || !inScope(store))
+    return false;
+  const SVFGNodeBS *pts = store->getPointsTo();
+  if (!pts || pts->size() != 1 || *pts->begin() != obj)
+    return false;
+  const auto *si = dyn_cast_or_null<StoreInst>(store->getInstruction());
+  if (!si)
+    return false;
+  const Type *storedTy = si->getValueOperand()->getType();
+  if (overwrittenType) {
+    const bool sameCategory =
+        (storedTy == overwrittenType) ||
+        (storedTy->isPointerTy() && overwrittenType->isPointerTy());
+    if (!sameCategory)
+      return false;
+  } else if (!storedTy->isPointerTy()) {
+    return false;
+  }
+  const SVFG::ObjectInfo *info = graph_->getObjectInfo(obj);
+  if (!info || !info->isSingleton || info->isUnknown || info->isHeap ||
+      info->isArray || info->isFieldInsensitive)
+    return false;
+  if (info->baseObjId != 0 &&
+      graph_->isFieldInsensitiveObject(info->baseObjId))
+    return false;
+  return true;
+}
+
 void ThreadAwareSVFGBuilder::connectForkFlow() {
   if (!threadTree_)
     return;
   ThreadAPI *threadAPI = ThreadAPI::getThreadAPI();
 
-  auto isStrongUpdateStoreForObject = [&](const StoreSVFGNode *store,
-                                          uint32_t obj) -> bool {
-    if (!store || !inScope(store))
-      return false;
-    const SVFGNodeBS *pts = store->getPointsTo();
-    if (!pts || pts->size() != 1 || *pts->begin() != obj)
-      return false;
-    const auto *si = dyn_cast_or_null<StoreInst>(store->getInstruction());
-    if (!si || !si->getValueOperand()->getType()->isPointerTy())
-      return false;
-    const SVFG::ObjectInfo *info = graph_->getObjectInfo(obj);
-    if (!info || !info->isSingleton || info->isUnknown || info->isHeap ||
-        info->isArray || info->isFieldInsensitive)
-      return false;
-    if (info->baseObjId != 0 &&
-        graph_->isFieldInsensitiveObject(info->baseObjId))
-      return false;
-    return true;
-  };
+  std::unordered_map<const Function *, std::vector<const CallBase *>>
+      incomingCalls;
+  for (const ThreadCallGraph::Edge &edge :
+       threadTree_->threadCallGraph().edges()) {
+    if (edge.kind == ThreadCallGraph::EdgeKind::Call && edge.callSite &&
+        edge.target)
+      incomingCalls[edge.target].push_back(edge.callSite);
+  }
 
   struct FunctionDefIndex {
     std::unordered_map<const Instruction *, std::vector<SVFGNode *>> defAtInst;
@@ -201,80 +222,103 @@ void ThreadAwareSVFGBuilder::connectForkFlow() {
   };
 
   auto collectReachingDefs = [&](const CallBase *fork,
-                                 const FunctionDefIndex &fnIdx,
-                                 const DenseSet<const Instruction *> *killers,
+                                 std::optional<uint32_t> killedObj,
                                  std::vector<SVFGNode *> &outDefs) {
     outDefs.clear();
-    const Function *F = fork->getFunction();
-    const BasicBlock *forkBB = fork->getParent();
-    if (!F || !forkBB)
-      return;
-
     std::unordered_set<SVFGNode *> seenDefs;
-    auto recordDefsAt = [&](const Instruction *inst) {
-      if (inst == fork)
-        return;
-      auto it = fnIdx.defAtInst.find(inst);
-      if (it == fnIdx.defAtInst.end())
-        return;
-      for (SVFGNode *def : it->second) {
-        if (seenDefs.insert(def).second)
-          outDefs.push_back(def);
-      }
-    };
-    auto recordFormalIns = [&]() {
-      for (SVFGNode *fi : fnIdx.formalIns) {
-        if (seenDefs.insert(fi).second)
-          outDefs.push_back(fi);
-      }
-    };
-
-    // Walk backward in forkBB strictly before fork.
-    bool killedBeforeFork = false;
-    for (auto it = std::next(fork->getReverseIterator()), end = forkBB->rend();
-         it != end; ++it) {
-      const Instruction *inst = &*it;
-      recordDefsAt(inst);
-      if (killers && killers->count(inst)) {
-        killedBeforeFork = true;
-        break;
-      }
-    }
-    if (killedBeforeFork)
-      return;
-
-    if (forkBB == &F->getEntryBlock())
-      recordFormalIns();
-
-    SmallVector<const BasicBlock *, 16> worklist;
-    DenseSet<const BasicBlock *> visited;
-    for (const BasicBlock *pred : predecessors(forkBB)) {
-      if (visited.insert(pred).second)
-        worklist.push_back(pred);
+    DenseSet<const CallBase *> visitedSites;
+    SmallVector<const CallBase *, 8> siteWorklist;
+    if (fork) {
+      visitedSites.insert(fork);
+      siteWorklist.push_back(fork);
     }
 
-    while (!worklist.empty()) {
-      const BasicBlock *bb = worklist.pop_back_val();
-      bool killed = false;
-      for (auto it = bb->rbegin(), end = bb->rend(); it != end; ++it) {
-        const Instruction *inst = &*it;
-        if (bb == forkBB && inst == fork) {
-          killed = true;
-          break;
+    while (!siteWorklist.empty()) {
+      const CallBase *site = siteWorklist.pop_back_val();
+      const Function *F = site ? site->getFunction() : nullptr;
+      const BasicBlock *siteBB = site ? site->getParent() : nullptr;
+      if (!F || !siteBB)
+        continue;
+
+      const FunctionDefIndex &fnIdx = getFnIndex(F);
+      const DenseSet<const Instruction *> *killers = nullptr;
+      if (killedObj.has_value()) {
+        auto kit = fnIdx.killersByObj.find(*killedObj);
+        if (kit != fnIdx.killersByObj.end())
+          killers = &kit->second;
+      }
+
+      auto recordDefsAt = [&](const Instruction *inst) {
+        if (inst == site)
+          return;
+        auto it = fnIdx.defAtInst.find(inst);
+        if (it == fnIdx.defAtInst.end())
+          return;
+        for (SVFGNode *def : it->second) {
+          if (seenDefs.insert(def).second)
+            outDefs.push_back(def);
         }
+      };
+      auto reachFunctionEntry = [&]() {
+        for (SVFGNode *fi : fnIdx.formalIns) {
+          if (seenDefs.insert(fi).second)
+            outDefs.push_back(fi);
+        }
+        auto cit = incomingCalls.find(F);
+        if (cit != incomingCalls.end()) {
+          for (const CallBase *callerSite : cit->second) {
+            if (visitedSites.insert(callerSite).second)
+              siteWorklist.push_back(callerSite);
+          }
+        }
+      };
+
+      bool killedBeforeSite = false;
+      for (auto it = std::next(site->getReverseIterator()), end = siteBB->rend();
+           it != end; ++it) {
+        const Instruction *inst = &*it;
         recordDefsAt(inst);
         if (killers && killers->count(inst)) {
-          killed = true;
+          killedBeforeSite = true;
           break;
         }
       }
-      if (killed)
+      if (killedBeforeSite)
         continue;
-      if (bb == &F->getEntryBlock())
-        recordFormalIns();
-      for (const BasicBlock *pred : predecessors(bb)) {
+
+      if (siteBB == &F->getEntryBlock())
+        reachFunctionEntry();
+
+      SmallVector<const BasicBlock *, 16> worklist;
+      DenseSet<const BasicBlock *> visited;
+      for (const BasicBlock *pred : predecessors(siteBB)) {
         if (visited.insert(pred).second)
           worklist.push_back(pred);
+      }
+
+      while (!worklist.empty()) {
+        const BasicBlock *bb = worklist.pop_back_val();
+        bool killed = false;
+        for (auto it = bb->rbegin(), end = bb->rend(); it != end; ++it) {
+          const Instruction *inst = &*it;
+          if (bb == siteBB && inst == site) {
+            killed = true;
+            break;
+          }
+          recordDefsAt(inst);
+          if (killers && killers->count(inst)) {
+            killed = true;
+            break;
+          }
+        }
+        if (killed)
+          continue;
+        if (bb == &F->getEntryBlock())
+          reachFunctionEntry();
+        for (const BasicBlock *pred : predecessors(bb)) {
+          if (visited.insert(pred).second)
+            worklist.push_back(pred);
+        }
       }
     }
   };
@@ -335,7 +379,7 @@ void ThreadAwareSVFGBuilder::connectForkFlow() {
 
       if (!unkilledObjs.empty()) {
         if (!computedUnkilledDefs) {
-          collectReachingDefs(fork, fnIdx, nullptr, unkilledDefs);
+          collectReachingDefs(fork, std::nullopt, unkilledDefs);
           computedUnkilledDefs = true;
         }
         for (SVFGNode *source : unkilledDefs) {
@@ -358,8 +402,7 @@ void ThreadAwareSVFGBuilder::connectForkFlow() {
         auto it = killedDefsByObj.find(obj);
         if (it == killedDefsByObj.end()) {
           std::vector<SVFGNode *> defs;
-          const auto &killers = fnIdx.killersByObj.at(obj);
-          collectReachingDefs(fork, fnIdx, &killers, defs);
+          collectReachingDefs(fork, obj, defs);
           it = killedDefsByObj.emplace(obj, std::move(defs)).first;
         }
         for (SVFGNode *source : it->second) {
@@ -395,29 +438,19 @@ void ThreadAwareSVFGBuilder::connectJoinFlow() {
   if (!threadTree_ || !graph_->getICFG())
     return;
 
-  auto isStrongUpdateStoreForObject = [&](const StoreSVFGNode *store,
-                                          uint32_t obj) -> bool {
-    if (!store || !inScope(store))
-      return false;
-    const SVFGNodeBS *pts = store->getPointsTo();
-    if (!pts || pts->size() != 1 || *pts->begin() != obj)
-      return false;
-    const auto *si = dyn_cast_or_null<StoreInst>(store->getInstruction());
-    if (!si || !si->getValueOperand()->getType()->isPointerTy())
-      return false;
-    const SVFG::ObjectInfo *info = graph_->getObjectInfo(obj);
-    if (!info || !info->isSingleton || info->isUnknown || info->isHeap ||
-        info->isArray || info->isFieldInsensitive)
-      return false;
-    if (info->baseObjId != 0 &&
-        graph_->isFieldInsensitiveObject(info->baseObjId))
-      return false;
-    return true;
-  };
+  std::unordered_map<const Function *, std::vector<const CallBase *>>
+      incomingCalls;
+  for (const ThreadCallGraph::Edge &edge :
+       threadTree_->threadCallGraph().edges()) {
+    if (edge.kind == ThreadCallGraph::EdgeKind::Call && edge.callSite &&
+        edge.target)
+      incomingCalls[edge.target].push_back(edge.callSite);
+  }
 
   struct FunctionUseIndex {
     std::unordered_map<const Instruction *, std::vector<SVFGNode *>> useAtInst;
     std::unordered_map<uint32_t, DenseSet<const Instruction *>> killersByObj;
+    std::vector<SVFGNode *> formalOuts;
   };
   std::unordered_map<const Function *, FunctionUseIndex> fnUseCache;
 
@@ -426,6 +459,10 @@ void ThreadAwareSVFGBuilder::connectJoinFlow() {
     if (it != fnUseCache.end())
       return it->second;
     FunctionUseIndex idx;
+    for (SVFGNode *formalOut : graph_->getFormalOuts(F)) {
+      if (formalOut && inScope(formalOut))
+        idx.formalOuts.push_back(formalOut);
+    }
     for (auto &entry : *graph_) {
       SVFGNode *node = entry.second;
       if (!node || !inScope(node))
@@ -454,67 +491,103 @@ void ThreadAwareSVFGBuilder::connectJoinFlow() {
   };
 
   auto collectReachableUses = [&](const CallBase *join,
-                                  const FunctionUseIndex &fnIdx,
-                                  const DenseSet<const Instruction *> *killers,
+                                  std::optional<uint32_t> killedObj,
                                   std::vector<SVFGNode *> &outUses) {
     outUses.clear();
-    const BasicBlock *joinBB = join->getParent();
-    if (!joinBB)
-      return;
-
     std::unordered_set<SVFGNode *> seenUses;
-    auto recordUsesAt = [&](const Instruction *inst) {
-      if (inst == join)
-        return;
-      auto it = fnIdx.useAtInst.find(inst);
-      if (it == fnIdx.useAtInst.end())
-        return;
-      for (SVFGNode *use : it->second) {
-        if (seenUses.insert(use).second)
-          outUses.push_back(use);
-      }
-    };
-
-    bool killedInJoinBB = false;
-    for (auto it = std::next(join->getIterator()), end = joinBB->end();
-         it != end; ++it) {
-      const Instruction *inst = &*it;
-      recordUsesAt(inst);
-      if (killers && killers->count(inst)) {
-        killedInJoinBB = true;
-        break;
-      }
-    }
-    if (killedInJoinBB)
-      return;
-
-    SmallVector<const BasicBlock *, 16> worklist;
-    DenseSet<const BasicBlock *> visited;
-    for (const BasicBlock *succ : successors(joinBB)) {
-      if (visited.insert(succ).second)
-        worklist.push_back(succ);
+    DenseSet<const CallBase *> visitedSites;
+    SmallVector<const CallBase *, 8> siteWorklist;
+    if (join) {
+      visitedSites.insert(join);
+      siteWorklist.push_back(join);
     }
 
-    while (!worklist.empty()) {
-      const BasicBlock *bb = worklist.pop_back_val();
-      bool killed = false;
-      for (const Instruction &instRef : *bb) {
-        const Instruction *inst = &instRef;
-        if (bb == joinBB && inst == join) {
-          killed = true;
-          break;
+    while (!siteWorklist.empty()) {
+      const CallBase *site = siteWorklist.pop_back_val();
+      const Function *F = site ? site->getFunction() : nullptr;
+      const BasicBlock *siteBB = site ? site->getParent() : nullptr;
+      if (!F || !siteBB)
+        continue;
+
+      const FunctionUseIndex &fnIdx = getFnUseIndex(F);
+      const DenseSet<const Instruction *> *killers = nullptr;
+      if (killedObj.has_value()) {
+        auto kit = fnIdx.killersByObj.find(*killedObj);
+        if (kit != fnIdx.killersByObj.end())
+          killers = &kit->second;
+      }
+
+      auto recordUsesAt = [&](const Instruction *inst) {
+        if (inst == site)
+          return;
+        auto it = fnIdx.useAtInst.find(inst);
+        if (it == fnIdx.useAtInst.end())
+          return;
+        for (SVFGNode *use : it->second) {
+          if (seenUses.insert(use).second)
+            outUses.push_back(use);
         }
+      };
+      auto reachFunctionExit = [&]() {
+        for (SVFGNode *fo : fnIdx.formalOuts) {
+          if (seenUses.insert(fo).second)
+            outUses.push_back(fo);
+        }
+        auto cit = incomingCalls.find(F);
+        if (cit != incomingCalls.end()) {
+          for (const CallBase *callerSite : cit->second) {
+            if (visitedSites.insert(callerSite).second)
+              siteWorklist.push_back(callerSite);
+          }
+        }
+      };
+
+      bool killedInSiteBB = false;
+      for (auto it = std::next(site->getIterator()), end = siteBB->end();
+           it != end; ++it) {
+        const Instruction *inst = &*it;
         recordUsesAt(inst);
         if (killers && killers->count(inst)) {
-          killed = true;
+          killedInSiteBB = true;
           break;
         }
       }
-      if (killed)
+      if (killedInSiteBB)
         continue;
-      for (const BasicBlock *succ : successors(bb)) {
+
+      if (isa_and_nonnull<ReturnInst>(siteBB->getTerminator()))
+        reachFunctionExit();
+
+      SmallVector<const BasicBlock *, 16> worklist;
+      DenseSet<const BasicBlock *> visited;
+      for (const BasicBlock *succ : successors(siteBB)) {
         if (visited.insert(succ).second)
           worklist.push_back(succ);
+      }
+
+      while (!worklist.empty()) {
+        const BasicBlock *bb = worklist.pop_back_val();
+        bool killed = false;
+        for (const Instruction &instRef : *bb) {
+          const Instruction *inst = &instRef;
+          if (bb == siteBB && inst == site) {
+            killed = true;
+            break;
+          }
+          recordUsesAt(inst);
+          if (killers && killers->count(inst)) {
+            killed = true;
+            break;
+          }
+        }
+        if (killed)
+          continue;
+        if (isa_and_nonnull<ReturnInst>(bb->getTerminator()))
+          reachFunctionExit();
+        for (const BasicBlock *succ : successors(bb)) {
+          if (visited.insert(succ).second)
+            worklist.push_back(succ);
+        }
       }
     }
   };
@@ -572,7 +645,7 @@ void ThreadAwareSVFGBuilder::connectJoinFlow() {
 
         if (!unkilledObjs.empty()) {
           if (!computedUnkilledUses) {
-            collectReachableUses(join, fnIdx, nullptr, unkilledUses);
+            collectReachableUses(join, std::nullopt, unkilledUses);
             computedUnkilledUses = true;
           }
           for (SVFGNode *destination : unkilledUses) {
@@ -597,8 +670,7 @@ void ThreadAwareSVFGBuilder::connectJoinFlow() {
           auto it = killedUsesByObj.find(obj);
           if (it == killedUsesByObj.end()) {
             std::vector<SVFGNode *> uses;
-            const auto &killers = fnIdx.killersByObj.at(obj);
-            collectReachableUses(join, fnIdx, &killers, uses);
+            collectReachableUses(join, obj, uses);
             it = killedUsesByObj.emplace(obj, std::move(uses)).first;
           }
           for (SVFGNode *destination : it->second) {
@@ -728,10 +800,10 @@ const SVFGNodeBS &ThreadAwareSVFGBuilder::baseIncomingObjects(SVFGNode &node) {
   return baseIncomingObjects_.emplace(&node, std::move(objects)).first->second;
 }
 
-SVFGNodeBS ThreadAwareSVFGBuilder::refineGuardForSpan(StoreSVFGNode &source,
-                                                      SVFGNode &destination,
-                                                      const SVFGNodeBS &guard) {
-  if (!spans_ || guard.empty())
+SVFGNodeBS ThreadAwareSVFGBuilder::refineGuardForSpan(
+    StoreSVFGNode &source, SVFGNode &destination,
+    const std::set<const Value *> &excludingLocks, const SVFGNodeBS &guard) {
+  if (!spans_ || excludingLocks.empty() || guard.empty())
     return guard;
 
   const Instruction *sourceInst = source.getInstruction();
@@ -739,19 +811,26 @@ SVFGNodeBS ThreadAwareSVFGBuilder::refineGuardForSpan(StoreSVFGNode &source,
   if (!sourceInst || !destinationInst)
     return guard;
 
+  auto inSameExcludingSpan = [&](const Instruction *lhs,
+                                 const Instruction *rhs) -> bool {
+    return std::any_of(excludingLocks.begin(), excludingLocks.end(),
+                       [&](const Value *lock) {
+                         return spans_->inSameSpan(lhs, rhs, lock);
+                       });
+  };
+
+  const Type *sourceStoredType = nullptr;
+  if (const auto *si = dyn_cast<StoreInst>(sourceInst))
+    sourceStoredType = si->getValueOperand()->getType();
+  const Type *destAccessType = nullptr;
+  if (const auto *li = dyn_cast<LoadInst>(destinationInst))
+    destAccessType = li->getType();
+  else if (const auto *si = dyn_cast<StoreInst>(destinationInst))
+    destAccessType = si->getValueOperand()->getType();
+
   SVFGNodeBS pruned;
 
   // (1) Source side: the stored value dies inside its own critical section.
-  //
-  //     If a later store `killer` in the same span overwrites object `o`, and
-  //     every path leaving `source` executes `killer` before the lock is
-  //     released, then no other span can ever observe the value `source` wrote
-  //     to `o`: the next holder of the lock necessarily sees `killer`'s value.
-  //     The edge is redundant rather than wrong, because `killer` is itself a
-  //     legal interference source for `destination` (it aliases `o` and may run
-  //     in parallel with it), so `killer --> destination` is added by this very
-  //     loop. Following that chain of overwrites ends at the last store of the
-  //     span, which is never pruned here.
   if (config_.pruneOverwrittenStores) {
     for (StoreSVFGNode *killer : baseSuccessorStores(source)) {
       if (!killer || killer == &source || killer == &destination)
@@ -763,26 +842,19 @@ SVFGNodeBS ThreadAwareSVFGBuilder::refineGuardForSpan(StoreSVFGNode &source,
       // Unconditional overwrite: every path from the source reaches it.
       if (!spans_->mustExecuteAfter(sourceInst, killerInst))
         continue;
-      if (!spans_->inSameSpan(sourceInst, killerInst))
+      if (!inSameExcludingSpan(sourceInst, killerInst))
         continue;
       // The overwrite is only a replacement witness if the killer can itself
       // be observed by the destination.
       if (!mhp_->mayHappenInParallel(killerInst, destinationInst))
         continue;
       for (uint32_t id : guard)
-        if (killerObjects->count(id) != 0)
+        if (isStrongUpdateStoreForObject(killer, id, sourceStoredType))
           pruned.insert(id);
     }
   }
 
   // (2) Sink side: the destination already observes a store from its own span.
-  //
-  //     If a store `shadow` that dominates `destination` writes object `o`
-  //     inside the destination's own span, then every execution of the
-  //     destination reads `shadow`'s version of `o` (or a later one), never the
-  //     one published by `source`. Dropping the label is only safe when the
-  //     base graph already carries an incoming value-flow edge for `o`, which
-  //     is exactly what makes the in-span flow explicit.
   if (config_.pruneShadowedSinks) {
     const SVFGNodeBS &incoming = baseIncomingObjects(destination);
     for (StoreSVFGNode *shadow : basePredecessorStores(destination)) {
@@ -794,10 +866,11 @@ SVFGNodeBS ThreadAwareSVFGBuilder::refineGuardForSpan(StoreSVFGNode &source,
         continue;
       if (!spans_->mustExecuteBefore(shadowInst, destinationInst))
         continue;
-      if (!spans_->inSameSpan(shadowInst, destinationInst))
+      if (!inSameExcludingSpan(shadowInst, destinationInst))
         continue;
       for (uint32_t id : guard)
-        if (shadowObjects->count(id) != 0 && incoming.count(id) != 0)
+        if (incoming.count(id) != 0 &&
+            isStrongUpdateStoreForObject(shadow, id, destAccessType))
           pruned.insert(id);
     }
   }
@@ -855,14 +928,17 @@ const ThreadAwareSVFGBuilder::Statistics &ThreadAwareSVFGBuilder::build() {
     // impossible; the only flow left is the value published by the critical
     // section and observed by a later one. Lock-span reasoning removes the
     // pairs where the published value provably cannot survive that far.
-    if (locks_ &&
-        locks_->mustMutuallyExclude(sourceInst, mhp::MemoryAccessKind::Write,
-                                    destinationInst, destinationKind)) {
-      ++stats_.lockProtectedCandidates;
-      guard = refineGuardForSpan(source, destination, guard);
-      if (guard.empty()) {
-        ++stats_.spanPrunedPairs;
-        return;
+    if (locks_) {
+      const mhp::LockSet excludingLocks = locks_->getMutuallyExcludingLocks(
+          sourceInst, mhp::MemoryAccessKind::Write, destinationInst,
+          destinationKind);
+      if (!excludingLocks.empty()) {
+        ++stats_.lockProtectedCandidates;
+        guard = refineGuardForSpan(source, destination, excludingLocks, guard);
+        if (guard.empty()) {
+          ++stats_.spanPrunedPairs;
+          return;
+        }
       }
     }
     addInterferenceEdge(source, destination, guard);

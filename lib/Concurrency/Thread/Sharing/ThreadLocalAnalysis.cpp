@@ -9,6 +9,7 @@
 
 #include <deque>
 #include <functional>
+#include <set>
 #include <unordered_set>
 
 #include <llvm/Analysis/ValueTracking.h>
@@ -26,7 +27,8 @@ bool isPointerFlowInstruction(const Instruction *inst) {
   return isa<CastInst>(inst) || isa<GetElementPtrInst>(inst) ||
          isa<PHINode>(inst) || isa<SelectInst>(inst) || isa<FreezeInst>(inst) ||
          isa<InsertValueInst>(inst) || isa<ExtractValueInst>(inst) ||
-         isa<BinaryOperator>(inst);
+         isa<InsertElementInst>(inst) || isa<ExtractElementInst>(inst) ||
+         isa<ShuffleVectorInst>(inst) || isa<BinaryOperator>(inst);
 }
 
 } // namespace
@@ -147,26 +149,29 @@ bool ThreadLocalAnalysis::escapesThread(const Value *val) const {
   // - It's passed to a function that could share it (pthread_create, etc.)
   // - It's stored to heap memory that could be accessed by other threads
 
+  constexpr unsigned kMaxCarrierDepth = 8;
   struct WorkItem {
     const Value *value;
-    bool is_carrier;
+    unsigned carrier_depth;
   };
 
   std::deque<WorkItem> worklist;
-  std::unordered_set<const Value *> visited_values;
-  std::unordered_set<const Value *> visited_carriers;
+  std::set<std::pair<const Value *, unsigned>> visited;
 
-  auto enqueue = [&](const Value *value, bool is_carrier) {
+  auto enqueue = [&](const Value *value, unsigned carrier_depth) -> bool {
     if (!value) {
-      return;
+      return true;
     }
-    auto &visited = is_carrier ? visited_carriers : visited_values;
-    if (visited.insert(value).second) {
-      worklist.push_back({value, is_carrier});
+    if (carrier_depth > kMaxCarrierDepth) {
+      return false;
     }
+    if (visited.insert({value, carrier_depth}).second) {
+      worklist.push_back({value, carrier_depth});
+    }
+    return true;
   };
 
-  enqueue(val, false);
+  enqueue(val, 0);
   ThreadAPI *thread_api = ThreadAPI::getThreadAPI();
 
   while (!worklist.empty()) {
@@ -201,11 +206,13 @@ bool ThreadLocalAnalysis::escapesThread(const Value *val) const {
         // both publication of the carrier itself and loads of its contents.
         const Value *slot_base = base ? base : ptr->stripPointerCasts();
         if (isa<AllocaInst>(slot_base)) {
-          enqueue(slot_base, true);
+          if (!enqueue(slot_base, item.carrier_depth + 1)) {
+            return true;
+          }
         }
       } else if (const LoadInst *load = dyn_cast<LoadInst>(user)) {
-        if (item.is_carrier && load->getPointerOperand() == current) {
-          enqueue(load, false);
+        if (item.carrier_depth > 0 && load->getPointerOperand() == current) {
+          enqueue(load, item.carrier_depth - 1);
         }
       } else if (const CallBase *call = dyn_cast<CallBase>(user)) {
         const unsigned op_no = use.getOperandNo();
@@ -236,9 +243,11 @@ bool ThreadLocalAnalysis::escapesThread(const Value *val) const {
         if (!callee->isDeclaration()) {
           if (is_call_arg && op_no < callee->arg_size()) {
             const Argument *formal = callee->getArg(op_no);
-            enqueue(formal, item.is_carrier);
+            enqueue(formal, item.carrier_depth);
+            continue;
           }
-          continue;
+          // Vararg passed to a defined variadic callee cannot be proven local.
+          return true;
         }
 
         StringRef name = callee->getName();
@@ -254,7 +263,7 @@ bool ThreadLocalAnalysis::escapesThread(const Value *val) const {
           // pointer argument may copy or publish pointer-containing memory;
           // only lifetime/debug markers are harmless for confinement.
           if (call->getType()->isPointerTy()) {
-            enqueue(call, item.is_carrier);
+            enqueue(call, item.carrier_depth);
             continue;
           }
           const auto *intrinsic = dyn_cast<IntrinsicInst>(call);
@@ -297,7 +306,7 @@ bool ThreadLocalAnalysis::escapesThread(const Value *val) const {
               if (cb->isCallee(&fn_use) && thread_api &&
                   thread_api->getCallee(cb) == parent) {
                 propagated_to_caller = true;
-                enqueue(cb, item.is_carrier);
+                enqueue(cb, item.carrier_depth);
               }
             } else if (const auto *ce = dyn_cast<ConstantExpr>(fn_user)) {
               if (ce->isCast() ||
@@ -320,28 +329,34 @@ bool ThreadLocalAnalysis::escapesThread(const Value *val) const {
         }
       } else if (const ConstantExpr *expr = dyn_cast<ConstantExpr>(user)) {
         if (expr->isCast() || expr->getOpcode() == Instruction::GetElementPtr) {
-          enqueue(expr, item.is_carrier);
+          enqueue(expr, item.carrier_depth);
         } else {
           return true;
         }
       } else if (const Constant *constant = dyn_cast<Constant>(user)) {
         // Follow constant aggregates and aliases until they either reach a
         // global initializer (an escape) or prove dead.
-        enqueue(constant, item.is_carrier);
+        enqueue(constant, item.carrier_depth);
       } else if (const Instruction *inst = dyn_cast<Instruction>(user)) {
         if (isPointerFlowInstruction(inst)) {
-          enqueue(inst, item.is_carrier);
+          enqueue(inst, item.carrier_depth);
         } else if (const auto *rmw = dyn_cast<AtomicRMWInst>(inst)) {
           if (rmw->getPointerOperand() != current) {
             return true;
+          }
+          if (item.carrier_depth > 0) {
+            enqueue(rmw, item.carrier_depth - 1);
           }
         } else if (const auto *cmpxchg = dyn_cast<AtomicCmpXchgInst>(inst)) {
           if (cmpxchg->getPointerOperand() != current) {
             return true;
           }
-        } else if (current->getType()->isPointerTy() && !isa<ICmpInst>(inst)) {
-          // An unmodelled pointer-consuming instruction is an incomplete
-          // pointer-flow edge, so it cannot support a definite-local result.
+          if (item.carrier_depth > 0) {
+            enqueue(cmpxchg, item.carrier_depth - 1);
+          }
+        } else if (!isa<ICmpInst>(inst) && !isa<FCmpInst>(inst)) {
+          // An unmodelled value-consuming instruction is an incomplete
+          // flow edge, so it cannot support a definite-local result.
           return true;
         }
       } else {

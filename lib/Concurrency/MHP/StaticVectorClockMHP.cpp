@@ -7,10 +7,13 @@
 
 #include "Concurrency/Core/ConcurrencyContext.h"
 
+#include <algorithm>
 #include <deque>
 #include <set>
+#include <tuple>
 #include <unordered_set>
 
+#include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
@@ -138,7 +141,11 @@ void StaticVectorClockMHP::analyze() {
   m_barrier_phase_by_thread.clear();
   m_pending_split_barrier_phase_by_thread.clear();
   m_barrier_expected_counts.clear();
+  m_uncertain_barrier_counts.clear();
   m_multi_instance_threads.clear();
+  m_cuda_kernel_threads.clear();
+  m_pending_joins.clear();
+  m_pending_detaches.clear();
   m_thread_entry_candidates.clear();
   m_has_unresolved_fork = false;
   m_module_may_spawn_threads =
@@ -172,7 +179,11 @@ void StaticVectorClockMHP::analyze() {
                                                                   m_call_graph);
     m_thread_multiplicity = m_owned_thread_multiplicity.get();
   }
-  m_join_target_analysis = std::make_unique<JoinTargetAnalysis>(m_module);
+  m_join_target_analysis = std::make_unique<JoinTargetAnalysis>(
+      m_module,
+      m_context ? m_context->getAliasAnalysis()
+                : (m_conservative_mhp ? m_conservative_mhp->getAliasAnalysis()
+                                      : nullptr));
   buildThreadFlowGraph();
   buildStaticThreads();
   buildStaticEdges();
@@ -656,11 +667,15 @@ void StaticVectorClockMHP::addEventToClock(const StaticNodeKey &key,
   StaticThreadID stid = key.stid;
   auto static_node_it = m_static_node_to_id.find(key);
   if (static_node_it != m_static_node_to_id.end()) {
+    // Replace current thread's own frontier clock with this event so it
+    // represents the current position rather than accumulating stale history.
+    sv.entries[stid].clear();
     sv.entries[stid].insert(
         {LogicClockElem::Kind::Node, static_node_it->second});
   }
 
   if (node->getType() == SyncNodeType::THREAD_EXIT) {
+    sv.entries[stid].clear();
     sv.entries[stid].insert({LogicClockElem::Kind::Terminated, 0});
   }
   // Paper Figure 4 [CREATE]: at fork set T(n2) and all descendant T' to {S}.
@@ -692,11 +707,14 @@ StaticVectorClockMHP::mergePredecessorClocksWithRules(
     return merged;
 
   // Paper [JOIN]/[SIGNAL]: SVn2@c = SVMax(SVn1@Ø, SVn2@c)[...]. We must first
-  // merge all intra-thread predecessors (⊓), then apply SVMax with join/signal.
+  // take the meet (greatest lower bound / minimal frontier) across intra-thread
+  // predecessors so conditional sync/join on one branch never leaks past a
+  // merge, then apply SVMax with incoming synchronization edges.
   auto pred_it = m_static_node_predecessors.find(key);
   if (pred_it == m_static_node_predecessors.end()) {
     return merged;
   }
+  std::vector<const StaticVectorClock *> intra_preds;
   for (const StaticNodeKey &pred_key : pred_it->second) {
     auto it = m_static_node_clocks.find(pred_key);
     if (it == m_static_node_clocks.end())
@@ -707,7 +725,45 @@ StaticVectorClockMHP::mergePredecessorClocksWithRules(
         kind == EdgeKind::Barrier || kind == EdgeKind::TaskDepend ||
         kind == EdgeKind::TaskWait || kind == EdgeKind::TaskCompletion)
       continue;
-    merged.mergeFrom(it->second);
+    intra_preds.push_back(&it->second);
+  }
+  if (intra_preds.size() == 1) {
+    merged = *intra_preds.front();
+  } else if (intra_preds.size() > 1) {
+    std::unordered_set<StaticThreadID> all_stids;
+    for (const StaticVectorClock *pred_sv : intra_preds) {
+      for (const auto &kv : pred_sv->entries) {
+        all_stids.insert(kv.first);
+      }
+    }
+    const LogicClockSet top_set{{LogicClockElem::Kind::Top, 0}};
+    for (StaticThreadID stid : all_stids) {
+      LogicClockSet combined;
+      for (const StaticVectorClock *pred_sv : intra_preds) {
+        auto it = pred_sv->entries.find(stid);
+        const LogicClockSet &pset =
+            (it != pred_sv->entries.end() && !it->second.empty()) ? it->second
+                                                                  : top_set;
+        combined.insert(pset.begin(), pset.end());
+      }
+      // Retain only minimal elements (GLB antichain) under logicClockLeq.
+      LogicClockSet minimal;
+      for (const auto &a : combined) {
+        bool dominated_by_smaller = false;
+        for (const auto &b : combined) {
+          if (a == b)
+            continue;
+          if (logicClockLeq(b, a, stid) && !logicClockLeq(a, b, stid)) {
+            dominated_by_smaller = true;
+            break;
+          }
+        }
+        if (!dominated_by_smaller) {
+          minimal.insert(a);
+        }
+      }
+      merged.entries[stid] = std::move(minimal);
+    }
   }
   for (const StaticNodeKey &pred_key : pred_it->second) {
     auto it = m_static_node_clocks.find(pred_key);
@@ -810,6 +866,10 @@ bool StaticVectorClockMHP::happensBefore(const Instruction *i1,
   if (tid1 == m_inst_to_thread.end() || tid2 == m_inst_to_thread.end()) {
     return false;
   }
+  if (isMultiInstanceThread(tid1->second) ||
+      isMultiInstanceThread(tid2->second)) {
+    return false;
+  }
 
   auto keys_it1 = m_inst_to_static_nodes.find(i1);
   auto keys_it2 = m_inst_to_static_nodes.find(i2);
@@ -829,7 +889,8 @@ bool StaticVectorClockMHP::happensBefore(const Instruction *i1,
       if (it2 == m_static_node_clocks.end()) {
         return false;
       }
-      if (!m_tfg->canReach(key1.node, key2.node)) {
+      if (!m_tfg->canReach(key1.node, key2.node) ||
+          m_tfg->canReach(key2.node, key1.node)) {
         return false;
       }
       if (!(svcLeq(it1->second, it2->second) &&
@@ -1026,10 +1087,14 @@ void StaticVectorClockMHP::processFunction(const Function *func, ThreadID tid,
     return;
 
   auto &active_stack = m_active_call_stack_by_thread[tid];
-  if (active_stack.size() >= kCallContextLimit ||
-      std::find(active_stack.begin(), active_stack.end(), func) !=
-          active_stack.end()) {
+  if (std::find(active_stack.begin(), active_stack.end(), func) !=
+      active_stack.end()) {
     return;
+  }
+  if (active_stack.size() >= kCallContextLimit) {
+    // Merge deep call contexts instead of dropping callees so nested forks,
+    // detaches, and barriers remain modeled soundly.
+    ctx = (uint64_t{1} << 63) | reinterpret_cast<uintptr_t>(func);
   }
 
   auto &visited = m_visited_functions_by_thread[tid][ctx];
@@ -1045,12 +1110,21 @@ void StaticVectorClockMHP::processFunction(const Function *func, ThreadID tid,
 
       if (const CallBase *cb = dyn_cast<CallBase>(&inst)) {
         ThreadAPI::TD_TYPE type = m_thread_api->getType(cb);
-        if (type == ThreadAPI::TD_BAR_INIT && cb->arg_size() >= 3) {
+        if (type == ThreadAPI::TD_BAR_INIT) {
           if (const Value *barrier = m_thread_api->getBarrierVal(&inst)) {
-            if (const auto *count =
-                    dyn_cast<ConstantInt>(cb->getArgOperand(2))) {
-              m_barrier_expected_counts[barrier->stripPointerCasts()] =
-                  static_cast<size_t>(count->getZExtValue());
+            const Value *key = barrier->stripPointerCasts();
+            if (cb->arg_size() >= 3) {
+              if (const auto *count =
+                      dyn_cast<ConstantInt>(cb->getArgOperand(2))) {
+                m_barrier_expected_counts[key] =
+                    static_cast<size_t>(count->getZExtValue());
+              } else {
+                m_uncertain_barrier_counts.insert(key);
+                m_barrier_expected_counts.erase(key);
+              }
+            } else {
+              m_uncertain_barrier_counts.insert(key);
+              m_barrier_expected_counts.erase(key);
             }
           }
         }
@@ -1122,7 +1196,7 @@ void StaticVectorClockMHP::processFunction(const Function *func, ThreadID tid,
         if (m_thread_api->isTDFork(&inst)) {
           handleThreadFork(&inst, node, tid);
         } else if (m_thread_api->isTDJoin(&inst)) {
-          handleThreadJoin(&inst, node, tid);
+          m_pending_joins.push_back({&inst, node, tid});
         } else if (m_thread_api->isTDAcquire(&inst)) {
           handleLockAcquire(&inst, node);
         } else if (m_thread_api->isTDRelease(&inst)) {
@@ -1138,7 +1212,7 @@ void StaticVectorClockMHP::processFunction(const Function *func, ThreadID tid,
                    m_thread_api->isTDBarWait(&inst)) {
           handleBarrier(&inst, node);
         } else if (type == ThreadAPI::TD_DETACH) {
-          handleThreadDetach(&inst);
+          m_pending_detaches.push_back(&inst);
         } else {
           if (m_thread_api->isCUDAKernelCallImmediatelyAfterLaunch(&inst)) {
             continue;
@@ -1147,7 +1221,11 @@ void StaticVectorClockMHP::processFunction(const Function *func, ThreadID tid,
             if (!callee || callee->isDeclaration())
               return;
 
-            CallContextID callee_ctx = node->getNodeID();
+            CallContextID callee_ctx =
+                active_stack.size() >= kCallContextLimit
+                    ? ((uint64_t{1} << 63) |
+                       reinterpret_cast<uintptr_t>(callee))
+                    : node->getNodeID();
             processFunction(callee, tid, callee_ctx);
             SyncNode *callee_entry =
                 m_tfg->getNode(&callee->front().front(), tid, callee_ctx);
@@ -1423,6 +1501,7 @@ void StaticVectorClockMHP::enableIndirectForkConservatism() {
   }
   const bool pthread_only_forks = !has_non_pthread_fork;
 
+  std::deque<const Function *> fallback_worklist;
   for (Function &func : m_module) {
     if (func.isDeclaration()) {
       continue;
@@ -1431,7 +1510,38 @@ void StaticVectorClockMHP::enableIndirectForkConservatism() {
         !isLikelyThreadEntryCandidate(func, pthread_only_forks)) {
       continue;
     }
-    markFunctionUnknown(&func);
+    fallback_worklist.push_back(&func);
+  }
+  while (!fallback_worklist.empty()) {
+    const Function *cur = fallback_worklist.front();
+    fallback_worklist.pop_front();
+    if (!cur || cur->isDeclaration() || marked_funcs.count(cur)) {
+      continue;
+    }
+    markFunctionUnknown(cur);
+    for (const Instruction &inst : instructions(*cur)) {
+      if (const auto *cb = dyn_cast<CallBase>(&inst)) {
+        if (const Function *callee = m_thread_api->getCallee(cb)) {
+          if (!callee->isDeclaration() && !marked_funcs.count(callee)) {
+            fallback_worklist.push_back(callee);
+          }
+        }
+      }
+    }
+    if (m_call_graph) {
+      if (CallGraphNode *cgNode =
+              (*m_call_graph)[const_cast<Function *>(cur)]) {
+        for (auto &record : *cgNode) {
+          if (record.second) {
+            if (const Function *callee = record.second->getFunction()) {
+              if (!callee->isDeclaration() && !marked_funcs.count(callee)) {
+                fallback_worklist.push_back(callee);
+              }
+            }
+          }
+        }
+      }
+    }
   }
 }
 
@@ -1463,10 +1573,24 @@ void StaticVectorClockMHP::handleThreadFork(const Instruction *fork_inst,
     m_thread_to_pthread_value[new_tid] = pthread_ptr;
   }
 
+  const auto *fork_cb = dyn_cast_or_null<CallBase>(fork_inst);
+  const ThreadAPI::TD_TYPE fork_type =
+      fork_cb ? m_thread_api->getType(fork_cb) : ThreadAPI::TD_DUMMY;
+  if (fork_type == ThreadAPI::TD_CUDA_KERNEL_LAUNCH ||
+      fork_type == ThreadAPI::TD_CUDA_MULTI_DEVICE_LAUNCH ||
+      (fork_cb &&
+       m_thread_api->isCUDAKernelCallImmediatelyAfterLaunch(fork_cb))) {
+    m_cuda_kernel_threads.insert(new_tid);
+  }
+
   const Value *forked_fun_val = m_thread_api->getForkedFun(fork_inst);
   if (const Function *forked_fun = dyn_cast_or_null<Function>(
           forked_fun_val ? forked_fun_val->stripPointerCastsAndAliases()
                          : nullptr)) {
+    if (forked_fun->hasFnAttribute("nvvm.kernel") ||
+        forked_fun->getCallingConv() == CallingConv::PTX_Kernel) {
+      m_cuda_kernel_threads.insert(new_tid);
+    }
     ThreadID anc = parent_tid;
     std::unordered_set<ThreadID> seen;
     bool recursive_fork = false;
@@ -1506,7 +1630,22 @@ void StaticVectorClockMHP::handleThreadJoin(const Instruction *join_inst,
       ThreadAPI::TD_CUDA_DEVICE_SYNC) {
     for (const auto &fork_entry : m_thread_parents) {
       ThreadID child_tid = fork_entry.first;
-      if (fork_entry.second != parent_tid || m_detached_threads.count(child_tid)) {
+      if (fork_entry.second != parent_tid ||
+          !m_cuda_kernel_threads.count(child_tid) ||
+          isMultiInstanceThread(child_tid) ||
+          m_detached_threads.count(child_tid)) {
+        continue;
+      }
+      auto fork_it = m_thread_fork_sites.find(child_tid);
+      if (fork_it == m_thread_fork_sites.end() || !fork_it->second ||
+          fork_it->second->getFunction() != join_inst->getFunction()) {
+        continue;
+      }
+      DominatorTree DT(*const_cast<Function *>(join_inst->getFunction()));
+      LoopInfo LI(DT);
+      if (!DT.dominates(fork_it->second, join_inst) ||
+          isPotentiallyReachable(join_inst, fork_it->second, nullptr, &DT,
+                                 &LI)) {
         continue;
       }
       std::vector<SyncNode *> child_exits = m_tfg->getThreadExitNodes(child_tid);
@@ -1519,37 +1658,18 @@ void StaticVectorClockMHP::handleThreadJoin(const Instruction *join_inst,
     return;
   }
 
-  const Value *joined_thread_val = m_thread_api->getJoinedThread(join_inst);
   ThreadID joined_tid = 0;
   bool found = false;
-  std::unordered_set<const Value *> joined_roots;
 
-  if (joined_thread_val) {
-    JoinTargetAnalysis::traceThreadHandleRoots(joined_thread_val, &m_module,
-                                               joined_roots);
-    const Value *root =
-        JoinTargetAnalysis::traceThreadHandleRoot(joined_thread_val, &m_module);
-    auto it = m_pthread_value_to_threads.find(root ? root : joined_thread_val);
-    if (it != m_pthread_value_to_threads.end() && it->second.size() == 1 &&
-        !isMultiInstanceThread(*it->second.begin()) &&
-        !m_detached_threads.count(*it->second.begin())) {
-      joined_tid = *it->second.begin();
-      found = true;
-    }
-  }
-
-  if (!found && joined_roots.size() <= 1 && m_join_target_analysis) {
-    if (m_join_target_analysis->isUnambiguousJoin(join_inst)) {
-      std::vector<const Instruction *> possible_forks =
-          m_join_target_analysis->getFeasibleJoinedForks(join_inst);
-      if (possible_forks.size() == 1) {
-        auto it = m_fork_to_thread.find(possible_forks.front());
-        if (it != m_fork_to_thread.end() &&
-            !isMultiInstanceThread(it->second) &&
-            !m_detached_threads.count(it->second)) {
-          joined_tid = it->second;
-          found = true;
-        }
+  if (m_join_target_analysis) {
+    if (const Instruction *definite_fork =
+            m_join_target_analysis->getDefiniteFeasibleJoinedFork(join_inst)) {
+      auto it = m_fork_to_thread.find(definite_fork);
+      if (it != m_fork_to_thread.end() &&
+          !isMultiInstanceThread(it->second) &&
+          !m_detached_threads.count(it->second)) {
+        joined_tid = it->second;
+        found = true;
       }
     }
   }
@@ -1641,8 +1761,12 @@ void StaticVectorClockMHP::handleBarrier(const Instruction *barrier_inst,
   const auto *call = dyn_cast<CallBase>(barrier_inst);
   const ThreadAPI::TD_TYPE type =
       call ? m_thread_api->getType(call) : ThreadAPI::TD_DUMMY;
+  current.is_arrival = (type != ThreadAPI::TD_BARRIER_WAIT_CPP20);
   if (type != ThreadAPI::TD_BARRIER_ARRIVE) {
     current.continuations = getBarrierContinuations(barrier_inst);
+  }
+  if (node->getCallContextID() != 0) {
+    return;
   }
   auto &next_phase_by_thread = m_barrier_phase_by_thread[barrier];
   auto &pending_phase_by_thread =
@@ -1673,6 +1797,14 @@ void StaticVectorClockMHP::wireSynchronizationEdges() {
     return;
 
   errs() << "Wiring synchronization edges for SVC-MHP...\n";
+  for (const Instruction *detach_inst : m_pending_detaches) {
+    handleThreadDetach(detach_inst);
+  }
+  for (const PendingJoin &pj : m_pending_joins) {
+    handleThreadJoin(pj.inst, pj.node, pj.tid);
+  }
+  m_pending_detaches.clear();
+  m_pending_joins.clear();
   auto phaseMayContainRepeatedParticipant =
       [this](const std::vector<BarrierParticipant> &participants) {
         for (const BarrierParticipant &participant : participants) {
@@ -1728,6 +1860,7 @@ void StaticVectorClockMHP::wireSynchronizationEdges() {
       }
 
       const bool phase_complete =
+          !m_uncertain_barrier_counts.count(barrier_key) &&
           !phase_has_multi_instance_thread && !distinct_threads.empty() &&
           (expected_count != 0
                ? distinct_threads.size() == expected_count
@@ -1739,7 +1872,7 @@ void StaticVectorClockMHP::wireSynchronizationEdges() {
 
       for (size_t i = 0; i < participants.size(); ++i) {
         const BarrierParticipant &lhs = participants[i];
-        if (!lhs.arrival) {
+        if (!lhs.arrival || !lhs.is_arrival) {
           continue;
         }
         for (size_t j = 0; j < participants.size(); ++j) {

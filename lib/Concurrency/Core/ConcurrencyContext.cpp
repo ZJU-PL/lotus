@@ -9,9 +9,11 @@
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Operator.h>
 
 #include <algorithm>
+#include <functional>
 #include <unordered_set>
 
 using namespace llvm;
@@ -96,8 +98,29 @@ bool mayOriginateFromExternalOrUnknown(
     return false;
   }
   if (const auto *gv = dyn_cast<GlobalVariable>(v)) {
-    return gv->isDeclaration() || gv->hasExternalLinkage() ||
-           !gv->hasInitializer();
+    if (gv->isDeclaration() || !gv->hasLocalLinkage() || !gv->hasInitializer()) {
+      return true;
+    }
+    if (gv->isConstant()) {
+      return false;
+    }
+    // A mutable local global is safe only if every user is a load or a store
+    // of a statically known function/source (and its address does not escape).
+    for (const User *u : gv->users()) {
+      if (const auto *st = dyn_cast<StoreInst>(u)) {
+        if (st->getPointerOperand()->stripPointerCasts() == gv) {
+          if (mayOriginateFromExternalOrUnknown(st->getValueOperand(),
+                                                visited)) {
+            return true;
+          }
+        } else {
+          return true;
+        }
+      } else if (!isa<LoadInst>(u)) {
+        return true;
+      }
+    }
+    return false;
   }
   if (const auto *load = dyn_cast<LoadInst>(v)) {
     return mayOriginateFromExternalOrUnknown(load->getPointerOperand(), visited);
@@ -122,22 +145,31 @@ bool mayOriginateFromExternalOrUnknown(
   }
   if (const auto *alloca = dyn_cast<AllocaInst>(v)) {
     // Only safe if every store into the alloca stores a known function/source
-    // and the alloca does not escape into calls or other stores.
-    for (const User *u : alloca->users()) {
-      if (const auto *st = dyn_cast<StoreInst>(u)) {
-        if (st->getPointerOperand()->stripPointerCasts() == alloca) {
-          if (mayOriginateFromExternalOrUnknown(st->getValueOperand(),
-                                                visited)) {
+    // and the alloca (including any bitcast/addrspacecast alias) does not
+    // escape into calls or other stores.
+    std::function<bool(const Value *)> inspectSlotUsers =
+        [&](const Value *slot) -> bool {
+      for (const User *u : slot->users()) {
+        if (const auto *st = dyn_cast<StoreInst>(u)) {
+          if (st->getPointerOperand()->stripPointerCasts() == alloca) {
+            if (mayOriginateFromExternalOrUnknown(st->getValueOperand(),
+                                                  visited)) {
+              return true;
+            }
+          } else {
             return true;
           }
-        } else {
+        } else if (isa<BitCastInst>(u) || isa<AddrSpaceCastInst>(u)) {
+          if (inspectSlotUsers(u)) {
+            return true;
+          }
+        } else if (!isa<LoadInst>(u)) {
           return true;
         }
-      } else if (!isa<LoadInst>(u) && !isa<BitCastInst>(u)) {
-        return true;
       }
-    }
-    return false;
+      return false;
+    };
+    return inspectSlotUsers(alloca);
   }
   return true;
 }
@@ -216,16 +248,23 @@ bool ConcurrencyContext::isKnownNonCapturingExternalFunction(
     return false;
   }
   if (func->isIntrinsic()) {
-    return true;
+    const Intrinsic::ID id = func->getIntrinsicID();
+    if (id == Intrinsic::lifetime_start || id == Intrinsic::lifetime_end ||
+        id == Intrinsic::dbg_declare || id == Intrinsic::dbg_value ||
+        id == Intrinsic::dbg_label || id == Intrinsic::assume ||
+        id == Intrinsic::memset || id == Intrinsic::var_annotation ||
+        id == Intrinsic::ptr_annotation || id == Intrinsic::annotation) {
+      return true;
+    }
+    return false;
   }
   static const StringSet<> kNonCapturingExternals = {
       // Read-only inspection / formatting / zeroing / freeing: never publish
-      // pointer arguments into thread-shared global state.
-      "memcmp", "bcmp", "memchr", "memset", "bzero", "__memset_chk",
+      // pointer arguments into thread-shared global state and never return
+      // pointer aliases into their inputs.
+      "memcmp", "bcmp", "memset", "bzero", "__memset_chk",
       "strlen", "strnlen", "strcmp", "strncmp", "strcasecmp", "strncasecmp",
-      "strchr", "strrchr", "strstr", "strspn", "strcspn", "strpbrk",
-      "strtol", "strtoul", "strtoll", "strtoull", "strtod", "strtof", "atoi",
-      "atol", "atoll", "atof",
+      "strspn", "strcspn", "atoi", "atol", "atoll", "atof",
       "printf", "fprintf", "sprintf", "snprintf", "vprintf", "vfprintf",
       "vsprintf", "vsnprintf", "puts", "fputs", "fwrite", "fread", "fflush",
       "perror", "__printf_chk", "__fprintf_chk", "__sprintf_chk",
@@ -290,12 +329,18 @@ ConcurrencyContext::resolveCallees(const CallBase *call) {
   std::unordered_set<const Value *> visitedStatic;
   const bool staticallyComplete =
       collectStaticFunctionTargets(called, staticTargets, visitedStatic);
+  bool droppedStaticCandidate = false;
   for (const Function *fn : staticTargets) {
     if (isCallSignatureCompatible(call, fn)) {
       addTarget(fn);
+    } else {
+      droppedStaticCandidate = true;
     }
   }
   if (staticallyComplete && !staticTargets.empty()) {
+    if (droppedStaticCandidate || resolved.targets.empty()) {
+      resolved.has_unresolved = true;
+    }
     return m_resolved_callees.emplace(call, std::move(resolved)).first->second;
   }
 
@@ -305,6 +350,7 @@ ConcurrencyContext::resolveCallees(const CallBase *call) {
     std::vector<const Value *> pts;
     if (m_alias_analysis->getPointsToSet(called, pts) && !pts.empty()) {
       bool allAreFunctions = true;
+      bool droppedAACandidate = false;
       for (const Value *target : pts) {
         if (!target) {
           allAreFunctions = false;
@@ -314,13 +360,15 @@ ConcurrencyContext::resolveCallees(const CallBase *call) {
         if (const auto *fn = dyn_cast<Function>(stripped)) {
           if (isCallSignatureCompatible(call, fn)) {
             addTarget(fn);
+          } else {
+            droppedAACandidate = true;
           }
         } else {
           allAreFunctions = false;
         }
       }
       std::unordered_set<const Value *> originVisited;
-      if (allAreFunctions &&
+      if (allAreFunctions && !droppedAACandidate &&
           !mayOriginateFromExternalOrUnknown(called, originVisited)) {
         aaResolvedAll = !resolved.targets.empty();
       }
@@ -423,9 +471,12 @@ bool ConcurrencyContext::moduleHasPotentialThreadCreation(const Module &module,
           return true;
         }
         if (func.hasAddressTaken() &&
-            (ty == ThreadAPI::TD_FORK || ty == ThreadAPI::TD_OMP_TASK ||
+            (ty == ThreadAPI::TD_FORK || ty == ThreadAPI::TD_JTHREAD_FORK ||
+             ty == ThreadAPI::TD_ASYNC || ty == ThreadAPI::TD_OMP_TASK ||
              ty == ThreadAPI::TD_OMP_TASKLOOP ||
-             ty == ThreadAPI::TD_CUDA_KERNEL_LAUNCH)) {
+             ty == ThreadAPI::TD_CUDA_KERNEL_LAUNCH ||
+             ty == ThreadAPI::TD_CUDA_MULTI_DEVICE_LAUNCH ||
+             ty == ThreadAPI::HARE_PAR_FOR)) {
           return true;
         }
       }
@@ -440,8 +491,11 @@ bool ConcurrencyContext::moduleHasPotentialThreadCreation(const Module &module,
         return true;
       }
       const ThreadAPI::TD_TYPE ty = api->getType(cb);
-      if (ty == ThreadAPI::TD_OMP_TASK || ty == ThreadAPI::TD_OMP_TASKLOOP ||
-          ty == ThreadAPI::TD_CUDA_KERNEL_LAUNCH) {
+      if (ty == ThreadAPI::TD_JTHREAD_FORK || ty == ThreadAPI::TD_ASYNC ||
+          ty == ThreadAPI::TD_OMP_TASK || ty == ThreadAPI::TD_OMP_TASKLOOP ||
+          ty == ThreadAPI::TD_CUDA_KERNEL_LAUNCH ||
+          ty == ThreadAPI::TD_CUDA_MULTI_DEVICE_LAUNCH ||
+          ty == ThreadAPI::HARE_PAR_FOR) {
         return true;
       }
     }

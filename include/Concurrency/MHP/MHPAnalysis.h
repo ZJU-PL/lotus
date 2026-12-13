@@ -39,6 +39,7 @@ class ThreadLocalAnalysis;
 #include <bitset>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -305,6 +306,9 @@ private:
 
   // Multi-instance thread tracking
   std::unordered_set<ThreadID> m_multi_instance_threads;
+  std::unordered_set<ThreadID> m_inherently_overlapping_threads;
+  std::unordered_set<ThreadID> m_cuda_kernel_threads;
+  bool m_has_external_fork = false;
 
   // Fork-join tracking
   std::unordered_map<ThreadID, const llvm::Instruction *>
@@ -338,6 +342,7 @@ private:
   struct BarrierParticipant {
     SyncNode *arrival = nullptr;
     std::vector<SyncNode *> continuations;
+    bool is_arrival = true;
   };
   // Map barrier object -> phase ordinal -> barrier participants seen so far.
   std::unordered_map<
@@ -353,7 +358,8 @@ private:
       ThreadID, std::unordered_map<CallContextID,
                                    std::unordered_set<const llvm::Function *>>>
       m_visited_functions_by_thread;
-  std::unordered_map<ThreadID, std::vector<const llvm::Function *>>
+  std::unordered_map<ThreadID,
+                     std::vector<std::pair<const llvm::Function *, CallContextID>>>
       m_active_call_stack_by_thread;
   // Context-sensitive nodes in thread 0 that are proven to execute before any
   // reachable thread/task creation from main. These cannot run in parallel

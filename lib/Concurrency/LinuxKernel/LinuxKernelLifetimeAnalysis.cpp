@@ -15,8 +15,10 @@
 #include <tuple>
 
 #include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/ValueTracking.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/Instructions.h>
 
@@ -48,6 +50,54 @@ bool instructionUsesOwner(const Instruction &instruction, const Value *owner) {
   return false;
 }
 
+bool hasPathWithoutCut(const Instruction *from, const Instruction *to,
+                       const SmallPtrSetImpl<const Instruction *> &cuts) {
+  if (from == nullptr || to == nullptr ||
+      from->getFunction() != to->getFunction()) {
+    return false;
+  }
+  const BasicBlock *from_bb = from->getParent();
+  for (auto it = std::next(from->getIterator()), end = from_bb->end();
+       it != end; ++it) {
+    const Instruction *inst = &*it;
+    if (inst == to) {
+      return true;
+    }
+    if (cuts.count(inst) > 0) {
+      return false;
+    }
+  }
+  SmallVector<const BasicBlock *, 16> worklist;
+  SmallPtrSet<const BasicBlock *, 32> visited;
+  for (const BasicBlock *succ : successors(from_bb)) {
+    if (visited.insert(succ).second) {
+      worklist.push_back(succ);
+    }
+  }
+  while (!worklist.empty()) {
+    const BasicBlock *bb = worklist.pop_back_val();
+    bool hit_cut = false;
+    for (const Instruction &inst : *bb) {
+      if (&inst == to) {
+        return true;
+      }
+      if (cuts.count(&inst) > 0) {
+        hit_cut = true;
+        break;
+      }
+    }
+    if (hit_cut) {
+      continue;
+    }
+    for (const BasicBlock *succ : successors(bb)) {
+      if (visited.insert(succ).second) {
+        worklist.push_back(succ);
+      }
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 void LinuxKernelLifetimeAnalysis::analyze() {
@@ -68,7 +118,8 @@ void LinuxKernelLifetimeAnalysis::analyze() {
     }
     for (const BasicBlock &block : *function) {
       for (const Instruction &candidate : block) {
-        if (&candidate == free.inst || !dt->dominates(free.inst, &candidate) ||
+        if (&candidate == free.inst ||
+            !isPotentiallyReachable(free.inst, &candidate, nullptr, dt.get()) ||
             !instructionUsesOwner(candidate, free.memory_object)) {
           continue;
         }
@@ -83,23 +134,21 @@ void LinuxKernelLifetimeAnalysis::analyze() {
       if (!context.explicit_concurrency || context.origin == nullptr ||
           underlyingObject(context.object) != freed_base ||
           context.origin->getFunction() != function ||
-          !dt->dominates(context.origin, free.inst)) {
+          !isPotentiallyReachable(context.origin, free.inst, nullptr,
+                                  dt.get())) {
         continue;
       }
 
-      bool synchronized = false;
+      SmallPtrSet<const Instruction *, 8> sync_cuts;
       for (const LinuxKernelExecutionGraph::Edge &edge :
            execution_graph_.getEdges()) {
         if (edge.context == context.id && edge.synchronous &&
             edge.operation != nullptr &&
-            edge.operation->getFunction() == function &&
-            dt->dominates(context.origin, edge.operation) &&
-            dt->dominates(edge.operation, free.inst)) {
-          synchronized = true;
-          break;
+            edge.operation->getFunction() == function) {
+          sync_cuts.insert(edge.operation);
         }
       }
-      if (!synchronized) {
+      if (hasPathWithoutCut(context.origin, free.inst, sync_cuts)) {
         hazards_.push_back(
             {HazardKind::ASYNC_CALLBACK_AFTER_FREE, free.inst, context.origin});
       }

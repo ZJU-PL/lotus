@@ -602,3 +602,75 @@ TEST_F(CUDAAnalysisTest, DetectsSameInstantiatedKernelArgumentHazard) {
   ASSERT_FALSE(analysis.getInterKernelRaces().empty());
   EXPECT_FALSE(analysis.getInterKernelRaces().front().ordered);
 }
+
+TEST_F(CUDAAnalysisTest, LoopCarriedSharedAccessAcrossSingleBarrierRaces) {
+  const char *source = R"(
+    @smem = addrspace(3) global [64 x i32] zeroinitializer
+    declare void @__set_CUDAConfig(i32, i32)
+    declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+    declare void @llvm.nvvm.barrier0()
+    define void @kernel(i32 %n) {
+    entry:
+      %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+      %next = add i32 %tid, 1
+      br label %loop
+    loop:
+      %i = phi i32 [ 0, %entry ], [ %inc, %loop ]
+      %p0 = getelementptr [64 x i32], [64 x i32] addrspace(3)* @smem,
+                          i32 0, i32 %tid
+      store i32 %i, i32 addrspace(3)* %p0
+      call void @llvm.nvvm.barrier0()
+      %p1 = getelementptr [64 x i32], [64 x i32] addrspace(3)* @smem,
+                          i32 0, i32 %next
+      %v = load i32, i32 addrspace(3)* %p1
+      %inc = add i32 %i, 1
+      %cond = icmp slt i32 %inc, %n
+      br i1 %cond, label %loop, label %exit
+    exit:
+      ret void
+    }
+    define void @main() {
+    entry:
+      call void @__set_CUDAConfig(i32 1, i32 32)
+      call void @kernel(i32 4)
+      ret void
+    }
+  )";
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+  concurrency::cuda::CUDAAnalysis analysis(*module);
+  analysis.runAnalysis();
+  ASSERT_EQ(analysis.getKernelSummaries().size(), 1u);
+  EXPECT_TRUE(analysis.getKernelSummaries().front().has_shared_race);
+}
+
+TEST_F(CUDAAnalysisTest, SwappedNonEqualPredicateIsNotSingleThreadGuard) {
+  const char *source = R"(
+    @smem = addrspace(3) global i32 0
+    declare void @__set_CUDAConfig(i32, i32)
+    declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+    define void @kernel() {
+    entry:
+      %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+      %not_zero = icmp ne i32 0, %tid
+      br i1 %not_zero, label %body, label %exit
+    body:
+      store i32 %tid, i32 addrspace(3)* @smem
+      br label %exit
+    exit:
+      ret void
+    }
+    define void @main() {
+    entry:
+      call void @__set_CUDAConfig(i32 1, i32 32)
+      call void @kernel()
+      ret void
+    }
+  )";
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+  concurrency::cuda::CUDAAnalysis analysis(*module);
+  analysis.runAnalysis();
+  ASSERT_EQ(analysis.getKernelSummaries().size(), 1u);
+  EXPECT_TRUE(analysis.getKernelSummaries().front().has_shared_race);
+}

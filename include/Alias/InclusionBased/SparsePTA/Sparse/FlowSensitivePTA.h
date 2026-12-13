@@ -79,6 +79,10 @@ public:
     // empty memory facts and forces the transfer to walk the whole target set.
     // Set to false to reproduce the pre-parity behaviour.
     bool pointerOnlySVFG = true;
+    // When solving over a thread-aware SVFG, disable strong updates on
+    // concurrently interfered stores and non-entry stack allocations that may
+    // represent multiple dynamic thread frames.
+    bool threadAware = false;
   };
 
   struct Statistics {

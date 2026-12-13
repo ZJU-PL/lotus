@@ -99,10 +99,12 @@ struct HandleState {
   std::unordered_set<const llvm::Value *> provenance_roots;
   bool has_unknown_live_fork = false;
   bool path_sensitivity_lost = false;
+  bool may_have_terminated = false;
 
   bool operator==(const HandleState &other) const {
     return has_unknown_live_fork == other.has_unknown_live_fork &&
            path_sensitivity_lost == other.path_sensitivity_lost &&
+           may_have_terminated == other.may_have_terminated &&
            instances == other.instances &&
            preserved_arg_inputs == other.preserved_arg_inputs &&
            provenance_roots == other.provenance_roots;
@@ -115,6 +117,8 @@ struct FunctionSummary {
   std::unordered_map<HandleLocation, HandleState, HandleLocationHash>
       global_exit_states;
   HandleState return_state;
+  bool may_clobber_globals = false;
+  bool may_clobber_escaped = false;
 };
 
 using JoinTargetStateMap =

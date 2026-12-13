@@ -919,3 +919,67 @@ TEST_F(OpenMPTaskGraphTest, DistinctSummaryBasesStayConservative) {
   ASSERT_NE(it, graph.getUnknownReasonCounts().end());
   EXPECT_GT(it->second, 0u);
 }
+
+TEST_F(OpenMPTaskGraphTest, ZeroNdepsDoesNotFabricateDependenciesFromArray) {
+  const char *source = R"(
+    %kmp_depend_info = type { i8*, i64, i8 }
+    @shared = global i32 0
+    @deps = constant [1 x %kmp_depend_info] [
+      %kmp_depend_info { i8* bitcast (i32* @shared to i8*), i64 4, i8 3 }
+    ]
+
+    declare i32 @__kmpc_omp_task_with_deps(i8*, i32, i8*, i32,
+                                           %kmp_depend_info*, i32,
+                                           %kmp_depend_info*)
+
+    define i32 @main() {
+    entry:
+      %dep = getelementptr inbounds [1 x %kmp_depend_info],
+          [1 x %kmp_depend_info]* @deps, i64 0, i64 0
+      call i32 @__kmpc_omp_task_with_deps(
+          i8* null, i32 0, i8* null, i32 0,
+          %kmp_depend_info* %dep, i32 0, %kmp_depend_info* null)
+      ret i32 0
+    }
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+
+  OpenMPTaskGraph graph(*module);
+  graph.analyze();
+
+  ASSERT_EQ(graph.getAllTasks().size(), 1u);
+  EXPECT_TRUE(graph.getAllTasks().front()->dependencies.empty());
+}
+
+TEST_F(OpenMPTaskGraphTest, MergeableFlagDoesNotForceIncludedExecution) {
+  const char *source = R"(
+    declare i8* @__kmpc_omp_task_alloc(i8*, i32, i32, i64, i64, void ()*)
+    declare i32 @__kmpc_omp_task(i8*, i32, i8*)
+
+    define internal void @task_body() {
+    entry:
+      ret void
+    }
+
+    define i32 @main() {
+    entry:
+      %task = call i8* @__kmpc_omp_task_alloc(
+          i8* null, i32 0, i32 4, i64 32, i64 0, void ()* @task_body)
+      call i32 @__kmpc_omp_task(i8* null, i32 0, i8* %task)
+      ret i32 0
+    }
+  )";
+
+  auto module = parseModule(source);
+  ASSERT_NE(module, nullptr);
+
+  OpenMPTaskGraph graph(*module);
+  graph.analyze();
+
+  ASSERT_EQ(graph.getAllTasks().size(), 1u);
+  EXPECT_NE(graph.getAllTasks().front()->execution_mode,
+            TaskExecutionMode::Included);
+  EXPECT_TRUE(graph.getAllTasks().front()->has_deferred_submission);
+}

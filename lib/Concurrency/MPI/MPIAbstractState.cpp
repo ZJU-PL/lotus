@@ -735,11 +735,11 @@ MPIAbstractState MPIAbstractStateBuilder::build() const {
            std::vector<const Instruction *>>
       collectives_by_frontier;
   for (const CollectiveProtocolFrontier &frontier : state.protocol_frontiers) {
-    collectives_by_frontier[std::make_tuple(frontier.communicator_class_id,
-                                            frontier.communicator_subgroup_id,
-                                            frontier.protocol_class_id,
-                                            frontier.frontier_position)] =
-        frontier.transitions;
+    auto &dest = collectives_by_frontier[std::make_tuple(
+        frontier.communicator_class_id, frontier.communicator_subgroup_id,
+        frontier.protocol_class_id, frontier.frontier_position)];
+    dest.insert(dest.end(), frontier.transitions.begin(),
+                frontier.transitions.end());
   }
 
   for (const auto &entry : collectives_by_frontier) {
@@ -1336,10 +1336,6 @@ MPIAbstractState MPIAbstractStateBuilder::build() const {
     if (lhs.window != rhs.window) {
       return false;
     }
-    if (lhs_fact && rhs_fact &&
-        !participantsMayOverlap(lhs_fact->participants, rhs_fact->participants)) {
-      return false;
-    }
 
     const int lhs_target = lhs_fact ? lhs_fact->target_rank : lhs.target_rank;
     const int rhs_target = rhs_fact ? rhs_fact->target_rank : rhs.target_rank;
@@ -1390,11 +1386,6 @@ MPIAbstractState MPIAbstractStateBuilder::build() const {
     }
 
     if (lhs_fact && rhs_fact) {
-      if (lhs_fact->completion == MPIRMACompletionStrength::Remote &&
-          rhs_fact->completion == MPIRMACompletionStrength::Remote &&
-          lhs_fact->epoch_id != 0 && lhs_fact->epoch_id == rhs_fact->epoch_id) {
-        return false;
-      }
       if (lhs_fact->completion == MPIRMACompletionStrength::Local ||
           rhs_fact->completion == MPIRMACompletionStrength::Local) {
         return true;
@@ -1405,15 +1396,10 @@ MPIAbstractState MPIAbstractStateBuilder::build() const {
       }
     }
 
-    if (lhs.sync_model == MPIRMAAnalysis::SyncModel::NONE ||
-        rhs.sync_model == MPIRMAAnalysis::SyncModel::NONE) {
-      return true;
-    }
-    if (lhs.sync_model != rhs.sync_model || lhs.local_completion_only ||
-        rhs.local_completion_only) {
-      return true;
-    }
-    return !(lhs.epoch_id != 0 && lhs.epoch_id == rhs.epoch_id);
+    // Two conflicting RMA accesses (at least one write) targeting the same
+    // window, target rank, and overlapping displacement may race even within
+    // the same epoch under MPI-3.1 §11.7 unless ordered by remote completion.
+    return true;
   };
 
   for (size_t i = 0; i < rma_relations.size(); ++i) {

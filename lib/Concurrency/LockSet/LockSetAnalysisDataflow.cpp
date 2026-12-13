@@ -2,11 +2,15 @@
 #include "Concurrency/LockSet/LockSetAnalysis.h"
 #include "Concurrency/LockSet/LockSetAnalysisSupport.h"
 
+#include <algorithm>
 #include <functional>
 #include <limits>
 #include <queue>
 #include <set>
 
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/CFG.h>
+#include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 
@@ -112,6 +116,82 @@ void LockSetAnalysis::detectTryLockSuccessBranches(Function *func) {
     return trace(root, true, visited);
   };
 
+  DominatorTree dom_tree(*func);
+  auto hasInterveningLockEffect = [&](const CallBase *trylock_call,
+                                      const Instruction *term) -> bool {
+    if (!trylock_call || !term ||
+        trylock_call->getFunction() != term->getFunction()) {
+      return true;
+    }
+    if (!dom_tree.dominates(trylock_call, term)) {
+      return true;
+    }
+    auto instMayMutateLockState = [&](const Instruction *inst) {
+      if (!inst || inst == trylock_call || inst == term) {
+        return false;
+      }
+      if (isLockOperation(inst) || !getRAIILocksReleasedAt(inst, true).empty()) {
+        return true;
+      }
+      if (const auto *cb = dyn_cast<CallBase>(inst)) {
+        const Function *callee = cb->getCalledFunction();
+        if (callee && callee->isIntrinsic()) {
+          return false;
+        }
+        return true;
+      }
+      return false;
+    };
+    const BasicBlock *start_bb = trylock_call->getParent();
+    const BasicBlock *end_bb = term->getParent();
+    if (start_bb == end_bb) {
+      for (auto it = std::next(trylock_call->getIterator()),
+                end = term->getIterator();
+           it != end; ++it) {
+        if (instMayMutateLockState(&*it)) {
+          return true;
+        }
+      }
+      return false;
+    }
+    // Check remainder of start_bb, all blocks reachable from start_bb before
+    // end_bb, and instructions before term in end_bb.
+    for (auto it = std::next(trylock_call->getIterator()),
+              end = start_bb->end();
+         it != end; ++it) {
+      if (instMayMutateLockState(&*it)) {
+        return true;
+      }
+    }
+    for (auto it = end_bb->begin(), end = term->getIterator(); it != end;
+         ++it) {
+      if (instMayMutateLockState(&*it)) {
+        return true;
+      }
+    }
+    SmallVector<const BasicBlock *, 16> worklist;
+    SmallPtrSet<const BasicBlock *, 32> visited;
+    for (const BasicBlock *succ : successors(start_bb)) {
+      if (succ != end_bb && visited.insert(succ).second) {
+        worklist.push_back(succ);
+      }
+    }
+    while (!worklist.empty()) {
+      const BasicBlock *cur = worklist.pop_back_val();
+      for (const Instruction &inst : *cur) {
+        if (instMayMutateLockState(&inst)) {
+          return true;
+        }
+      }
+      for (const BasicBlock *succ : successors(cur)) {
+        if (succ != end_bb && visited.insert(succ).second) {
+          worklist.push_back(succ);
+        }
+      }
+    }
+    return false;
+  };
+
   for (BasicBlock &bb : *func) {
     auto *br = dyn_cast<BranchInst>(bb.getTerminator());
     if (!br || !br->isConditional())
@@ -148,7 +228,7 @@ void LockSetAnalysis::detectTryLockSuccessBranches(Function *func) {
       trylock_call = traced.call;
       true_branch_is_nonzero = traced.true_means_nonzero;
     }
-    if (!trylock_call)
+    if (!trylock_call || hasInterveningLockEffect(trylock_call, br))
       continue;
 
     const ThreadAPI::LockSemanticInfo semantics =
@@ -180,7 +260,7 @@ void LockSetAnalysis::detectTryLockSuccessBranches(Function *func) {
       continue;
     BooleanTryCondition traced =
         traceBooleanTryCondition(switch_inst->getCondition());
-    if (!traced.call)
+    if (!traced.call || hasInterveningLockEffect(traced.call, switch_inst))
       continue;
     const ThreadAPI::LockSemanticInfo semantics =
         m_thread_api->getLockSemanticInfo(traced.call);
@@ -535,7 +615,7 @@ void LockSetAnalysis::computeIntraproceduralLockSets(Function *func) {
     const bool is_lock_transparent_call =
         depth_call && !func_has_raii && direct_callee &&
         (direct_callee->isIntrinsic() ||
-         (!direct_callee->isDeclaration() &&
+         (m_module != nullptr && !direct_callee->isDeclaration() &&
           !m_lock_relevant_functions.empty() &&
           m_lock_relevant_functions.count(direct_callee) == 0));
 
@@ -573,20 +653,36 @@ void LockSetAnalysis::computeIntraproceduralLockSets(Function *func) {
         depth_callee->getName().contains("recursive_mutex");
     constexpr unsigned UNBOUNDED_RECURSIVE_DEPTH =
         std::numeric_limits<unsigned>::max();
-    if (known_recursive_mutex && !m_thread_api->isTryLock(inst)) {
+    const unsigned must_depth_cap = std::max(recursive_acquire_limit, 16u);
+    auto addSaturatingMustDepth = [&](unsigned &depth, unsigned delta) {
+      if (delta == UNBOUNDED_RECURSIVE_DEPTH ||
+          depth > must_depth_cap || delta > must_depth_cap - depth) {
+        depth = must_depth_cap;
+      } else {
+        depth += delta;
+      }
+    };
+    auto addWideningMayDepth = [&](unsigned &depth, unsigned delta) {
+      if (depth == UNBOUNDED_RECURSIVE_DEPTH ||
+          delta == UNBOUNDED_RECURSIVE_DEPTH ||
+          depth > UNBOUNDED_RECURSIVE_DEPTH - delta ||
+          depth + delta > recursive_acquire_limit) {
+        depth = UNBOUNDED_RECURSIVE_DEPTH;
+      } else {
+        depth += delta;
+      }
+    };
+
+    if (known_recursive_mutex) {
       depth_lock = getCanonicalLock(depth_lock);
       if (m_thread_api->isTDAcquire(inst)) {
-        unsigned &may_depth = may_depth_out[depth_lock];
-        if (may_depth == UNBOUNDED_RECURSIVE_DEPTH ||
-            may_depth >= recursive_acquire_limit) {
-          may_depth = UNBOUNDED_RECURSIVE_DEPTH;
-        } else {
-          ++may_depth;
+        addWideningMayDepth(may_depth_out[depth_lock], 1);
+        if (!m_thread_api->isTryLock(inst)) {
+          addSaturatingMustDepth(must_depth_out[depth_lock], 1);
         }
-        ++must_depth_out[depth_lock];
       } else if (m_thread_api->isTDRelease(inst)) {
-        auto applyReleaseDepth = [&](RecursiveDepthMap &depths, LockSet &locks,
-                                     LockSet &write_locks) {
+        auto applyMayReleaseDepth = [&](RecursiveDepthMap &depths,
+                                        LockSet &locks, LockSet &write_locks) {
           auto depth_it = depths.find(depth_lock);
           if (depth_it == depths.end()) {
             return;
@@ -601,88 +697,144 @@ void LockSetAnalysis::computeIntraproceduralLockSets(Function *func) {
             depths.erase(depth_it);
           }
         };
-        applyReleaseDepth(may_depth_out, may_out, may_write_out);
-        applyReleaseDepth(must_depth_out, must_out, must_write_out);
+        applyMayReleaseDepth(may_depth_out, may_out, may_write_out);
+        // For must_depth, decrement exact matches and invalidate may-aliasing
+        // entries so stale must_depth never re-inserts a released lock.
+        SmallVector<LockID, 4> aliased_must;
+        for (const auto &[held, d] : must_depth_out) {
+          if (held != depth_lock && mayAlias(held, depth_lock)) {
+            aliased_must.push_back(held);
+          }
+        }
+        for (LockID held : aliased_must) {
+          must_depth_out.erase(held);
+        }
+        auto must_it = must_depth_out.find(depth_lock);
+        if (must_it != must_depth_out.end()) {
+          if (must_it->second > 1) {
+            --must_it->second;
+            must_out.insert(depth_lock);
+            must_write_out.insert(depth_lock);
+          } else {
+            must_depth_out.erase(must_it);
+          }
+        }
+      }
+    } else if (depth_lock_operation && m_thread_api->isTDRelease(inst) &&
+               depth_lock) {
+      // Non-recursive or aliasing release invalidates any aliasing must_depth.
+      SmallVector<LockID, 4> aliased_must;
+      for (const auto &[held, d] : must_depth_out) {
+        if (mayAlias(held, depth_lock)) {
+          aliased_must.push_back(held);
+        }
+      }
+      for (LockID held : aliased_must) {
+        must_depth_out.erase(held);
       }
     }
     if (depth_call && !is_lock_transparent_call &&
         !m_thread_api->isTDAcquire(inst) &&
         !m_thread_api->isTDRelease(inst)) {
-      for (Function *callee : getCallees(depth_call)) {
-        auto summary_it = m_function_summaries.find(callee);
-        if (summary_it == m_function_summaries.end() ||
-            !summary_it->second.is_analyzed) {
-          continue;
-        }
-        const FunctionSummary &summary = summary_it->second;
-        for (const auto &[summary_lock, delta] :
-             summary.may_recursive_acquire_delta) {
-          if (LockID instantiated =
-                  instantiateSummaryLock(depth_call, callee, summary_lock)) {
-            unsigned &depth = may_depth_out[instantiated];
-            if (depth == UNBOUNDED_RECURSIVE_DEPTH ||
-                delta == UNBOUNDED_RECURSIVE_DEPTH ||
-                depth > UNBOUNDED_RECURSIVE_DEPTH - delta ||
-                depth + delta > recursive_acquire_limit) {
-              depth = UNBOUNDED_RECURSIVE_DEPTH;
-            } else {
-              depth += delta;
+      if (shouldInvalidateMustLockState(depth_call)) {
+        must_depth_out.clear();
+      }
+      auto callees = getCallees(depth_call);
+      if (!callees.empty()) {
+        std::vector<RecursiveDepthMap> may_depth_candidates;
+        std::vector<RecursiveDepthMap> must_depth_candidates;
+        for (Function *callee : callees) {
+          RecursiveDepthMap cand_may_depth = may_depth_out;
+          RecursiveDepthMap cand_must_depth = must_depth_out;
+          auto summary_it = m_function_summaries.find(callee);
+          if (summary_it != m_function_summaries.end() &&
+              summary_it->second.is_analyzed) {
+            const FunctionSummary &summary = summary_it->second;
+            if (summary.may_invalidate_must_locks) {
+              cand_must_depth.clear();
             }
-          }
-        }
-        for (const auto &[summary_lock, delta] :
-             summary.must_recursive_acquire_delta) {
-          if (LockID instantiated =
-                  instantiateSummaryLock(depth_call, callee, summary_lock)) {
-            unsigned &depth = must_depth_out[instantiated];
-            if (depth == UNBOUNDED_RECURSIVE_DEPTH ||
-                delta == UNBOUNDED_RECURSIVE_DEPTH ||
-                depth > UNBOUNDED_RECURSIVE_DEPTH - delta ||
-                depth + delta > recursive_acquire_limit) {
-              depth = UNBOUNDED_RECURSIVE_DEPTH;
-            } else {
-              depth += delta;
-            }
-          }
-        }
-        auto applyRecursiveRelease =
-            [&](RecursiveDepthMap &depths, LockSet &locks,
-                LockSet &write_locks, const RecursiveDepthMap &effects) {
-              for (const auto &[summary_lock, delta] : effects) {
-                LockID lock =
-                    instantiateSummaryLock(depth_call, callee, summary_lock);
-                auto depth_it = depths.find(lock);
-                if (!lock || depth_it == depths.end()) {
-                  continue;
-                }
-                if (depth_it->second == UNBOUNDED_RECURSIVE_DEPTH ||
-                    depth_it->second > delta) {
-                  if (depth_it->second != UNBOUNDED_RECURSIVE_DEPTH) {
-                    depth_it->second -= delta;
+            auto applyRecursiveRelease =
+                [&](RecursiveDepthMap &depths, LockSet &locks,
+                    LockSet &write_locks, const RecursiveDepthMap &effects,
+                    bool is_must_map) {
+                  for (const auto &[summary_lock, delta] : effects) {
+                    LockID lock = instantiateSummaryLock(depth_call, callee,
+                                                         summary_lock);
+                    if (!lock) {
+                      if (is_must_map) {
+                        depths.clear();
+                      }
+                      continue;
+                    }
+                    if (is_must_map) {
+                      SmallVector<LockID, 4> aliased;
+                      for (const auto &[held, d] : depths) {
+                        if (held != lock && mayAlias(held, lock)) {
+                          aliased.push_back(held);
+                        }
+                      }
+                      for (LockID held : aliased) {
+                        depths.erase(held);
+                      }
+                    }
+                    auto depth_it = depths.find(lock);
+                    if (depth_it == depths.end()) {
+                      continue;
+                    }
+                    if (delta != UNBOUNDED_RECURSIVE_DEPTH &&
+                        (depth_it->second == UNBOUNDED_RECURSIVE_DEPTH ||
+                         depth_it->second > delta)) {
+                      if (depth_it->second != UNBOUNDED_RECURSIVE_DEPTH) {
+                        depth_it->second -= delta;
+                      }
+                      locks.insert(lock);
+                      write_locks.insert(lock);
+                    } else {
+                      depths.erase(depth_it);
+                    }
                   }
-                  locks.insert(lock);
-                  write_locks.insert(lock);
-                } else {
-                  depths.erase(depth_it);
-                }
+                };
+            applyRecursiveRelease(cand_may_depth, may_out, may_write_out,
+                                  summary.must_recursive_release_delta, false);
+            applyRecursiveRelease(cand_must_depth, must_out, must_write_out,
+                                  summary.may_recursive_release_delta, true);
+            for (const auto &[summary_lock, delta] :
+                 summary.may_recursive_acquire_delta) {
+              if (LockID instantiated = instantiateSummaryLock(
+                      depth_call, callee, summary_lock)) {
+                addWideningMayDepth(cand_may_depth[instantiated], delta);
               }
-            };
-        applyRecursiveRelease(may_depth_out, may_out, may_write_out,
-                              summary.must_recursive_release_delta);
-        applyRecursiveRelease(must_depth_out, must_out, must_write_out,
-                              summary.may_recursive_release_delta);
+            }
+            for (const auto &[summary_lock, delta] :
+                 summary.must_recursive_acquire_delta) {
+              if (LockID instantiated = instantiateSummaryLock(
+                      depth_call, callee, summary_lock)) {
+                addSaturatingMustDepth(cand_must_depth[instantiated], delta);
+              }
+            }
+          } else if (m_module == nullptr) {
+            cand_must_depth.clear();
+          }
+          may_depth_candidates.push_back(std::move(cand_may_depth));
+          must_depth_candidates.push_back(std::move(cand_must_depth));
+        }
+        may_depth_out = mergeDepths(may_depth_candidates, false);
+        must_depth_out = mergeDepths(must_depth_candidates, true);
       }
     }
 
     if (const auto *invoke = dyn_cast<InvokeInst>(inst)) {
+      InvokeEdgeFacts normal_facts;
+      normal_facts.may_lockset = may_out;
+      normal_facts.must_lockset = must_out;
+      normal_facts.may_read_lockset = may_read_out;
+      normal_facts.may_write_lockset = may_write_out;
+      normal_facts.must_read_lockset = must_read_out;
+      normal_facts.must_write_lockset = must_write_out;
+      normal_facts.may_recursive_depth = may_depth_out;
+      normal_facts.must_recursive_depth = must_depth_out;
+      m_invoke_normal_exit[inst] = std::move(normal_facts);
       if (!invoke->doesNotThrow()) {
-        InvokeEdgeFacts normal_facts;
-        normal_facts.may_lockset = may_out;
-        normal_facts.must_lockset = must_out;
-        normal_facts.may_read_lockset = may_read_out;
-        normal_facts.may_write_lockset = may_write_out;
-        normal_facts.must_read_lockset = must_read_out;
-        normal_facts.must_write_lockset = must_write_out;
         normal_facts.may_recursive_depth = may_depth_out;
         normal_facts.must_recursive_depth = must_depth_out;
         m_invoke_normal_exit[inst] = normal_facts;
@@ -718,54 +870,11 @@ void LockSetAnalysis::computeIntraproceduralLockSets(Function *func) {
           LockSet candidate_must_read = must_read_in;
           LockSet candidate_must_write = must_write_in;
           const FunctionSummary &summary = summary_it->second;
-          for (const auto &[lock, delta] :
-               summary.exceptional_may_recursive_acquire_delta) {
-            if (LockID instantiated =
-                    instantiateSummaryLock(invoke, callee, lock)) {
-              candidate_may_depth[instantiated] += delta;
-            }
-          }
-          for (const auto &[lock, delta] :
-               summary.exceptional_must_recursive_acquire_delta) {
-            if (LockID instantiated =
-                    instantiateSummaryLock(invoke, callee, lock)) {
-              candidate_must_depth[instantiated] += delta;
-            }
-          }
-          auto applyExceptionalRecursiveRelease =
-              [&](RecursiveDepthMap &depths, LockSet &locks,
-                  LockSet &write_locks, const RecursiveDepthMap &effects) {
-                for (const auto &[lock, delta] : effects) {
-                  LockID instantiated =
-                      instantiateSummaryLock(invoke, callee, lock);
-                  auto depth_it = depths.find(instantiated);
-                  if (!instantiated || depth_it == depths.end()) {
-                    continue;
-                  }
-                  if (depth_it->second ==
-                          std::numeric_limits<unsigned>::max() ||
-                      depth_it->second > delta) {
-                    if (depth_it->second !=
-                        std::numeric_limits<unsigned>::max()) {
-                      depth_it->second -= delta;
-                    }
-                    locks.insert(instantiated);
-                    write_locks.insert(instantiated);
-                  } else {
-                    depths.erase(depth_it);
-                  }
-                }
-              };
-          applyExceptionalRecursiveRelease(
-              candidate_may_depth, candidate_may, candidate_may_write,
-              summary.exceptional_must_recursive_release_delta);
-          applyExceptionalRecursiveRelease(
-              candidate_must_depth, candidate_must, candidate_must_write,
-              summary.exceptional_may_recursive_release_delta);
-
           auto eraseMustReleased = [&](LockID lock, LockSet &read,
                                        LockSet &write) {
             if (!lock) {
+              read.clear();
+              write.clear();
               return;
             }
             read.erase(lock);
@@ -790,6 +899,27 @@ void LockSetAnalysis::computeIntraproceduralLockSets(Function *func) {
             }
           };
 
+          if (summary.exceptional_may_invalidate_must_locks) {
+            candidate_must_read.clear();
+            candidate_must_write.clear();
+            candidate_must_depth.clear();
+          }
+          // Apply releases BEFORE acquires so drop-and-reacquire callees keep
+          // locks held on unwind, and run recursive depth re-insertion AFTER
+          // flat release erasures.
+          for (LockID lock : summary.exceptional_may_release_delta) {
+            eraseMustReleased(instantiateSummaryLock(invoke, callee, lock),
+                              candidate_must_read, candidate_must_write);
+          }
+          for (LockID lock : summary.exceptional_must_release_delta) {
+            LockID instantiated = instantiateSummaryLock(invoke, callee, lock);
+            if (instantiated) {
+              candidate_may_read.erase(instantiated);
+              candidate_may_write.erase(instantiated);
+            }
+            eraseMustReleased(instantiated, candidate_must_read,
+                              candidate_must_write);
+          }
           for (LockID lock : summary.exceptional_may_read_acquire_delta) {
             if (LockID instantiated =
                     instantiateSummaryLock(invoke, callee, lock)) {
@@ -814,16 +944,56 @@ void LockSetAnalysis::computeIntraproceduralLockSets(Function *func) {
               candidate_must_write.insert(instantiated);
             }
           }
-          for (LockID lock : summary.exceptional_may_release_delta) {
-            eraseMustReleased(instantiateSummaryLock(invoke, callee, lock),
-                              candidate_must_read, candidate_must_write);
+
+          auto applyExceptionalRecursiveRelease =
+              [&](RecursiveDepthMap &depths, LockSet &locks,
+                  LockSet &write_locks, const RecursiveDepthMap &effects,
+                  bool is_must_map) {
+                for (const auto &[lock, delta] : effects) {
+                  LockID instantiated =
+                      instantiateSummaryLock(invoke, callee, lock);
+                  if (!instantiated) {
+                    if (is_must_map) {
+                      depths.clear();
+                    }
+                    continue;
+                  }
+                  auto depth_it = depths.find(instantiated);
+                  if (depth_it == depths.end()) {
+                    continue;
+                  }
+                  if (delta != UNBOUNDED_RECURSIVE_DEPTH &&
+                      (depth_it->second == UNBOUNDED_RECURSIVE_DEPTH ||
+                       depth_it->second > delta)) {
+                    if (depth_it->second != UNBOUNDED_RECURSIVE_DEPTH) {
+                      depth_it->second -= delta;
+                    }
+                    locks.insert(instantiated);
+                    write_locks.insert(instantiated);
+                  } else {
+                    depths.erase(depth_it);
+                  }
+                }
+              };
+          applyExceptionalRecursiveRelease(
+              candidate_may_depth, candidate_may, candidate_may_write,
+              summary.exceptional_must_recursive_release_delta, false);
+          applyExceptionalRecursiveRelease(
+              candidate_must_depth, candidate_must, candidate_must_write,
+              summary.exceptional_may_recursive_release_delta, true);
+          for (const auto &[lock, delta] :
+               summary.exceptional_may_recursive_acquire_delta) {
+            if (LockID instantiated =
+                    instantiateSummaryLock(invoke, callee, lock)) {
+              addWideningMayDepth(candidate_may_depth[instantiated], delta);
+            }
           }
-          for (LockID lock : summary.exceptional_must_release_delta) {
-            LockID instantiated = instantiateSummaryLock(invoke, callee, lock);
-            candidate_may_read.erase(instantiated);
-            candidate_may_write.erase(instantiated);
-            eraseMustReleased(instantiated, candidate_must_read,
-                              candidate_must_write);
+          for (const auto &[lock, delta] :
+               summary.exceptional_must_recursive_acquire_delta) {
+            if (LockID instantiated =
+                    instantiateSummaryLock(invoke, callee, lock)) {
+              addSaturatingMustDepth(candidate_must_depth[instantiated], delta);
+            }
           }
 
           unwind_may_results.push_back(std::move(candidate_may));
@@ -1033,8 +1203,22 @@ LockSet LockSetAnalysis::transfer(const Instruction *inst,
     return out_set;
   }
   if (call_type == ThreadAPI::TD_CPP_LOCK_MOVE_ASSIGN) {
-    if (LockID lock = getCppWrapperLockValue(inst))
+    if (LockID lock = getCppWrapperLockValue(inst)) {
       out_set.erase(lock);
+      if (is_must) {
+        LockSet to_remove;
+        for (const auto *l : out_set) {
+          if (mayAlias(l, lock)) {
+            to_remove.insert(l);
+          }
+        }
+        for (const auto *l : to_remove) {
+          out_set.erase(l);
+        }
+      }
+    } else if (is_must) {
+      out_set.clear();
+    }
     return out_set;
   }
 
@@ -1057,6 +1241,25 @@ LockSet LockSetAnalysis::transfer(const Instruction *inst,
         for (const auto *l : to_remove) {
           out_set.erase(l);
         }
+      }
+    } else if (is_must &&
+               (call_type == ThreadAPI::TD_UNIQUE_LOCK_DTOR ||
+                call_type == ThreadAPI::TD_SHARED_LOCK_DTOR ||
+                call_type == ThreadAPI::TD_SCOPED_LOCK_DTOR ||
+                call_type == ThreadAPI::TD_LOCK_GUARD_DTOR ||
+                call_type == ThreadAPI::TD_UNIQUE_LOCK_UNLOCK)) {
+      // Untracked RAII destructor / unlock with unknown underlying lock:
+      // conservatively clear must-held locks.
+      const Value *wrapper =
+          call && call->arg_size() ? call->getArgOperand(0)->stripPointerCasts()
+                                   : nullptr;
+      const Function *parent_func = inst->getFunction();
+      auto raii_it = m_raii_locks.find(parent_func);
+      const bool tracked =
+          wrapper && raii_it != m_raii_locks.end() &&
+          raii_it->second.find(wrapper) != raii_it->second.end();
+      if (!tracked) {
+        out_set.clear();
       }
     }
   } else if (m_thread_api->isTDCondWait(inst)) {
@@ -1099,7 +1302,8 @@ LockSet LockSetAnalysis::transfer(const Instruction *inst,
           return !is_must;
         case RAIILock::OwnershipKind::Adopt:
           for (const auto *held : in_set) {
-            if (held == lock || mayAlias(held, lock)) {
+            if (is_must ? locksMustMatch(held, lock)
+                        : (held == lock || mayAlias(held, lock))) {
               return true;
             }
           }
@@ -1237,6 +1441,9 @@ LockSet LockSetAnalysis::transfer(const Instruction *inst,
             applyFunctionSummary(call, callee, may_dummy, must_only);
             candidate = std::move(must_only);
           }
+        } else if (is_must && m_module == nullptr) {
+          // Single-function mode has no summary for other defined callees.
+          candidate.clear();
         }
         callee_results.push_back(std::move(candidate));
       }
@@ -1335,10 +1542,12 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
     if (!m_thread_api->isConditionalLockAcquire(inst) || !is_must) {
       if (LockID lock = getLockValue(inst)) {
         out_write.insert(lock);
-        for (const auto *l : in_read) {
-          if ((is_must && mayAlias(l, lock)) ||
-              (!is_must && locksMustMatch(l, lock))) {
-            out_read.erase(l);
+        if (is_must || !m_thread_api->isConditionalLockAcquire(inst)) {
+          for (const auto *l : in_read) {
+            if ((is_must && mayAlias(l, lock)) ||
+                (!is_must && locksMustMatch(l, lock))) {
+              out_read.erase(l);
+            }
           }
         }
       }
@@ -1365,6 +1574,24 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
           out_read.erase(l);
         for (const auto *l : to_remove_w)
           out_write.erase(l);
+      }
+    } else if (is_must &&
+               (call_type == ThreadAPI::TD_UNIQUE_LOCK_DTOR ||
+                call_type == ThreadAPI::TD_SHARED_LOCK_DTOR ||
+                call_type == ThreadAPI::TD_SCOPED_LOCK_DTOR ||
+                call_type == ThreadAPI::TD_LOCK_GUARD_DTOR ||
+                call_type == ThreadAPI::TD_UNIQUE_LOCK_UNLOCK)) {
+      const Value *wrapper =
+          call && call->arg_size() ? call->getArgOperand(0)->stripPointerCasts()
+                                   : nullptr;
+      const Function *parent_func = inst->getFunction();
+      auto raii_it = m_raii_locks.find(parent_func);
+      const bool tracked =
+          wrapper && raii_it != m_raii_locks.end() &&
+          raii_it->second.find(wrapper) != raii_it->second.end();
+      if (!tracked) {
+        out_read.clear();
+        out_write.clear();
       }
     }
   } else if (call) {
@@ -1430,7 +1657,8 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
           if (ownership == RAIILock::OwnershipKind::Adopt) {
             bool held = false;
             for (const auto *candidate : in_read) {
-              if (mayAlias(candidate, lock)) {
+              if (is_must ? locksMustMatch(candidate, lock)
+                          : mayAlias(candidate, lock)) {
                 held = true;
                 break;
               }
@@ -1466,7 +1694,8 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
           if (ownership == RAIILock::OwnershipKind::Adopt) {
             bool held = false;
             for (const auto *candidate : in_write) {
-              if (mayAlias(candidate, lock)) {
+              if (is_must ? locksMustMatch(candidate, lock)
+                          : mayAlias(candidate, lock)) {
                 held = true;
                 break;
               }
@@ -1545,6 +1774,22 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
       if (LockID lock = getCppWrapperLockValue(inst)) {
         out_read.erase(lock);
         out_write.erase(lock);
+        if (is_must) {
+          LockSet to_remove_r, to_remove_w;
+          for (const auto *l : out_read)
+            if (mayAlias(l, lock))
+              to_remove_r.insert(l);
+          for (const auto *l : out_write)
+            if (mayAlias(l, lock))
+              to_remove_w.insert(l);
+          for (const auto *l : to_remove_r)
+            out_read.erase(l);
+          for (const auto *l : to_remove_w)
+            out_write.erase(l);
+        }
+      } else if (is_must) {
+        out_read.clear();
+        out_write.clear();
       }
       return;
 
@@ -1557,11 +1802,19 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
                                        LockSet &candidate_write) -> bool {
       auto it = m_function_summaries.find(callee);
       if (it == m_function_summaries.end() || !it->second.is_analyzed) {
+        if (is_must && m_module == nullptr) {
+          candidate_read.clear();
+          candidate_write.clear();
+        }
         return false;
       }
 
-      auto eraseMustReleasedLock = [&](LockID released_lock) {
+      auto eraseReleasedLock = [&](LockID released_lock, bool allow_may_alias) {
         if (!released_lock) {
+          if (is_must) {
+            candidate_read.clear();
+            candidate_write.clear();
+          }
           return;
         }
         candidate_read.erase(released_lock);
@@ -1569,12 +1822,14 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
         LockSet aliased_read;
         LockSet aliased_write;
         for (const auto *held : candidate_read) {
-          if (mayAlias(held, released_lock)) {
+          if (allow_may_alias ? mayAlias(held, released_lock)
+                              : locksMustMatch(held, released_lock)) {
             aliased_read.insert(held);
           }
         }
         for (const auto *held : candidate_write) {
-          if (mayAlias(held, released_lock)) {
+          if (allow_may_alias ? mayAlias(held, released_lock)
+                              : locksMustMatch(held, released_lock)) {
             aliased_write.insert(held);
           }
         }
@@ -1587,20 +1842,19 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
       };
 
       const FunctionSummary &summary = it->second;
-      if (!is_must) {
-        for (LockID lock : summary.may_read_acquire_delta) {
-          if (LockID instantiated =
-                  instantiateSummaryLock(call, callee, lock)) {
-            candidate_read.insert(instantiated);
-          }
+      // Apply releases BEFORE acquires so drop-and-reacquire callees retain
+      // locks held on return. Never erase may-aliasing locks from may-sets.
+      if (is_must) {
+        if (summary.may_invalidate_must_locks) {
+          candidate_read.clear();
+          candidate_write.clear();
         }
-        for (LockID lock : summary.may_write_acquire_delta) {
-          if (LockID instantiated =
-                  instantiateSummaryLock(call, callee, lock)) {
-            candidate_write.insert(instantiated);
-          }
+        for (LockID lock : summary.may_release_delta) {
+          eraseReleasedLock(instantiateSummaryLock(call, callee, lock), true);
         }
-      } else {
+        for (LockID lock : summary.must_release_delta) {
+          eraseReleasedLock(instantiateSummaryLock(call, callee, lock), true);
+        }
         for (LockID lock : summary.must_read_acquire_delta) {
           if (LockID instantiated =
                   instantiateSummaryLock(call, callee, lock)) {
@@ -1613,13 +1867,22 @@ void LockSetAnalysis::transferReadWrite(const Instruction *inst,
             candidate_write.insert(instantiated);
           }
         }
-        for (LockID lock : summary.may_release_delta) {
-          eraseMustReleasedLock(instantiateSummaryLock(call, callee, lock));
+      } else {
+        for (LockID lock : summary.must_release_delta) {
+          eraseReleasedLock(instantiateSummaryLock(call, callee, lock), false);
         }
-      }
-
-      for (LockID lock : summary.must_release_delta) {
-        eraseMustReleasedLock(instantiateSummaryLock(call, callee, lock));
+        for (LockID lock : summary.may_read_acquire_delta) {
+          if (LockID instantiated =
+                  instantiateSummaryLock(call, callee, lock)) {
+            candidate_read.insert(instantiated);
+          }
+        }
+        for (LockID lock : summary.may_write_acquire_delta) {
+          if (LockID instantiated =
+                  instantiateSummaryLock(call, callee, lock)) {
+            candidate_write.insert(instantiated);
+          }
+        }
       }
       return true;
     };

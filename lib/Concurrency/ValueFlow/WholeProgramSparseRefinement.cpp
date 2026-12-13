@@ -92,10 +92,6 @@ WholeProgramSparseRefinement::build(llvm::Module &module,
   solverConfig.setBackend = refinementConfig.pointsToSetBackend;
   solverConfig.connectIndirectCall = [this](const llvm::CallBase *callSite,
                                             const llvm::Function *target) {
-    const std::vector<const llvm::Function *> allowed =
-        graphBuilder_->getIndirectCallTargets(callSite);
-    if (std::find(allowed.begin(), allowed.end(), target) == allowed.end())
-      return false;
     std::vector<SVFGEdge *> edges;
     return graphBuilder_->connectCallSiteToCalleeOnTheFly(svfg_.get(), callSite,
                                                           target, edges);

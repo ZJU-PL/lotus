@@ -9,6 +9,7 @@
 
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Dominators.h>
 
 using namespace llvm;
 
@@ -158,6 +159,39 @@ void ThreadRegionAnalysis::computeOrderingConstraints() {
   std::unordered_map<const SyncNode *, std::vector<size_t>>
       reachable_regions_by_source;
 
+  std::unordered_map<const Function *, std::unique_ptr<DominatorTree>> dom_cache;
+  auto getDomTree = [&](const Function *fn) -> const DominatorTree * {
+    if (!fn || fn->isDeclaration() || fn->empty()) {
+      return nullptr;
+    }
+    auto &entry = dom_cache[fn];
+    if (!entry) {
+      entry = std::make_unique<DominatorTree>(*const_cast<Function *>(fn));
+    }
+    return entry.get();
+  };
+  auto nodeDominatesRegion = [&](const SyncNode *dominator,
+                                 const Region &region) -> bool {
+    if (!dominator || !dominator->getInstruction()) {
+      return false;
+    }
+    const Instruction *dom_inst = dominator->getInstruction();
+    const Function *dom_fn = dom_inst->getFunction();
+    const DominatorTree *DT = getDomTree(dom_fn);
+    if (!DT) {
+      return false;
+    }
+    for (const SyncNode *member : region.nodes) {
+      const Instruction *mem_inst = member ? member->getInstruction() : nullptr;
+      if (!mem_inst || mem_inst->getFunction() != dom_fn ||
+          member->getCallContextID() != dominator->getCallContextID() ||
+          !DT->dominates(dom_inst, mem_inst)) {
+        return false;
+      }
+    }
+    return !region.nodes.empty();
+  };
+
   for (size_t i = 0; i < num_regions; ++i) {
     Region &region_i = *m_regions[i];
     const SyncNode *source = region_i.end_node;
@@ -206,14 +240,19 @@ void ThreadRegionAnalysis::computeOrderingConstraints() {
       }
 
       for (size_t j : cached->second) {
-        if (j != i) {
+        if (j != i &&
+            !isReachableInTFG(m_regions[j]->start_node, source) &&
+            nodeDominatesRegion(source, *m_regions[j])) {
           region_i.must_precede.insert(j);
           m_regions[j]->must_follow.insert(i);
         }
       }
 
-      // Case 1: Fork ordering
-      if (source->getType() == SyncNodeType::THREAD_FORK) {
+      // Case 1: Fork ordering — only valid if `source` cannot loop back to
+      // `region_i.start_node` (otherwise iteration k+1 of region_i overlaps
+      // iteration k's child thread).
+      if (source->getType() == SyncNodeType::THREAD_FORK &&
+          !isReachableInTFG(source, region_i.start_node)) {
         ThreadID forked_tid = source->getForkedThread();
         auto tid_it = regions_by_thread.find(forked_tid);
         if (forked_tid != region_i.thread_id &&
@@ -226,9 +265,11 @@ void ThreadRegionAnalysis::computeOrderingConstraints() {
       }
     }
 
-    // Case 2: Join ordering
+    // Case 2: Join ordering — only valid if the join node actually dominates
+    // every node in `region_i` (not merely preceding it in flat topo order).
     if (region_i.start_node &&
-        region_i.start_node->getType() == SyncNodeType::THREAD_JOIN) {
+        region_i.start_node->getType() == SyncNodeType::THREAD_JOIN &&
+        nodeDominatesRegion(region_i.start_node, region_i)) {
       ThreadID joined_tid = region_i.start_node->getJoinedThread();
       auto tid_it = regions_by_thread.find(joined_tid);
       if (joined_tid != region_i.thread_id &&

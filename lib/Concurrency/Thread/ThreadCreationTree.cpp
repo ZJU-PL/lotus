@@ -11,6 +11,7 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/Support/Casting.h>
 
 using namespace llvm;
@@ -36,10 +37,31 @@ void ThreadCallGraph::build() {
     if (calledValue && calledValue->getType()->isPointerTy())
       expected = dyn_cast<FunctionType>(
           calledValue->getType()->getPointerElementType());
+    auto isCompatibleSignature = [](const FunctionType *cand,
+                                    const FunctionType *exp) {
+      if (!cand || !exp)
+        return true;
+      if (cand == exp)
+        return true;
+      if (cand->isVarArg() != exp->isVarArg())
+        return false;
+      if (cand->getNumParams() != exp->getNumParams())
+        return false;
+      for (unsigned i = 0; i < cand->getNumParams(); ++i) {
+        Type *ct = cand->getParamType(i);
+        Type *et = exp->getParamType(i);
+        if (ct == et)
+          continue;
+        if (ct->isPointerTy() && et->isPointerTy())
+          continue;
+        return false;
+      }
+      return true;
+    };
     for (const Function &candidate : *module_) {
       if (candidate.isDeclaration() || candidate.isIntrinsic())
         continue;
-      if (expected && candidate.getFunctionType() != expected)
+      if (expected && !isCompatibleSignature(candidate.getFunctionType(), expected))
         continue;
       targets.push_back(&candidate);
     }
@@ -121,6 +143,8 @@ ThreadCreationTree::canonicalThreadHandle(const Value *value) const {
     if (!argument)
       break;
     const Function *owner = argument->getParent();
+    if (!owner || owner->hasAddressTaken())
+      break;
     const Value *uniqueActual = nullptr;
     bool ambiguous = false;
     for (const Function &function : *module_) {
@@ -198,7 +222,8 @@ void ThreadCreationTree::expandThread(
   }
 
   std::unordered_set<const Function *> activeCalls;
-  walkCalls(id, entry, nodes_[id].context, activeCalls);
+  walkCalls(id, entry, nodes_[id].context, activeCalls,
+            nodes_[id].multiInstance);
 
   std::vector<ThreadID> children;
   for (const ForkRelation &relation : forkRelations_)
@@ -219,7 +244,8 @@ void ThreadCreationTree::expandThread(
 void ThreadCreationTree::walkCalls(
     ThreadID id, const Function *function,
     std::vector<const CallBase *> context,
-    std::unordered_set<const Function *> &activeCalls) {
+    std::unordered_set<const Function *> &activeCalls,
+    bool repeatedContext) {
   if (!function || id >= nodes_.size())
     return;
   nodes_[id].reachableFunctions.insert(function);
@@ -227,6 +253,11 @@ void ThreadCreationTree::walkCalls(
   const bool recursive = !activeCalls.insert(function).second;
   if (recursive) {
     nodes_[id].multiInstance = true;
+    for (ForkRelation &relation : forkRelations_) {
+      if (relation.parent == id && relation.child < nodes_.size()) {
+        nodes_[relation.child].multiInstance = true;
+      }
+    }
     return;
   }
 
@@ -235,11 +266,14 @@ void ThreadCreationTree::walkCalls(
     nextContext.push_back(edge.callSite);
     if (nextContext.size() > contextLimit_)
       nextContext.erase(nextContext.begin(), nextContext.end() - contextLimit_);
+    const bool edgeRepeats =
+        repeatedContext || nodes_[id].multiInstance || forkMayRepeat(edge.callSite);
     if (edge.kind == ThreadCallGraph::EdgeKind::Call) {
-      walkCalls(id, edge.target, std::move(nextContext), activeCalls);
+      walkCalls(id, edge.target, std::move(nextContext), activeCalls,
+                edgeRepeats);
       continue;
     }
-    addChild(id, edge, nextContext, recursive || forkMayRepeat(edge.callSite));
+    addChild(id, edge, nextContext, edgeRepeats);
   }
   activeCalls.erase(function);
 }
@@ -316,13 +350,77 @@ ThreadCreationTree::joinedFunctions(const CallBase *joinSite) const {
 
 bool ThreadCreationTree::joinedBefore(ThreadID child,
                                       const Instruction *instruction) const {
-  if (!instruction || !instruction->getFunction())
+  if (!instruction || !instruction->getFunction() || child >= nodes_.size())
     return false;
-  DominatorTree dominators(*const_cast<Function *>(instruction->getFunction()));
+  const Node &childNode = nodes_[child];
+  if (childNode.multiInstance)
+    return false;
+  const Function *instFn = instruction->getFunction();
+  DominatorTree dominators(*const_cast<Function *>(instFn));
+
+  // Locate the fork (or its enclosing call site in instFn) so we can verify
+  // that the join strictly follows the creation of `child`.
+  const Instruction *creationAnchor = nullptr;
+  if (childNode.forkSite && childNode.forkSite->getFunction() == instFn) {
+    creationAnchor = childNode.forkSite;
+  } else {
+    for (const CallBase *ctxCall : childNode.context) {
+      if (ctxCall && ctxCall->getFunction() == instFn) {
+        creationAnchor = ctxCall;
+        break;
+      }
+    }
+  }
+  if (!creationAnchor)
+    return false;
+
+  const DataLayout &DL = module_->getDataLayout();
+  auto sameExactSlot = [&](const Value *forkHandle, const Value *joinHandle) {
+    if (!forkHandle || !joinHandle)
+      return false;
+    forkHandle = forkHandle->stripPointerCasts();
+    joinHandle = joinHandle->stripPointerCasts();
+    if (forkHandle == joinHandle)
+      return true;
+    int64_t forkOff = 0;
+    int64_t joinOff = 0;
+    const Value *forkBase =
+        GetPointerBaseWithConstantOffset(forkHandle, forkOff, DL);
+    const Value *joinBase =
+        GetPointerBaseWithConstantOffset(joinHandle, joinOff, DL);
+    if (!forkBase || !joinBase)
+      return false;
+    forkBase = forkBase->stripPointerCasts();
+    joinBase = joinBase->stripPointerCasts();
+    if (forkBase == joinBase && forkOff == joinOff) {
+      return !isa<GetElementPtrInst>(forkBase) &&
+             !isa<GetElementPtrInst>(joinBase);
+    }
+    return false;
+  };
+
+  const Value *forkHandle = childNode.forkSite
+                                ? threadAPI_->getForkedThread(childNode.forkSite)
+                                : nullptr;
+
   for (const auto &[join, threads] : joinThreads_) {
-    if (!join || join->getFunction() != instruction->getFunction() ||
-        std::find(threads.begin(), threads.end(), child) == threads.end())
+    if (!join || join->getFunction() != instFn || threads.size() != 1 ||
+        threads.front() != child)
       continue;
+    if (!dominators.dominates(creationAnchor, join))
+      continue;
+    if (forkHandle &&
+        !sameExactSlot(forkHandle, threadAPI_->getJoinedThread(join))) {
+      // Allow cross-wrapper handle forwarding when canonical handles match and
+      // neither raw handle is a GEP with differing/non-constant offset.
+      const Value *joinHandle = threadAPI_->getJoinedThread(join);
+      const Value *rawFork = forkHandle ? forkHandle->stripPointerCasts() : nullptr;
+      const Value *rawJoin = joinHandle ? joinHandle->stripPointerCasts() : nullptr;
+      if (isa_and_nonnull<GEPOperator>(rawFork) ||
+          isa_and_nonnull<GEPOperator>(rawJoin)) {
+        continue;
+      }
+    }
     if (dominators.dominates(join, instruction))
       return true;
   }

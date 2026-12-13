@@ -42,7 +42,7 @@ public:
       return memo_it->second;
     }
 
-    if (func->getName() == "main") {
+    if (func->getName() == "main" && collectCallSites(func).empty()) {
       m_function_memo[func] = false;
       return false;
     }
@@ -85,10 +85,11 @@ private:
           continue;
         }
         if (m_thread_api && m_thread_api->isTDFork(cb)) {
-          if (const auto *forked_fn =
-                  llvm::dyn_cast_or_null<llvm::Function>(
-                      m_thread_api->getForkedFun(cb))) {
-            m_call_sites_by_target[forked_fn].insert(&inst);
+          if (const llvm::Value *forked_val = m_thread_api->getForkedFun(cb)) {
+            if (const auto *forked_fn = llvm::dyn_cast<llvm::Function>(
+                    forked_val->stripPointerCasts())) {
+              m_call_sites_by_target[forked_fn].insert(&inst);
+            }
           }
         }
         if (const llvm::Function *direct = cb->getCalledFunction()) {
@@ -146,6 +147,60 @@ private:
     }
 
     if (!visiting.insert(func).second) {
+      return true;
+    }
+
+    // If the function's address escapes to a non-direct-call / non-fork-target
+    // use (e.g., stored into a table or passed as a callback), it may be
+    // invoked multiple times indirectly.
+    auto hasUnmodeledAddressTakenUse = [&](const llvm::Function *target) {
+      if (!target->hasAddressTaken()) {
+        return false;
+      }
+      for (const llvm::Use &use : target->uses()) {
+        const llvm::User *user = use.getUser();
+        if (const auto *cb = llvm::dyn_cast<llvm::CallBase>(user)) {
+          if (cb->isCallee(&use)) {
+            continue;
+          }
+          if (m_thread_api && m_thread_api->isTDFork(cb)) {
+            const llvm::Value *forked = m_thread_api->getForkedFun(cb);
+            if (forked && forked->stripPointerCasts() == target) {
+              continue;
+            }
+          }
+          return true;
+        }
+        if (const auto *ce = llvm::dyn_cast<llvm::ConstantExpr>(user)) {
+          bool all_direct_or_fork = true;
+          for (const llvm::Use &ce_use : ce->uses()) {
+            const auto *cb = llvm::dyn_cast<llvm::CallBase>(ce_use.getUser());
+            if (!cb) {
+              all_direct_or_fork = false;
+              break;
+            }
+            const bool is_direct_callee = cb->isCallee(&ce_use);
+            const bool is_fork_target =
+                m_thread_api && m_thread_api->isTDFork(cb) &&
+                m_thread_api->getForkedFun(cb) &&
+                m_thread_api->getForkedFun(cb)->stripPointerCasts() == target;
+            if (!is_direct_callee && !is_fork_target) {
+              all_direct_or_fork = false;
+              break;
+            }
+          }
+          if (all_direct_or_fork) {
+            continue;
+          }
+          return true;
+        }
+        return true;
+      }
+      return false;
+    };
+    if (hasUnmodeledAddressTakenUse(func)) {
+      visiting.erase(func);
+      m_function_memo[func] = true;
       return true;
     }
 

@@ -22,6 +22,7 @@
 #include "Concurrency/LockSet/LockSetAnalysisSupport.h"
 
 #include <algorithm>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <set>
@@ -224,6 +225,7 @@ void LockSetAnalysis::analyze() {
   m_lock_try_acquires.clear();
   m_observed_lock_orders.clear();
   m_deadlock_wait_orders.clear();
+  m_deadlock_wait_edges.clear();
   m_reentrant_locks.clear();
   m_raii_locks.clear();
   m_function_summaries.clear();
@@ -297,6 +299,19 @@ void LockSetAnalysis::prescanLockOperations() {
           return true;
         }
       }
+      for (const Instruction &inst : bb) {
+        if (const auto *ci = dyn_cast<CallInst>(&inst)) {
+          if (ci->doesNotThrow()) {
+            continue;
+          }
+          if (const Function *callee = ci->getCalledFunction()) {
+            if (callee->isIntrinsic() || callee->doesNotThrow()) {
+              continue;
+            }
+          }
+          return true;
+        }
+      }
     }
     return false;
   };
@@ -338,6 +353,8 @@ void LockSetAnalysis::prescanLockOperations() {
                  RAIILock::RAIILockTracker::isRAIILockDestructor(call)) {
         has_lock_op = true;
         has_raii = true;
+      } else if (shouldInvalidateMustLockState(call)) {
+        has_lock_op = true;
       }
       const Function *callee = m_thread_api->getCallee(call);
       if (callee && callee->getName().contains("recursive_mutex") &&
@@ -778,6 +795,13 @@ bool LockSetAnalysis::mustMutuallyExclude(const Instruction *i1,
                                           MemoryAccessKind access1,
                                           const Instruction *i2,
                                           MemoryAccessKind access2) const {
+  return !getMutuallyExcludingLocks(i1, access1, i2, access2).empty();
+}
+
+LockSet LockSetAnalysis::getMutuallyExcludingLocks(
+    const Instruction *i1, MemoryAccessKind access1, const Instruction *i2,
+    MemoryAccessKind access2) const {
+  LockSet excluding;
   LockSet must_read_1 = getMustReadLockSetAt(i1);
   LockSet must_write_1 = getMustWriteLockSetAt(i1);
   LockSet must_read_2 = getMustReadLockSetAt(i2);
@@ -796,20 +820,55 @@ bool LockSetAnalysis::mustMutuallyExclude(const Instruction *i1,
   const LockSet eligible_1 = eligibleLocks(access1, must_read_1, must_write_1);
   const LockSet eligible_2 = eligibleLocks(access2, must_read_2, must_write_2);
 
+  // Only a cross-thread singleton lock identity (global variable or constant-
+  // offset projection into a global variable) can prove mutual exclusion
+  // across distinct thread executions.
+  const Module *module =
+      m_module ? m_module
+               : (m_single_function ? m_single_function->getParent() : nullptr);
+  auto isSingletonCrossThreadLock = [&](LockID lock) -> bool {
+    if (!lock) {
+      return false;
+    }
+    const LockID canonical = getCanonicalLock(lock);
+    if (!canonical) {
+      return false;
+    }
+    const Value *stripped = canonical->stripPointerCasts();
+    if (isa<GlobalVariable>(stripped)) {
+      return true;
+    }
+    if (module) {
+      const Value *base = nullptr;
+      int64_t offset = 0;
+      uint64_t size = 0;
+      if (detail::getConstantOffsetPointerInfo(stripped, module, base, offset,
+                                               size) &&
+          base && isa<GlobalVariable>(base->stripPointerCasts())) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   for (LockID lock1 : eligible_1) {
+    if (!isSingletonCrossThreadLock(lock1)) {
+      continue;
+    }
     const bool first_is_exclusive = must_write_1.count(lock1) != 0;
     for (LockID lock2 : eligible_2) {
-      if (!locksMustMatch(lock1, lock2)) {
+      if (!isSingletonCrossThreadLock(lock2) || !locksMustMatch(lock1, lock2)) {
         continue;
       }
       const bool second_is_exclusive = must_write_2.count(lock2) != 0;
       if (first_is_exclusive || second_is_exclusive) {
-        return true;
+        excluding.insert(lock1);
+        excluding.insert(lock2);
       }
     }
   }
 
-  return false;
+  return excluding;
 }
 
 LockSet LockSetAnalysis::getAllLocksInFunction(const Function *func) const {
@@ -872,13 +931,25 @@ size_t LockSetAnalysis::getLockNestingDepth(const Instruction *inst) const {
 
 bool LockSetAnalysis::areLocksOrderedConsistently(LockID lock1,
                                                   LockID lock2) const {
-  bool found_12 = m_deadlock_wait_orders.find({lock1, lock2}) !=
-                  m_deadlock_wait_orders.end();
-  bool found_21 = m_deadlock_wait_orders.find({lock2, lock1}) !=
-                  m_deadlock_wait_orders.end();
-
-  // Consistent if only one order is observed
-  return !(found_12 && found_21);
+  auto edgesCanBlock = [](const DeadlockWaitEdge &e1,
+                          const DeadlockWaitEdge &e2) {
+    // e1: holds A (h1), requests B (r1); e2: holds B (h2), requests A (r2).
+    // Deadlock requires blocking at BOTH B (r1 || h2) and A (r2 || h1).
+    return (e1.req_exclusive || e2.held_exclusive) &&
+           (e2.req_exclusive || e1.held_exclusive);
+  };
+  for (const DeadlockWaitEdge &e1 : m_deadlock_wait_edges) {
+    if (e1.held_lock != lock1 || e1.req_lock != lock2) {
+      continue;
+    }
+    for (const DeadlockWaitEdge &e2 : m_deadlock_wait_edges) {
+      if (e2.held_lock == lock2 && e2.req_lock == lock1 &&
+          edgesCanBlock(e1, e2)) {
+        return false;
+      }
+    }
+  }
+  return true;
 }
 
 std::vector<std::pair<LockID, LockID>>
@@ -886,16 +957,26 @@ LockSetAnalysis::detectLockOrderInversions() const {
   std::vector<std::pair<LockID, LockID>> inversions;
   std::unordered_set<LockPair, LockPair::Hash> emitted;
 
-  // Check all pairs of locks for order inversions
-  for (const auto &pair1 : m_deadlock_wait_orders) {
-    LockPair reverse{pair1.second, pair1.first};
-    LockPair canonical = std::less<LockID>{}(pair1.first, pair1.second)
-                             ? pair1
-                             : LockPair{pair1.second, pair1.first};
-    if (m_deadlock_wait_orders.find(reverse) != m_deadlock_wait_orders.end() &&
-        emitted.insert(canonical).second) {
-      // Found an inversion - both lock1->lock2 and lock2->lock1 exist
-      inversions.push_back({canonical.first, canonical.second});
+  auto edgesCanBlock = [](const DeadlockWaitEdge &e1,
+                          const DeadlockWaitEdge &e2) {
+    return (e1.req_exclusive || e2.held_exclusive) &&
+           (e2.req_exclusive || e1.held_exclusive);
+  };
+
+  for (const DeadlockWaitEdge &e1 : m_deadlock_wait_edges) {
+    for (const DeadlockWaitEdge &e2 : m_deadlock_wait_edges) {
+      if (e2.held_lock != e1.req_lock || e2.req_lock != e1.held_lock) {
+        continue;
+      }
+      if (!edgesCanBlock(e1, e2)) {
+        continue;
+      }
+      LockPair canonical = std::less<LockID>{}(e1.held_lock, e1.req_lock)
+                               ? LockPair{e1.held_lock, e1.req_lock}
+                               : LockPair{e1.req_lock, e1.held_lock};
+      if (emitted.insert(canonical).second) {
+        inversions.push_back({canonical.first, canonical.second});
+      }
     }
   }
 
@@ -928,56 +1009,68 @@ LockSetAnalysis::getLockOrderPredecessors(LockID lock) const {
 }
 
 std::vector<std::vector<LockID>> LockSetAnalysis::detectDeadlockCycles() const {
-  // Build adjacency list from observed lock orders
-  std::unordered_map<LockID, std::vector<LockID>> adj;
-  std::unordered_set<LockID> all_nodes;
-  for (const auto &pair : m_deadlock_wait_orders) {
-    adj[pair.first].push_back(pair.second);
-    all_nodes.insert(pair.first);
-    all_nodes.insert(pair.second);
+  // Build adjacency list from mode-annotated wait edges. Two consecutive edges
+  // e1=(L1,h1 -> L2,r1) and e2=(L2,h2 -> L3,r2) can block at L2 iff r1 || h2.
+  std::unordered_map<LockID, std::vector<DeadlockWaitEdge>> adj;
+  std::vector<LockID> all_nodes;
+  std::unordered_set<LockID> node_set;
+  for (const DeadlockWaitEdge &edge : m_deadlock_wait_edges) {
+    adj[edge.held_lock].push_back(edge);
+    if (node_set.insert(edge.held_lock).second) {
+      all_nodes.push_back(edge.held_lock);
+    }
+    if (node_set.insert(edge.req_lock).second) {
+      all_nodes.push_back(edge.req_lock);
+    }
   }
+  std::sort(all_nodes.begin(), all_nodes.end());
 
   std::vector<std::vector<LockID>> cycles;
-  // DFS-based cycle detection
-  enum Color { WHITE, GRAY, BLACK };
-  std::unordered_map<LockID, Color> color;
-  std::unordered_map<LockID, LockID> parent;
-  for (LockID node : all_nodes) {
-    color[node] = WHITE;
-  }
+  std::set<std::vector<LockID>> seen_cycles;
 
-  std::function<void(LockID, std::vector<LockID> &)> dfs =
-      [&](LockID u, std::vector<LockID> &path) {
-        color[u] = GRAY;
-        path.push_back(u);
+  for (LockID start : all_nodes) {
+    std::vector<LockID> node_path{start};
+    std::vector<DeadlockWaitEdge> edge_path;
+    std::unordered_set<LockID> in_path{start};
 
-        auto it = adj.find(u);
-        if (it != adj.end()) {
-          for (LockID v : it->second) {
-            if (color[v] == GRAY) {
-              // Found a cycle - extract it from path
-              std::vector<LockID> cycle;
-              auto cycle_start = std::find(path.begin(), path.end(), v);
-              if (cycle_start != path.end()) {
-                cycle.assign(cycle_start, path.end());
-                cycle.push_back(v); // close the cycle
-                cycles.push_back(std::move(cycle));
-              }
-            } else if (color[v] == WHITE) {
-              dfs(v, path);
-            }
-          }
+    std::function<void(LockID)> dfs = [&](LockID curr) {
+      auto it = adj.find(curr);
+      if (it == adj.end()) {
+        return;
+      }
+      for (const DeadlockWaitEdge &edge : it->second) {
+        if (!edge_path.empty() &&
+            !(edge_path.back().req_exclusive || edge.held_exclusive)) {
+          continue;
         }
-
-        path.pop_back();
-        color[u] = BLACK;
-      };
-
-  for (LockID node : all_nodes) {
-    if (color[node] == WHITE) {
-      std::vector<LockID> path;
-      dfs(node, path);
-    }
+        if (edge.req_lock == start) {
+          if (edge_path.empty()) {
+            continue;
+          }
+          if (!(edge.req_exclusive || edge_path.front().held_exclusive)) {
+            continue;
+          }
+          std::vector<LockID> cycle = node_path;
+          cycle.push_back(start);
+          if (seen_cycles.insert(cycle).second) {
+            cycles.push_back(std::move(cycle));
+          }
+          continue;
+        }
+        if (std::less<LockID>{}(edge.req_lock, start) ||
+            in_path.count(edge.req_lock) != 0 || node_path.size() >= 16) {
+          continue;
+        }
+        in_path.insert(edge.req_lock);
+        node_path.push_back(edge.req_lock);
+        edge_path.push_back(edge);
+        dfs(edge.req_lock);
+        edge_path.pop_back();
+        node_path.pop_back();
+        in_path.erase(edge.req_lock);
+      }
+    };
+    dfs(start);
   }
 
   return cycles;

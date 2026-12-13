@@ -300,30 +300,20 @@ void LinuxKernelMemoryModel::analyze() {
 }
 
 void LinuxKernelMemoryModel::computeProtectingLocks() {
-  std::map<const Function *, std::unique_ptr<DominatorTree>> dominators;
-  std::map<const Function *, std::unique_ptr<PostDominatorTree>>
-      post_dominators;
+  protecting_locks_.clear();
+  protecting_exclusive_locks_.clear();
   for (const auto &entry : events_by_inst_) {
     const Instruction *instruction = entry.first;
-    const Function *function = instruction->getFunction();
-    auto &dt = dominators[function];
-    auto &pdt = post_dominators[function];
-    if (!dt) {
-      dt = std::make_unique<DominatorTree>(*const_cast<Function *>(function));
-      pdt = std::make_unique<PostDominatorTree>();
-      pdt->recalculate(*const_cast<Function *>(function));
+    const std::set<LockID> &must_held =
+        lock_analysis_.getMustHeldLocks(instruction);
+    if (!must_held.empty()) {
+      protecting_locks_[instruction].assign(must_held.begin(), must_held.end());
     }
-    auto &locks = protecting_locks_[instruction];
-    for (const LinuxKernelLockAnalysis::LockRegion &region :
-         lock_analysis_.getLockRegions()) {
-      if (region.acquire_inst->getFunction() == function &&
-          dt->dominates(region.acquire_inst, instruction) &&
-          pdt->dominates(region.release_inst, instruction)) {
-        locks.push_back(region.lock);
-      }
+    const std::set<LockID> &must_exclusive =
+        lock_analysis_.getMustExclusiveLocks(instruction);
+    if (!must_exclusive.empty()) {
+      protecting_exclusive_locks_[instruction] = must_exclusive;
     }
-    llvm::sort(locks);
-    locks.erase(std::unique(locks.begin(), locks.end()), locks.end());
   }
 }
 
@@ -335,11 +325,22 @@ bool LinuxKernelMemoryModel::shareProtectingLock(const Instruction *lhs,
       rhs_found == protecting_locks_.end()) {
     return false;
   }
+  const auto lhs_excl_it = protecting_exclusive_locks_.find(lhs);
+  const auto rhs_excl_it = protecting_exclusive_locks_.find(rhs);
   const std::vector<LockID> &lhs_locks = lhs_found->second;
   const std::vector<LockID> &rhs_locks = rhs_found->second;
   for (LockID lhs_lock : lhs_locks) {
+    const bool lhs_exclusive =
+        lhs_excl_it != protecting_exclusive_locks_.end() &&
+        lhs_excl_it->second.count(lhs_lock) > 0;
     for (LockID rhs_lock : rhs_locks) {
-      if (process_model_.mayAlias(lhs_lock, rhs_lock)) {
+      if (!process_model_.mustAlias(lhs_lock, rhs_lock)) {
+        continue;
+      }
+      const bool rhs_exclusive =
+          rhs_excl_it != protecting_exclusive_locks_.end() &&
+          rhs_excl_it->second.count(rhs_lock) > 0;
+      if (lhs_exclusive || rhs_exclusive) {
         return true;
       }
     }

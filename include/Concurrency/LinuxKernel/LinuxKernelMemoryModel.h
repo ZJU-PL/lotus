@@ -98,6 +98,8 @@ private:
   std::vector<Relation> relations_;
   std::map<const llvm::Instruction *, std::vector<EventID>> events_by_inst_;
   std::map<const llvm::Instruction *, std::vector<LockID>> protecting_locks_;
+  std::map<const llvm::Instruction *, std::set<LockID>>
+      protecting_exclusive_locks_;
 
   void addEvent(const Event &event);
   void computeProtectingLocks();

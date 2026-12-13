@@ -582,6 +582,9 @@ void MPIRankAnalysis::analyzeRankBranches() {
           continue;
         }
         BasicBlock *succ = br->getSuccessor(succ_idx);
+        if (!succ || succ->getSinglePredecessor() != &bb) {
+          continue;
+        }
         for (Instruction &inst : *succ) {
           MPIRankPredicate existing = getRankPredicateAtInstruction(&inst);
           MPIRankPredicate tightened = intersectPredicate(existing, refined);
@@ -896,18 +899,35 @@ bool MPIRankAnalysis::refinePredicateFromBranch(
     return false;
   }
 
+  auto isDirectRankValue = [&](const Value *val) {
+    const Value *cur = val;
+    while (const auto *cast_inst = dyn_cast_or_null<CastInst>(cur)) {
+      cur = cast_inst->getOperand(0);
+    }
+    if (!cur || isa<BinaryOperator>(cur)) {
+      return false;
+    }
+    auto rank_it = m_value_to_rank.find(cur);
+    if (rank_it != m_value_to_rank.end() &&
+        rank_it->second.kind != RankExpr::Unknown) {
+      return true;
+    }
+    auto pred_it = m_value_to_predicate.find(cur);
+    return pred_it != m_value_to_predicate.end() && !pred_it->second.unknown;
+  };
+
   const Value *lhs = cmp->getOperand(0);
   const Value *rhs = cmp->getOperand(1);
   const Value *rank_val = lhs;
   const Value *bound_val = rhs;
   ICmpInst::Predicate pred = cmp->getPredicate();
-  if (!dependsOnRank(rank_val)) {
+  if (!isDirectRankValue(rank_val)) {
     rank_val = rhs;
     bound_val = lhs;
     pred = cmp->getSwappedPredicate();
   }
 
-  if (!dependsOnRank(rank_val)) {
+  if (!isDirectRankValue(rank_val)) {
     return false;
   }
 

@@ -71,6 +71,7 @@ struct Task {
   bool has_dependency_submission = false;
   bool is_taskloop = false;
   bool is_recurrent = false;
+  bool spawned_in_multi_thread_team = false;
   bool recurrent_instances_serialized = false;
   bool recurrent_instances_excluded = false;
   const llvm::Function *parent_context = nullptr;
@@ -359,6 +360,7 @@ private:
     const llvm::Instruction *anchor_inst = nullptr;
     bool executing_final_task = false;
     bool executing_recurrent_task = false;
+    bool in_parallel_team = false;
     std::vector<size_t> taskgroup_stack;
     std::vector<size_t> phase_stack;
     std::vector<RegionFrame> region_stack;

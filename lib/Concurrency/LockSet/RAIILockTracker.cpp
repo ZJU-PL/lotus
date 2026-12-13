@@ -21,6 +21,8 @@
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/IntrinsicInst.h>
+#include <llvm/IR/Module.h>
+#include <llvm/IR/Operator.h>
 
 namespace RAIILock {
 
@@ -162,12 +164,17 @@ RAIILockTracker::findLockObjectForConstructor(const llvm::CallBase *ctor) {
   if (!ctor || ctor->getNumOperands() == 0)
     return nullptr;
 
-  // The 'this' pointer is typically the first argument
+  // The 'this' pointer is typically the first argument. Preserve constant-
+  // offset GEP identity so distinct struct fields (e.g. s.g1 vs s.g2) do not
+  // collapse onto the enclosing struct base.
   llvm::Value *thisPtr = ctor->getArgOperand(0);
   if (!thisPtr)
     return nullptr;
 
   thisPtr = thisPtr->stripPointerCasts();
+  if (llvm::isa<llvm::GEPOperator>(thisPtr)) {
+    return thisPtr;
+  }
   if (const llvm::Value *base = llvm::getUnderlyingObject(thisPtr, 32)) {
     return base->stripPointerCasts();
   }
@@ -278,6 +285,44 @@ RAIILockTracker::findDestructorsForLockObject(const llvm::Value *lockObject,
     }
   };
 
+  auto sameLockSlot = [](const llvm::Value *lhs, const llvm::Value *rhs) {
+    if (!lhs || !rhs)
+      return false;
+    lhs = lhs->stripPointerCasts();
+    rhs = rhs->stripPointerCasts();
+    if (lhs == rhs)
+      return true;
+    const llvm::Value *lhsBase = llvm::isa<llvm::GEPOperator>(lhs)
+                                     ? lhs
+                                     : llvm::getUnderlyingObject(lhs, 32);
+    const llvm::Value *rhsBase = llvm::isa<llvm::GEPOperator>(rhs)
+                                     ? rhs
+                                     : llvm::getUnderlyingObject(rhs, 32);
+    if (lhsBase && rhsBase &&
+        lhsBase->stripPointerCasts() == rhsBase->stripPointerCasts()) {
+      return true;
+    }
+    const auto *lhsInst = llvm::dyn_cast<llvm::Instruction>(lhs);
+    const auto *rhsInst = llvm::dyn_cast<llvm::Instruction>(rhs);
+    const llvm::Module *M =
+        lhsInst && lhsInst->getModule()
+            ? lhsInst->getModule()
+            : (rhsInst ? rhsInst->getModule() : nullptr);
+    if (M && lhs->getType()->isPointerTy() && rhs->getType()->isPointerTy()) {
+      int64_t lhsOff = 0;
+      int64_t rhsOff = 0;
+      const llvm::Value *lb =
+          llvm::GetPointerBaseWithConstantOffset(lhs, lhsOff, M->getDataLayout());
+      const llvm::Value *rb =
+          llvm::GetPointerBaseWithConstantOffset(rhs, rhsOff, M->getDataLayout());
+      if (lb && rb && lb->stripPointerCasts() == rb->stripPointerCasts() &&
+          lhsOff == rhsOff) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   // Look for destructor calls that operate on this lock object
   for (llvm::const_inst_iterator I = inst_begin(F), E = inst_end(F); I != E;
        ++I) {
@@ -292,13 +337,8 @@ RAIILockTracker::findDestructorsForLockObject(const llvm::Value *lockObject,
 
     // Check if this destructor operates on our lock object
     if (call->arg_size() > 0) {
-      llvm::Value *thisPtr = call->getArgOperand(0);
-      thisPtr = thisPtr->stripPointerCasts();
-
-      if (const llvm::Value *base = llvm::getUnderlyingObject(thisPtr, 32)) {
-        thisPtr = const_cast<llvm::Value *>(base->stripPointerCasts());
-      }
-      if (thisPtr == lockObject) {
+      llvm::Value *thisPtr = call->getArgOperand(0)->stripPointerCasts();
+      if (sameLockSlot(thisPtr, lockObject)) {
         hasExplicitDestructor = true;
         addIfMissing(inst);
       }
@@ -317,11 +357,7 @@ RAIILockTracker::findDestructorsForLockObject(const llvm::Value *lockObject,
         if (intrinsic->getIntrinsicID() == llvm::Intrinsic::lifetime_end) {
           llvm::Value *tracked =
               intrinsic->getArgOperand(1)->stripPointerCasts();
-          if (const llvm::Value *base =
-                  llvm::getUnderlyingObject(tracked, 32)) {
-            tracked = const_cast<llvm::Value *>(base->stripPointerCasts());
-          }
-          if (tracked == lockObject) {
+          if (sameLockSlot(tracked, lockObject)) {
             addIfMissing(inst);
           }
         }

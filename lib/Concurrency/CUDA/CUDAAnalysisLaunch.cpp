@@ -8,6 +8,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <optional>
 
 #include <llvm/Analysis/CFG.h>
 #include <llvm/IR/Dominators.h>
@@ -580,7 +581,7 @@ HostStreamKind classifyHostStream(const CallBase *call, const Value *stream) {
         }
       }
     }
-    return HostStreamKind::BlockingExplicit;
+    return HostStreamKind::Unknown;
   }
   const Value *base = stream->stripPointerCasts();
   if (const auto *int_to_ptr = dyn_cast<IntToPtrInst>(base)) {
@@ -750,7 +751,30 @@ static const Value *canonicalizeHandle(const Value *handle,
       best = create;
     }
   }
-  return best ? static_cast<const Value *>(best) : slot;
+  if (!best) {
+    return handle;
+  }
+  // Ensure no intervening store or other mutating call on the handle slot can
+  // overwrite the handle between `best` and `load`.
+  for (const User *user : slot->users()) {
+    const auto *inst = dyn_cast<Instruction>(user);
+    if (!inst || inst == best || inst == load || isa<LoadInst>(inst)) {
+      continue;
+    }
+    const bool may_write_slot =
+        (isa<StoreInst>(inst) &&
+         cast<StoreInst>(inst)->getPointerOperand()->stripPointerCasts() ==
+             slot) ||
+        isa<CallBase>(inst);
+    if (!may_write_slot) {
+      continue;
+    }
+    if (!mustExecuteBefore(inst, best, dom_tree) &&
+        !mustExecuteBefore(load, inst, dom_tree)) {
+      return handle;
+    }
+  }
+  return best;
 }
 
 static const Value *canonicalizeStreamHandle(const Value *stream,
@@ -1503,13 +1527,17 @@ void CUDAAnalysis::analyzeInterKernelRaces() {
     region.access.base = base_info.primary();
     region.access.base_objects = base_info.objects;
     region.access.has_ambiguous_base = base_info.ambiguous;
+    region.access.has_unresolved_base = base_info.unresolved;
     region.access.space = space;
     region.access.is_write = is_write;
     region.access.access_size = static_cast<uint32_t>(std::min<uint64_t>(
         transfer.size, std::numeric_limits<uint32_t>::max()));
     region.access.alias_precision =
-        base_info.ambiguous ? AliasPrecision::Ambiguous : AliasPrecision::Exact;
-    if (region.access.base) {
+        (base_info.ambiguous || base_info.unresolved)
+            ? AliasPrecision::Ambiguous
+            : AliasPrecision::Exact;
+    if (region.access.base || region.access.has_unresolved_base ||
+        region.access.has_ambiguous_base) {
       transfer_regions.push_back(std::move(region));
     }
   };
@@ -1554,7 +1582,8 @@ void CUDAAnalysis::analyzeInterKernelRaces() {
       return true;
     }
 
-    DenseMap<const Value *, const CallBase *> records;
+    SmallVector<std::pair<const Value *, const CallBase *>, 4> records;
+    SmallVector<const CallBase *, 8> between_calls;
     for (const Instruction &candidate : instructions(*first->getFunction())) {
       const auto *call = dyn_cast<CallBase>(&candidate);
       if (!call || !detail::mustExecuteBefore(first, call, dom_tree) ||
@@ -1585,23 +1614,38 @@ void CUDAAnalysis::analyzeInterKernelRaces() {
                 first_kind, first_stream,
                 detail::classifyHostStream(call, record_stream),
                 record_stream)) {
-          records[event] = call;
+          records.push_back({event, call});
         }
-      } else if (name.contains("StreamWaitEvent")) {
-        const Value *event = detail::canonicalizeEventHandle(
-            detail::getEventOperand(call), call);
+      } else if (name.contains("StreamWaitEvent") ||
+                 name.contains("EventSynchronize")) {
+        between_calls.push_back(call);
+      }
+    }
+    for (const CallBase *call : between_calls) {
+      const Function *callee = call->getCalledFunction();
+      const StringRef name = callee ? callee->getName() : StringRef{};
+      const Value *event = detail::canonicalizeEventHandle(
+          detail::getEventOperand(call), call);
+      auto has_preceding_record = [&]() {
+        for (const auto &entry : records) {
+          if (entry.first == event &&
+              detail::mustExecuteBefore(entry.second, call, dom_tree)) {
+            return true;
+          }
+        }
+        return false;
+      };
+      if (name.contains("StreamWaitEvent")) {
         const Value *wait_stream = detail::canonicalizeStreamHandle(
             detail::getStreamOperand(call), call);
-        if (records.count(event) &&
+        if (has_preceding_record() &&
             detail::sameStreamQueue(
                 second_kind, second_stream,
                 detail::classifyHostStream(call, wait_stream), wait_stream)) {
           return true;
         }
       } else if (name.contains("EventSynchronize")) {
-        const Value *event = detail::canonicalizeEventHandle(
-            detail::getEventOperand(call), call);
-        if (records.count(event)) {
+        if (has_preceding_record()) {
           return true;
         }
       }
@@ -1637,12 +1681,15 @@ void CUDAAnalysis::analyzeInterKernelRaces() {
     instantiated.base = base_info.primary();
     instantiated.base_objects = base_info.objects;
     instantiated.has_ambiguous_base = base_info.ambiguous;
+    instantiated.has_unresolved_base = base_info.unresolved;
     const MemorySpaceInfo space_info = CUDAMemoryModel::classify(actual);
     if (space_info.space != MemorySpace::Unknown) {
       instantiated.space = space_info.space;
     }
     instantiated.alias_precision =
-        base_info.ambiguous ? AliasPrecision::Ambiguous : AliasPrecision::Exact;
+        (base_info.ambiguous || base_info.unresolved)
+            ? AliasPrecision::Ambiguous
+            : AliasPrecision::Exact;
     return instantiated;
   };
 
@@ -1650,7 +1697,9 @@ void CUDAAnalysis::analyzeInterKernelRaces() {
     detail::AliasQueryResult alias =
         detail::queryAlias(lhs, rhs, m_alias_analysis);
     if (alias.relation == AliasResult::NoAlias &&
-        (isa<Argument>(lhs.base) || isa<Argument>(rhs.base))) {
+        (isa_and_nonnull<Argument>(lhs.base) ||
+         isa_and_nonnull<Argument>(rhs.base) || lhs.has_unresolved_base ||
+         rhs.has_unresolved_base)) {
       alias.relation = AliasResult::MayAlias;
       alias.precision = AliasPrecision::Ambiguous;
       alias.source = AliasSource::Local;
@@ -1721,28 +1770,32 @@ void CUDAAnalysis::analyzeInterKernelRaces() {
       for (const AccessInfo &access_a : summary_a.accesses) {
         const AccessInfo instantiated_a =
             instantiate_access(access_a, launch_a);
-        if (!instantiated_a.base) {
-          continue;
-        }
+        const bool a_unresolved =
+            instantiated_a.has_unresolved_base || !instantiated_a.base;
         if (instantiated_a.space != MemorySpace::Global &&
-            instantiated_a.space != MemorySpace::Device) {
+            instantiated_a.space != MemorySpace::Device &&
+            !(a_unresolved && instantiated_a.space == MemorySpace::Unknown)) {
           continue;
         }
 
         for (const AccessInfo &access_b : summary_b.accesses) {
           const AccessInfo instantiated_b =
               instantiate_access(access_b, launch_b);
-          if (!instantiated_b.base) {
-            continue;
-          }
+          const bool b_unresolved =
+              instantiated_b.has_unresolved_base || !instantiated_b.base;
           if (!instantiated_a.is_write && !instantiated_b.is_write) {
             continue;
           }
+          const bool a_device_or_unknown =
+              instantiated_a.space == MemorySpace::Global ||
+              instantiated_a.space == MemorySpace::Device ||
+              (a_unresolved && instantiated_a.space == MemorySpace::Unknown);
+          const bool b_device_or_unknown =
+              instantiated_b.space == MemorySpace::Global ||
+              instantiated_b.space == MemorySpace::Device ||
+              (b_unresolved && instantiated_b.space == MemorySpace::Unknown);
           if (instantiated_b.space != instantiated_a.space &&
-              !((instantiated_a.space == MemorySpace::Global ||
-                 instantiated_a.space == MemorySpace::Device) &&
-                (instantiated_b.space == MemorySpace::Global ||
-                 instantiated_b.space == MemorySpace::Device))) {
+              !(a_device_or_unknown && b_device_or_unknown)) {
             continue;
           }
           const detail::AliasQueryResult alias =
@@ -1832,9 +1885,12 @@ void CUDAAnalysis::analyzeInterKernelRaces() {
     for (const AccessInfo &kernel_access : summary.accesses) {
       const AccessInfo instantiated_access =
           instantiate_access(kernel_access, launch);
-      if (!instantiated_access.base ||
-          (instantiated_access.space != MemorySpace::Global &&
-           instantiated_access.space != MemorySpace::Device)) {
+      const bool access_unresolved =
+          instantiated_access.has_unresolved_base || !instantiated_access.base;
+      if (instantiated_access.space != MemorySpace::Global &&
+          instantiated_access.space != MemorySpace::Device &&
+          !(access_unresolved &&
+            instantiated_access.space == MemorySpace::Unknown)) {
         continue;
       }
       for (const TransferRegion &region : transfer_regions) {

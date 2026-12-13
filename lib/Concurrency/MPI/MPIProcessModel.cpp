@@ -1321,24 +1321,18 @@ void MPIProcessModel::annotateRankConstraints(MPIOperation &op) const {
     op.protocol_reachability = ProtocolReachability::SomeRanks;
   }
   op.rank_path_summary = op.participant_set.toKey();
-  auto assignRange = [](const MPI::RankExpr &expr, int concrete_value,
-                        int &min_out, int &max_out) {
+  auto assignRange = [](int concrete_value, int &min_out, int &max_out) {
     if (concrete_value >= 0) {
       min_out = concrete_value;
       max_out = concrete_value;
-      return;
-    }
-    if (expr.kind == MPI::RankExpr::Concrete) {
-      min_out = expr.concrete_value;
-      max_out = expr.concrete_value;
-    } else if (expr.kind == MPI::RankExpr::Range) {
-      min_out = expr.range_min;
-      max_out = expr.range_max;
+    } else {
+      min_out = -1;
+      max_out = -1;
     }
   };
-  assignRange(rank, op.source_rank, op.source_rank_min, op.source_rank_max);
-  assignRange(rank, op.dest_rank, op.dest_rank_min, op.dest_rank_max);
-  assignRange(rank, op.target_rank, op.target_rank_min, op.target_rank_max);
+  assignRange(op.source_rank, op.source_rank_min, op.source_rank_max);
+  assignRange(op.dest_rank, op.dest_rank_min, op.dest_rank_max);
+  assignRange(op.target_rank, op.target_rank_min, op.target_rank_max);
 }
 
 int64_t MPIProcessModel::getDatatypeExtent(const Value *datatype_arg,
@@ -4058,6 +4052,42 @@ MPIProcessModel::findPotentialDeadlocks() const {
     }
   }
 
+  auto getRoleKey = [](const DeadlockNode &node)
+      -> std::pair<const Function *, size_t> {
+    size_t participant_class = 0;
+    if (!node.origin_ops.empty() && node.origin_ops.front()) {
+      participant_class = node.origin_ops.front()->participant_class_id;
+    }
+    return {node.function, participant_class};
+  };
+
+  auto hasDisjointParticipants = [](const MPIOperation *lhs,
+                                    const MPIOperation *rhs) {
+    if (!lhs || !rhs) {
+      return false;
+    }
+    if (lhs->participant_set.unknown || rhs->participant_set.unknown ||
+        !lhs->participant_set.constrainsParticipants() ||
+        !rhs->participant_set.constrainsParticipants()) {
+      return false;
+    }
+    return !lhs->participant_set.mayOverlap(rhs->participant_set);
+  };
+
+  std::map<std::pair<const Function *, size_t>, const Instruction *>
+      first_blocking_inst_by_role;
+  for (const DeadlockNode &node : nodes) {
+    if (!node.function || !node.inst) {
+      continue;
+    }
+    auto role = getRoleKey(node);
+    auto it = first_blocking_inst_by_role.find(role);
+    if (it == first_blocking_inst_by_role.end() ||
+        instructionOrder(node.inst) < instructionOrder(it->second)) {
+      first_blocking_inst_by_role[role] = node.inst;
+    }
+  }
+
   struct DeadlockEdge {
     size_t target = 0;
     MPICommunicationMatch proof = MPICommunicationMatch::Unknown;
@@ -4065,9 +4095,28 @@ MPIProcessModel::findPotentialDeadlocks() const {
   std::vector<std::vector<DeadlockEdge>> graph(nodes.size());
   auto addEdge = [&](size_t source, size_t target,
                      MPICommunicationMatch proof) {
-    if (source >= graph.size() || target >= graph.size() || source == target ||
-        nodes[source].function == nodes[target].function) {
+    if (source >= graph.size() || target >= graph.size() || source == target) {
       return;
+    }
+    if (nodes[source].function == nodes[target].function) {
+      const MPIOperation *src_op = nodes[source].origin_ops.empty()
+                                       ? nullptr
+                                       : nodes[source].origin_ops.front();
+      const MPIOperation *dst_op = nodes[target].origin_ops.empty()
+                                       ? nullptr
+                                       : nodes[target].origin_ops.front();
+      if (!hasDisjointParticipants(src_op, dst_op)) {
+        return;
+      }
+      // In single-function SPMD code, only treat a counterpart as part of a
+      // deadlock wait chain when another blocking op precedes it in its role
+      // (otherwise a lone rank0 Send + rank1 Recv is a matched communication).
+      auto target_role = getRoleKey(nodes[target]);
+      auto first_it = first_blocking_inst_by_role.find(target_role);
+      if (first_it != first_blocking_inst_by_role.end() &&
+          first_it->second == nodes[target].inst) {
+        return;
+      }
     }
     for (const DeadlockEdge &edge : graph[source]) {
       if (edge.target == target && edge.proof == proof) {
@@ -4141,7 +4190,9 @@ MPIProcessModel::findPotentialDeadlocks() const {
         continue;
       }
       for (const MPIOperation &counterpart : all_operations_) {
-        if (!counterpart.function || counterpart.function == op->function) {
+        if (!counterpart.function ||
+            (counterpart.function == op->function &&
+             !hasDisjointParticipants(op, &counterpart))) {
           continue;
         }
         if (op->kind == MPIOpKind::SEND_BLOCKING &&
@@ -4169,7 +4220,8 @@ MPIProcessModel::findPotentialDeadlocks() const {
       }
       for (const MPIOperation &counterpart : all_operations_) {
         if (!counterpart.function ||
-            counterpart.function == origin_op->function) {
+            (counterpart.function == origin_op->function &&
+             !hasDisjointParticipants(origin_op, &counterpart))) {
           continue;
         }
         if (isSendOperationKind(origin_op->kind) &&

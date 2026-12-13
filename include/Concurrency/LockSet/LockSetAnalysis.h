@@ -227,6 +227,19 @@ public:
                            const llvm::Instruction *i2,
                            MemoryAccessKind access2) const;
 
+  LockSet getMutuallyExcludingLocks(const llvm::Instruction *i1,
+                                    MemoryAccessKind access1,
+                                    const llvm::Instruction *i2,
+                                    MemoryAccessKind access2) const;
+
+  bool locksMayAlias(LockID lock1, LockID lock2) const {
+    return mayAlias(lock1, lock2);
+  }
+
+  bool locksMustAlias(LockID lock1, LockID lock2) const {
+    return locksMustMatch(lock1, lock2);
+  }
+
   /**
    * @brief Get all locks that may be held in a function
    * @param func Target function
@@ -457,9 +470,35 @@ private:
     };
   };
 
+  struct DeadlockWaitEdge {
+    LockID held_lock = nullptr;
+    bool held_exclusive = true;
+    LockID req_lock = nullptr;
+    bool req_exclusive = true;
+
+    bool operator==(const DeadlockWaitEdge &other) const {
+      return held_lock == other.held_lock &&
+             held_exclusive == other.held_exclusive &&
+             req_lock == other.req_lock &&
+             req_exclusive == other.req_exclusive;
+    }
+
+    struct Hash {
+      size_t operator()(const DeadlockWaitEdge &e) const {
+        size_t h = std::hash<LockID>()(e.held_lock);
+        h ^= std::hash<LockID>()(e.req_lock) + 0x9e3779b9 + (h << 6) + (h >> 2);
+        h ^= (static_cast<size_t>(e.held_exclusive) << 1) |
+             static_cast<size_t>(e.req_exclusive);
+        return h;
+      }
+    };
+  };
+
   std::unordered_set<LockPair, LockPair::Hash> m_observed_lock_orders;
-  // Blocking, mode-incompatible order edges used for deadlock reporting.
+  // Blocking, mode-annotated order edges used for deadlock reporting.
   std::unordered_set<LockPair, LockPair::Hash> m_deadlock_wait_orders;
+  std::unordered_set<DeadlockWaitEdge, DeadlockWaitEdge::Hash>
+      m_deadlock_wait_edges;
   std::unordered_set<LockID> m_reentrant_locks;
 
   // RAII lock tracking per function (type alias avoids C++11 >> parse issue)
@@ -496,6 +535,8 @@ private:
     RecursiveDepthMap exceptional_may_recursive_release_delta;
     RecursiveDepthMap exceptional_must_recursive_release_delta;
     bool has_exceptional_exit = false;
+    bool may_invalidate_must_locks = false;
+    bool exceptional_may_invalidate_must_locks = false;
     bool is_analyzed; ///< Whether function has been analyzed
 
     FunctionSummary() : is_analyzed(false) {}

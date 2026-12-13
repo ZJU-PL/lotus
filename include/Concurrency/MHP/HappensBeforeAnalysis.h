@@ -162,6 +162,8 @@ private:
   std::vector<const llvm::Instruction *> m_atomic_instructions;
   std::unordered_map<const mhp::SyncNode *, std::vector<const mhp::SyncNode *>>
       m_extra_hb_successors;
+  std::set<std::pair<const mhp::SyncNode *, const mhp::SyncNode *>>
+      m_call_once_hb_edges;
   mutable std::unordered_map<const llvm::Function *,
                              std::unique_ptr<llvm::PostDominatorTree>>
       m_post_dom_cache;
