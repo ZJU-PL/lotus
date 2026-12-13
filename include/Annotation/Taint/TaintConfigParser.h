@@ -14,6 +14,8 @@
 #include <unordered_set>
 #include <vector>
 
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/ADT/StringRef.h>
 #include <llvm/Support/raw_ostream.h>
 
 // Taint specification for a single function argument or return value
@@ -77,7 +79,7 @@ public:
            std::set<std::pair<std::string, int>>> exceptions;
 
   bool loadJSONFile(const std::string &path, std::string &error);
-  bool loadJSONString(const std::string &content, std::string &error,
+  bool loadJSONString(llvm::StringRef content, std::string &error,
                       bool sortArgumentIndices = true);
 
   bool is_source(const std::string &func) const { return sources.count(func); }
@@ -102,12 +104,15 @@ public:
   static std::unique_ptr<TaintConfig> parse_file(const std::string &filename);
   static std::unique_ptr<TaintConfig>
   parse_file_quiet(const std::string &filename);
-  static std::unique_ptr<TaintConfig> parse_string(const std::string &content);
+  static std::unique_ptr<TaintConfig> parse_string(llvm::StringRef content);
 
 private:
-  static void parse_line(const std::string &line, TaintConfig &config);
-  static bool parse_taint_spec(const std::vector<std::string> &tokens,
-                               size_t start_idx, TaintSpec &spec);
-  static std::vector<std::string> split(const std::string &str);
-  static std::string trim(const std::string &str);
+  static void parse_line(llvm::StringRef line, TaintConfig &config,
+                         llvm::SmallVectorImpl<llvm::StringRef> &tokens);
+  static bool parse_taint_spec(llvm::StringRef location_token,
+                               llvm::StringRef access_token,
+                               llvm::StringRef taint_token, TaintSpec &spec);
+  static void split(llvm::StringRef str,
+                    llvm::SmallVectorImpl<llvm::StringRef> &tokens);
+  static llvm::StringRef trim(llvm::StringRef str);
 };

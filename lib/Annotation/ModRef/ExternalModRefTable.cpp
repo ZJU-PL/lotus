@@ -1,135 +1,220 @@
 #include "Annotation/ModRef/ExternalModRefTable.h"
 
-#include "Utils/Formats/pcomb/pcomb.h"
 #include "Utils/LLVM/IO/ReadFile.h"
 
 #include <llvm/ADT/StringRef.h>
 #include <llvm/Support/raw_ostream.h>
 
 using namespace llvm;
-using namespace pcomb;
 
 namespace annotation {
 
-/**
- * Finds a mod/ref effect summary for a given function name
- *
- * @param name The name of the function to look up
- * @return A pointer to the summary, or nullptr if not found
- */
-const ModRefEffectSummary *
-ExternalModRefTable::lookup(const StringRef &name) const {
-  auto itr = table.find(name.str());
-  if (itr == table.end())
-    return nullptr;
-  else
-    return &itr->second;
+namespace {
+inline bool isTableWS(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' ||
+         c == '\r';
 }
+
+inline bool isIdChar(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '.';
+}
+
+inline void skipWS(StringRef s, size_t &pos) {
+  const size_t n = s.size();
+  while (pos < n && isTableWS(s[pos]))
+    ++pos;
+}
+
+inline StringRef parseId(StringRef s, size_t &pos) {
+  const size_t start = pos;
+  const size_t n = s.size();
+  while (pos < n && isIdChar(static_cast<unsigned char>(s[pos])))
+    ++pos;
+  return s.slice(start, pos);
+}
+
+inline bool consumeLiteral(StringRef s, size_t &pos, StringRef lit) {
+  if (s.drop_front(pos).startswith(lit)) {
+    pos += lit.size();
+    return true;
+  }
+  return false;
+}
+
+inline bool parseIdx(StringRef s, size_t &pos, bool &ok, uint8_t &out) {
+  const size_t n = s.size();
+  if (pos >= n || s[pos] < '0' || s[pos] > '9')
+    return false;
+  uint64_t num = 0;
+  bool overflow = false;
+  while (pos < n && s[pos] >= '0' && s[pos] <= '9') {
+    if (!overflow) {
+      num = num * 10 + static_cast<uint64_t>(s[pos] - '0');
+      if (num > 255)
+        overflow = true;
+    }
+    ++pos;
+  }
+  if (overflow || num > 255) {
+    llvm::errs() << "[ExternalModRefTable] Error: argument index " << num
+                 << " exceeds maximum of 255\n";
+    ok = false;
+    out = 0;
+    return true;
+  }
+  out = static_cast<uint8_t>(num);
+  return true;
+}
+
+inline bool parsePos(StringRef s, size_t &pos, bool &ok, APosition &out) {
+  if (consumeLiteral(s, pos, "Ret")) {
+    out = APosition::getReturnPosition();
+    return true;
+  }
+  if (consumeLiteral(s, pos, "Arg")) {
+    uint8_t argIdx = 0;
+    if (!parseIdx(s, pos, ok, argIdx))
+      return false;
+    out = APosition::getArgPosition(argIdx);
+    return true;
+  }
+  if (consumeLiteral(s, pos, "AfterArg")) {
+    uint8_t argIdx = 0;
+    if (!parseIdx(s, pos, ok, argIdx))
+      return false;
+    out = APosition::getAfterArgPosition(argIdx);
+    return true;
+  }
+  return false;
+}
+
+inline void getLineAndColumn(StringRef s, size_t pos, size_t &line,
+                             size_t &col) {
+  line = 1;
+  size_t lineStart = 0;
+  const size_t limit = pos < s.size() ? pos : s.size();
+  for (size_t i = 0; i < limit; ++i) {
+    if (s[i] == '\n') {
+      ++line;
+      lineStart = i + 1;
+    }
+  }
+  col = (limit - lineStart) + 1;
+}
+} // namespace
 
 /**
  * Internal helper that builds the table and reports success via the ok
  * out-parameter.  Declared as a static member so it can access the private
  * `table` field.  Uses an out-parameter instead of a structured binding to
  * remain compatible with C++14.
- *
- * Changes from the original buildTable():
- *  - assert(num < 256) replaced by a runtime range check.
- *  - assert() on duplicate IGNORE entries replaced by a runtime warning.
- *  - std::exit(-1) replaced by setting ok=false and returning.
- *  - Comment regex "#.*\\n" → "#[^\\n]*" (last-line-without-newline fix).
  */
 ExternalModRefTable
 ExternalModRefTable::buildTableImpl(const StringRef &fileContent, bool &ok) {
   ExternalModRefTable table;
   ok = true;
 
-  // Parse a decimal integer in [0, 255].  On out-of-range input the rule
-  // sets ok=false and returns 0 so that parsing can continue and report the
-  // position of the bad token.
-  auto idx = rule(regex("\\d+"), [&ok](auto const &digits) -> uint8_t {
-    auto num = std::stoul(digits.str());
-    if (num > 255) {
-      llvm::errs() << "[ExternalModRefTable] Error: argument index " << num
-                   << " exceeds maximum of 255\n";
-      ok = false;
-      return 0;
+  const size_t n = fileContent.size();
+  size_t pos = 0;
+  bool parseError = false;
+  size_t errorPos = 0;
+
+  while (true) {
+    const size_t entryStart = pos;
+    skipWS(fileContent, pos);
+    if (pos >= n)
+      break;
+
+    // Comment: '#' up to (not including) newline
+    if (fileContent[pos] == '#') {
+      ++pos;
+      while (pos < n && fileContent[pos] != '\n')
+        ++pos;
+      continue;
     }
-    return static_cast<uint8_t>(num);
-  });
 
-  auto id = regex("[\\w\\.]+");
-
-  auto marg = rule(seq(str("Arg"), idx), [](auto const &pair) {
-    return APosition::getArgPosition(std::get<1>(pair));
-  });
-
-  auto mafterarg = rule(seq(str("AfterArg"), idx), [](auto const &pair) {
-    return APosition::getAfterArgPosition(std::get<1>(pair));
-  });
-
-  auto mret = rule(str("Ret"),
-                   [](auto const &) { return APosition::getReturnPosition(); });
-
-  auto mpos = alt(mret, marg, mafterarg);
-
-  auto modtype = rule(str("MOD"), [](auto const &) { return ModRefType::Mod; });
-
-  auto reftype = rule(str("REF"), [](auto const &) { return ModRefType::Ref; });
-
-  auto mtype = alt(modtype, reftype);
-
-  auto dclass = rule(ch('D'), [](char) { return ModRefClass::DirectMemory; });
-  auto rclass =
-      rule(ch('R'), [](char) { return ModRefClass::ReachableMemory; });
-  auto mclass = alt(dclass, rclass);
-
-  auto regularEntry =
-      rule(seq(token(id), token(mtype), token(mpos), token(mclass)),
-           [&table](auto const &tuple) {
-             auto entry = ModRefEffect(std::get<1>(tuple), std::get<3>(tuple),
-                                       std::get<2>(tuple));
-             table.table[std::get<0>(tuple).str()].addEffect(std::move(entry));
-             return true;
-           });
-
-  auto ignoreEntry =
-      rule(seq(token(str("IGNORE")), token(id)), [&table](auto const &pair) {
-        const std::string name = std::get<1>(pair).str();
-        if (table.lookup(name) != nullptr) {
-          // Duplicate IGNORE (or IGNORE after a regular entry): warn and skip
-          // rather than asserting or silently overwriting.
+    // Prefix IGNORE <id>
+    if (fileContent.drop_front(pos).startswith("IGNORE")) {
+      size_t tmp = pos + 6;
+      skipWS(fileContent, tmp);
+      StringRef ignoredName = parseId(fileContent, tmp);
+      if (!ignoredName.empty()) {
+        pos = tmp;
+        auto res = table.table.try_emplace(ignoredName);
+        if (!res.second) {
           llvm::errs() << "[ExternalModRefTable] Warning: duplicate entry for '"
-                       << name << "' — second IGNORE ignored\n";
-        } else {
-          table.table.insert(std::make_pair(name, ModRefEffectSummary()));
+                       << ignoredName << "' — second IGNORE ignored\n";
         }
-        return false;
-      });
+        continue;
+      }
+    }
 
-  // Match a comment: '#' followed by any characters up to (but not including)
-  // the newline.  The original "#.*\\n" required a trailing newline, which
-  // caused a parse failure on the last line of a file that has no trailing
-  // newline.
-  auto commentEntry =
-      rule(token(regex("#[^\n]*")), [](auto const &) { return false; });
+    // <id> ...
+    StringRef name = parseId(fileContent, pos);
+    if (name.empty()) {
+      parseError = true;
+      errorPos = entryStart;
+      break;
+    }
 
-  // The shipped modref.spec also uses the original TPA postfix spelling.
-  auto postfixIgnoreEntry =
-      rule(seq(token(id), token(str("IGNORE"))), [&table](auto const &pair) {
-        table.table.try_emplace(std::get<0>(pair).str());
-        return false;
-      });
-  auto entry = alt(commentEntry, ignoreEntry, postfixIgnoreEntry, regularEntry);
-  auto ptable = many(entry);
+    skipWS(fileContent, pos);
 
-  auto parseResult = ptable.parse(fileContent);
-  if (parseResult.hasError() ||
-      !StringRef(parseResult.getInputStream().getRawBuffer()).ltrim().empty()) {
-    auto &stream = parseResult.getInputStream();
+    // Postfix <id> IGNORE
+    if (consumeLiteral(fileContent, pos, "IGNORE")) {
+      table.table.try_emplace(name);
+      continue;
+    }
+
+    // Regular entry: <id> (MOD|REF) <mpos> (D|R)
+    ModRefType mtype;
+    if (consumeLiteral(fileContent, pos, "MOD")) {
+      mtype = ModRefType::Mod;
+    } else if (consumeLiteral(fileContent, pos, "REF")) {
+      mtype = ModRefType::Ref;
+    } else {
+      parseError = true;
+      errorPos = entryStart;
+      break;
+    }
+
+    skipWS(fileContent, pos);
+    APosition mpos = APosition::getReturnPosition();
+    if (!parsePos(fileContent, pos, ok, mpos)) {
+      parseError = true;
+      errorPos = entryStart;
+      break;
+    }
+
+    skipWS(fileContent, pos);
+    if (pos >= n) {
+      parseError = true;
+      errorPos = entryStart;
+      break;
+    }
+
+    ModRefClass mclass;
+    if (fileContent[pos] == 'D') {
+      mclass = ModRefClass::DirectMemory;
+      ++pos;
+    } else if (fileContent[pos] == 'R') {
+      mclass = ModRefClass::ReachableMemory;
+      ++pos;
+    } else {
+      parseError = true;
+      errorPos = entryStart;
+      break;
+    }
+
+    table.table[name].addEffect(ModRefEffect(mtype, mclass, mpos));
+  }
+
+  if (parseError || !fileContent.drop_front(pos).ltrim().empty()) {
+    size_t line = 1, col = 1;
+    getLineAndColumn(fileContent, parseError ? errorPos : pos, line, col);
     llvm::errs() << "[ExternalModRefTable] Error: parsing mod/ref config file "
                     "failed at line "
-                 << stream.getLineNumber() << ", column "
-                 << stream.getColumnNumber() << "\n";
+                 << line << ", column " << col << "\n";
     ok = false;
   }
 

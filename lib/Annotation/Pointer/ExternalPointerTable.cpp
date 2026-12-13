@@ -1,239 +1,321 @@
 #include "Annotation/Pointer/ExternalPointerTable.h"
 
-#include "Utils/Formats/pcomb/pcomb.h"
 #include "Utils/LLVM/IO/ReadFile.h"
 
 #include <llvm/Support/raw_ostream.h>
 
 using namespace llvm;
-using namespace pcomb;
 
 namespace annotation {
 
-/**
- * Finds a pointer effect summary for a given function name
- *
- * @param name The name of the function to look up
- * @return A pointer to the summary, or nullptr if not found
- */
-const PointerEffectSummary *
-ExternalPointerTable::lookup(const StringRef &name) const {
-  auto itr = table.find(name.str());
-  if (itr == table.end())
-    return nullptr;
-  else
-    return &itr->second;
+namespace {
+inline bool isTableWS(char c) {
+  return c == ' ' || c == '\t' || c == '\n' || c == '\v' || c == '\f' ||
+         c == '\r';
 }
+
+inline bool isIdChar(unsigned char c) {
+  return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+         (c >= '0' && c <= '9') || c == '_' || c == '.';
+}
+
+inline void skipWS(StringRef s, size_t &pos) {
+  const size_t n = s.size();
+  while (pos < n && isTableWS(s[pos]))
+    ++pos;
+}
+
+inline StringRef parseId(StringRef s, size_t &pos) {
+  const size_t start = pos;
+  const size_t n = s.size();
+  while (pos < n && isIdChar(static_cast<unsigned char>(s[pos])))
+    ++pos;
+  return s.slice(start, pos);
+}
+
+inline bool consumeLiteral(StringRef s, size_t &pos, StringRef lit) {
+  if (s.drop_front(pos).startswith(lit)) {
+    pos += lit.size();
+    return true;
+  }
+  return false;
+}
+
+inline bool parseIdx(StringRef s, size_t &pos, bool &ok, uint8_t &out) {
+  const size_t n = s.size();
+  if (pos >= n || s[pos] < '0' || s[pos] > '9')
+    return false;
+  uint64_t num = 0;
+  bool overflow = false;
+  while (pos < n && s[pos] >= '0' && s[pos] <= '9') {
+    if (!overflow) {
+      num = num * 10 + static_cast<uint64_t>(s[pos] - '0');
+      if (num > 255)
+        overflow = true;
+    }
+    ++pos;
+  }
+  if (overflow || num > 255) {
+    llvm::errs() << "[ExternalPointerTable] Error: argument index " << num
+                 << " exceeds maximum of 255\n";
+    ok = false;
+    out = 0;
+    return true;
+  }
+  out = static_cast<uint8_t>(num);
+  return true;
+}
+
+inline bool parseArgPos(StringRef s, size_t &pos, bool &ok, APosition &out) {
+  if (!consumeLiteral(s, pos, "Arg"))
+    return false;
+  uint8_t argIdx = 0;
+  if (!parseIdx(s, pos, ok, argIdx))
+    return false;
+  out = APosition::getArgPosition(argIdx);
+  return true;
+}
+
+inline bool parseDestPos(StringRef s, size_t &pos, bool &ok, APosition &out) {
+  if (parseArgPos(s, pos, ok, out))
+    return true;
+  if (consumeLiteral(s, pos, "AfterArg")) {
+    uint8_t argIdx = 0;
+    if (!parseIdx(s, pos, ok, argIdx))
+      return false;
+    out = APosition::getAfterArgPosition(argIdx);
+    return true;
+  }
+  if (consumeLiteral(s, pos, "Ret")) {
+    out = APosition::getReturnPosition();
+    return true;
+  }
+  return false;
+}
+
+inline bool parseQualifier(StringRef s, size_t &pos, char &q) {
+  skipWS(s, pos);
+  if (pos >= s.size())
+    return false;
+  char c = s[pos];
+  if (c == 'V' || c == 'D' || c == 'R') {
+    q = c;
+    ++pos;
+    return true;
+  }
+  return false;
+}
+
+inline bool parseCopyDest(StringRef s, size_t &pos, bool &ok, CopyDest &out) {
+  APosition p = APosition::getReturnPosition();
+  if (!parseDestPos(s, pos, ok, p))
+    return false;
+  char q = 0;
+  if (!parseQualifier(s, pos, q))
+    return false;
+  switch (q) {
+  case 'V':
+    out = CopyDest::getValue(p);
+    return true;
+  case 'D':
+    out = CopyDest::getDirectMemory(p);
+    return true;
+  case 'R':
+    out = CopyDest::getReachableMemory(p);
+    return true;
+  default:
+    return false;
+  }
+}
+
+inline bool parseCopySrc(StringRef s, size_t &pos, bool &ok, CopySource &out) {
+  bool isPseudo = false;
+  if (consumeLiteral(s, pos, "NULL")) {
+    out = CopySource::getNullPointer();
+    isPseudo = true;
+  } else if (consumeLiteral(s, pos, "UNKNOWN")) {
+    out = CopySource::getUniversalPointer();
+    isPseudo = true;
+  } else if (consumeLiteral(s, pos, "STATIC")) {
+    out = CopySource::getStaticPointer();
+    isPseudo = true;
+  }
+
+  if (isPseudo) {
+    size_t saved = pos;
+    char unused = 0;
+    if (!parseQualifier(s, pos, unused))
+      pos = saved;
+    return true;
+  }
+
+  APosition p = APosition::getReturnPosition();
+  if (!parseArgPos(s, pos, ok, p))
+    return false;
+  char q = 0;
+  if (!parseQualifier(s, pos, q))
+    return false;
+  switch (q) {
+  case 'V':
+    out = CopySource::getValue(p);
+    return true;
+  case 'D':
+    out = CopySource::getDirectMemory(p);
+    return true;
+  case 'R':
+    out = CopySource::getReachableMemory(p);
+    return true;
+  default:
+    return false;
+  }
+}
+
+inline void getLineAndColumn(StringRef s, size_t pos, size_t &line,
+                             size_t &col) {
+  line = 1;
+  size_t lineStart = 0;
+  const size_t limit = pos < s.size() ? pos : s.size();
+  for (size_t i = 0; i < limit; ++i) {
+    if (s[i] == '\n') {
+      ++line;
+      lineStart = i + 1;
+    }
+  }
+  col = (limit - lineStart) + 1;
+}
+} // namespace
 
 /**
  * Builds a pointer effect table from a configuration file's content.
  *
  * Returns a (table, success) pair.  On parse error the error is reported via
  * llvm::errs() and success is set to false.
- *
- * Changes from the original:
- *  - assert(num < 256) replaced by a runtime range check.
- *  - assert() on duplicate IGNORE/DEALLOC entries replaced by a runtime
- *    warning; the duplicate is skipped rather than corrupting the table.
- *  - std::exit(-1) replaced by returning a failure indicator.
- *  - Comment regex changed from "#.*\\n" to "#[^\\n]*" so that a comment on
- *    the last line of a file (with no trailing newline) is still recognised.
- *  - AfterArg added to the copy-destination position rule (ppos) so that
- *    AfterArg<N> can be used as a COPY destination, matching the ModRef parser.
- *
- * Note: this is a static member function so it has access to the private
- * `table` field of ExternalPointerTable.  The bool return value is passed
- * back via an out-parameter to stay compatible with C++14 (no structured
- * bindings).
  */
 ExternalPointerTable
 ExternalPointerTable::buildTableImpl(const StringRef &fileContent, bool &ok) {
   ExternalPointerTable extTable;
   ok = true;
 
-  // Parse a decimal integer in [0, 255].  On out-of-range input the rule
-  // sets ok=false and returns 0 so that parsing can continue.
-  auto idx = rule(regex("\\d+"), [&ok](auto const &digits) -> uint8_t {
-    auto num = std::stoul(digits.str());
-    if (num > 255) {
-      llvm::errs() << "[ExternalPointerTable] Error: argument index " << num
-                   << " exceeds maximum of 255\n";
-      ok = false;
-      return 0;
+  const size_t n = fileContent.size();
+  size_t pos = 0;
+  bool parseError = false;
+  size_t errorPos = 0;
+
+  while (true) {
+    const size_t entryStart = pos;
+    skipWS(fileContent, pos);
+    if (pos >= n)
+      break;
+
+    if (fileContent[pos] == '#') {
+      ++pos;
+      while (pos < n && fileContent[pos] != '\n')
+        ++pos;
+      continue;
     }
-    return static_cast<uint8_t>(num);
-  });
 
-  auto id = regex("[\\w\\.]+");
+    StringRef name = parseId(fileContent, pos);
+    if (name.empty()) {
+      parseError = true;
+      errorPos = entryStart;
+      break;
+    }
 
-  auto pret = rule(str("Ret"),
-                   [](auto const &) { return APosition::getReturnPosition(); });
+    skipWS(fileContent, pos);
 
-  auto parg = rule(seq(str("Arg"), idx), [](auto const &pair) {
-    return APosition::getArgPosition(std::get<1>(pair));
-  });
+    if (consumeLiteral(fileContent, pos, "IGNORE")) {
+      auto res = extTable.table.try_emplace(name);
+      if (!res.second) {
+        llvm::errs()
+            << "[ExternalPointerTable] Warning: duplicate entry for '" << name
+            << "' — second IGNORE ignored\n";
+      }
+      continue;
+    }
 
-  // AfterArg<N> as a position — needed for copy destinations such as
-  // "COPY AfterArg0 V Arg1 V".  Previously absent, causing a parse failure
-  // for any spec line that used AfterArg as a destination.
-  auto pafterarg = rule(seq(str("AfterArg"), idx), [](auto const &pair) {
-    return APosition::getAfterArgPosition(std::get<1>(pair));
-  });
+    if (consumeLiteral(fileContent, pos, "DEALLOC")) {
+      // TPA currently does not model deallocation effects; treat as no-op.
+      auto res = extTable.table.try_emplace(name);
+      if (!res.second) {
+        llvm::errs()
+            << "[ExternalPointerTable] Warning: duplicate entry for '" << name
+            << "' — second DEALLOC ignored\n";
+      }
+      continue;
+    }
 
-  // ppos is used for copy destinations; include AfterArg so it is symmetric
-  // with the ModRef parser.
-  auto ppos = alt(parg, pafterarg, pret);
-
-  auto argsrc = rule(
-      seq(parg, token(alt(ch('V'), ch('D'), ch('R')))), [](auto const &pair) {
-        auto type = std::get<1>(pair);
-        switch (type) {
-        case 'V':
-          return CopySource::getValue(std::get<0>(pair));
-        case 'D':
-          return CopySource::getDirectMemory(std::get<0>(pair));
-        case 'R':
-          return CopySource::getReachableMemory(std::get<0>(pair));
-        default:
-          llvm_unreachable("Only VDR could possibly be here");
+    if (consumeLiteral(fileContent, pos, "ALLOC")) {
+      const size_t afterAlloc = pos;
+      skipWS(fileContent, pos);
+      APosition sizePos = APosition::getReturnPosition();
+      APosition destPos = APosition::getReturnPosition();
+      if (parseArgPos(fileContent, pos, ok, sizePos)) {
+        const size_t afterSize = pos;
+        skipWS(fileContent, pos);
+        if (consumeLiteral(fileContent, pos, "OUT")) {
+          skipWS(fileContent, pos);
+          if (parseArgPos(fileContent, pos, ok, destPos)) {
+            extTable.table[name].addEffect(
+                PointerEffect::getAllocEffect(sizePos, destPos));
+            continue;
+          }
         }
-      });
+        pos = afterSize;
+        extTable.table[name].addEffect(PointerEffect::getAllocEffect(sizePos));
+        continue;
+      }
 
-  auto nullsrc = rule(str("NULL"),
-                      [](auto const &) { return CopySource::getNullPointer(); });
-
-  auto unknowsrc = rule(str("UNKNOWN"), [](auto const &) {
-    return CopySource::getUniversalPointer();
-  });
-
-  auto staticsrc = rule(str("STATIC"), [](auto const &) {
-    return CopySource::getStaticPointer();
-  });
-
-  // The shared ptr.spec format annotates pseudo-sources with the same V/D/R
-  // suffix used by argument sources, for example "STATIC V" and "NULL V".
-  // The suffix is redundant for these source kinds, so consume and ignore it.
-  auto pseudosrc = rule(
-      seq(alt(nullsrc, unknowsrc, staticsrc),
-          token(alt(ch('V'), ch('D'), ch('R')))),
-      [](auto const &pair) { return std::get<0>(pair); });
-
-  auto copysrc = alt(pseudosrc, nullsrc, unknowsrc, staticsrc, argsrc);
-
-  auto copydest = rule(
-      seq(ppos, token(alt(ch('V'), ch('D'), ch('R')))), [](auto const &pair) {
-        auto type = std::get<1>(pair);
-        switch (type) {
-        case 'V':
-          return CopyDest::getValue(std::get<0>(pair));
-        case 'D':
-          return CopyDest::getDirectMemory(std::get<0>(pair));
-        case 'R':
-          return CopyDest::getReachableMemory(std::get<0>(pair));
-        default:
-          llvm_unreachable("Only VDR could possibly be here");
+      pos = afterAlloc;
+      skipWS(fileContent, pos);
+      if (consumeLiteral(fileContent, pos, "OUT")) {
+        skipWS(fileContent, pos);
+        if (parseArgPos(fileContent, pos, ok, destPos)) {
+          extTable.table[name].addEffect(
+              PointerEffect::getAllocEffectWithDest(destPos));
+          continue;
         }
-      });
+      }
 
-  // Match a comment: '#' followed by any characters up to (but not including)
-  // the newline.  The original "#.*\\n" required a trailing newline, which
-  // caused a parse failure on the last line of a file without a trailing
-  // newline.
-  auto commentEntry =
-      rule(token(regex("#[^\n]*")), [](auto const &) { return false; });
+      pos = afterAlloc;
+      extTable.table[name].addEffect(PointerEffect::getAllocEffect());
+      continue;
+    }
 
-  auto ignoreEntry =
-      rule(seq(token(id), token(str("IGNORE"))), [&extTable](auto const &pair) {
-        const std::string name = std::get<0>(pair).str();
-        if (extTable.lookup(name) != nullptr) {
-          // Duplicate IGNORE: warn and skip rather than asserting.
-          llvm::errs()
-              << "[ExternalPointerTable] Warning: duplicate entry for '" << name
-              << "' — second IGNORE ignored\n";
-        } else {
-          extTable.table.insert(std::make_pair(name, PointerEffectSummary()));
-        }
-        return false;
-      });
+    if (consumeLiteral(fileContent, pos, "COPY")) {
+      skipWS(fileContent, pos);
+      CopyDest dest = CopyDest::getValue(APosition::getReturnPosition());
+      if (!parseCopyDest(fileContent, pos, ok, dest)) {
+        parseError = true;
+        errorPos = entryStart;
+        break;
+      }
+      skipWS(fileContent, pos);
+      CopySource src = CopySource::getNullPointer();
+      if (!parseCopySrc(fileContent, pos, ok, src)) {
+        parseError = true;
+        errorPos = entryStart;
+        break;
+      }
+      extTable.table[name].addEffect(PointerEffect::getCopyEffect(dest, src));
+      continue;
+    }
 
-  auto deallocEntry =
-      rule(seq(token(id), token(str("DEALLOC"))),
-           [&extTable](auto const &pair) {
-             // TPA currently does not model deallocation effects; treat as
-             // no-op.
-             const std::string name = std::get<0>(pair).str();
-             if (extTable.lookup(name) != nullptr) {
-               // Duplicate DEALLOC: warn and skip rather than asserting.
-               llvm::errs()
-                   << "[ExternalPointerTable] Warning: duplicate entry for '"
-                   << name << "' — second DEALLOC ignored\n";
-             } else {
-               extTable.table.insert(
-                   std::make_pair(name, PointerEffectSummary()));
-             }
-             return false;
-           });
+    if (consumeLiteral(fileContent, pos, "EXIT")) {
+      extTable.table[name].addEffect(PointerEffect::getExitEffect());
+      continue;
+    }
 
-  auto allocWithSizeAndOut = rule(
-      seq(str("ALLOC"), token(parg), token(str("OUT")), token(parg)),
-      [](auto const &tuple) {
-        return PointerEffect::getAllocEffect(std::get<1>(tuple),
-                                             std::get<3>(tuple));
-      });
+    parseError = true;
+    errorPos = entryStart;
+    break;
+  }
 
-  auto allocWithOut =
-      rule(seq(str("ALLOC"), token(str("OUT")), token(parg)),
-           [](auto const &tuple) {
-             return PointerEffect::getAllocEffectWithDest(std::get<2>(tuple));
-           });
-
-  auto allocWithSize =
-      rule(seq(str("ALLOC"), token(parg)), [](auto const &pair) {
-        return PointerEffect::getAllocEffect(std::get<1>(pair));
-      });
-
-  auto allocWithoutSize = rule(str("ALLOC"), [](auto const &) {
-    return PointerEffect::getAllocEffect();
-  });
-
-  auto allocEntry =
-      rule(seq(token(id),
-               token(alt(allocWithSizeAndOut, allocWithOut, allocWithSize,
-                         allocWithoutSize))),
-           [&extTable](auto &&pair) {
-             extTable.table[std::get<0>(pair).str()].addEffect(
-                 std::move(std::get<1>(pair)));
-             return true;
-           });
-
-  auto copyEntry = rule(
-      seq(token(id), token(str("COPY")), token(copydest), token(copysrc)),
-      [&extTable](auto const &tuple) {
-        auto entry = PointerEffect::getCopyEffect(std::get<2>(tuple),
-                                                  std::get<3>(tuple));
-        extTable.table[std::get<0>(tuple).str()].addEffect(std::move(entry));
-        return true;
-      });
-
-  auto exitEntry =
-      rule(seq(token(id), token(str("EXIT"))), [&extTable](auto const &tuple) {
-        auto entry = PointerEffect::getExitEffect();
-        extTable.table[std::get<0>(tuple).str()].addEffect(std::move(entry));
-        return true;
-      });
-
-  auto pentry = alt(commentEntry, ignoreEntry, deallocEntry, allocEntry,
-                    copyEntry, exitEntry);
-  auto ptable = many(pentry);
-
-  auto parseResult = ptable.parse(fileContent);
-  if (parseResult.hasError() ||
-      !StringRef(parseResult.getInputStream().getRawBuffer()).ltrim().empty()) {
-    auto &stream = parseResult.getInputStream();
+  if (parseError || !fileContent.drop_front(pos).ltrim().empty()) {
+    size_t line = 1, col = 1;
+    getLineAndColumn(fileContent, parseError ? errorPos : pos, line, col);
     llvm::errs() << "[ExternalPointerTable] Error: parsing pointer config file "
                     "failed at line "
-                 << stream.getLineNumber() << ", column "
-                 << stream.getColumnNumber() << "\n";
+                 << line << ", column " << col << "\n";
     ok = false;
   }
 
@@ -289,7 +371,7 @@ bool ExternalPointerTable::loadFromFile(const char *fileName,
  */
 void ExternalPointerTable::addEffect(const llvm::StringRef &name,
                                      PointerEffect &&e) {
-  table[name.str()].addEffect(std::move(e));
+  table[name].addEffect(std::move(e));
 }
 
 } // namespace annotation

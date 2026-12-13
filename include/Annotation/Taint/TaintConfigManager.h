@@ -18,12 +18,14 @@
 
 #pragma once
 
+#include "Annotation/Detail/FastStringMap.h"
 #include "Annotation/Taint/TaintConfigParser.h"
 
 #include <memory>
 #include <string>
 #include <vector>
 
+#include <llvm/ADT/StringRef.h>
 #include <llvm/IR/Instructions.h>
 
 class TaintConfigManager {
@@ -40,11 +42,13 @@ public:
 
   bool load_config(const std::string &config_file) {
     config = TaintConfigParser::parse_file(config_file);
+    rebuild_fast_indices();
     return config != nullptr;
   }
 
   bool load_config_quiet(const std::string &config_file) {
     config = TaintConfigParser::parse_file_quiet(config_file);
+    rebuild_fast_indices();
     return config != nullptr;
   }
 
@@ -77,39 +81,36 @@ public:
     return false;
   }
 
-  bool is_source(const std::string &func_name) const {
+  bool is_source(llvm::StringRef func_name) const {
     if (!config)
       return false;
-    std::string normalized = normalize_function_name(func_name);
-    return config->is_source(normalized);
+    return source_index.contains(normalize_function_name_ref(func_name));
   }
 
-  bool is_sink(const std::string &func_name) const {
+  bool is_sink(llvm::StringRef func_name) const {
     if (!config)
       return false;
-    std::string normalized = normalize_function_name(func_name);
-    return config->is_sink(normalized);
+    return sink_index.contains(normalize_function_name_ref(func_name));
   }
 
-  bool is_ignored(const std::string &func_name) const {
+  bool is_ignored(llvm::StringRef func_name) const {
     if (!config)
       return false;
-    std::string normalized = normalize_function_name(func_name);
-    return config->is_ignored(normalized);
+    return ignored_index.contains(normalize_function_name_ref(func_name));
   }
 
   bool is_source(const llvm::CallInst *call) const {
     if (!call)
       return false;
     const llvm::Function *callee = call->getCalledFunction();
-    return callee && is_source(callee->getName().str());
+    return callee && is_source(callee->getName());
   }
 
   bool is_sink(const llvm::CallInst *call) const {
     if (!call)
       return false;
     const llvm::Function *callee = call->getCalledFunction();
-    return callee && is_sink(callee->getName().str());
+    return callee && is_sink(callee->getName());
   }
 
   void dump_config(llvm::raw_ostream &OS) const {
@@ -126,6 +127,7 @@ public:
   std::vector<std::string> get_all_source_functions() const {
     std::vector<std::string> result;
     if (config) {
+      result.reserve(config->sources.size());
       for (const auto &func : config->sources)
         result.push_back(func);
     }
@@ -135,6 +137,7 @@ public:
   std::vector<std::string> get_all_sink_functions() const {
     std::vector<std::string> result;
     if (config) {
+      result.reserve(config->sinks.size());
       for (const auto &func : config->sinks)
         result.push_back(func);
     }
@@ -142,16 +145,15 @@ public:
   }
 
   const FunctionTaintConfig *
-  get_function_config(const std::string &func_name) const {
+  get_function_config(llvm::StringRef func_name) const {
     if (!config)
       return nullptr;
-    std::string normalized = normalize_function_name(func_name);
-    return config->get_function_config(normalized);
+    return func_spec_index.lookup(normalize_function_name_ref(func_name));
   }
 
   /// Expose normalisation for external use (e.g. tests).
-  static std::string get_normalized_name(const std::string &func_name) {
-    return normalize_function_name(func_name);
+  static std::string get_normalized_name(llvm::StringRef func_name) {
+    return normalize_function_name_ref(func_name).str();
   }
 
 private:
@@ -159,64 +161,76 @@ private:
   TaintConfigManager() = default;
 
   std::unique_ptr<TaintConfig> config;
+  annotation::detail::BorrowedStringSet source_index;
+  annotation::detail::BorrowedStringSet sink_index;
+  annotation::detail::BorrowedStringSet ignored_index;
+  annotation::detail::BorrowedStringMap<const FunctionTaintConfig *>
+      func_spec_index;
 
-  /// Normalise a function name for lookup.
+  void rebuild_fast_indices() {
+    source_index.clear();
+    sink_index.clear();
+    ignored_index.clear();
+    func_spec_index.clear();
+    if (!config)
+      return;
+    source_index.reserve(config->sources.size());
+    for (const auto &s : config->sources)
+      source_index.insert(s);
+    sink_index.reserve(config->sinks.size());
+    for (const auto &s : config->sinks)
+      sink_index.insert(s);
+    ignored_index.reserve(config->ignored.size());
+    for (const auto &s : config->ignored)
+      ignored_index.insert(s);
+    func_spec_index.reserve(config->function_specs.size());
+    for (const auto &kv : config->function_specs)
+      func_spec_index.insertOrAssign(kv.first, &kv.second);
+  }
+
+  /// Normalise a function name for lookup without heap allocations.
   ///
   /// Handles:
   ///  1. Platform-specific byte-prefix "\x01_" (macOS/Darwin linker stubs).
   ///  2. Fortified variants: "__foo_chk" → "foo".
-  ///     The pattern is: leading "__" + base name + "_chk".
-  ///     The base name itself does NOT contain a trailing '_'; the separator
-  ///     before "_chk" is part of the suffix, so we strip 2 + 4 + 1 = 7
-  ///     characters (prefix "__" = 2, suffix "_chk" = 4, separator "_" = 1).
-  ///
-  ///     Example: "__strcpy_chk" (length 12)
-  ///       substr(2, 12 - 2 - 5) = substr(2, 5) = "strcpy"  ✓
-  ///     Example: "__memcpy_chk" (length 12)
-  ///       substr(2, 12 - 2 - 5) = substr(2, 5) = "memcpy"  ✓
-  static std::string normalize_function_name(const std::string &func_name) {
-    std::string normalized = func_name;
+  static llvm::StringRef
+  normalize_function_name_ref(llvm::StringRef func_name) {
+    llvm::StringRef normalized = func_name;
 
     // Strip platform-specific "\x01_" prefix (macOS/Darwin).
     if (normalized.size() > 2 &&
         static_cast<unsigned char>(normalized[0]) == 1 &&
         normalized[1] == '_') {
-      normalized = normalized.substr(2);
+      normalized = normalized.drop_front(2);
     }
 
     // Strip fortified suffix: "__<name>_chk" → "<name>".
-    // Minimum length: "__" (2) + at least one base char (1) + "_chk" (4) = 7.
-    const std::string chk_suffix = "_chk";
-    if (normalized.size() >= 7 && normalized.compare(0, 2, "__") == 0 &&
-        normalized.size() >= chk_suffix.size() &&
-        normalized.compare(normalized.size() - chk_suffix.size(),
-                           chk_suffix.size(), chk_suffix) == 0) {
-      // Strip leading "__" (2 chars) and trailing "_chk" (4 chars) plus
-      // the '_' separator that immediately precedes "_chk" (1 char).
-      // Total to strip from the end: 5 chars ("_" + "_chk").
-      const size_t strip_prefix = 2;
-      const size_t strip_suffix = 5; // "_" separator + "_chk"
-      if (normalized.size() > strip_prefix + strip_suffix) {
-        normalized = normalized.substr(
-            strip_prefix, normalized.size() - strip_prefix - strip_suffix);
-      }
+    // Minimum length: "__" (2) + at least one base char (1) + "_chk" (4) = 7,
+    // and we require size() > strip_prefix + strip_suffix (7).
+    if (normalized.size() > 7 && normalized.startswith("__") &&
+        normalized.endswith("_chk")) {
+      normalized = normalized.slice(2, normalized.size() - 5);
     }
 
     return normalized;
+  }
+
+  static std::string normalize_function_name(llvm::StringRef func_name) {
+    return normalize_function_name_ref(func_name).str();
   }
 };
 
 // Convenience namespace — thin wrappers around the singleton.
 namespace taint_config {
-inline bool is_source(const std::string &func_name) {
+inline bool is_source(llvm::StringRef func_name) {
   return TaintConfigManager::getInstance().is_source(func_name);
 }
 
-inline bool is_sink(const std::string &func_name) {
+inline bool is_sink(llvm::StringRef func_name) {
   return TaintConfigManager::getInstance().is_sink(func_name);
 }
 
-inline bool is_ignored(const std::string &func_name) {
+inline bool is_ignored(llvm::StringRef func_name) {
   return TaintConfigManager::getInstance().is_ignored(func_name);
 }
 
@@ -250,11 +264,11 @@ inline size_t get_sink_count() {
 }
 
 inline const FunctionTaintConfig *
-get_function_config(const std::string &func_name) {
+get_function_config(llvm::StringRef func_name) {
   return TaintConfigManager::getInstance().get_function_config(func_name);
 }
 
-inline std::string normalize_name(const std::string &func_name) {
+inline std::string normalize_name(llvm::StringRef func_name) {
   return TaintConfigManager::get_normalized_name(func_name);
 }
 } // namespace taint_config

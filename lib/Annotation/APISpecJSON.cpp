@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <limits>
-#include <set>
 
 #include <llvm/Support/JSON.h>
 #include <llvm/Support/MemoryBuffer.h>
@@ -32,23 +31,23 @@ bool APISpec::loadJSONString(StringRef content, std::string &error) {
     return false;
   }
   auto function = [this](StringRef name) -> FunctionSpec & {
-    auto &spec = nameToSpec[name.str()];
-    spec.functionName = name.str();
-    return spec;
+    return getOrCreateSpec(name);
   };
   auto appendNames = [](const json::Value &value,
                         std::vector<std::string> &out) {
-    if (auto *array = value.getAsArray())
+    if (auto *array = value.getAsArray()) {
+      out.reserve(out.size() + array->size());
       for (const auto &item : *array)
         if (auto name = item.getAsString())
-          out.push_back(name->str());
+          out.emplace_back(*name);
+    }
   };
   if (auto *functions = root->getObject("functions")) {
     for (auto &entry : *functions) {
       auto *record = entry.second.getAsObject();
       if (!record)
         continue;
-      auto &spec = function(entry.first.str());
+      auto &spec = function(entry.first);
       auto flag = [&](StringRef key, bool &destination) {
         if (auto value = record->getBoolean(key))
           destination = *value;
@@ -96,8 +95,7 @@ bool APISpec::loadJSONString(StringRef content, std::string &error) {
   }
   // Accept the source engine's configuration overlays using the same store.
   for (auto &category : *root) {
-    std::string key_storage = category.first.str();
-    StringRef key(key_storage);
+    StringRef key = category.first;
     if (auto *names = category.second.getAsArray()) {
       if (key == "mem-alloc" || key == "mem-free" || key == "file-open" ||
           key == "file-close") {
@@ -125,21 +123,27 @@ bool APISpec::loadJSONString(StringRef content, std::string &error) {
           auto &releases = key == "mem-alloc-free"
                                ? spec.matchingDeallocators
                                : spec.pointerResourceReleases;
-          releases.push_back((*pair)[1].getAsString()->str());
+          releases.emplace_back(*(*pair)[1].getAsString());
         }
       }
     } else if (key == "bufferoverflow-argument-as-sink") {
       if (auto *patterns = category.second.getAsObject())
         for (auto &entry : *patterns) {
           auto *array = entry.second.getAsArray();
-          std::set<int> values;
+          int minValue = std::numeric_limits<int>::max();
+          bool hasValue = false;
           if (array)
             for (const auto &item : *array)
-              if (auto number = item.getAsInteger())
-                values.insert(static_cast<int>(*number));
-          auto &spec = function(entry.first.str());
-          if (spec.bufferAccessPattern < 0 && !values.empty())
-            spec.bufferAccessPattern = *values.begin();
+              if (auto number = item.getAsInteger()) {
+                const int val = static_cast<int>(*number);
+                if (!hasValue || val < minValue) {
+                  minValue = val;
+                  hasValue = true;
+                }
+              }
+          auto &spec = function(entry.first);
+          if (spec.bufferAccessPattern < 0 && hasValue)
+            spec.bufferAccessPattern = minValue;
         }
     }
   }

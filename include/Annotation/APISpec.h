@@ -10,9 +10,12 @@ class Function;
 class Module;
 } // namespace llvm
 
+#include "Annotation/Detail/FastStringMap.h"
+
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/ADT/StringRef.h>
-#include <string>
 #include <optional>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -116,6 +119,10 @@ struct FunctionSpec {
 class APISpec {
 public:
   APISpec() = default;
+  APISpec(const APISpec &other);
+  APISpec &operator=(const APISpec &other);
+  APISpec(APISpec &&other) noexcept = default;
+  APISpec &operator=(APISpec &&other) noexcept = default;
 
   // Load a spec file. Multiple files can be loaded; rules will be merged per
   // function. Later-loaded files can extend or override earlier state.
@@ -136,19 +143,34 @@ public:
 
   // Lookups by function (by name). If multiple overloads/mangled names exist,
   // pass the exact LLVM function name.
-  const FunctionSpec *get(const std::string &functionName) const;
+  const FunctionSpec *get(llvm::StringRef functionName) const {
+    FunctionSpec *const *found = lookupIndex.findPtr(functionName);
+    return found ? *found : nullptr;
+  }
 
   // Queries
-  bool isIgnored(const std::string &functionName) const;
-  bool isExitLike(const std::string &functionName) const;
-  bool isAllocatorLike(const std::string &functionName) const;
-  bool isDeallocatorLike(const std::string &functionName) const;
+  bool isIgnored(llvm::StringRef functionName) const {
+    const auto *s = get(functionName);
+    return s && s->isIgnored;
+  }
+  bool isExitLike(llvm::StringRef functionName) const {
+    const auto *s = get(functionName);
+    return s && s->isExit;
+  }
+  bool isAllocatorLike(llvm::StringRef functionName) const {
+    const auto *s = get(functionName);
+    return s && s->isAllocator;
+  }
+  bool isDeallocatorLike(llvm::StringRef functionName) const {
+    const auto *s = get(functionName);
+    return s && s->isDeallocator;
+  }
 
   // Returns copy effects for function or empty vector if none/unknown.
-  std::vector<CopyEffect> getCopies(const std::string &functionName) const;
+  std::vector<CopyEffect> getCopies(llvm::StringRef functionName) const;
 
   // Returns mod/ref effects for function or empty vector if none/unknown.
-  std::vector<ModRefEffect> getModRefs(const std::string &functionName) const;
+  std::vector<ModRefEffect> getModRefs(llvm::StringRef functionName) const;
 
   // Insert or replace a fully constructed FunctionSpec. Useful for custom
   // specs provided by analyses at runtime (e.g., command-line overrides).
@@ -156,23 +178,30 @@ public:
 
 private:
   std::unordered_map<std::string, FunctionSpec> nameToSpec;
+  annotation::detail::BorrowedStringMap<FunctionSpec *> lookupIndex;
+
+  FunctionSpec &getOrCreateSpec(llvm::StringRef name);
+  void rebuildLookupIndex();
 
   // Parsing helpers
-  static bool parseLine(const std::string &line, std::string &outFunc,
-                        SpecOpKind &outOp, std::vector<std::string> &outTokens);
+  static bool parseLine(llvm::StringRef line, llvm::StringRef &outFunc,
+                        SpecOpKind &outOp,
+                        llvm::SmallVectorImpl<llvm::StringRef> &outTokens);
 
-  static ValueSelector parseSelector(const std::string &token);
-  static QualifierKind parseQualifier(const std::string &token);
+  static ValueSelector parseSelector(llvm::StringRef token);
+  static QualifierKind parseQualifier(llvm::StringRef token);
 
-  void applyAlloc(FunctionSpec &spec, const std::vector<std::string> &tokens);
+  void applyAlloc(FunctionSpec &spec,
+                  const llvm::SmallVectorImpl<llvm::StringRef> &tokens);
   // Returns false (and emits a warning) if tokens are malformed.
-  bool applyCopy(FunctionSpec &spec, const std::vector<std::string> &tokens);
+  bool applyCopy(FunctionSpec &spec,
+                 const llvm::SmallVectorImpl<llvm::StringRef> &tokens);
   void applyIgnore(FunctionSpec &spec);
   void applyDealloc(FunctionSpec &spec);
   void applyExit(FunctionSpec &spec);
   // Returns false (and emits a warning) if tokens are malformed.
   bool applyModRef(FunctionSpec &spec, SpecOpKind op,
-                   const std::vector<std::string> &tokens);
+                   const llvm::SmallVectorImpl<llvm::StringRef> &tokens);
 };
 
 // Utility helpers

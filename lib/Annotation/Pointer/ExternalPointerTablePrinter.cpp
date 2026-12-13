@@ -172,7 +172,7 @@ void ExternalPointerTablePrinter::printTable(
 
     os << "Function ";
     os.changeColor(raw_ostream::GREEN);
-    os << mapping.first << ":\n";
+    os << mapping.first() << ":\n";
 
     if (mapping.second.empty()) {
       os.changeColor(raw_ostream::RED);

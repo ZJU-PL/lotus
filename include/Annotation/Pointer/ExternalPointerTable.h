@@ -1,20 +1,17 @@
 #pragma once
 
+#include "Annotation/Detail/FastStringMap.h"
 #include "Annotation/Pointer/PointerEffectSummary.h"
 
 #include <cstddef>
-#include <string>
-#include <unordered_map>
 
-namespace llvm {
-class StringRef;
-} // namespace llvm
+#include <llvm/ADT/StringRef.h>
 
 namespace annotation {
 
 class ExternalPointerTable {
 private:
-  using MapType = std::unordered_map<std::string, PointerEffectSummary>;
+  using MapType = annotation::detail::OwnedStringMap<PointerEffectSummary>;
   MapType table;
 
   static ExternalPointerTable buildTable(const llvm::StringRef &);
@@ -25,7 +22,11 @@ private:
 public:
   using const_iterator = MapType::const_iterator;
 
-  const PointerEffectSummary *lookup(const llvm::StringRef &name) const;
+  ExternalPointerTable() = default;
+
+  const PointerEffectSummary *lookup(const llvm::StringRef &name) const {
+    return table.findPtr(name);
+  }
 
   // Note: this function should be used for testing only. The only sensible way
   // of constructing an external table is calling loadFromFile()

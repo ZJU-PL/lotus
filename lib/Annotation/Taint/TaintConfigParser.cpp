@@ -4,27 +4,59 @@
 
 #include "Annotation/Taint/TaintConfigParser.h"
 
-#include <fstream>
-#include <sstream>
+#include <cctype>
+#include <limits>
+
+#include <llvm/Support/MemoryBuffer.h>
+#include <llvm/Support/raw_ostream.h>
+
+namespace {
+static inline bool parseSignedInt(llvm::StringRef s, int &out) {
+  size_t i = 0;
+  const size_t n = s.size();
+  while (i < n && std::isspace(static_cast<unsigned char>(s[i])))
+    ++i;
+  if (i >= n)
+    return false;
+  bool neg = false;
+  if (s[i] == '-' || s[i] == '+') {
+    neg = (s[i] == '-');
+    ++i;
+  }
+  if (i >= n || s[i] < '0' || s[i] > '9')
+    return false;
+  long long val = 0;
+  while (i < n && s[i] >= '0' && s[i] <= '9') {
+    val = val * 10 + (s[i] - '0');
+    if (!neg && val > std::numeric_limits<int>::max())
+      return false;
+    if (neg && -val < std::numeric_limits<int>::min())
+      return false;
+    ++i;
+  }
+  out = static_cast<int>(neg ? -val : val);
+  return true;
+}
+} // namespace
 
 std::unique_ptr<TaintConfig>
 TaintConfigParser::parse_default(const std::string &install_prefix) {
-  std::vector<std::string> candidates;
-  if (!install_prefix.empty())
-    candidates.push_back(install_prefix + "/share/lotus/config/taint.spec");
-  if (!install_prefix.empty())
-    candidates.push_back(install_prefix + "/config/taint.spec");
-  for (const auto &path :
-       {"config/taint.spec", "../config/taint.spec", "../../config/taint.spec",
-        "../../../config/taint.spec"})
-    candidates.emplace_back(path);
-  for (const auto &path : candidates)
+  if (!install_prefix.empty()) {
+    if (auto config =
+            parse_file_quiet(install_prefix + "/share/lotus/config/taint.spec"))
+      return config;
+    if (auto config =
+            parse_file_quiet(install_prefix + "/config/taint.spec"))
+      return config;
+  }
+  for (const char *path : {"config/taint.spec", "../config/taint.spec",
+                           "../../config/taint.spec",
+                           "../../../config/taint.spec"}) {
     if (auto config = parse_file_quiet(path))
       return config;
+  }
   return nullptr;
 }
-
-#include <llvm/Support/raw_ostream.h>
 
 void TaintConfig::dump(llvm::raw_ostream &OS) const {
   OS << "Sources: " << sources.size() << ", Sinks: " << sinks.size()
@@ -34,68 +66,72 @@ void TaintConfig::dump(llvm::raw_ostream &OS) const {
 
 std::unique_ptr<TaintConfig>
 TaintConfigParser::parse_file(const std::string &filename) {
-  std::ifstream file(filename);
-  if (!file.is_open()) {
+  auto bufferOrErr = llvm::MemoryBuffer::getFile(filename);
+  if (!bufferOrErr) {
     llvm::errs() << "Error: Could not open taint config file: " << filename
                  << "\n";
     return nullptr;
   }
-
-  std::string content((std::istreambuf_iterator<char>(file)),
-                      std::istreambuf_iterator<char>());
-  return parse_string(content);
+  return parse_string((*bufferOrErr)->getBuffer());
 }
 
 std::unique_ptr<TaintConfig>
 TaintConfigParser::parse_file_quiet(const std::string &filename) {
-  std::ifstream file(filename);
-  if (!file.is_open()) {
+  auto bufferOrErr = llvm::MemoryBuffer::getFile(filename);
+  if (!bufferOrErr) {
     return nullptr;
   }
-
-  std::string content((std::istreambuf_iterator<char>(file)),
-                      std::istreambuf_iterator<char>());
-  return parse_string(content);
+  return parse_string((*bufferOrErr)->getBuffer());
 }
 
 std::unique_ptr<TaintConfig>
-TaintConfigParser::parse_string(const std::string &content) {
+TaintConfigParser::parse_string(llvm::StringRef content) {
   auto config = std::make_unique<TaintConfig>();
-  std::istringstream stream(content);
-  std::string line;
+  llvm::SmallVector<llvm::StringRef, 16> tokens;
+  llvm::StringRef remaining = content;
 
-  while (std::getline(stream, line)) {
-    parse_line(trim(line), *config);
+  while (!remaining.empty()) {
+    auto splitLine = remaining.split('\n');
+    llvm::StringRef line = splitLine.first;
+    remaining = splitLine.second;
+    if (!line.empty() && line.back() == '\r')
+      line = line.drop_back();
+    parse_line(trim(line), *config, tokens);
   }
 
   return config;
 }
 
-void TaintConfigParser::parse_line(const std::string &line,
-                                   TaintConfig &config) {
-  if (line.empty() || line[0] == '#')
+void TaintConfigParser::parse_line(
+    llvm::StringRef line, TaintConfig &config,
+    llvm::SmallVectorImpl<llvm::StringRef> &tokens) {
+  if (line.empty() || line.front() == '#')
     return;
 
-  auto tokens = split(line);
+  split(line, tokens);
   if (tokens.size() < 2)
     return;
 
-  std::string directive = tokens[0];
-  std::string func_name = tokens[1];
+  llvm::StringRef directive = tokens[0];
+  std::string func_name = tokens[1].str();
 
   if (directive == "SANITIZER") {
-    config.sanitizers.insert(func_name);
+    config.sanitizers.insert(std::move(func_name));
   } else if (directive == "SOURCE") {
     config.sources.insert(func_name);
+    FunctionTaintConfig *func_cfg = nullptr;
 
     for (size_t i = 2; i + 3 <= tokens.size(); i += 3) {
       TaintSpec spec;
-      if (parse_taint_spec(tokens, i, spec)) {
-        config.function_specs[func_name].source_specs.push_back(spec);
+      if (parse_taint_spec(tokens[i], tokens[i + 1], tokens[i + 2], spec)) {
+        if (!func_cfg)
+          func_cfg = &config.function_specs[func_name];
+        func_cfg->source_specs.push_back(spec);
       }
     }
   } else if (directive == "SINK") {
     config.sinks.insert(func_name);
+    FunctionTaintConfig *func_cfg = nullptr;
 
     // Parse sink specifications.
     // Most sink specs use the compact 2-token form:
@@ -109,24 +145,24 @@ void TaintConfigParser::parse_line(const std::string &line,
 
       if (i + 3 <= tokens.size() &&
           (tokens[i + 2] == "T" || tokens[i + 2] == "U")) {
-        parsed = parse_taint_spec(tokens, i, spec);
+        parsed = parse_taint_spec(tokens[i], tokens[i + 1], tokens[i + 2], spec);
         advance = 3;
       } else if (i + 2 <= tokens.size()) {
-        std::vector<std::string> implicit_tokens = {tokens[i], tokens[i + 1],
-                                                    "T"};
-        parsed = parse_taint_spec(implicit_tokens, 0, spec);
+        parsed = parse_taint_spec(tokens[i], tokens[i + 1], "T", spec);
         advance = 2;
       } else {
         break;
       }
 
       if (parsed) {
-        config.function_specs[func_name].sink_specs.push_back(spec);
+        if (!func_cfg)
+          func_cfg = &config.function_specs[func_name];
+        func_cfg->sink_specs.push_back(spec);
       }
       i += advance;
     }
   } else if (directive == "IGNORE") {
-    config.ignored.insert(func_name);
+    config.ignored.insert(std::move(func_name));
   } else if (directive == "PIPE") {
     // Parse pipe specifications: PIPE func_name <from_loc> <from_access>
     // <to_loc> <to_access> Requires exactly 6 tokens (directive + func + 4 spec
@@ -141,71 +177,70 @@ void TaintConfigParser::parse_line(const std::string &line,
     // The shipped syntax is PIPE <dst_loc> <dst_access> <src_loc> <src_access>.
     // Normalize it into PipeSpec's semantic fields: from=source,
     // to=destination.
-    std::vector<std::string> src_tokens = {tokens[4], tokens[5], "T"};
-    if (!parse_taint_spec(src_tokens, 0, pipe_spec.from)) {
+    if (!parse_taint_spec(tokens[4], tokens[5], "T", pipe_spec.from)) {
       llvm::errs() << "[TaintConfigParser] Warning: PIPE for '" << func_name
                    << "' has invalid source spec — entry skipped\n";
       return;
     }
-    std::vector<std::string> dst_tokens = {tokens[2], tokens[3], "T"};
-    if (!parse_taint_spec(dst_tokens, 0, pipe_spec.to)) {
+    if (!parse_taint_spec(tokens[2], tokens[3], "T", pipe_spec.to)) {
       llvm::errs() << "[TaintConfigParser] Warning: PIPE for '" << func_name
                    << "' has invalid destination spec — entry skipped\n";
       return;
     }
-    config.function_specs[func_name].pipe_specs.push_back(pipe_spec);
+    config.function_specs[std::move(func_name)].pipe_specs.push_back(pipe_spec);
   }
 }
 
-std::vector<std::string> TaintConfigParser::split(const std::string &str) {
-  std::vector<std::string> tokens;
-  std::istringstream stream(str);
-  std::string token;
-
-  while (stream >> token) {
-    tokens.push_back(token);
+void TaintConfigParser::split(llvm::StringRef str,
+                              llvm::SmallVectorImpl<llvm::StringRef> &tokens) {
+  tokens.clear();
+  const size_t n = str.size();
+  size_t i = 0;
+  while (i < n) {
+    while (i < n && std::isspace(static_cast<unsigned char>(str[i])))
+      ++i;
+    if (i >= n)
+      break;
+    const size_t start = i;
+    while (i < n && !std::isspace(static_cast<unsigned char>(str[i])))
+      ++i;
+    tokens.push_back(str.slice(start, i));
   }
-
-  return tokens;
 }
 
-std::string TaintConfigParser::trim(const std::string &str) {
-  size_t start = str.find_first_not_of(" \t\r\n");
-  if (start == std::string::npos)
-    return "";
-
-  size_t end = str.find_last_not_of(" \t\r\n");
-  return str.substr(start, end - start + 1);
+llvm::StringRef TaintConfigParser::trim(llvm::StringRef str) {
+  size_t start = 0;
+  const size_t n = str.size();
+  while (start < n &&
+         (str[start] == ' ' || str[start] == '\t' || str[start] == '\r' ||
+          str[start] == '\n'))
+    ++start;
+  if (start == n)
+    return llvm::StringRef();
+  size_t end = n;
+  while (end > start &&
+         (str[end - 1] == ' ' || str[end - 1] == '\t' ||
+          str[end - 1] == '\r' || str[end - 1] == '\n'))
+    --end;
+  return str.slice(start, end);
 }
 
-bool TaintConfigParser::parse_taint_spec(const std::vector<std::string> &tokens,
-                                         size_t start_idx, TaintSpec &spec) {
-  // Need exactly 3 tokens starting at start_idx.
-  if (start_idx + 3 > tokens.size())
-    return false;
-
-  const std::string &location_token = tokens[start_idx];
-  const std::string &access_token = tokens[start_idx + 1];
-  const std::string &taint_token = tokens[start_idx + 2];
-
+bool TaintConfigParser::parse_taint_spec(llvm::StringRef location_token,
+                                         llvm::StringRef access_token,
+                                         llvm::StringRef taint_token,
+                                         TaintSpec &spec) {
   // Parse location (Arg0, AfterArg1, Ret, etc.)
   if (location_token == "Ret") {
     spec.location = TaintSpec::RET;
     spec.arg_index = -1;
-  } else if (location_token.substr(0, 8) == "AfterArg") {
+  } else if (location_token.consume_front("AfterArg")) {
     spec.location = TaintSpec::AFTER_ARG;
-    try {
-      spec.arg_index = std::stoi(location_token.substr(8));
-    } catch (...) {
+    if (!parseSignedInt(location_token, spec.arg_index))
       return false;
-    }
-  } else if (location_token.substr(0, 3) == "Arg") {
+  } else if (location_token.consume_front("Arg")) {
     spec.location = TaintSpec::ARG;
-    try {
-      spec.arg_index = std::stoi(location_token.substr(3));
-    } catch (...) {
+    if (!parseSignedInt(location_token, spec.arg_index))
       return false;
-    }
   } else {
     return false;
   }
@@ -214,22 +249,33 @@ bool TaintConfigParser::parse_taint_spec(const std::vector<std::string> &tokens,
   // 'V' = direct value; 'D' = direct (dereferenced) memory; 'R' = reachable
   // memory. Previously 'D' and 'R' were both mapped to DEREF, losing the
   // distinction.
-  if (access_token == "V") {
+  if (access_token.size() != 1)
+    return false;
+  switch (access_token[0]) {
+  case 'V':
     spec.access_mode = TaintSpec::VALUE;
-  } else if (access_token == "D") {
+    break;
+  case 'D':
     spec.access_mode = TaintSpec::DIRECT_DEREF;
-  } else if (access_token == "R") {
+    break;
+  case 'R':
     spec.access_mode = TaintSpec::REACHABLE_DEREF;
-  } else {
+    break;
+  default:
     return false;
   }
 
   // Parse taint type (T = tainted, U = uninitialized)
-  if (taint_token == "T") {
+  if (taint_token.size() != 1)
+    return false;
+  switch (taint_token[0]) {
+  case 'T':
     spec.taint_type = TaintSpec::TAINTED;
-  } else if (taint_token == "U") {
+    break;
+  case 'U':
     spec.taint_type = TaintSpec::UNINITIALIZED;
-  } else {
+    break;
+  default:
     return false;
   }
 

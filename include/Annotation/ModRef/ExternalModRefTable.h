@@ -1,20 +1,17 @@
 #pragma once
 
+#include "Annotation/Detail/FastStringMap.h"
 #include "Annotation/ModRef/ModRefEffectSummary.h"
 
 #include <cstddef>
-#include <string>
-#include <unordered_map>
 
-namespace llvm {
-class StringRef;
-} // namespace llvm
+#include <llvm/ADT/StringRef.h>
 
 namespace annotation {
 
 class ExternalModRefTable {
 private:
-  using MapType = std::unordered_map<std::string, ModRefEffectSummary>;
+  using MapType = annotation::detail::OwnedStringMap<ModRefEffectSummary>;
   MapType table;
 
   static ExternalModRefTable buildTable(const llvm::StringRef &);
@@ -27,7 +24,9 @@ public:
 
   ExternalModRefTable() = default;
 
-  const ModRefEffectSummary *lookup(const llvm::StringRef &) const;
+  const ModRefEffectSummary *lookup(const llvm::StringRef &name) const {
+    return table.findPtr(name);
+  }
 
   const_iterator begin() const { return table.begin(); }
   const_iterator end() const { return table.end(); }

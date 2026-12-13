@@ -1,39 +1,88 @@
 #include "Annotation/APISpec.h"
 
 #include <cctype>
-#include <fstream>
-#include <sstream>
+#include <limits>
 
+#include <llvm/ADT/StringSwitch.h>
+#include <llvm/Support/MemoryBuffer.h>
 #include <llvm/Support/raw_ostream.h>
 
 using namespace lotus;
 
 namespace {
-// Trims whitespace from both ends of a string.
-static inline std::string trim(const std::string &s) {
-  size_t b = 0;
-  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b])))
-    ++b;
-  size_t e = s.size();
-  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1])))
-    --e;
-  return s.substr(b, e - b);
+static inline bool isAsciiSpace(char c) {
+  return std::isspace(static_cast<unsigned char>(c)) != 0;
 }
 
-// Returns true if the line is a comment (starts with #) or blank.
-static inline bool isCommentOrBlank(const std::string &line) {
-  for (char c : line) {
-    if (!std::isspace(static_cast<unsigned char>(c))) {
-      return c == '#';
+static inline llvm::StringRef trimRef(llvm::StringRef s) {
+  size_t b = 0;
+  const size_t n = s.size();
+  while (b < n && isAsciiSpace(s[b]))
+    ++b;
+  size_t e = n;
+  while (e > b && isAsciiSpace(s[e - 1]))
+    --e;
+  return s.slice(b, e);
+}
+
+static inline llvm::StringRef nextToken(llvm::StringRef &s) {
+  const size_t n = s.size();
+  size_t i = 0;
+  while (i < n && isAsciiSpace(s[i]))
+    ++i;
+  if (i == n) {
+    s = llvm::StringRef();
+    return llvm::StringRef();
+  }
+  size_t start = i;
+  while (i < n && !isAsciiSpace(s[i]))
+    ++i;
+  llvm::StringRef tok = s.slice(start, i);
+  s = s.drop_front(i);
+  return tok;
+}
+
+static inline bool parseBoundedArgIndex(llvm::StringRef suffix, int &idx,
+                                        bool warnOutOfRange) {
+  if (suffix.empty())
+    return false;
+  size_t pos = 0;
+  bool negative = false;
+  if (suffix[0] == '-' || suffix[0] == '+') {
+    negative = (suffix[0] == '-');
+    pos = 1;
+    if (pos == suffix.size())
+      return false;
+  }
+  long long val = 0;
+  bool overflow = false;
+  for (; pos < suffix.size(); ++pos) {
+    char c = suffix[pos];
+    if (c < '0' || c > '9')
+      return false;
+    if (!overflow) {
+      val = val * 10 + (c - '0');
+      if (val > 256)
+        overflow = true;
     }
   }
+  if (negative)
+    val = -val;
+  if (overflow || val < 0 || val > 255) {
+    if (warnOutOfRange) {
+      llvm::errs() << "[APISpec] Warning: argument index " << suffix
+                   << " out of range [0,255]\n";
+    }
+    return false;
+  }
+  idx = static_cast<int>(val);
   return true;
 }
 } // namespace
 
 // Converts a string token to a SpecOpKind enum value.
 // Returns false via the out-parameter if the token is unrecognised.
-static bool toOpKind(const std::string &tok, SpecOpKind &out) {
+static bool toOpKind(llvm::StringRef tok, SpecOpKind &out) {
   if (tok == "IGNORE") {
     out = SpecOpKind::Ignore;
     return true;
@@ -66,33 +115,68 @@ static bool toOpKind(const std::string &tok, SpecOpKind &out) {
 }
 
 // Converts a string to a QualifierKind enum value.
-static QualifierKind toQualifier(const std::string &q) {
-  if (q == "V")
-    return QualifierKind::Value;
-  if (q == "R")
-    return QualifierKind::Region;
-  if (q == "D")
-    return QualifierKind::Data;
+static QualifierKind toQualifier(llvm::StringRef q) {
+  if (q.size() == 1) {
+    switch (q[0]) {
+    case 'V':
+      return QualifierKind::Value;
+    case 'R':
+      return QualifierKind::Region;
+    case 'D':
+      return QualifierKind::Data;
+    default:
+      break;
+    }
+  }
   return QualifierKind::Unknown;
+}
+
+APISpec::APISpec(const APISpec &other) : nameToSpec(other.nameToSpec) {
+  rebuildLookupIndex();
+}
+
+APISpec &APISpec::operator=(const APISpec &other) {
+  if (this != &other) {
+    nameToSpec = other.nameToSpec;
+    rebuildLookupIndex();
+  }
+  return *this;
+}
+
+void APISpec::rebuildLookupIndex() {
+  lookupIndex.clear();
+  lookupIndex.reserve(nameToSpec.size());
+  for (auto &kv : nameToSpec)
+    lookupIndex.insertOrAssign(kv.first, &kv.second);
+}
+
+FunctionSpec &APISpec::getOrCreateSpec(llvm::StringRef name) {
+  if (FunctionSpec *const *existing = lookupIndex.findPtr(name))
+    return **existing;
+  auto it = nameToSpec.emplace(name.str(), FunctionSpec{}).first;
+  if (it->second.functionName.empty())
+    it->second.functionName = it->first;
+  lookupIndex.insertOrAssign(it->first, &it->second);
+  return it->second;
 }
 
 // Parses a line from the API specification file.
 // Returns true if parsing was successful, false otherwise.
-bool APISpec::parseLine(const std::string &line, std::string &outFunc,
+bool APISpec::parseLine(llvm::StringRef line, llvm::StringRef &outFunc,
                         SpecOpKind &outOp,
-                        std::vector<std::string> &outTokens) {
-  outFunc.clear();
+                        llvm::SmallVectorImpl<llvm::StringRef> &outTokens) {
+  outFunc = llvm::StringRef();
   outTokens.clear();
 
-  std::string s = trim(line);
-  if (s.empty() || isCommentOrBlank(s))
+  llvm::StringRef s = trimRef(line);
+  if (s.empty() || s.front() == '#')
     return false;
 
-  std::istringstream iss(s);
-  std::string func, op;
-  if (!(iss >> func))
+  llvm::StringRef func = nextToken(s);
+  if (func.empty())
     return false;
-  if (!(iss >> op))
+  llvm::StringRef op = nextToken(s);
+  if (op.empty())
     return false;
 
   if (!toOpKind(op, outOp)) {
@@ -103,15 +187,18 @@ bool APISpec::parseLine(const std::string &line, std::string &outFunc,
 
   outFunc = func;
 
-  std::string tok;
-  while (iss >> tok)
+  while (true) {
+    llvm::StringRef tok = nextToken(s);
+    if (tok.empty())
+      break;
     outTokens.push_back(tok);
+  }
   return true;
 }
 
 // Parses a value selector token (e.g., "Ret", "Arg0", "AfterArg2").
 // Returns an invalid selector (isValid=false) on any parse error.
-ValueSelector APISpec::parseSelector(const std::string &token) {
+ValueSelector APISpec::parseSelector(llvm::StringRef token) {
   if (token == "Ret")
     return ValueSelector{SelectorKind::Ret, -1, true};
   if (token == "STATIC")
@@ -119,29 +206,10 @@ ValueSelector APISpec::parseSelector(const std::string &token) {
   if (token == "NULL")
     return ValueSelector{SelectorKind::Null, -1, true};
 
-  auto parseArgIndex = [](const std::string &suffix, int &idx) -> bool {
-    if (suffix.empty())
-      return false;
-    try {
-      size_t pos = 0;
-      long val = std::stol(suffix, &pos);
-      if (pos != suffix.size())
-        return false; // trailing garbage
-      if (val < 0 || val > 255) {
-        llvm::errs() << "[APISpec] Warning: argument index " << val
-                     << " out of range [0,255]\n";
-        return false;
-      }
-      idx = static_cast<int>(val);
-      return true;
-    } catch (...) {
-      return false;
-    }
-  };
-
-  if (token.rfind("AfterArg", 0) == 0) {
+  llvm::StringRef rest = token;
+  if (rest.consume_front("AfterArg")) {
     int idx = -1;
-    if (!parseArgIndex(token.substr(8), idx)) {
+    if (!parseBoundedArgIndex(rest, idx, true)) {
       llvm::errs() << "[APISpec] Warning: malformed selector '" << token
                    << "'\n";
       return ValueSelector{SelectorKind::Ret, -1, false};
@@ -149,9 +217,9 @@ ValueSelector APISpec::parseSelector(const std::string &token) {
     return ValueSelector{SelectorKind::AfterArg, idx, true};
   }
 
-  if (token.rfind("Arg", 0) == 0) {
+  if (rest.consume_front("Arg")) {
     int idx = -1;
-    if (!parseArgIndex(token.substr(3), idx)) {
+    if (!parseBoundedArgIndex(rest, idx, true)) {
       llvm::errs() << "[APISpec] Warning: malformed selector '" << token
                    << "'\n";
       return ValueSelector{SelectorKind::Ret, -1, false};
@@ -165,28 +233,23 @@ ValueSelector APISpec::parseSelector(const std::string &token) {
 }
 
 // Parses a qualifier token (V, R, D).
-QualifierKind APISpec::parseQualifier(const std::string &token) {
+QualifierKind APISpec::parseQualifier(llvm::StringRef token) {
   return toQualifier(token);
 }
 
 // Applies ALLOC operation to a function specification.
 void APISpec::applyAlloc(FunctionSpec &spec,
-                         const std::vector<std::string> &tokens) {
+                         const llvm::SmallVectorImpl<llvm::StringRef> &tokens) {
   spec.isAllocator = true;
   AllocEffect eff;
   eff.sizeArgIndex = -1;
   // Some ALLOC lines provide an ArgN hint, e.g., "malloc ALLOC Arg0".
-  if (!tokens.empty() && tokens[0].rfind("Arg", 0) == 0) {
-    try {
-      const std::string suffix = tokens[0].substr(3);
-      size_t pos = 0;
-      long val = std::stol(suffix, &pos);
-      // pos must equal the full suffix length (no trailing garbage),
-      // and the index must fit in uint8_t.
-      if (pos == suffix.size() && val >= 0 && val <= 255)
-        eff.sizeArgIndex = static_cast<int>(val);
-    } catch (...) {
-      eff.sizeArgIndex = -1;
+  if (!tokens.empty()) {
+    llvm::StringRef hint = tokens[0];
+    if (hint.consume_front("Arg")) {
+      int val = -1;
+      if (parseBoundedArgIndex(hint, val, false))
+        eff.sizeArgIndex = val;
     }
   }
   // Optional output destination, e.g. "posix_memalign ALLOC Arg2 OUT Arg0".
@@ -205,7 +268,7 @@ void APISpec::applyAlloc(FunctionSpec &spec,
 // Applies COPY operation to a function specification.
 // Returns false and emits a warning if the token count is insufficient.
 bool APISpec::applyCopy(FunctionSpec &spec,
-                        const std::vector<std::string> &tokens) {
+                        const llvm::SmallVectorImpl<llvm::StringRef> &tokens) {
   // Expect pattern: COPY <DstSel> <DstQual> <SrcSel> <SrcQual>
   if (tokens.size() < 4) {
     llvm::errs() << "[APISpec] Warning: COPY for '" << spec.functionName
@@ -238,7 +301,7 @@ void APISpec::applyExit(FunctionSpec &spec) { spec.isExit = true; }
 // Applies MOD or REF operation to a function specification.
 // Returns false and emits a warning if the token count is insufficient.
 bool APISpec::applyModRef(FunctionSpec &spec, SpecOpKind op,
-                          const std::vector<std::string> &tokens) {
+                          const llvm::SmallVectorImpl<llvm::StringRef> &tokens) {
   // Expect: (MOD|REF) <Sel> <Qual>
   if (tokens.size() < 2) {
     llvm::errs() << "[APISpec] Warning: MOD/REF for '" << spec.functionName
@@ -271,21 +334,25 @@ static void warnConflicts(const FunctionSpec &spec) {
 // Loads API specification from a single file.
 bool APISpec::loadFile(const std::string &path, std::string &errorMessage) {
   errorMessage.clear();
-  std::ifstream in(path);
-  if (!in.is_open()) {
+  auto bufferOrErr = llvm::MemoryBuffer::getFile(path);
+  if (!bufferOrErr) {
     errorMessage = "Failed to open spec file: " + path;
     return false;
   }
-  std::string line;
-  while (std::getline(in, line)) {
-    std::string func;
+  llvm::StringRef remaining = (*bufferOrErr)->getBuffer();
+  llvm::SmallVector<llvm::StringRef, 8> toks;
+  while (!remaining.empty()) {
+    auto split = remaining.split('\n');
+    llvm::StringRef line = split.first;
+    remaining = split.second;
+    if (!line.empty() && line.back() == '\r')
+      line = line.drop_back();
+
+    llvm::StringRef func;
     SpecOpKind op;
-    std::vector<std::string> toks;
     if (!parseLine(line, func, op, toks))
       continue;
-    auto &spec = nameToSpec[func];
-    if (spec.functionName.empty())
-      spec.functionName = func;
+    auto &spec = getOrCreateSpec(func);
     switch (op) {
     case SpecOpKind::Ignore:
       applyIgnore(spec);
@@ -325,41 +392,9 @@ bool APISpec::loadFiles(const std::vector<std::string> &paths,
   return true;
 }
 
-// Returns the function specification for the given function name.
-const FunctionSpec *APISpec::get(const std::string &functionName) const {
-  auto it = nameToSpec.find(functionName);
-  if (it == nameToSpec.end())
-    return nullptr;
-  return &it->second;
-}
-
-// Returns true if the function is marked as ignored.
-bool APISpec::isIgnored(const std::string &functionName) const {
-  auto *s = get(functionName);
-  return s && s->isIgnored;
-}
-
-// Returns true if the function is marked as an exit function.
-bool APISpec::isExitLike(const std::string &functionName) const {
-  auto *s = get(functionName);
-  return s && s->isExit;
-}
-
-// Returns true if the function is marked as an allocator.
-bool APISpec::isAllocatorLike(const std::string &functionName) const {
-  auto *s = get(functionName);
-  return s && s->isAllocator;
-}
-
-// Returns true if the function is marked as a deallocator.
-bool APISpec::isDeallocatorLike(const std::string &functionName) const {
-  auto *s = get(functionName);
-  return s && s->isDeallocator;
-}
-
 // Returns the copy effects for the given function.
 std::vector<CopyEffect>
-APISpec::getCopies(const std::string &functionName) const {
+APISpec::getCopies(llvm::StringRef functionName) const {
   auto *s = get(functionName);
   if (!s)
     return {};
@@ -368,7 +403,7 @@ APISpec::getCopies(const std::string &functionName) const {
 
 // Returns the mod/ref effects for the given function.
 std::vector<ModRefEffect>
-APISpec::getModRefs(const std::string &functionName) const {
+APISpec::getModRefs(llvm::StringRef functionName) const {
   auto *s = get(functionName);
   if (!s)
     return {};
@@ -378,5 +413,8 @@ APISpec::getModRefs(const std::string &functionName) const {
 void APISpec::addOrReplaceSpec(const FunctionSpec &spec) {
   if (spec.functionName.empty())
     return;
-  nameToSpec[spec.functionName] = spec;
+  auto res = nameToSpec.emplace(spec.functionName, spec);
+  if (!res.second)
+    res.first->second = spec;
+  lookupIndex.insertOrAssign(res.first->first, &res.first->second);
 }
