@@ -9,6 +9,7 @@
 #include "Dataflow/APA/Domains/AffineTransfer.h"
 #include "Dataflow/APA/Domains/ConstantPropagationDomain.h"
 #include "Dataflow/APA/Domains/ExpressionKey.h"
+#include "Dataflow/APA/Domains/KnownBitsDomain.h"
 #include "Dataflow/APA/Domains/NonNullDomain.h"
 #include "Dataflow/APA/Domains/SignDomain.h"
 #include "Dataflow/Tooling/ToolSupport.h"
@@ -35,11 +36,14 @@ const char *toString(ADTRejectionReason R);
 std::string formatExpressionKey(const ExpressionKey &Key);
 std::string formatValueLatticeElement(const ConstantPropagationValue &Val);
 std::string formatSignValue(SignValue Val);
+std::string formatKnownBitsValue(const KnownBitsValue &Val);
 std::string serializeAffine(const AffineRelation &R);
 
 std::string formatTransfer(const llvm::Instruction *I,
                            const lotus::dataflow_tool::ValueIdMap &ValueToId);
 std::string formatTransfer(const NonNullEdgeTransfer &Transfer,
+                           const lotus::dataflow_tool::ValueIdMap &ValueToId);
+std::string formatTransfer(const KnownBitsEdgeTransfer &Transfer,
                            const lotus::dataflow_tool::ValueIdMap &ValueToId);
 std::string formatTransfer(const AffineEdgeTransfer &Transfer,
                            const lotus::dataflow_tool::ValueIdMap &ValueToId);

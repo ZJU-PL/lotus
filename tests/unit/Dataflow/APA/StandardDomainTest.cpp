@@ -2,6 +2,7 @@
 #include "Dataflow/APA/Domains/AffineRelationDomain.h"
 #include "Dataflow/APA/Domains/AvailableExpressionsDomain.h"
 #include "Dataflow/APA/Domains/ConstantPropagationDomain.h"
+#include "Dataflow/APA/Domains/KnownBitsDomain.h"
 #include "Dataflow/APA/Domains/LocksetDomain.h"
 #include "Dataflow/APA/Domains/NonNullDomain.h"
 #include "Dataflow/APA/Domains/ReachabilityDomain.h"
@@ -83,6 +84,45 @@ TEST(APADomain, SignDomainSatisfiesJoinSemilatticeLaws) {
   elimination::SignMap Positive{{Key, elimination::SignValue::positive()}};
   elimination::SignMap Either{{Key, elimination::SignValue::nonZero()}};
   expectJoinSemilatticeLaws(Domain, Negative, Positive, Either);
+}
+
+TEST(APADomain, KnownBitsDomainSatisfiesJoinSemilatticeLaws) {
+  elimination::KnownBitsDomain Domain;
+  auto *Key = reinterpret_cast<const llvm::Value *>(std::uintptr_t{1});
+  auto *Other = reinterpret_cast<const llvm::Value *>(std::uintptr_t{2});
+  elimination::KnownBitsState EvenZero{
+      {Key, elimination::KnownBitsValue::constant(32, 4)}};
+  elimination::KnownBitsState EvenSix{
+      {Key, elimination::KnownBitsValue::constant(32, 6)}};
+  elimination::KnownBitsState Odd{
+      {Key, elimination::KnownBitsValue::constant(32, 5)},
+      {Other, elimination::KnownBitsValue::unknown(8)}};
+
+  expectJoinSemilatticeLaws(Domain, EvenZero, EvenSix, Odd);
+
+  const auto JoinedEvens = Domain.join(EvenZero, EvenSix);
+  const auto *JoinedVal = JoinedEvens.lookup(Key);
+  ASSERT_NE(JoinedVal, nullptr);
+  EXPECT_EQ(JoinedVal->zeroMask(), llvm::APInt(32, ~6u));
+  EXPECT_EQ(JoinedVal->oneMask(), llvm::APInt(32, 4u));
+
+  // Mismatched bitwidths join cleanly and associatively to TopAny.
+  const auto W8 = elimination::KnownBitsValue::constant(8, 3);
+  const auto W32 = elimination::KnownBitsValue::constant(32, 3);
+  const auto W16 = elimination::KnownBitsValue::constant(16, 3);
+  EXPECT_EQ(elimination::KnownBitsValue::join(
+                elimination::KnownBitsValue::join(W8, W32), W16),
+            elimination::KnownBitsValue::topAny());
+  EXPECT_EQ(elimination::KnownBitsValue::join(
+                W8, elimination::KnownBitsValue::join(W32, W16)),
+            elimination::KnownBitsValue::topAny());
+
+  // Conflicting bit constraints meet to Bottom.
+  const auto EvenMask = elimination::KnownBitsValue::fromMasks(
+      llvm::APInt(32, 1), llvm::APInt(32, 0));
+  const auto OddMask = elimination::KnownBitsValue::fromMasks(
+      llvm::APInt(32, 0), llvm::APInt(32, 1));
+  EXPECT_TRUE(elimination::KnownBitsValue::meet(EvenMask, OddMask).isBottom());
 }
 
 TEST(APADomain, UninitializedVariablesIsAMayUnionDomain) {
@@ -214,6 +254,9 @@ static_assert(elimination::IsAPAAbstractDomain<
               "reaching definitions must satisfy the APA domain contract");
 static_assert(elimination::IsAPAAbstractDomain<elimination::SignDomain>::value,
               "sign must satisfy the APA domain contract");
+static_assert(
+    elimination::IsAPAAbstractDomain<elimination::KnownBitsDomain>::value,
+    "known bits must satisfy the APA domain contract");
 static_assert(elimination::IsAPAAbstractDomain<
                   elimination::UninitializedVariablesDomain>::value,
               "uninitialized variables must satisfy the APA domain contract");

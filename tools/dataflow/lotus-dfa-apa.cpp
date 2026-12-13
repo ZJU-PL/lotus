@@ -23,9 +23,10 @@ static cl::opt<std::string> AnalysisOpt(
     "analysis",
     cl::desc("Analysis: reachable (default), reaching_defs, uninitialized, "
              "constant_prop, available_exprs, affine, lockset, nonnull, sign, "
-             "inter_reaching_defs, inter_uninitialized, "
+             "known_bits, inter_reaching_defs, inter_uninitialized, "
              "inter_constant_prop, inter_available_exprs, inter_reachable, "
-             "inter_lockset, inter_nonnull, inter_sign, inter_affine"),
+             "inter_lockset, inter_nonnull, inter_sign, inter_known_bits, "
+             "inter_affine"),
     cl::init("reachable"));
 static cl::opt<std::string>
     EntryFunctionOpt("entry-function",
@@ -126,10 +127,6 @@ static cl::opt<bool>
     MeasurePeakOpt("measure-peak",
                    cl::desc("Record peak construction nodes (slower)"),
                    cl::init(false));
-static cl::opt<unsigned>
-    MaxFuncInsts("max-func-insts",
-                 cl::desc("Skip functions with more instructions (0 = no cap)"),
-                 cl::init(0));
 static cl::opt<unsigned>
     EanMinNodes("ean-min-nodes",
                 cl::desc("Invocation gate: run EAN only if raw batch has >= N "
@@ -234,7 +231,6 @@ int main(int argc, char **argv) {
   Opts.EanNodeLimit = EanNodeLimit;
   Opts.EanTimeLimit = EanTimeLimit;
   Opts.MeasurePeak = MeasurePeakOpt;
-  Opts.MaxFuncInsts = MaxFuncInsts;
   Opts.EanMinNodes = EanMinNodes;
   Opts.InterpRepeat = InterpRepeat;
   Opts.InterEngine = InterEngineOpt;

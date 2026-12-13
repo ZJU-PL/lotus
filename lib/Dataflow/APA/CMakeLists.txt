@@ -6,6 +6,7 @@
 set(APA_SOURCES
   Domains/AffineRelationDomain.cpp
   Domains/AffineTransfer.cpp
+  Domains/KnownBitsTransfer.cpp
   Passes/EliminationPasses.cpp
   Analyses/Intra/Reachability.cpp
   Analyses/Intra/ConstantPropagation.cpp
@@ -15,6 +16,7 @@ set(APA_SOURCES
   Analyses/Intra/Lockset.cpp
   Analyses/Intra/NonNull.cpp
   Analyses/Intra/Sign.cpp
+  Analyses/Intra/KnownBits.cpp
   Analyses/Intra/AffineEqualities.cpp
   Analyses/Inter/Reachability.cpp
   Analyses/Inter/AvailableExpressions.cpp
@@ -23,6 +25,7 @@ set(APA_SOURCES
   Analyses/Inter/NonNull.cpp
   Analyses/Inter/ReachingDefinitions.cpp
   Analyses/Inter/Sign.cpp
+  Analyses/Inter/KnownBits.cpp
   Analyses/Inter/UninitializedVariables.cpp
   Analyses/Inter/AffineEqualities.cpp
 )

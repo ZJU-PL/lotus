@@ -56,6 +56,11 @@ cl::opt<bool> ElimSignPrint("elim-sign-print",
                             cl::desc("Print elimination sign-analysis facts"),
                             cl::init(false));
 
+cl::opt<bool>
+    ElimKnownBitsPrint("elim-known-bits-print",
+                       cl::desc("Print elimination known-bits facts"),
+                       cl::init(false));
+
 cl::opt<bool> ElimUseMemorySSA(
     "elim-use-memssa",
     cl::desc("Use MemorySSA to refine elimination memory analyses"),
@@ -226,6 +231,28 @@ template <typename SetT> void printExprSet(raw_ostream &OS, const SetT &Set) {
       printValueShort(OS, Key.Ops[I]);
     }
     OS << ")";
+  }
+  OS << "}";
+}
+
+void printKnownBitsState(raw_ostream &OS, const KnownBitsState &State) {
+  if (!State.isReachable()) {
+    OS << "bottom";
+    return;
+  }
+  if (State.empty()) {
+    OS << "{}";
+    return;
+  }
+  OS << "{";
+  bool First = true;
+  for (const auto &Entry : State) {
+    if (!First) {
+      OS << ", ";
+    }
+    First = false;
+    printValueShort(OS, Entry.first);
+    OS << "=" << Entry.second.toString();
   }
   OS << "}";
 }
@@ -577,6 +604,34 @@ bool ElimSignPass::runOnFunction(Function &F) {
   return false;
 }
 
+void ElimKnownBitsPass::getAnalysisUsage(AnalysisUsage &AU) const {
+  AU.setPreservesAll();
+}
+
+bool ElimKnownBitsPass::runOnFunction(Function &F) {
+  Result = runIntraElimKnownBits(&F, getElimOptions());
+  if (ElimKnownBitsPrint) {
+    errs() << "== Elimination KnownBits Analysis: " << F.getName() << " ==\n";
+    printSolveMetadata(errs(), Result);
+    for (auto &BB : F) {
+      for (auto &I : BB) {
+        errs() << "  ";
+        I.print(errs());
+        errs() << " :: ";
+        if (const auto *Fact = Result.tryIN(&I)) {
+          printKnownBitsState(errs(), *Fact);
+        } else {
+          const KnownBitsState Empty{};
+          printKnownBitsState(errs(), Empty);
+        }
+        errs() << "\n";
+      }
+    }
+    errs() << "\n";
+  }
+  return false;
+}
+
 char ElimReachabilityPass::ID = 0;
 static RegisterPass<ElimReachabilityPass>
     X("elim-reachable", "Elimination-based reachability (intra)");
@@ -608,5 +663,9 @@ static RegisterPass<ElimNonNullPass> NN("elim-nonnull",
 char ElimSignPass::ID = 0;
 static RegisterPass<ElimSignPass> SA("elim-sign",
                                      "Elimination-based sign analysis (intra)");
+
+char ElimKnownBitsPass::ID = 0;
+static RegisterPass<ElimKnownBitsPass>
+    KB("elim-known-bits", "Elimination-based known-bits analysis (intra)");
 
 } // namespace elimination

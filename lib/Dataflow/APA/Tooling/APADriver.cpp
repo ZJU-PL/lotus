@@ -7,6 +7,7 @@
 #include "Dataflow/APA/Analyses/Inter/AffineEqualities.h"
 #include "Dataflow/APA/Analyses/Inter/AvailableExpressions.h"
 #include "Dataflow/APA/Analyses/Inter/ConstantPropagation.h"
+#include "Dataflow/APA/Analyses/Inter/KnownBits.h"
 #include "Dataflow/APA/Analyses/Inter/Lockset.h"
 #include "Dataflow/APA/Analyses/Inter/NonNull.h"
 #include "Dataflow/APA/Analyses/Inter/Reachability.h"
@@ -16,6 +17,7 @@
 #include "Dataflow/APA/Analyses/Intra/AffineEqualities.h"
 #include "Dataflow/APA/Analyses/Intra/AvailableExpressions.h"
 #include "Dataflow/APA/Analyses/Intra/ConstantPropagation.h"
+#include "Dataflow/APA/Analyses/Intra/KnownBits.h"
 #include "Dataflow/APA/Analyses/Intra/Lockset.h"
 #include "Dataflow/APA/Analyses/Intra/NonNull.h"
 #include "Dataflow/APA/Analyses/Intra/Reachability.h"
@@ -498,6 +500,25 @@ void runInterSummarySign(raw_ostream &OS, Module &M, Function &Entry,
       });
 }
 
+void runInterSummaryKnownBits(raw_ostream &OS, Module &M, Function &Entry,
+                              const APADriverOptions &Opts,
+                              APADriverState &State) {
+  auto SummaryOpts = buildInterSummaryOpts(Opts);
+  runInterSummaryAnalysis(
+      OS, M, Entry, Opts, State,
+      [&](Function &F) {
+        return elimination::runInterSummaryElimKnownBits(&F, nullptr,
+                                                         SummaryOpts);
+      },
+      [&](const auto &Key, const auto &Result, const auto &ValueToId) {
+        lotus::dataflow_tool::formatValueMap(
+            OS, Result.IN(Key), ValueToId,
+            [](const elimination::KnownBitsValue &Value) {
+              return formatKnownBitsValue(Value);
+            });
+      });
+}
+
 template <typename Runner>
 void runSetIntraAnalysis(raw_ostream &OS, const FunctionView &View,
                          const elimination::EliminationOptions &ElimOpts,
@@ -673,6 +694,23 @@ void runSign(raw_ostream &OS, const FunctionView &View,
       });
 }
 
+void runKnownBits(raw_ostream &OS, const FunctionView &View,
+                  const elimination::EliminationOptions &ElimOpts,
+                  const APADriverOptions &Opts, APADriverState &State) {
+  runAnalysis(
+      OS, View, ElimOpts, Opts, State,
+      [](Function &F, const elimination::EliminationOptions &EliminationOpts) {
+        return elimination::runIntraElimKnownBits(&F, EliminationOpts);
+      },
+      [&](Instruction *I, auto &Result) {
+        lotus::dataflow_tool::formatValueMap(
+            OS, Result.IN(I), View.ValueToId,
+            [](const elimination::KnownBitsValue &Value) {
+              return formatKnownBitsValue(Value);
+            });
+      });
+}
+
 void runReachable(raw_ostream &OS, const FunctionView &View,
                   const elimination::EliminationOptions &ElimOpts,
                   const APADriverOptions &Opts, APADriverState &State) {
@@ -795,6 +833,23 @@ void runInterSign(raw_ostream &OS, Module &M, Function &Entry,
       [](elimination::SignValue Value) { return formatSignValue(Value); });
 }
 
+void runInterKnownBits(raw_ostream &OS, Module &M, Function &Entry,
+                       const APADriverOptions &Opts, APADriverState &State) {
+  if (Opts.InterEngine == "expanded") {
+    runInterSummaryKnownBits(OS, M, Entry, Opts, State);
+    return;
+  }
+  runMapInterAnalysis(
+      OS, M, Entry, Opts, State,
+      [&Opts](Function &F) {
+        return elimination::runInterElimKnownBits(&F, nullptr,
+                                                  buildElimOpts(Opts));
+      },
+      [](const elimination::KnownBitsValue &Value) {
+        return formatKnownBitsValue(Value);
+      });
+}
+
 void runInterReachable(raw_ostream &OS, Module &M, Function &Entry,
                        const APADriverOptions &Opts, APADriverState &State) {
   if (Opts.InterEngine == "expanded") {
@@ -861,6 +916,7 @@ const AnalysisHandler Handlers[] = {
     {"lockset", false, &runLockset, nullptr},
     {"nonnull", false, &runNonNull, nullptr},
     {"sign", false, &runSign, nullptr},
+    {"known_bits", false, &runKnownBits, nullptr},
     {"inter_reaching_defs", true, nullptr, &runInterReachingDefinitions},
     {"inter_uninitialized", true, nullptr, &runInterUninitialized},
     {"inter_constant_prop", true, nullptr, &runInterConstantPropagation},
@@ -869,6 +925,7 @@ const AnalysisHandler Handlers[] = {
     {"inter_lockset", true, nullptr, &runInterLockset},
     {"inter_nonnull", true, nullptr, &runInterNonNull},
     {"inter_sign", true, nullptr, &runInterSign},
+    {"inter_known_bits", true, nullptr, &runInterKnownBits},
     {"inter_affine", true, nullptr, &runInterAffine},
 };
 
@@ -911,8 +968,8 @@ int runApaDriver(Module &M, raw_ostream &OS, const APADriverOptions &Opts) {
   OS << "[elim] clients=" << Opts.Analysis << ", method=" << Opts.ElimMethod
      << ", ordering=" << Opts.Ordering << ", ean=" << (Opts.Ean ? "on" : "off")
      << ", ean_laws=" << Opts.EanLaws
-     << ", ean_min_nodes=" << Opts.EanMinNodes << ", interp_repeat=" << Opts.InterpRepeat
-     << ", max_func_insts=" << Opts.MaxFuncInsts << "\n";
+     << ", ean_min_nodes=" << Opts.EanMinNodes
+     << ", interp_repeat=" << Opts.InterpRepeat << "\n";
 
   APADriverState State;
   const bool AnyModule =
@@ -931,21 +988,13 @@ int runApaDriver(Module &M, raw_ostream &OS, const APADriverOptions &Opts) {
     }
     Clients.front()->RunModule(OS, M, *Entry, Opts, State);
   } else {
-    std::size_t Skipped = 0;
     lotus::dataflow_tool::forEachDefinedFunction(
         M, OS, [&](const FunctionView &View) {
-          if (Opts.MaxFuncInsts != 0 && View.OrderedInsts.size() > Opts.MaxFuncInsts) {
-            OS << "  [skipped] reason=too_large insts="
-               << View.OrderedInsts.size() << "\n";
-            ++Skipped;
-            return;
-          }
           for (const AnalysisHandler *H : Clients) {
             OS << "  [client:" << H->Name << "]\n";
             H->RunFunction(OS, View, ElimOpts, Opts, State);
           }
         });
-    OS << "[summary] skipped_functions=" << Skipped << "\n";
   }
 
   return State.HadSolveError ? 1 : 0;

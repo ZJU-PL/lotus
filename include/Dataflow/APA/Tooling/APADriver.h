@@ -46,7 +46,6 @@ struct APADriverOptions {
   unsigned EanNodeLimit = 0;
   double EanTimeLimit = 0.0;
   bool MeasurePeak = false;
-  unsigned MaxFuncInsts = 0;
   unsigned EanMinNodes = 0;
   unsigned InterpRepeat = 1;
   std::string InterEngine = "context";

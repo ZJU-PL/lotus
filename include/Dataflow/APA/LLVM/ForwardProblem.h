@@ -16,28 +16,32 @@
 
 namespace elimination {
 
-// Solver-facing types for LLVM IR: nodes and transfers are instructions, while
-// the fact type is supplied by a concrete abstract domain.
+// Solver-facing types for LLVM IR: nodes are instructions, transfers default
+// to instructions (or an edge-transfer struct), and the fact type is supplied
+// by a concrete abstract domain.
 template <typename FactT,
-          typename AbstractDomainT = LegacyProblemDomain<FactT>>
+          typename AbstractDomainT = LegacyProblemDomain<FactT>,
+          typename TransferT = llvm::Instruction *>
 struct LLVMAnalysisTypes {
   using n_t = llvm::Instruction *;
   using fact_t = FactT;
-  using transfer_t = llvm::Instruction *;
+  using transfer_t = TransferT;
   using abstract_domain_t = AbstractDomainT;
 };
 
 // LLVM-backed intraprocedural elimination problem for a single function.
 // - Nodes are LLVM instructions.
-// - Edge transfer defaults to the source instruction (forward IN facts).
+// - Edge transfer defaults to the source instruction (forward IN facts) or
+//   TransferT{Src, Dst} for explicit edge transfers.
 // - Dominator-based reducible information is provided for ADT algorithms.
 template <typename FactT,
-          typename AbstractDomainT = LegacyProblemDomain<FactT>>
+          typename AbstractDomainT = LegacyProblemDomain<FactT>,
+          typename TransferT = llvm::Instruction *>
 class LLVMIntraEliminationProblem
     : public IntraReducibleEliminationProblem<
-          LLVMAnalysisTypes<FactT, AbstractDomainT>> {
+          LLVMAnalysisTypes<FactT, AbstractDomainT, TransferT>> {
 public:
-  using AnalysisTypes = LLVMAnalysisTypes<FactT, AbstractDomainT>;
+  using AnalysisTypes = LLVMAnalysisTypes<FactT, AbstractDomainT, TransferT>;
   using Base = IntraReducibleEliminationProblem<AnalysisTypes>;
   using n_t = typename Base::n_t;
   using fact_t = typename Base::fact_t;
@@ -64,9 +68,16 @@ public:
     return CFG.getSuccsOf(Node, dataflow::controlflow::FlowDirection::Forward);
   }
 
-  // By default, we associate the transfer with the source instruction so that
-  // the path expression for a node yields its IN facts (before the node runs).
-  transfer_t edgeTransfer(n_t Src, n_t /*Dst*/) const override { return Src; }
+  // By default, we associate the transfer with the source instruction (or an
+  // explicit edge-transfer pair) so path expressions yield IN facts.
+  transfer_t edgeTransfer(n_t Src, n_t Dst) const override {
+    if constexpr (std::is_same_v<transfer_t, llvm::Instruction *>) {
+      (void)Dst;
+      return Src;
+    } else {
+      return transfer_t{Src, Dst};
+    }
+  }
 
   // Reducible (ADT) support.
   std::vector<Edge> edges() const override {

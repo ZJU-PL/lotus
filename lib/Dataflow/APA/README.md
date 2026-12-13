@@ -352,6 +352,7 @@ LLVM client entry points currently include:
 - `runInterSummaryElimNonNull`
 - `runInterSummaryElimReachingDefinitions`
 - `runInterSummaryElimSign`
+- `runInterSummaryElimKnownBits`
 - `runInterSummaryElimUninitializedVariables`
 - `runInterSummaryElimLockset`
 
@@ -411,6 +412,7 @@ of `K = 2`:
 - `kDefaultInterElimReachingDefinitionsCallStringLength`
 - `kDefaultInterElimLocksetCallStringLength`
 - `kDefaultInterElimSignCallStringLength`
+- `kDefaultInterElimKnownBitsCallStringLength`
 
 `K = 0` is also supported by the generic solver and degenerates to
 context-insensitive return propagation.
@@ -430,11 +432,12 @@ paper), and serve as examples for adding additional analyses:
 - Lockset analysis (`runIntraElimLockset`)
 - Non-null propagation (`runIntraElimNonNull`)
 - Sign analysis (`runIntraElimSign`)
+- Known bits analysis (`runIntraElimKnownBits`)
 - Affine equalities (`runIntraElimAffineEqualities`)
 
 ## Interprocedural LLVM analyses
 
-All nine LLVM analyses also expose interprocedural entry points:
+All ten LLVM analyses also expose interprocedural entry points:
 
 - Reachability (`runInterElimReachability`)
 - Available expressions (`runInterElimAvailableExpressions`)
@@ -444,6 +447,7 @@ All nine LLVM analyses also expose interprocedural entry points:
 - Reaching definitions (`runInterElimReachingDefinitions`)
 - Lockset analysis (`runInterElimLockset`)
 - Sign analysis (`runInterElimSign`)
+- Known bits analysis (`runInterElimKnownBits`)
 - Affine equalities (`runInterElimAffineEqualities`)
 
 The affine domain also exposes queries independent of the solver:

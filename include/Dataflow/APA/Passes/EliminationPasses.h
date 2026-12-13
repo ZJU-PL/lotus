@@ -4,6 +4,7 @@
 
 #include "Dataflow/APA/Analyses/Intra/AvailableExpressions.h"
 #include "Dataflow/APA/Analyses/Intra/ConstantPropagation.h"
+#include "Dataflow/APA/Analyses/Intra/KnownBits.h"
 #include "Dataflow/APA/Analyses/Intra/Lockset.h"
 #include "Dataflow/APA/Analyses/Intra/NonNull.h"
 #include "Dataflow/APA/Analyses/Intra/Reachability.h"
@@ -144,6 +145,23 @@ public:
 
 private:
   SignResult Result;
+};
+
+class ElimKnownBitsPass final : public llvm::FunctionPass {
+public:
+  static char ID;
+  ElimKnownBitsPass() : llvm::FunctionPass(ID) {}
+
+  void getAnalysisUsage(llvm::AnalysisUsage &AU) const override;
+  bool runOnFunction(llvm::Function &F) override;
+  llvm::StringRef getPassName() const override {
+    return "Elimination KnownBits Analysis";
+  }
+
+  const KnownBitsResult &getResult() const { return Result; }
+
+private:
+  KnownBitsResult Result;
 };
 
 } // namespace elimination

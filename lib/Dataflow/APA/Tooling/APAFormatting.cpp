@@ -152,6 +152,10 @@ std::string formatSignValue(SignValue Val) {
   return Result;
 }
 
+std::string formatKnownBitsValue(const KnownBitsValue &Val) {
+  return Val.toString();
+}
+
 std::string serializeAffine(const AffineRelation &R) {
   if (R.bottom)
     return "bottom";
@@ -195,6 +199,12 @@ std::string formatTransfer(const Instruction *I,
 }
 
 std::string formatTransfer(const NonNullEdgeTransfer &Transfer,
+                           const lotus::dataflow_tool::ValueIdMap &ValueToId) {
+  return formatTransfer(Transfer.Src, ValueToId) + "->" +
+         formatTransfer(Transfer.Dst, ValueToId);
+}
+
+std::string formatTransfer(const KnownBitsEdgeTransfer &Transfer,
                            const lotus::dataflow_tool::ValueIdMap &ValueToId) {
   return formatTransfer(Transfer.Src, ValueToId) + "->" +
          formatTransfer(Transfer.Dst, ValueToId);
