@@ -35,6 +35,7 @@ public:
 
   void getAnalysisUsage(llvm::AnalysisUsage &AU) const override {
     AU.addRequired<llvm::LoopInfoWrapperPass>();
+    AU.addPreserved<llvm::LoopInfoWrapperPass>();
   }
 };
 

@@ -2,12 +2,16 @@
 
 #include "TestUtils/LLVMHelpers.h"
 #include "Verification/Transform/FailureDirectedTrimming/FailureDirectedTrimming.h"
+#include "Verification/Transform/FailureDirectedTrimming/FailureDirectedTrimmingImpl.h"
 
 #include "llvm/IR/CFG.h"
+#include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/LLVMContext.h"
 #include "llvm/IR/Module.h"
 #include "llvm/IR/Verifier.h"
+
+#include <chrono>
 
 using namespace llvm;
 
@@ -371,4 +375,122 @@ err:
   unsigned TrimmingAssumptions = countTrimmingAssumptions(*Foo);
   EXPECT_GT(TrimmingAssumptions, 0u) 
       << "Expected trimming assumptions to be inserted in the function";
+}
+
+TEST(FailureDirectedTrimmingPassTest, DeepDiamondExpressionDagLinearTime) {
+  LLVMContext Ctx;
+  Module M("fdtrim-dag-stress", Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
+  FunctionCallee ErrFn =
+      M.getOrInsertFunction("__VERIFIER_error", Type::getVoidTy(Ctx));
+  FunctionCallee HelperFn =
+      M.getOrInsertFunction("helper", Type::getVoidTy(Ctx));
+
+  auto *FTy = FunctionType::get(Type::getVoidTy(Ctx), {I32}, false);
+  Function *F = Function::Create(FTy, Function::ExternalLinkage, "foo", M);
+  BasicBlock *Entry = BasicBlock::Create(Ctx, "entry", F);
+  BasicBlock *Err = BasicBlock::Create(Ctx, "err", F);
+  BasicBlock *Ok = BasicBlock::Create(Ctx, "ok", F);
+
+  IRBuilder<> B(Entry);
+  B.CreateCall(HelperFn);
+  // Build a 35-level shared diamond DAG: v_{i+1} = v_i + v_i.
+  // Previously unmemoized substitution (Memo2 bug) caused O(2^35) blowup.
+  Value *Cur = F->getArg(0);
+  for (unsigned i = 0; i < 35; ++i)
+    Cur = B.CreateAdd(Cur, Cur, "d");
+  Value *Cmp = B.CreateICmpEQ(Cur, ConstantInt::get(I32, 0), "cmp");
+  B.CreateCondBr(Cmp, Err, Ok);
+
+  IRBuilder<> BE(Err);
+  BE.CreateCall(ErrFn);
+  BE.CreateUnreachable();
+
+  IRBuilder<>(Ok).CreateRetVoid();
+  ASSERT_FALSE(verifyModule(M, &errs()));
+
+  ModuleAnalysisManager MAM;
+  FailureDirectedTrimmingPass Pass;
+  auto T0 = std::chrono::steady_clock::now();
+  Pass.run(M, MAM);
+  auto ElapsedMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                       std::chrono::steady_clock::now() - T0)
+                       .count();
+
+  EXPECT_LT(ElapsedMs, 1000);
+  EXPECT_FALSE(verifyModule(M, &errs()));
+  EXPECT_GT(countTrimmingAssumptions(*F), 0u);
+}
+
+TEST(FailureDirectedTrimmingPassTest, StoreAliasingAndInterproceduralSummaries) {
+  LLVMContext Ctx;
+  auto M = lotus::unittest::parseAssembly(Ctx, R"IR(
+declare void @__VERIFIER_error()
+
+define void @leaf(i32* %p, i32* %q) {
+entry:
+  store i32 1, i32* %p
+  %v = load i32, i32* %q
+  %bad = icmp eq i32 %v, 0
+  br i1 %bad, label %err, label %ok
+err:
+  call void @__VERIFIER_error()
+  unreachable
+ok:
+  ret void
+}
+
+define void @mid(i32* %a, i32* %b) {
+entry:
+  call void @leaf(i32* %a, i32* %b)
+  ret void
+}
+
+define void @top(i32* %x, i32* %y) {
+entry:
+  call void @mid(i32* %x, i32* %y)
+  ret void
+}
+)IR");
+  ASSERT_TRUE(M);
+  ASSERT_FALSE(verifyModule(*M, &errs()));
+
+  ModuleAnalysisManager MAM;
+  FailureDirectedTrimmingPass Pass;
+  Pass.run(*M, MAM);
+
+  EXPECT_FALSE(verifyModule(*M, &errs()));
+  EXPECT_NE(M->getFunction("leaf.fdtrim.safe"), nullptr);
+  EXPECT_NE(M->getFunction("mid.fdtrim.safe"), nullptr);
+  EXPECT_NE(M->getFunction("top.fdtrim.safe"), nullptr);
+  EXPECT_TRUE(verifyCallWrapping(*M->getFunction("top"), "mid",
+                                 "mid.fdtrim.safe"));
+}
+
+TEST(FailureDirectedTrimmingPassTest, Z3QERunnerEliminatesExistsAndCaches) {
+  LLVMContext Ctx;
+  Module M("fdtrim-z3qe", Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
+  auto *FTy = FunctionType::get(Type::getVoidTy(Ctx), {I32}, false);
+  Function *F = Function::Create(FTy, Function::ExternalLinkage, "f", M);
+  Value *X = F->getArg(0);
+
+  ExprFactory EF(Ctx);
+  ExprRef VarX = EF.var(X);
+  ExprRef BV = EF.boundVar(1, I32);
+  ExprRef Zero = EF.intConst(APInt(32, 0), cast<IntegerType>(I32));
+  // exists b1. (b1 == x && x != 0)  <=>  x != 0
+  ExprRef Body = EF.and_({EF.icmp(CmpInst::ICMP_EQ, BV, VarX),
+                          EF.icmp(CmpInst::ICMP_NE, VarX, Zero)});
+  ExprRef Quant = EF.exists(1, I32, Body);
+
+  Z3QERunner Runner(EF, M);
+  ExprRef Out1 = Runner.run(Quant);
+  ASSERT_NE(Out1, nullptr);
+  EXPECT_FALSE(Out1->hasExists());
+  EXPECT_FALSE(Out1->hasBoundVar());
+
+  // Second run hits QECache and returns the exact same hash-consed node.
+  ExprRef Out2 = Runner.run(Quant);
+  EXPECT_EQ(Out1, Out2);
 }

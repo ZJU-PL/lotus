@@ -8,6 +8,7 @@
 
 #include "Verification/Transform/DevirtFunctions.h"
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
@@ -18,7 +19,7 @@
 #include "llvm/Transforms/Utils/CallPromotionUtils.h"
 
 #include <algorithm>
-#include <unordered_map>
+#include <utility>
 
 using namespace llvm;
 
@@ -49,7 +50,6 @@ void splitNullGuardForCallInst(CallInst *CI, CallInst *&nonNullCall,
   if (!ptrTy)
     return;
 
-  Instruction *splitBefore = nullptr;
   auto *nullPtr = ConstantPointerNull::get(ptrTy);
   auto *cmpNull =
       new ICmpInst(CI, ICmpInst::ICMP_EQ, calledOp, nullPtr, "devirt.isnull");
@@ -80,7 +80,6 @@ void splitNullGuardForCallInst(CallInst *CI, CallInst *&nonNullCall,
     phi->addIncoming(CI, nonNullBB);
     phiOut = phi;
   }
-  (void)splitBefore;
 }
 
 } // namespace
@@ -109,12 +108,7 @@ bool devirtualizeIndirectCalls(Module &M,
     }
   };
 
-  std::unordered_map<const Function *, unsigned> funcOrder;
-  unsigned idx = 0;
-  for (const Function &F : M)
-    funcOrder.emplace(&F, idx++);
-
-  std::vector<CallBase *> worklist;
+  SmallVector<CallBase *, 32> worklist;
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
@@ -125,15 +119,33 @@ bool devirtualizeIndirectCalls(Module &M,
       }
     }
   }
+  if (worklist.empty())
+    return false;
+
+  // Build module function order lazily only if multi-target sorting is needed.
+  DenseMap<const Function *, unsigned> funcOrder;
+  bool funcOrderBuilt = false;
+  auto ensureFuncOrder = [&]() {
+    if (funcOrderBuilt)
+      return;
+    funcOrder.reserve(M.size());
+    unsigned idx = 0;
+    for (const Function &F : M)
+      funcOrder.try_emplace(&F, idx++);
+    funcOrderBuilt = true;
+  };
 
   bool changed = false;
+  std::vector<Function *> targets;
+  SmallVector<std::pair<unsigned, Function *>, 16> orderedTargets;
+
   for (CallBase *CB : worklist) {
     if (!CB || !CB->getParent())
       continue;
     if (stats)
       ++stats->numIndirectCalls;
 
-    std::vector<Function *> targets;
+    targets.clear();
     bool isClosed = false;
     bool mayBeNull = true;
     if (!resolver(*CB, targets, isClosed, mayBeNull) || !isClosed ||
@@ -144,17 +156,34 @@ bool devirtualizeIndirectCalls(Module &M,
     }
 
     // Deduplicate and order deterministically by module order + name.
-    std::sort(targets.begin(), targets.end(),
-              [&](const Function *a, const Function *b) {
-                auto ia = funcOrder.find(a);
-                auto ib = funcOrder.find(b);
-                unsigned oa = (ia != funcOrder.end()) ? ia->second : ~0u;
-                unsigned ob = (ib != funcOrder.end()) ? ib->second : ~0u;
-                if (oa != ob)
-                  return oa < ob;
-                return a->getName() < b->getName();
-              });
-    targets.erase(std::unique(targets.begin(), targets.end()), targets.end());
+    if (targets.size() > 1) {
+      ensureFuncOrder();
+      orderedTargets.clear();
+      orderedTargets.reserve(targets.size());
+      for (Function *F : targets) {
+        auto it = funcOrder.find(F);
+        unsigned ord = (it != funcOrder.end()) ? it->second : ~0u;
+        orderedTargets.emplace_back(ord, F);
+      }
+      std::sort(orderedTargets.begin(), orderedTargets.end(),
+                [](const std::pair<unsigned, Function *> &a,
+                   const std::pair<unsigned, Function *> &b) {
+                  if (a.first != b.first)
+                    return a.first < b.first;
+                  if (a.second == b.second)
+                    return false;
+                  if (!a.second)
+                    return true;
+                  if (!b.second)
+                    return false;
+                  return a.second->getName() < b.second->getName();
+                });
+      targets.clear();
+      for (const auto &entry : orderedTargets) {
+        if (targets.empty() || targets.back() != entry.second)
+          targets.push_back(entry.second);
+      }
+    }
 
     bool allLegal = true;
     for (Function *F : targets) {

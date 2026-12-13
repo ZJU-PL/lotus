@@ -1,5 +1,7 @@
 #include "Verification/Transform/BreakInfiniteLoops.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -9,7 +11,6 @@
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-#include "llvm/Support/raw_ostream.h"
 
 using namespace llvm;
 
@@ -23,6 +24,16 @@ bool CloneMetadata(const Instruction *src, Instruction *dst) {
   return false;
 }
 
+bool loopHasAnyExit(const Loop *L) {
+  for (const BasicBlock *BB : L->blocks()) {
+    for (const BasicBlock *Succ : successors(BB)) {
+      if (!L->contains(Succ))
+        return true;
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 namespace lotus {
@@ -32,58 +43,56 @@ namespace transform {
 char BreakInfiniteLoopsPass::ID = 0;
 
 bool BreakInfiniteLoopsPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
-  SmallVector<BasicBlock *, 2> exits;
-  L->getExitingBlocks(exits);
-  if (!exits.empty())
+  if (loopHasAnyExit(L))
     return false;
 
   // Found a syntactically infinite loop, like while(1){}
   // Break it by adding a conditional exit that never executes
   BasicBlock *header = L->getHeader();
-  Module *M = header->getParent()->getParent();
+  Function *F = header->getParent();
+  Module *M = F->getParent();
   LLVMContext &Ctx = M->getContext();
 
-  // Gather jumps to the header block
-  std::vector<std::pair<BasicBlock *, unsigned>> to_change;
-  for (auto I = pred_begin(header), E = pred_end(header); I != E; ++I) {
-    auto *TI = (*I)->getTerminator();
-    for (int i = 0, e = TI->getNumSuccessors(); i < e; ++i) {
+  // Gather unique predecessor jumps to the header block
+  SmallVector<std::pair<Instruction *, unsigned>, 8> to_change;
+  SmallPtrSet<BasicBlock *, 8> seenPreds;
+  for (BasicBlock *Pred : predecessors(header)) {
+    if (!seenPreds.insert(Pred).second)
+      continue;
+    auto *TI = Pred->getTerminator();
+    for (unsigned i = 0, e = TI->getNumSuccessors(); i < e; ++i) {
       if (TI->getSuccessor(i) == header)
-        to_change.emplace_back(*I, i);
+        to_change.emplace_back(TI, i);
     }
   }
 
   // Create exit block
-  Function *F = header->getParent();
   BasicBlock *exitBB = BasicBlock::Create(Ctx, "inf.loop.exit", F);
   new UnreachableInst(Ctx, exitBB);
 
-  // Create a new block with always-true condition
-  GlobalVariable *trueGV = new GlobalVariable(
-      *M, Type::getInt1Ty(Ctx), true /*constant*/,
-      GlobalVariable::PrivateLinkage, ConstantInt::getTrue(Ctx), "always_true");
+  // Reuse or create a module-level always-true constant global
+  Type *i1Ty = Type::getInt1Ty(Ctx);
+  GlobalVariable *trueGV = M->getGlobalVariable("always_true", /*AllowInternal=*/true);
+  if (!trueGV || trueGV->getValueType() != i1Ty || !trueGV->isConstant()) {
+    trueGV = new GlobalVariable(
+        *M, i1Ty, true /*constant*/, GlobalVariable::PrivateLinkage,
+        ConstantInt::getTrue(Ctx), "always_true");
+  }
 
   BasicBlock *nb = BasicBlock::Create(Ctx, "break.inf.loop");
-  LoadInst *LI = new LoadInst(Type::getInt1Ty(Ctx), trueGV, "always_true", nb);
-
-  if (!CloneMetadata(header->getTerminator(), LI)) {
-    errs() << "[BreakInfiniteLoops] Failed assigning metadata to: " << *LI
-           << "\n";
-  }
+  LoadInst *LI = new LoadInst(i1Ty, trueGV, "always_true", nb);
+  Instruction *HeaderTerm = header->getTerminator();
+  CloneMetadata(HeaderTerm, LI);
 
   auto *Br = BranchInst::Create(header, exitBB, LI, nb);
-  if (!CloneMetadata(header->getTerminator(), Br)) {
-    errs() << "[BreakInfiniteLoops] Failed assigning metadata to: " << *Br
-           << "\n";
-  }
+  CloneMetadata(HeaderTerm, Br);
 
   // Insert the new block before header
   nb->insertInto(F, header);
 
   // Change the jump instructions
   for (auto &pr : to_change) {
-    auto *TI = pr.first->getTerminator();
-    TI->setSuccessor(pr.second, nb);
+    pr.first->setSuccessor(pr.second, nb);
   }
 
   // Update LoopInfo

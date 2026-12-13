@@ -5,6 +5,9 @@
 
 #include "Transform/RemoveDeadBlock.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Verifier.h>
@@ -17,46 +20,53 @@
 // transitively. A block is considered dead if it has no predecessors (except
 // self-loops).
 PreservedAnalyses RemoveDeadBlockPass::run(Module &M, ModuleAnalysisManager &) {
-  std::vector<BasicBlock *> Block2Remove;
-  std::set<BasicBlock *> Visited;
-  std::set<BasicBlock *> SuccVec;
+  SmallVector<BasicBlock *, 16> Block2Remove;
+  SmallPtrSet<BasicBlock *, 16> Visited;
+  SmallPtrSet<BasicBlock *, 8> SuccVec;
+  bool Changed = false;
 
   for (auto &F : M) {
+    if (F.empty())
+      continue;
+    BasicBlock *Entry = &F.getEntryBlock();
     Block2Remove.clear();
     for (auto &B : F) {
-      if (pred_size(&B) == 0 &&
-          (&B != &F.getEntryBlock() || B.getSinglePredecessor() == &B)) {
+      if (pred_empty(&B) && &B != Entry) {
         Block2Remove.push_back(&B);
       }
     }
+    if (Block2Remove.empty())
+      continue;
 
-    // do transitively remove
+    bool FuncChanged = false;
+    // Do transitive removal
     Visited.clear();
     while (!Block2Remove.empty()) {
-      auto *B = Block2Remove.back();
-      Block2Remove.pop_back();
-      if (Visited.count(B))
+      auto *B = Block2Remove.pop_back_val();
+      if (!Visited.insert(B).second)
         continue;
-      Visited.insert(B);
 
       SuccVec.clear();
-      for (auto It = succ_begin(B), E = succ_end(B); It != E; ++It) {
-        SuccVec.insert(*It);
+      for (BasicBlock *Succ : successors(B)) {
+        SuccVec.insert(Succ);
       }
       DeleteDeadBlock(B);
+      FuncChanged = true;
 
       for (auto *Succ : SuccVec) {
-        if (pred_size(Succ) == 0 && (Succ != &F.getEntryBlock() ||
-                                     Succ->getSinglePredecessor() == Succ)) {
+        if (pred_empty(Succ) && Succ != Entry) {
           Block2Remove.push_back(Succ);
         }
       }
     }
+
+    if (FuncChanged) {
+      Changed = true;
+      if (verifyFunction(F, &errs())) {
+        llvm_unreachable("Error: RemoveDeadBlock fails...");
+      }
+    }
   }
 
-  if (verifyModule(M, &errs())) {
-    llvm_unreachable("Error: RemoveDeadBlock fails...");
-  }
-  // Dead block removal invalidates CFG analyses
-  return PreservedAnalyses::none();
+  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

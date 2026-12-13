@@ -3,6 +3,7 @@
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/BasicBlock.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/PassManager.h>
 #include <llvm/Support/Casting.h>
 #include <llvm/Support/Debug.h>
@@ -25,22 +26,24 @@ llvm::Value *findSubstitute(llvm::CastInst &CI) {
 
 llvm::PreservedAnalyses CastElimPass::run(llvm::Function &F,
                                           llvm::FunctionAnalysisManager &) {
+  if (F.isDeclaration())
+    return llvm::PreservedAnalyses::all();
+
   size_t eliminated = 0;
 
-  for (auto BBI = F.begin(); BBI != F.end(); ++BBI) {
-    for (auto it = BBI->begin(), end = std::prev(BBI->end()); it != end; ++it) {
-      if (auto *CI = llvm::dyn_cast<llvm::CastInst>(it)) {
-        if (llvm::Value *S = findSubstitute(*CI)) {
-          CI->replaceAllUsesWith(S);
-          ++eliminated;
-        }
+  for (auto &BB : F) {
+    for (auto &I : BB) {
+      auto *TI = llvm::dyn_cast<llvm::TruncInst>(&I);
+      if (!TI)
+        continue;
+      if (llvm::Value *S = findSubstitute(*TI)) {
+        TI->replaceAllUsesWith(S);
+        ++eliminated;
       }
     }
   }
 
-  // if (eliminated != 0)
-  //   llvm::dbgs() << "Eliminated " << std::to_string(eliminated)
-  //                << " casts from " << F.getName() << "\n";
-  return eliminated != 0 ? llvm::PreservedAnalyses::none()
-                         : llvm::PreservedAnalyses::all();
+  if (eliminated == 0)
+    return llvm::PreservedAnalyses::all();
+  return llvm::PreservedAnalyses::allInSet<llvm::CFGAnalyses>();
 }

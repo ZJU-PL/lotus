@@ -1,12 +1,12 @@
 #include "Verification/Transform/RemoveReadOnlyAttr.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
 #include "llvm/Pass.h"
-
-#include <set>
 
 using namespace llvm;
 
@@ -16,43 +16,40 @@ namespace transform {
 
 char RemoveReadOnlyAttrPass::ID = 0;
 
-static bool removeROAttrFromCallers(Function &F,
-                                    std::set<Function *> &visitedFuns) {
-  bool changed = false;
-  for (auto use_it = F.use_begin(), use_end = F.use_end(); use_it != use_end;
-       ++use_it) {
-    CallInst *CI = dyn_cast<CallInst>(use_it->getUser());
-    if (CI) {
-      Function *parent = CI->getParent()->getParent();
-      if (parent) {
-        // Do not visit a function multiple times
-        // and leave out functions from instrumentation
-        if (parent->getName().startswith("__INSTR"))
-          continue;
-
-        if (!visitedFuns.insert(parent).second)
-          continue;
-
-        // Continue recursively
-        if (parent->hasFnAttribute(Attribute::ReadOnly)) {
-          changed = true;
-          parent->removeFnAttr(Attribute::ReadOnly);
-        }
-
-        changed |= removeROAttrFromCallers(*parent, visitedFuns);
-      }
-    }
-  }
-  return changed;
-}
-
 bool RemoveReadOnlyAttrPass::runOnModule(Module &M) {
   bool changed = false;
-  std::set<Function *> visitedFuns;
+  SmallPtrSet<Function *, 32> visitedFuns;
+  SmallVector<Function *, 32> worklist;
 
   for (Function &F : M) {
     if (F.getName().startswith("__INSTR")) {
-      changed |= removeROAttrFromCallers(F, visitedFuns);
+      worklist.push_back(&F);
+    }
+  }
+
+  while (!worklist.empty()) {
+    Function *Cur = worklist.pop_back_val();
+    for (User *U : Cur->users()) {
+      auto *CI = dyn_cast<CallInst>(U);
+      if (!CI)
+        continue;
+      Function *parent = CI->getFunction();
+      if (!parent)
+        continue;
+
+      // Insert before prefix check so __INSTR functions are not re-checked
+      // repeatedly across call sites.
+      if (!visitedFuns.insert(parent).second)
+        continue;
+      if (parent->getName().startswith("__INSTR"))
+        continue;
+
+      if (parent->hasFnAttribute(Attribute::ReadOnly)) {
+        changed = true;
+        parent->removeFnAttr(Attribute::ReadOnly);
+      }
+
+      worklist.push_back(parent);
     }
   }
 

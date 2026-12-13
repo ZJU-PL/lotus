@@ -16,100 +16,89 @@ namespace transform {
 char InstrumentAllocPass::ID = 0;
 char InstrumentAllocNeverFailsPass::ID = 0;
 
-static void replace_malloc(Module *M, CallInst *CI, bool never_fails) {
-  FunctionCallee F;
-  if (never_fails) {
-    F = M->getOrInsertFunction("__VERIFIER_malloc0", CI->getType(),
-                               CI->getOperand(0)->getType());
-  } else {
-    F = M->getOrInsertFunction("__VERIFIER_malloc", CI->getType(),
-                               CI->getOperand(0)->getType());
+static void replace_malloc(Module *M, CallInst *CI, bool never_fails,
+                           Function *&cachedMalloc) {
+  if (!cachedMalloc) {
+    FunctionCallee F = M->getOrInsertFunction(
+        never_fails ? "__VERIFIER_malloc0" : "__VERIFIER_malloc",
+        CI->getType(), CI->getOperand(0)->getType());
+    cachedMalloc = cast<Function>(F.getCallee());
   }
 
-  Function *Malloc = cast<Function>(F.getCallee());
+  if (cachedMalloc->getFunctionType() == CI->getFunctionType()) {
+    CI->setCalledFunction(cachedMalloc);
+    return;
+  }
 
-  std::vector<Value *> args;
-  args.push_back(CI->getOperand(0));
-
-  CallInst *new_CI = CallInst::Create(Malloc, args);
-
-  SmallVector<std::pair<unsigned, MDNode *>, 8> metadata;
-  CI->getAllMetadata(metadata);
-  // Copy the metadata
-  for (auto &md : metadata)
-    new_CI->setMetadata(md.first, md.second);
-  // Copy the attributes
+  Value *args[] = {CI->getOperand(0)};
+  CallInst *new_CI = CallInst::Create(cachedMalloc, args, "", CI);
+  if (CI->hasMetadata())
+    new_CI->copyMetadata(*CI);
   new_CI->setAttributes(CI->getAttributes());
-
-  new_CI->insertBefore(CI);
   CI->replaceAllUsesWith(new_CI);
   CI->eraseFromParent();
 }
 
-static void replace_calloc(Module *M, CallInst *CI, bool never_fails) {
-  FunctionCallee F;
-  if (never_fails) {
-    F = M->getOrInsertFunction("__VERIFIER_calloc0", CI->getType(),
-                               CI->getOperand(0)->getType(),
-                               CI->getOperand(1)->getType());
-  } else {
-    F = M->getOrInsertFunction("__VERIFIER_calloc", CI->getType(),
-                               CI->getOperand(0)->getType(),
-                               CI->getOperand(1)->getType());
+static void replace_calloc(Module *M, CallInst *CI, bool never_fails,
+                           Function *&cachedCalloc) {
+  if (!cachedCalloc) {
+    FunctionCallee F = M->getOrInsertFunction(
+        never_fails ? "__VERIFIER_calloc0" : "__VERIFIER_calloc",
+        CI->getType(), CI->getOperand(0)->getType(),
+        CI->getOperand(1)->getType());
+    cachedCalloc = cast<Function>(F.getCallee());
   }
 
-  Function *Calloc = cast<Function>(F.getCallee());
+  if (cachedCalloc->getFunctionType() == CI->getFunctionType()) {
+    CI->setCalledFunction(cachedCalloc);
+    return;
+  }
 
-  std::vector<Value *> args;
-  args.push_back(CI->getOperand(0));
-  args.push_back(CI->getOperand(1));
-
-  CallInst *new_CI = CallInst::Create(Calloc, args);
-
-  SmallVector<std::pair<unsigned, MDNode *>, 8> metadata;
-  CI->getAllMetadata(metadata);
-  // Copy the metadata
-  for (auto &md : metadata)
-    new_CI->setMetadata(md.first, md.second);
-  // Copy the attributes
+  Value *args[] = {CI->getOperand(0), CI->getOperand(1)};
+  CallInst *new_CI = CallInst::Create(cachedCalloc, args, "", CI);
+  if (CI->hasMetadata())
+    new_CI->copyMetadata(*CI);
   new_CI->setAttributes(CI->getAttributes());
-
-  new_CI->insertBefore(CI);
   CI->replaceAllUsesWith(new_CI);
   CI->eraseFromParent();
 }
 
 static bool instrument_alloc(Function &F, bool never_fails) {
+  if (F.isDeclaration())
+    return false;
+
   // Do not run on __VERIFIER and __INSTR functions
-  const auto &fname = F.getName();
+  const StringRef fname = F.getName();
   if (fname.startswith("__VERIFIER_") || fname.startswith("__INSTR_"))
     return false;
 
-  bool modified = false;
   Module *M = F.getParent();
+  const Function *mallocFn = M->getFunction("malloc");
+  const Function *callocFn = M->getFunction("calloc");
+  if (!mallocFn && !callocFn)
+    return false;
+
+  bool modified = false;
+  Function *cachedMalloc = nullptr;
+  Function *cachedCalloc = nullptr;
 
   for (inst_iterator I = inst_begin(F), E = inst_end(F); I != E;) {
-    Instruction *ins = &*I;
-    ++I;
+    Instruction *ins = &*I++;
     if (CallInst *CI = dyn_cast<CallInst>(ins)) {
       if (CI->isInlineAsm())
         continue;
 
-      const Value *val = CI->getCalledOperand()->stripPointerCasts();
-      const Function *callee = dyn_cast<Function>(val);
-      if (!callee || callee->isIntrinsic())
+      const Function *callee = CI->getCalledFunction();
+      if (!callee)
+        callee = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+      if (!callee)
         continue;
 
-      if (!callee->hasName())
-        continue;
-
-      StringRef name = callee->getName();
-
-      if (name.equals("malloc")) {
-        replace_malloc(M, CI, never_fails);
+      if (callee == mallocFn) {
+        replace_malloc(M, CI, never_fails, cachedMalloc);
         modified = true;
-      } else if (name.equals("calloc")) {
-        replace_calloc(M, CI, never_fails);
+      } else if (callee == callocFn) {
+        replace_calloc(M, CI, never_fails, cachedCalloc);
         modified = true;
       }
     }

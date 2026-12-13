@@ -1,5 +1,9 @@
 #include "Verification/Transform/DeleteUndefined.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallString.h"
+#include "llvm/ADT/SmallVector.h"
+#include "llvm/ADT/StringSwitch.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/IRBuilder.h"
@@ -9,37 +13,18 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <set>
-#include <unordered_set>
-
 using namespace llvm;
 
 namespace {
 
-static const char *LeaveCalls[] = {"__VERIFIER_error",
-                                   "__VERIFIER_assume",
-                                   "__VERIFIER_assert",
-                                   "__assert_fail",
-                                   "abort",
-                                   "exit",
-                                   "malloc",
-                                   "calloc",
-                                   "realloc",
-                                   "free",
-                                   "memset",
-                                   "memcmp",
-                                   "memcpy",
-                                   "memmove",
-                                   nullptr};
-
 static bool shouldLeaveCall(StringRef Name) {
   if (Name.startswith("__VERIFIER_"))
     return true;
-  for (const char **Curr = LeaveCalls; *Curr; ++Curr) {
-    if (Name.equals(*Curr))
-      return true;
-  }
-  return false;
+  return StringSwitch<bool>(Name)
+      .Cases("__assert_fail", "abort", "exit", "malloc", "calloc", "realloc",
+             true)
+      .Cases("free", "memset", "memcmp", "memcpy", "memmove", true)
+      .Default(false);
 }
 
 } // namespace
@@ -50,7 +35,8 @@ namespace transform {
 
 char DeleteUndefinedPass::ID = 0;
 
-static void defineAsNondet(Module &M, Function *F) {
+static void defineAsNondet(Module &M, Function *F,
+                           DenseMap<Type *, FunctionCallee> &NondetCache) {
   assert(F->isDeclaration() && !F->getReturnType()->isVoidTy());
 
   LLVMContext &Ctx = M.getContext();
@@ -60,19 +46,28 @@ static void defineAsNondet(Module &M, Function *F) {
   BasicBlock *Entry = BasicBlock::Create(Ctx, "entry", F);
   IRBuilder<> B(Entry);
 
-  // Create nondet function name
-  std::string NondetName = "verifier.nondet.undef.";
-  if (RetTy->isIntegerTy())
-    NondetName += "i" + std::to_string(RetTy->getIntegerBitWidth());
-  else if (RetTy->isFloatingPointTy())
-    NondetName += "fp";
-  else if (RetTy->isPointerTy())
-    NondetName += "ptr";
-  else
-    NondetName += "val";
+  FunctionCallee NondetFn;
+  auto It = NondetCache.find(RetTy);
+  if (It != NondetCache.end()) {
+    NondetFn = It->second;
+  } else {
+    SmallString<40> NondetName("verifier.nondet.undef.");
+    if (RetTy->isIntegerTy()) {
+      NondetName.push_back('i');
+      NondetName.append(std::to_string(RetTy->getIntegerBitWidth()));
+    } else if (RetTy->isFloatingPointTy()) {
+      NondetName.append("fp");
+    } else if (RetTy->isPointerTy()) {
+      NondetName.append("ptr");
+    } else {
+      NondetName.append("val");
+    }
 
-  FunctionCallee NondetFn =
-      M.getOrInsertFunction(NondetName, FunctionType::get(RetTy, false));
+    NondetFn =
+        M.getOrInsertFunction(NondetName, FunctionType::get(RetTy, false));
+    NondetCache.try_emplace(RetTy, NondetFn);
+  }
+
   Value *NondetVal = B.CreateCall(NondetFn);
   B.CreateRet(NondetVal);
 
@@ -81,62 +76,43 @@ static void defineAsNondet(Module &M, Function *F) {
 
 bool DeleteUndefinedPass::runOnModule(Module &M) {
   bool Changed = false;
-  std::unordered_set<Function *> Defined;
+  SmallVector<CallInst *, 32> ToDelete;
+  SmallVector<Function *, 32> ToDefine;
 
-  // First pass: define undefined functions that return values
-  for (Function &F : M) {
-    if (F.isIntrinsic() || F.isDeclaration())
-      continue;
-    if (shouldLeaveCall(F.getName()))
-      continue;
-    if (!F.empty())
-      Defined.insert(&F);
-  }
-
-  // Second pass: delete calls to undefined void functions
-  for (Function &F : M) {
-    if (F.isDeclaration() || F.isIntrinsic())
-      continue;
-
-    SmallVector<CallInst *, 32> ToDelete;
-    for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
-        auto *CI = dyn_cast<CallInst>(&I);
-        if (!CI || CI->isInlineAsm())
-          continue;
-
-        Function *Callee = CI->getCalledFunction();
-        if (!Callee || Callee->isIntrinsic())
-          continue;
-        if (shouldLeaveCall(Callee->getName()))
-          continue;
-        if (Defined.count(Callee))
-          continue;
-        if (!Callee->isDeclaration())
-          continue;
-        if (!CI->getType()->isVoidTy())
-          continue;
-
-        ToDelete.push_back(CI);
-      }
-    }
-
-    for (CallInst *CI : ToDelete) {
-      CI->eraseFromParent();
-      Changed = true;
-    }
-  }
-
-  // Third pass: replace undefined non-void functions with nondet
+  // Single pass over module functions: walk direct CallInst users of undefined
+  // void declarations instead of scanning every instruction in the module, and
+  // collect non-void undefined declarations before mutating M's function list.
   for (Function &F : M) {
     if (F.isIntrinsic() || !F.isDeclaration())
       continue;
     if (shouldLeaveCall(F.getName()))
       continue;
-    if (F.getReturnType()->isVoidTy())
-      continue;
 
-    defineAsNondet(M, &F);
+    if (F.getReturnType()->isVoidTy()) {
+      for (User *U : F.users()) {
+        auto *CI = dyn_cast<CallInst>(U);
+        if (!CI || CI->isInlineAsm() || CI->getCalledFunction() != &F)
+          continue;
+        if (!CI->getType()->isVoidTy())
+          continue;
+        Function *Parent = CI->getFunction();
+        if (!Parent || Parent->isDeclaration() || Parent->isIntrinsic())
+          continue;
+        ToDelete.push_back(CI);
+      }
+    } else {
+      ToDefine.push_back(&F);
+    }
+  }
+
+  for (CallInst *CI : ToDelete) {
+    CI->eraseFromParent();
+    Changed = true;
+  }
+
+  DenseMap<Type *, FunctionCallee> NondetCache;
+  for (Function *F : ToDefine) {
+    defineAsNondet(M, F, NondetCache);
     Changed = true;
   }
 

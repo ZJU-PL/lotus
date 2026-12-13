@@ -41,49 +41,49 @@ using namespace llvm;
 
 // Check if a type is a vector that can be unrolled by this pass.
 // Only fixed-size vectors with byte-aligned elements are supported.
-static VectorType *unrollableVectorType(Type *Ty, Module *M) {
+static VectorType *unrollableVectorType(Type *Ty, const DataLayout &DL) {
   if (auto *VecTy = dyn_cast<VectorType>(Ty)) {
-    // LLVM 14 doesn't have isScalable() method
-    // if (VecTy->isScalable()) {
-    //   return nullptr;
-    // }
-    const DataLayout &DL = M->getDataLayout();
     if (DL.getTypeSizeInBits(VecTy->getElementType()).getFixedValue() % 8 !=
         0) {
       return nullptr;
     }
     return VecTy;
-  } else {
-    return nullptr;
   }
+  return nullptr;
 }
 
 namespace {
 // Forward declaration
 static bool
-handleKnownInst(Instruction *I,
+handleKnownInst(Instruction *I, const DataLayout &DL, Type *Int32Ty,
                 DenseMap<Value *, SmallVector<Value *, 2>> &UnrollMap);
 
 // Helper function to unroll a function (used by both legacy and new pass
 // managers)
-static bool unrollVectorsInFunction(Function &F) {
+static bool unrollVectorsInFunction(Function &F,
+                                    FunctionAnalysisManager *FAM) {
   if (F.isDeclaration() || F.empty()) {
     return false;
   }
 
-  bool Changed = false;
-  DenseMap<Value *, SmallVector<Value *, 2>> UnrollMap;
-  std::vector<PHINode *> UnrolledPHIs;
   Module *M = F.getParent();
+  const DataLayout &DL = M->getDataLayout();
+  Type *Int32Ty = Type::getInt32Ty(M->getContext());
 
-  // Unroll vector-typed phi nodes.
+  bool Changed = false;
+  bool HasVectorLoad = false;
+  DenseMap<Value *, SmallVector<Value *, 2>> UnrollMap;
+  SmallVector<PHINode *, 8> UnrolledPHIs;
+
+  // Unroll vector-typed phi nodes and detect whether any unrollable vector
+  // loads exist before constructing a DominatorTree.
   for (BasicBlock &BB : F) {
     for (PHINode &PHI : BB.phis()) {
-      if (VectorType *VecTy = unrollableVectorType(PHI.getType(), M)) {
-        // In LLVM 14, use getVectorNumElements instead of getNumElements
+      if (VectorType *VecTy = unrollableVectorType(PHI.getType(), DL)) {
         unsigned Count = VecTy->getElementCount().getFixedValue();
         Type *ElemTy = VecTy->getElementType();
         SmallVector<Value *, 2> Elems;
+        Elems.reserve(Count);
         for (unsigned i = 0; i < Count; ++i) {
           PHINode *ElemPHI =
               PHINode::Create(ElemTy, PHI.getNumIncomingValues(),
@@ -95,31 +95,57 @@ static bool unrollVectorsInFunction(Function &F) {
         Changed = true;
       }
     }
-  }
-
-  // Walk all instructions in dominance order.
-  DominatorTree Dom(F);
-  std::vector<DomTreeNode *> Pending;
-  DomTreeNode *Root = Dom.getRootNode();
-  if (!Root) {
-    return Changed;
-  }
-  Pending.push_back(Root);
-
-  while (Pending.size() > 0) {
-    DomTreeNode *Node = Pending.back();
-    Pending.pop_back();
-    BasicBlock *BB = Node->getBlock();
-    for (DomTreeNode *Child : *Node) {
-      Pending.push_back(Child);
+    if (!HasVectorLoad && UnrolledPHIs.empty()) {
+      for (Instruction &I : BB) {
+        if (auto *LI = dyn_cast<LoadInst>(&I)) {
+          if (LI->isSimple() && unrollableVectorType(LI->getType(), DL)) {
+            HasVectorLoad = true;
+            break;
+          }
+        }
+      }
     }
+  }
 
+  // InsertElement and ExtractElement only rewrite values present in UnrollMap,
+  // which is only seeded by vector PHIs and simple vector Loads.
+  if (UnrolledPHIs.empty() && !HasVectorLoad) {
+    return false;
+  }
+
+  auto processBlock = [&](BasicBlock *BB) {
     for (Instruction &I : *BB) {
-      if (!handleKnownInst(&I, UnrollMap)) {
-        // TODO: Error if this instruction uses any unrolled value.
-      } else {
+      if (handleKnownInst(&I, DL, Int32Ty, UnrollMap)) {
         Changed = true;
       }
+    }
+  };
+
+  if (F.size() == 1) {
+    processBlock(&F.getEntryBlock());
+  } else {
+    // Walk all instructions in dominance order, reusing cached DT if present.
+    DominatorTree *DomPtr =
+        FAM ? FAM->getCachedResult<DominatorTreeAnalysis>(F) : nullptr;
+    DominatorTree LocalDom;
+    if (!DomPtr) {
+      LocalDom.recalculate(F);
+      DomPtr = &LocalDom;
+    }
+
+    SmallVector<DomTreeNode *, 32> Pending;
+    DomTreeNode *Root = DomPtr->getRootNode();
+    if (!Root) {
+      return Changed;
+    }
+    Pending.push_back(Root);
+
+    while (!Pending.empty()) {
+      DomTreeNode *Node = Pending.pop_back_val();
+      for (DomTreeNode *Child : *Node) {
+        Pending.push_back(Child);
+      }
+      processBlock(Node->getBlock());
     }
   }
 
@@ -128,30 +154,33 @@ static bool unrollVectorsInFunction(Function &F) {
     SmallVector<Value *, 2> &Unrolled = UnrollMap[PHI];
     unsigned Count =
         cast<VectorType>(PHI->getType())->getElementCount().getFixedValue();
+    SmallVector<Value *, 2> ExtractedElems;
     for (unsigned i = 0; i < PHI->getNumIncomingValues(); ++i) {
       BasicBlock *IncBB = PHI->getIncomingBlock(i);
       Value *IncVal = PHI->getIncomingValue(i);
 
       auto it = UnrollMap.find(IncVal);
-      SmallVector<Value *, 2> IncElems;
+      const SmallVectorImpl<Value *> *IncElemsPtr = nullptr;
       if (it == UnrollMap.end()) {
+        ExtractedElems.clear();
+        ExtractedElems.reserve(Count);
         Instruction *InsertPt = IncBB->getTerminator();
         for (unsigned j = 0; j < Count; ++j) {
-          Value *Idx =
-              ConstantInt::get(IntegerType::get(M->getContext(), 32), j);
+          Value *Idx = ConstantInt::get(Int32Ty, j);
           auto *EE = ExtractElementInst::Create(
               IncVal, Idx, Twine(PHI->getName()).concat(".inc"), InsertPt);
-          IncElems.push_back(EE);
+          ExtractedElems.push_back(EE);
         }
+        IncElemsPtr = &ExtractedElems;
         Changed = true;
       } else {
-        IncElems = it->second;
+        IncElemsPtr = &it->second;
       }
 
       for (unsigned j = 0; j < Count; ++j) {
         PHINode *ElemPHI = cast<PHINode>(Unrolled[j]);
         ElemPHI->setIncomingBlock(i, IncBB);
-        ElemPHI->setIncomingValue(i, IncElems[j]);
+        ElemPHI->setIncomingValue(i, (*IncElemsPtr)[j]);
       }
     }
   }
@@ -160,12 +189,12 @@ static bool unrollVectorsInFunction(Function &F) {
 }
 
 static bool
-handleKnownInst(Instruction *I,
+handleKnownInst(Instruction *I, const DataLayout &DL, Type *Int32Ty,
                 DenseMap<Value *, SmallVector<Value *, 2>> &UnrollMap) {
-  Module *M = I->getModule();
-
-  if (auto *InsertElement = dyn_cast<InsertElementInst>(I)) {
-    if (!unrollableVectorType(InsertElement->getType(), M)) {
+  switch (I->getOpcode()) {
+  case Instruction::InsertElement: {
+    auto *InsertElement = cast<InsertElementInst>(I);
+    if (!unrollableVectorType(InsertElement->getType(), DL)) {
       return false;
     }
 
@@ -173,39 +202,39 @@ handleKnownInst(Instruction *I,
     Value *Elem = InsertElement->getOperand(1);
     Value *IndexVal = InsertElement->getOperand(2);
 
-    unsigned Index;
-    if (auto *ConstIndexVal = dyn_cast<ConstantInt>(IndexVal)) {
-      Index = ConstIndexVal->getZExtValue();
-    } else {
+    auto *ConstIndexVal = dyn_cast<ConstantInt>(IndexVal);
+    if (!ConstIndexVal) {
       return false;
     }
+    unsigned Index = ConstIndexVal->getZExtValue();
 
     auto it = UnrollMap.find(Vector);
     if (it == UnrollMap.end()) {
       return false;
     }
-    SmallVector<Value *, 2> Elems = it->second;
-    if (Index >= Elems.size()) {
+    if (Index >= it->second.size()) {
       return false;
     }
+    SmallVector<Value *, 2> Elems = it->second;
     Elems[Index] = Elem;
     UnrollMap.try_emplace(InsertElement, std::move(Elems));
     return true;
+  }
 
-  } else if (auto *ExtractElement = dyn_cast<ExtractElementInst>(I)) {
-    if (!unrollableVectorType(ExtractElement->getVectorOperandType(), M)) {
+  case Instruction::ExtractElement: {
+    auto *ExtractElement = cast<ExtractElementInst>(I);
+    if (!unrollableVectorType(ExtractElement->getVectorOperandType(), DL)) {
       return false;
     }
 
     Value *Vector = ExtractElement->getOperand(0);
     Value *IndexVal = ExtractElement->getOperand(1);
 
-    unsigned Index;
-    if (auto *ConstIndexVal = dyn_cast<ConstantInt>(IndexVal)) {
-      Index = ConstIndexVal->getZExtValue();
-    } else {
+    auto *ConstIndexVal = dyn_cast<ConstantInt>(IndexVal);
+    if (!ConstIndexVal) {
       return false;
     }
+    unsigned Index = ConstIndexVal->getZExtValue();
 
     auto it = UnrollMap.find(Vector);
     if (it == UnrollMap.end()) {
@@ -217,14 +246,12 @@ handleKnownInst(Instruction *I,
     }
     ExtractElement->replaceAllUsesWith(Elems[Index]);
     return true;
+  }
 
-  } else if (auto *Load = dyn_cast<LoadInst>(I)) {
-    VectorType *VecTy = unrollableVectorType(Load->getType(), M);
-    if (!VecTy) {
-      return false;
-    }
-
-    if (!Load->isSimple()) {
+  case Instruction::Load: {
+    auto *Load = cast<LoadInst>(I);
+    VectorType *VecTy = unrollableVectorType(Load->getType(), DL);
+    if (!VecTy || !Load->isSimple()) {
       return false;
     }
 
@@ -236,9 +263,8 @@ handleKnownInst(Instruction *I,
                            PointerType::get(ElemTy, AddrSpace),
                            Twine(Ptr->getName(), "elem"), Load);
 
-    // Updated for LLVM 14 API
     MaybeAlign MAlign = Load->getAlign();
-    uint64_t ElemSize = M->getDataLayout().getTypeStoreSize(ElemTy);
+    uint64_t ElemSize = DL.getTypeStoreSize(ElemTy);
     Align LoadAlign = MAlign.valueOrOne();
 
     if (LoadAlign.value() > ElemSize) {
@@ -247,18 +273,17 @@ handleKnownInst(Instruction *I,
     }
 
     SmallVector<Value *, 2> Elems;
+    Elems.reserve(Count);
     for (unsigned i = 0; i < Count; ++i) {
       Value *OffsetPtr;
       if (i == 0) {
         OffsetPtr = Ptr;
       } else {
-        Value *Idxs[1] = {
-            ConstantInt::get(IntegerType::get(M->getContext(), 32), i)};
+        Value *Idxs[1] = {ConstantInt::get(Int32Ty, i)};
         OffsetPtr = GetElementPtrInst::CreateInBounds(
             ElemTy, Ptr, Idxs, Twine(Ptr->getName()).concat(Twine(i)), Load);
       }
 
-      // Updated LoadInst constructor for LLVM 14
       LoadInst *ElemLoad = new LoadInst(ElemTy, OffsetPtr,
                                         Twine(Load->getName()).concat(Twine(i)),
                                         false, LoadAlign, Load);
@@ -266,14 +291,10 @@ handleKnownInst(Instruction *I,
       Elems.push_back(ElemLoad);
     }
     UnrollMap.try_emplace(Load, std::move(Elems));
-
     return true;
+  }
 
-  } else if (auto *Store = dyn_cast<StoreInst>(I)) {
-    // TODO: handle StoreInst
-    return false;
-
-  } else {
+  default:
     return false;
   }
 }
@@ -282,7 +303,7 @@ handleKnownInst(Instruction *I,
 
 // New Pass Manager implementation
 PreservedAnalyses UnrollVectorsPass::run(Function &F,
-                                         FunctionAnalysisManager &) {
-  bool Changed = unrollVectorsInFunction(F);
+                                         FunctionAnalysisManager &FAM) {
+  bool Changed = unrollVectorsInFunction(F, &FAM);
   return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
 }

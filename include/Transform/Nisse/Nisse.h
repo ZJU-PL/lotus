@@ -23,15 +23,16 @@
 
 #pragma once
 
-#include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/PostDominators.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/PassManager.h"
 
-#include <fstream>
-#include <map>
+#include <set>
+#include <string>
+#include <tuple>
+#include <utility>
 
 namespace nisse {
 
@@ -56,18 +57,18 @@ private:
   llvm::Value
       *initValue;   ///< User defined initial value (for well-founded loops).
   double incrValue; ///< User defined increment value (for well-founded loops).
-  llvm::SmallVector<BlockPtr>
+  llvm::SmallVector<BlockPtr, 0>
       exitBlocks; ///< List of exit blocks (for well-founded loops).
 
   /// \brief Instruments the edge with an increment counter.
   /// \param i The index of the array to increment.
   /// \param inst The instruction to the counter-array.
-  void insertSimpleIncrFn(int i, llvm::Value *inst);
+  void insertSimpleIncrFn(int i, llvm::Value *inst) const;
 
   /// \brief Instruments the edge with a well-founded loop counter.
   /// \param i The index of the array to increment.
   /// \param inst The instruction to the counter-array.
-  void insertSESEIncrFn(int i, llvm::Value *inst);
+  void insertSESEIncrFn(int i, llvm::Value *inst) const;
 
   /// \brief Casts a value to i32.
   /// \param inst The value to cast.
@@ -100,7 +101,7 @@ public:
   /// executed.
   Edge(BlockPtr origin, BlockPtr dest, int index, int weight = 1)
       : origin(origin), dest(dest), index(index), weight(weight),
-        flagSESE(false) {};
+        flagSESE(false), indVar(nullptr), initValue(nullptr), incrValue(0.0) {};
 
   /// \brief Getter for the destination of the edge.
   /// \return The destination of the edge.
@@ -118,15 +119,15 @@ public:
   /// \param weight The edge's new weight.
   void setSESE(llvm::Value *indVar, llvm::Value *initValue,
                const llvm::APInt *incrVal,
-               llvm::SmallVector<BlockPtr> &exitBlocks, int weight = 0);
+               llvm::SmallVectorImpl<BlockPtr> &exitBlocks, int weight = 0);
 
   /// \brief Sets the variables for a well founded loop's back edge.
-  bool isSESE();
+  bool isSESE() const;
 
   /// \brief Instruments the edge.
   /// \param i The index of the array to increment.
   /// \param inst The instruction to the counter-array.
-  void insertIncrFn(int i, llvm::Value *inst);
+  void insertIncrFn(int i, llvm::Value *inst) const;
 
   /// \brief Instruments the edge into a scalar local delta counter.
   /// \param inst Pointer to the local counter slot.
@@ -222,55 +223,36 @@ public:
 struct NisseAnalysis : public llvm::AnalysisInfoMixin<NisseAnalysis> {
 
 private:
-  llvm::ScalarEvolution *SE;
-  llvm::DominatorTree DT;
-  llvm::PostDominatorTree PDT;
-  llvm::LoopInfo LI;
+  llvm::ScalarEvolution *SE = nullptr;
+  llvm::DominatorTree *DT = nullptr;
+  llvm::PostDominatorTree *PDT = nullptr;
+  llvm::LoopInfo *LI = nullptr;
+  llvm::FunctionAnalysisManager *CurrentFAM = nullptr;
+  llvm::Function *CurrentFunc = nullptr;
+
+  using EdgeIndexMap = llvm::DenseMap<std::pair<BlockPtr, BlockPtr>, size_t>;
 
   void initFunctionInfo(llvm::Function &F, llvm::FunctionAnalysisManager &FAM);
 
   bool IsSESERegion(const BlockPtr &B1, const BlockPtr &B2);
 
-  /// \brief Identifies if a PHI node defines a well founded induction variable
-  /// (It is modified by a constant value each iteration of the loop). It also
-  /// modifies the corresponding edge in edges.
-  /// \param SE The function's scalar evolution.
-  /// \param edges The CFG's edges.
-  /// \param PHI The PHI node to analyse.
-  /// \param incomingBlock The loop's incoming block.
-  /// \param backBlock The outgoing block of the loop's back edge.
-  /// \param backEdge The loop's back edge.
-  /// \param exitBlocks The loop's exit blocks.
-  /// \return true if the variable is a well founded induction variable.
   bool identifyInductionVariable(llvm::ScalarEvolution &SE,
-                                 std::multiset<Edge> &edges, llvm::PHINode *PHI,
-                                 BlockPtr incomingBlock, BlockPtr backBlock,
-                                 Edge &backEdge,
-                                 llvm::SmallVector<BlockPtr> &exitBlocks);
+                                 std::vector<Edge> &edges,
+                                 const EdgeIndexMap &edgeIndex,
+                                 llvm::PHINode *PHI, BlockPtr incomingBlock,
+                                 BlockPtr backBlock, BlockPtr firstBlock,
+                                 llvm::SmallVectorImpl<BlockPtr> &exitBlocks,
+                                 bool &exitBlocksComputed, llvm::Loop *L);
 
-  /// \brief Identifies if a PHI node defines a well founded branch variable (It
-  /// is modified by a constant value each time the loop goes through a set of
-  /// control-equivalent blocks, and is not modified otherwise). It also
-  /// modifies the corresponding edge in edges.
-  /// \param SE The function's scalar evolution.
-  /// \param edges The CFG's edges.
-  /// \param PHI The PHI node to analyse.
-  /// \param incomingBlock The loop's incoming block.
-  /// \param backBlock The outgoing block of the loop's back edge.
-  /// \param exitBlocks The loop's exit blocks.
-  /// \param DT The function's dominator tree.
-  /// \return true if the variable is a well founded branch variable.
-  bool identifyBranchVariable(llvm::ScalarEvolution &SE,
-                              std::multiset<Edge> &edges, llvm::PHINode *PHI,
+  bool identifyBranchVariable(std::vector<Edge> &edges,
+                              const EdgeIndexMap &edgeIndex, llvm::PHINode *PHI,
                               BlockPtr incomingBlock, BlockPtr backBlock,
-                              llvm::SmallVector<BlockPtr> &exitBlocks);
+                              llvm::SmallVectorImpl<BlockPtr> &exitBlocks,
+                              bool &exitBlocksComputed, llvm::Loop *L);
 
-  /// \brief Identifies well founded edges for Nisse instrumentation.
-  /// \param L Loop to instrument.
-  /// \param SE The function's scalar evolution.
-  /// \param edges The CFG's edges.
   void identifyWellFoundedEdges(llvm::Loop *L, llvm::ScalarEvolution &SE,
-                                std::multiset<Edge> &edges);
+                                std::vector<Edge> &edges,
+                                const EdgeIndexMap &edgeIndex);
 
 public:
   /// \brief The return type of the analysis pass.
@@ -296,10 +278,8 @@ struct NissePass : public llvm::PassInfoMixin<NissePass> {
 private:
   llvm::GlobalVariable *CounterArray = nullptr;
   llvm::GlobalVariable *IndexArray = nullptr;
-  std::map<std::string, int> FunctionSize;
   int NumEdges = 0;
   int Offset = 0;
-  std::ofstream outfile;
 
 protected:
   /// \brief Inserts the initialization code, which creates a
@@ -352,10 +332,8 @@ struct KSPass : public NissePass {
 private:
   llvm::GlobalVariable *CounterArray = nullptr;
   llvm::GlobalVariable *IndexArray = nullptr;
-  std::map<std::string, int> FunctionSize;
   int NumEdges = 0;
   int Offset = 0;
-  std::ofstream outfile;
 
 public:
   /// \brief The transformation pass' run function. Instruments the function
@@ -374,7 +352,6 @@ private:
   llvm::GlobalVariable *IndexArray = nullptr;
   int NumEdges = 0;
   int Offset = 0;
-  std::ofstream outfile;
 
 public:
   llvm::PreservedAnalyses run(llvm::Module &M,

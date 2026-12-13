@@ -4,6 +4,8 @@
 
 #include "Transform/LowerSelect.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Verifier.h>
@@ -23,7 +25,7 @@ static void transform(Instruction *Select) {
   // to the original BB, and the rest of the instructions in the BB are moved
   // to the new BB, including the old terminator.  The newly formed basic block
   // is returned. This function invalidates the specified iterator.
-  BasicBlock *PhiBB = Select->getParent()->splitBasicBlock(Select, "");
+  BasicBlock *PhiBB = BranchBB->splitBasicBlock(Select, "");
 
   auto *TrueBB = BasicBlock::Create(Select->getContext(), "", Function, PhiBB);
   BranchInst::Create(PhiBB, TrueBB);
@@ -43,8 +45,12 @@ static void transform(Instruction *Select) {
 // New Pass Manager entry point. Finds all select instructions (excluding
 // pointer selects) and transforms them into explicit if/else control flow.
 PreservedAnalyses LowerSelectPass::run(Module &M, ModuleAnalysisManager &) {
-  std::vector<SelectInst *> Selects;
+  SmallVector<SelectInst *, 32> Selects;
+  SmallPtrSet<Function *, 8> ModifiedFuncs;
   for (auto &F : M) {
+    if (F.isDeclaration())
+      continue;
+    const size_t PrevCount = Selects.size();
     for (auto &B : F) {
       for (auto &I : B) {
         if (auto *SI = dyn_cast<SelectInst>(&I)) {
@@ -58,15 +64,21 @@ PreservedAnalyses LowerSelectPass::run(Module &M, ModuleAnalysisManager &) {
         }
       }
     }
+    if (Selects.size() > PrevCount)
+      ModifiedFuncs.insert(&F);
   }
   if (Selects.empty())
     return PreservedAnalyses::all();
 
-  for (auto *Select : Selects)
-    transform(Select);
+  // Process in reverse order so multiple selects in the same basic block
+  // avoid quadratic instruction re-parenting during splitBasicBlock.
+  for (auto It = Selects.rbegin(), End = Selects.rend(); It != End; ++It)
+    transform(*It);
 
-  if (verifyModule(M, &errs())) {
-    llvm_unreachable("Error: Lowerselect fails...");
+  for (Function *F : ModifiedFuncs) {
+    if (verifyFunction(*F, &errs())) {
+      llvm_unreachable("Error: Lowerselect fails...");
+    }
   }
   // CFG is modified, invalidate most analyses
   return PreservedAnalyses::none();

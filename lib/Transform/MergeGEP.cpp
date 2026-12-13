@@ -14,7 +14,10 @@
 
 #include "Transform/MergeGEP.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/GetElementPtrTypeIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
@@ -22,13 +25,12 @@
 #include "llvm/IR/PassManager.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
-#include <vector>
 // Pass statistics
 STATISTIC(numMerged, "Number of GEPs merged");
 
 using namespace llvm;
 
-static bool simplifyGEP(GetElementPtrInst *GEP);
+static GetElementPtrInst *simplifyGEP(GetElementPtrInst *GEP);
 //
 // Method: runOnModule()
 //
@@ -48,26 +50,49 @@ static bool simplifyGEP(GetElementPtrInst *GEP);
 //
 PreservedAnalyses MergeArrayGEP::run(Module &M, ModuleAnalysisManager &) {
   bool changed_any = false;
+  SmallVector<GetElementPtrInst *, 32> Worklist;
+  SmallPtrSet<GetElementPtrInst *, 32> InWorklist;
+
+  auto enqueue = [&](GetElementPtrInst *G) {
+    if (G && InWorklist.insert(G).second)
+      Worklist.push_back(G);
+  };
+
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
-    bool changed = false;
-    do {
-      changed = false;
-      for (BasicBlock &B : F) {
-        for (BasicBlock::iterator I = B.begin(), BE = B.end(); I != BE;) {
-          GetElementPtrInst *GEP = dyn_cast<GetElementPtrInst>(I++);
-          if (GEP == NULL)
-            continue;
-          if (simplifyGEP(GEP)) {
-            changed = true;
-            changed_any = true;
+    Worklist.clear();
+    InWorklist.clear();
+
+    for (BasicBlock &B : F) {
+      for (Instruction &I : B) {
+        if (auto *GEP = dyn_cast<GetElementPtrInst>(&I)) {
+          if (isa<GEPOperator>(GEP->getOperand(0)))
+            enqueue(GEP);
+        }
+      }
+    }
+
+    size_t Head = 0;
+    while (Head < Worklist.size()) {
+      GetElementPtrInst *GEP = Worklist[Head++];
+      InWorklist.erase(GEP);
+
+      if (GetElementPtrInst *Result = simplifyGEP(GEP)) {
+        changed_any = true;
+        if (isa<GEPOperator>(Result->getOperand(0)))
+          enqueue(Result);
+        for (User *U : Result->users()) {
+          if (auto *UserGEP = dyn_cast<GetElementPtrInst>(U)) {
+            if (UserGEP->getOperand(0) == Result)
+              enqueue(UserGEP);
           }
         }
       }
-    } while (changed);
+    }
   }
-  return changed_any ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  return changed_any ? PreservedAnalyses::allInSet<CFGAnalyses>()
+                     : PreservedAnalyses::all();
 }
 
 //
@@ -80,7 +105,7 @@ PreservedAnalyses MergeArrayGEP::run(Module &M, ModuleAnalysisManager &) {
 // Inputs:
 //  GEP - A pointer to the GEP to simplify
 //
-static bool simplifyGEP(GetElementPtrInst *GEP) {
+static GetElementPtrInst *simplifyGEP(GetElementPtrInst *GEP) {
   Value *PtrOp = GEP->getOperand(0);
   if (GEPOperator *Src = dyn_cast<GEPOperator>(PtrOp)) {
     // Note that if our source is a gep chain itself that we wait for that
@@ -90,15 +115,24 @@ static bool simplifyGEP(GetElementPtrInst *GEP) {
     if (GetElementPtrInst *SrcGEP =
             dyn_cast<GetElementPtrInst>(Src->getOperand(0)))
       if (SrcGEP->getNumOperands() == 2)
-        return false; // Wait until our source is folded to completion.
+        return nullptr; // Wait until our source is folded to completion.
 
     SmallVector<Value *, 8> Indices;
 
     // Find out whether the last index in the source GEP is a sequential idx.
     bool EndsWithSequential = false;
-    for (gep_type_iterator I = gep_type_begin(*Src), E = gep_type_end(*Src);
-         I != E; ++I)
-      EndsWithSequential = !I.isStruct();
+    if (Src->getNumOperands() == 2) {
+      EndsWithSequential = true;
+    } else {
+      for (gep_type_iterator I = gep_type_begin(*Src), E = gep_type_end(*Src);
+           I != E; ++I)
+        EndsWithSequential = !I.isStruct();
+    }
+
+    auto isZeroConst = [](const Value *V) {
+      const auto *C = dyn_cast<Constant>(V);
+      return C && C->isNullValue();
+    };
 
     // Can we combine the two pointer arithmetics offsets?
     if (EndsWithSequential) {
@@ -108,9 +142,9 @@ static bool simplifyGEP(GetElementPtrInst *GEP) {
       Value *Sum;
       Value *SO1 = Src->getOperand(Src->getNumOperands() - 1);
       Value *GO1 = GEP->getOperand(1);
-      if (SO1 == Constant::getNullValue(SO1->getType())) {
+      if (isZeroConst(SO1)) {
         Sum = GO1;
-      } else if (GO1 == Constant::getNullValue(GO1->getType())) {
+      } else if (isZeroConst(GO1)) {
         Sum = SO1;
       } else {
         // If they aren't the same type, then the input hasn't been processed
@@ -118,7 +152,7 @@ static bool simplifyGEP(GetElementPtrInst *GEP) {
         // intptr_t).  Just avoid transforming this until the input has been
         // normalized.
         if (SO1->getType() != GO1->getType())
-          return false;
+          return nullptr;
         Sum = llvm::BinaryOperator::Create(BinaryOperator::Add, SO1, GO1,
                                            PtrOp->getName() + ".sum", GEP);
       }
@@ -128,8 +162,9 @@ static bool simplifyGEP(GetElementPtrInst *GEP) {
         GEP->setOperand(0, Src->getOperand(0));
         GEP->setOperand(1, Sum);
         numMerged++;
-        return true;
+        return GEP;
       }
+      Indices.reserve(Src->getNumOperands() + GEP->getNumOperands() - 3);
       Indices.append(Src->op_begin() + 1, Src->op_end() - 1);
       Indices.push_back(Sum);
       Indices.append(GEP->op_begin() + 2, GEP->op_end());
@@ -137,6 +172,7 @@ static bool simplifyGEP(GetElementPtrInst *GEP) {
                cast<Constant>(GEP->idx_begin())->isNullValue() &&
                Src->getNumOperands() != 1) {
       // Otherwise we can do the fold if the first index of the GEP is a zero
+      Indices.reserve(Src->getNumOperands() + GEP->getNumOperands() - 3);
       Indices.append(Src->op_begin() + 1, Src->op_end());
       Indices.append(GEP->idx_begin() + 1, GEP->idx_end());
     }
@@ -153,8 +189,8 @@ static bool simplifyGEP(GetElementPtrInst *GEP) {
       numMerged++;
       GEP->replaceAllUsesWith(GEPNew);
       GEP->eraseFromParent();
-      return true;
+      return GEPNew;
     }
   }
-  return false;
+  return nullptr;
 }

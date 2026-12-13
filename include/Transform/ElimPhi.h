@@ -35,3 +35,5 @@ private:
   void replacePHIAssign(BasicBlock *fromBB, BasicBlock *phiBB, BranchInst *,
                         unsigned);
 };
+
+FunctionPass *createEliminatePHIPass();

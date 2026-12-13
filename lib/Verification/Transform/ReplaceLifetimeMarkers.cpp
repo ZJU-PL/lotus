@@ -29,37 +29,57 @@ namespace transform {
 
 char ReplaceLifetimeMarkersPass::ID = 0;
 
+bool ReplaceLifetimeMarkersPass::doInitialization(Module &M) {
+  HasLifetimeIntrinsics = false;
+  for (const Function &F : M) {
+    if (!F.isIntrinsic() || F.use_empty())
+      continue;
+    Intrinsic::ID IID = F.getIntrinsicID();
+    if (IID == Intrinsic::lifetime_start || IID == Intrinsic::lifetime_end) {
+      HasLifetimeIntrinsics = true;
+      break;
+    }
+  }
+  return false;
+}
+
 bool ReplaceLifetimeMarkersPass::runOnFunction(Function &F) {
-  if (F.isDeclaration())
+  if (!HasLifetimeIntrinsics || F.isDeclaration())
     return false;
 
   bool modified = false;
   Module *M = F.getParent();
   LLVMContext &Ctx = M->getContext();
-  auto ver_scope_enterC = M->getOrInsertFunction(
-      "__VERIFIER_scope_enter", Type::getVoidTy(Ctx), Type::getInt8PtrTy(Ctx));
-  auto ver_scope_leaveC = M->getOrInsertFunction(
-      "__VERIFIER_scope_leave", Type::getVoidTy(Ctx), Type::getInt8PtrTy(Ctx));
-  auto *ver_scope_enter = cast<Function>(ver_scope_enterC.getCallee());
-  auto *ver_scope_leave = cast<Function>(ver_scope_leaveC.getCallee());
+  Function *ver_scope_enter = nullptr;
+  Function *ver_scope_leave = nullptr;
 
   for (inst_iterator I = inst_begin(F), E = inst_end(F); I != E;) {
-    Instruction *ins = &*I;
-    ++I;
+    Instruction *ins = &*I++;
     if (IntrinsicInst *II = dyn_cast<IntrinsicInst>(ins)) {
-      if (II->getIntrinsicID() != Intrinsic::lifetime_start &&
-          II->getIntrinsicID() != Intrinsic::lifetime_end)
+      const Intrinsic::ID IID = II->getIntrinsicID();
+      if (IID != Intrinsic::lifetime_start && IID != Intrinsic::lifetime_end)
         continue;
 
       CallInst *CI = nullptr;
-      if (II->getIntrinsicID() == Intrinsic::lifetime_start) {
-        CI = CallInst::Create(ver_scope_enter, {II->getOperand(1)});
-      } else if (II->getIntrinsicID() == Intrinsic::lifetime_end) {
-        CI = CallInst::Create(ver_scope_leave, {II->getOperand(1)});
+      if (IID == Intrinsic::lifetime_start) {
+        if (!ver_scope_enter) {
+          auto enterC = M->getOrInsertFunction(
+              "__VERIFIER_scope_enter", Type::getVoidTy(Ctx),
+              Type::getInt8PtrTy(Ctx));
+          ver_scope_enter = cast<Function>(enterC.getCallee());
+        }
+        CI = CallInst::Create(ver_scope_enter, {II->getOperand(1)}, "", II);
+      } else {
+        if (!ver_scope_leave) {
+          auto leaveC = M->getOrInsertFunction(
+              "__VERIFIER_scope_leave", Type::getVoidTy(Ctx),
+              Type::getInt8PtrTy(Ctx));
+          ver_scope_leave = cast<Function>(leaveC.getCallee());
+        }
+        CI = CallInst::Create(ver_scope_leave, {II->getOperand(1)}, "", II);
       }
 
       CloneMetadata(II, CI);
-      CI->insertAfter(II);
       II->eraseFromParent();
       modified = true;
     }

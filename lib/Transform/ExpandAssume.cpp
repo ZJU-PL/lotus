@@ -6,14 +6,13 @@
 
 #include "Transform/ExpandAssume.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/MDBuilder.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
-// #include "llvm/IR/Metadata.h"
-
-#include <vector>
 
 namespace lotus {
 
@@ -36,9 +35,9 @@ void ExpandAssume::resetProcessedCount() { processedAssumes.clear(); }
 bool ExpandAssume::isAssumeCall(llvm::Instruction *inst) {
   if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(inst)) {
     if (auto *calledFunc = callInst->getCalledFunction()) {
-      // Check if this is the assume intrinsic
-      if (calledFunc->getName() == "llvm.assume" ||
-          calledFunc->getIntrinsicID() == llvm::Intrinsic::assume) {
+      // Check intrinsic ID first (O(1) integer compare) before string compare.
+      if (calledFunc->getIntrinsicID() == llvm::Intrinsic::assume ||
+          calledFunc->getName() == "llvm.assume") {
         return true;
       }
     }
@@ -48,7 +47,7 @@ bool ExpandAssume::isAssumeCall(llvm::Instruction *inst) {
 
 llvm::Value *ExpandAssume::getAssumeCondition(llvm::CallInst *assumeCall) {
   // The first argument to assume is the condition
-  if (assumeCall->getNumOperands() > 0) {
+  if (assumeCall->arg_size() > 0) {
     return assumeCall->getArgOperand(0);
   }
   return nullptr;
@@ -71,25 +70,26 @@ ExpandAssume::createConditionalBranch(llvm::Value *condition,
   llvm::BranchInst *branch =
       builder.CreateCondBr(condition, trueBlock, falseBlock);
 
-  // Move instructions after the assume call to the true block
-  llvm::BasicBlock::iterator it = insertBefore->getIterator();
-  llvm::BasicBlock::iterator endIt = originalBlock->end();
-
-  // Copy instructions from after the assume call to the true block
-  for (++it; it != endIt; ++it) {
-    llvm::Instruction *inst = &*it;
-    inst->moveBefore(*trueBlock, trueBlock->begin());
+  // Move instructions after the assume call to the true block in O(1) via
+  // intrusive list splice (preserving order and avoiding iterator invalidation).
+  auto afterInsert = std::next(insertBefore->getIterator());
+  if (afterInsert != originalBlock->end()) {
+    trueBlock->getInstList().splice(trueBlock->end(),
+                                    originalBlock->getInstList(), afterInsert,
+                                    originalBlock->end());
   }
 
-  // Add terminator to true block (branch to false block for unreachable)
-  llvm::IRBuilder<> trueBuilder(trueBlock);
-  trueBuilder.CreateBr(falseBlock);
+  // Add terminator to true block if none was spliced from originalBlock
+  if (!trueBlock->getTerminator()) {
+    llvm::IRBuilder<> trueBuilder(trueBlock);
+    trueBuilder.CreateBr(falseBlock);
+  }
 
   // Mark false block as unreachable
   llvm::IRBuilder<> falseBuilder(falseBlock);
   falseBuilder.CreateUnreachable();
 
-  return &*branch;
+  return branch;
 }
 
 llvm::Instruction *ExpandAssume::splitBlockAndInsertIfThen(
@@ -138,26 +138,37 @@ llvm::Instruction *ExpandAssume::splitBlockAndInsertIfThen(
 }
 
 bool ExpandAssume::processFunction(llvm::Function &function) {
+  if (function.isDeclaration())
+    return false;
+
+  // Fast O(1) module-level exit when no llvm.assume exists or has no uses.
+  if (llvm::Module *M = function.getParent()) {
+    llvm::Function *assumeFn = M->getFunction("llvm.assume");
+    if (!assumeFn || assumeFn->use_empty())
+      return false;
+  }
+
   bool modified = false;
-  std::vector<llvm::CallInst *> assumesToProcess;
+  llvm::SmallVector<llvm::CallInst *, 8> assumesToProcess;
 
   // First pass: collect all assume calls
   for (llvm::BasicBlock &block : function) {
     for (llvm::Instruction &inst : block) {
       if (isAssumeCall(&inst)) {
-        if (auto *callInst = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-          assumesToProcess.push_back(callInst);
-        }
+        assumesToProcess.push_back(llvm::cast<llvm::CallInst>(&inst));
       }
     }
   }
 
-  // Second pass: process each assume call
-  for (llvm::CallInst *assumeCall : assumesToProcess) {
-    if (processedAssumes.find(assumeCall) == processedAssumes.end()) {
-      if (processAssumeCall(assumeCall)) {
-        modified = true;
-      }
+  if (assumesToProcess.empty())
+    return false;
+
+  // Second pass: process each assume call in reverse order to avoid quadratic
+  // instruction moves when multiple assumes appear in one block.
+  for (auto it = assumesToProcess.rbegin(), end = assumesToProcess.rend();
+       it != end; ++it) {
+    if (processAssumeCall(*it)) {
+      modified = true;
     }
   }
 
@@ -166,7 +177,7 @@ bool ExpandAssume::processFunction(llvm::Function &function) {
 
 bool ExpandAssume::processAssumeCall(llvm::CallInst *assumeCall) {
   // Check if we've already processed this assume call
-  if (processedAssumes.find(assumeCall) != processedAssumes.end()) {
+  if (processedAssumes.count(assumeCall)) {
     return false;
   }
 
@@ -176,7 +187,6 @@ bool ExpandAssume::processAssumeCall(llvm::CallInst *assumeCall) {
     return false;
   }
 
-  // Get the basic block containing the assume call
   // Create conditional branch based on the assume condition
   (void)createConditionalBranch(condition, assumeCall->getParent(), assumeCall);
 

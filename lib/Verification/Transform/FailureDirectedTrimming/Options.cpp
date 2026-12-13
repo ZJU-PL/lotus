@@ -129,9 +129,10 @@ FunctionCallee NondetFactory::get(Type *Ty) {
   if (It != Cache.end())
     return It->second;
 
-  std::string Name = ("verifier.nondet.trim." + std::to_string(Cache.size()));
+  SmallString<32> Name("verifier.nondet.trim.");
+  Name.append(std::to_string(Cache.size()));
   FunctionCallee Callee = M.getOrInsertFunction(Name, Ty);
-  Cache[Ty] = Callee;
+  Cache.try_emplace(Ty, Callee);
   return Callee;
 }
 
@@ -144,8 +145,7 @@ Value *NondetFactory::nondetBool(IRBuilder<> &B) {
 }
 
 FunctionCallee DerefUFFactory::get(Type *RetTy, unsigned AddrSpace) {
-  uint64_t Key =
-      llvm::hash_combine(reinterpret_cast<uintptr_t>(RetTy), AddrSpace);
+  const std::pair<Type *, unsigned> Key{RetTy, AddrSpace};
   auto It = Cache.find(Key);
   if (It != Cache.end())
     return It->second;
@@ -153,7 +153,8 @@ FunctionCallee DerefUFFactory::get(Type *RetTy, unsigned AddrSpace) {
   LLVMContext &Ctx = M.getContext();
   Type *I8PtrTy = Type::getInt8PtrTy(Ctx, AddrSpace);
 
-  std::string Name = ("verifier.drf.trim." + std::to_string(Cache.size()));
+  SmallString<32> Name("verifier.drf.trim.");
+  Name.append(std::to_string(Cache.size()));
 
   AttrBuilder B(Ctx);
   B.addAttribute(Attribute::NoUnwind);
@@ -164,6 +165,6 @@ FunctionCallee DerefUFFactory::get(Type *RetTy, unsigned AddrSpace) {
   AttributeList Attrs =
       AttributeList::get(Ctx, AttributeList::FunctionIndex, B);
   FunctionCallee Callee = M.getOrInsertFunction(Name, Attrs, RetTy, I8PtrTy);
-  Cache[Key] = Callee;
+  Cache.try_emplace(Key, Callee);
   return Callee;
 }

@@ -32,30 +32,35 @@ bool DummyMarkerPass::runOnFunction(Function &F) {
   if (F.isDeclaration())
     return false;
 
-  bool modified = false;
   Module *M = F.getParent();
+  const Function *mallocFn = M->getFunction("malloc");
+  const Function *callocFn = M->getFunction("calloc");
+  if (!mallocFn && !callocFn)
+    return false;
+
+  bool modified = false;
   LLVMContext &Ctx = M->getContext();
+  Function *dummy = nullptr;
 
   for (inst_iterator I = inst_begin(F), E = inst_end(F); I != E;) {
-    Instruction *ins = &*I;
-    ++I;
+    Instruction *ins = &*I++;
     auto *CI = dyn_cast<CallInst>(ins);
     if (!CI)
       continue;
 
-    auto *calledFun =
-        dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+    const Function *calledFun = CI->getCalledFunction();
     if (!calledFun)
-      continue;
-    auto fun = calledFun->getName();
-    if (fun.equals("malloc") || fun.equals("calloc")) {
-      auto dummyC =
-          M->getOrInsertFunction("__symbiotic_keep_ptr", Type::getVoidTy(Ctx),
-                                 Type::getInt8PtrTy(Ctx));
-      auto *dummy = cast<Function>(dummyC.getCallee());
+      calledFun =
+          dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+    if (calledFun && (calledFun == mallocFn || calledFun == callocFn)) {
+      if (!dummy) {
+        auto dummyC = M->getOrInsertFunction(
+            "__symbiotic_keep_ptr", Type::getVoidTy(Ctx),
+            Type::getInt8PtrTy(Ctx));
+        dummy = cast<Function>(dummyC.getCallee());
+      }
       auto *new_CI = CallInst::Create(dummy, {CI});
       CloneMetadata(CI, new_CI);
-
       new_CI->insertAfter(CI);
       modified = true;
     }

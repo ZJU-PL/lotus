@@ -7,6 +7,7 @@
 // PRUE Algorithm
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/CFG.h"
@@ -17,13 +18,14 @@
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
 #include "llvm/IR/Operator.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 #include "Transform/Nisse/Nisse.h"
 
 #include <algorithm>
-#include <deque>
-#include <set>
+#include <system_error>
 #include <vector>
 
 using namespace llvm;
@@ -47,7 +49,7 @@ struct ParsedUpdate {
   LoadInst *old_load = nullptr;
   BinaryOperator *add = nullptr;
   Instruction *ptr_inst = nullptr;
-  Instruction *synthetic_delta = nullptr;
+  SmallVector<Instruction *, 4> synthetic_insts;
   Value *operand = nullptr;
   GlobalVariable *counter_array = nullptr;
   uint64_t counter_index = 0;
@@ -58,16 +60,37 @@ struct FunctionPRUEContext {
   DominatorTree dt;
   PostDominatorTree pdt;
   LoopInfo li;
+  bool dt_valid = false;
+  bool li_valid = false;
+  bool pdt_valid = false;
 
-  explicit FunctionPRUEContext(Function &function) : function(function) {
-    recalculate();
+  explicit FunctionPRUEContext(Function &function) : function(function) {}
+
+  DominatorTree &getDT() {
+    if (!dt_valid) {
+      dt.recalculate(function);
+      dt_valid = true;
+    }
+    return dt;
   }
 
-  void recalculate() {
-    dt.recalculate(function);
-    pdt.recalculate(function);
-    li = LoopInfo(dt);
+  LoopInfo &getLI() {
+    if (!li_valid) {
+      li = LoopInfo(getDT());
+      li_valid = true;
+    }
+    return li;
   }
+
+  PostDominatorTree &getPDT() {
+    if (!pdt_valid) {
+      pdt.recalculate(function);
+      pdt_valid = true;
+    }
+    return pdt;
+  }
+
+  void markPDTDirty() { pdt_valid = false; }
 };
 
 struct LoopClosure {
@@ -78,38 +101,29 @@ struct LoopClosure {
   SmallVector<BinaryOperator *, 8> adds;
 };
 
-static bool hasMustTailReturn(const Function &F) {
-  for (const BasicBlock &BB : F) {
-    auto *ret = dyn_cast<ReturnInst>(BB.getTerminator());
-    if (!ret) {
-      continue;
-    }
+// Inspects return blocks once: detects musttail returns and unifies multiple
+// return blocks if no musttail return is present.
+static bool prepareReturnsForDelta(Function &F, bool &has_musttail) {
+  has_musttail = false;
+  SmallVector<BasicBlock *, 8> returning_blocks;
 
-    if (const Instruction *prev =
-            BB.getTerminator()->getPrevNonDebugInstruction()) {
+  for (BasicBlock &BB : F) {
+    auto *ret = dyn_cast<ReturnInst>(BB.getTerminator());
+    if (!ret)
+      continue;
+    if (const Instruction *prev = ret->getPrevNonDebugInstruction()) {
       if (const auto *call = dyn_cast<CallInst>(prev)) {
         if (call->isMustTailCall()) {
-          return true;
+          has_musttail = true;
+          return false;
         }
       }
     }
+    returning_blocks.push_back(&BB);
   }
 
-  return false;
-}
-
-static bool unifyReturnBlocks(Function &F) {
-  std::vector<BasicBlock *> returning_blocks;
-
-  for (BasicBlock &BB : F) {
-    if (isa<ReturnInst>(BB.getTerminator())) {
-      returning_blocks.push_back(&BB);
-    }
-  }
-
-  if (returning_blocks.size() <= 1) {
+  if (returning_blocks.size() <= 1)
     return false;
-  }
 
   BasicBlock *new_ret_block =
       BasicBlock::Create(F.getContext(), "UnifiedReturnBlock", &F);
@@ -135,26 +149,26 @@ static bool unifyReturnBlocks(Function &F) {
   return true;
 }
 
-static std::vector<Edge> collectAllEdges(Function &F) {
-  std::vector<Edge> edges;
-  int index = 0;
-  for (BasicBlock &BB : F) {
-    for (BasicBlock *succ : successors(&BB)) {
-      edges.emplace_back(&BB, succ, index++);
-    }
+static size_t countFunctionEdges(const Function &F) {
+  size_t total = 0;
+  for (const BasicBlock &BB : F) {
+    total += BB.getTerminator()->getNumSuccessors();
   }
-  return edges;
+  return total;
 }
 
-static MDNode *makePrueMetadata(LLVMContext &ctx, uint64_t counter_index) {
-  Metadata *ops[] = {ConstantAsMetadata::get(
-      ConstantInt::get(Type::getInt64Ty(ctx), counter_index))};
+static MDNode *makePrueMetadata(LLVMContext &ctx, Type *int64Ty,
+                                uint64_t counter_index) {
+  Metadata *ops[] = {
+      ConstantAsMetadata::get(ConstantInt::get(int64Ty, counter_index))};
   return MDNode::get(ctx, ops);
 }
 
-static bool extractCounterIndex(const StoreInst *store,
+static bool extractCounterIndex(const StoreInst *store, unsigned prueMDKind,
                                 uint64_t &counter_index) {
-  auto *node = store->getMetadata(kPrueUpdateMetadata);
+  if (!store->hasMetadataOtherThanDebugLoc())
+    return false;
+  auto *node = store->getMetadata(prueMDKind);
   if (!node || node->getNumOperands() != 1) {
     return false;
   }
@@ -235,10 +249,6 @@ static BasicBlock *getDefBlock(Function &function, Value *value) {
   return nullptr;
 }
 
-static bool sameLoop(BasicBlock *lhs, BasicBlock *rhs, LoopInfo &li) {
-  return li.getLoopFor(lhs) == li.getLoopFor(rhs);
-}
-
 static bool extractCounterLocation(StoreInst *store,
                                    GlobalVariable *&counter_array,
                                    uint64_t &counter_index) {
@@ -262,6 +272,46 @@ static bool extractCounterLocation(StoreInst *store,
   return true;
 }
 
+// Memoized O(|Add DAG|) count of matching old_load occurrences, avoiding
+// exponential traversal and O(N^2) vector copying on shared Add DAGs.
+static uint8_t countMatchingOldLoads(Value *current, Value *store_ptr,
+                                     LoadInst *&old_load,
+                                     SmallDenseMap<Value *, uint8_t, 16> &memo) {
+  auto it = memo.find(current);
+  if (it != memo.end()) {
+    return it->second;
+  }
+
+  uint8_t count = 0;
+  if (auto *candidate = dyn_cast<LoadInst>(current)) {
+    if (candidate->getPointerOperand()->stripPointerCasts() == store_ptr) {
+      if (old_load && old_load != candidate) {
+        count = 2;
+      } else {
+        old_load = candidate;
+        count = 1;
+      }
+    }
+  } else if (auto *current_add = dyn_cast<BinaryOperator>(current)) {
+    if (current_add->getOpcode() == Instruction::Add) {
+      const uint8_t lhs =
+          countMatchingOldLoads(current_add->getOperand(0), store_ptr, old_load,
+                                memo);
+      if (lhs >= 2) {
+        count = 2;
+      } else {
+        const uint8_t rhs =
+            countMatchingOldLoads(current_add->getOperand(1), store_ptr,
+                                  old_load, memo);
+        count = static_cast<uint8_t>(std::min<unsigned>(2u, lhs + rhs));
+      }
+    }
+  }
+
+  memo[current] = count;
+  return count;
+}
+
 static bool parseUpdateStore(StoreInst *store, GlobalVariable *counter_array,
                              uint64_t counter_index, ParsedUpdate &parsed) {
   auto *root = store->getValueOperand();
@@ -272,60 +322,32 @@ static bool parseUpdateStore(StoreInst *store, GlobalVariable *counter_array,
 
   Value *store_ptr = store->getPointerOperand()->stripPointerCasts();
   LoadInst *old_load = nullptr;
+  SmallDenseMap<Value *, uint8_t, 16> memo;
+  if (countMatchingOldLoads(root, store_ptr, old_load, memo) != 1 ||
+      !old_load) {
+    return false;
+  }
+
+  // Follow the unique path from root down to old_load to collect delta terms
+  // in linear time without copying vectors.
   SmallVector<Value *, 8> delta_terms;
-  std::function<bool(Value *)> peel_old_load = [&](Value *current) -> bool {
-    auto *candidate = dyn_cast<LoadInst>(current);
-    if (candidate &&
-        candidate->getPointerOperand()->stripPointerCasts() == store_ptr) {
-      if (old_load) {
-        return false;
-      }
-      old_load = candidate;
-      return true;
+  Value *cur = root;
+  while (cur != old_load) {
+    auto *cur_add = cast<BinaryOperator>(cur);
+    Value *lhs = cur_add->getOperand(0);
+    Value *rhs = cur_add->getOperand(1);
+    if (memo.lookup(lhs) == 1) {
+      delta_terms.push_back(rhs);
+      cur = lhs;
+    } else {
+      delta_terms.push_back(lhs);
+      cur = rhs;
     }
-
-    auto *current_add = dyn_cast<BinaryOperator>(current);
-    if (!current_add || current_add->getOpcode() != Instruction::Add) {
-      return false;
-    }
-
-    const bool lhs_has_old = peel_old_load(current_add->getOperand(0));
-    if (lhs_has_old && old_load == nullptr) {
-      return false;
-    }
-
-    LoadInst *saved_old = old_load;
-    SmallVector<Value *, 8> saved_terms(delta_terms.begin(), delta_terms.end());
-    if (lhs_has_old) {
-      if (peel_old_load(current_add->getOperand(1))) {
-        old_load = saved_old;
-        delta_terms.assign(saved_terms.begin(), saved_terms.end());
-        return false;
-      }
-      delta_terms.push_back(current_add->getOperand(1));
-      return true;
-    }
-
-    if (peel_old_load(current_add->getOperand(1))) {
-      delta_terms.push_back(current_add->getOperand(0));
-      return true;
-    }
-
-    old_load = saved_old;
-    delta_terms.assign(saved_terms.begin(), saved_terms.end());
-    return false;
-  };
-
-  if (!peel_old_load(root)) {
-    return false;
   }
+  std::reverse(delta_terms.begin(), delta_terms.end());
 
-  if (!old_load) {
-    return false;
-  }
-
+  parsed.synthetic_insts.clear();
   Value *operand = nullptr;
-  Instruction *synthetic_delta = nullptr;
   if (delta_terms.empty()) {
     operand = ConstantInt::get(Type::getInt64Ty(store->getContext()), 0);
   } else if (delta_terms.size() == 1) {
@@ -333,21 +355,29 @@ static bool parseUpdateStore(StoreInst *store, GlobalVariable *counter_array,
   } else {
     IRBuilder<> builder(store);
     Value *acc = castToInt64(delta_terms.front(), builder);
+    if (acc != delta_terms.front()) {
+      if (auto *cast_inst = dyn_cast<Instruction>(acc))
+        parsed.synthetic_insts.push_back(cast_inst);
+    }
     for (unsigned i = 1; i < delta_terms.size(); ++i) {
       Value *rhs = castToInt64(delta_terms[i], builder);
+      if (rhs != delta_terms[i]) {
+        if (auto *cast_inst = dyn_cast<Instruction>(rhs))
+          parsed.synthetic_insts.push_back(cast_inst);
+      }
       acc = builder.CreateAdd(acc, rhs,
                               i + 1 == delta_terms.size() ? "prue.delta.expr"
                                                           : "prue.delta.part");
+      if (auto *add_inst = dyn_cast<Instruction>(acc))
+        parsed.synthetic_insts.push_back(add_inst);
     }
     operand = acc;
-    synthetic_delta = dyn_cast<Instruction>(acc);
   }
 
   parsed.store = store;
   parsed.old_load = old_load;
   parsed.add = root_add;
   parsed.ptr_inst = getPointerInstruction(store_ptr);
-  parsed.synthetic_delta = synthetic_delta;
   parsed.operand = operand;
   parsed.counter_array = counter_array;
   parsed.counter_index = counter_index;
@@ -360,15 +390,22 @@ static void eraseIfDead(Instruction *inst) {
   }
 }
 
+static void cleanupSynthetic(const ParsedUpdate &update) {
+  for (auto it = update.synthetic_insts.rbegin(),
+            end = update.synthetic_insts.rend();
+       it != end; ++it) {
+    eraseIfDead(*it);
+  }
+}
+
 static void eraseUpdate(const ParsedUpdate &update) {
   StoreInst *store = update.store;
   BinaryOperator *add = update.add;
   LoadInst *old_load = update.old_load;
   Instruction *ptr_inst = update.ptr_inst;
-  Instruction *synthetic_delta = update.synthetic_delta;
 
   store->eraseFromParent();
-  eraseIfDead(synthetic_delta);
+  cleanupSynthetic(update);
   eraseIfDead(add);
   eraseIfDead(old_load);
   eraseIfDead(ptr_inst);
@@ -376,7 +413,7 @@ static void eraseUpdate(const ParsedUpdate &update) {
 
 static StoreInst *createUpdate(BasicBlock *block, GlobalVariable *counter_array,
                                uint64_t counter_index, Value *operand,
-                               bool add_metadata) {
+                               bool add_metadata, unsigned prueMDKind = 0) {
   IRBuilder<> builder(block->getTerminator());
   Type *int64Ty = builder.getInt64Ty();
   Value *index_list[] = {builder.getInt32(0), builder.getInt32(counter_index)};
@@ -387,8 +424,9 @@ static StoreInst *createUpdate(BasicBlock *block, GlobalVariable *counter_array,
   auto *new_value = builder.CreateAdd(old_value, delta_value, "prue.update");
   auto *store = builder.CreateStore(new_value, ptr);
   if (add_metadata) {
-    store->setMetadata(kPrueUpdateMetadata,
-                       makePrueMetadata(builder.getContext(), counter_index));
+    store->setMetadata(
+        prueMDKind,
+        makePrueMetadata(builder.getContext(), int64Ty, counter_index));
   }
   return store;
 }
@@ -407,18 +445,28 @@ static BasicBlock *findRelocationTarget(const ParsedUpdate &update,
     return nullptr;
   }
 
+  DominatorTree &dt = ctx.getDT();
+  DomTreeNode *node = dt.getNode(use_block);
+  DomTreeNode *def_node = dt.getNode(def_block);
+  if (!node || !def_node)
+    return nullptr;
+
+  LoopInfo &li = ctx.getLI();
+  Loop *use_loop = li.getLoopFor(use_block);
+  PostDominatorTree &pdt = ctx.getPDT();
+  DomTreeNode *use_pdt_node = pdt.getNode(use_block);
+
   BasicBlock *candidate = nullptr;
-  DomTreeNode *node = ctx.dt.getNode(use_block);
   while (node && node->getIDom()) {
     node = node->getIDom();
     BasicBlock *current = node->getBlock();
-    if (!sameLoop(use_block, current, ctx.li)) {
+    if (li.getLoopFor(current) != use_loop) {
       break;
     }
-    if (!ctx.dt.dominates(def_block, current)) {
+    if (!dt.dominates(def_node, node)) {
       break;
     }
-    if (!ctx.pdt.dominates(use_block, current)) {
+    if (!pdt.dominates(use_pdt_node, pdt.getNode(current))) {
       continue;
     }
     candidate = current;
@@ -427,75 +475,68 @@ static BasicBlock *findRelocationTarget(const ParsedUpdate &update,
   return candidate;
 }
 
-static bool canSplitPhi(const ParsedUpdate &update) {
-  auto *phi = dyn_cast<PHINode>(update.operand);
-  if (!phi || phi->getParent() != update.store->getParent()) {
-    return false;
-  }
-
-  for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-    Value *incoming = phi->getIncomingValue(i);
-    if (incoming == phi) {
-      return false;
-    }
-  }
-  return true;
-}
-
 static bool applySplit(const ParsedUpdate &update,
-                       std::deque<UpdateTask> &worklist,
+                       SmallVectorImpl<UpdateTask> &worklist,
                        FunctionPRUEContext &ctx) {
   auto *phi = dyn_cast<PHINode>(update.operand);
   if (!phi || phi->getParent() != update.store->getParent()) {
     return false;
   }
-  if (!canSplitPhi(update)) {
-    return false;
+
+  const unsigned num_incoming = phi->getNumIncomingValues();
+  for (unsigned i = 0; i < num_incoming; ++i) {
+    if (phi->getIncomingValue(i) == phi) {
+      return false;
+    }
   }
 
   SmallVector<BasicBlock *, 4> incoming_blocks;
   SmallVector<Value *, 4> incoming_values;
-  incoming_blocks.reserve(phi->getNumIncomingValues());
-  incoming_values.reserve(phi->getNumIncomingValues());
-  for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+  incoming_blocks.reserve(num_incoming);
+  incoming_values.reserve(num_incoming);
+  for (unsigned i = 0; i < num_incoming; ++i) {
+    Value *incoming_val = phi->getIncomingValue(i);
+    // Zero arms would be immediately eliminated on the next worklist iteration;
+    // skip splitting and instruction churn for them.
+    if (isZeroValue(incoming_val))
+      continue;
     incoming_blocks.push_back(phi->getIncomingBlock(i));
-    incoming_values.push_back(phi->getIncomingValue(i));
+    incoming_values.push_back(incoming_val);
   }
 
+  BasicBlock *phi_block = phi->getParent();
   eraseUpdate(update);
 
+  bool split_created_block = false;
   for (unsigned i = 0; i < incoming_blocks.size(); ++i) {
-    BasicBlock *edge_block =
-        SplitEdge(incoming_blocks[i], phi->getParent(), &ctx.dt, &ctx.li);
+    BasicBlock *pred = incoming_blocks[i];
+    BasicBlock *target_block = nullptr;
+    if (pred != phi_block && pred->getSingleSuccessor() == phi_block) {
+      // Unconditional non-self edge: place update directly in pred without
+      // mutating the CFG or creating empty trampoline blocks.
+      target_block = pred;
+    } else {
+      DominatorTree &dt = ctx.getDT();
+      LoopInfo &li = ctx.getLI();
+      target_block = SplitEdge(pred, phi_block, &dt, &li);
+      if (target_block != pred && target_block != phi_block)
+        split_created_block = true;
+    }
+
     StoreInst *store =
-        createUpdate(edge_block, update.counter_array, update.counter_index,
+        createUpdate(target_block, update.counter_array, update.counter_index,
                      incoming_values[i], false);
-    UpdateTask subtask;
-    subtask.store = store;
-    subtask.counter_array = update.counter_array;
-    subtask.counter_index = update.counter_index;
-    worklist.push_back(subtask);
+    worklist.push_back(
+        UpdateTask{store, update.counter_array, update.counter_index});
   }
 
-  ctx.recalculate();
+  if (split_created_block)
+    ctx.markPDTDirty();
   return true;
 }
 
-static bool isLoopExitBlock(BasicBlock *block, LoopInfo &li) {
-  for (BasicBlock *pred : predecessors(block)) {
-    Loop *loop = li.getLoopFor(pred);
-    while (loop) {
-      if (!loop->contains(block)) {
-        return true;
-      }
-      loop = loop->getParentLoop();
-    }
-  }
-  return false;
-}
-
-static std::vector<Loop *> getExitLoops(BasicBlock *block, LoopInfo &li) {
-  std::vector<Loop *> loops;
+static SmallVector<Loop *, 4> getExitLoops(BasicBlock *block, LoopInfo &li) {
+  SmallVector<Loop *, 4> loops;
   SmallPtrSet<Loop *, 8> seen;
   for (BasicBlock *pred : predecessors(block)) {
     for (Loop *loop = li.getLoopFor(pred); loop; loop = loop->getParentLoop()) {
@@ -505,29 +546,35 @@ static std::vector<Loop *> getExitLoops(BasicBlock *block, LoopInfo &li) {
       loops.push_back(loop);
     }
   }
-  std::sort(loops.begin(), loops.end(), [](Loop *lhs, Loop *rhs) {
+  std::stable_sort(loops.begin(), loops.end(), [](Loop *lhs, Loop *rhs) {
     return lhs->getLoopDepth() < rhs->getLoopDepth();
   });
   return loops;
 }
 
 static void enqueueLoopClosureValue(Value *value, LoopClosure &closure,
-                                    std::deque<Value *> &worklist) {
+                                    SmallVectorImpl<Value *> &worklist) {
   if (!closure.members.insert(value).second) {
     return;
   }
 
-  if (auto *phi = dyn_cast<PHINode>(value)) {
-    closure.phis.push_back(phi);
-  } else if (auto *select = dyn_cast<SelectInst>(value)) {
-    closure.selects.push_back(select);
-  } else if (auto *add = dyn_cast<BinaryOperator>(value)) {
-    if (add->getOpcode() == Instruction::Add) {
-      closure.adds.push_back(add);
-    }
-  } else if (auto *inst = dyn_cast<Instruction>(value)) {
-    if (isTransparentPrueWrapper(inst)) {
-      closure.wrappers.push_back(inst);
+  if (auto *inst = dyn_cast<Instruction>(value)) {
+    switch (inst->getOpcode()) {
+    case Instruction::PHI:
+      closure.phis.push_back(cast<PHINode>(inst));
+      break;
+    case Instruction::Select:
+      closure.selects.push_back(cast<SelectInst>(inst));
+      break;
+    case Instruction::Add:
+      closure.adds.push_back(cast<BinaryOperator>(inst));
+      break;
+    default:
+      if (isTransparentPrueWrapperOpcode(inst->getOpcode()) &&
+          inst->getNumOperands() == 1) {
+        closure.wrappers.push_back(inst);
+      }
+      break;
     }
   }
 
@@ -560,12 +607,28 @@ static bool hasOnlyPrueClosureUsers(const ParsedUpdate &update,
 
 static bool collectLoopClosure(const ParsedUpdate &update,
                                FunctionPRUEContext &ctx, LoopClosure &closure) {
-  std::deque<Value *> worklist;
+  // Constants have module-wide user lists across all functions and can never
+  // form a function-local loop closure.
+  if (!isa<Instruction>(update.operand) && !isa<Argument>(update.operand)) {
+    return false;
+  }
+
+  BasicBlock *store_block = update.store->getParent();
+  PostDominatorTree &pdt = ctx.getPDT();
+  DomTreeNode *store_pdt_node = pdt.getNode(store_block);
+
+  auto storePostDominates = [&](BasicBlock *bb) -> bool {
+    if (bb == store_block)
+      return true;
+    return pdt.dominates(store_pdt_node, pdt.getNode(bb));
+  };
+
+  SmallVector<Value *, 16> worklist;
   enqueueLoopClosureValue(update.operand, closure, worklist);
 
-  while (!worklist.empty()) {
-    Value *current = worklist.front();
-    worklist.pop_front();
+  size_t head = 0;
+  while (head < worklist.size()) {
+    Value *current = worklist[head++];
 
     for (User *user : current->users()) {
       if (user == update.add) {
@@ -577,56 +640,42 @@ static bool collectLoopClosure(const ParsedUpdate &update,
         continue;
       }
 
-      if (auto *phi = dyn_cast<PHINode>(user)) {
-        if (!ctx.pdt.dominates(update.store->getParent(), phi->getParent())) {
+      const unsigned opcode = inst->getOpcode();
+      if (opcode == Instruction::PHI) {
+        if (!storePostDominates(inst->getParent()))
           return false;
-        }
-        enqueueLoopClosureValue(phi, closure, worklist);
-        continue;
-      }
-
-      if (auto *select = dyn_cast<SelectInst>(user)) {
+        enqueueLoopClosureValue(inst, closure, worklist);
+      } else if (opcode == Instruction::Select) {
+        auto *select = cast<SelectInst>(inst);
         if (select->getTrueValue() != current &&
             select->getFalseValue() != current) {
           continue;
         }
-        if (!ctx.pdt.dominates(update.store->getParent(),
-                               select->getParent())) {
+        if (!storePostDominates(inst->getParent()))
           return false;
-        }
         enqueueLoopClosureValue(select, closure, worklist);
-        continue;
-      }
-
-      if (isTransparentPrueWrapper(inst)) {
+      } else if (opcode == Instruction::Add) {
+        if (!storePostDominates(inst->getParent()))
+          return false;
+        enqueueLoopClosureValue(inst, closure, worklist);
+      } else if (inst->getNumOperands() == 1 &&
+                 isTransparentPrueWrapperOpcode(opcode)) {
         if (inst->getOperand(0) != current) {
           continue;
         }
-        if (!ctx.pdt.dominates(update.store->getParent(), inst->getParent())) {
+        if (!storePostDominates(inst->getParent()))
           return false;
-        }
         enqueueLoopClosureValue(inst, closure, worklist);
-        continue;
       }
-
-      auto *bin = dyn_cast<BinaryOperator>(user);
-      if (!bin || bin->getOpcode() != Instruction::Add) {
-        continue;
-      }
-      if (!ctx.pdt.dominates(update.store->getParent(), bin->getParent())) {
-        return false;
-      }
-      enqueueLoopClosureValue(bin, closure, worklist);
     }
   }
 
   for (PHINode *phi : closure.phis) {
-    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
+    for (unsigned i = 0, e = phi->getNumIncomingValues(); i < e; ++i) {
       Value *incoming = phi->getIncomingValue(i);
-      if (isClosureValueOrZero(incoming, closure)) {
-        continue;
+      if (!isClosureValueOrZero(incoming, closure)) {
+        return false;
       }
-      return false;
     }
   }
 
@@ -690,111 +739,111 @@ static Value *getExternalOperand(BinaryOperator *add,
   return add->getOperand(0);
 }
 
-static bool applyOffload(const ParsedUpdate &update,
-                         std::deque<UpdateTask> &worklist,
-                         FunctionPRUEContext &ctx) {
-  if (!isLoopExitBlock(update.store->getParent(), ctx.li)) {
+// Combined loop offload / unpack rewrite that computes exit loops and
+// LoopClosure only once instead of duplicating both on offload fallback.
+static bool applyLoopRewrite(const ParsedUpdate &update,
+                             SmallVectorImpl<UpdateTask> &worklist,
+                             FunctionPRUEContext &ctx) {
+  if (!isa<Instruction>(update.operand) && !isa<Argument>(update.operand)) {
+    return false;
+  }
+
+  SmallVector<Loop *, 4> loops =
+      getExitLoops(update.store->getParent(), ctx.getLI());
+  if (loops.empty()) {
     return false;
   }
 
   LoopClosure closure;
-  if (!collectLoopClosure(update, ctx, closure)) {
-    return false;
-  }
-  if (!hasOnlyPrueClosureUsers(update, closure)) {
-    return false;
-  }
-  if (closure.adds.size() != 1) {
+  if (!collectLoopClosure(update, ctx, closure) || closure.adds.empty()) {
     return false;
   }
 
-  BinaryOperator *x_plus = closure.adds.front();
-  std::vector<Loop *> loops = getExitLoops(update.store->getParent(), ctx.li);
-
-  Loop *selected_loop = nullptr;
-  BasicBlock *selected_exiting_block = nullptr;
-  SmallVector<BasicBlock *, 4> selected_outside_succs;
-
-  for (Loop *loop : loops) {
+  // First try offload when closure has a single add and no external users.
+  if (closure.adds.size() == 1 && hasOnlyPrueClosureUsers(update, closure)) {
+    BinaryOperator *x_plus = closure.adds.front();
     BasicBlock *def_block = x_plus->getParent();
-    if (!loop->contains(def_block)) {
-      continue;
-    }
-    if (!ctx.pdt.dominates(def_block, loop->getHeader())) {
-      continue;
-    }
+    PostDominatorTree &pdt = ctx.getPDT();
+    DomTreeNode *def_pdt_node = pdt.getNode(def_block);
 
-    BasicBlock *exiting_block = nullptr;
-    SmallVector<BasicBlock *, 4> outside_succs;
-    if (!getSingleExitingBlock(loop, exiting_block, outside_succs)) {
-      continue;
-    }
+    Loop *selected_loop = nullptr;
+    BasicBlock *selected_exiting_block = nullptr;
+    SmallVector<BasicBlock *, 4> selected_outside_succs;
 
-    selected_loop = loop;
-    selected_exiting_block = exiting_block;
-    selected_outside_succs = outside_succs;
-    break;
-  }
-
-  if (!selected_loop) {
-    return false;
-  }
-
-  for (PHINode *phi : closure.phis) {
-    for (unsigned i = 0; i < phi->getNumIncomingValues(); ++i) {
-      Value *incoming = phi->getIncomingValue(i);
-      if (!isDefinedOutsideLoop(incoming, selected_loop, ctx.function)) {
+    for (Loop *loop : loops) {
+      if (!loop->contains(def_block)) {
         continue;
       }
-      phi->setIncomingValue(i, ConstantInt::get(phi->getType(), 0));
+      if (!pdt.dominates(def_pdt_node, pdt.getNode(loop->getHeader()))) {
+        continue;
+      }
+
+      BasicBlock *exiting_block = nullptr;
+      SmallVector<BasicBlock *, 4> outside_succs;
+      if (!getSingleExitingBlock(loop, exiting_block, outside_succs)) {
+        continue;
+      }
+
+      selected_loop = loop;
+      selected_exiting_block = exiting_block;
+      selected_outside_succs = std::move(outside_succs);
+      break;
+    }
+
+    if (selected_loop) {
+      for (PHINode *phi : closure.phis) {
+        Constant *zero = ConstantInt::get(phi->getType(), 0);
+        for (unsigned i = 0, e = phi->getNumIncomingValues(); i < e; ++i) {
+          if (isDefinedOutsideLoop(phi->getIncomingValue(i), selected_loop,
+                                   ctx.function)) {
+            phi->setIncomingValue(i, zero);
+          }
+        }
+      }
+
+      for (SelectInst *select : closure.selects) {
+        Constant *zero = ConstantInt::get(select->getType(), 0);
+        if (isDefinedOutsideLoop(select->getTrueValue(), selected_loop,
+                                 ctx.function)) {
+          select->setTrueValue(zero);
+        }
+        if (isDefinedOutsideLoop(select->getFalseValue(), selected_loop,
+                                 ctx.function)) {
+          select->setFalseValue(zero);
+        }
+      }
+
+      DominatorTree &dt = ctx.getDT();
+      LoopInfo &li = ctx.getLI();
+      bool split_created_block = false;
+      SmallVector<UpdateTask, 4> new_tasks;
+      for (BasicBlock *outside_succ : selected_outside_succs) {
+        BasicBlock *dedicated_exit =
+            SplitEdge(selected_exiting_block, outside_succ, &dt, &li);
+        if (dedicated_exit != selected_exiting_block &&
+            dedicated_exit != outside_succ) {
+          split_created_block = true;
+        }
+        StoreInst *store =
+            createUpdate(dedicated_exit, update.counter_array,
+                         update.counter_index, x_plus, false);
+        new_tasks.push_back(
+            UpdateTask{store, update.counter_array, update.counter_index});
+      }
+
+      eraseUpdate(update);
+      for (const UpdateTask &subtask : new_tasks) {
+        worklist.push_back(subtask);
+      }
+      if (split_created_block)
+        ctx.markPDTDirty();
+      return true;
     }
   }
 
-  for (SelectInst *select : closure.selects) {
-    if (isDefinedOutsideLoop(select->getTrueValue(), selected_loop,
-                             ctx.function)) {
-      select->setTrueValue(ConstantInt::get(select->getType(), 0));
-    }
-    if (isDefinedOutsideLoop(select->getFalseValue(), selected_loop,
-                             ctx.function)) {
-      select->setFalseValue(ConstantInt::get(select->getType(), 0));
-    }
-  }
-
+  // Fallback: unpack each add in the loop closure.
   SmallVector<UpdateTask, 4> new_tasks;
-  for (BasicBlock *outside_succ : selected_outside_succs) {
-    BasicBlock *dedicated_exit =
-        SplitEdge(selected_exiting_block, outside_succ, &ctx.dt, &ctx.li);
-    StoreInst *store = createUpdate(dedicated_exit, update.counter_array,
-                                    update.counter_index, x_plus, false);
-    new_tasks.push_back(
-        UpdateTask{store, update.counter_array, update.counter_index});
-  }
-
-  eraseUpdate(update);
-  for (const UpdateTask &subtask : new_tasks) {
-    worklist.push_back(subtask);
-  }
-  ctx.recalculate();
-  return true;
-}
-
-static bool applyUnpack(const ParsedUpdate &update,
-                        std::deque<UpdateTask> &worklist,
-                        FunctionPRUEContext &ctx) {
-  if (!isLoopExitBlock(update.store->getParent(), ctx.li)) {
-    return false;
-  }
-
-  LoopClosure closure;
-  if (!collectLoopClosure(update, ctx, closure)) {
-    return false;
-  }
-  if (closure.adds.empty()) {
-    return false;
-  }
-
-  SmallVector<UpdateTask, 4> new_tasks;
+  new_tasks.reserve(closure.adds.size());
   for (BinaryOperator *add : closure.adds) {
     StoreInst *store = createUpdate(add->getParent(), update.counter_array,
                                     update.counter_index,
@@ -813,121 +862,119 @@ static bool applyUnpack(const ParsedUpdate &update,
 } // namespace
 
 PreservedAnalyses DeltaCounterPass::run(Module &M, ModuleAnalysisManager &MAM) {
+  (void)MAM;
   LLVMContext &ctx = M.getContext();
-  SmallPtrSet<Function *, 8> musttail_functions;
+  const unsigned prueMDKind = ctx.getMDKindID(kPrueUpdateMetadata);
+  Type *int64Ty = Type::getInt64Ty(ctx);
+  Type *int32Ty = Type::getInt32Ty(ctx);
+  Value *zero64 = ConstantInt::get(int64Ty, 0);
+  Value *zero32 = ConstantInt::get(int32Ty, 0);
+  Value *one64 = ConstantInt::get(int64Ty, 1);
 
-  bool prepared_cfg = false;
-  for (Function &F : M) {
-    if (F.isDeclaration()) {
-      continue;
+  NumEdges = 0;
+  Offset = 0;
+
+  SmallVector<std::pair<Function *, int>, 32> funcs_to_instrument;
+  {
+    std::error_code EC;
+    raw_fd_ostream outfile("info.prof", EC, sys::fs::OF_Text);
+
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      bool has_musttail = false;
+      prepareReturnsForDelta(F, has_musttail);
+      if (has_musttail) {
+        // Preserve the paper's single-root PRUE model by skipping functions
+        // whose musttail returns cannot be merged into a unified exit block.
+        continue;
+      }
+      SplitAllCriticalEdges(F);
+
+      int size = static_cast<int>(countFunctionEdges(F));
+      if (size == 0)
+        continue;
+
+      NumEdges += size;
+      funcs_to_instrument.emplace_back(&F, size);
+      if (!EC)
+        outfile << F.getName() << ' ' << size << '\n';
     }
-    if (hasMustTailReturn(F)) {
-      musttail_functions.insert(&F);
-      continue;
-    }
-    prepared_cfg |= unifyReturnBlocks(F);
-    prepared_cfg |= SplitAllCriticalEdges(F) > 0;
   }
-  (void)prepared_cfg;
 
-  outfile.open("info.prof");
-  for (Function &F : M) {
-    if (F.isDeclaration()) {
-      continue;
-    }
-    if (musttail_functions.count(&F)) {
-      continue;
-    }
-    std::vector<Edge> edges = collectAllEdges(F);
-    int size = static_cast<int>(edges.size());
-
-    if (size == 0) {
-      continue;
-    }
-
-    NumEdges += size;
-    outfile << F.getName().str() << " " << size << "\n";
-  }
-  outfile.close();
-
-  ArrayType *counterArrayType = ArrayType::get(Type::getInt64Ty(ctx), NumEdges);
+  ArrayType *counterArrayType = ArrayType::get(int64Ty, NumEdges);
   CounterArray = new GlobalVariable(
       M, counterArrayType, false, GlobalValue::ExternalLinkage,
       Constant::getNullValue(counterArrayType), kPrueCounterArrayName);
 
-  ArrayType *indexArrayType = ArrayType::get(Type::getInt32Ty(ctx), NumEdges);
+  ArrayType *indexArrayType = ArrayType::get(int32Ty, NumEdges);
   IndexArray = new GlobalVariable(
       M, indexArrayType, false, GlobalValue::ExternalLinkage,
       Constant::getNullValue(indexArrayType), kPrueIndexArrayName);
 
-  for (Function &F : M) {
-    if (F.isDeclaration()) {
-      continue;
-    }
-    if (musttail_functions.count(&F)) {
-      // Preserve the paper's single-root PRUE model by skipping functions
-      // whose musttail returns cannot be merged into a unified exit block.
-      continue;
-    }
-    std::vector<Edge> edges = collectAllEdges(F);
-    int size = static_cast<int>(edges.size());
-
-    if (size == 0) {
-      continue;
-    }
+  SmallVector<AllocaInst *, 32> local_counters;
+  for (const auto &entry : funcs_to_instrument) {
+    Function &F = *entry.first;
+    const int size = entry.second;
 
     IRBuilder<> entry_builder(&F.getEntryBlock(), F.getEntryBlock().begin());
-    Type *int64Ty = entry_builder.getInt64Ty();
-    Type *int32Ty = entry_builder.getInt32Ty();
+    local_counters.clear();
+    local_counters.reserve(size);
 
-    std::vector<AllocaInst *> local_counters;
-    local_counters.reserve(edges.size());
-
-    int index = Offset;
-    for (std::vector<Edge>::const_iterator it = edges.begin(),
-                                           end = edges.end();
-         it != end; ++it, ++index) {
+    for (int local_idx = 0; local_idx < size; ++local_idx) {
+      const int global_idx = Offset + local_idx;
       AllocaInst *slot = entry_builder.CreateAlloca(
-          int64Ty, nullptr, "prue.delta." + Twine(index));
-      entry_builder.CreateStore(entry_builder.getInt64(0), slot);
+          int64Ty, nullptr, "prue.delta." + Twine(global_idx));
+      entry_builder.CreateStore(zero64, slot);
       local_counters.push_back(slot);
 
-      auto *counter_index = entry_builder.getInt32(it->getIndex());
-      Value *index_list[] = {entry_builder.getInt32(0),
-                             entry_builder.getInt32(index)};
+      auto *counter_index = ConstantInt::get(int32Ty, local_idx);
+      Value *index_list[] = {zero32, ConstantInt::get(int32Ty, global_idx)};
       auto *global_index = entry_builder.CreateInBoundsGEP(
-          IndexArray->getValueType(), IndexArray, index_list);
+          indexArrayType, IndexArray, index_list);
       entry_builder.CreateStore(counter_index, global_index);
     }
 
+    // Instrument each CFG edge directly without constructing temporary Edge
+    // objects or repeating O(K) getUniqueSuccessor() per switch target.
+    BasicBlock *entry_bb = &F.getEntryBlock();
     unsigned local_index = 0;
-    for (std::vector<Edge>::const_iterator it = edges.begin(),
-                                           end = edges.end();
-         it != end; ++it, ++local_index) {
-      it->insertDeltaIncrFn(local_counters[local_index]);
-    }
-
     for (BasicBlock &BB : F) {
-      auto *ret = dyn_cast<ReturnInst>(BB.getTerminator());
-      if (!ret) {
-        continue;
+      BasicBlock *unique_succ = BB.getSingleSuccessor();
+      if (!unique_succ && BB.getTerminator()->getNumSuccessors() > 1)
+        unique_succ = BB.getUniqueSuccessor();
+      Instruction *bb_term = BB.getTerminator();
+
+      for (BasicBlock *succ : successors(&BB)) {
+        Instruction *insert_pt = (unique_succ == succ)
+                                     ? bb_term
+                                     : &*succ->getFirstInsertionPt();
+        if (insert_pt->getParent() == entry_bb)
+          insert_pt = entry_bb->getTerminator();
+
+        IRBuilder<> edge_builder(insert_pt);
+        AllocaInst *slot = local_counters[local_index++];
+        auto *current = edge_builder.CreateLoad(int64Ty, slot);
+        auto *updated = edge_builder.CreateAdd(current, one64);
+        edge_builder.CreateStore(updated, slot);
       }
 
-      IRBuilder<> builder(ret);
-      for (unsigned i = 0; i < local_counters.size(); ++i) {
-        uint64_t global_index = static_cast<uint64_t>(Offset + i);
-        Value *counter_index[] = {builder.getInt32(0),
-                                  builder.getInt32(global_index)};
-        auto *global_ptr = builder.CreateInBoundsGEP(
-            CounterArray->getValueType(), CounterArray, counter_index);
-        auto *old_value = builder.CreateLoad(int64Ty, global_ptr);
-        auto *delta_value = builder.CreateLoad(int64Ty, local_counters[i]);
-        auto *new_value =
-            builder.CreateAdd(old_value, delta_value, "prue.delayed.update");
-        auto *store = builder.CreateStore(new_value, global_ptr);
-        store->setMetadata(
-            kPrueUpdateMetadata,
-            makePrueMetadata(builder.getContext(), global_index));
+      if (auto *ret = dyn_cast<ReturnInst>(bb_term)) {
+        IRBuilder<> ret_builder(ret);
+        for (unsigned i = 0; i < local_counters.size(); ++i) {
+          uint64_t global_index = static_cast<uint64_t>(Offset + i);
+          Value *counter_index[] = {zero32,
+                                    ConstantInt::get(int32Ty, global_index)};
+          auto *global_ptr = ret_builder.CreateInBoundsGEP(
+              counterArrayType, CounterArray, counter_index);
+          auto *old_value = ret_builder.CreateLoad(int64Ty, global_ptr);
+          auto *delta_value = ret_builder.CreateLoad(int64Ty, local_counters[i]);
+          auto *new_value = ret_builder.CreateAdd(old_value, delta_value,
+                                                  "prue.delayed.update");
+          auto *store = ret_builder.CreateStore(new_value, global_ptr);
+          store->setMetadata(prueMDKind,
+                             makePrueMetadata(ctx, int64Ty, global_index));
+        }
       }
     }
 
@@ -943,13 +990,17 @@ PreservedAnalyses DeltaCounterPass::run(Module &M, ModuleAnalysisManager &MAM) {
 
 PreservedAnalyses PruePass::run(Module &M, ModuleAnalysisManager &) {
   bool changed = false;
+  const unsigned prueMDKind = M.getContext().getMDKindID(kPrueUpdateMetadata);
+
+  SmallVector<UpdateTask, 32> roots;
+  SmallVector<UpdateTask, 16> worklist;
 
   for (Function &F : M) {
     if (F.isDeclaration()) {
       continue;
     }
 
-    std::vector<UpdateTask> roots;
+    roots.clear();
     for (Instruction &inst : instructions(F)) {
       auto *store = dyn_cast<StoreInst>(&inst);
       if (!store) {
@@ -957,7 +1008,7 @@ PreservedAnalyses PruePass::run(Module &M, ModuleAnalysisManager &) {
       }
 
       uint64_t counter_index = 0;
-      if (!extractCounterIndex(store, counter_index)) {
+      if (!extractCounterIndex(store, prueMDKind, counter_index)) {
         continue;
       }
 
@@ -970,23 +1021,21 @@ PreservedAnalyses PruePass::run(Module &M, ModuleAnalysisManager &) {
         continue;
       }
 
-      UpdateTask task;
-      task.store = store;
-      task.counter_array = counter_array;
-      task.counter_index = counter_index;
-      roots.push_back(task);
+      roots.push_back(UpdateTask{store, counter_array, counter_index});
+    }
+
+    if (roots.empty()) {
+      continue;
     }
 
     FunctionPRUEContext ctx(F);
-    for (std::vector<UpdateTask>::const_iterator it = roots.begin(),
-                                                 end = roots.end();
-         it != end; ++it) {
-      std::deque<UpdateTask> worklist;
-      worklist.push_back(*it);
+    for (const UpdateTask &root : roots) {
+      worklist.clear();
+      worklist.push_back(root);
 
-      while (!worklist.empty()) {
-        UpdateTask task = worklist.front();
-        worklist.pop_front();
+      size_t head = 0;
+      while (head < worklist.size()) {
+        UpdateTask task = worklist[head++];
         if (!task.store || !task.store->getParent()) {
           continue;
         }
@@ -1003,17 +1052,13 @@ PreservedAnalyses PruePass::run(Module &M, ModuleAnalysisManager &) {
           continue;
         }
 
-        BasicBlock *relocate_target = findRelocationTarget(update, ctx);
-        if (relocate_target) {
+        if (BasicBlock *relocate_target = findRelocationTarget(update, ctx)) {
           StoreInst *store =
               createUpdate(relocate_target, update.counter_array,
                            update.counter_index, update.operand, false);
           eraseUpdate(update);
-          UpdateTask subtask;
-          subtask.store = store;
-          subtask.counter_array = update.counter_array;
-          subtask.counter_index = update.counter_index;
-          worklist.push_back(subtask);
+          worklist.push_back(
+              UpdateTask{store, update.counter_array, update.counter_index});
           changed = true;
           continue;
         }
@@ -1023,15 +1068,13 @@ PreservedAnalyses PruePass::run(Module &M, ModuleAnalysisManager &) {
           continue;
         }
 
-        if (applyOffload(update, worklist, ctx)) {
+        if (applyLoopRewrite(update, worklist, ctx)) {
           changed = true;
           continue;
         }
 
-        if (applyUnpack(update, worklist, ctx)) {
-          changed = true;
-          continue;
-        }
+        // No rewrite fired; drop any unused synthetic delta instructions.
+        cleanupSynthetic(update);
       }
     }
   }

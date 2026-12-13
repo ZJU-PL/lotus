@@ -45,36 +45,42 @@ public:
 
   ReplaceAsserts() : FunctionPass(ID) {}
 
-  virtual bool runOnFunction(Function &F);
+  void getAnalysisUsage(AnalysisUsage &AU) const override {
+    AU.setPreservesCFG();
+  }
+
+  bool runOnFunction(Function &F) override;
 };
 
 bool ReplaceAsserts::runOnFunction(Function &F) {
-  bool modified = false;
+  if (F.isDeclaration())
+    return false;
+
   Module *M = F.getParent();
+  const Function *targetAssert = M->getFunction(assert_fn);
+  if (!targetAssert || targetAssert->isIntrinsic() ||
+      !targetAssert->isDeclaration())
+    return false;
+
+  bool modified = false;
   Function *ver_err = nullptr;
 
   for (inst_iterator I = inst_begin(F), E = inst_end(F); I != E;) {
-    Instruction *ins = &*I;
-    ++I;
+    Instruction *ins = &*I++;
     if (CallInst *CI = dyn_cast<CallInst>(ins)) {
       if (CI->isInlineAsm())
         continue;
 
+      const Function *callee = CI->getCalledFunction();
+      if (!callee) {
 #if LLVM_VERSION_MAJOR >= 8
-      const Value *val = CI->getCalledOperand()->stripPointerCasts();
+        const Value *val = CI->getCalledOperand()->stripPointerCasts();
 #else
-      const Value *val = CI->getCalledValue()->stripPointerCasts();
+        const Value *val = CI->getCalledValue()->stripPointerCasts();
 #endif
-      const Function *callee = dyn_cast<Function>(val);
-      if (!callee || callee->isIntrinsic())
-        continue;
-
-      if (!callee->isDeclaration())
-        continue;
-
-      assert(callee->hasName());
-      StringRef name = callee->getName();
-      if (!name.equals(assert_fn))
+        callee = dyn_cast<Function>(val);
+      }
+      if (callee != targetAssert)
         continue;
 
       if (!ver_err) {
@@ -92,10 +98,8 @@ bool ReplaceAsserts::runOnFunction(Function &F) {
 #endif
       }
 
-      auto *CI2 = CallInst::Create(ver_err);
+      auto *CI2 = CallInst::Create(ver_err, "", CI);
       CloneMetadata(CI, CI2);
-
-      CI2->insertAfter(CI);
       CI->eraseFromParent();
 
       modified = true;

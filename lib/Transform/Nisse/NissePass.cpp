@@ -20,12 +20,15 @@
 ///
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/Support/CommandLine.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include "Transform/Nisse/Nisse.h"
 
-#include <iostream>
+#include <system_error>
 
 static llvm::cl::opt<bool>
     DisableProfilePrinting("nisse-disable-print", llvm::cl::init(false),
@@ -51,15 +54,15 @@ NissePass::insertEntryFn(Function &F, multiset<Edge> &reverseSTEdges) {
 
   auto *indexInst = builder.CreateAlloca(arrayType, nullptr, "index-array");
   int index = 0;
-  for (auto e : reverseSTEdges) {
+  for (const auto &e : reverseSTEdges) {
     auto *indexCst = builder.getInt32(e.getIndex());
-    Value *indexList[] = {builder.getInt32(index++)};
+    Value *elemIdx[] = {builder.getInt32(index++)};
 
-    auto *cast = builder.CreateGEP(I, indexInst, indexList);
-    builder.CreateStore(indexCst, cast);
+    auto *elemPtr = builder.CreateGEP(I, indexInst, elemIdx);
+    builder.CreateStore(indexCst, elemPtr);
   }
 
-  return std::pair<llvm::Value *, llvm::Value *>(counterInst, indexInst);
+  return {counterInst, indexInst};
 }
 
 void NissePass::insertExitFn(llvm::Module &M, llvm::Function &F,
@@ -68,18 +71,13 @@ void NissePass::insertExitFn(llvm::Module &M, llvm::Function &F,
   LLVMContext &Ctx = M.getContext();
 
   Type *r_type = Type::getVoidTy(Ctx);
+  Value *actualCounter = counterInst ? counterInst : CounterArray;
+  Value *actualIndex = indexInst ? indexInst : IndexArray;
 
-  SmallVector<Type *, 3> a_types;
-  SmallVector<Value *, 3> a_vals;
-
-  a_types.push_back(CounterArray->getType());
-  a_vals.push_back(CounterArray);
-
-  a_types.push_back(IndexArray->getType());
-  a_vals.push_back(IndexArray);
-
-  a_types.push_back(Type::getInt32Ty(Ctx));
-  a_vals.push_back(ConstantInt::get(Type::getInt32Ty(Ctx), size));
+  Type *a_types[] = {actualCounter->getType(), actualIndex->getType(),
+                     Type::getInt32Ty(Ctx)};
+  Value *a_vals[] = {actualCounter, actualIndex,
+                     ConstantInt::get(Type::getInt32Ty(Ctx), size)};
 
   FunctionType *f_type = FunctionType::get(r_type, a_types, false);
   FunctionCallee f_call =
@@ -99,26 +97,33 @@ PreservedAnalyses NissePass::run(Module &M, ModuleAnalysisManager &MAM) {
   FunctionAnalysisManager &FAM =
       MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
 
-  outfile.open("info.prof");
-  // Associate function to its number of edges
-  for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    auto &edges = FAM.getResult<NisseAnalysis>(F);
-    auto &reverseSTEdges = get<2>(edges);
-    int size = reverseSTEdges.size();
+  NumEdges = 0;
+  Offset = 0;
 
-    if (size == 1) {
-      errs() << "Function '" << F.getName()
-             << "' has only 1 edge to instrument. Skipping...\n";
-      continue;
+  SmallVector<std::pair<Function *, const std::multiset<Edge> *>, 32>
+      FuncEdges;
+  {
+    std::error_code EC;
+    raw_fd_ostream outfile("info.prof", EC, sys::fs::OF_Text);
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      auto &edges = FAM.getResult<NisseAnalysis>(F);
+      const auto &reverseSTEdges = get<2>(edges);
+      int size = static_cast<int>(reverseSTEdges.size());
+      FuncEdges.emplace_back(&F, &reverseSTEdges);
+
+      if (size == 1) {
+        errs() << "Function '" << F.getName()
+               << "' has only 1 edge to instrument. Skipping...\n";
+        continue;
+      }
+
+      NumEdges += size;
+      if (!EC)
+        outfile << F.getName() << ' ' << size << '\n';
     }
-
-    NumEdges += size;
-    FunctionSize[F.getName().str()] = size;
-    outfile << F.getName().str() << " " << size << "\n";
   }
-  outfile.close();
 
   // Initialize global variables
   ArrayType *CounterArrayType = ArrayType::get(Type::getInt64Ty(Ctx), NumEdges);
@@ -131,35 +136,23 @@ PreservedAnalyses NissePass::run(Module &M, ModuleAnalysisManager &MAM) {
       new GlobalVariable(M, IndexArrayType, false, GlobalValue::ExternalLinkage,
                          Constant::getNullValue(IndexArrayType), "index-array");
 
-  for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    auto &edges = FAM.getResult<NisseAnalysis>(F);
-    auto &reverseSTEdges = get<2>(edges);
-    int size = reverseSTEdges.size();
-
-    // if (F.getName() == "main") {
-    //   IRBuilder<> mainBuilder(&F.getEntryBlock(), F.getEntryBlock().begin());
-    //   auto cast = mainBuilder.CreateGEP(mainBuilder.getInt64Ty(),
-    //   CounterArray, {mainBuilder.getInt64(0)}); auto zero =
-    //   mainBuilder.getInt64(0); mainBuilder.CreateMemSet(cast, zero, NumEdges
-    //   * sizeof(int64_t), CounterArray->getAlign());
-    // }
+  for (const auto &Entry : FuncEdges) {
+    Function &F = *Entry.first;
+    const auto &reverseSTEdges = *Entry.second;
+    int size = static_cast<int>(reverseSTEdges.size());
 
     if (size == 1) {
-      if (!DisableProfilePrinting)
-        if (F.getName() == "main")
-          this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
+      if (!DisableProfilePrinting && F.getName() == "main")
+        this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
       continue;
     }
 
     // Equivalent to InsertEntryFn for IndexArray
     IRBuilder<> builder(&F.getEntryBlock(), F.getEntryBlock().begin());
-
     Type *Int32Ty = builder.getInt32Ty();
 
     int index = Offset;
-    for (auto e : reverseSTEdges) {
+    for (const auto &e : reverseSTEdges) {
       auto *indexCst = builder.getInt32(e.getIndex());
       Value *indexList[] = {builder.getInt32(index++)};
 
@@ -168,13 +161,12 @@ PreservedAnalyses NissePass::run(Module &M, ModuleAnalysisManager &MAM) {
     }
 
     index = Offset;
-    for (auto p : reverseSTEdges) {
+    for (const auto &p : reverseSTEdges) {
       p.insertIncrFn(index++, CounterArray);
     }
 
-    if (!DisableProfilePrinting)
-      if (F.getName() == "main")
-        this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
+    if (!DisableProfilePrinting && F.getName() == "main")
+      this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
 
     Offset += size;
   }
@@ -187,26 +179,33 @@ PreservedAnalyses KSPass::run(Module &M, ModuleAnalysisManager &MAM) {
   FunctionAnalysisManager &FAM =
       MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
 
-  outfile.open("info.prof");
-  // Associate function to its number of edges
-  for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    auto &edges = FAM.getResult<KSAnalysis>(F);
-    auto &reverseSTEdges = get<2>(edges);
-    int size = reverseSTEdges.size();
+  NumEdges = 0;
+  Offset = 0;
 
-    if (size == 1) {
-      errs() << "Function '" << F.getName()
-             << "' has only 1 edge to instrument. Skipping...\n";
-      continue;
+  SmallVector<std::pair<Function *, const std::multiset<Edge> *>, 32>
+      FuncEdges;
+  {
+    std::error_code EC;
+    raw_fd_ostream outfile("info.prof", EC, sys::fs::OF_Text);
+    for (Function &F : M) {
+      if (F.isDeclaration())
+        continue;
+      auto &edges = FAM.getResult<KSAnalysis>(F);
+      const auto &reverseSTEdges = get<2>(edges);
+      int size = static_cast<int>(reverseSTEdges.size());
+      FuncEdges.emplace_back(&F, &reverseSTEdges);
+
+      if (size == 1) {
+        errs() << "Function '" << F.getName()
+               << "' has only 1 edge to instrument. Skipping...\n";
+        continue;
+      }
+
+      NumEdges += size;
+      if (!EC)
+        outfile << F.getName() << ' ' << size << '\n';
     }
-
-    NumEdges += size;
-    FunctionSize[F.getName().str()] = size;
-    outfile << F.getName().str() << " " << size << "\n";
   }
-  outfile.close();
 
   // Initialize global variables
   ArrayType *CounterArrayType = ArrayType::get(Type::getInt64Ty(Ctx), NumEdges);
@@ -219,27 +218,23 @@ PreservedAnalyses KSPass::run(Module &M, ModuleAnalysisManager &MAM) {
       new GlobalVariable(M, IndexArrayType, false, GlobalValue::ExternalLinkage,
                          Constant::getNullValue(IndexArrayType), "index-array");
 
-  for (Function &F : M) {
-    if (F.isDeclaration())
-      continue;
-    auto &edges = FAM.getResult<KSAnalysis>(F);
-    auto &reverseSTEdges = get<2>(edges);
-    int size = reverseSTEdges.size();
+  for (const auto &Entry : FuncEdges) {
+    Function &F = *Entry.first;
+    const auto &reverseSTEdges = *Entry.second;
+    int size = static_cast<int>(reverseSTEdges.size());
 
     if (size == 1) {
-      if (!DisableProfilePrinting)
-        if (F.getName() == "main")
-          this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
+      if (!DisableProfilePrinting && F.getName() == "main")
+        this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
       continue;
     }
 
     // Equivalent to InsertEntryFn for IndexArray
     IRBuilder<> builder(&F.getEntryBlock(), F.getEntryBlock().begin());
-
     Type *Int32Ty = builder.getInt32Ty();
 
     int index = Offset;
-    for (auto e : reverseSTEdges) {
+    for (const auto &e : reverseSTEdges) {
       auto *indexCst = builder.getInt32(e.getIndex());
       Value *indexList[] = {builder.getInt32(index++)};
 
@@ -248,13 +243,12 @@ PreservedAnalyses KSPass::run(Module &M, ModuleAnalysisManager &MAM) {
     }
 
     index = Offset;
-    for (auto p : reverseSTEdges) {
+    for (const auto &p : reverseSTEdges) {
       p.insertIncrFn(index++, CounterArray);
     }
 
-    if (!DisableProfilePrinting)
-      if (F.getName() == "main")
-        this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
+    if (!DisableProfilePrinting && F.getName() == "main")
+      this->insertExitFn(M, F, CounterArray, IndexArray, NumEdges);
 
     Offset += size;
   }

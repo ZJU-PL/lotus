@@ -1,5 +1,8 @@
 #include "Verification/Transform/Unrolling.h"
 
+#include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -13,7 +16,7 @@
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 #include "llvm/Transforms/Utils/Cloning.h"
 
-#include <map>
+#include <utility>
 #include <vector>
 
 using namespace llvm;
@@ -30,16 +33,10 @@ static cl::opt<bool>
 namespace {
 
 bool CloneMetadata(const Instruction *src, Instruction *dst) {
-  if (!src || !dst)
+  if (!src || !dst || !src->hasMetadata())
     return false;
-
-  // Copy all metadata from src to dst
-  SmallVector<std::pair<unsigned, MDNode *>, 8> metadata;
-  src->getAllMetadata(metadata);
-  for (auto &md : metadata) {
-    dst->setMetadata(md.first, md.second);
-  }
-  return !metadata.empty();
+  dst->copyMetadata(*src);
+  return true;
 }
 
 static BasicBlock *createTerminatingBlock(Function *F, Instruction *I) {
@@ -57,31 +54,22 @@ static BasicBlock *createTerminatingBlock(Function *F, Instruction *I) {
       assume, {ConstantInt::get(Type::getInt32Ty(Ctx), 0)}, "", block);
   new UnreachableInst(Ctx, block);
 
-  // take the metadata from I, some passes would consider the module
-  // broken without the metadata
-  if (!CloneMetadata(I, CI)) {
-    llvm::errs() << "[Unrolling] Failed assigning metadata to: " << *CI << "\n";
-  }
+  // Copy metadata from I if available (without printing *CI via
+  // ModuleSlotTracker, which is O(|F|)).
+  CloneMetadata(I, CI);
 
   return block;
 }
 
-// redirect node successors
-static void
-redirectEdges(const BasicBlock *origB, BasicBlock *newB,
-              const std::map<BasicBlock *, BasicBlock *> &BlocksMap) {
-  auto *origTI = origB->getTerminator();
+// Redirect cloned block successors using O(1) DenseMap lookups.
+// Note: CloneBasicBlock already clones all instruction metadata via
+// Instruction::clone(), so no redundant metadata copy is needed here.
+static void redirectEdges(const BasicBlock *origB, BasicBlock *newB,
+                          const DenseMap<BasicBlock *, BasicBlock *> &BlocksMap) {
+  const auto *origTI = origB->getTerminator();
   auto *newTI = newB->getTerminator();
 
-  // copy the metadata from origTI,
-  // some passes would consider the module
-  // broken without the metadata
-  if (!CloneMetadata(origTI, newTI)) {
-    llvm::errs() << "[Unrolling] Failed assigning metadata to: " << *newTI
-                 << "\n";
-  }
-
-  for (unsigned i = 0; i < origTI->getNumSuccessors(); ++i) {
+  for (unsigned i = 0, e = origTI->getNumSuccessors(); i < e; ++i) {
     auto it = BlocksMap.find(origTI->getSuccessor(i));
     if (it != BlocksMap.end()) {
       assert(it->second != nullptr);
@@ -90,67 +78,51 @@ redirectEdges(const BasicBlock *origB, BasicBlock *newB,
   }
 }
 
-static void replaceSuccessor(const std::vector<BasicBlock *> &Blocks,
-                             BasicBlock *oldB, BasicBlock *newB) {
-  for (auto *BB : Blocks) {
-    auto *origTI = BB->getTerminator();
-    for (unsigned i = 0; i < origTI->getNumSuccessors(); ++i) {
-      auto *succ = origTI->getSuccessor(i);
-      // do we jump on the header?
-      if (succ == oldB) {
-        origTI->setSuccessor(i, newB);
-      }
-    }
-  }
-}
-
-// redirect value uses and PHI nodes
-static void
-redirectValues(BasicBlock *newB, ValueToValueMapTy &VMap,
-               const std::map<BasicBlock *, BasicBlock *> & /*BlocksMap*/) {
-
+// Redirect value uses inside a cloned basic block using a single VMap lookup
+// per operand.
+static void redirectValues(BasicBlock *newB, const ValueToValueMapTy &VMap) {
   for (auto &I : *newB) {
     if (isa<PHINode>(&I)) {
       llvm::errs() << "PHI nodes are not supported yet\n";
       abort();
-      // for (auto i = 0; i < PHI->getNumIncomingValues(); ++i) {
-      // }
-    } else {
-      for (unsigned i = 0; i < I.getNumOperands(); ++i) {
-        if (VMap.count(I.getOperand(i))) {
-          I.setOperand(i, VMap[I.getOperand(i)]);
-        }
+    }
+    for (unsigned i = 0, e = I.getNumOperands(); i < e; ++i) {
+      auto it = VMap.find(I.getOperand(i));
+      if (it != VMap.end() && it->second) {
+        I.setOperand(i, it->second);
       }
     }
   }
 }
 
-static std::vector<BasicBlock *>
-cloneLoopBody(Function *F, const std::vector<BasicBlock *> Blocks) {
-
-  ValueToValueMapTy VMap;
-  std::map<BasicBlock *, BasicBlock *> BlocksMap;
-
-  // clone the blocks
-  std::vector<BasicBlock *> NewBlocks;
+static void cloneLoopBody(
+    Function *F, ArrayRef<BasicBlock *> Blocks,
+    ArrayRef<std::pair<size_t, unsigned>> Backedges,
+    SmallVectorImpl<BasicBlock *> &NewBlocks,
+    DenseMap<BasicBlock *, BasicBlock *> &BlocksMap,
+    ValueToValueMapTy &VMap) {
+  VMap.clear();
+  BlocksMap.clear();
+  NewBlocks.clear();
   NewBlocks.reserve(Blocks.size());
-  for (auto *Block : Blocks) {
-    NewBlocks.push_back(CloneBasicBlock(Block, VMap, "", F));
-    BlocksMap[Block] = NewBlocks.back();
+
+  for (BasicBlock *Block : Blocks) {
+    BasicBlock *Cloned = CloneBasicBlock(Block, VMap, "", F);
+    NewBlocks.push_back(Cloned);
+    BlocksMap.try_emplace(Block, Cloned);
   }
 
-  // we got new basic blocks, now redirect the edges
-  // and PHI values and such
-  for (size_t i = 0; i < Blocks.size(); ++i) {
+  for (size_t i = 0, e = Blocks.size(); i < e; ++i) {
     redirectEdges(Blocks[i], NewBlocks[i], BlocksMap);
-    redirectValues(NewBlocks[i], VMap, BlocksMap);
+    redirectValues(NewBlocks[i], VMap);
   }
 
-  // reconnect the exit nodes from the old loop body
-  // to the header of the new body
-  replaceSuccessor(Blocks, Blocks[0], NewBlocks[0]);
-
-  return NewBlocks;
+  // Reconnect backedges from the old loop body to the header of the new body
+  // in O(|Backedges|) using precomputed indices.
+  BasicBlock *NewHeader = NewBlocks[0];
+  for (const auto &BE : Backedges) {
+    Blocks[BE.first]->getTerminator()->setSuccessor(BE.second, NewHeader);
+  }
 }
 
 } // namespace
@@ -162,26 +134,45 @@ namespace transform {
 char UnrollingPass::ID = 0;
 
 bool UnrollingPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
-
   if (UnrollCount <= 1)
     return false;
 
   auto *F = (*L->block_begin())->getParent();
   const auto &Blocks = L->getBlocks();
 
-  std::vector<BasicBlock *> LastBlocks(Blocks.begin(), Blocks.end());
-  // the code relies on the fact that the header is the first
-  // basic block in the vector
-  if (LastBlocks[0] != L->getHeader())
+  SmallVector<BasicBlock *, 16> LastBlocks(Blocks.begin(), Blocks.end());
+  // The code relies on the fact that the header is the first basic block.
+  if (LastBlocks.empty() || LastBlocks[0] != L->getHeader())
     abort();
 
-  for (unsigned n = 1; n < UnrollCount; ++n)
-    LastBlocks = cloneLoopBody(F, LastBlocks);
+  // Precompute all (blockIdx, succIdx) edges jumping back to the loop header
+  // once instead of scanning every block/successor on every unroll iteration.
+  SmallVector<std::pair<size_t, unsigned>, 8> Backedges;
+  BasicBlock *Header = LastBlocks[0];
+  for (size_t i = 0, e = LastBlocks.size(); i < e; ++i) {
+    Instruction *TI = LastBlocks[i]->getTerminator();
+    for (unsigned s = 0, se = TI->getNumSuccessors(); s < se; ++s) {
+      if (TI->getSuccessor(s) == Header)
+        Backedges.emplace_back(i, s);
+    }
+  }
 
-  // replace the next iterations with assume(false) if desired
+  SmallVector<BasicBlock *, 16> NextBlocks;
+  DenseMap<BasicBlock *, BasicBlock *> BlocksMap;
+  BlocksMap.reserve(LastBlocks.size());
+  ValueToValueMapTy VMap;
+
+  for (unsigned n = 1; n < UnrollCount; ++n) {
+    cloneLoopBody(F, LastBlocks, Backedges, NextBlocks, BlocksMap, VMap);
+    LastBlocks.swap(NextBlocks);
+  }
+
+  // Replace the next iterations with assume(false) if desired.
   if (TerminateLoop) {
     auto *termB = createTerminatingBlock(F, LastBlocks[0]->getTerminator());
-    replaceSuccessor(LastBlocks, LastBlocks[0], termB);
+    for (const auto &BE : Backedges) {
+      LastBlocks[BE.first]->getTerminator()->setSuccessor(BE.second, termB);
+    }
   }
 
   return true;

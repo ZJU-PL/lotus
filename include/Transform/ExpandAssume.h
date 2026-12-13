@@ -4,13 +4,12 @@
  */
 #pragma once
 
+#include "llvm/ADT/DenseSet.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Intrinsics.h"
 #include "llvm/IR/PassManager.h"
-
-#include <set>
 
 namespace lotus {
 
@@ -29,7 +28,7 @@ private:
   /**
    * \brief Set of already processed assume calls to avoid infinite loops
    */
-  std::set<llvm::Value *> processedAssumes;
+  llvm::DenseSet<const llvm::Value *> processedAssumes;
 
   /**
    * \brief Check if an instruction is an assume intrinsic call

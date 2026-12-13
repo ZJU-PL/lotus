@@ -17,6 +17,9 @@
 #include "Transform/SimplifyInsertValue.h"
 #include "Verification/Transform/DevirtFunctions.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"
 #include "llvm/Analysis/LoopAnalysisManager.h"
 #include "llvm/Analysis/LoopInfo.h"
@@ -47,7 +50,6 @@
 #include "llvm/Transforms/Utils/Mem2Reg.h"
 
 #include <algorithm>
-#include <set>
 #include <utility>
 #include <vector>
 
@@ -65,43 +67,88 @@ bool isAliasAnalysisOff(StringRef variant) {
          v.equals_insensitive("false");
 }
 
-bool isDefinitelyNonNullPtr(const Value *V, const DataLayout &DL,
-                            unsigned depth = 0) {
+bool isDefinitelyNonNullPtrImpl(const Value *V, const DataLayout &DL,
+                                DenseMap<const Value *, bool> &Memo,
+                                SmallPtrSetImpl<const Value *> &Visiting,
+                                unsigned depth) {
   if (!V || !V->getType()->isPointerTy() || depth > 8)
     return false;
-  if (llvm::isKnownNonZero(V, DL))
-    return true;
-  if (isa<AllocaInst>(V))
-    return true;
-  if (const auto *GV = dyn_cast<GlobalValue>(V))
-    return !GV->hasExternalWeakLinkage();
-  if (const auto *Arg = dyn_cast<Argument>(V))
-    return Arg->hasNonNullAttr() || Arg->getDereferenceableBytes() > 0;
-  if (const auto *CB = dyn_cast<CallBase>(V)) {
-    if (CB->hasRetAttr(Attribute::NonNull) ||
-        CB->getRetDereferenceableBytes() > 0)
-      return true;
-  }
-  if (const auto *BC = dyn_cast<BitCastOperator>(V))
-    return isDefinitelyNonNullPtr(BC->getOperand(0), DL, depth + 1);
-  if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(V))
-    return isDefinitelyNonNullPtr(ASC->getOperand(0), DL, depth + 1);
-  if (const auto *GEP = dyn_cast<GEPOperator>(V)) {
-    if (GEP->hasAllZeroIndices() || GEP->isInBounds())
-      return isDefinitelyNonNullPtr(GEP->getPointerOperand(), DL, depth + 1);
-  }
-  if (const auto *Sel = dyn_cast<SelectInst>(V)) {
-    return isDefinitelyNonNullPtr(Sel->getTrueValue(), DL, depth + 1) &&
-           isDefinitelyNonNullPtr(Sel->getFalseValue(), DL, depth + 1);
-  }
-  if (const auto *Phi = dyn_cast<PHINode>(V)) {
-    if (Phi->getNumIncomingValues() == 0)
-      return false;
-    for (unsigned i = 0; i < Phi->getNumIncomingValues(); ++i) {
-      if (!isDefinitelyNonNullPtr(Phi->getIncomingValue(i), DL, depth + 1))
-        return false;
+  auto It = Memo.find(V);
+  if (It != Memo.end())
+    return It->second;
+  if (!Visiting.insert(V).second)
+    return false;
+
+  bool Result = false;
+  if (isa<AllocaInst>(V)) {
+    Result = true;
+  } else if (const auto *GV = dyn_cast<GlobalValue>(V)) {
+    Result = !GV->hasExternalWeakLinkage();
+  } else if (const auto *Arg = dyn_cast<Argument>(V)) {
+    Result = Arg->hasNonNullAttr() || Arg->getDereferenceableBytes() > 0;
+  } else if (const auto *CB = dyn_cast<CallBase>(V)) {
+    Result = CB->hasRetAttr(Attribute::NonNull) ||
+             CB->getRetDereferenceableBytes() > 0;
+  } else if (const auto *BC = dyn_cast<BitCastOperator>(V)) {
+    Result = isDefinitelyNonNullPtrImpl(BC->getOperand(0), DL, Memo, Visiting,
+                                        depth + 1);
+  } else if (const auto *ASC = dyn_cast<AddrSpaceCastOperator>(V)) {
+    Result = isDefinitelyNonNullPtrImpl(ASC->getOperand(0), DL, Memo, Visiting,
+                                        depth + 1);
+  } else if (const auto *GEP = dyn_cast<GEPOperator>(V)) {
+    if (GEP->hasAllZeroIndices() || GEP->isInBounds()) {
+      Result = isDefinitelyNonNullPtrImpl(GEP->getPointerOperand(), DL, Memo,
+                                          Visiting, depth + 1);
     }
-    return true;
+  } else if (const auto *Sel = dyn_cast<SelectInst>(V)) {
+    Result = isDefinitelyNonNullPtrImpl(Sel->getTrueValue(), DL, Memo, Visiting,
+                                        depth + 1) &&
+             isDefinitelyNonNullPtrImpl(Sel->getFalseValue(), DL, Memo,
+                                        Visiting, depth + 1);
+  } else if (const auto *Phi = dyn_cast<PHINode>(V)) {
+    const unsigned NumIn = Phi->getNumIncomingValues();
+    if (NumIn > 0) {
+      Result = true;
+      for (unsigned i = 0; i < NumIn; ++i) {
+        if (!isDefinitelyNonNullPtrImpl(Phi->getIncomingValue(i), DL, Memo,
+                                        Visiting, depth + 1)) {
+          Result = false;
+          break;
+        }
+      }
+    }
+  }
+
+  if (!Result) {
+    Result = llvm::isKnownNonZero(V, DL);
+  }
+
+  Visiting.erase(V);
+  // Only cache results computed without hitting the depth cap or an active
+  // cycle so shallower queries don't pollute deeper ones.
+  if (depth == 0 || Result)
+    Memo[V] = Result;
+  return Result;
+}
+
+bool isDefinitelyNonNullPtr(const Value *V, const DataLayout &DL,
+                            DenseMap<const Value *, bool> &Memo) {
+  SmallPtrSet<const Value *, 16> Visiting;
+  return isDefinitelyNonNullPtrImpl(V, DL, Memo, Visiting, 0);
+}
+
+bool hasAnyIndirectCallSite(const Module &M) {
+  for (const Function &F : M) {
+    if (F.isDeclaration() || F.empty())
+      continue;
+    for (const Instruction &I : instructions(F)) {
+      const auto *CB = dyn_cast<CallBase>(&I);
+      if (!CB || CB->isInlineAsm())
+        continue;
+      const Value *Called = CB->getCalledOperand();
+      if (Called && !isa<Function>(Called->stripPointerCastsAndAliases()))
+        return true;
+    }
   }
   return false;
 }
@@ -111,7 +158,7 @@ struct CtorEntry {
   Function *fn = nullptr;
 };
 
-bool parseCtorArray(GlobalVariable *gv, std::vector<CtorEntry> &out) {
+bool parseCtorArray(GlobalVariable *gv, SmallVectorImpl<CtorEntry> &out) {
   if (!gv || !gv->hasInitializer())
     return true;
   Constant *init = gv->getInitializer();
@@ -120,7 +167,8 @@ bool parseCtorArray(GlobalVariable *gv, std::vector<CtorEntry> &out) {
   auto *arrTy = dyn_cast<ArrayType>(init->getType());
   if (!arrTy)
     return false;
-  for (unsigned i = 0; i < arrTy->getNumElements(); ++i) {
+  out.reserve(out.size() + arrTy->getNumElements());
+  for (unsigned i = 0, e = arrTy->getNumElements(); i < e; ++i) {
     Constant *elem = init->getAggregateElement(i);
     if (!elem || !elem->getType()->isStructTy() ||
         elem->getType()->getStructNumElements() < 2) {
@@ -157,7 +205,7 @@ bool lowerGlobalCtorsDtorsSafely(Module &M) {
   if (!mainFn || mainFn->isDeclaration() || mainFn->empty())
     return false;
 
-  std::vector<CtorEntry> ctors, dtors;
+  SmallVector<CtorEntry, 8> ctors, dtors;
   if (!parseCtorArray(ctorsVar, ctors) || !parseCtorArray(dtorsVar, dtors))
     return false;
 
@@ -186,21 +234,20 @@ bool lowerGlobalCtorsDtorsSafely(Module &M) {
   }
 
   if (!dtors.empty()) {
-    std::vector<Instruction *> dtorPoints;
+    SmallVector<Instruction *, 16> dtorPoints;
     for (BasicBlock &BB : *mainFn) {
       if (auto *RI = dyn_cast<ReturnInst>(BB.getTerminator()))
         dtorPoints.push_back(RI);
     }
-    for (Function &F : M) {
-      if (F.isDeclaration())
-        continue;
-      for (Instruction &I : instructions(F)) {
-        auto *CI = dyn_cast<CallInst>(&I);
-        if (!CI)
+    if (Function *exitFn = M.getFunction("exit")) {
+      for (User *U : exitFn->users()) {
+        auto *CI = dyn_cast<CallInst>(U);
+        if (!CI || CI->getCalledFunction() != exitFn)
           continue;
-        Function *callee = CI->getCalledFunction();
-        if (callee && callee->getName() == "exit")
-          dtorPoints.push_back(CI);
+        Function *parentFn = CI->getFunction();
+        if (!parentFn || parentFn->isDeclaration())
+          continue;
+        dtorPoints.push_back(CI);
       }
     }
     for (Instruction *pt : dtorPoints) {
@@ -230,78 +277,87 @@ bool lowerGlobalCtorsDtorsSafely(Module &M) {
   return changed;
 }
 
+inline bool hasNonCalleeConstantExprOperand(const Instruction &I) {
+  if (const auto *CB = dyn_cast<CallBase>(&I)) {
+    if (CB->isInlineAsm())
+      return false;
+    for (unsigned k = 0, e = I.getNumOperands(); k < e; ++k) {
+      if (CB->isCallee(&I.getOperandUse(k)))
+        continue;
+      if (isa_and_nonnull<ConstantExpr>(I.getOperand(k)))
+        return true;
+    }
+    return false;
+  }
+  for (const Use &U : I.operands()) {
+    if (isa_and_nonnull<ConstantExpr>(U.get()))
+      return true;
+  }
+  return false;
+}
+
 bool lowerConstantExprsSafely(Module &M) {
   bool changed = false;
 
   // Promote direct calls through ConstantExpr bitcasts when legal.
-  std::vector<CallBase *> ceCalls;
+  SmallVector<std::pair<CallBase *, Function *>, 16> ceCalls;
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
     for (Instruction &I : instructions(F)) {
       auto *CB = dyn_cast<CallBase>(&I);
-      if (!CB || CB->isInlineAsm())
+      if (!CB || CB->isInlineAsm() || CB->getCalledFunction())
         continue;
-      if (!CB->getCalledFunction()) {
-        if (auto *ce = dyn_cast_or_null<ConstantExpr>(CB->getCalledOperand())) {
-          if (auto *target =
-                  dyn_cast<Function>(ce->stripPointerCastsAndAliases())) {
-            if (!target->isIntrinsic() && llvm::isLegalToPromote(*CB, target))
-              ceCalls.push_back(CB);
-          }
+      if (auto *ce = dyn_cast_or_null<ConstantExpr>(CB->getCalledOperand())) {
+        if (auto *target =
+                dyn_cast<Function>(ce->stripPointerCastsAndAliases())) {
+          if (!target->isIntrinsic() && llvm::isLegalToPromote(*CB, target))
+            ceCalls.emplace_back(CB, target);
         }
       }
     }
   }
-  for (CallBase *CB : ceCalls) {
-    if (auto *target = dyn_cast<Function>(
-            CB->getCalledOperand()->stripPointerCastsAndAliases())) {
-      if (llvm::isLegalToPromote(*CB, target)) {
-        llvm::promoteCall(*CB, target);
-        changed = true;
-      }
-    }
+  for (const auto &entry : ceCalls) {
+    llvm::promoteCall(*entry.first, entry.second);
+    changed = true;
   }
 
   // Lower ConstantExpr operands inside normal instructions and PHIs.
+  // Only enqueue instructions that actually contain ConstantExpr operands,
+  // avoiding inserting all instructions into a std::set.
+  SmallVector<Instruction *, 32> worklist;
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
-    std::set<Instruction *> workset;
-    std::vector<Instruction *> worklist;
-    auto pushInst = [&](Instruction *inst) {
-      if (!inst || inst->isEHPad())
-        return;
-      if (workset.insert(inst).second)
-        worklist.push_back(inst);
-    };
-    for (Instruction &I : instructions(F))
-      pushInst(&I);
+    worklist.clear();
+    for (Instruction &I : instructions(F)) {
+      if (!I.isEHPad() && hasNonCalleeConstantExprOperand(I))
+        worklist.push_back(&I);
+    }
 
     while (!worklist.empty()) {
-      Instruction *I = worklist.back();
-      worklist.pop_back();
-      workset.erase(I);
+      Instruction *I = worklist.pop_back_val();
 
       if (auto *phi = dyn_cast<PHINode>(I)) {
-        std::map<std::pair<ConstantExpr *, BasicBlock *>, Instruction *>
+        SmallDenseMap<std::pair<ConstantExpr *, BasicBlock *>, Instruction *, 4>
             incomeCache;
-        for (unsigned k = 0; k < phi->getNumIncomingValues(); ++k) {
-          Value *op = phi->getIncomingValue(k);
-          auto *ce = dyn_cast_or_null<ConstantExpr>(op);
+        for (unsigned k = 0, e = phi->getNumIncomingValues(); k < e; ++k) {
+          auto *ce = dyn_cast_or_null<ConstantExpr>(phi->getIncomingValue(k));
           if (!ce)
             continue;
           BasicBlock *predBB = phi->getIncomingBlock(k);
           auto key = std::make_pair(ce, predBB);
-          Instruction *inst = incomeCache[key];
+          auto it = incomeCache.find(key);
+          Instruction *inst = (it != incomeCache.end()) ? it->second : nullptr;
           if (!inst) {
             inst = ce->getAsInstruction();
             if (!inst)
               continue;
             inst->insertBefore(predBB->getTerminator());
             inst->setDebugLoc(phi->getDebugLoc());
-            incomeCache[key] = inst;
-            pushInst(inst);
+            incomeCache.try_emplace(key, inst);
+            if (!inst->isEHPad() && hasNonCalleeConstantExprOperand(*inst))
+              worklist.push_back(inst);
           }
           phi->setIncomingValue(k, inst);
           changed = true;
@@ -309,14 +365,11 @@ bool lowerConstantExprsSafely(Module &M) {
         continue;
       }
 
-      if (auto *CB = dyn_cast<CallBase>(I)) {
-        if (CB->isInlineAsm())
-          continue;
-      }
+      auto *CB = dyn_cast<CallBase>(I);
+      if (CB && CB->isInlineAsm())
+        continue;
 
-      bool replacedAny = false;
-      for (unsigned k = 0; k < I->getNumOperands(); ++k) {
-        auto *CB = dyn_cast<CallBase>(I);
+      for (unsigned k = 0, e = I->getNumOperands(); k < e; ++k) {
         if (CB && CB->isCallee(&I->getOperandUse(k)))
           continue;
         auto *ce = dyn_cast_or_null<ConstantExpr>(I->getOperand(k));
@@ -328,12 +381,10 @@ bool lowerConstantExprsSafely(Module &M) {
         newInst->insertBefore(I);
         newInst->setDebugLoc(I->getDebugLoc());
         I->setOperand(k, newInst);
-        pushInst(newInst);
-        replacedAny = true;
+        if (!newInst->isEHPad() && hasNonCalleeConstantExprOperand(*newInst))
+          worklist.push_back(newInst);
         changed = true;
       }
-      if (replacedAny)
-        pushInst(I);
     }
   }
 
@@ -342,15 +393,16 @@ bool lowerConstantExprsSafely(Module &M) {
 
 bool lowerUnsignedICmpExprs(Module &M) {
   bool changed = false;
+  SmallVector<ICmpInst *, 16> work;
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
-    std::vector<ICmpInst *> work;
+    work.clear();
     for (Instruction &I : instructions(F)) {
       if (auto *CI = dyn_cast<ICmpInst>(&I)) {
-        if (CI->isUnsigned() && CI->getOperand(0)->getType()->isIntegerTy() &&
-            CI->getOperand(0)->getType()->getIntegerBitWidth() <= 64 &&
-            CI->getPredicate() == ICmpInst::ICMP_ULT) {
+        if (CI->getPredicate() == ICmpInst::ICMP_ULT &&
+            CI->getOperand(0)->getType()->isIntegerTy() &&
+            CI->getOperand(0)->getType()->getIntegerBitWidth() <= 64) {
           work.push_back(CI);
         }
       }
@@ -393,29 +445,28 @@ bool lowerUnsignedICmpExprs(Module &M) {
 }
 
 bool lowerWithOverflowIntrinsics(Module &M) {
-  std::vector<IntrinsicInst *> work;
+  SmallVector<IntrinsicInst *, 16> work;
   for (Function &F : M) {
-    if (F.isDeclaration() || F.empty())
+    if (!F.isIntrinsic() || F.use_empty())
       continue;
-    for (Instruction &I : instructions(F)) {
-      auto *II = dyn_cast<IntrinsicInst>(&I);
-      if (!II)
-        continue;
-      switch (II->getIntrinsicID()) {
-      case Intrinsic::sadd_with_overflow:
-      case Intrinsic::uadd_with_overflow:
-      case Intrinsic::ssub_with_overflow:
-      case Intrinsic::usub_with_overflow:
-      case Intrinsic::smul_with_overflow:
-      case Intrinsic::umul_with_overflow:
-        if (II->getArgOperand(0)->getType()->isIntegerTy() &&
-            II->getArgOperand(0)->getType()->getIntegerBitWidth() <= 64) {
+    switch (F.getIntrinsicID()) {
+    case Intrinsic::sadd_with_overflow:
+    case Intrinsic::uadd_with_overflow:
+    case Intrinsic::ssub_with_overflow:
+    case Intrinsic::usub_with_overflow:
+    case Intrinsic::smul_with_overflow:
+    case Intrinsic::umul_with_overflow:
+      for (User *U : F.users()) {
+        auto *II = dyn_cast<IntrinsicInst>(U);
+        if (!II || !II->getParent() || II->getFunction()->isDeclaration())
+          continue;
+        Type *ArgTy = II->getArgOperand(0)->getType();
+        if (ArgTy->isIntegerTy() && ArgTy->getIntegerBitWidth() <= 64)
           work.push_back(II);
-        }
-        break;
-      default:
-        break;
       }
+      break;
+    default:
+      break;
     }
   }
   if (work.empty())
@@ -559,32 +610,47 @@ bool lowerWithOverflowIntrinsics(Module &M) {
   return changed;
 }
 
-bool peelEligibleLoops(Module &M) {
-  bool changed = false;
+struct SharedPassAnalyses {
   PassBuilder PB;
   LoopAnalysisManager LAM;
   FunctionAnalysisManager FAM;
   CGSCCAnalysisManager CGAM;
   ModuleAnalysisManager MAM;
-  PB.registerModuleAnalyses(MAM);
-  PB.registerCGSCCAnalyses(CGAM);
-  PB.registerFunctionAnalyses(FAM);
-  PB.registerLoopAnalyses(LAM);
-  PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
+  SharedPassAnalyses() {
+    PB.registerModuleAnalyses(MAM);
+    PB.registerCGSCCAnalyses(CGAM);
+    PB.registerFunctionAnalyses(FAM);
+    PB.registerLoopAnalyses(LAM);
+    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
+  }
+};
+
+bool peelEligibleLoops(Module &M, FunctionAnalysisManager &FAM) {
+  bool changed = false;
+  SmallVector<Loop *, 8> candidates;
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
     auto &LI = FAM.getResult<LoopAnalysis>(F);
+    if (LI.empty())
+      continue;
+
+    candidates.clear();
+    for (Loop *L : LI) {
+      if (!L || L->getBlocks().size() > 8)
+        continue;
+      if (!L->isLoopSimplifyForm() || !llvm::canPeel(L))
+        continue;
+      candidates.push_back(L);
+    }
+    if (candidates.empty())
+      continue;
+
     auto &DT = FAM.getResult<DominatorTreeAnalysis>(F);
     auto &SE = FAM.getResult<ScalarEvolutionAnalysis>(F);
     auto &AC = FAM.getResult<AssumptionAnalysis>(F);
-    std::vector<Loop *> topLoops(LI.begin(), LI.end());
-    for (Loop *L : topLoops) {
-      if (!L || !L->isLoopSimplifyForm() || !llvm::canPeel(L))
-        continue;
-      if (L->getBlocks().size() > 8)
-        continue;
+    for (Loop *L : candidates) {
       if (llvm::peelLoop(L, /*PeelCount=*/1, &LI, &SE, DT, &AC,
                          /*PreserveLCSSA=*/true)) {
         changed = true;
@@ -638,51 +704,40 @@ bool preprocessVerificationModule(
     if (lowerWithOverflowIntrinsics(M))
       changed = true;
   }
-  {
-    PassBuilder PB;
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
 
+  std::unique_ptr<SharedPassAnalyses> sharedAM;
+  auto getSharedAM = [&]() -> SharedPassAnalyses & {
+    if (!sharedAM)
+      sharedAM = std::make_unique<SharedPassAnalyses>();
+    return *sharedAM;
+  };
+
+  if (opts.removeUnreachableBlocks || opts.promoteMem2Reg) {
+    auto &AM = getSharedAM();
     FunctionPassManager FPM;
     if (opts.removeUnreachableBlocks)
       FPM.addPass(RemoveUnreachableBlocksPass());
     if (opts.promoteMem2Reg)
       FPM.addPass(PromotePass());
-    if (!FPM.isEmpty()) {
-      ModulePassManager MPM;
-      MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
-      PreservedAnalyses pa = MPM.run(M, MAM);
-      if (!pa.areAllPreserved())
-        changed = true;
-    }
+    ModulePassManager MPM;
+    MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
+    PreservedAnalyses pa = MPM.run(M, AM.MAM);
+    if (!pa.areAllPreserved())
+      changed = true;
   }
 
   // 4. Lower ConstantExprs safely (after mem2reg promotes allocas).
   if (opts.lowerConstantExprs) {
-    if (lowerConstantExprsSafely(M))
+    if (lowerConstantExprsSafely(M)) {
       changed = true;
+      if (sharedAM)
+        sharedAM->MAM.invalidate(M, PreservedAnalyses::allInSet<CFGAnalyses>());
+    }
   }
 
   // 5. Run aggregate simplification / GEP merging / loop canonicalization once.
-  {
-    PassBuilder PB;
-    LoopAnalysisManager LAM;
-    FunctionAnalysisManager FAM;
-    CGSCCAnalysisManager CGAM;
-    ModuleAnalysisManager MAM;
-    PB.registerModuleAnalyses(MAM);
-    PB.registerCGSCCAnalyses(CGAM);
-    PB.registerFunctionAnalyses(FAM);
-    PB.registerLoopAnalyses(LAM);
-    PB.crossRegisterProxies(LAM, FAM, CGAM, MAM);
-
+  if (opts.simplifyAggregates || opts.mergeGEPs || opts.simplifyLoops) {
+    auto &AM = getSharedAM();
     ModulePassManager MPM;
     if (opts.simplifyAggregates) {
       MPM.addPass(SimplifyIV());
@@ -697,20 +752,22 @@ bool preprocessVerificationModule(
       FPM.addPass(LCSSAPass());
       MPM.addPass(createModuleToFunctionPassAdaptor(std::move(FPM)));
     }
-    if (!MPM.isEmpty()) {
-      PreservedAnalyses pa = MPM.run(M, MAM);
-      if (!pa.areAllPreserved())
-        changed = true;
-    }
+    PreservedAnalyses pa = MPM.run(M, AM.MAM);
+    if (!pa.areAllPreserved())
+      changed = true;
   }
 
   // 6. Optional unsigned range-check lowering and loop peeling.
   if (opts.lowerUnsignedICmp) {
-    if (lowerUnsignedICmpExprs(M))
+    if (lowerUnsignedICmpExprs(M)) {
       changed = true;
+      if (sharedAM)
+        sharedAM->MAM.invalidate(M, PreservedAnalyses::allInSet<CFGAnalyses>());
+    }
   }
   if (opts.peelLoops) {
-    if (peelEligibleLoops(M))
+    auto &AM = getSharedAM();
+    if (peelEligibleLoops(M, AM.FAM))
       changed = true;
   }
 
@@ -722,6 +779,11 @@ bool preprocessVerificationModule(
                             aaVariant.equals_insensitive("seadsa-cs");
     const bool isSeaDsaCI = aaVariant.equals_insensitive("seadsa-ci");
     const bool isRequestedSeaDsa = isSeaDsaCS || isSeaDsaCI;
+    const bool mustBuildReusableAA = (outReusableAA != nullptr) && isRequestedSeaDsa;
+
+    const bool hasIndirectCalls = hasAnyIndirectCallSite(M);
+    if (!hasIndirectCalls && !mustBuildReusableAA)
+      return changed;
 
     std::shared_ptr<lotus::AliasAnalysisWrapper> ownedAA;
     lotus::AliasAnalysisWrapper *useAA = AA;
@@ -745,10 +807,11 @@ bool preprocessVerificationModule(
       }
     }
 
-    if (useAA && useAA->isInitialized()) {
+    if (hasIndirectCalls && useAA && useAA->isInitialized()) {
       if (seadsa::CompleteCallGraphAnalysis *ccg =
               useAA->getSeaDsaCompleteCallGraph()) {
         const DataLayout &dl = M.getDataLayout();
+        DenseMap<const Value *, bool> nonNullMemo;
         auto resolver = [&](CallBase &CB, std::vector<Function *> &outTargets,
                             bool &outIsClosed, bool &outMayBeNull) -> bool {
           if (!ccg->isComplete(CB))
@@ -761,7 +824,8 @@ bool preprocessVerificationModule(
           outIsClosed = true;
           outMayBeNull =
               CB.getCalledOperand()
-                  ? !isDefinitelyNonNullPtr(CB.getCalledOperand(), dl)
+                  ? !isDefinitelyNonNullPtr(CB.getCalledOperand(), dl,
+                                            nonNullMemo)
                   : true;
           return true;
         };
@@ -775,20 +839,33 @@ bool preprocessVerificationModule(
           // Bind Sea-DSA cells on cloned calls/PHIs/casts so downstream
           // queries see consistent points-to cells without re-running Sea-DSA.
           if (seadsa::GlobalAnalysis *ga = useAA->getSeaDsaGlobalAnalysis()) {
+            CallBase *lastOrigCB = nullptr;
+            seadsa::Graph *lastGraph = nullptr;
+            seadsa::Cell lastOrigCell;
             for (const auto &kv : derivedValues) {
               CallBase *origCB = kv.first;
               Instruction *derived = kv.second;
               if (!origCB || !derived)
                 continue;
-              Function *caller = origCB->getFunction();
-              if (!caller || !ga->hasGraph(*caller))
-                continue;
-              seadsa::Graph &G = ga->getGraph(*caller);
-              if (!G.hasCell(*origCB) || G.hasCell(*derived))
-                continue;
-              const seadsa::Cell origCell = G.getCell(*origCB);
-              if (!origCell.isNull())
-                G.mkCell(*derived, origCell);
+              if (origCB != lastOrigCB) {
+                lastOrigCB = origCB;
+                lastGraph = nullptr;
+                lastOrigCell = seadsa::Cell();
+                if (Function *caller = origCB->getFunction()) {
+                  if (ga->hasGraph(*caller)) {
+                    seadsa::Graph &G = ga->getGraph(*caller);
+                    if (G.hasCell(*origCB)) {
+                      seadsa::Cell c = G.getCell(*origCB);
+                      if (!c.isNull()) {
+                        lastGraph = &G;
+                        lastOrigCell = c;
+                      }
+                    }
+                  }
+                }
+              }
+              if (lastGraph && !lastGraph->hasCell(*derived))
+                lastGraph->mkCell(*derived, lastOrigCell);
             }
           }
         }

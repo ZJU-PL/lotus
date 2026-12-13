@@ -2,6 +2,7 @@ add_subdirectory(Plasma)
 
 lotus_collect_test_sources(verification_tests
   FailureDirectedTrimmingTest.cpp
+  VerificationTransformTest.cpp
   BooleanProgramFrontendTest.cpp
   SymAbsAIInterproceduralTest.cpp
   Mosaic/MosaicCHCParserTest.cpp
@@ -12,6 +13,7 @@ lotus_collect_test_sources(verification_tests
 add_lotus_collected_test_suite(verification_tests
   LINK_LIBS
     FailureDirectedTrimming
+    VerificationTransform
     VerificationFrontend
     VerificationDriver
     MosaicVerification

@@ -1,5 +1,7 @@
 #include "Verification/Transform/InstrumentNontermination.h"
 
+#include "llvm/ADT/SetVector.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/LoopInfo.h"
 #include "llvm/Analysis/LoopPass.h"
 #include "llvm/IR/BasicBlock.h"
@@ -12,9 +14,7 @@
 #include "llvm/Support/CommandLine.h"
 #include "llvm/Support/raw_ostream.h"
 
-#include <map>
-#include <set>
-#include <vector>
+#include <utility>
 
 using namespace llvm;
 
@@ -42,36 +42,25 @@ namespace transform {
 char InstrumentNonterminationPass::ID = 0;
 
 static Function *getHeaderFun(Module *M) {
-  static Function *_header = nullptr;
-  if (!_header) {
-    auto &Ctx = M->getContext();
-    auto F = M->getOrInsertFunction("__INSTR_check_nontermination_header",
-                                    Type::getVoidTy(Ctx));
-    _header = cast<Function>(F.getCallee()->stripPointerCasts());
-  }
-  return _header;
+  auto &Ctx = M->getContext();
+  auto F = M->getOrInsertFunction("__INSTR_check_nontermination_header",
+                                  Type::getVoidTy(Ctx));
+  return cast<Function>(F.getCallee()->stripPointerCasts());
 }
 
 static Function *getAssertFun(Module *M) {
-  static Function *_assert = nullptr;
-  if (!_assert) {
-    auto &Ctx = M->getContext();
-    auto F = M->getOrInsertFunction("__INSTR_check_nontermination",
-                                    Type::getVoidTy(Ctx), Type::getInt1Ty(Ctx));
-    _assert = cast<Function>(F.getCallee()->stripPointerCasts());
-  }
-  return _assert;
+  auto &Ctx = M->getContext();
+  auto F = M->getOrInsertFunction("__INSTR_check_nontermination",
+                                  Type::getVoidTy(Ctx), Type::getInt1Ty(Ctx));
+  return cast<Function>(F.getCallee()->stripPointerCasts());
 }
 
 static Function *getFailFun(Module *M) {
-  static Function *_fail = nullptr;
-  if (!_fail) {
-    auto &Ctx = M->getContext();
-    auto F = M->getOrInsertFunction("__INSTR_fail", Type::getVoidTy(Ctx));
-    _fail = cast<Function>(F.getCallee()->stripPointerCasts());
-    _fail->setDoesNotReturn();
-  }
-  return _fail;
+  auto &Ctx = M->getContext();
+  auto F = M->getOrInsertFunction("__INSTR_fail", Type::getVoidTy(Ctx));
+  auto *fail = cast<Function>(F.getCallee()->stripPointerCasts());
+  fail->setDoesNotReturn();
+  return fail;
 }
 
 bool InstrumentNonterminationPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
@@ -82,22 +71,22 @@ bool InstrumentNonterminationPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
 
   auto *header = L->getHeader();
   assert(header);
-  auto *M = header->getModule();
+  Function *F = header->getParent();
+  auto *M = F->getParent();
 
-  // Collect variables used in the loop (allocas and globals)
-  std::set<Value *> usedValues;
+  // Collect variables used in the loop (allocas and globals) in deterministic
+  // encounter order without RB-tree overhead.
+  SmallSetVector<Value *, 16> usedValues;
   for (auto *block : L->blocks()) {
     for (auto &I : *block) {
+      Value *ptr = nullptr;
       if (auto *LI = dyn_cast<LoadInst>(&I)) {
-        Value *ptr = LI->getPointerOperand();
-        if (isa<AllocaInst>(ptr) || isa<GlobalVariable>(ptr)) {
-          usedValues.insert(ptr);
-        }
+        ptr = LI->getPointerOperand();
       } else if (auto *SI = dyn_cast<StoreInst>(&I)) {
-        Value *ptr = SI->getPointerOperand();
-        if (isa<AllocaInst>(ptr) || isa<GlobalVariable>(ptr)) {
-          usedValues.insert(ptr);
-        }
+        ptr = SI->getPointerOperand();
+      }
+      if (ptr && (isa<AllocaInst>(ptr) || isa<GlobalVariable>(ptr))) {
+        usedValues.insert(ptr);
       }
     }
   }
@@ -105,9 +94,9 @@ bool InstrumentNonterminationPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
   if (usedValues.empty()) {
     // Empty loop - insert fail call
     Function *fail = getFailFun(M);
-    for (auto I = pred_begin(header), E = pred_end(header); I != E; ++I) {
-      if (L->contains(*I)) {
-        auto *term = (*I)->getTerminator();
+    for (BasicBlock *Pred : predecessors(header)) {
+      if (L->contains(Pred)) {
+        auto *term = Pred->getTerminator();
         auto *CI = CallInst::Create(fail);
         CloneMetadata(term, CI);
         CI->insertBefore(term);
@@ -117,26 +106,22 @@ bool InstrumentNonterminationPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
     return true;
   }
 
-  // Create copies of variables in the header
-  std::map<Value *, Value *> mapping;
-  for (auto *v : usedValues) {
-    Instruction *newVal = nullptr;
+  // Create copies of variables in the entry block
+  Instruction *entryInsertPt = &*F->getEntryBlock().getFirstInsertionPt();
+  SmallVector<std::pair<Value *, AllocaInst *>, 16> mapping;
+  mapping.reserve(usedValues.size());
+  for (Value *v : usedValues) {
+    AllocaInst *newVal = nullptr;
     if (auto *G = dyn_cast<GlobalVariable>(v)) {
-      // Create an alloca for the copy
-      Function *F = header->getParent();
-      newVal = new AllocaInst(G->getType()->getContainedType(0),
+      newVal = new AllocaInst(G->getValueType(),
                               G->getType()->getAddressSpace(), nullptr, "",
-                              &*F->getEntryBlock().getFirstInsertionPt());
-    } else if (isa<AllocaInst>(v)) {
-      // For allocas, create a new alloca
-      Function *F = header->getParent();
-      AllocaInst *AI = cast<AllocaInst>(v);
-      newVal =
-          new AllocaInst(AI->getAllocatedType(), AI->getAddressSpace(), nullptr,
-                         "", &*F->getEntryBlock().getFirstInsertionPt());
+                              entryInsertPt);
+    } else if (auto *AI = dyn_cast<AllocaInst>(v)) {
+      newVal = new AllocaInst(AI->getAllocatedType(), AI->getAddressSpace(),
+                              nullptr, "", entryInsertPt);
     }
     if (newVal)
-      mapping[v] = newVal;
+      mapping.emplace_back(v, newVal);
   }
 
   if (mapping.empty())
@@ -144,35 +129,35 @@ bool InstrumentNonterminationPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
 
   // Store state at loop header
   auto *where = header->getFirstNonPHIOrDbg();
-  for (auto &it : mapping) {
-    auto *LI = new LoadInst(it.first->getType()->getContainedType(0), it.first,
-                            "", where);
+  Instruction *headerTerm = header->getTerminator();
+  for (const auto &it : mapping) {
+    Type *elemTy = it.second->getAllocatedType();
+    auto *LI = new LoadInst(elemTy, it.first, "", where);
     auto *SI = new StoreInst(LI, it.second, false, LI->getAlign(), where);
-    CloneMetadata(header->getTerminator(), LI);
-    CloneMetadata(header->getTerminator(), SI);
+    CloneMetadata(headerTerm, LI);
+    CloneMetadata(headerTerm, SI);
   }
 
   if (insertHeader) {
     Function *headerFun = getHeaderFun(M);
     auto *CI = CallInst::Create(headerFun);
-    CloneMetadata(header->getTerminator(), CI);
-    CI->insertBefore(header->getTerminator());
+    CloneMetadata(headerTerm, CI);
+    CI->insertBefore(headerTerm);
   }
 
   // Compare old and new values after each iteration
   Function *assertFun = getAssertFun(M);
-  for (auto I = pred_begin(header), E = pred_end(header); I != E; ++I) {
-    if (!L->contains(*I))
+  for (BasicBlock *Pred : predecessors(header)) {
+    if (!L->contains(Pred))
       continue;
 
-    auto *term = (*I)->getTerminator();
+    auto *term = Pred->getTerminator();
     Instruction *lastCond = nullptr;
 
-    for (auto &it : mapping) {
-      auto *newVal = new LoadInst(it.first->getType()->getContainedType(0),
-                                  it.first, "", term);
-      auto *oldVal = new LoadInst(it.second->getType()->getContainedType(0),
-                                  it.second, "", term);
+    for (const auto &it : mapping) {
+      Type *elemTy = it.second->getAllocatedType();
+      auto *newVal = new LoadInst(elemTy, it.first, "", term);
+      auto *oldVal = new LoadInst(elemTy, it.second, "", term);
       auto *cmp = new ICmpInst(term, ICmpInst::ICMP_EQ, newVal, oldVal, "");
 
       CloneMetadata(term, newVal);
@@ -180,9 +165,8 @@ bool InstrumentNonterminationPass::runOnLoop(Loop *L, LPPassManager & /*LPM*/) {
       CloneMetadata(term, cmp);
 
       if (lastCond) {
-        auto *And =
+        lastCond =
             BinaryOperator::Create(Instruction::And, lastCond, cmp, "", term);
-        lastCond = And;
       } else {
         lastCond = cmp;
       }

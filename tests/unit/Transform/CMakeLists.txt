@@ -1,3 +1,7 @@
+lotus_collect_test_sources(transform_tests CoreTransformPassesTest.cpp)
+set_property(GLOBAL APPEND PROPERTY
+  LOTUS_TEST_SUITE_transform_tests_LINK_LIBS CanaryTransform)
+
 lotus_add_test_group(transform nisse Nisse transform_tests
   LINK_LIBS CanaryNisse LLVMPasses LLVMTransformUtils)
 

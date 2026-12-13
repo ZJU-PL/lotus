@@ -1,12 +1,12 @@
 #include "Verification/Transform/DeleteCalls.h"
 
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
+#include "llvm/IR/Module.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/Support/CommandLine.h"
-#include "llvm/Support/raw_ostream.h"
-
-#include <set>
 
 using namespace llvm;
 
@@ -21,12 +21,19 @@ namespace transform {
 
 llvm::PreservedAnalyses DeleteCallsPass::run(Function &F,
                                              FunctionAnalysisManager &) {
-  bool changed = false;
-  std::set<std::string> callsset{CallsToDelete.begin(), CallsToDelete.end()};
-
-  if (callsset.empty())
+  if (F.isDeclaration() || CallsToDelete.empty())
     return PreservedAnalyses::all();
 
+  Module *M = F.getParent();
+  SmallPtrSet<const Function *, 8> targetFns;
+  for (const std::string &name : CallsToDelete) {
+    if (const Function *fn = M->getFunction(name))
+      targetFns.insert(fn);
+  }
+  if (targetFns.empty())
+    return PreservedAnalyses::all();
+
+  bool changed = false;
   for (auto &B : F) {
     for (auto it = B.begin(), et = B.end(); it != et;) {
       auto &I = *it++;
@@ -34,22 +41,21 @@ llvm::PreservedAnalyses DeleteCallsPass::run(Function &F,
       if (!CI)
         continue;
 
-      auto *op = CI->getCalledOperand()->stripPointerCasts();
-
-      auto *fun = dyn_cast<Function>(op);
+      const Function *fun = CI->getCalledFunction();
       if (!fun)
+        fun = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+      if (!fun || !targetFns.count(fun))
         continue;
 
-      if (callsset.find(fun->getName().str()) != callsset.end()) {
-        // remove the instruction
+      if (!I.use_empty())
         I.replaceAllUsesWith(UndefValue::get(I.getType()));
-        I.eraseFromParent();
-        changed = true;
-      }
+      I.eraseFromParent();
+      changed = true;
     }
   }
 
-  return changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  return changed ? PreservedAnalyses::allInSet<CFGAnalyses>()
+                 : PreservedAnalyses::all();
 }
 
 } // namespace transform

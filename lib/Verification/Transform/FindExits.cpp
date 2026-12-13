@@ -47,48 +47,55 @@ bool FindExitsPass::runOnFunction(Function &F) {
   bool modified = false;
   Module *M = F.getParent();
   LLVMContext &Ctx = M->getContext();
-  bool isMain = F.getName().equals("main");
+  const bool isMain = F.getName().equals("main");
 
   Type *argTy = Type::getInt32Ty(Ctx);
-  FunctionCallee exitC;
-  if (use_exit) {
-    exitC =
-        M->getOrInsertFunction("__VERIFIER_exit", Type::getVoidTy(Ctx), argTy);
-  } else {
-    exitC = M->getOrInsertFunction("__VERIFIER_silent_exit",
-                                   Type::getVoidTy(Ctx), argTy);
-  }
-  Function *exitF = cast<Function>(exitC.getCallee());
-  exitF->addFnAttr(Attribute::NoReturn);
+  Value *zero32 = ConstantInt::get(argTy, 0);
+  Function *exitF = nullptr;
+  auto getExitFn = [&]() -> Function * {
+    if (!exitF) {
+      FunctionCallee exitC = M->getOrInsertFunction(
+          use_exit ? "__VERIFIER_exit" : "__VERIFIER_silent_exit",
+          Type::getVoidTy(Ctx), argTy);
+      exitF = cast<Function>(exitC.getCallee());
+      exitF->addFnAttr(Attribute::NoReturn);
+    }
+    return exitF;
+  };
+
+  const Function *assumeFn =
+      no_change_assumes ? nullptr : M->getFunction("__VERIFIER_assume");
+  Function *checkAssumeF = nullptr;
 
   for (auto &B : F) {
     // Find exit blocks (no successors)
-    if (succ_begin(&B) == succ_end(&B)) {
+    if (succ_empty(&B)) {
       auto &BI = B.back();
       if (isMain || !isa<ReturnInst>(&BI)) {
         // Return inst does not abort the program (unless in main)
-        auto *new_CI = CallInst::Create(exitF, {ConstantInt::get(argTy, 0)});
+        auto *new_CI = CallInst::Create(getExitFn(), {zero32}, "", &BI);
         CloneMetadata(&BI, new_CI);
-        new_CI->insertBefore(&BI);
         modified = true;
       }
     }
 
-    if (no_change_assumes)
+    if (!assumeFn)
       continue;
 
-    // Change __VERIFIER_assume for __INSTR_check_assume
+    // Change __VERIFIER_assume to __INSTR_check_assume
     for (auto &I : B) {
       if (auto *CI = dyn_cast<CallInst>(&I)) {
-        auto *calledFun =
-            dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+        const Function *calledFun = CI->getCalledFunction();
         if (!calledFun)
-          continue;
-        if (calledFun->getName().equals("__VERIFIER_assume")) {
-          auto ICAC = M->getOrInsertFunction("__INSTR_check_assume",
-                                             Type::getVoidTy(Ctx), argTy);
-          auto *ICA = cast<Function>(ICAC.getCallee());
-          CI->setCalledFunction(ICA);
+          calledFun =
+              dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+        if (calledFun == assumeFn) {
+          if (!checkAssumeF) {
+            auto ICAC = M->getOrInsertFunction("__INSTR_check_assume",
+                                               Type::getVoidTy(Ctx), argTy);
+            checkAssumeF = cast<Function>(ICAC.getCallee());
+          }
+          CI->setCalledFunction(checkAssumeF);
           modified = true;
         }
       }

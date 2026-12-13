@@ -17,7 +17,10 @@
 #include "Transform/SimplifyExtractValue.h"
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/PassManager.h"
@@ -47,178 +50,148 @@ STATISTIC(numErased, "Number of Instructions Deleted");
 //
 PreservedAnalyses SimplifyEV::run(Module &M, ModuleAnalysisManager &) {
   bool erased_this_run = false;
+  Type *Int32Ty = Type::getInt32Ty(M.getContext());
+  Constant *Zero32 = ConstantInt::get(Int32Ty, 0);
+
+  SmallVector<ExtractValueInst *, 32> Worklist;
+  SmallPtrSet<ExtractValueInst *, 32> InWorklist;
+  SmallVector<Value *, 8> GEPIndices;
+
+  auto enqueue = [&](ExtractValueInst *EV) {
+    if (EV && InWorklist.insert(EV).second)
+      Worklist.push_back(EV);
+  };
+
+  auto replaceAndErase = [&](ExtractValueInst *EV, Value *Replacement) {
+    for (User *U : EV->users()) {
+      if (auto *UserEV = dyn_cast<ExtractValueInst>(U)) {
+        if (UserEV->getAggregateOperand() == EV)
+          enqueue(UserEV);
+      }
+    }
+    EV->replaceAllUsesWith(Replacement);
+    EV->eraseFromParent();
+    numErased++;
+    erased_this_run = true;
+  };
+
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
-    bool changed = false;
-    do {
-      changed = false;
-      for (BasicBlock &B : F) {
-        for (BasicBlock::iterator I = B.begin(), BE = B.end(); I != BE;) {
-          ExtractValueInst *EV = dyn_cast<ExtractValueInst>(I++);
-          if (!EV)
-            continue;
-          Value *Agg = EV->getAggregateOperand();
-          if (!EV->hasIndices()) {
-            EV->replaceAllUsesWith(Agg);
-            EV->eraseFromParent();
-            numErased++;
-            erased_this_run = true;
-            changed = true;
-            continue;
-          }
-          if (Constant *C = dyn_cast<Constant>(Agg)) {
-            if (isa<UndefValue>(C)) {
-              EV->replaceAllUsesWith(UndefValue::get(EV->getType()));
-              EV->eraseFromParent();
-              numErased++;
-              erased_this_run = true;
-              changed = true;
-              continue;
-            }
-            if (isa<ConstantAggregateZero>(C)) {
-              EV->replaceAllUsesWith(Constant::getNullValue(EV->getType()));
-              EV->eraseFromParent();
-              numErased++;
-              erased_this_run = true;
-              changed = true;
-              continue;
-            }
-            if (isa<ConstantArray>(C) || isa<ConstantStruct>(C)) {
-              // Extract the element indexed by the first index out of the
-              // constant
-              Value *V = C->getOperand(*EV->idx_begin());
-              if (EV->getNumIndices() > 1) {
-                // Extract the remaining indices out of the constant indexed by
-                // the first index
-                ExtractValueInst *EV_new = ExtractValueInst::Create(
-                    V, EV->getIndices().slice(1), "", EV);
-                EV->replaceAllUsesWith(EV_new);
-                EV->eraseFromParent();
-                numErased++;
-                erased_this_run = true;
-                changed = true;
-                continue;
-              } else {
-                EV->replaceAllUsesWith(V);
-                EV->eraseFromParent();
-                numErased++;
-                erased_this_run = true;
-                changed = true;
-                continue;
-              }
-            }
-            continue;
-          }
-          if (LoadInst *LI = dyn_cast<LoadInst>(Agg)) {
-            // if the Agg value came from a load instruction
-            // replace the extract value intruction with
-            // a gep and a load.
-            SmallVector<Value *, 8> Indices;
-            Type *Int32Ty = Type::getInt32Ty(M.getContext());
-            Indices.push_back(Constant::getNullValue(Int32Ty));
-            for (ExtractValueInst::idx_iterator I = EV->idx_begin(),
-                                                E = EV->idx_end();
-                 I != E; ++I) {
-              Indices.push_back(ConstantInt::get(Int32Ty, *I));
-            }
+    Worklist.clear();
+    InWorklist.clear();
 
-            Type *PtrElemTy = cast<PointerType>(LI->getOperand(0)->getType())
-                                  ->getPointerElementType();
-            GetElementPtrInst *GEP = GetElementPtrInst::CreateInBounds(
-                PtrElemTy, LI->getOperand(0), Indices, LI->getName(), LI);
-            LoadInst *LINew =
-                new LoadInst(GEP->getResultElementType(), GEP, "", LI);
-            EV->replaceAllUsesWith(LINew);
-            EV->eraseFromParent();
-            changed = true;
-            numErased++;
-            erased_this_run = true;
+    for (BasicBlock &B : F) {
+      for (Instruction &I : B) {
+        if (auto *EV = dyn_cast<ExtractValueInst>(&I))
+          enqueue(EV);
+      }
+    }
+
+    size_t Head = 0;
+    while (Head < Worklist.size()) {
+      ExtractValueInst *EV = Worklist[Head++];
+      InWorklist.erase(EV);
+
+      Value *Agg = EV->getAggregateOperand();
+      ArrayRef<unsigned> Idxs = EV->getIndices();
+
+      // Iteratively peel chains of ConstantArray/ConstantStruct and
+      // InsertValueInst without creating intermediate IR instructions.
+      bool SimplifiedInLoop = false;
+      bool Done = false;
+      while (!Done) {
+        if (Idxs.empty()) {
+          replaceAndErase(EV, Agg);
+          Done = true;
+          break;
+        }
+        if (Constant *C = dyn_cast<Constant>(Agg)) {
+          if (isa<UndefValue>(C)) {
+            replaceAndErase(EV, UndefValue::get(EV->getType()));
+            Done = true;
+            break;
+          }
+          if (isa<ConstantAggregateZero>(C)) {
+            replaceAndErase(EV, Constant::getNullValue(EV->getType()));
+            Done = true;
+            break;
+          }
+          if (isa<ConstantArray>(C) || isa<ConstantStruct>(C)) {
+            Agg = C->getOperand(Idxs.front());
+            Idxs = Idxs.slice(1);
+            SimplifiedInLoop = true;
             continue;
           }
-          if (InsertValueInst *IV = dyn_cast<InsertValueInst>(Agg)) {
-            bool done = false;
-            // We're extracting from an insertvalue instruction, compare the
-            // indices
-            const unsigned *exti, *exte, *insi, *inse;
-            for (exti = EV->idx_begin(), insi = IV->idx_begin(),
-                exte = EV->idx_end(), inse = IV->idx_end();
-                 exti != exte && insi != inse; ++exti, ++insi) {
-              if (*insi != *exti) {
-                // The insert and extract both reference distinctly different
-                // elements. This means the extract is not influenced by the
-                // insert, and we can replace the aggregate operand of the
-                // extract with the aggregate operand of the insert. i.e.,
-                // replace %I = insertvalue { i32, { i32 } } %A, { i32 } { i32
-                // 42 }, 1 %E = extractvalue { i32, { i32 } } %I, 0 with %E =
-                // extractvalue { i32, { i32 } } %A, 0
-                ExtractValueInst *EV_new = ExtractValueInst::Create(
-                    IV->getAggregateOperand(), EV->getIndices(), "", EV);
-                EV->replaceAllUsesWith(EV_new);
-                EV->eraseFromParent();
-                numErased++;
-                erased_this_run = true;
-                done = true;
-                changed = true;
-                break;
-              }
+          break;
+        }
+        if (LoadInst *LI = dyn_cast<LoadInst>(Agg)) {
+          GEPIndices.clear();
+          GEPIndices.reserve(1 + Idxs.size());
+          GEPIndices.push_back(Zero32);
+          for (unsigned Idx : Idxs)
+            GEPIndices.push_back(ConstantInt::get(Int32Ty, Idx));
+
+          Type *PtrElemTy = cast<PointerType>(LI->getOperand(0)->getType())
+                                ->getPointerElementType();
+          GetElementPtrInst *GEP = GetElementPtrInst::CreateInBounds(
+              PtrElemTy, LI->getOperand(0), GEPIndices, LI->getName(), LI);
+          LoadInst *LINew =
+              new LoadInst(GEP->getResultElementType(), GEP, "", LI);
+          replaceAndErase(EV, LINew);
+          Done = true;
+          break;
+        }
+        if (InsertValueInst *IV = dyn_cast<InsertValueInst>(Agg)) {
+          const unsigned *exti = Idxs.begin();
+          const unsigned *exte = Idxs.end();
+          const unsigned *insi = IV->idx_begin();
+          const unsigned *inse = IV->idx_end();
+          bool Disjoint = false;
+          for (; exti != exte && insi != inse; ++exti, ++insi) {
+            if (*insi != *exti) {
+              Agg = IV->getAggregateOperand();
+              SimplifiedInLoop = true;
+              Disjoint = true;
+              break;
             }
-            if (done)
-              continue;
-            if (exti == exte && insi == inse) {
-              // Both iterators are at the end: Index lists are identical.
-              // Replace %B = insertvalue { i32, { i32 } } %A, i32 42, 1, 0 %C =
-              // extractvalue { i32, { i32 } } %B, 1, 0 with "i32 42"
-              EV->replaceAllUsesWith(IV->getInsertedValueOperand());
-              EV->eraseFromParent();
-              numErased++;
-              erased_this_run = true;
-              changed = true;
-              continue;
-            }
-            if (exti == exte) {
-              // The extract list is a prefix of the insert list. i.e. replace
-              // %I = insertvalue { i32, { i32 } } %A, i32 42, 1, 0
-              // %E = extractvalue { i32, { i32 } } %I, 1
-              // with
-              // %X = extractvalue { i32, { i32 } } %A, 1
-              // %E = insertvalue { i32 } %X, i32 42, 0
-              // by switching the order of the insert and extract (though the
-              // insertvalue should be left in, since it may have other uses).
-              Value *NewEV = ExtractValueInst::Create(IV->getAggregateOperand(),
-                                                      EV->getIndices(), "", EV);
-              Value *NewIV =
-                  InsertValueInst::Create(NewEV, IV->getInsertedValueOperand(),
-                                          makeArrayRef(insi, inse), "", EV);
-              EV->replaceAllUsesWith(NewIV);
-              EV->eraseFromParent();
-              numErased++;
-              erased_this_run = true;
-              changed = true;
-              continue;
-            }
-            if (insi == inse) {
-              // The insert list is a prefix of the extract list
-              // We can simply remove the common indices from the extract and
-              // make it operate on the inserted value instead of the
-              // insertvalue result. i.e., replace %I = insertvalue { i32, { i32
-              // } } %A, { i32 } { i32 42 }, 1 %E = extractvalue { i32, { i32 }
-              // } %I, 1, 0 with %E extractvalue { i32 } { i32 42 }, 0
-              ExtractValueInst *EV_new =
-                  ExtractValueInst::Create(IV->getInsertedValueOperand(),
-                                           makeArrayRef(exti, exte), "", EV);
-              EV->replaceAllUsesWith(EV_new);
-              EV->eraseFromParent();
-              numErased++;
-              erased_this_run = true;
-              changed = true;
-              continue;
-            }
+          }
+          if (Disjoint)
+            continue;
+          if (exti == exte && insi == inse) {
+            replaceAndErase(EV, IV->getInsertedValueOperand());
+            Done = true;
+            break;
+          }
+          if (exti == exte) {
+            ExtractValueInst *NewEV = ExtractValueInst::Create(
+                IV->getAggregateOperand(), Idxs, "", EV);
+            InsertValueInst *NewIV = InsertValueInst::Create(
+                NewEV, IV->getInsertedValueOperand(),
+                makeArrayRef(insi, inse), "", EV);
+            enqueue(NewEV);
+            replaceAndErase(EV, NewIV);
+            Done = true;
+            break;
+          }
+          if (insi == inse) {
+            Agg = IV->getInsertedValueOperand();
+            Idxs = makeArrayRef(exti, exte);
+            SimplifiedInLoop = true;
+            continue;
           }
         }
+        break;
       }
-    } while (changed);
+
+      if (!Done && SimplifiedInLoop) {
+        ExtractValueInst *EVNew =
+            ExtractValueInst::Create(Agg, Idxs, "", EV);
+        enqueue(EVNew);
+        replaceAndErase(EV, EVNew);
+      }
+    }
   }
-  return erased_this_run ? PreservedAnalyses::none()
+  return erased_this_run ? PreservedAnalyses::allInSet<CFGAnalyses>()
                          : PreservedAnalyses::all();
 }

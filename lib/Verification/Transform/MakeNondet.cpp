@@ -1,5 +1,8 @@
 #include "Verification/Transform/MakeNondet.h"
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallString.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/StringRef.h"
 #include "llvm/IR/Function.h"
@@ -10,7 +13,6 @@
 #include "llvm/Pass.h"
 #include "llvm/Support/CommandLine.h"
 
-#include <set>
 #include <string>
 
 using namespace llvm;
@@ -27,62 +29,65 @@ namespace transform {
 
 char MakeNondetPass::ID = 0;
 
-static std::set<std::string> parseTargets(StringRef csv) {
-  std::set<std::string> out;
-  SmallVector<StringRef, 8> tokens;
-  csv.split(tokens, ',', -1, false);
-  for (StringRef t : tokens) {
-    const StringRef s = t.trim();
-    if (!s.empty())
-      out.insert(s.str());
-  }
-  return out;
-}
-
 bool MakeNondetPass::runOnModule(Module &M) {
-  const std::set<std::string> targets = parseTargets(MakeNondetTargets);
-  if (targets.empty())
+  SmallVector<StringRef, 8> tokens;
+  StringRef(MakeNondetTargets).split(tokens, ',', -1, false);
+  if (tokens.empty())
     return false;
 
-  bool changed = false;
   SmallVector<CallInst *, 32> toReplace;
-
-  for (Function &F : M) {
-    if (F.isDeclaration())
+  SmallPtrSet<Function *, 8> seenTargets;
+  for (StringRef t : tokens) {
+    StringRef name = t.trim();
+    if (name.empty())
       continue;
-    for (BasicBlock &BB : F) {
-      for (Instruction &I : BB) {
-        auto *CI = dyn_cast<CallInst>(&I);
-        if (!CI || CI->isInlineAsm())
-          continue;
-        Function *Callee = CI->getCalledFunction();
-        if (!Callee || !Callee->hasName())
-          continue;
-        if (targets.find(Callee->getName().str()) == targets.end())
-          continue;
-        if (CI->getType()->isVoidTy())
-          continue;
-        toReplace.push_back(CI);
-      }
+    Function *Callee = M.getFunction(name);
+    if (!Callee || !seenTargets.insert(Callee).second)
+      continue;
+    for (User *U : Callee->users()) {
+      auto *CI = dyn_cast<CallInst>(U);
+      if (!CI || CI->isInlineAsm() || CI->getCalledFunction() != Callee)
+        continue;
+      if (CI->getType()->isVoidTy())
+        continue;
+      Function *Parent = CI->getFunction();
+      if (!Parent || Parent->isDeclaration())
+        continue;
+      toReplace.push_back(CI);
     }
   }
 
+  if (toReplace.empty())
+    return false;
+
+  DenseMap<Type *, FunctionCallee> NondetCache;
+  IRBuilder<> B(M.getContext());
+  bool changed = false;
+
   for (CallInst *CI : toReplace) {
     Type *RetTy = CI->getType();
-    IRBuilder<> B(CI);
+    B.SetInsertPoint(CI);
 
-    std::string NondetName = "verifier.nondet.input.";
-    if (RetTy->isIntegerTy())
-      NondetName += "i" + std::to_string(RetTy->getIntegerBitWidth());
-    else if (RetTy->isFloatingPointTy())
-      NondetName += "fp";
-    else if (RetTy->isPointerTy())
-      NondetName += "ptr";
-    else
-      NondetName += "val";
+    FunctionCallee ND;
+    auto It = NondetCache.find(RetTy);
+    if (It != NondetCache.end()) {
+      ND = It->second;
+    } else {
+      SmallString<40> NondetName("verifier.nondet.input.");
+      if (RetTy->isIntegerTy()) {
+        NondetName.push_back('i');
+        NondetName.append(std::to_string(RetTy->getIntegerBitWidth()));
+      } else if (RetTy->isFloatingPointTy()) {
+        NondetName.append("fp");
+      } else if (RetTy->isPointerTy()) {
+        NondetName.append("ptr");
+      } else {
+        NondetName.append("val");
+      }
+      ND = M.getOrInsertFunction(NondetName, FunctionType::get(RetTy, false));
+      NondetCache.try_emplace(RetTy, ND);
+    }
 
-    FunctionCallee ND =
-        M.getOrInsertFunction(NondetName, FunctionType::get(RetTy, false));
     Value *V = B.CreateCall(ND);
     CI->replaceAllUsesWith(V);
     CI->eraseFromParent();

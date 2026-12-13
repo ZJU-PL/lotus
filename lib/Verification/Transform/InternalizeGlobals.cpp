@@ -1,5 +1,6 @@
 #include "Verification/Transform/InternalizeGlobals.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
@@ -32,56 +33,61 @@ namespace transform {
 
 char InternalizeGlobalsPass::ID = 0;
 
-static Function *get_verifier_make_nondet(Module *M) {
+static Function *get_verifier_make_nondet(Module *M, const DataLayout &DL,
+                                          Type *i8PtrTy) {
   LLVMContext &Ctx = M->getContext();
   auto C = M->getOrInsertFunction(
       "__VERIFIER_make_nondet", Type::getVoidTy(Ctx),
-      Type::getInt8PtrTy(Ctx),                                         // addr
-      Type::getIntNTy(Ctx, M->getDataLayout().getPointerSizeInBits()), // nbytes
-      Type::getInt8PtrTy(Ctx)                                          // name
+      i8PtrTy,                                                // addr
+      Type::getIntNTy(Ctx, DL.getPointerSizeInBits()),        // nbytes
+      i8PtrTy                                                 // name
   );
   return cast<Function>(C.getCallee());
 }
 
-static Type *get_size_t(Module *M) {
-  DataLayout DL(M->getDataLayout());
-  LLVMContext &Ctx = M->getContext();
-  if (DL.getPointerSizeInBits() > 32)
-    return Type::getInt64Ty(Ctx);
-  else
-    return Type::getInt32Ty(Ctx);
+static Type *get_size_t(LLVMContext &Ctx, const DataLayout &DL) {
+  return DL.getPointerSizeInBits() > 32 ? Type::getInt64Ty(Ctx)
+                                        : Type::getInt32Ty(Ctx);
 }
 
 bool InternalizeGlobalsPass::runOnModule(Module &M) {
-  bool modified = false;
-  LLVMContext &Ctx = M.getContext();
-  std::unique_ptr<DataLayout> DL(new DataLayout(M.getDataLayout()));
-
   Function *main = M.getFunction("main");
   if (!main || main->isDeclaration())
     return false;
 
-  Function *vms = get_verifier_make_nondet(&M);
-  Type *size_t_Ty = get_size_t(&M);
-
+  // Collect external globals upfront so newly created PrivateLinkage globals
+  // are not revisited during iteration.
+  SmallVector<GlobalVariable *, 16> ExternGlobals;
   for (GlobalVariable &GV : M.globals()) {
     if (GV.hasInitializer())
       continue;
-
-    // Skip standard library globals
     if (GV.hasName()) {
       StringRef name = GV.getName();
-      if (name.equals("stdin") || name.equals("stderr") ||
-          name.equals("stdout"))
+      if (name == "stdin" || name == "stderr" || name == "stdout")
         continue;
     }
+    ExternGlobals.push_back(&GV);
+  }
+  if (ExternGlobals.empty())
+    return false;
+
+  bool modified = false;
+  LLVMContext &Ctx = M.getContext();
+  const DataLayout &DL = M.getDataLayout();
+  Type *i8PtrTy = Type::getInt8PtrTy(Ctx);
+  Type *size_t_Ty = get_size_t(Ctx, DL);
+  Function *vms = nullptr;
+  BasicBlock &entryBlock = main->getEntryBlock();
+
+  for (GlobalVariable *GVP : ExternGlobals) {
+    GlobalVariable &GV = *GVP;
 
     // GV is a pointer to some memory, we want the size of the memory
-    Type *Ty = GV.getType()->getContainedType(0);
+    Type *Ty = GV.getValueType();
     if (!Ty->isSized()) {
       errs() << "ERROR: failed making global variable symbolic "
                 "(type is unsized): "
-             << GV << "\n";
+             << GV.getName() << "\n";
       continue;
     }
 
@@ -90,54 +96,53 @@ bool InternalizeGlobalsPass::runOnModule(Module &M) {
 
     // The global is a pointer, so create an object that it can point to
     if (Ty->isPointerTy()) {
-      if (!Ty->getContainedType(0)->isSized()) {
+      Type *PointeeTy = Ty->getPointerElementType();
+      if (!PointeeTy->isSized()) {
         errs() << "ERROR: failed making global variable symbolic "
                   "(referenced type is unsized): "
-               << GV << "\n";
+               << GV.getName() << "\n";
         continue;
       }
 
-      Constant *init = Constant::getNullValue(Ty->getContainedType(0));
+      Constant *init = Constant::getNullValue(PointeeTy);
       GlobalVariable *pointedG =
-          new GlobalVariable(M, Ty->getContainedType(0), false /*constant*/,
+          new GlobalVariable(M, PointeeTy, false /*constant*/,
                              GlobalVariable::PrivateLinkage, init);
       GV.setInitializer(pointedG);
 
       memory = pointedG;
-      Ty = Ty->getContainedType(0);
+      Ty = PointeeTy;
     } else {
       // Set initializer (will be overwritten at beginning of main)
-      if (GV.hasName() && GV.getName().equals("optind")) {
+      if (GV.hasName() && GV.getName() == "optind") {
         GV.setInitializer(ConstantInt::get(Type::getInt32Ty(Ctx), 1));
       } else {
-        GV.setInitializer(Constant::getNullValue(GV.getValueType()));
+        GV.setInitializer(Constant::getNullValue(Ty));
       }
     }
 
     // Skip optind and optarg (keep their initializers)
     if (GV.hasName()) {
       StringRef name = GV.getName();
-      if (name.equals("optind") || name.equals("optarg"))
+      if (name == "optind" || name == "optarg")
         continue;
     }
 
-    CastInst *CastI =
-        CastInst::CreatePointerCast(memory, Type::getInt8PtrTy(Ctx));
+    if (!vms)
+      vms = get_verifier_make_nondet(&M, DL, i8PtrTy);
 
-    std::vector<Value *> args;
-    args.push_back(CastI);
-    args.push_back(ConstantInt::get(size_t_Ty, DL->getTypeAllocSize(Ty)));
-    std::string nameStr = GV.hasName() ? GV.getName().str() : "extern-global";
-    Constant *name = ConstantDataArray::getString(Ctx, nameStr);
+    CastInst *CastI = CastInst::CreatePointerCast(memory, i8PtrTy);
+
+    StringRef nameRef = GV.hasName() ? GV.getName() : StringRef("extern-global");
+    Constant *name = ConstantDataArray::getString(Ctx, nameRef);
     GlobalVariable *nameG =
         new GlobalVariable(M, name->getType(), true /*constant*/,
                            GlobalVariable::PrivateLinkage, name);
-    args.push_back(
-        ConstantExpr::getPointerCast(nameG, Type::getInt8PtrTy(Ctx)));
+    Value *args[] = {CastI, ConstantInt::get(size_t_Ty, DL.getTypeAllocSize(Ty)),
+                     ConstantExpr::getPointerCast(nameG, i8PtrTy)};
     CallInst *CI = CallInst::Create(vms, args);
 
-    BasicBlock &block = main->getEntryBlock();
-    Instruction &Inst = *(block.begin());
+    Instruction &Inst = *(entryBlock.begin());
     CastI->insertBefore(&Inst);
     CI->insertBefore(&Inst);
 

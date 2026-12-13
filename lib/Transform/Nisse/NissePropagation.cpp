@@ -23,11 +23,13 @@
 
 #include "llvm/Support/CommandLine.h"
 
+#include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
-#include <map>
-#include <set>
+#include <unordered_map>
 #include <utility>
+#include <vector>
 
 using namespace std;
 using namespace llvm;
@@ -36,123 +38,99 @@ using namespace llvm;
 using ll = long long int;
 /// \brief Shorthand for vector of long long int.
 using vi = vector<ll>;
-/// \brief Shorthand for vector of vector of long long int.
-using vvi = vector<vi>;
 /// \brief Shorthand for vector of pairs of long long int.
 using vpi = vector<pair<ll, ll>>;
-/// \brief Shorthand for set of long long int.
-using si = set<ll>;
-/// \brief Shorthand for map from int to set of long long int.
-using msi = map<ll, si>;
-
 using vs = vector<string>;
-using mss = map<string, si>;
-using vps = vector<pair<string, string>>;
 
-/// \brief Initialises the variables given as input with the graph described by
-/// the file input.
-/// \param input Path to the input file.
-/// \param vertex The graph's vertices.
-/// \param edges The graph's edges.
-/// \param ST A spanning tree of the graph.
-/// \param revST The edges not in the spanning tree.
-/// \param in in[x] contains the edges towards x.
-/// \param out out[x] contains the edges from x.
-/// \param debug Flag for the debug messages.
-void initGraph(string input, vs &vertex, vps &edges, si &ST, si &revST, mss &in,
-               mss &out, bool debug) {
-  int count;
-  ifstream graph;
-  graph.open(input + ".graph");
+struct DenseGraph {
+  vs vertexNames;
+  unordered_map<string, int> nameToId;
+  vector<pair<int, int>> edges;
+  vector<uint8_t> inST;
+  vector<vector<int>> inEdges;
+  vector<vector<int>> outEdges;
+};
+
+static void initGraph(const string &input, DenseGraph &g, bool debug) {
+  int count = 0;
+  ifstream graph(input + ".graph");
   graph >> count;
 
   if (debug)
     cout << count << '\n';
 
+  g.vertexNames.reserve(count);
+  g.nameToId.reserve(count * 2);
+  g.inEdges.resize(count);
+  g.outEdges.resize(count);
+
   for (int i = 0; i < count; i++) {
     string tmp;
     graph >> tmp;
-    vertex.push_back(tmp);
-    in[tmp] = si();
-    out[tmp] = si();
+    g.nameToId.emplace(tmp, i);
+    g.vertexNames.push_back(std::move(tmp));
   }
 
   if (debug) {
-    for (auto i : vertex) {
-      cout << i << " ";
+    for (const auto &v : g.vertexNames) {
+      cout << v << ' ';
     }
     cout << '\n';
   }
 
   graph >> count;
-  edges = vps(count);
+  g.edges.resize(count);
+  g.inST.assign(count, 0);
   for (int i = 0; i < count; i++) {
-    int j;
+    int j = 0;
     string a, b;
     graph >> j >> a >> b;
-    edges[j] = make_pair(a, b);
-    out[a].insert(j);
-    in[b].insert(j);
+    int u = g.nameToId[a];
+    int v = g.nameToId[b];
+    g.edges[j] = {u, v};
+    g.outEdges[u].push_back(j);
+    g.inEdges[v].push_back(j);
   }
 
   if (debug) {
-    for (auto p : edges) {
-      cout << p.first << ' ' << p.second << '\n';
+    for (const auto &p : g.edges) {
+      cout << g.vertexNames[p.first] << ' ' << g.vertexNames[p.second] << '\n';
     }
     cout << '\n';
   }
 
   graph >> count;
   for (int i = 0; i < count; i++) {
-    int tmp;
+    int tmp = 0;
     graph >> tmp;
-    ST.insert(tmp);
+    if (tmp >= 0 && tmp < static_cast<int>(g.inST.size()))
+      g.inST[tmp] = 1;
+    if (debug)
+      cout << tmp << ' ';
   }
-
-  if (debug) {
-    for (auto i : ST) {
-      cout << i << " ";
-    }
+  if (debug)
     cout << '\n';
-  }
 
   graph >> count;
   for (int i = 0; i < count; i++) {
-    int tmp;
+    int tmp = 0;
     graph >> tmp;
-    revST.insert(tmp);
+    if (debug)
+      cout << tmp << ' ';
   }
-
-  if (debug) {
-    for (auto i : revST) {
-      cout << i << " ";
-    }
+  if (debug)
     cout << '\n';
-  }
-
-  graph.close();
 }
 
-/// \brief Initialises the edge weights based on the input file. If there are
-/// multiple profilings, will sum each of them to get the total profile.
-/// \param input Path to the input file.
-/// \param edgeCount Number of edges in the graph.
-/// \param instCount Number of instrumented edges.
-/// \param debug Flag for the debug messages.
-/// \return The weights of the edges, initialized at 0, or at the total value
-/// given in the input file.
-vi initWeights(string input, vpi &prof, int edgeCount, int instCount,
-               bool debug) {
+static vi initWeights(const vpi &prof, size_t edgeCount, bool debug) {
   vi weights(edgeCount, 0);
   for (const auto &pair : prof) {
-    const auto &edge = pair.first;
-    const auto &weight = pair.second;
-    weights[edge] = weight;
+    weights[pair.first] = pair.second;
   }
 
   if (debug) {
-    for (auto i : weights) {
-      cout << i << " ";
+    for (ll w : weights) {
+      cout << w << ' ';
     }
     cout << '\n';
   }
@@ -160,101 +138,106 @@ vi initWeights(string input, vpi &prof, int edgeCount, int instCount,
   return weights;
 }
 
-/// \brief Propagates the weights across the entire graph.
-/// \param edges The graph's edges.
-/// \param ST The graph's spanning tree (edges that have not been instrumented).
-/// \param in in[x] contains the edges towards x.
-/// \param out out[x] contains the edges from x.
-/// \param weights The edge's weights.
-/// \param v The vertex to propagate from.
-/// \param e The edge to propagate from (not used on the initial call to the
-/// function).
-void propagation(vps &edges, si &ST, mss &in, mss &out, vi &weights, string v,
-                 int e = -1) {
-  ll in_sum = 0;
-  for (auto ep : in[v]) {
-    if (ep != e && ST.count(ep) == 1) {
-      propagation(edges, ST, in, out, weights, edges[ep].first, ep);
-    }
-    in_sum += weights[ep];
-  }
+static void propagation(const DenseGraph &g, vi &weights, int rootId) {
+  // Iterative post-order spanning-tree propagation: O(V + E) time and safe
+  // against stack overflow on deep CFGs.
+  struct Frame {
+    int v;
+    int parentEdge;
+    bool expanded;
+  };
+  vector<Frame> stack;
+  stack.reserve(g.vertexNames.size());
+  stack.push_back({rootId, -1, false});
 
-  ll out_sum = 0;
-  for (auto ep : out[v]) {
-    if (ep != e && ST.count(ep) == 1) {
-      propagation(edges, ST, in, out, weights, edges[ep].second, ep);
+  while (!stack.empty()) {
+    Frame f = stack.back();
+    stack.pop_back();
+    if (!f.expanded) {
+      stack.push_back({f.v, f.parentEdge, true});
+      for (int ep : g.inEdges[f.v]) {
+        if (ep != f.parentEdge && g.inST[ep]) {
+          stack.push_back({g.edges[ep].first, ep, false});
+        }
+      }
+      for (int ep : g.outEdges[f.v]) {
+        if (ep != f.parentEdge && g.inST[ep]) {
+          stack.push_back({g.edges[ep].second, ep, false});
+        }
+      }
+    } else if (f.parentEdge != -1) {
+      ll in_sum = 0;
+      for (int ep : g.inEdges[f.v])
+        in_sum += weights[ep];
+      ll out_sum = 0;
+      for (int ep : g.outEdges[f.v])
+        out_sum += weights[ep];
+      weights[f.parentEdge] =
+          (in_sum > out_sum) ? (in_sum - out_sum) : (out_sum - in_sum);
     }
-    out_sum += weights[ep];
-  }
-
-  if (e != -1) {
-    weights[e] = max(in_sum, out_sum) - min(in_sum, out_sum);
   }
 }
 
-/// \brief Outputs the weights of the edges to the standard output.
-/// \param edges The graph's edges.
-/// \param weights The edge's weights.
-void outputCout(vps &edges, vi &weights) {
-  int size = edges.size();
-  for (int i = 0; i < size; i++) {
-    cout << edges[i].first << " -> " << edges[i].second << " : " << weights[i]
-         << '\n';
+static void outputCout(const DenseGraph &g, const vi &weights) {
+  const size_t size = g.edges.size();
+  for (size_t i = 0; i < size; i++) {
+    cout << g.vertexNames[g.edges[i].first] << " -> "
+         << g.vertexNames[g.edges[i].second] << " : " << weights[i] << '\n';
   }
   cout << '\n';
 }
 
-/// \brief Outputs the weights of the edges to the file given as input.
-/// \param filename The path to the file to write the results.
-/// \param edges The graph's edges.
-/// \param weights The edge's weights.
-void outputFile(string filename, vps &edges, vi &weights) {
-  ofstream file, bbFile;
-  file.open(filename + ".edges", ios::out | ios::app);
+static void outputFile(const string &filename, const DenseGraph &g,
+                       const vi &weights) {
+  ofstream file(filename + ".edges", ios::out | ios::app);
 
   if (file.bad()) {
-    cout << "Could not open file " << filename + ".edges" << '\n';
-    outputCout(edges, weights);
+    cout << "Could not open file " << filename << ".edges\n";
+    outputCout(g, weights);
   }
 
-  int size = edges.size();
-  for (int i = 0; i < size; i++) {
-    file << edges[i].first << " -> " << edges[i].second << " : " << weights[i]
-         << '\n';
+  const size_t size = g.edges.size();
+  for (size_t i = 0; i < size; i++) {
+    file << g.vertexNames[g.edges[i].first] << " -> "
+         << g.vertexNames[g.edges[i].second] << " : " << weights[i] << '\n';
   }
 
   file << '\n';
   file.close();
 
-  bbFile.open(filename + ".bb", ios::out | ios::app);
+  ofstream bbFile(filename + ".bb", ios::out | ios::app);
 
   if (bbFile.bad()) {
-    cout << "Could not open file " << filename + ".bb" << '\n';
-    outputCout(edges, weights);
+    cout << "Could not open file " << filename << ".bb\n";
+    outputCout(g, weights);
   }
 
-  map<string, ll> bbFrequency;
-  for (int i = 0; i < size; i++) {
-    // if (edges[i].first == "0") bbFrequency["0"] += weights[i];
-    bbFrequency[edges[i].second] += weights[i];
+  vi bbFrequency(g.vertexNames.size(), 0);
+  vector<uint8_t> hasFreq(g.vertexNames.size(), 0);
+  for (size_t i = 0; i < size; i++) {
+    const int dst = g.edges[i].second;
+    bbFrequency[dst] += weights[i];
+    hasFreq[dst] = 1;
   }
 
-  for (const auto &pair : bbFrequency) {
-    const auto &bb = pair.first;
-    const auto &freq = pair.second;
-    bbFile << bb << " : " << freq << '\n';
+  vector<int> order;
+  order.reserve(g.vertexNames.size());
+  for (size_t i = 0; i < g.vertexNames.size(); ++i) {
+    if (hasFreq[i])
+      order.push_back(static_cast<int>(i));
+  }
+  sort(order.begin(), order.end(), [&](int a, int b) {
+    return g.vertexNames[a] < g.vertexNames[b];
+  });
+
+  for (int id : order) {
+    bbFile << g.vertexNames[id] << " : " << bbFrequency[id] << '\n';
   }
 
   bbFile << '\n';
   bbFile.close();
 }
 
-/// \brief Propagates the weights given by edge instrumentation. If the graph is
-/// described in x.graph and the profiling in x.prof, call with x as the input
-/// file.
-/// \param argc (⊙ˍ⊙)
-/// \param argv (⊙ˍ⊙)
-/// \return 0
 int main(int argc, char **argv) {
   cl::opt<string> InfoFilename(cl::Positional, cl::desc("<info file>"),
                                cl::Required);
@@ -267,80 +250,65 @@ int main(int argc, char **argv) {
       "s", cl::desc("Do separate profilings for each function execution"));
 
   cl::ParseCommandLineOptions(argc, argv);
-  vector<string> functions;
-  map<string, int> functionSizes;
-  map<string, vpi> functionProfiles;
+  vector<pair<string, int>> functions;
+  vector<vpi> functionProfiles;
 
   {
-    ifstream info_file;
-    info_file.open(InfoFilename);
+    ifstream info_file(InfoFilename);
     string function_name;
-    int sz;
+    int sz = 0;
     while (info_file >> function_name >> sz) {
-      functions.emplace_back(function_name);
-      functionSizes[function_name] = sz;
+      functions.emplace_back(std::move(function_name), sz);
     }
-    info_file.close();
   }
 
+  functionProfiles.resize(functions.size());
   {
-    ifstream prof_file;
-    prof_file.open(ProfFilename);
-    for (auto function_name : functions) {
-      auto sz = functionSizes[function_name];
-      functionProfiles[function_name] = {};
-      while (sz--) {
-        ll idx, count;
-        prof_file >> idx >> count;
-        functionProfiles[function_name].emplace_back(idx, count);
+    ifstream prof_file(ProfFilename);
+    for (size_t idx = 0; idx < functions.size(); ++idx) {
+      int sz = functions[idx].second;
+      auto &prof = functionProfiles[idx];
+      prof.reserve(sz > 0 ? static_cast<size_t>(sz) : 0);
+      while (sz-- > 0) {
+        ll edgeIdx = 0, count = 0;
+        prof_file >> edgeIdx >> count;
+        prof.emplace_back(edgeIdx, count);
       }
     }
-    prof_file.close();
   }
 
-  for (auto function_name : functions) {
-    auto prof = functionProfiles[function_name];
+  for (size_t idx = 0; idx < functions.size(); ++idx) {
+    const string &function_name = functions[idx].first;
+    const vpi &prof = functionProfiles[idx];
 
-    vs vertex;
-    vps edges;
-    si ST, revST;
-    mss in, out;
-    vvi weights;
-
+    DenseGraph g;
     if (Debug) {
       cout << "\nComputing the graph of " << function_name << "\n\n";
     }
 
-    initGraph(function_name, vertex, edges, ST, revST, in, out, Debug);
+    initGraph(function_name, g, Debug);
 
     if (Debug) {
       cout << "\nComputing the input weights\n\n";
     }
 
-    weights.push_back(
-        initWeights(function_name, prof, edges.size(), revST.size(), Debug));
+    vi w = initWeights(prof, g.edges.size(), Debug);
 
     if (Debug) {
       cout << "\nPropagating the weights\n\n";
     }
-    bool to_print = true;
-    for (auto w : weights) {
-      propagation(edges, ST, in, out, w, "0");
 
-      if (OutputExtension.size() > 0) {
-        if (to_print) {
-          cout << "Writing '" << function_name << OutputExtension
-               << "'... and\n";
-          to_print = false;
-        }
-        outputFile(function_name + OutputExtension, edges, w);
-      } else {
-        if (to_print) {
-          cout << "Printing the weights of '" << function_name << "'...\n";
-          to_print = false;
-        }
-        outputCout(edges, w);
-      }
+    auto rootIt = g.nameToId.find("0");
+    if (rootIt != g.nameToId.end()) {
+      propagation(g, w, rootIt->second);
+    }
+
+    if (!OutputExtension.empty()) {
+      cout << "Writing '" << function_name << OutputExtension << "'... and\n";
+      outputFile(function_name + OutputExtension, g, w);
+    } else {
+      cout << "Printing the weights of '" << function_name << "'...\n";
+      outputCout(g, w);
     }
   }
 

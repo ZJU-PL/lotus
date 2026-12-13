@@ -22,9 +22,11 @@
 ///
 //===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
 #include "llvm/Analysis/LoopInfo.h"
-#include "llvm/Analysis/LoopPass.h"
 #include "llvm/Analysis/ScalarEvolution.h"
 #include "llvm/Analysis/ScalarEvolutionExpressions.h"
 #include "llvm/IR/BasicBlock.h"
@@ -32,15 +34,14 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Instructions.h"
-#include "llvm/Pass.h"
-#include "llvm/Transforms/Scalar/LoopPassManager.h"
+#include "llvm/Support/FileSystem.h"
+#include "llvm/Support/raw_ostream.h"
 
 #include "Transform/Nisse/Nisse.h"
 #include "Utils/ADT/UnionFind.h"
 
-#include <fstream>
-#include <queue>
-#include <regex>
+#include <system_error>
+#include <vector>
 
 #define DEBUG_TYPE "nisse" // This goes after any #includes.
 STATISTIC(NumCounters, "The # of counters");
@@ -53,6 +54,55 @@ using namespace std;
 
 namespace nisse {
 
+namespace {
+
+static void writeRemoveBB(raw_ostream &os, StringRef s) {
+  size_t pos = s.find('.');
+  if (pos == StringRef::npos) {
+    if (s.size() == 2)
+      os << '0';
+    else if (s.size() > 2)
+      os << s.drop_front(2);
+    return;
+  }
+
+  StringRef bb1 = s.slice(0, pos);
+  if (bb1.size() == 2)
+    os << '0';
+  else if (bb1.size() > 2)
+    os << bb1.drop_front(2);
+
+  StringRef aux = s.drop_front(pos + 1);
+  if (aux == "loopexit") {
+    os << ".le";
+    return;
+  }
+  if (aux == "preheader") {
+    os << ".ph";
+    return;
+  }
+
+  size_t usPos = aux.find('_');
+  if (usPos == StringRef::npos) {
+    os << '.' << aux;
+    return;
+  }
+  StringRef bb2 = aux.slice(0, usPos);
+  StringRef args = aux.drop_front(usPos + 1);
+  os << '_';
+  if (bb2.size() == 2)
+    os << '0';
+  else if (bb2.size() > 2)
+    os << bb2.drop_front(2);
+  if (args == "crit_edge") {
+    os << ".ce";
+  } else {
+    os << '.' << args;
+  }
+}
+
+} // namespace
+
 BlockPtr AnalysisUtil::findReturnBlock(Function &F) {
   UnreachableInst *unreach = nullptr;
   for (BasicBlock &BB : F) {
@@ -63,34 +113,15 @@ BlockPtr AnalysisUtil::findReturnBlock(Function &F) {
     if (auto *RI = dyn_cast<UnreachableInst>(term))
       unreach = RI;
   }
-  return unreach->getParent();
+  return unreach ? unreach->getParent() : &F.getEntryBlock();
 }
 
 string AnalysisUtil::removebb(const string &s) {
-  string::size_type pos = s.find(".");
-  if (pos == string::npos) {
-    return (s.size() == 2 ? "0" : s.substr(2));
-  } else {
-    string bb1 = s.substr(0, pos), bb2, args, aux;
-    bb1 = (bb1.size() == 2 ? "0" : bb1.substr(2));
-    aux = s.substr(pos + 1);
-    if (aux == "loopexit") {
-      return bb1 + ".le";
-    } else if (aux == "preheader") {
-      return bb1 + ".ph";
-    }
-    pos = aux.find("_");
-    bb2 = aux.substr(0, pos);
-    args = aux.substr(pos + 1);
-    bb2 = (bb2.size() == 2 ? "0" : bb2.substr(2));
-    if (args == "crit_edge") {
-      return bb1 + "_" + bb2 + ".ce";
-    } else {
-      return bb1 + "_" + bb2 + "." + args;
-    }
-  }
-
-  return "0";
+  string out;
+  out.reserve(s.size());
+  raw_string_ostream os(out);
+  writeRemoveBB(os, s);
+  return out;
 }
 
 // Initialize the analysis key.
@@ -103,10 +134,11 @@ multiset<Edge> AnalysisUtil::generateEdges(Function &F) {
   int index = 0;
   for (auto &BB : F) {
     for (auto *Succ : successors(&BB)) {
-      edges.insert(Edge(&BB, Succ, index++));
+      edges.emplace_hint(edges.end(), &BB, Succ, index++);
     }
   }
-  edges.insert(Edge(findReturnBlock(F), &F.getEntryBlock(), index++, 0));
+  edges.emplace_hint(edges.begin(), findReturnBlock(F), &F.getEntryBlock(),
+                     index++, 0);
   return edges;
 }
 
@@ -116,187 +148,201 @@ AnalysisUtil::generateSTrev(Function &F, std::multiset<Edge> &edges) {
   multiset<Edge> rev;
 
   // Map each BasicBlock to a unique index for the union-find structure.
-  std::map<BlockPtr, unsigned> bb_index;
+  DenseMap<BlockPtr, unsigned> bb_index;
+  bb_index.reserve(F.size());
   unsigned idx = 0;
   for (auto &BB : F) {
-    bb_index[&BB] = idx++;
+    bb_index.try_emplace(&BB, idx++);
   }
   UnionFind uf(idx);
 
-  multiset<Edge, greater<Edge>> revEdges(edges.begin(), edges.end());
-  for (auto e : revEdges) {
-    auto *BB1 = e.getOrigin();
-    auto *BB2 = e.getDest();
-    if (!uf.connected(bb_index[BB1], bb_index[BB2])) {
-      ST.insert(e);
-      uf.merge(bb_index[BB1], bb_index[BB2]);
+  // Iterate in descending (weight, index) order directly without building a
+  // second multiset copy. Insert with begin() hints since elements arrive in
+  // strictly decreasing order.
+  for (auto it = edges.rbegin(), end = edges.rend(); it != end; ++it) {
+    const Edge &e = *it;
+    const unsigned u = bb_index.lookup(e.getOrigin());
+    const unsigned v = bb_index.lookup(e.getDest());
+    const unsigned ru = uf.find(u);
+    const unsigned rv = uf.find(v);
+    if (ru != rv) {
+      ST.emplace_hint(ST.begin(), e);
+      uf.merge(ru, rv);
     } else {
       NumCounters++;
       if (e.isSESE()) {
         SESEUsed++;
       }
-      rev.insert(e);
+      rev.emplace_hint(rev.begin(), e);
     }
   }
-  return std::pair<std::multiset<Edge>, std::multiset<Edge>>(ST, rev);
+  return {std::move(ST), std::move(rev)};
 }
 
 bool NisseAnalysis::IsSESERegion(const BlockPtr &B1, const BlockPtr &B2) {
-  if (!((DT.dominates(B1, B2) && PDT.dominates(B2, B1)) ||
-        (PDT.dominates(B1, B2) && DT.dominates(B2, B1))))
+  if (LI->getLoopFor(B1) != LI->getLoopFor(B2))
     return false;
-  if (LI.getLoopFor(B1) != LI.getLoopFor(B2))
-    return false;
-  return true;
+  if (!PDT)
+    PDT = &CurrentFAM->getResult<PostDominatorTreeAnalysis>(*CurrentFunc);
+  return (DT->dominates(B1, B2) && PDT->dominates(B2, B1)) ||
+         (PDT->dominates(B1, B2) && DT->dominates(B2, B1));
 }
 
 void NisseAnalysis::initFunctionInfo(Function &F,
                                      FunctionAnalysisManager &FAM) {
-  this->SE = &FAM.getResult<ScalarEvolutionAnalysis>(F);
-  this->DT.recalculate(F);
-  this->PDT.recalculate(F);
-  this->LI = LoopInfo(DT);
+  this->CurrentFAM = &FAM;
+  this->CurrentFunc = &F;
+  this->DT = &FAM.getResult<DominatorTreeAnalysis>(F);
+  this->LI = &FAM.getResult<LoopAnalysis>(F);
+  this->SE = nullptr;
+  this->PDT = nullptr;
 }
 
 bool NisseAnalysis::identifyInductionVariable(
-    ScalarEvolution &SE, multiset<Edge> &edges, PHINode *PHI,
-    BlockPtr incomingBlock, BlockPtr backBlock, Edge &backEdge,
-    SmallVector<BlockPtr> &exitBlocks) {
+    ScalarEvolution &SE, std::vector<Edge> &edges,
+    const EdgeIndexMap &edgeIndex, PHINode *PHI, BlockPtr incomingBlock,
+    BlockPtr backBlock, BlockPtr firstBlock,
+    SmallVectorImpl<BlockPtr> &exitBlocks, bool &exitBlocksComputed, Loop *L) {
   if (!SE.isSCEVable(PHI->getType()))
     return false;
   const SCEV *SCEV_PHI = SE.getSCEV(PHI);
   if (!SE.containsAddRecurrence(SCEV_PHI))
     return false;
-  const SCEVAddRecExpr *AddRecExpr = cast<SCEVAddRecExpr>(SCEV_PHI);
-  if (!AddRecExpr->isAffine())
+  const auto *AddRecExpr = dyn_cast<SCEVAddRecExpr>(SCEV_PHI);
+  if (!AddRecExpr || !AddRecExpr->isAffine())
     return false;
   // Affine induction variable found
   Value *IndVar = PHI;
   const SCEV *IncrementSCEV = AddRecExpr->getStepRecurrence(SE);
-  const SCEVConstant *IncrementSCEVCst = dyn_cast<SCEVConstant>(IncrementSCEV);
+  const auto *IncrementSCEVCst = dyn_cast<SCEVConstant>(IncrementSCEV);
   if (!IncrementSCEVCst)
     return false;
+  auto EdgeIt = edgeIndex.find({backBlock, firstBlock});
+  if (EdgeIt == edgeIndex.end())
+    return false;
+
+  if (!exitBlocksComputed) {
+    SmallVector<BlockPtr, 4> tmpExits;
+    L->getExitBlocks(tmpExits);
+    exitBlocks.assign(tmpExits.begin(), tmpExits.end());
+    exitBlocksComputed = true;
+  }
+
   const APInt *IncrementValue = &IncrementSCEVCst->getValue()->getValue();
   auto *val = PHI->getIncomingValueForBlock(incomingBlock);
-  for (auto it = edges.begin(); it != edges.end();) {
-    if (*it == backEdge) {
-      Edge oldEdge = *it;
-      it = edges.erase(it);
-
-      Edge newEdge = oldEdge;
-      newEdge.setSESE(IndVar, val, IncrementValue, exitBlocks);
-      edges.insert(newEdge);
-
-      return true;
-    } else {
-      ++it;
-    }
-  }
-  return false;
+  edges[EdgeIt->second].setSESE(IndVar, val, IncrementValue, exitBlocks);
+  return true;
 }
 
-bool NisseAnalysis::identifyBranchVariable(ScalarEvolution &SE,
-                                           multiset<Edge> &edges, PHINode *PHI,
-                                           BlockPtr incomingBlock,
-                                           BlockPtr backBlock,
-                                           SmallVector<BlockPtr> &exitBlocks) {
+bool NisseAnalysis::identifyBranchVariable(
+    std::vector<Edge> &edges, const EdgeIndexMap &edgeIndex, PHINode *PHI,
+    BlockPtr incomingBlock, BlockPtr backBlock,
+    SmallVectorImpl<BlockPtr> &exitBlocks, bool &exitBlocksComputed, Loop *L) {
   long value = 0;
-  set<Value *> definitions;
-  queue<Value *> queue;
+  SmallPtrSet<Value *, 16> definitions;
+  SmallVector<Value *, 16> worklist;
   BlockPtr opBlock = nullptr;
-  Edge *edge = nullptr;
+  std::pair<BlockPtr, BlockPtr> targetEdge{nullptr, nullptr};
+
   definitions.insert(PHI);
-  queue.push(PHI->getIncomingValueForBlock(backBlock));
-  while (!queue.empty()) {
-    auto *val = queue.front();
-    queue.pop();
-    if (definitions.count(val) == 0) {
-      definitions.insert(val);
-      bool flag = true;
-      if (auto *PHI = dyn_cast<PHINode>(val)) {
-        flag = false;
-        for (unsigned int i = 0; i < PHI->getNumIncomingValues(); i++) {
-          queue.push(PHI->getIncomingValue(i));
-        }
+  worklist.push_back(PHI->getIncomingValueForBlock(backBlock));
+  size_t head = 0;
+  while (head < worklist.size()) {
+    Value *val = worklist[head++];
+    if (!definitions.insert(val).second)
+      continue;
+
+    if (auto *InnerPHI = dyn_cast<PHINode>(val)) {
+      for (unsigned i = 0, e = InnerPHI->getNumIncomingValues(); i < e; ++i) {
+        worklist.push_back(InnerPHI->getIncomingValue(i));
       }
-      if (auto *BIN = dyn_cast<BinaryOperator>(val)) {
-        if (!(BIN->getOpcode() == Instruction::Add ||
-              BIN->getOpcode() == Instruction::Sub)) {
-          return false;
-        }
-        flag = false;
-        int constantOp = -1;
-        int constantVal = 0;
-        for (auto i = 0; i < 2; i++) {
-          Value *operand = BIN->getOperand(i);
-          if (ConstantInt *constant = dyn_cast<ConstantInt>(operand)) {
-            if (constantOp != -1) {
-              return false;
-            }
-            constantOp = i;
-            constantVal = constant->getValue().getSExtValue();
-          }
-        }
-        if (constantOp != -1) {
-          if (opBlock != nullptr) {
-            if (!IsSESERegion(opBlock, BIN->getParent())) {
-              return false;
-            }
-          } else
-            opBlock = BIN->getParent();
-          value += constantVal;
-          queue.push(BIN->getOperand(1 - constantOp));
-          if (edge == nullptr) {
-            BlockPtr block = BIN->getParent();
-            if (BlockPtr pred = block->getUniquePredecessor()) {
-              edge = new Edge(pred, block, -1);
-            } else {
-              if (BlockPtr succ = block->getUniqueSuccessor()) {
-                edge = new Edge(block, succ, -1);
-              }
-            }
-          }
-        }
-      }
-      if (flag) {
+      continue;
+    }
+
+    if (auto *BIN = dyn_cast<BinaryOperator>(val)) {
+      const unsigned opcode = BIN->getOpcode();
+      if (opcode != Instruction::Add && opcode != Instruction::Sub) {
         return false;
       }
+      int constantOp = -1;
+      long constantVal = 0;
+      for (int i = 0; i < 2; i++) {
+        Value *operand = BIN->getOperand(i);
+        if (auto *constant = dyn_cast<ConstantInt>(operand)) {
+          if (constantOp != -1) {
+            return false;
+          }
+          constantOp = i;
+          constantVal = constant->getValue().getSExtValue();
+        }
+      }
+      if (constantOp != -1) {
+        if (opBlock != nullptr) {
+          if (!IsSESERegion(opBlock, BIN->getParent())) {
+            return false;
+          }
+        } else {
+          opBlock = BIN->getParent();
+        }
+        value += constantVal;
+        worklist.push_back(BIN->getOperand(1 - constantOp));
+        if (targetEdge.first == nullptr) {
+          BlockPtr block = BIN->getParent();
+          if (BlockPtr pred = block->getUniquePredecessor()) {
+            targetEdge = {pred, block};
+          } else if (BlockPtr succ = block->getUniqueSuccessor()) {
+            targetEdge = {block, succ};
+          }
+        }
+      }
+      continue;
     }
-  }
-  if (edge == nullptr || value == 0) {
+
     return false;
   }
-  for (auto &e : edges) {
-    if (e == *edge) {
-      edges.erase(e);
-      Edge new_e = e;
-      new_e.setSESE(PHI, PHI->getIncomingValueForBlock(incomingBlock),
-                    new APInt(64, value, true), exitBlocks);
-      edges.insert(new_e);
-      return true;
-    }
+
+  if (targetEdge.first == nullptr || value == 0) {
+    return false;
   }
-  return false;
+  auto EdgeIt = edgeIndex.find(targetEdge);
+  if (EdgeIt == edgeIndex.end()) {
+    return false;
+  }
+
+  if (!exitBlocksComputed) {
+    SmallVector<BlockPtr, 4> tmpExits;
+    L->getExitBlocks(tmpExits);
+    exitBlocks.assign(tmpExits.begin(), tmpExits.end());
+    exitBlocksComputed = true;
+  }
+
+  APInt incrAP(64, value, true);
+  edges[EdgeIt->second].setSESE(PHI, PHI->getIncomingValueForBlock(incomingBlock),
+                                &incrAP, exitBlocks);
+  return true;
 }
 
 void NisseAnalysis::identifyWellFoundedEdges(Loop *L, ScalarEvolution &SE,
-                                             multiset<Edge> &edges) {
-  BlockPtr incomingBlock, backBlock;
-  L->getIncomingAndBackEdge(incomingBlock, backBlock);
-  SmallVector<BlockPtr> exitBlocks;
-  L->getExitBlocks(exitBlocks);
-  auto *firstBlock = incomingBlock->getSingleSuccessor();
-  if (firstBlock == nullptr)
+                                             std::vector<Edge> &edges,
+                                             const EdgeIndexMap &edgeIndex) {
+  BlockPtr incomingBlock = nullptr, backBlock = nullptr;
+  if (!L->getIncomingAndBackEdge(incomingBlock, backBlock))
     return;
-  Edge backEdge(backBlock, firstBlock, -1);
+  auto *firstBlock = incomingBlock->getSingleSuccessor();
+  if (firstBlock == nullptr || firstBlock->phis().empty())
+    return;
+
+  SmallVector<BlockPtr, 4> exitBlocks;
+  bool exitBlocksComputed = false;
   for (auto &PHI : firstBlock->phis()) {
-    if (identifyInductionVariable(SE, edges, &PHI, incomingBlock, backBlock,
-                                  backEdge, exitBlocks)) {
+    if (identifyInductionVariable(SE, edges, edgeIndex, &PHI, incomingBlock,
+                                  backBlock, firstBlock, exitBlocks,
+                                  exitBlocksComputed, L)) {
       SESECounters++;
       continue;
     }
-    if (identifyBranchVariable(SE, edges, &PHI, incomingBlock, backBlock,
-                               exitBlocks)) {
+    if (identifyBranchVariable(edges, edgeIndex, &PHI, incomingBlock, backBlock,
+                               exitBlocks, exitBlocksComputed, L)) {
       SESECounters++;
       continue;
     }
@@ -305,69 +351,105 @@ void NisseAnalysis::identifyWellFoundedEdges(Loop *L, ScalarEvolution &SE,
 
 void AnalysisUtil::printGraph(Function &F, multiset<Edge> &edges,
                               pair<multiset<Edge>, multiset<Edge>> &STrev) {
-
-  string fileName = F.getName().str() + ".graph";
+  SmallString<64> fileName(F.getName());
+  fileName.append(".graph");
 
   errs() << "Writing '" << fileName << "'...\n";
 
-  int blockCount = distance(F.begin(), F.end());
+  std::error_code EC;
+  raw_fd_ostream file(fileName, EC, sys::fs::OF_Text);
+  if (EC)
+    return;
 
-  ofstream file;
-  file.open(fileName, ios::out | ios::trunc);
-
-  file << blockCount;
+  file << F.size();
   for (auto &BB : F) {
-    file << ' ' << AnalysisUtil::removebb(BB.getName().str());
+    file << ' ';
+    writeRemoveBB(file, BB.getName());
   }
   file << '\n';
 
   file << edges.size();
-  for (auto e : edges) {
-    file << '\t' << e << '\n';
+  for (const auto &e : edges) {
+    file << '\t' << e.getIndex() << ' ';
+    writeRemoveBB(file, e.getOrigin()->getName());
+    file << ' ';
+    writeRemoveBB(file, e.getDest()->getName());
+    file << '\n';
   }
 
   file << STrev.first.size();
-  for (auto e : STrev.first) {
+  for (const auto &e : STrev.first) {
     file << ' ' << e.getIndex();
   }
   file << '\n';
 
   file << STrev.second.size();
-  for (auto e : STrev.second) {
+  for (const auto &e : STrev.second) {
     file << ' ' << e.getIndex();
   }
-
-  file.close();
 }
 
 NisseAnalysis::Result NisseAnalysis::run(Function &F,
                                          FunctionAnalysisManager &FAM) {
-
-  auto edges = AnalysisUtil::generateEdges(F);
-
   initFunctionInfo(F, FAM);
-  auto loops = LI.getLoopsInPreorder();
+
+  if (LI->empty()) {
+    auto edges = AnalysisUtil::generateEdges(F);
+    auto STrev = AnalysisUtil::generateSTrev(F, edges);
+    AnalysisUtil::printGraph(F, edges, STrev);
+    return std::make_tuple(std::move(edges), std::move(STrev.first),
+                           std::move(STrev.second));
+  }
+
+  // Build flat edge array + O(1) (origin, dest) -> first-edge index map to
+  // avoid O(P * E) linear scans over std::multiset<Edge>.
+  std::vector<Edge> flatEdges;
+  EdgeIndexMap edgeIndex;
+  int index = 0;
+  for (auto &BB : F) {
+    for (auto *Succ : successors(&BB)) {
+      const size_t pos = flatEdges.size();
+      flatEdges.emplace_back(&BB, Succ, index++);
+      edgeIndex.try_emplace({&BB, Succ}, pos);
+    }
+  }
+  BlockPtr retBB = AnalysisUtil::findReturnBlock(F);
+  const size_t retPos = flatEdges.size();
+  flatEdges.emplace_back(retBB, &F.getEntryBlock(), index++, 0);
+  // Return edge has weight 0 (< weight 1), so it precedes any parallel
+  // (retBB, entryBB) edge in multiset order.
+  edgeIndex[{retBB, &F.getEntryBlock()}] = retPos;
+
+  SE = &FAM.getResult<ScalarEvolutionAnalysis>(F);
+  auto loops = LI->getLoopsInPreorder();
   Loops += loops.size();
   for (auto *loop : loops) {
-    identifyWellFoundedEdges(loop, *SE, edges);
+    identifyWellFoundedEdges(loop, *SE, flatEdges, edgeIndex);
+  }
+
+  multiset<Edge> edges;
+  for (auto &e : flatEdges) {
+    edges.emplace_hint(edges.end(), std::move(e));
   }
 
   auto STrev = AnalysisUtil::generateSTrev(F, edges);
 
   AnalysisUtil::printGraph(F, edges, STrev);
 
-  return make_tuple(edges, STrev.first, STrev.second);
+  return std::make_tuple(std::move(edges), std::move(STrev.first),
+                         std::move(STrev.second));
 }
 
 KSAnalysis::Result KSAnalysis::run(Function &F, FunctionAnalysisManager &FAM) {
-
+  (void)FAM;
   auto edges = AnalysisUtil::generateEdges(F);
 
   auto STrev = AnalysisUtil::generateSTrev(F, edges);
 
   AnalysisUtil::printGraph(F, edges, STrev);
 
-  return make_tuple(edges, STrev.first, STrev.second);
+  return std::make_tuple(std::move(edges), std::move(STrev.first),
+                         std::move(STrev.second));
 }
 
 } // namespace nisse

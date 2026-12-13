@@ -5,7 +5,10 @@
 #include "Verification/Transform/FailureDirectedTrimming/FailureDirectedTrimmingImpl.h"
 
 #include <stdexcept>
+#include <unordered_map>
 
+#include <llvm/ADT/SmallString.h>
+#include <llvm/ADT/StringMap.h>
 #include <llvm/IR/DerivedTypes.h>
 #include <llvm/IR/LLVMContext.h>
 #include <z3++.h>
@@ -27,7 +30,7 @@ static Z3IntSemanticsKind getZ3IntSemantics() {
 
 struct Z3UFInfo {
   enum class Kind { Drf, Cast, Gep };
-  Kind K;
+  Kind K = Kind::Drf;
   Type *RetTy = nullptr;
   Instruction::CastOps CastOp = Instruction::BitCast;
   Type *CastDstTy = nullptr;
@@ -43,18 +46,36 @@ struct Z3QESession {
   z3::context Ctx;
   z3::sort PtrSort;
   Z3IntSemanticsKind IntSem;
+  z3::tactic QETactic;
 
-  std::unordered_map<const Expr *, z3::expr> Memo;
-  std::unordered_map<std::string, z3::expr> NamedConsts;
-  std::unordered_map<std::string, ExprRef> NameToExpr;
-  std::unordered_map<uint32_t, z3::expr> BoundConsts;
+  // Persistent pools and maps reused across QE queries in the same module.
+  std::vector<z3::expr> ClosedPool;
+  DenseMap<const Expr *, uint32_t> ClosedMemo;
 
-  std::unordered_map<std::string, z3::func_decl> UFDecls;
-  std::unordered_map<std::string, Z3UFInfo> UFInfo;
+  std::vector<z3::expr> VarPool;
+  DenseMap<const Value *, uint32_t> ValueToZ3Idx;
+  DenseMap<Z3_symbol, ExprRef> SymToExpr;
 
-  explicit Z3QESession(const ExprFactory &EF, Module &Mod, Z3IntSemanticsKind S)
-      : F(EF), M(Mod), Ctx(), PtrSort(Ctx.uninterpreted_sort("Ptr")),
-        IntSem(S) {}
+  std::vector<z3::func_decl> DeclPool;
+  DenseMap<Type *, uint32_t> DrfDeclIdx;
+  DenseMap<std::pair<unsigned, Type *>, uint32_t> MathBinOpDeclIdx;
+  DenseMap<std::pair<unsigned, std::pair<Type *, Type *>>, uint32_t>
+      CastDeclIdx;
+  StringMap<uint32_t> GepDeclIdx;
+  DenseMap<Z3_symbol, Z3UFInfo> UFInfoBySym;
+
+  DenseMap<ExprRef, ExprRef> QECache;
+
+  // Per-query bound-variable state (cleared after each run()).
+  std::vector<z3::expr> BoundPool;
+  DenseMap<const Expr *, uint32_t> BoundMemo;
+  DenseMap<uint32_t, uint32_t> BoundConsts;
+  unsigned ShadowDepth = 0;
+  unsigned NextVarId = 0;
+
+  Z3QESession(const ExprFactory &EF, Module &Mod, Z3IntSemanticsKind S)
+      : F(EF), M(Mod), Ctx(), PtrSort(Ctx.uninterpreted_sort("Ptr")), IntSem(S),
+        QETactic(z3::try_for(z3::tactic(Ctx, "qe"), FDTrimQETTimeoutMs)) {}
 
   z3::sort sortOf(Type *Ty) {
     if (!Ty)
@@ -72,58 +93,175 @@ struct Z3QESession {
   }
 
   z3::expr mkNumeral(const APInt &V, Type *Ty) {
-    if (auto *IT = dyn_cast<IntegerType>(Ty)) {
-      std::string S;
-      raw_string_ostream OS(S);
-      OS << V;
-      OS.flush();
-      if (IntSem == Z3IntSemanticsKind::Math)
-        return Ctx.int_val(S.c_str());
-      return Ctx.bv_val(S.c_str(), IT->getBitWidth());
+    auto *IT = dyn_cast_or_null<IntegerType>(Ty);
+    if (!IT)
+      throw std::runtime_error("unsupported numeral");
+    unsigned W = IT->getBitWidth();
+    if (W <= 64) {
+      if (IntSem == Z3IntSemanticsKind::Math) {
+        return z3::to_expr(Ctx, Z3_mk_int64(Ctx, V.getSExtValue(),
+                                            Ctx.int_sort()));
+      }
+      return z3::to_expr(Ctx, Z3_mk_unsigned_int64(Ctx, V.getZExtValue(),
+                                                   Ctx.bv_sort(W)));
     }
-    throw std::runtime_error("unsupported numeral");
+    SmallString<64> S;
+    V.toStringSigned(S);
+    if (IntSem == Z3IntSemanticsKind::Math)
+      return Ctx.int_val(S.c_str());
+    return Ctx.bv_val(S.c_str(), W);
   }
 
-  std::string nameForValue(const Value *V) {
-    std::string Name = "v" + std::to_string(reinterpret_cast<uintptr_t>(V));
-    if (V && V->hasName())
-      Name += ("_" + V->getName()).str();
-    return Name;
-  }
-
-  z3::expr varForValue(const Value *V) {
+  const z3::expr &varForValue(const Value *V) {
     if (!V)
       throw std::runtime_error("null value");
-    std::string N = nameForValue(V);
-    auto It = NamedConsts.find(N);
-    if (It != NamedConsts.end())
-      return It->second;
+    auto It = ValueToZ3Idx.find(V);
+    if (It != ValueToZ3Idx.end())
+      return VarPool[It->second];
+
+    SmallString<32> Name;
+    raw_svector_ostream OS(Name);
+    OS << 'v' << NextVarId++;
+    Z3_symbol Sym = Z3_mk_string_symbol(Ctx, Name.c_str());
     z3::sort S = sortOf(V->getType());
-    z3::expr C = Ctx.constant(N.c_str(), S);
-    NamedConsts.emplace(N, C);
-    NameToExpr.emplace(N, F.var(V));
-    return C;
+    z3::expr C = z3::to_expr(Ctx, Z3_mk_const(Ctx, Sym, S));
+
+    uint32_t Idx = static_cast<uint32_t>(VarPool.size());
+    VarPool.push_back(C);
+    ValueToZ3Idx.try_emplace(V, Idx);
+    SymToExpr.try_emplace(Sym, F.var(V));
+    return VarPool[Idx];
   }
 
-  z3::func_decl uf(const std::string &Name, z3::sort Ret,
-                   const std::vector<z3::sort> &Args, const Z3UFInfo &Info) {
-    auto It = UFDecls.find(Name);
-    if (It != UFDecls.end())
-      return It->second;
-    z3::func_decl D =
-        Ctx.function(Name.c_str(), static_cast<unsigned>(Args.size()),
-                     const_cast<z3::sort *>(Args.data()), Ret);
-    UFDecls.emplace(Name, D);
-    UFInfo.emplace(Name, Info);
-    return D;
+  uint32_t registerUF(StringRef Name, z3::sort Ret, ArrayRef<z3::sort> Args,
+                      const Z3UFInfo &Info) {
+    SmallString<64> NameBuf(Name);
+    Z3_symbol Sym = Z3_mk_string_symbol(Ctx, NameBuf.c_str());
+    SmallVector<Z3_sort, 8> RawArgs;
+    RawArgs.reserve(Args.size());
+    for (const z3::sort &S : Args)
+      RawArgs.push_back(S);
+    Z3_func_decl RawD =
+        Z3_mk_func_decl(Ctx, Sym, static_cast<unsigned>(RawArgs.size()),
+                        RawArgs.data(), Ret);
+    z3::func_decl D(Ctx, RawD);
+
+    uint32_t Idx = static_cast<uint32_t>(DeclPool.size());
+    DeclPool.push_back(D);
+    UFInfoBySym.try_emplace(Sym, Info);
+    return Idx;
+  }
+
+  const z3::func_decl &getDrfDecl(Type *RetTy) {
+    auto It = DrfDeclIdx.find(RetTy);
+    if (It != DrfDeclIdx.end())
+      return DeclPool[It->second];
+    SmallString<48> Name;
+    raw_svector_ostream OS(Name);
+    OS << "fdtrim.drf." << DrfDeclIdx.size();
+    Z3UFInfo Info;
+    Info.K = Z3UFInfo::Kind::Drf;
+    Info.RetTy = RetTy;
+    z3::sort ArgSorts[1] = {PtrSort};
+    uint32_t Idx = registerUF(Name, sortOf(RetTy), ArgSorts, Info);
+    DrfDeclIdx.try_emplace(RetTy, Idx);
+    return DeclPool[Idx];
+  }
+
+  const z3::func_decl &getMathBinOpDecl(ExprKind K, Type *Ty) {
+    std::pair<unsigned, Type *> Key{static_cast<unsigned>(K), Ty};
+    auto It = MathBinOpDeclIdx.find(Key);
+    if (It != MathBinOpDeclIdx.end())
+      return DeclPool[It->second];
+    SmallString<48> Name;
+    raw_svector_ostream OS(Name);
+    OS << "fdtrim.mathbin." << static_cast<unsigned>(K) << '.'
+       << MathBinOpDeclIdx.size();
+    Z3UFInfo Info;
+    Info.K = Z3UFInfo::Kind::Cast; // UF is never decoded in math mode
+    z3::sort S = sortOf(Ty);
+    z3::sort ArgSorts[2] = {S, S};
+    uint32_t Idx = registerUF(Name, S, ArgSorts, Info);
+    MathBinOpDeclIdx.try_emplace(Key, Idx);
+    return DeclPool[Idx];
+  }
+
+  const z3::func_decl &getCastDecl(Instruction::CastOps Op, Type *DstTy,
+                                   Type *SrcTy) {
+    std::pair<unsigned, std::pair<Type *, Type *>> Key{
+        static_cast<unsigned>(Op), {DstTy, SrcTy}};
+    auto It = CastDeclIdx.find(Key);
+    if (It != CastDeclIdx.end())
+      return DeclPool[It->second];
+    SmallString<48> Name;
+    raw_svector_ostream OS(Name);
+    OS << "fdtrim.cast." << static_cast<unsigned>(Op) << '.'
+       << CastDeclIdx.size();
+    Z3UFInfo Info;
+    Info.K = Z3UFInfo::Kind::Cast;
+    Info.RetTy = DstTy;
+    Info.CastOp = Op;
+    Info.CastDstTy = DstTy;
+    z3::sort ArgSorts[1] = {sortOf(SrcTy)};
+    uint32_t Idx = registerUF(Name, sortOf(DstTy), ArgSorts, Info);
+    CastDeclIdx.try_emplace(Key, Idx);
+    return DeclPool[Idx];
+  }
+
+  const z3::func_decl &getGepDecl(const Expr *E) {
+    SmallString<96> Key;
+    raw_svector_ostream OS(Key);
+    OS << "fdtrim.gep." << reinterpret_cast<uintptr_t>(E->GepSourceEltTy) << '.'
+       << reinterpret_cast<uintptr_t>(E->Ty) << '.' << E->GepInBounds << '.'
+       << E->Args.size();
+    for (ExprRef A : E->Args)
+      OS << '.' << reinterpret_cast<uintptr_t>(A->Ty);
+    auto It = GepDeclIdx.find(Key);
+    if (It != GepDeclIdx.end())
+      return DeclPool[It->second];
+
+    Z3UFInfo Info;
+    Info.K = Z3UFInfo::Kind::Gep;
+    Info.RetTy = E->Ty;
+    Info.GepSourceEltTy = E->GepSourceEltTy;
+    Info.GepInBounds = E->GepInBounds;
+    Info.GepResultTy = E->Ty;
+    Info.GepNumIdx = static_cast<unsigned>(E->Args.size() - 1);
+    SmallVector<z3::sort, 8> ArgSorts;
+    ArgSorts.reserve(E->Args.size());
+    for (ExprRef A : E->Args)
+      ArgSorts.push_back(sortOf(A->Ty));
+
+    uint32_t Idx = registerUF(Key, PtrSort, ArgSorts, Info);
+    GepDeclIdx.try_emplace(Key, Idx);
+    return DeclPool[Idx];
+  }
+
+  z3::expr mkBitwiseOrDivOp(const Expr *E,
+                            Z3_ast (*BVFn)(Z3_context, Z3_ast, Z3_ast)) {
+    z3::expr A = toZ3(E->Args[0]);
+    z3::expr B = toZ3(E->Args[1]);
+    if (IntSem == Z3IntSemanticsKind::Math) {
+      const z3::func_decl &D = getMathBinOpDecl(E->Kind, E->Ty);
+      return D(A, B);
+    }
+    return z3::to_expr(Ctx, BVFn(Ctx, A, B));
   }
 
   z3::expr toZ3(const ExprRef &E) {
     if (!E)
       throw std::runtime_error("null expr");
-    auto It = Memo.find(E.get());
-    if (It != Memo.end())
-      return It->second;
+
+    const bool IsClosed = !E->hasBoundVar();
+    if (IsClosed) {
+      auto It = ClosedMemo.find(E);
+      if (It != ClosedMemo.end())
+        return ClosedPool[It->second];
+    } else if (ShadowDepth == 0) {
+      auto It = BoundMemo.find(E);
+      if (It != BoundMemo.end())
+        return BoundPool[It->second];
+    }
 
     z3::expr Out = Ctx.bool_val(true);
     switch (E->Kind) {
@@ -140,24 +278,36 @@ struct Z3QESession {
       auto BI = BoundConsts.find(E->BoundId);
       if (BI == BoundConsts.end())
         throw std::runtime_error("unbound bound-var");
-      Out = BI->second;
+      Out = BoundPool[BI->second];
       break;
     }
     case ExprKind::Not:
       Out = !toZ3(E->Args[0]);
       break;
     case ExprKind::And: {
-      z3::expr Acc = Ctx.bool_val(true);
-      for (auto &C : E->Args)
-        Acc = Acc && toZ3(C);
-      Out = Acc;
+      if (E->Args.empty()) {
+        Out = Ctx.bool_val(true);
+      } else if (E->Args.size() == 1) {
+        Out = toZ3(E->Args[0]);
+      } else {
+        z3::expr_vector Kids(Ctx);
+        for (ExprRef C : E->Args)
+          Kids.push_back(toZ3(C));
+        Out = z3::mk_and(Kids);
+      }
       break;
     }
     case ExprKind::Or: {
-      z3::expr Acc = Ctx.bool_val(false);
-      for (auto &C : E->Args)
-        Acc = Acc || toZ3(C);
-      Out = Acc;
+      if (E->Args.empty()) {
+        Out = Ctx.bool_val(false);
+      } else if (E->Args.size() == 1) {
+        Out = toZ3(E->Args[0]);
+      } else {
+        z3::expr_vector Kids(Ctx);
+        for (ExprRef C : E->Args)
+          Kids.push_back(toZ3(C));
+        Out = z3::mk_or(Kids);
+      }
       break;
     }
     case ExprKind::Add:
@@ -169,166 +319,36 @@ struct Z3QESession {
     case ExprKind::Mul:
       Out = toZ3(E->Args[0]) * toZ3(E->Args[1]);
       break;
-    case ExprKind::BAnd: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.band." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast; // UF is never decoded in math mode
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvand(Ctx, A, B));
-      }
+    case ExprKind::BAnd:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvand);
       break;
-    }
-    case ExprKind::BOr: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.bor." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvor(Ctx, A, B));
-      }
+    case ExprKind::BOr:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvor);
       break;
-    }
-    case ExprKind::BXor: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.bxor." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvxor(Ctx, A, B));
-      }
+    case ExprKind::BXor:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvxor);
       break;
-    }
-    case ExprKind::Shl: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.shl." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvshl(Ctx, A, B));
-      }
+    case ExprKind::Shl:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvshl);
       break;
-    }
-    case ExprKind::LShr: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.lshr." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvlshr(Ctx, A, B));
-      }
+    case ExprKind::LShr:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvlshr);
       break;
-    }
-    case ExprKind::AShr: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.ashr." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvashr(Ctx, A, B));
-      }
+    case ExprKind::AShr:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvashr);
       break;
-    }
-    case ExprKind::UDiv: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.udiv." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvudiv(Ctx, A, B));
-      }
+    case ExprKind::UDiv:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvudiv);
       break;
-    }
-    case ExprKind::SDiv: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.sdiv." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvsdiv(Ctx, A, B));
-      }
+    case ExprKind::SDiv:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvsdiv);
       break;
-    }
-    case ExprKind::URem: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.urem." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvurem(Ctx, A, B));
-      }
+    case ExprKind::URem:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvurem);
       break;
-    }
-    case ExprKind::SRem: {
-      z3::expr A = toZ3(E->Args[0]);
-      z3::expr B = toZ3(E->Args[1]);
-      if (IntSem == Z3IntSemanticsKind::Math) {
-        std::string Name =
-            "fdtrim.srem." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-        Z3UFInfo Info;
-        Info.K = Z3UFInfo::Kind::Cast;
-        z3::func_decl D =
-            uf(Name, sortOf(E->Ty), {sortOf(E->Ty), sortOf(E->Ty)}, Info);
-        Out = D(A, B);
-      } else {
-        Out = z3::to_expr(Ctx, Z3_mk_bvsrem(Ctx, A, B));
-      }
+    case ExprKind::SRem:
+      Out = mkBitwiseOrDivOp(E, Z3_mk_bvsrem);
       break;
-    }
     case ExprKind::ICmp: {
       z3::expr A = toZ3(E->Args[0]);
       z3::expr B = toZ3(E->Args[1]);
@@ -370,35 +390,40 @@ struct Z3QESession {
         }
         break;
       }
-      auto mkBV2 = [&](Z3_ast Ast) { return z3::to_expr(Ctx, Ast); };
-      auto mkBVcmp = [&](CmpInst::Predicate P, const z3::expr &X,
-                         const z3::expr &Y) -> z3::expr {
-        switch (P) {
-        case CmpInst::ICMP_EQ:
-          return X == Y;
-        case CmpInst::ICMP_NE:
-          return X != Y;
-        case CmpInst::ICMP_ULT:
-          return mkBV2(Z3_mk_bvult(Ctx, X, Y));
-        case CmpInst::ICMP_ULE:
-          return mkBV2(Z3_mk_bvule(Ctx, X, Y));
-        case CmpInst::ICMP_UGT:
-          return mkBV2(Z3_mk_bvugt(Ctx, X, Y));
-        case CmpInst::ICMP_UGE:
-          return mkBV2(Z3_mk_bvuge(Ctx, X, Y));
-        case CmpInst::ICMP_SLT:
-          return mkBV2(Z3_mk_bvslt(Ctx, X, Y));
-        case CmpInst::ICMP_SLE:
-          return mkBV2(Z3_mk_bvsle(Ctx, X, Y));
-        case CmpInst::ICMP_SGT:
-          return mkBV2(Z3_mk_bvsgt(Ctx, X, Y));
-        case CmpInst::ICMP_SGE:
-          return mkBV2(Z3_mk_bvsge(Ctx, X, Y));
-        default:
-          throw std::runtime_error("unsupported bv icmp");
-        }
-      };
-      Out = mkBVcmp(E->Pred, A, B);
+      switch (E->Pred) {
+      case CmpInst::ICMP_EQ:
+        Out = (A == B);
+        break;
+      case CmpInst::ICMP_NE:
+        Out = (A != B);
+        break;
+      case CmpInst::ICMP_ULT:
+        Out = z3::to_expr(Ctx, Z3_mk_bvult(Ctx, A, B));
+        break;
+      case CmpInst::ICMP_ULE:
+        Out = z3::to_expr(Ctx, Z3_mk_bvule(Ctx, A, B));
+        break;
+      case CmpInst::ICMP_UGT:
+        Out = z3::to_expr(Ctx, Z3_mk_bvugt(Ctx, A, B));
+        break;
+      case CmpInst::ICMP_UGE:
+        Out = z3::to_expr(Ctx, Z3_mk_bvuge(Ctx, A, B));
+        break;
+      case CmpInst::ICMP_SLT:
+        Out = z3::to_expr(Ctx, Z3_mk_bvslt(Ctx, A, B));
+        break;
+      case CmpInst::ICMP_SLE:
+        Out = z3::to_expr(Ctx, Z3_mk_bvsle(Ctx, A, B));
+        break;
+      case CmpInst::ICMP_SGT:
+        Out = z3::to_expr(Ctx, Z3_mk_bvsgt(Ctx, A, B));
+        break;
+      case CmpInst::ICMP_SGE:
+        Out = z3::to_expr(Ctx, Z3_mk_bvsge(Ctx, A, B));
+        break;
+      default:
+        throw std::runtime_error("unsupported bv icmp");
+      }
       break;
     }
     case ExprKind::Select: {
@@ -409,78 +434,88 @@ struct Z3QESession {
       break;
     }
     case ExprKind::Deref: {
-      std::string Name =
-          "fdtrim.drf." +
-          std::to_string(reinterpret_cast<uintptr_t>(E->DerefValueTy));
-      Z3UFInfo Info;
-      Info.K = Z3UFInfo::Kind::Drf;
-      Info.RetTy = E->DerefValueTy;
-      z3::func_decl D = uf(Name, sortOf(E->DerefValueTy), {PtrSort}, Info);
+      const z3::func_decl &D = getDrfDecl(E->DerefValueTy);
       Out = D(toZ3(E->Args[0]));
       break;
     }
     case ExprKind::Cast: {
-      std::string Name =
-          "fdtrim.cast." + std::to_string(static_cast<unsigned>(E->CastOp)) +
-          "." + std::to_string(reinterpret_cast<uintptr_t>(E->Ty));
-      Z3UFInfo Info;
-      Info.K = Z3UFInfo::Kind::Cast;
-      Info.RetTy = E->Ty;
-      Info.CastOp = E->CastOp;
-      Info.CastDstTy = E->Ty;
-      z3::func_decl D = uf(Name, sortOf(E->Ty), {sortOf(E->Args[0]->Ty)}, Info);
+      const z3::func_decl &D =
+          getCastDecl(E->CastOp, E->Ty, E->Args[0]->Ty);
       Out = D(toZ3(E->Args[0]));
       break;
     }
     case ExprKind::Gep: {
-      std::string Name =
-          "fdtrim.gep." +
-          std::to_string(reinterpret_cast<uintptr_t>(E->GepSourceEltTy)) + "." +
-          std::to_string(reinterpret_cast<uintptr_t>(E->Ty)) + "." +
-          std::to_string(E->GepInBounds) + "." + std::to_string(E->Args.size());
-      Z3UFInfo Info;
-      Info.K = Z3UFInfo::Kind::Gep;
-      Info.RetTy = E->Ty;
-      Info.GepSourceEltTy = E->GepSourceEltTy;
-      Info.GepInBounds = E->GepInBounds;
-      Info.GepResultTy = E->Ty;
-      Info.GepNumIdx = E->Args.size() - 1;
-      std::vector<z3::sort> ArgSorts;
-      ArgSorts.reserve(E->Args.size());
-      for (auto &A : E->Args)
-        ArgSorts.push_back(sortOf(A->Ty));
-      z3::func_decl D = uf(Name, PtrSort, ArgSorts, Info);
+      const z3::func_decl &D = getGepDecl(E);
       z3::expr_vector Args(Ctx);
-      for (auto &A : E->Args)
+      for (ExprRef A : E->Args)
         Args.push_back(toZ3(A));
       Out = D(Args);
       break;
     }
     case ExprKind::Forall:
     case ExprKind::Exists: {
-      std::string N = "b" + std::to_string(E->BoundId);
-      z3::expr BV = Ctx.constant(N.c_str(), sortOf(E->DerefValueTy));
-      auto Old = BoundConsts.find(E->BoundId);
-      bool HadOld = Old != BoundConsts.end();
-      z3::expr OldV = HadOld ? Old->second : Ctx.bool_val(true);
-      if (HadOld)
-        Old->second = BV;
-      else
-        BoundConsts.emplace(E->BoundId, BV);
-      z3::expr Body = toZ3(E->Args[0]);
-      if (HadOld)
-        BoundConsts.find(E->BoundId)->second = OldV;
-      else
-        BoundConsts.erase(E->BoundId);
+      // Batch consecutive quantifiers of the same kind into a single Z3
+      // quantifier node.
+      ExprKind QKind = E->Kind;
+      struct SavedBinding {
+        uint32_t Id;
+        bool HadOld;
+        uint32_t OldIdx;
+      };
+      SmallVector<SavedBinding, 4> Saved;
       z3::expr_vector Vars(Ctx);
-      Vars.push_back(BV);
-      Out = (E->Kind == ExprKind::Forall) ? z3::forall(Vars, Body)
-                                          : z3::exists(Vars, Body);
+      ExprRef Cur = E;
+      while (Cur && Cur->Kind == QKind) {
+        if (!Saved.empty() && BoundConsts.count(Cur->BoundId))
+          break;
+        SmallString<32> Name;
+        raw_svector_ostream OS(Name);
+        OS << 'b' << Cur->BoundId;
+        z3::expr BV = Ctx.constant(Name.c_str(), sortOf(Cur->DerefValueTy));
+        Vars.push_back(BV);
+
+        uint32_t NewIdx = static_cast<uint32_t>(BoundPool.size());
+        BoundPool.push_back(BV);
+
+        auto BI = BoundConsts.find(Cur->BoundId);
+        bool HadOld = (BI != BoundConsts.end());
+        uint32_t OldIdx = HadOld ? BI->second : 0;
+        if (HadOld) {
+          ++ShadowDepth;
+          BI->second = NewIdx;
+        } else {
+          BoundConsts.try_emplace(Cur->BoundId, NewIdx);
+        }
+        Saved.push_back({Cur->BoundId, HadOld, OldIdx});
+        Cur = Cur->Args[0];
+      }
+
+      z3::expr Body = toZ3(Cur);
+
+      for (auto RIt = Saved.rbegin(), REnd = Saved.rend(); RIt != REnd; ++RIt) {
+        if (RIt->HadOld) {
+          BoundConsts[RIt->Id] = RIt->OldIdx;
+          --ShadowDepth;
+        } else {
+          BoundConsts.erase(RIt->Id);
+        }
+      }
+
+      Out = (QKind == ExprKind::Forall) ? z3::forall(Vars, Body)
+                                        : z3::exists(Vars, Body);
       break;
     }
     }
 
-    Memo.emplace(E.get(), Out);
+    if (IsClosed) {
+      uint32_t Idx = static_cast<uint32_t>(ClosedPool.size());
+      ClosedPool.push_back(Out);
+      ClosedMemo.try_emplace(E, Idx);
+    } else if (ShadowDepth == 0) {
+      uint32_t Idx = static_cast<uint32_t>(BoundPool.size());
+      BoundPool.push_back(Out);
+      BoundMemo.try_emplace(E, Idx);
+    }
     return Out;
   }
 
@@ -504,25 +539,36 @@ struct Z3QESession {
     return F.icmp(Pred, A2, B2);
   }
 
-  ExprRef fromZ3(const z3::expr &E) {
+  ExprRef fromZ3Impl(const z3::expr &E, DenseMap<Z3_ast, ExprRef> &Memo) {
+    Z3_ast Raw = static_cast<Z3_ast>(E);
+    auto MIt = Memo.find(Raw);
+    if (MIt != Memo.end())
+      return MIt->second;
+
     if (E.is_true())
       return F.boolConst(true);
     if (E.is_false())
       return F.boolConst(false);
 
-    Z3_ast_kind AK = Z3_get_ast_kind(Ctx, E);
+    Z3_ast_kind AK = Z3_get_ast_kind(Ctx, Raw);
     if (AK == Z3_NUMERAL_AST) {
-      Z3_sort S = Z3_get_sort(Ctx, E);
-      Z3_sort_kind SK = Z3_get_sort_kind(Ctx, S);
-      if (SK != Z3_BV_SORT)
+      Z3_sort S = Z3_get_sort(Ctx, Raw);
+      if (Z3_get_sort_kind(Ctx, S) != Z3_BV_SORT)
         throw std::runtime_error("unexpected numeral sort");
       unsigned W = Z3_get_bv_sort_size(Ctx, S);
-      const char *Num = Z3_get_numeral_string(Ctx, E);
-      if (!Num)
-        throw std::runtime_error("numeral string missing");
       IntegerType *IT = IntegerType::get(F.Ctx, W);
-      APInt V(W, StringRef(Num), 10);
-      return F.intConst(V, IT);
+      ExprRef Res = nullptr;
+      uint64_t UVal = 0;
+      if (W <= 64 && Z3_get_numeral_uint64(Ctx, Raw, &UVal)) {
+        Res = F.intConst(APInt(W, UVal), IT);
+      } else {
+        const char *Num = Z3_get_numeral_string(Ctx, Raw);
+        if (!Num)
+          throw std::runtime_error("numeral string missing");
+        Res = F.intConst(APInt(W, StringRef(Num), 10), IT);
+      }
+      Memo.try_emplace(Raw, Res);
+      return Res;
     }
 
     if (AK != Z3_APP_AST)
@@ -530,173 +576,274 @@ struct Z3QESession {
 
     z3::func_decl D = E.decl();
     Z3_decl_kind DK = static_cast<Z3_decl_kind>(Z3_get_decl_kind(Ctx, D));
-    std::string Name = D.name().str();
+    Z3_symbol Sym = Z3_get_decl_name(Ctx, D);
+    unsigned NumArgs = E.num_args();
 
-    if (E.num_args() == 0 && DK == Z3_OP_UNINTERPRETED) {
-      auto It = NameToExpr.find(Name);
-      if (It != NameToExpr.end())
+    if (NumArgs == 0 && DK == Z3_OP_UNINTERPRETED) {
+      auto It = SymToExpr.find(Sym);
+      if (It != SymToExpr.end()) {
+        Memo.try_emplace(Raw, It->second);
         return It->second;
+      }
       throw std::runtime_error("unknown const");
     }
 
-    auto arg = [&](unsigned i) { return fromZ3(E.arg(i)); };
+    auto arg = [&](unsigned i) { return fromZ3Impl(E.arg(i), Memo); };
+    ExprRef Res = nullptr;
 
     switch (DK) {
     case Z3_OP_NOT:
-      return F.not_(arg(0));
+      Res = F.not_(arg(0));
+      break;
     case Z3_OP_AND: {
-      std::vector<ExprRef> Kids;
-      Kids.reserve(E.num_args());
-      for (unsigned i = 0; i < E.num_args(); ++i)
+      SmallVector<ExprRef, 8> Kids;
+      Kids.reserve(NumArgs);
+      for (unsigned i = 0; i < NumArgs; ++i)
         Kids.push_back(arg(i));
-      return F.and_(Kids);
+      Res = F.and_(Kids);
+      break;
     }
     case Z3_OP_OR: {
-      std::vector<ExprRef> Kids;
-      Kids.reserve(E.num_args());
-      for (unsigned i = 0; i < E.num_args(); ++i)
+      SmallVector<ExprRef, 8> Kids;
+      Kids.reserve(NumArgs);
+      for (unsigned i = 0; i < NumArgs; ++i)
         Kids.push_back(arg(i));
-      return F.or_(Kids);
+      Res = F.or_(Kids);
+      break;
     }
     case Z3_OP_EQ: {
       ExprRef A = arg(0);
       ExprRef B = arg(1);
       if (A && A->Ty && A->Ty->isPointerTy())
-        return ptrIcmp(CmpInst::ICMP_EQ, A, B);
-      return F.icmp(CmpInst::ICMP_EQ, A, B);
+        Res = ptrIcmp(CmpInst::ICMP_EQ, A, B);
+      else
+        Res = F.icmp(CmpInst::ICMP_EQ, A, B);
+      break;
     }
     case Z3_OP_DISTINCT: {
-      if (E.num_args() != 2)
+      if (NumArgs != 2)
         throw std::runtime_error("distinct arity");
       ExprRef A = arg(0);
       ExprRef B = arg(1);
       if (A && A->Ty && A->Ty->isPointerTy())
-        return ptrIcmp(CmpInst::ICMP_NE, A, B);
-      return F.icmp(CmpInst::ICMP_NE, A, B);
+        Res = ptrIcmp(CmpInst::ICMP_NE, A, B);
+      else
+        Res = F.icmp(CmpInst::ICMP_NE, A, B);
+      break;
     }
     case Z3_OP_BADD:
-    case Z3_OP_ADD:
-      return F.add(arg(0), arg(1));
+    case Z3_OP_ADD: {
+      if (NumArgs < 2)
+        throw std::runtime_error("add arity");
+      Res = arg(0);
+      for (unsigned i = 1; i < NumArgs; ++i)
+        Res = F.add(Res, arg(i));
+      break;
+    }
     case Z3_OP_BSUB:
     case Z3_OP_SUB:
-      return F.sub(arg(0), arg(1));
+      Res = F.sub(arg(0), arg(1));
+      break;
     case Z3_OP_BMUL:
-    case Z3_OP_MUL:
-      return F.mul(arg(0), arg(1));
-    case Z3_OP_BAND:
-      return F.band(arg(0), arg(1));
-    case Z3_OP_BOR:
-      return F.bor(arg(0), arg(1));
-    case Z3_OP_BXOR:
-      return F.bxor(arg(0), arg(1));
+    case Z3_OP_MUL: {
+      if (NumArgs < 2)
+        throw std::runtime_error("mul arity");
+      Res = arg(0);
+      for (unsigned i = 1; i < NumArgs; ++i)
+        Res = F.mul(Res, arg(i));
+      break;
+    }
+    case Z3_OP_BAND: {
+      if (NumArgs < 2)
+        throw std::runtime_error("band arity");
+      Res = arg(0);
+      for (unsigned i = 1; i < NumArgs; ++i)
+        Res = F.band(Res, arg(i));
+      break;
+    }
+    case Z3_OP_BOR: {
+      if (NumArgs < 2)
+        throw std::runtime_error("bor arity");
+      Res = arg(0);
+      for (unsigned i = 1; i < NumArgs; ++i)
+        Res = F.bor(Res, arg(i));
+      break;
+    }
+    case Z3_OP_BXOR: {
+      if (NumArgs < 2)
+        throw std::runtime_error("bxor arity");
+      Res = arg(0);
+      for (unsigned i = 1; i < NumArgs; ++i)
+        Res = F.bxor(Res, arg(i));
+      break;
+    }
     case Z3_OP_BSHL:
-      return F.shl(arg(0), arg(1));
+      Res = F.shl(arg(0), arg(1));
+      break;
     case Z3_OP_BLSHR:
-      return F.lshr(arg(0), arg(1));
+      Res = F.lshr(arg(0), arg(1));
+      break;
     case Z3_OP_BASHR:
-      return F.ashr(arg(0), arg(1));
+      Res = F.ashr(arg(0), arg(1));
+      break;
     case Z3_OP_BUDIV:
-      return F.udiv(arg(0), arg(1));
+      Res = F.udiv(arg(0), arg(1));
+      break;
     case Z3_OP_BSDIV:
-      return F.sdiv(arg(0), arg(1));
+      Res = F.sdiv(arg(0), arg(1));
+      break;
     case Z3_OP_BUREM:
-      return F.urem(arg(0), arg(1));
+      Res = F.urem(arg(0), arg(1));
+      break;
     case Z3_OP_BSREM:
-      return F.srem(arg(0), arg(1));
+      Res = F.srem(arg(0), arg(1));
+      break;
     case Z3_OP_ULT:
-      return F.icmp(CmpInst::ICMP_ULT, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_ULT, arg(0), arg(1));
+      break;
     case Z3_OP_ULEQ:
-      return F.icmp(CmpInst::ICMP_ULE, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_ULE, arg(0), arg(1));
+      break;
     case Z3_OP_UGT:
-      return F.icmp(CmpInst::ICMP_UGT, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_UGT, arg(0), arg(1));
+      break;
     case Z3_OP_UGEQ:
-      return F.icmp(CmpInst::ICMP_UGE, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_UGE, arg(0), arg(1));
+      break;
     case Z3_OP_SLT:
-      return F.icmp(CmpInst::ICMP_SLT, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_SLT, arg(0), arg(1));
+      break;
     case Z3_OP_SLEQ:
-      return F.icmp(CmpInst::ICMP_SLE, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_SLE, arg(0), arg(1));
+      break;
     case Z3_OP_SGT:
-      return F.icmp(CmpInst::ICMP_SGT, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_SGT, arg(0), arg(1));
+      break;
     case Z3_OP_SGEQ:
-      return F.icmp(CmpInst::ICMP_SGE, arg(0), arg(1));
+      Res = F.icmp(CmpInst::ICMP_SGE, arg(0), arg(1));
+      break;
     case Z3_OP_ITE: {
-      if (E.num_args() != 3)
+      if (NumArgs != 3)
         throw std::runtime_error("ite arity");
-      return F.select(arg(0), arg(1), arg(2));
+      Res = F.select(arg(0), arg(1), arg(2));
+      break;
     }
     case Z3_OP_UNINTERPRETED: {
-      auto UI = UFInfo.find(Name);
-      if (UI == UFInfo.end())
+      auto UI = UFInfoBySym.find(Sym);
+      if (UI == UFInfoBySym.end())
         throw std::runtime_error("unknown uf");
       const Z3UFInfo &Info = UI->second;
       if (Info.K == Z3UFInfo::Kind::Drf) {
-        if (E.num_args() != 1)
+        if (NumArgs != 1)
           throw std::runtime_error("drf arity");
-        return F.deref(arg(0), Info.RetTy);
-      }
-      if (Info.K == Z3UFInfo::Kind::Cast) {
-        if (E.num_args() != 1)
+        Res = F.deref(arg(0), Info.RetTy);
+      } else if (Info.K == Z3UFInfo::Kind::Cast) {
+        if (NumArgs != 1)
           throw std::runtime_error("cast arity");
-        return F.cast(Info.CastOp, Info.CastDstTy, arg(0));
-      }
-      if (Info.K == Z3UFInfo::Kind::Gep) {
-        if (E.num_args() != (1 + static_cast<unsigned>(Info.GepNumIdx)))
+        Res = F.cast(Info.CastOp, Info.CastDstTy, arg(0));
+      } else if (Info.K == Z3UFInfo::Kind::Gep) {
+        if (NumArgs != (1 + Info.GepNumIdx))
           throw std::runtime_error("gep arity");
         ExprRef Base = arg(0);
         SmallVector<ExprRef, 8> Idxs;
-        for (unsigned i = 1; i < E.num_args(); ++i)
+        Idxs.reserve(NumArgs - 1);
+        for (unsigned i = 1; i < NumArgs; ++i)
           Idxs.push_back(arg(i));
-        return F.gep(Info.GepSourceEltTy, Info.GepInBounds, Base, Idxs,
-                     Info.GepResultTy);
+        Res = F.gep(Info.GepSourceEltTy, Info.GepInBounds, Base, Idxs,
+                    Info.GepResultTy);
+      } else {
+        throw std::runtime_error("unsupported uf kind");
       }
-      throw std::runtime_error("unsupported uf kind");
-    }
-    default:
       break;
     }
+    default:
+      throw std::runtime_error("unsupported z3 op");
+    }
 
-    throw std::runtime_error("unsupported z3 op");
+    Memo.try_emplace(Raw, Res);
+    return Res;
+  }
+
+  void clearPerQueryState() {
+    BoundConsts.clear();
+    BoundMemo.clear();
+    BoundPool.clear();
+    ShadowDepth = 0;
+  }
+
+  ExprRef run(const ExprRef &TrimCond) {
+    if (!TrimCond)
+      return nullptr;
+    if (TrimCond->Kind == ExprKind::BoolConst)
+      return TrimCond;
+
+    auto CacheIt = QECache.find(TrimCond);
+    if (CacheIt != QECache.end())
+      return CacheIt->second;
+
+    ExprRef Result = nullptr;
+    try {
+      clearPerQueryState();
+      z3::expr In = toZ3(TrimCond);
+      clearPerQueryState();
+
+      z3::goal G(Ctx);
+      G.add(In);
+
+      z3::apply_result R = QETactic(G);
+
+      z3::expr Out = Ctx.bool_val(true);
+      if (R.size() == 1) {
+        Out = R[0].as_expr();
+      } else if (R.size() > 1) {
+        z3::expr_vector Goals(Ctx);
+        for (unsigned i = 0; i < R.size(); ++i)
+          Goals.push_back(R[i].as_expr());
+        Out = z3::mk_and(Goals);
+      }
+
+      Out = Out.simplify();
+      if (Out.is_true()) {
+        Result = F.boolConst(true);
+      } else if (Out.is_false()) {
+        Result = F.boolConst(false);
+      } else if (IntSem != Z3IntSemanticsKind::Math) {
+        DenseMap<Z3_ast, ExprRef> FromMemo;
+        Result = fromZ3Impl(Out, FromMemo);
+      }
+    } catch (...) {
+      clearPerQueryState();
+      Result = nullptr;
+    }
+
+    QECache.try_emplace(TrimCond, Result);
+    return Result;
   }
 };
 
 } // namespace
 
+struct Z3QERunner::Impl {
+  Z3QESession Session;
+  Impl(const ExprFactory &F, Module &M)
+      : Session(F, M, getZ3IntSemantics()) {}
+};
+
+Z3QERunner::Z3QERunner(const ExprFactory &F, Module &M)
+    : PImpl(std::make_unique<Impl>(F, M)) {}
+
+Z3QERunner::~Z3QERunner() = default;
+
+ExprRef Z3QERunner::run(const ExprRef &TrimCond) {
+  return PImpl->Session.run(TrimCond);
+}
+
 ExprRef tryEliminateExistsByZ3QE(const ExprFactory &F, Module &M,
                                  const ExprRef &TrimCond) {
   if (!TrimCond)
     return nullptr;
-
-  Z3IntSemanticsKind Sem = getZ3IntSemantics();
-  Z3QESession S(F, M, Sem);
-  try {
-    z3::expr In = S.toZ3(TrimCond);
-
-    z3::goal G(S.Ctx);
-    G.add(In);
-
-    z3::params P(S.Ctx);
-    P.set("timeout", FDTrimQETTimeoutMs);
-
-    z3::tactic QE(S.Ctx, "qe");
-    // z3::tactic QE(S.Ctx, "qe2");
-    QE = z3::with(QE, P);
-    z3::apply_result R = QE(G);
-
-    z3::expr Out = S.Ctx.bool_val(true);
-    for (unsigned i = 0; i < R.size(); ++i)
-      Out = Out && R[i].as_expr();
-
-    Out = Out.simplify();
-    if (Out.is_true())
-      return F.boolConst(true);
-    if (Out.is_false())
-      return F.boolConst(false);
-
-    if (Sem == Z3IntSemanticsKind::Math)
-      return nullptr;
-
-    return S.fromZ3(Out);
-  } catch (...) {
-    return nullptr;
-  }
+  if (TrimCond->Kind == ExprKind::BoolConst)
+    return TrimCond;
+  Z3QERunner Runner(F, M);
+  return Runner.run(TrimCond);
 }

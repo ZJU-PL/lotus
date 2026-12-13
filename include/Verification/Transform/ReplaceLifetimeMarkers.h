@@ -25,11 +25,14 @@ namespace transform {
  * verification tools.
  */
 class ReplaceLifetimeMarkersPass : public llvm::FunctionPass {
+  bool HasLifetimeIntrinsics = true;
+
 public:
   static char ID;
 
   ReplaceLifetimeMarkersPass() : FunctionPass(ID) {}
 
+  bool doInitialization(llvm::Module &M) override;
   bool runOnFunction(llvm::Function &F) override;
 
   void getAnalysisUsage(llvm::AnalysisUsage &AU) const override {

@@ -1,9 +1,8 @@
 #include "Verification/Transform/FailureDirectedTrimming/FailureDirectedTrimmingImpl.h"
 
-#include <functional>
-
-#include <llvm/Analysis/LoopInfo.h>
-#include <llvm/IR/Dominators.h>
+#include <llvm/ADT/SetVector.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/IR/CFG.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/IntrinsicInst.h>
 
@@ -28,8 +27,71 @@ using namespace llvm;
 // iteration is sound. The trimming pass negates them to obtain necessary
 // conditions for failure (paper §5, Theorem 5.1).
 
+namespace {
+
+static ExprRef rebuildNode(const ExprFactory &F, const Expr *E,
+                           ArrayRef<ExprRef> Kids) {
+  switch (E->Kind) {
+  case ExprKind::Not:
+    return F.not_(Kids[0]);
+  case ExprKind::And:
+    return F.and_(Kids);
+  case ExprKind::Or:
+    return F.or_(Kids);
+  case ExprKind::Add:
+    return F.add(Kids[0], Kids[1]);
+  case ExprKind::Sub:
+    return F.sub(Kids[0], Kids[1]);
+  case ExprKind::Mul:
+    return F.mul(Kids[0], Kids[1]);
+  case ExprKind::BAnd:
+    return F.band(Kids[0], Kids[1]);
+  case ExprKind::BOr:
+    return F.bor(Kids[0], Kids[1]);
+  case ExprKind::BXor:
+    return F.bxor(Kids[0], Kids[1]);
+  case ExprKind::Shl:
+    return F.shl(Kids[0], Kids[1]);
+  case ExprKind::LShr:
+    return F.lshr(Kids[0], Kids[1]);
+  case ExprKind::AShr:
+    return F.ashr(Kids[0], Kids[1]);
+  case ExprKind::UDiv:
+    return F.udiv(Kids[0], Kids[1]);
+  case ExprKind::SDiv:
+    return F.sdiv(Kids[0], Kids[1]);
+  case ExprKind::URem:
+    return F.urem(Kids[0], Kids[1]);
+  case ExprKind::SRem:
+    return F.srem(Kids[0], Kids[1]);
+  case ExprKind::ICmp:
+    return F.icmp(E->Pred, Kids[0], Kids[1]);
+  case ExprKind::Select:
+    return F.select(Kids[0], Kids[1], Kids[2]);
+  case ExprKind::Deref:
+    return F.deref(Kids[0], E->DerefValueTy);
+  case ExprKind::Cast:
+    return F.cast(E->CastOp, E->Ty, Kids[0]);
+  case ExprKind::Gep:
+    return F.gep(E->GepSourceEltTy, E->GepInBounds, Kids[0], Kids.slice(1),
+                 E->Ty);
+  case ExprKind::Forall:
+    return F.forall(E->BoundId, E->DerefValueTy, Kids[0]);
+  case ExprKind::Exists:
+    return F.exists(E->BoundId, E->DerefValueTy, Kids[0]);
+  case ExprKind::BoolConst:
+  case ExprKind::IntConst:
+  case ExprKind::Var:
+  case ExprKind::BoundVar:
+    return E;
+  }
+  return E;
+}
+
+} // namespace
+
 ExprRef storeOp(const ExprFactory &F, BoundVarManager &BVM,
-                lotus::AliasAnalysisWrapper &AA, const Instruction *CtxI,
+                const LazyAliasAnalysis &AA, const Instruction *CtxI,
                 uint64_t TagBase, ExprRef Ptr, Type *StoredValTy,
                 ExprRef NewVal, ExprRef Phi) {
   // Paper rule (4) and Def. *Store operation*: store(drf(α), e, Λ, Φ) =
@@ -41,128 +103,87 @@ ExprRef storeOp(const ExprFactory &F, BoundVarManager &BVM,
   // 2) For every other drf(Loc) in Φ that may alias Ptr, add Loc ≠ Ptr
   // (disambiguation). 3) If Φ contains drf(Ptr) with a different value type,
   // use fresh bound var + outer ∀.
-  if (!Ptr || !StoredValTy || !NewVal || !Phi)
+  if (!Ptr || !StoredValTy || !NewVal || !Phi || !Phi->hasDeref())
     return Phi;
 
-  DenseMap<Type *, uint32_t> MismatchIds;
+  SmallVector<std::pair<Type *, uint32_t>, 4> MismatchIds;
+  SmallDenseMap<Type *, uint32_t, 4> MismatchMap;
+  SmallSetVector<ExprRef, 8> DerefLocs;
+  DenseMap<const Expr *, ExprRef> Memo;
+  const bool PtrIsPtrTy = (Ptr->Ty && Ptr->Ty->isPointerTy());
 
-  std::function<ExprRef(const ExprRef &)> Replace =
-      [&](const ExprRef &E) -> ExprRef {
-    if (!E)
-      return nullptr;
+  auto Replace = [&](auto &Self, const ExprRef &E) -> ExprRef {
+    if (!E || !E->hasDeref())
+      return E;
+    auto MIt = Memo.find(E);
+    if (MIt != Memo.end())
+      return MIt->second;
+
+    ExprRef Res = E;
     if (E->Kind == ExprKind::Deref) {
-      if (E->Args.empty())
-        return E;
-      ExprRef KidPtr = Replace(E->Args[0]);
-      if (KidPtr && exprEquals(KidPtr, Ptr)) {
-        if (E->DerefValueTy == StoredValTy)
-          return NewVal;
-        if (CtxI && E->DerefValueTy) {
-          uint32_t Id = BVM.getId(CtxI, TagBase, E->DerefValueTy);
-          MismatchIds[E->DerefValueTy] = Id;
-          return F.boundVar(Id, E->DerefValueTy);
+      if (!E->Args.empty()) {
+        ExprRef OrigLoc = E->Args[0];
+        if (PtrIsPtrTy && OrigLoc && OrigLoc != Ptr && OrigLoc->Ty &&
+            OrigLoc->Ty->isPointerTy()) {
+          DerefLocs.insert(OrigLoc);
         }
-        return E;
+        ExprRef KidPtr = Self(Self, OrigLoc);
+        if (KidPtr == Ptr) {
+          if (E->DerefValueTy == StoredValTy) {
+            Res = NewVal;
+          } else if (CtxI && E->DerefValueTy) {
+            uint32_t Id = BVM.getId(CtxI, TagBase, E->DerefValueTy);
+            if (MismatchMap.try_emplace(E->DerefValueTy, Id).second)
+              MismatchIds.push_back({E->DerefValueTy, Id});
+            Res = F.boundVar(Id, E->DerefValueTy);
+          }
+        } else if (KidPtr != OrigLoc) {
+          Res = F.deref(KidPtr, E->DerefValueTy);
+        }
       }
-      return F.deref(KidPtr, E->DerefValueTy);
+      Memo.try_emplace(E, Res);
+      return Res;
     }
-    if (E->Args.empty())
-      return E;
 
-    std::vector<ExprRef> Kids;
-    Kids.reserve(E->Args.size());
-    for (auto &C : E->Args)
-      Kids.push_back(Replace(C));
+    if (!E->Args.empty()) {
+      SmallVector<ExprRef, 8> Kids;
+      Kids.reserve(E->Args.size());
+      bool AnyChanged = false;
+      for (ExprRef C : E->Args) {
+        ExprRef NC = Self(Self, C);
+        if (NC != C)
+          AnyChanged = true;
+        Kids.push_back(NC);
+      }
+      if (AnyChanged)
+        Res = rebuildNode(F, E, Kids);
+    }
 
-    switch (E->Kind) {
-    case ExprKind::Not:
-      return F.not_(Kids[0]);
-    case ExprKind::And:
-      return F.and_(Kids);
-    case ExprKind::Or:
-      return F.or_(Kids);
-    case ExprKind::Add:
-      return F.add(Kids[0], Kids[1]);
-    case ExprKind::Sub:
-      return F.sub(Kids[0], Kids[1]);
-    case ExprKind::Mul:
-      return F.mul(Kids[0], Kids[1]);
-    case ExprKind::BAnd:
-      return F.band(Kids[0], Kids[1]);
-    case ExprKind::BOr:
-      return F.bor(Kids[0], Kids[1]);
-    case ExprKind::BXor:
-      return F.bxor(Kids[0], Kids[1]);
-    case ExprKind::Shl:
-      return F.shl(Kids[0], Kids[1]);
-    case ExprKind::LShr:
-      return F.lshr(Kids[0], Kids[1]);
-    case ExprKind::AShr:
-      return F.ashr(Kids[0], Kids[1]);
-    case ExprKind::UDiv:
-      return F.udiv(Kids[0], Kids[1]);
-    case ExprKind::SDiv:
-      return F.sdiv(Kids[0], Kids[1]);
-    case ExprKind::URem:
-      return F.urem(Kids[0], Kids[1]);
-    case ExprKind::SRem:
-      return F.srem(Kids[0], Kids[1]);
-    case ExprKind::ICmp:
-      return F.icmp(E->Pred, Kids[0], Kids[1]);
-    case ExprKind::Select:
-      return F.select(Kids[0], Kids[1], Kids[2]);
-    case ExprKind::Deref:
-      return F.deref(Kids[0], E->DerefValueTy);
-    case ExprKind::Cast:
-      return F.cast(E->CastOp, E->Ty, Kids[0]);
-    case ExprKind::Gep: {
-      SmallVector<ExprRef, 8> Idxs;
-      for (size_t i = 1; i < Kids.size(); ++i)
-        Idxs.push_back(Kids[i]);
-      return F.gep(E->GepSourceEltTy, E->GepInBounds, Kids[0], Idxs, E->Ty);
-    }
-    case ExprKind::Forall:
-      return F.forall(E->BoundId, E->DerefValueTy, Kids[0]);
-    case ExprKind::Exists:
-      return F.exists(E->BoundId, E->DerefValueTy, Kids[0]);
-    case ExprKind::BoolConst:
-    case ExprKind::IntConst:
-    case ExprKind::Var:
-    case ExprKind::BoundVar:
-      return E;
-    }
-    return E;
+    Memo.try_emplace(E, Res);
+    return Res;
   };
 
-  ExprRef SubstPhi = Replace(Phi);
+  ExprRef SubstPhi = Replace(Replace, Phi);
 
-  std::vector<ExprRef> DerefLocs;
-  collectDerefPtrs(Phi, DerefLocs);
-
-  std::vector<ExprRef> Conjs;
-  Conjs.push_back(SubstPhi);
-  for (const ExprRef &Loc : DerefLocs) {
-    if (!Loc || !Loc->Ty || !Loc->Ty->isPointerTy())
-      continue;
-    if (!Ptr->Ty || !Ptr->Ty->isPointerTy())
-      continue;
-    if (exprEquals(Loc, Ptr))
-      continue;
-    if (!mayAliasPtrExpr(Loc, Ptr, AA))
-      continue;
-    ExprRef Ne = icmpPtr(F, CmpInst::ICMP_NE, Loc, Ptr);
-    if (Ne)
-      Conjs.push_back(Ne);
+  ExprRef Out = SubstPhi;
+  if (PtrIsPtrTy && !DerefLocs.empty()) {
+    SmallVector<ExprRef, 8> Conjs;
+    Conjs.reserve(1 + DerefLocs.size());
+    Conjs.push_back(SubstPhi);
+    for (ExprRef Loc : DerefLocs) {
+      if (!mayAliasPtrExpr(Loc, Ptr, AA))
+        continue;
+      if (ExprRef Ne = icmpPtr(F, CmpInst::ICMP_NE, Loc, Ptr))
+        Conjs.push_back(Ne);
+    }
+    if (Conjs.size() > 1)
+      Out = F.and_(Conjs);
   }
-
-  ExprRef Out = F.and_(Conjs);
 
   // If Φ contains deref(Ptr) terms of a different LLVM type than the current
   // store, we conservatively model those views as arbitrary.
-  for (auto &KV : MismatchIds) {
-    Type *Ty = KV.first;
-    uint32_t Id = KV.second;
-    Out = F.forall(Id, Ty, Out);
+  for (const auto &KV : MismatchIds) {
+    Out = F.forall(KV.second, KV.first, Out);
   }
 
   return Out;
@@ -174,9 +195,6 @@ ExprRef storeOp(const ExprFactory &F, BoundVarManager &BVM,
 ExprRef buildValueExpr(const ExprFactory &F, const Value *V) {
   if (auto *CI = dyn_cast<ConstantInt>(V)) {
     return F.intConst(CI->getValue(), cast<IntegerType>(CI->getType()));
-  }
-  if (isa<ConstantPointerNull>(V)) {
-    return F.var(V);
   }
   return F.var(V);
 }
@@ -217,33 +235,19 @@ ExprRef buildRhsExpr(const ExprFactory &F, const Instruction *I) {
     case Instruction::Xor:
       return F.bxor(A, B);
     case Instruction::Shl:
-      if (!FDTrimModelUBOps)
-        return nullptr;
-      return F.shl(A, B);
+      return FDTrimModelUBOps ? F.shl(A, B) : nullptr;
     case Instruction::LShr:
-      if (!FDTrimModelUBOps)
-        return nullptr;
-      return F.lshr(A, B);
+      return FDTrimModelUBOps ? F.lshr(A, B) : nullptr;
     case Instruction::AShr:
-      if (!FDTrimModelUBOps)
-        return nullptr;
-      return F.ashr(A, B);
+      return FDTrimModelUBOps ? F.ashr(A, B) : nullptr;
     case Instruction::UDiv:
-      if (!FDTrimModelUBOps)
-        return nullptr;
-      return F.udiv(A, B);
+      return FDTrimModelUBOps ? F.udiv(A, B) : nullptr;
     case Instruction::SDiv:
-      if (!FDTrimModelUBOps)
-        return nullptr;
-      return F.sdiv(A, B);
+      return FDTrimModelUBOps ? F.sdiv(A, B) : nullptr;
     case Instruction::URem:
-      if (!FDTrimModelUBOps)
-        return nullptr;
-      return F.urem(A, B);
+      return FDTrimModelUBOps ? F.urem(A, B) : nullptr;
     case Instruction::SRem:
-      if (!FDTrimModelUBOps)
-        return nullptr;
-      return F.srem(A, B);
+      return FDTrimModelUBOps ? F.srem(A, B) : nullptr;
     default:
       return nullptr;
     }
@@ -276,9 +280,9 @@ ExprRef buildRhsExpr(const ExprFactory &F, const Instruction *I) {
   if (auto *G = dyn_cast<GetElementPtrInst>(I)) {
     ExprRef Base = buildValueExpr(F, G->getPointerOperand());
     SmallVector<ExprRef, 8> Idxs;
-    for (const auto *IdxIt = G->idx_begin(); IdxIt != G->idx_end(); ++IdxIt) {
+    Idxs.reserve(G->getNumIndices());
+    for (const auto *IdxIt = G->idx_begin(); IdxIt != G->idx_end(); ++IdxIt)
       Idxs.push_back(buildValueExpr(F, *IdxIt));
-    }
     return F.gep(G->getSourceElementType(), G->isInBounds(), Base, Idxs,
                  G->getType());
   }
@@ -289,19 +293,19 @@ ExprRef buildRhsExpr(const ExprFactory &F, const Instruction *I) {
 ExprRef havocVar(const ExprFactory &F, BoundVarManager &BVM,
                  const Instruction *I, uint64_t Tag, Type *Ty, const Value *V,
                  ExprRef Phi) {
+  if (!Phi || !Phi->hasVar())
+    return Phi;
   uint32_t Id = BVM.getId(I, Tag, Ty);
   ExprRef BV = F.boundVar(Id, Ty);
-  Subst S;
-  S.Vars[V] = BV;
-  ExprRef Body = substitute(F, Phi, S);
+  ExprRef Body = substituteSingleVar(F, Phi, V, BV);
+  if (Body == Phi)
+    return Phi;
   return F.forall(Id, Ty, Body);
 }
 
 ExprRef icmpPtr(const ExprFactory &F, CmpInst::Predicate Pred, ExprRef A,
                 ExprRef B) {
-  if (!A || !B)
-    return nullptr;
-  if (!A->Ty || !B->Ty)
+  if (!A || !B || !A->Ty || !B->Ty)
     return nullptr;
   if (!A->Ty->isPointerTy() || !B->Ty->isPointerTy() || A->Ty == B->Ty)
     return F.icmp(Pred, A, B);
@@ -326,8 +330,10 @@ ExprRef icmpPtr(const ExprFactory &F, CmpInst::Predicate Pred, ExprRef A,
 // storeTransfer, havocDerefLocation, summaryOf, callTransfer
 // -----------------------------------------------------------------------------
 ExprRef storeTransfer(const ExprFactory &F, BoundVarManager &BVM,
-                      lotus::AliasAnalysisWrapper &AA, const Instruction *I,
+                      const LazyAliasAnalysis &AA, const Instruction *I,
                       const StoreInst *SI, ExprRef Phi) {
+  if (!Phi || !Phi->hasDeref())
+    return Phi;
   ExprRef Ptr = buildValueExpr(F, SI->getPointerOperand());
   ExprRef Val = buildValueExpr(F, SI->getValueOperand());
   uint64_t TagBase = llvm::hash_combine(
@@ -341,15 +347,17 @@ ExprRef storeTransfer(const ExprFactory &F, BoundVarManager &BVM,
 // Paper Def. *Havoc operation*: havoc(drf(α), Λ, Φ) = ∀v_new . store(drf(α),
 // v_new, Λ, Φ).
 ExprRef havocDerefLocation(const ExprFactory &F, BoundVarManager &BVM,
-                           lotus::AliasAnalysisWrapper &AA,
-                           const Instruction *I, uint64_t Tag, ExprRef Ptr,
-                           Type *ValTy, ExprRef Phi) {
-  if (!Ptr || !ValTy)
+                           const LazyAliasAnalysis &AA, const Instruction *I,
+                           uint64_t Tag, ExprRef Ptr, Type *ValTy,
+                           ExprRef Phi) {
+  if (!Ptr || !ValTy || !Phi || !Phi->hasDeref())
     return Phi;
 
   uint32_t Id = BVM.getId(I, Tag, ValTy);
   ExprRef BV = F.boundVar(Id, ValTy);
   ExprRef Body = storeOp(F, BVM, AA, I, /*TagBase=*/Tag, Ptr, ValTy, BV, Phi);
+  if (Body == Phi || !exprContainsBoundVar(Body, Id))
+    return Body;
   return F.forall(Id, ValTy, Body);
 }
 
@@ -364,6 +372,9 @@ ExprRef summaryOf(const ExprFactory &F, const SummaryEnv &Env,
   auto It = Env.Summaries.find(Callee);
   if (It != Env.Summaries.end()) {
     ExprRef Sum = It->second;
+    if (!Sum || Sum->Kind == ExprKind::BoolConst || !Sum->hasVar() ||
+        Callee->arg_empty())
+      return Sum;
     Subst S;
     unsigned idx = 0;
     for (auto &Arg : Callee->args()) {
@@ -371,6 +382,8 @@ ExprRef summaryOf(const ExprFactory &F, const SummaryEnv &Env,
         S.Vars[&Arg] = Actuals[idx];
       ++idx;
     }
+    if (S.Vars.empty())
+      return Sum;
     return substitute(F, Sum, S);
   }
 
@@ -384,32 +397,66 @@ ExprRef summaryOf(const ExprFactory &F, const SummaryEnv &Env,
 // havocking return value and derefs in Φ that may be modified
 // (onlyAccessesArgMemory heuristic).
 ExprRef callTransfer(const ExprFactory &F, BoundVarManager &BVM,
-                     lotus::AliasAnalysisWrapper &AA, const SummaryEnv &Env,
+                     const LazyAliasAnalysis &AA, const SummaryEnv &Env,
                      const HasAsrtsEnv &Has, const CallBase *CB, ExprRef Phi) {
   if (!CB)
     return Phi;
   const Function *Callee = getDirectCalledFunctionMatchingType(*CB);
 
+  // Compute callee summary first: if false, the whole conjunction is false
+  // regardless of return/heap havoc.
+  ExprRef Sum = nullptr;
+  if (!Callee) {
+    Sum = F.boolConst(false);
+  } else {
+    auto SIt = Env.Summaries.find(Callee);
+    if (SIt != Env.Summaries.end()) {
+      ExprRef RawSum = SIt->second;
+      if (!RawSum || RawSum->Kind == ExprKind::BoolConst || !RawSum->hasVar() ||
+          Callee->arg_empty()) {
+        Sum = RawSum;
+      } else {
+        SmallVector<ExprRef, 8> Actuals;
+        Actuals.reserve(CB->arg_size());
+        for (auto &A : CB->args())
+          Actuals.push_back(buildValueExpr(F, A.get()));
+        Sum = summaryOf(F, Env, Has, Callee, Actuals);
+      }
+    } else {
+      auto HIt = Has.HasAsrts.find(Callee);
+      bool CalleeHasAsrts = (HIt != Has.HasAsrts.end()) ? HIt->second : false;
+      Sum = CalleeHasAsrts ? F.boolConst(false) : F.boolConst(true);
+    }
+  }
+
+  if (Sum == F.boolConst(false))
+    return Sum;
+
   // Modular call: havoc return (rule (5)-style), havoc modified derefs (Def.
   // Havoc), then conjoin summary (Def. Procedure summary). Sound; not full
   // mod/ref.
   ExprRef Out = Phi;
-  if (!CB->getType()->isVoidTy()) {
+  if (Out == F.boolConst(false))
+    return Out;
+
+  if (!CB->getType()->isVoidTy() && Out && Out->hasVar()) {
     Out = havocVar(F, BVM, CB, /*Tag=*/1, CB->getType(), CB, Out);
   }
 
-  if (CB->mayWriteToMemory()) {
+  if (CB->mayWriteToMemory() && Out && Out->hasDeref()) {
     std::vector<ExprRef> Derefs;
     collectDerefNodes(Out, Derefs);
 
-    SmallVector<const Value *, 8> PtrArgs;
-    for (auto &A : CB->args()) {
-      if (A->getType()->isPointerTy())
-        PtrArgs.push_back(A.get());
-    }
+    const bool ArgMemOnly = CB->onlyAccessesArgMemory();
+    const bool HavocAll = !ArgMemOnly;
 
-    bool ArgMemOnly = CB->onlyAccessesArgMemory();
-    bool HavocAll = !ArgMemOnly;
+    SmallVector<const Value *, 8> PtrArgs;
+    if (!HavocAll) {
+      for (auto &A : CB->args()) {
+        if (A->getType()->isPointerTy())
+          PtrArgs.push_back(A.get());
+      }
+    }
 
     struct HavocLoc {
       ExprRef Ptr;
@@ -417,14 +464,14 @@ ExprRef callTransfer(const ExprFactory &F, BoundVarManager &BVM,
       uint64_t Tag = 0;
     };
 
-    DenseSet<uint64_t> Seen;
-    std::vector<HavocLoc> Locs;
+    DenseSet<std::pair<ExprRef, Type *>> Seen;
+    SmallVector<HavocLoc, 8> Locs;
     Locs.reserve(Derefs.size());
 
     auto dependsOnPtrArgs = [&](const ExprRef &PtrExpr) -> bool {
       if (!PtrExpr)
         return true;
-      if (exprContainsKind(PtrExpr, ExprKind::BoundVar))
+      if (PtrExpr->hasBoundVar())
         return true;
       if (PtrArgs.empty())
         return false;
@@ -454,10 +501,11 @@ ExprRef callTransfer(const ExprFactory &F, BoundVarManager &BVM,
       if (!HavocAll && !dependsOnPtrArgs(PtrExpr))
         continue;
 
-      uint64_t Tag = llvm::hash_combine(llvm::hash_value(exprToString(PtrExpr)),
-                                        reinterpret_cast<uintptr_t>(ValTy));
-      if (Seen.insert(Tag).second)
+      if (Seen.insert({PtrExpr, ValTy}).second) {
+        uint64_t Tag =
+            llvm::hash_combine(PtrExpr->Id, reinterpret_cast<uintptr_t>(ValTy));
         Locs.push_back({PtrExpr, ValTy, Tag});
+      }
     }
 
     for (const HavocLoc &L : Locs) {
@@ -466,11 +514,8 @@ ExprRef callTransfer(const ExprFactory &F, BoundVarManager &BVM,
     }
   }
 
-  SmallVector<ExprRef, 8> Actuals;
-  for (auto &A : CB->args())
-    Actuals.push_back(buildValueExpr(F, A.get()));
-
-  ExprRef Sum = summaryOf(F, Env, Has, Callee, Actuals);
+  if (Sum == F.boolConst(true))
+    return Out;
   return F.and_({Sum, Out});
 }
 
@@ -497,17 +542,19 @@ ExprRef edgePre(const ExprFactory &F,
   if (It == PreAfterPhi.end())
     return F.boolConst(true);
   ExprRef Phi = It->second;
+  if (!Phi || !Phi->hasVar() || Succ->empty() || !isa<PHINode>(Succ->front()))
+    return Phi;
 
   Subst S;
-  for (const Instruction &I : *Succ) {
-    auto *PN = dyn_cast<PHINode>(&I);
-    if (!PN)
-      break;
-    Value *In = PN->getIncomingValueForBlock(const_cast<BasicBlock *>(Pred));
-    if (!In)
+  for (const PHINode &PN : Succ->phis()) {
+    int Idx = PN.getBasicBlockIndex(Pred);
+    if (Idx < 0)
       continue;
-    S.Vars[PN] = buildValueExpr(F, In);
+    if (Value *In = PN.getIncomingValue(Idx))
+      S.Vars[&PN] = buildValueExpr(F, In);
   }
+  if (S.Vars.empty())
+    return Phi;
   return substitute(F, Phi, S);
 }
 
@@ -516,212 +563,230 @@ ExprRef edgePre(const ExprFactory &F,
 // (10): procedure analyzed with postcondition true; summary = entry condition.
 FunctionSCResult computeSafetyConditions(Function &Fn, const ExprFactory &F,
                                          BoundVarManager &BVM,
-                                         lotus::AliasAnalysisWrapper &AA,
+                                         const LazyAliasAnalysis &AA,
                                          const SummaryEnv &Env,
-                                         const HasAsrtsEnv &Has) {
+                                         const HasAsrtsEnv &Has,
+                                         bool RecordBeforeInst) {
   FunctionSCResult Res;
 
+  SmallVector<BasicBlock *, 32> Blocks;
+  Blocks.reserve(Fn.size());
+  DenseMap<const BasicBlock *, unsigned> BlockIdx;
+  BlockIdx.reserve(Fn.size());
+
   DenseMap<const BasicBlock *, ExprRef> PreAfterPhi;
+  PreAfterPhi.reserve(Fn.size());
+  const ExprRef FalseE = F.boolConst(false);
+  const ExprRef TrueE = F.boolConst(true);
+
   for (BasicBlock &BB : Fn) {
+    BlockIdx[&BB] = static_cast<unsigned>(Blocks.size());
+    Blocks.push_back(&BB);
     // Conservative init (paper: analysis can terminate at any point; init to
     // false is sound).
-    PreAfterPhi[&BB] = F.boolConst(false);
+    PreAfterPhi[&BB] = FalseE;
   }
 
-  auto computePost =
-      [&](BasicBlock &BB,
-          const DenseMap<const BasicBlock *, ExprRef> &CurPre) -> ExprRef {
-    Instruction *Term = BB.getTerminator();
-    if (!Term)
-      return F.boolConst(true);
-
-    if (isa<ReturnInst>(Term) || isa<UnreachableInst>(Term))
-      // Past a terminal, there are no further assertions to satisfy.
-      return F.boolConst(true);
-
-    // Invoke/callbr are terminators with call side effects.
-    if (auto *CB = dyn_cast<CallBase>(Term)) {
-      std::vector<ExprRef> All;
-      for (unsigned i = 0; i < Term->getNumSuccessors(); ++i) {
-        All.push_back(edgePre(F, CurPre, Term->getSuccessor(i), &BB));
-      }
-      ExprRef After = F.and_(All);
-
-      Function *CF = getDirectCalledFunction(*CB);
+  auto handleCall = [&](const CallBase *CB, ExprRef After) -> ExprRef {
+    Function *CF = getDirectCalledFunction(*CB);
+    if (CF) {
+      StringRef Name = CF->getName();
+      const bool IsAssumeNot = isAssumeNotFunctionName(Name);
       // Paper rule (8): assume p → Φ' = p ⇒ Φ.
-      if (CF && (isAssumeFunctionName(CF->getName()) ||
-                 isAssumeNotFunctionName(CF->getName()))) {
+      if (IsAssumeNot || isAssumeFunctionName(Name)) {
         if (CB->arg_size() >= 1) {
           ExprRef Arg0 = buildValueExpr(F, CB->getArgOperand(0));
           ExprRef Cond = asBoolExpr(F, Arg0);
           if (!Cond)
-            Cond = F.boolConst(true);
-          if (isAssumeNotFunctionName(CF->getName()))
+            Cond = TrueE;
+          if (IsAssumeNot)
             Cond = F.not_(Cond);
           return F.implies(Cond, After);
         }
         return After;
       }
       // Paper rule (7): assert p → Φ' = p ∧ Φ.
-      if (CF && isAssertFunctionName(CF->getName())) {
+      if (isAssertFunctionName(Name)) {
         if (CB->arg_size() >= 1) {
           ExprRef Arg0 = buildValueExpr(F, CB->getArgOperand(0));
           ExprRef Cond = asBoolExpr(F, Arg0);
           if (!Cond)
-            Cond = F.boolConst(false);
+            Cond = FalseE;
           return F.and_({Cond, After});
         }
         return After;
       }
-      if (CF && isErrorFunctionName(CF->getName()))
-        return F.boolConst(false);
+      if (isErrorFunctionName(Name))
+        return FalseE;
+    }
+    return callTransfer(F, BVM, AA, Env, Has, CB, After);
+  };
 
-      return callTransfer(F, BVM, AA, Env, Has, CB, After);
+  auto computePost =
+      [&](BasicBlock &BB,
+          const DenseMap<const BasicBlock *, ExprRef> &CurPre) -> ExprRef {
+    Instruction *Term = BB.getTerminator();
+    if (!Term)
+      return TrueE;
+
+    if (isa<ReturnInst>(Term) || isa<UnreachableInst>(Term))
+      // Past a terminal, there are no further assertions to satisfy.
+      return TrueE;
+
+    // Invoke/callbr are terminators with call side effects.
+    if (auto *CB = dyn_cast<CallBase>(Term)) {
+      SmallVector<ExprRef, 4> All;
+      unsigned NumSucc = Term->getNumSuccessors();
+      All.reserve(NumSucc);
+      for (unsigned i = 0; i < NumSucc; ++i)
+        All.push_back(edgePre(F, CurPre, Term->getSuccessor(i), &BB));
+      return handleCall(CB, F.and_(All));
     }
 
     // Paper rule (9): if(⋆){s1}else{s2} → Φ' = Φ₁ ∧ Φ₂; we use path-sensitive
     // (Cond⇒PreT)∧(¬Cond⇒PreE).
     if (auto *Br = dyn_cast<BranchInst>(Term)) {
-      if (Br->isUnconditional()) {
-        BasicBlock *Succ = Br->getSuccessor(0);
-        return edgePre(F, CurPre, Succ, &BB);
-      }
+      if (Br->isUnconditional())
+        return edgePre(F, CurPre, Br->getSuccessor(0), &BB);
 
       ExprRef Cond = buildValueExpr(F, Br->getCondition());
-      BasicBlock *T = Br->getSuccessor(0);
-      BasicBlock *E = Br->getSuccessor(1);
-      ExprRef PreT = edgePre(F, CurPre, T, &BB);
-      ExprRef PreE = edgePre(F, CurPre, E, &BB);
+      ExprRef PreT = edgePre(F, CurPre, Br->getSuccessor(0), &BB);
+      ExprRef PreE = edgePre(F, CurPre, Br->getSuccessor(1), &BB);
       return F.and_({F.implies(Cond, PreT), F.implies(F.not_(Cond), PreE)});
     }
 
     if (auto *Sw = dyn_cast<SwitchInst>(Term)) {
       ExprRef Cond = buildValueExpr(F, Sw->getCondition());
-      std::vector<ExprRef> Conjs;
+      ExprRef DefaultPre = edgePre(F, CurPre, Sw->getDefaultDest(), &BB);
+      const bool NeedDefault = (DefaultPre != TrueE);
+
+      SmallVector<ExprRef, 8> Conjs;
       Conjs.reserve(Sw->getNumSuccessors());
+      SmallVector<ExprRef, 8> NegCases;
+      if (NeedDefault)
+        NegCases.reserve(Sw->getNumCases());
 
-      for (auto &C : Sw->cases()) {
-        ConstantInt *CaseVal = C.getCaseValue();
-        BasicBlock *Succ = C.getCaseSuccessor();
-        ExprRef CaseExpr = buildValueExpr(F, CaseVal);
-        ExprRef Eq = F.icmp(CmpInst::ICMP_EQ, Cond, CaseExpr);
-        Conjs.push_back(F.implies(Eq, edgePre(F, CurPre, Succ, &BB)));
-      }
-
-      std::vector<ExprRef> NegCases;
       for (auto &C : Sw->cases()) {
         ExprRef CaseExpr = buildValueExpr(F, C.getCaseValue());
-        NegCases.push_back(F.icmp(CmpInst::ICMP_NE, Cond, CaseExpr));
+        ExprRef CasePre = edgePre(F, CurPre, C.getCaseSuccessor(), &BB);
+        if (CasePre != TrueE) {
+          ExprRef Eq = F.icmp(CmpInst::ICMP_EQ, Cond, CaseExpr);
+          Conjs.push_back(F.implies(Eq, CasePre));
+        }
+        if (NeedDefault)
+          NegCases.push_back(F.icmp(CmpInst::ICMP_NE, Cond, CaseExpr));
       }
-      ExprRef NoneMatch = F.and_(NegCases);
-      Conjs.push_back(
-          F.implies(NoneMatch, edgePre(F, CurPre, Sw->getDefaultDest(), &BB)));
+
+      if (NeedDefault) {
+        ExprRef NoneMatch = F.and_(NegCases);
+        Conjs.push_back(F.implies(NoneMatch, DefaultPre));
+      }
       return F.and_(Conjs);
     }
 
-    std::vector<ExprRef> All;
-    for (unsigned i = 0; i < Term->getNumSuccessors(); ++i) {
+    SmallVector<ExprRef, 4> All;
+    unsigned NumSucc = Term->getNumSuccessors();
+    All.reserve(NumSucc);
+    for (unsigned i = 0; i < NumSucc; ++i)
       All.push_back(edgePre(F, CurPre, Term->getSuccessor(i), &BB));
-    }
     return F.and_(All);
   };
 
+  const unsigned NumBlocks = static_cast<unsigned>(Blocks.size());
+  SmallVector<uint8_t, 32> PrevChanged(NumBlocks, 1);
+  SmallVector<uint8_t, 32> CurChanged(NumBlocks, 0);
+
   for (unsigned Iter = 0; Iter < FDTrimCFGIterations; ++Iter) {
-    bool Changed = false;
+    bool AnyChanged = false;
     DenseMap<const BasicBlock *, ExprRef> NewPre = PreAfterPhi;
+    std::fill(CurChanged.begin(), CurChanged.end(), 0);
 
-    for (BasicBlock &BB : Fn) {
-      ExprRef Phi = computePost(BB, PreAfterPhi);
-
-      Res.BeforeInst[BB.getTerminator()] = Phi;
-
+    for (unsigned BIdx = 0; BIdx < NumBlocks; ++BIdx) {
+      BasicBlock &BB = *Blocks[BIdx];
       Instruction *Term = BB.getTerminator();
-      for (auto It = Term->getIterator(); It != BB.begin();) {
-        --It;
-        Instruction *I = &*It;
-        if (isa<PHINode>(I))
-          break;
 
-        if (auto *CB = dyn_cast<CallBase>(I)) {
-          Function *CF = getDirectCalledFunction(*CB);
-          if (CF && (isAssumeFunctionName(CF->getName()) ||
-                     isAssumeNotFunctionName(CF->getName()))) {
-            if (CB->arg_size() >= 1) {
-              ExprRef Arg0 = buildValueExpr(F, CB->getArgOperand(0));
-              ExprRef Cond = asBoolExpr(F, Arg0);
-              if (!Cond)
-                Cond = F.boolConst(true);
-              if (isAssumeNotFunctionName(CF->getName()))
-                Cond = F.not_(Cond);
-              Phi = F.implies(Cond, Phi);
+      if (Iter > 0) {
+        bool SuccChanged = false;
+        if (Term) {
+          for (unsigned i = 0, e = Term->getNumSuccessors(); i < e; ++i) {
+            if (PrevChanged[BlockIdx[Term->getSuccessor(i)]]) {
+              SuccChanged = true;
+              break;
             }
-          } else if (CF && isAssertFunctionName(CF->getName())) {
-            if (CB->arg_size() >= 1) {
-              ExprRef Arg0 = buildValueExpr(F, CB->getArgOperand(0));
-              ExprRef Cond = asBoolExpr(F, Arg0);
-              if (!Cond)
-                Cond = F.boolConst(false);
-              Phi = F.and_({Cond, Phi});
-            }
-          } else if (CF && isErrorFunctionName(CF->getName())) {
-            Phi = F.boolConst(false);
-          } else {
-            Phi = callTransfer(F, BVM, AA, Env, Has, CB, Phi);
-          }
-        } else if (auto *RMW = dyn_cast<AtomicRMWInst>(I)) {
-          ExprRef Ptr = buildValueExpr(F, RMW->getPointerOperand());
-          Type *ValTy = RMW->getValOperand()->getType();
-          uint64_t Tag = llvm::hash_combine(
-              reinterpret_cast<uintptr_t>(RMW->getPointerOperand()),
-              reinterpret_cast<uintptr_t>(ValTy));
-          Phi = havocDerefLocation(F, BVM, AA, RMW, /*Tag=*/200 + Tag, Ptr,
-                                   ValTy, Phi);
-          Phi = havocVar(F, BVM, RMW, /*Tag=*/0, RMW->getType(), RMW, Phi);
-        } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I)) {
-          ExprRef Ptr = buildValueExpr(F, CX->getPointerOperand());
-          Type *ValTy = CX->getCompareOperand()->getType();
-          uint64_t Tag = llvm::hash_combine(
-              reinterpret_cast<uintptr_t>(CX->getPointerOperand()),
-              reinterpret_cast<uintptr_t>(ValTy));
-          Phi = havocDerefLocation(F, BVM, AA, CX, /*Tag=*/200 + Tag, Ptr,
-                                   ValTy, Phi);
-          Phi = havocVar(F, BVM, CX, /*Tag=*/0, CX->getType(), CX, Phi);
-        } else if (auto *SI = dyn_cast<StoreInst>(I)) {
-          Phi = storeTransfer(F, BVM, AA, I, SI, Phi);
-        } else if (!I->getType()->isVoidTy()) {
-          ExprRef Rhs = buildRhsExpr(F, I);
-          if (!Rhs) {
-            Phi = havocVar(F, BVM, I, /*Tag=*/0, I->getType(), I, Phi);
-          } else {
-            Subst S;
-            S.Vars[I] = Rhs;
-            Phi = substitute(F, Phi, S);
           }
         }
-
-        Res.BeforeInst[I] = Phi;
+        if (!SuccChanged)
+          continue;
       }
 
-      Instruction *InsPt = firstNonPhiNonDbg(BB);
-      NewPre[&BB] = Res.BeforeInst[InsPt];
-    }
+      ExprRef Phi = computePost(BB, PreAfterPhi);
+      if (RecordBeforeInst && Term)
+        Res.BeforeInst[Term] = Phi;
 
-    for (auto &KV : NewPre) {
-      const BasicBlock *BB = KV.first;
-      ExprRef Old = PreAfterPhi[BB];
-      // Fixpoint detection: compare canonicalized strings.
-      //
-      // exprToString sorts And/Or children, which provides a stable-ish textual
-      // representation for many formulas. This is a pragmatic equality check,
-      // not a complete normalization proof.
-      if (exprToString(Old) != exprToString(KV.second)) {
-        Changed = true;
-        break;
+      if (Term) {
+        for (auto It = Term->getIterator(); It != BB.begin();) {
+          --It;
+          Instruction *I = &*It;
+          if (isa<PHINode>(I))
+            break;
+          if (isa<DbgInfoIntrinsic>(I)) {
+            if (RecordBeforeInst)
+              Res.BeforeInst[I] = Phi;
+            continue;
+          }
+
+          if (auto *CB = dyn_cast<CallBase>(I)) {
+            Phi = handleCall(CB, Phi);
+          } else if (auto *RMW = dyn_cast<AtomicRMWInst>(I)) {
+            if (Phi && Phi->hasDeref()) {
+              ExprRef Ptr = buildValueExpr(F, RMW->getPointerOperand());
+              Type *ValTy = RMW->getValOperand()->getType();
+              uint64_t Tag = llvm::hash_combine(
+                  reinterpret_cast<uintptr_t>(RMW->getPointerOperand()),
+                  reinterpret_cast<uintptr_t>(ValTy));
+              Phi = havocDerefLocation(F, BVM, AA, RMW, /*Tag=*/200 + Tag, Ptr,
+                                       ValTy, Phi);
+            }
+            Phi = havocVar(F, BVM, RMW, /*Tag=*/0, RMW->getType(), RMW, Phi);
+          } else if (auto *CX = dyn_cast<AtomicCmpXchgInst>(I)) {
+            if (Phi && Phi->hasDeref()) {
+              ExprRef Ptr = buildValueExpr(F, CX->getPointerOperand());
+              Type *ValTy = CX->getCompareOperand()->getType();
+              uint64_t Tag = llvm::hash_combine(
+                  reinterpret_cast<uintptr_t>(CX->getPointerOperand()),
+                  reinterpret_cast<uintptr_t>(ValTy));
+              Phi = havocDerefLocation(F, BVM, AA, CX, /*Tag=*/200 + Tag, Ptr,
+                                       ValTy, Phi);
+            }
+            Phi = havocVar(F, BVM, CX, /*Tag=*/0, CX->getType(), CX, Phi);
+          } else if (auto *SI = dyn_cast<StoreInst>(I)) {
+            Phi = storeTransfer(F, BVM, AA, I, SI, Phi);
+          } else if (!I->getType()->isVoidTy()) {
+            if (Phi && Phi->hasVar()) {
+              ExprRef Rhs = buildRhsExpr(F, I);
+              if (!Rhs) {
+                Phi = havocVar(F, BVM, I, /*Tag=*/0, I->getType(), I, Phi);
+              } else {
+                Phi = substituteSingleVar(F, Phi, I, Rhs);
+              }
+            }
+          }
+
+          if (RecordBeforeInst)
+            Res.BeforeInst[I] = Phi;
+        }
+      }
+
+      if (PreAfterPhi[&BB] != Phi) {
+        NewPre[&BB] = Phi;
+        CurChanged[BIdx] = 1;
+        AnyChanged = true;
       }
     }
 
     PreAfterPhi = std::move(NewPre);
-    if (!Changed)
+    PrevChanged.swap(CurChanged);
+    if (!AnyChanged)
       break;
   }
 
@@ -735,14 +800,19 @@ FunctionSCResult computeSafetyConditions(Function &Fn, const ExprFactory &F,
 HasAsrtsEnv computeHasAsrts(Module &M) {
   HasAsrtsEnv Out;
 
-  DenseMap<const Function *, bool> Direct;
-  DenseMap<const Function *, SmallVector<const Function *, 8>> Calls;
+  DenseMap<const Function *, SmallVector<const Function *, 8>> CallersOf;
+  SmallVector<const Function *, 32> Worklist;
 
   for (Function &F : M) {
     if (F.isDeclaration())
       continue;
+    if (F.getName().endswith(".fdtrim.safe")) {
+      Out.HasAsrts[&F] = false;
+      continue;
+    }
+
     bool HasDirect = false;
-    SmallVector<const Function *, 8> Callees;
+    SmallPtrSet<const Function *, 8> SeenCallees;
     for (Instruction &I : instructions(F)) {
       auto *CB = dyn_cast<CallBase>(&I);
       if (!CB)
@@ -753,34 +823,33 @@ HasAsrtsEnv computeHasAsrts(Module &M) {
           HasDirect = true;
         continue;
       }
-      if (isErrorFunctionName(CF->getName()) ||
-          isAssertFunctionName(CF->getName()))
+      StringRef Name = CF->getName();
+      if (isErrorFunctionName(Name) || isAssertFunctionName(Name)) {
         HasDirect = true;
-      if (!CF->isDeclaration())
-        Callees.push_back(CF);
+      } else if (!CF->isDeclaration() && !Name.endswith(".fdtrim.safe") &&
+                 SeenCallees.insert(CF).second) {
+        CallersOf[CF].push_back(&F);
+      }
     }
-    Direct[&F] = HasDirect;
-    Calls[&F] = Callees;
+    Out.HasAsrts[&F] = HasDirect;
+    if (HasDirect)
+      Worklist.push_back(&F);
   }
 
-  for (auto &KV : Direct)
-    Out.HasAsrts[KV.first] = KV.second;
-
-  bool Changed = true;
-  while (Changed) {
-    Changed = false;
-    for (auto &KV : Calls) {
-      const Function *F = KV.first;
-      if (Out.HasAsrts[F])
-        continue;
-      for (const Function *C : KV.second) {
-        if (Out.HasAsrts.lookup(C)) {
-          Out.HasAsrts[F] = true;
-          Changed = true;
-          break;
-        }
+  // O(V + E) reverse-call-graph propagation.
+  while (!Worklist.empty()) {
+    const Function *Callee = Worklist.pop_back_val();
+    auto It = CallersOf.find(Callee);
+    if (It == CallersOf.end())
+      continue;
+    for (const Function *Caller : It->second) {
+      bool &Slot = Out.HasAsrts[Caller];
+      if (!Slot) {
+        Slot = true;
+        Worklist.push_back(Caller);
       }
     }
   }
+
   return Out;
 }

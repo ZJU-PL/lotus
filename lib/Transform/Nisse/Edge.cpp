@@ -22,6 +22,7 @@
 
 #include "Transform/Nisse/Nisse.h"
 
+#include <cmath>
 #include <iostream>
 
 using namespace llvm;
@@ -29,30 +30,81 @@ using namespace std;
 
 namespace nisse {
 
+namespace {
+
+static void writeRemoveBB(std::ostream &os, StringRef s) {
+  size_t pos = s.find('.');
+  if (pos == StringRef::npos) {
+    if (s.size() == 2)
+      os << '0';
+    else if (s.size() > 2)
+      os.write(s.data() + 2, s.size() - 2);
+    return;
+  }
+
+  StringRef bb1 = s.slice(0, pos);
+  if (bb1.size() == 2)
+    os << '0';
+  else if (bb1.size() > 2)
+    os.write(bb1.data() + 2, bb1.size() - 2);
+
+  StringRef aux = s.drop_front(pos + 1);
+  if (aux == "loopexit") {
+    os << ".le";
+    return;
+  }
+  if (aux == "preheader") {
+    os << ".ph";
+    return;
+  }
+
+  size_t usPos = aux.find('_');
+  if (usPos == StringRef::npos) {
+    os << '.' << aux.str();
+    return;
+  }
+  StringRef bb2 = aux.slice(0, usPos);
+  StringRef args = aux.drop_front(usPos + 1);
+  os << '_';
+  if (bb2.size() == 2)
+    os << '0';
+  else if (bb2.size() > 2)
+    os.write(bb2.data() + 2, bb2.size() - 2);
+  if (args == "crit_edge") {
+    os << ".ce";
+  } else {
+    os << '.';
+    os.write(args.data(), args.size());
+  }
+}
+
+} // namespace
+
 BlockPtr Edge::getOrigin() const { return this->origin; }
 
 BlockPtr Edge::getDest() const { return this->dest; }
 
 void Edge::setSESE(llvm::Value *indVar, llvm::Value *initValue,
                    const llvm::APInt *incrValue,
-                   llvm::SmallVector<BlockPtr> &exitBlocks, int weight) {
+                   llvm::SmallVectorImpl<BlockPtr> &exitBlocks, int weight) {
   auto incr = incrValue->signedRoundToDouble();
   if (this->flagSESE &&
-      (this->incrValue == 1 || abs(this->incrValue) < abs(incr)))
+      (this->incrValue == 1 || std::abs(this->incrValue) < std::abs(incr)))
     return;
   this->indVar = indVar;
   this->initValue = initValue;
   this->incrValue = incr;
-  this->exitBlocks = exitBlocks;
+  this->exitBlocks.assign(exitBlocks.begin(), exitBlocks.end());
   this->weight = weight;
   this->flagSESE = true;
 }
 
-bool Edge::isSESE() { return this->flagSESE; }
+bool Edge::isSESE() const { return this->flagSESE; }
 
 Instruction *Edge::getInstrumentationPoint() const {
   Instruction *instr;
-  if (this->origin->getUniqueSuccessor() == this->dest) {
+  if (this->origin->getSingleSuccessor() == this->dest ||
+      this->origin->getUniqueSuccessor() == this->dest) {
     instr = this->origin->getTerminator();
   } else {
     instr = &*this->dest->getFirstInsertionPt();
@@ -65,7 +117,7 @@ Instruction *Edge::getInstrumentationPoint() const {
   return instr;
 }
 
-void Edge::insertSimpleIncrFn(int i, Value *inst) {
+void Edge::insertSimpleIncrFn(int i, Value *inst) const {
   auto *instruction = this->getInstrumentationPoint();
   IRBuilder<> builder(instruction);
   auto *L = builder.getInt64Ty();
@@ -105,21 +157,19 @@ Value *Edge::createInt64Cast(llvm::Value *inst, IRBuilder<> &builder) const {
   return inst;
 }
 
-void Edge::insertSESEIncrFn(int i, Value *inst) {
+void Edge::insertSESEIncrFn(int i, Value *inst) const {
   for (auto *block : this->exitBlocks) {
     Instruction *instruction = &*block->getFirstInsertionPt();
     IRBuilder<> builder(instruction);
     Type *int64Ty = builder.getInt64Ty();
     Value *indexList[] = {builder.getInt64(i)};
 
-    auto *incrValueCst = builder.getInt64(this->incrValue);
-
     auto *inst1 = builder.CreateGEP(int64Ty, inst, indexList);
-    auto *inst = builder.CreateLoad(int64Ty, inst1);
+    auto *loaded = builder.CreateLoad(int64Ty, inst1);
     auto *indVarCast = this->createInt64Cast(indVar, builder);
     auto *initValueCast = this->createInt64Cast(initValue, builder);
     Value *incr;
-    switch ((int)incrValue) {
+    switch (static_cast<int>(incrValue)) {
     case 1:
       incr = builder.CreateSub(indVarCast, initValueCast);
       break;
@@ -128,19 +178,20 @@ void Edge::insertSESEIncrFn(int i, Value *inst) {
       incr = builder.CreateSub(initValueCast, indVarCast);
       break;
 
-    default:
+    default: {
+      auto *incrValueCst = builder.getInt64(static_cast<int64_t>(incrValue));
       auto *inst3 = builder.CreateSub(indVarCast, initValueCast);
-      auto *incr0 = builder.CreateSDiv(inst3, incrValueCst);
-      incr = builder.CreateIntCast(incr0, builder.getInt64Ty(), true);
+      incr = builder.CreateSDiv(inst3, incrValueCst);
       break;
     }
+    }
 
-    auto *inst4 = builder.CreateAdd(inst, incr);
+    auto *inst4 = builder.CreateAdd(loaded, incr);
     builder.CreateStore(inst4, inst1);
   }
 }
 
-void Edge::insertIncrFn(int i, Value *inst) {
+void Edge::insertIncrFn(int i, Value *inst) const {
   if (this->flagSESE) {
     this->insertSESEIncrFn(i, inst);
   } else {
@@ -156,7 +207,7 @@ void Edge::insertDeltaIncrFn(Value *inst) const {
   auto *slot = builder.CreatePointerCast(inst, int64Ty->getPointerTo());
   auto *current = builder.CreateLoad(int64Ty, slot);
 
-  Value *increment = builder.getInt64(1);
+  Value *increment;
   if (this->flagSESE) {
     auto *indVarCast = this->createInt64Cast(indVar, builder);
     auto *initValueCast = this->createInt64Cast(initValue, builder);
@@ -174,6 +225,8 @@ void Edge::insertDeltaIncrFn(Value *inst) const {
       break;
     }
     }
+  } else {
+    increment = builder.getInt64(1);
   }
 
   auto *updated = builder.CreateAdd(current, increment);
@@ -203,15 +256,16 @@ bool Edge::operator>(const Edge &e) const {
 bool Edge::compareWeights(const Edge &a, const Edge &b) { return b < a; }
 
 llvm::raw_ostream &operator<<(llvm::raw_ostream &os, const Edge &e) {
-  os << e.getName() << " : " << e.getOrigin()->getName() << " -> "
+  os << e.getIndex() << " : " << e.getOrigin()->getName() << " -> "
      << e.getDest()->getName();
   return os;
 }
 
 std::ostream &operator<<(std::ostream &os, const Edge &e) {
-  os << to_string(e.getIndex()) << string(" ")
-     << AnalysisUtil::removebb(e.getOrigin()->getName().str()) << string(" ")
-     << AnalysisUtil::removebb(e.getDest()->getName().str());
+  os << e.getIndex() << ' ';
+  writeRemoveBB(os, e.getOrigin()->getName());
+  os << ' ';
+  writeRemoveBB(os, e.getDest()->getName());
   return os;
 }
 

@@ -1,9 +1,9 @@
 #include "Verification/Transform/BreakCritLoops.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/PassManager.h"
-#include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/BasicBlockUtils.h"
 
 using namespace llvm;
@@ -29,10 +29,11 @@ llvm::PreservedAnalyses BreakCritLoopsPass::run(Function &F,
   if (F.isDeclaration())
     return PreservedAnalyses::all();
 
-  std::vector<BasicBlock *> toProcess;
+  SmallVector<BasicBlock *, 16> toProcess;
 
   for (BasicBlock &BB : F) {
-    if (BB.size() <= 1)
+    // O(1) check for <= 1 instruction instead of O(|BB|) BasicBlock::size().
+    if (BB.empty() || &BB.front() == &BB.back())
       continue;
 
     auto *Term = BB.getTerminator();
@@ -50,17 +51,16 @@ llvm::PreservedAnalyses BreakCritLoopsPass::run(Function &F,
     }
   }
 
-  bool Changed = false;
+  if (toProcess.empty())
+    return PreservedAnalyses::all();
+
   for (BasicBlock *BB : toProcess) {
-    BasicBlock::iterator SplitPoint = --BB->end();
-    BB->splitBasicBlock(SplitPoint, "crit.blk.split");
-    if (!CloneMetadata(BB->getTerminator(), BB->getTerminator())) {
-      errs() << "[BreakCritLoops] Failed assigning metadata\n";
-    }
-    Changed = true;
+    Instruction *OrigTerm = BB->getTerminator();
+    BB->splitBasicBlock(OrigTerm, "crit.blk.split");
+    CloneMetadata(OrigTerm, BB->getTerminator());
   }
 
-  return Changed ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  return PreservedAnalyses::none();
 }
 
 } // namespace transform

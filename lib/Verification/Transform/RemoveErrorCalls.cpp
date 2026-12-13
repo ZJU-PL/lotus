@@ -37,50 +37,47 @@ llvm::PreservedAnalyses RemoveErrorCallsPass::run(Function &F,
   if (F.isDeclaration())
     return PreservedAnalyses::all();
 
-  bool modified = false;
   Module *M = F.getParent();
+  const Function *errFn = M->getFunction("__VERIFIER_error");
+  const Function *assertFailFn = M->getFunction("__assert_fail");
+  if (!errFn && !assertFailFn)
+    return PreservedAnalyses::all();
+
+  bool modified = false;
   LLVMContext &Ctx = M->getContext();
-  std::unique_ptr<CallInst> ext;
+  FunctionCallee extF;
+  Value *zeroArg = nullptr;
 
   for (inst_iterator I = inst_begin(F), E = inst_end(F); I != E;) {
-    Instruction *ins = &*I;
-    ++I;
+    Instruction *ins = &*I++;
     if (CallInst *CI = dyn_cast<CallInst>(ins)) {
       if (CI->isInlineAsm())
         continue;
 
-      const Value *val = CI->getCalledOperand()->stripPointerCasts();
-      const Function *callee = dyn_cast<Function>(val);
-      if (!callee || callee->isIntrinsic())
+      const Function *callee = CI->getCalledFunction();
+      if (!callee)
+        callee = dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+      if (!callee || (callee != errFn && callee != assertFailFn))
         continue;
 
-      if (!callee->hasName())
-        continue;
-
-      StringRef name = callee->getName();
-
-      if (name.equals("__VERIFIER_error") || name.equals("__assert_fail")) {
-        if (!ext) {
-          Type *argTy = Type::getInt32Ty(Ctx);
-          auto extF = M->getOrInsertFunction(useExit ? "__VERIFIER_exit"
-                                                     : "__VERIFIER_assume",
-                                             Type::getVoidTy(Ctx), argTy);
-
-          std::vector<Value *> args = {ConstantInt::get(argTy, 0)};
-          ext = std::unique_ptr<CallInst>(CallInst::Create(extF, args));
-        }
-
-        // Insert __VERIFIER_assume(0), which aborts the path
-        auto *CI2 = ext->clone();
-        CloneMetadata(CI, CI2);
-        CI2->insertAfter(CI);
-        CI->eraseFromParent();
-
-        modified = true;
+      if (!zeroArg) {
+        Type *argTy = Type::getInt32Ty(Ctx);
+        extF = M->getOrInsertFunction(
+            useExit ? "__VERIFIER_exit" : "__VERIFIER_assume",
+            Type::getVoidTy(Ctx), argTy);
+        zeroArg = ConstantInt::get(argTy, 0);
       }
+
+      // Insert __VERIFIER_assume(0) / __VERIFIER_exit(0), which aborts the path
+      auto *CI2 = CallInst::Create(extF, {zeroArg}, "", CI);
+      CloneMetadata(CI, CI2);
+      CI->eraseFromParent();
+
+      modified = true;
     }
   }
-  return modified ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  return modified ? PreservedAnalyses::allInSet<CFGAnalyses>()
+                  : PreservedAnalyses::all();
 }
 
 } // namespace transform

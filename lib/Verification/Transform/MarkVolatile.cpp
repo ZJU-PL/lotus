@@ -20,46 +20,46 @@ llvm::PreservedAnalyses MarkVolatilePass::run(Function &F,
 
   bool modified = false;
   LLVMContext &ctx = F.getParent()->getContext();
+  ConstantInt *trueVal = nullptr;
 
-  for (inst_iterator I = inst_begin(F), E = inst_end(F); I != E; ++I) {
-    Instruction *ins = &*I;
-    if (CallInst *CI = dyn_cast<CallInst>(ins)) {
-      if (CI->isInlineAsm())
+  for (BasicBlock &BB : F) {
+    for (Instruction &I : BB) {
+      auto *CI = dyn_cast<CallInst>(&I);
+      if (!CI || CI->isInlineAsm())
         continue;
 
-      const Value *val = CI->getCalledOperand()->stripPointerCasts();
-      const Function *callee = dyn_cast<Function>(val);
-      if (!callee || callee->isIntrinsic())
+      const Function *callee = CI->getCalledFunction();
+      if (!callee)
+        callee =
+            dyn_cast<Function>(CI->getCalledOperand()->stripPointerCasts());
+      if (!callee || callee->isIntrinsic() || !callee->hasName())
         continue;
 
-      if (!callee->hasName())
+      if (!callee->getName().startswith("__INSTR_mark_"))
         continue;
 
-      StringRef name = callee->getName();
-
-      if (!name.startswith("__INSTR_mark_"))
+      // Found a marked instruction; make the next instruction volatile
+      // if it is a store, load, or memory intrinsic.
+      Instruction *nextInst = I.getNextNode();
+      if (!nextInst)
         continue;
 
-      // Found a marked instruction, make it volatile
-      // if it is store or load
-      auto nextIt = I;
-      ++nextIt;
-      if (nextIt == E)
-        continue;
-
-      if (StoreInst *SI = dyn_cast<StoreInst>(&*nextIt)) {
+      if (auto *SI = dyn_cast<StoreInst>(nextInst)) {
         SI->setVolatile(true);
         modified = true;
-      } else if (LoadInst *LI = dyn_cast<LoadInst>(&*nextIt)) {
+      } else if (auto *LI = dyn_cast<LoadInst>(nextInst)) {
         LI->setVolatile(true);
         modified = true;
-      } else if (MemIntrinsic *MI = dyn_cast<MemIntrinsic>(&*nextIt)) {
-        MI->setVolatile(ConstantInt::getTrue(ctx));
+      } else if (auto *MI = dyn_cast<MemIntrinsic>(nextInst)) {
+        if (!trueVal)
+          trueVal = ConstantInt::getTrue(ctx);
+        MI->setVolatile(trueVal);
         modified = true;
       }
     }
   }
-  return modified ? PreservedAnalyses::none() : PreservedAnalyses::all();
+  return modified ? PreservedAnalyses::allInSet<CFGAnalyses>()
+                  : PreservedAnalyses::all();
 }
 
 } // namespace transform

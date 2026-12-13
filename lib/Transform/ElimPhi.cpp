@@ -28,23 +28,18 @@ class EliminatePHIPass : public PassInfoMixin<EliminatePHIPass> {
 
   /* Create (or reuse) the stack slot that will represent the PHI and
      replace all uses of the PHI with a load in the PHI block. */
-  AllocaInst *materialiseSlot(PHINode *PN, IRBuilder<> &Builder) {
+  AllocaInst *materialiseSlot(PHINode *PN, IRBuilder<> &EntryBuilder,
+                              Instruction *FirstNonPhi, IRBuilder<> &Builder) {
     auto It = SlotForPhi.find(PN);
     if (It != SlotForPhi.end())
       return It->second;
 
-    Function *F = PN->getFunction();
-    BasicBlock &Entry = F->getEntryBlock();
-
-    /* Insert the alloca as the very first non-alloca instruction so that
-       optimisers can easily promote it again if desired. */
-    IRBuilder<> EntryBuilder(&*Entry.getFirstInsertionPt());
     AllocaInst *AI = EntryBuilder.CreateAlloca(
         PN->getType(), nullptr,
         PN->hasName() ? PN->getName() + ".slot" : "phi.slot");
 
     /* Insert a load right after the last PHI in the PHI block. */
-    Builder.SetInsertPoint(PN->getParent()->getFirstNonPHI());
+    Builder.SetInsertPoint(FirstNonPhi);
     LoadInst *Ld = Builder.CreateLoad(
         PN->getType(), AI, PN->hasName() ? PN->getName() + ".val" : "phi.val");
     PN->replaceAllUsesWith(Ld);
@@ -54,7 +49,7 @@ class EliminatePHIPass : public PassInfoMixin<EliminatePHIPass> {
   }
 
   /* Ensure the edge PredBB -> SuccBB is split so we can safely insert a store.
-     Returns the block we should insert into (either SuccBB or the new one). */
+     Returns the block we should insert into (either PredBB or the new one). */
   BasicBlock *ensureEdgeForStore(BasicBlock *PredBB, BasicBlock *SuccBB,
                                  unsigned SuccIdx) {
     auto *TI = PredBB->getTerminator();
@@ -82,15 +77,21 @@ class EliminatePHIPass : public PassInfoMixin<EliminatePHIPass> {
 
 public:
   PreservedAnalyses run(Function &F, FunctionAnalysisManager &) {
+    if (F.isDeclaration() || F.empty())
+      return PreservedAnalyses::all();
+
     bool Changed = false;
     SlotForPhi.clear();
 
     // Conservative safety check: this transform currently handles only
     // predecessor edges from BranchInst terminators.
-    SmallPtrSet<BasicBlock *, 8> PhiBlocks;
+    SmallVector<BasicBlock *, 16> PhiBlocks;
     for (auto &BB : F)
       if (isa<PHINode>(BB.begin()))
-        PhiBlocks.insert(&BB);
+        PhiBlocks.push_back(&BB);
+
+    if (PhiBlocks.empty())
+      return PreservedAnalyses::all();
 
     for (BasicBlock *SuccBB : PhiBlocks) {
       for (BasicBlock *PredBB : predecessors(SuccBB)) {
@@ -103,12 +104,32 @@ public:
       }
     }
 
-    /* Collect all branch terminators first (iterator invalidation safety). */
-    SmallVector<BranchInst *, 8> WorkList;
-    for (auto &BB : F)
-      if (auto *BI = dyn_cast<BranchInst>(BB.getTerminator()))
-        WorkList.push_back(BI);
+    // Cache each PHI block's first non-PHI insertion point once to avoid
+    // O(#PHIs^2) scans in materialiseSlot().
+    DenseMap<BasicBlock *, Instruction *> FirstNonPhiMap;
+    FirstNonPhiMap.reserve(PhiBlocks.size());
+    for (BasicBlock *SuccBB : PhiBlocks)
+      FirstNonPhiMap[SuccBB] = SuccBB->getFirstNonPHI();
 
+    IRBuilder<> EntryBuilder(&*F.getEntryBlock().getFirstInsertionPt());
+    IRBuilder<> LoadBuilder(F.getContext());
+
+    /* Collect only branch terminators that feed a PHI block (iterator
+       invalidation safety). */
+    SmallVector<BranchInst *, 16> WorkList;
+    for (auto &BB : F) {
+      auto *BI = dyn_cast<BranchInst>(BB.getTerminator());
+      if (!BI)
+        continue;
+      for (BasicBlock *SuccBB : BI->successors()) {
+        if (isa<PHINode>(SuccBB->begin())) {
+          WorkList.push_back(BI);
+          break;
+        }
+      }
+    }
+
+    SmallVector<PHINode *, 16> Phis;
     for (BranchInst *BI : WorkList) {
       BasicBlock *PredBB = BI->getParent();
       for (unsigned i = 0, e = BI->getNumSuccessors(); i != e; ++i) {
@@ -118,29 +139,33 @@ public:
 
         /* Choose the block in which we will emit the store(s). */
         BasicBlock *StoreBB = ensureEdgeForStore(PredBB, SuccBB, i);
-        IRBuilder<> Builder(StoreBB == PredBB
-                                ? (Instruction *)BI
-                                : &*StoreBB->getFirstInsertionPt());
+        IRBuilder<> StoreBuilder(StoreBB == PredBB
+                                     ? static_cast<Instruction *>(BI)
+                                     : &*StoreBB->getFirstInsertionPt());
+
+        Instruction *FirstNonPhi = FirstNonPhiMap[SuccBB];
 
         /* Rewrite every PHI in the successor. */
-        SmallVector<PHINode *, 8> Phis;
-        for (auto &I : SuccBB->phis())
-          Phis.push_back(&I);
+        Phis.clear();
+        for (PHINode &PN : SuccBB->phis())
+          Phis.push_back(&PN);
 
         for (PHINode *PN : Phis) {
-          AllocaInst *Slot = materialiseSlot(PN, Builder);
-          Value *Incoming = PN->getIncomingValueForBlock(PredBB);
-          Builder.CreateStore(Incoming, Slot);
-          PN->removeIncomingValue(PredBB, /*DeletePHIIfEmpty=*/false);
+          AllocaInst *Slot =
+              materialiseSlot(PN, EntryBuilder, FirstNonPhi, LoadBuilder);
+          int Idx = PN->getBasicBlockIndex(PredBB);
+          Value *Incoming = PN->getIncomingValue(Idx);
+          StoreBuilder.CreateStore(Incoming, Slot);
+          PN->removeIncomingValue(Idx, /*DeletePHIIfEmpty=*/false);
           Changed = true;
         }
       }
     }
 
     /* Any PHI that has lost all incoming edges can now be deleted. */
-    SmallVector<PHINode *, 8> DeadPhis;
-    for (auto &BB : F)
-      for (auto &PN : BB.phis())
+    SmallVector<PHINode *, 16> DeadPhis;
+    for (BasicBlock *BB : PhiBlocks)
+      for (PHINode &PN : BB->phis())
         if (PN.getNumIncomingValues() == 0)
           DeadPhis.push_back(&PN);
     for (PHINode *PN : DeadPhis)
@@ -174,3 +199,7 @@ struct LegacyEliminatePHIPass : public FunctionPass {
 char LegacyEliminatePHIPass::ID = 0;
 static RegisterPass<LegacyEliminatePHIPass>
     X("elim-phi", "Eliminate PHI nodes (non-SSA transform)");
+
+FunctionPass *createEliminatePHIPass() {
+  return new LegacyEliminatePHIPass();
+}

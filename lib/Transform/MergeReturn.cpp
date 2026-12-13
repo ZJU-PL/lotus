@@ -22,6 +22,7 @@
 
 #include "Transform/MergeReturn.h"
 
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Verifier.h>
@@ -33,23 +34,21 @@
 // Creates a new unified return block and redirects all existing returns to it.
 // Returns true if any transformation was performed.
 bool unifyReturnBlocks(Function &F) {
-  std::vector<BasicBlock *> ReturningBlocks;
+  SmallVector<BasicBlock *, 8> ReturningBlocks;
 
   for (BasicBlock &I : F) {
-    if (isa<ReturnInst>(I.getTerminator()))
-      ReturningBlocks.push_back(&I);
-
+    auto *RI = dyn_cast<ReturnInst>(I.getTerminator());
+    if (!RI)
+      continue;
     // musttail requires call to be immediately followed by ret in the same
     // block. Merging returns would violate this invariant.
-    if (auto *RI = dyn_cast<ReturnInst>(I.getTerminator())) {
-      (void)RI;
-      if (Instruction *Prev = I.getTerminator()->getPrevNonDebugInstruction()) {
-        if (auto *CI = dyn_cast<CallInst>(Prev)) {
-          if (CI->isMustTailCall())
-            return false;
-        }
+    if (Instruction *Prev = RI->getPrevNonDebugInstruction()) {
+      if (auto *CI = dyn_cast<CallInst>(Prev)) {
+        if (CI->isMustTailCall())
+          return false;
       }
     }
+    ReturningBlocks.push_back(&I);
   }
 
   if (ReturningBlocks.size() <= 1)

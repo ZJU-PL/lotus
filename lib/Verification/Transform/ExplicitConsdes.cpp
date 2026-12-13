@@ -1,9 +1,9 @@
 #include "Verification/Transform/ExplicitConsdes.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalVariable.h"
-#include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/Module.h"
 #include "llvm/InitializePasses.h"
@@ -11,7 +11,6 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include <algorithm>
-#include <vector>
 
 using namespace llvm;
 
@@ -31,7 +30,8 @@ static bool priorityDesc(const FunctionEntry &a, const FunctionEntry &b) {
   return a.priority > b.priority;
 }
 
-void fillFromInitializer(std::vector<FunctionEntry> &target, Constant *init) {
+void fillFromInitializer(SmallVectorImpl<FunctionEntry> &target,
+                         Constant *init) {
   auto *ty = init->getType();
   if (!ty->isArrayTy()) {
     errs() << "explicit-consdes: unexpected type of global var "
@@ -51,7 +51,9 @@ void fillFromInitializer(std::vector<FunctionEntry> &target, Constant *init) {
     return;
   }
 
-  for (unsigned i = 0; i < init->getType()->getArrayNumElements(); ++i) {
+  const unsigned numElems = ty->getArrayNumElements();
+  target.reserve(target.size() + numElems);
+  for (unsigned i = 0; i < numElems; ++i) {
     // type { i32, void ()*, i8* }
     auto *elem = init->getAggregateElement(i);
 
@@ -71,70 +73,31 @@ void markUnused(GlobalVariable *gv) {
   gv->setName(gv->getName() + "_unused");
 }
 
-void insertCalls(std::vector<FunctionEntry> &entries, Instruction *before) {
+void insertCalls(ArrayRef<FunctionEntry> entries, Instruction *before) {
   if (entries.empty() || !before)
     return;
 
-  Instruction *after = nullptr;
-
-  for (auto &entry : entries) {
+  const DebugLoc &dl = before->getDebugLoc();
+  for (const auto &entry : entries) {
     if (!entry.function)
       continue;
 
     auto *call = CallInst::Create(entry.function->getFunctionType(),
                                   entry.function, "", before);
-
-    call->setDebugLoc(before->getDebugLoc());
-
-    if (after) {
-      call->insertAfter(after);
-    } else {
-      call->insertBefore(before);
-    }
-    after = call;
+    call->setDebugLoc(dl);
   }
 }
 
 bool isExit(const Function *f) {
-  const Type *ty = f->getType();
-  if (ty->isPointerTy())
-    ty = ty->getPointerElementType();
-
+  const FunctionType *fty = f->getFunctionType();
   return f->hasName() && f->getName() == "exit" &&
-         ty->getFunctionNumParams() == 1 &&
-         ty->getFunctionParamType(0)->isIntegerTy();
+         fty->getNumParams() == 1 && fty->getParamType(0)->isIntegerTy();
 }
 
 bool isMarkExit(const Function *f) {
-  const Type *ty = f->getType();
-  if (ty->isPointerTy())
-    ty = ty->getPointerElementType();
+  const FunctionType *fty = f->getFunctionType();
   return f->hasName() && f->getName() == "__INSTR_mark_exit" &&
-         ty->getFunctionNumParams() == 0;
-}
-
-void warnIfExitIsUsed(const Instruction &inst) {
-  // inst -> [operands] -> [only function pointers] -> [only exit] -> is_empty
-  for (const auto &op : inst.operands()) {
-    const auto *val = op.get();
-    if (!val)
-      continue;
-
-    const auto *ty = val->getType();
-
-    if (!ty->isPointerTy())
-      continue;
-
-    if (!ty->getPointerElementType()->isFunctionTy())
-      continue;
-
-    const auto *f = dyn_cast<Function>(val);
-    if (!f || !isExit(f))
-      continue;
-
-    errs() << "explicit-consdes: warning: indirect call of exit is possible in "
-              "the program\n";
-  }
+         fty->getNumParams() == 0;
 }
 
 } // namespace
@@ -146,7 +109,7 @@ namespace transform {
 char ExplicitConsdesPass::ID = 0;
 
 bool ExplicitConsdesPass::runOnModule(Module &mod) {
-  std::vector<FunctionEntry> ctors, dtors;
+  SmallVector<FunctionEntry, 8> ctors, dtors;
 
   GlobalVariable *dtorsVar = mod.getNamedGlobal("llvm.global_dtors");
   GlobalVariable *ctorsVar = mod.getNamedGlobal("llvm.global_ctors");
@@ -181,52 +144,46 @@ bool ExplicitConsdesPass::runOnModule(Module &mod) {
   if (ctorsBefore)
     insertCalls(ctors, ctorsBefore);
 
-  std::vector<Instruction *> dtorsBefore;
+  SmallVector<Instruction *, 16> dtorsBefore;
 
-  // search for returns in main
-  for (auto &block : *main) {
-    if (isa<ReturnInst>(block.getTerminator())) {
-      dtorsBefore.push_back(block.getTerminator());
+  if (!dtors.empty()) {
+    // search for returns in main
+    for (auto &block : *main) {
+      if (isa<ReturnInst>(block.getTerminator())) {
+        dtorsBefore.push_back(block.getTerminator());
+      }
     }
   }
 
-  // if program has __INSTR_mark_exit, we can't insert instruction between it
-  // and exit
-  bool hasMarkExit = (mod.getFunction("__INSTR_mark_exit") != nullptr);
-
-  // and finally search for calls to exit in whole program
-  for (auto &func : mod.functions()) {
-    for (auto &inst : instructions(func)) {
-      auto *call = dyn_cast<CallInst>(&inst);
-      if (!call) {
-        warnIfExitIsUsed(inst);
-        continue;
-      }
-
-      Function *called = call->getCalledFunction();
-      if (!called) // indirect call
-        continue;
-
-      if (!isExit(called))
-        continue;
-
-      if (!hasMarkExit) {
-        dtorsBefore.push_back(call);
-      } else {
-        // look for __INSTR_mark_exit before this call
-        auto *prev = inst.getPrevNonDebugInstruction();
-        auto *markCall = prev ? dyn_cast<CallInst>(prev) : nullptr;
-        if (!markCall)
-          continue;
-
-        Function *markCalled = markCall->getCalledFunction();
-        if (!markCalled) // indirect call
-          continue;
-
-        if (!isMarkExit(markCalled))
-          continue;
-
-        dtorsBefore.push_back(markCall);
+  // Walk only users of exit() instead of scanning every operand of every
+  // instruction in the entire module.
+  if (Function *exitFn = mod.getFunction("exit")) {
+    if (isExit(exitFn)) {
+      Function *markExitFn = mod.getFunction("__INSTR_mark_exit");
+      const bool hasMarkExit = (markExitFn != nullptr);
+      for (User *U : exitFn->users()) {
+        if (auto *call = dyn_cast<CallInst>(U)) {
+          if (call->getCalledFunction() != exitFn)
+            continue;
+          if (dtors.empty())
+            continue;
+          if (!hasMarkExit) {
+            dtorsBefore.push_back(call);
+          } else {
+            auto *prev = call->getPrevNonDebugInstruction();
+            auto *markCall = prev ? dyn_cast<CallInst>(prev) : nullptr;
+            if (!markCall)
+              continue;
+            Function *markCalled = markCall->getCalledFunction();
+            if (!markCalled || markCalled != markExitFn ||
+                !isMarkExit(markCalled))
+              continue;
+            dtorsBefore.push_back(markCall);
+          }
+        } else if (isa<Instruction>(U)) {
+          errs() << "explicit-consdes: warning: indirect call of exit is "
+                    "possible in the program\n";
+        }
       }
     }
   }

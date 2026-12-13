@@ -9,8 +9,7 @@
  */
 #pragma once
 
-#include <map>
-
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/PassManager.h>
@@ -31,7 +30,7 @@ class LowerGlobalConstantArraySelect
     : public PassInfoMixin<LowerGlobalConstantArraySelect> {
 private:
   /// Map of value to selection function
-  std::map<Value *, Function *> SelectFuncMap;
+  DenseMap<Value *, Function *> SelectFuncMap;
 
 public:
   /**

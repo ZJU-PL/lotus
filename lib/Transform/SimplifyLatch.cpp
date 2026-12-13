@@ -5,6 +5,8 @@
 
 #include "Transform/SimplifyLatch.h"
 
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Instructions.h>
@@ -23,16 +25,8 @@ static void transform(BasicBlock *Latch, unsigned ToHeader) {
   Term->setSuccessor(ToHeader, NewLatch);
   BranchInst::Create(Header, NewLatch);
 
-  for (auto &P : *Header) {
-    if (auto *Phi = dyn_cast<PHINode>(&P)) {
-      for (unsigned K = 0; K < Phi->getNumIncomingValues(); ++K) {
-        if (Phi->getIncomingBlock(K) == Latch) {
-          Phi->setIncomingBlock(K, NewLatch);
-        }
-      }
-    } else {
-      break;
-    }
+  for (PHINode &Phi : Header->phis()) {
+    Phi.replaceIncomingBlockWith(Latch, NewLatch);
   }
 }
 
@@ -42,26 +36,34 @@ PreservedAnalyses SimplifyLatchPass::run(Module &M,
                                          ModuleAnalysisManager &MAM) {
   auto &FAM = MAM.getResult<FunctionAnalysisManagerModuleProxy>(M).getManager();
 
-  std::vector<std::pair<BasicBlock *, unsigned>> LatchVector;
+  SmallVector<std::pair<BasicBlock *, unsigned>, 16> LatchVector;
+  SmallPtrSet<Function *, 8> ModifiedFuncs;
   for (auto &F : M) {
     if (F.empty())
       continue;
     auto &LI = FAM.getResult<LoopAnalysis>(F);
+    if (LI.empty())
+      continue;
+    const size_t PrevCount = LatchVector.size();
     auto AllLoops = LI.getLoopsInPreorder();
     for (auto *Loop : AllLoops) {
       auto *Latch = Loop->getLoopLatch();
       if (!Latch)
         continue;
       auto *Term = Latch->getTerminator();
-      if (Term->getNumSuccessors() > 1) {
-        for (unsigned K = 0; K < Term->getNumSuccessors(); ++K) {
-          if (Term->getSuccessor(K) == Loop->getHeader()) {
-            LatchVector.emplace_back(Loop->getLoopLatch(), K);
+      const unsigned NumSucc = Term->getNumSuccessors();
+      if (NumSucc > 1) {
+        BasicBlock *Header = Loop->getHeader();
+        for (unsigned K = 0; K < NumSucc; ++K) {
+          if (Term->getSuccessor(K) == Header) {
+            LatchVector.emplace_back(Latch, K);
             break;
           }
         }
       }
     }
+    if (LatchVector.size() > PrevCount)
+      ModifiedFuncs.insert(&F);
   }
 
   if (LatchVector.empty())
@@ -71,8 +73,10 @@ PreservedAnalyses SimplifyLatchPass::run(Module &M,
     transform(It.first, It.second);
   }
 
-  if (verifyModule(M, &errs())) {
-    llvm_unreachable("Error: SimplifyLatch fails...");
+  for (Function *F : ModifiedFuncs) {
+    if (verifyFunction(*F, &errs())) {
+      llvm_unreachable("Error: SimplifyLatch fails...");
+    }
   }
   // Loop structure modified
   return PreservedAnalyses::none();

@@ -15,17 +15,15 @@
 
 #include "Transform/SimplifyInsertValue.h"
 
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/Statistic.h"
+#include "llvm/IR/Constants.h"
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/PassManager.h"
 #include "llvm/IR/PatternMatch.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Transforms/Utils/Cloning.h"
-
-#include <map>
-#include <set>
-#include <vector>
 
 using namespace llvm;
 
@@ -51,59 +49,52 @@ STATISTIC(numErased, "Number of Instructions Deleted");
 //
 PreservedAnalyses SimplifyIV::run(Module &M, ModuleAnalysisManager &) {
   bool erased_this_run = false;
+  Type *Int32Ty = Type::getInt32Ty(M.getContext());
+  Constant *Zero32 = ConstantInt::get(Int32Ty, 0);
+  SmallVector<StoreInst *, 16> worklist;
+  SmallVector<Value *, 8> Indices;
+
   for (Function &F : M) {
     if (F.isDeclaration() || F.empty())
       continue;
-    bool changed = false;
-    do {
-      changed = false;
-      std::vector<StoreInst *> worklist;
-      for (BasicBlock &B : F) {
-        for (BasicBlock::iterator I = B.begin(), BE = B.end(); I != BE;) {
-          InsertValueInst *IV = dyn_cast<InsertValueInst>(I++);
-          if (!IV)
-            continue;
-          // Find all insert value instructions.
-          if (!IV->hasOneUse())
-            continue;
-          // Check that its only use is a StoreInst
-          StoreInst *SI = dyn_cast<StoreInst>(*(IV->use_begin()));
-          if (!SI)
-            continue;
-          // Check that it is the stored value
-          if (SI->getOperand(0) != IV)
-            continue;
-          changed = true;
-          erased_this_run = true;
-          numErased++;
-          do {
-            // replace by a series of gep/stores
-            SmallVector<Value *, 8> Indices;
-            Type *Int32Ty = Type::getInt32Ty(M.getContext());
-            Indices.push_back(Constant::getNullValue(Int32Ty));
-            for (InsertValueInst::idx_iterator I = IV->idx_begin(),
-                                               E = IV->idx_end();
-                 I != E; ++I) {
-              Indices.push_back(ConstantInt::get(Int32Ty, *I));
-            }
-            Type *PtrElemTy = cast<PointerType>(SI->getOperand(1)->getType())
-                                  ->getPointerElementType();
-            GetElementPtrInst *GEP = GetElementPtrInst::CreateInBounds(
-                PtrElemTy, SI->getOperand(1), Indices, SI->getName(), SI);
-            new StoreInst(IV->getInsertedValueOperand(), GEP, SI);
-            IV = dyn_cast<InsertValueInst>(IV->getAggregateOperand());
-
-          } while (IV);
-          worklist.push_back(SI);
-        }
+    worklist.clear();
+    for (BasicBlock &B : F) {
+      for (BasicBlock::iterator I = B.begin(), BE = B.end(); I != BE;) {
+        InsertValueInst *IV = dyn_cast<InsertValueInst>(I++);
+        if (!IV)
+          continue;
+        // Find all insert value instructions.
+        if (!IV->hasOneUse())
+          continue;
+        // Check that its only use is a StoreInst
+        StoreInst *SI = dyn_cast<StoreInst>(IV->user_back());
+        if (!SI)
+          continue;
+        // Check that it is the stored value
+        if (SI->getOperand(0) != IV)
+          continue;
+        erased_this_run = true;
+        numErased++;
+        Type *PtrElemTy = cast<PointerType>(SI->getOperand(1)->getType())
+                              ->getPointerElementType();
+        do {
+          // replace by a series of gep/stores
+          Indices.clear();
+          Indices.reserve(1 + IV->getNumIndices());
+          Indices.push_back(Zero32);
+          for (unsigned Idx : IV->indices())
+            Indices.push_back(ConstantInt::get(Int32Ty, Idx));
+          GetElementPtrInst *GEP = GetElementPtrInst::CreateInBounds(
+              PtrElemTy, SI->getOperand(1), Indices, SI->getName(), SI);
+          new StoreInst(IV->getInsertedValueOperand(), GEP, SI);
+          IV = dyn_cast<InsertValueInst>(IV->getAggregateOperand());
+        } while (IV);
+        worklist.push_back(SI);
       }
-      while (!worklist.empty()) {
-        StoreInst *SI = worklist.back();
-        worklist.pop_back();
-        SI->eraseFromParent();
-      }
-    } while (changed);
+    }
+    for (StoreInst *SI : worklist)
+      SI->eraseFromParent();
   }
-  return erased_this_run ? PreservedAnalyses::none()
+  return erased_this_run ? PreservedAnalyses::allInSet<CFGAnalyses>()
                          : PreservedAnalyses::all();
 }

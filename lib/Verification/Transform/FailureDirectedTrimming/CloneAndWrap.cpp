@@ -10,7 +10,7 @@
 
 #include "Verification/Transform/FailureDirectedTrimming/FailureDirectedTrimmingImpl.h"
 
-#include <llvm/ADT/STLExtras.h>
+#include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
@@ -47,7 +47,10 @@ DenseMap<Function *, Function *> cloneSafeFunctions(Module &M,
   // follow safe clones or enter failure context.
   DenseMap<Function *, Function *> SafeOf;
 
+  SmallVector<Function *, 32> CandidateList;
   DenseSet<Function *> Candidates;
+  DenseMap<Function *, SmallVector<Function *, 8>> DirectCallees;
+
   for (Function &F : M) {
     if (!passesNameFiltersForSafeClone(F))
       continue;
@@ -57,6 +60,9 @@ DenseMap<Function *, Function *> cloneSafeFunctions(Module &M,
     // conservatively skip it to avoid changing exception edges or unknown
     // side effects.
     bool Unsupported = false;
+    SmallPtrSet<Function *, 8> SeenCallees;
+    SmallVector<Function *, 8> Callees;
+
     for (Instruction &I : instructions(F)) {
       if (isa<InvokeInst>(&I) || isa<CallBrInst>(&I)) {
         Unsupported = true;
@@ -69,90 +75,112 @@ DenseMap<Function *, Function *> cloneSafeFunctions(Module &M,
         Unsupported = true;
         break;
       }
-      if (!getDirectCalledFunctionMatchingType(*CB)) {
+      Function *CF = getDirectCalledFunctionMatchingType(*CB);
+      if (!CF) {
         Unsupported = true;
         break;
+      }
+      if (!CF->isDeclaration() && passesNameFiltersForSafeClone(*CF) &&
+          SeenCallees.insert(CF).second) {
+        Callees.push_back(CF);
       }
     }
     if (Unsupported)
       continue;
     Candidates.insert(&F);
+    CandidateList.push_back(&F);
+    if (!Callees.empty())
+      DirectCallees.try_emplace(&F, std::move(Callees));
   }
 
   // Ensure safe-clone candidates are closed under direct calls to defined
-  // functions: if a candidate calls a defined non-special function that we
-  // can't safely clone, the candidate itself can't be made safe.
-  bool Changed = true;
-  while (Changed) {
-    Changed = false;
-    for (Function *F : llvm::make_early_inc_range(Candidates)) {
-      bool Remove = false;
-      for (Instruction &I : instructions(*F)) {
-        auto *CB = dyn_cast<CallBase>(&I);
-        if (!CB)
-          continue;
-        Function *CF = getDirectCalledFunctionMatchingType(*CB);
-        if (!CF)
-          continue;
+  // functions via an O(V + E) reverse-BFS worklist: if a candidate calls a
+  // defined non-special function that we can't safely clone, remove it and
+  // transitively remove its callers.
+  DenseMap<Function *, SmallVector<Function *, 8>> CallersOf;
+  SmallVector<Function *, 16> RemoveWL;
+  for (Function *F : CandidateList) {
+    auto It = DirectCallees.find(F);
+    if (It == DirectCallees.end())
+      continue;
+    bool CallsInvalid = false;
+    for (Function *CF : It->second) {
+      if (!Candidates.count(CF)) {
+        CallsInvalid = true;
+      } else {
+        CallersOf[CF].push_back(F);
+      }
+    }
+    if (CallsInvalid && Candidates.erase(F))
+      RemoveWL.push_back(F);
+  }
 
-        if (CF->isDeclaration())
-          continue;
-        if (!passesNameFiltersForSafeClone(*CF))
-          continue;
-        if (!Candidates.count(CF)) {
-          Remove = true;
-          break;
-        }
-      }
-      if (Remove) {
-        Candidates.erase(F);
-        Changed = true;
-      }
+  while (!RemoveWL.empty()) {
+    Function *Bad = RemoveWL.pop_back_val();
+    auto It = CallersOf.find(Bad);
+    if (It == CallersOf.end())
+      continue;
+    for (Function *Caller : It->second) {
+      if (Candidates.erase(Caller))
+        RemoveWL.push_back(Caller);
     }
   }
 
-  for (Function *F : Candidates) {
+  // Clone in deterministic Module order.
+  SmallVector<Function *, 32> ClonedFns;
+  ClonedFns.reserve(Candidates.size());
+  for (Function *F : CandidateList) {
+    if (!Candidates.count(F))
+      continue;
     ValueToValueMapTy VMap;
     Function *Clone = CloneFunction(F, VMap);
     Clone->setName(F->getName() + ".fdtrim.safe");
     SafeOf[F] = Clone;
+    ClonedFns.push_back(Clone);
   }
 
-  for (auto &KV : SafeOf) {
-    Function *Safe = KV.second;
+  LLVMContext &Ctx = M.getContext();
+  Value *FalseVal = ConstantInt::getFalse(Ctx);
+  Value *TrueVal = ConstantInt::getTrue(Ctx);
+  SmallVector<std::pair<CallInst *, Function *>, 16> CallsToRewrite;
 
-    std::vector<CallInst *> CallsToRewrite;
+  for (Function *Safe : ClonedFns) {
+    CallsToRewrite.clear();
     for (Instruction &I : instructions(Safe)) {
       if (auto *CI = dyn_cast<CallInst>(&I)) {
-        if (!getDirectCalledFunctionMatchingType(*CI))
-          continue;
-        CallsToRewrite.push_back(CI);
+        if (Function *CF = getDirectCalledFunctionMatchingType(*CI))
+          CallsToRewrite.push_back({CI, CF});
       }
     }
 
-    for (CallInst *CI : CallsToRewrite) {
-      Function *CF = getDirectCalledFunctionMatchingType(*CI);
-      if (!CF)
-        continue;
+    for (auto &Entry : CallsToRewrite) {
+      CallInst *CI = Entry.first;
+      Function *CF = Entry.second;
 
-      if (isErrorFunctionName(CF->getName())) {
+      // Fast path: cloned user functions are strictly disjoint from special
+      // verifier/assert/error/assume/nondet names.
+      auto SafeIt = SafeOf.find(CF);
+      if (SafeIt != SafeOf.end()) {
+        CI->setCalledFunction(SafeIt->second);
+        continue;
+      }
+
+      StringRef Name = CF->getName();
+      if (isErrorFunctionName(Name)) {
         // error() in the safe clone becomes assume(false): block the path.
         IRBuilder<> B(CI);
-        Value *False = ConstantInt::getFalse(M.getContext());
-        B.CreateCall(AssumeFn, False);
+        B.CreateCall(AssumeFn, FalseVal);
         CI->eraseFromParent();
         continue;
       }
 
-      if (isAssertFunctionName(CF->getName())) {
+      if (isAssertFunctionName(Name)) {
         // assert(c) in the safe clone becomes assume(c): the safe clone cannot
         // fail via this check.
         IRBuilder<> B(CI);
-        Value *CondV = nullptr;
-        if (CI->arg_size() >= 1)
-          CondV = CI->getArgOperand(0);
+        Value *CondV = (CI->arg_size() >= 1) ? CI->getArgOperand(0) : nullptr;
         if (!CondV) {
-          CondV = ConstantInt::getTrue(M.getContext());
+          CondV = TrueVal;
         } else if (CondV->getType()->isIntegerTy(1)) {
           // ok
         } else if (CondV->getType()->isIntegerTy()) {
@@ -162,25 +190,11 @@ DenseMap<Function *, Function *> cloneSafeFunctions(Module &M,
               CondV,
               ConstantPointerNull::get(cast<PointerType>(CondV->getType())));
         } else {
-          CondV = ConstantInt::getFalse(M.getContext());
+          CondV = FalseVal;
         }
         B.CreateCall(AssumeFn, CondV);
         CI->eraseFromParent();
         continue;
-      }
-
-      if (isAssumeFunctionName(CF->getName()) ||
-          isAssumeNotFunctionName(CF->getName()) ||
-          isNondetFunctionName(CF->getName()))
-        continue;
-
-      // Rewrite regular direct calls to other instrumented functions to call
-      // their safe clones.
-      for (auto &MapEntry : SafeOf) {
-        if (CF == MapEntry.first) {
-          CI->setCalledFunction(MapEntry.second);
-          break;
-        }
       }
     }
   }
@@ -196,9 +210,16 @@ DenseMap<Function *, Function *> cloneSafeFunctions(Module &M,
 bool wrapCallsInOriginalFunctions(Module &M, FunctionCallee AssumeFn,
                                   DenseMap<Function *, Function *> &SafeOf,
                                   NondetFactory &Nondet) {
+  if (SafeOf.empty())
+    return false;
+
   // For each call f(args) with safe clone: if (nondet) call f.safe(args) else {
   // call f(args); assume(false); unreachable }.
   bool Changed = false;
+  LLVMContext &Ctx = M.getContext();
+  Value *FalseVal = ConstantInt::getFalse(Ctx);
+  SmallVector<std::pair<CallInst *, Function *>, 16> Calls;
+  SmallVector<Value *, 8> CallArgs;
 
   for (Function &F : M) {
     if (F.isDeclaration())
@@ -206,32 +227,27 @@ bool wrapCallsInOriginalFunctions(Module &M, FunctionCallee AssumeFn,
     if (F.getName().endswith(".fdtrim.safe"))
       continue;
 
-    std::vector<CallInst *> Calls;
+    Calls.clear();
     for (Instruction &I : instructions(F)) {
       auto *CI = dyn_cast<CallInst>(&I);
       if (!CI)
         continue;
-      Function *CF = getDirectCalledFunctionMatchingType(*CI);
+      Function *CF = CI->getCalledFunction();
       if (!CF)
         continue;
-      if (isAssumeFunctionName(CF->getName()) ||
-          isAssumeNotFunctionName(CF->getName()) ||
-          isAssertFunctionName(CF->getName()) ||
-          isErrorFunctionName(CF->getName()) ||
-          isNondetFunctionName(CF->getName()))
+      auto SafeIt = SafeOf.find(CF);
+      if (SafeIt == SafeOf.end())
         continue;
-      if (!SafeOf.count(CF))
-        continue;
-      Calls.push_back(CI);
+      Calls.push_back({CI, SafeIt->second});
     }
 
-    std::reverse(Calls.begin(), Calls.end());
-
-    for (CallInst *CI : Calls) {
+    for (auto RIt = Calls.rbegin(), REnd = Calls.rend(); RIt != REnd; ++RIt) {
+      CallInst *CI = RIt->first;
+      Function *SafeFn = RIt->second;
       if (!CI->getParent())
         continue;
       Function *CF = CI->getCalledFunction();
-      if (!CF || !SafeOf.count(CF))
+      if (!CF)
         continue;
 
       BasicBlock *OrigBB = CI->getParent();
@@ -241,7 +257,6 @@ bool wrapCallsInOriginalFunctions(Module &M, FunctionCallee AssumeFn,
           OrigBB->splitBasicBlock(CI->getIterator(), "fdtrim.cont");
       OrigBB->getTerminator()->eraseFromParent();
 
-      LLVMContext &Ctx = M.getContext();
       BasicBlock *SafeBB = BasicBlock::Create(Ctx, "fdtrim.safe", Fn, ContBB);
       BasicBlock *FailBB = BasicBlock::Create(Ctx, "fdtrim.fail", Fn, ContBB);
 
@@ -249,17 +264,18 @@ bool wrapCallsInOriginalFunctions(Module &M, FunctionCallee AssumeFn,
       Value *Nd = Nondet.nondetBool(B);
       B.CreateCondBr(Nd, SafeBB, FailBB);
 
-      IRBuilder<> BS(SafeBB);
-      SmallVector<Value *, 8> CallArgs;
+      CallArgs.clear();
+      CallArgs.reserve(CI->arg_size());
       for (Use &U : CI->args())
         CallArgs.push_back(U.get());
-      CallInst *SafeCall = BS.CreateCall(SafeOf[CF], CallArgs);
+
+      IRBuilder<> BS(SafeBB);
+      CallInst *SafeCall = BS.CreateCall(SafeFn, CallArgs);
       SafeCall->setCallingConv(CI->getCallingConv());
       SafeCall->setTailCallKind(CI->getTailCallKind());
       SafeCall->setAttributes(CI->getAttributes());
-      if (!CI->getType()->isVoidTy()) {
+      if (!CI->getType()->isVoidTy())
         CI->replaceAllUsesWith(SafeCall);
-      }
       BS.CreateBr(ContBB);
 
       IRBuilder<> BF(FailBB);
@@ -267,7 +283,7 @@ bool wrapCallsInOriginalFunctions(Module &M, FunctionCallee AssumeFn,
       OrigCall->setCallingConv(CI->getCallingConv());
       OrigCall->setTailCallKind(CI->getTailCallKind());
       OrigCall->setAttributes(CI->getAttributes());
-      BF.CreateCall(AssumeFn, ConstantInt::getFalse(Ctx));
+      BF.CreateCall(AssumeFn, FalseVal);
       BF.CreateUnreachable();
 
       CI->eraseFromParent();
