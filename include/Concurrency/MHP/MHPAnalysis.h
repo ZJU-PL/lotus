@@ -531,7 +531,7 @@ private:
   bool isJoinSite(const llvm::Instruction *inst) const;
   ThreadID getForkedThreadID(const llvm::Instruction *fork_inst) const;
   ThreadID getJoinedThreadID(const llvm::Instruction *join_inst) const;
-  bool isMultiInstanceThread(ThreadID tid) const;
+  bool isMultiInstanceThread(ThreadID tid) const override;
   bool multiInstanceThreadMayOverlap(ThreadID tid) const;
 
   // Dominator helpers (intra-function)

@@ -2561,10 +2561,11 @@ bool HappensBeforeAnalysis::canReachWithHB(const mhp::SyncNode *start,
     const mhp::SyncNode *current = queue[head].node;
     const mhp::SyncNode *req_dom = queue[head].req_dom;
     const bool via_call_once_call = queue[head].via_call_once_call;
+    const auto *current_call =
+        llvm::dyn_cast_or_null<llvm::CallBase>(current->getInstruction());
     const bool current_is_call_once =
-        threadAPI && current->getInstruction() &&
-        threadAPI->getType(current->getInstruction()) ==
-            ThreadAPI::TD_CALL_ONCE;
+        threadAPI && current_call &&
+        threadAPI->getType(current_call) == ThreadAPI::TD_CALL_ONCE;
     const bool has_create_out =
         current->hasAnyOutgoingEdgeKind(mhp::EdgeKind::Create);
     const bool has_sync_out =

@@ -115,6 +115,7 @@ void ThreadRegionAnalysis::identifyRegionsForThread(ThreadID tid,
     }
 
     region->instructions.insert(inst);
+    region->nodes.push_back(node);
 
     if (!(isSynchronizationNode(node->getType()) ||
           isThreadBoundaryNode(node->getType()))) {

@@ -181,7 +181,7 @@ void StaticVectorClockMHP::analyze() {
   }
   m_join_target_analysis = std::make_unique<JoinTargetAnalysis>(
       m_module,
-      m_context ? m_context->getAliasAnalysis()
+      m_context ? m_context->getOrCreateAliasAnalysis()
                 : (m_conservative_mhp ? m_conservative_mhp->getAliasAnalysis()
                                       : nullptr));
   buildThreadFlowGraph();

@@ -332,7 +332,7 @@ private:
   const llvm::PostDominatorTree &
   getPostDomTree(const llvm::Function *func) const;
   void enableIndirectForkConservatism();
-  bool isMultiInstanceThread(ThreadID tid) const;
+  bool isMultiInstanceThread(ThreadID tid) const override;
 
   // Thread bookkeeping reused from the TFG builder
   ThreadID m_next_thread_id = 1; // 0 reserved for main

@@ -1079,8 +1079,7 @@ void CUDAAnalysis::analyzeKernel(const Function *kernel,
         access.address_space = actual_space.address_space;
 
         const AffineAccessPattern actual_pattern =
-            CUDASymbolicModel::analyzeAddressPattern(
-                single_actual, m_module.getDataLayout());
+            CUDASymbolicModel::extractAffineAccessPattern(single_actual);
         if (!remapped_info.ambiguous && !remapped_info.unresolved &&
             access.address_pattern.valid && access.address_pattern.exact &&
             actual_pattern.valid && actual_pattern.exact) {

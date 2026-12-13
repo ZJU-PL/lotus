@@ -163,6 +163,9 @@ public:
   bool joinEdgeMustOrderTarget(const mhp::SyncNode* join_node, const mhp::SyncNode* target_node) const override {
     return base_->joinEdgeMustOrderTarget(join_node, target_node);
   }
+  bool isMultiInstanceThread(mhp::ThreadID tid) const override {
+    return base_->isMultiInstanceThread(tid);
+  }
 
   bool mayHappenInParallel(const llvm::Instruction *lhs,
                            const llvm::Instruction *rhs) const override;

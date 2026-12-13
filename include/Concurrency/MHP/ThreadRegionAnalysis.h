@@ -36,6 +36,7 @@ public:
     SyncNode *start_node;
     SyncNode *end_node;
     InstructionSet instructions;
+    std::vector<const SyncNode *> nodes;
 
     // Synchronization constraints using bitvectors for efficiency
     RegionBitVector must_precede_bits;

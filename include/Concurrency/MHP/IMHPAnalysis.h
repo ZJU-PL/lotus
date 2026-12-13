@@ -30,6 +30,10 @@ public:
   virtual const OpenMP::OpenMPSemantics* getOpenMPSemantics() const = 0;
   virtual bool instructionMayExecuteMultipleTimes(const llvm::Instruction* inst) const = 0;
   virtual bool joinEdgeMustOrderTarget(const SyncNode* join_node, const SyncNode* target_node) const = 0;
+  virtual bool isMultiInstanceThread(ThreadID tid) const {
+    (void)tid;
+    return true;
+  }
 
   virtual bool mayHappenInParallel(const llvm::Instruction *i1,
                                    const llvm::Instruction *i2) const = 0;
