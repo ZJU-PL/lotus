@@ -2,17 +2,16 @@
 PushDown Automata - AALborg
 
 ## Dependencies
-Install dependencies:
+Install dependencies (e.g. on Debian/Ubuntu):
 ````shell
-sudo apt install build-essentials cmake
+sudo apt install build-essential cmake libboost-all-dev
 ````
 
-Build using cmake:
+Build and test using CMake:
 ````bash
-mkdir build 
-cd build
-cmake ..
-make
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build
+ctest --test-dir build --output-on-failure
 ````
 
 ## Input format

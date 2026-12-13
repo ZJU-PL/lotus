@@ -1,0 +1,17 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+cmake_policy(PUSH)
+if(POLICY CMP0167)
+  cmake_policy(SET CMP0167 NEW)
+endif()
+find_dependency(Boost 1.70)
+cmake_policy(POP)
+find_dependency(absl)
+find_dependency(nlohmann_json)
+find_dependency(pegtl)
+find_dependency(ptrie)
+
+include("${CMAKE_CURRENT_LIST_DIR}/pdaaal-targets.cmake")
+
+check_required_components(pdaaal)
