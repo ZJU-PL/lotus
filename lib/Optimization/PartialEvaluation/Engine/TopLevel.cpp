@@ -41,7 +41,7 @@ static RegisterPass<LLPEAnalysisPass> X("llpe-analysis", "LLPE Analysis",
 
 InlineAttempt::InlineAttempt(LLPEAnalysisPass *Pass, Function &F,
                              ShadowInstruction *_CI, int depth, bool pathCond)
-    : IntegrationAttempt(Pass, F, 0, depth, 0) {
+    : IntegrationAttempt(Pass, F, 0, depth, 0, this) {
 
   SeqNumber = Pass->IAs.size();
   Pass->IAs.push_back(this);
@@ -62,6 +62,7 @@ InlineAttempt::InlineAttempt(LLPEAnalysisPass *Pass, Function &F,
   backupTlStore = 0;
   backupDSEStore = 0;
   isStackTop = false;
+  hasFailedReturn = false;
   DT = pass->DTs[&F];
   if (_CI) {
     Callers.push_back(_CI);
@@ -75,8 +76,9 @@ InlineAttempt::InlineAttempt(LLPEAnalysisPass *Pass, Function &F,
 
 PeelIteration::PeelIteration(LLPEAnalysisPass *Pass, IntegrationAttempt *P,
                              PeelAttempt *PP, Function &F, int iter, int depth)
-    : IntegrationAttempt(Pass, F, PP->L, depth, 0), iterationCount(iter),
-      parentPA(PP), parent(P), iterStatus(IterationStatusUnknown) {
+    : IntegrationAttempt(Pass, F, PP->L, depth, 0, P->funcRoot),
+      iterationCount(iter), parentPA(PP), parent(P),
+      iterStatus(IterationStatusUnknown) {
   SeqNumber = Pass->IAs.size();
   Pass->IAs.push_back(this);
   prepareShadows();
@@ -189,6 +191,10 @@ void LLPEAnalysisPass::releaseMemory(void) {
   if (RootIA) {
     delete RootIA;
     RootIA = 0;
+  }
+  if (persistPrinter) {
+    delete persistPrinter;
+    persistPrinter = nullptr;
   }
 
   // std::string command;
@@ -394,6 +400,8 @@ void LLPEAnalysisPass::createPointerArguments(InlineAttempt *IA) {
           }
         }
       }
+      if (IVS->Values.size() > 1)
+        std::sort(IVS->Values.begin(), IVS->Values.end());
     }
   }
 }

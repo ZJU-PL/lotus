@@ -325,10 +325,9 @@ uint32_t llvm::findBlock(ShadowFunctionInvar *SFI, StringRef name) {
 
 uint32_t llvm::findBlock(ShadowFunctionInvar *SFI, BasicBlock *BB) {
 
-  for (uint32_t i = 0; i < SFI->BBs.size(); ++i) {
-    if (SFI->BBs[i].BB == BB)
-      return i;
-  }
+  auto it = SFI->BBIndices.find(BB);
+  if (it != SFI->BBIndices.end())
+    return it->second;
 
   errs() << "Block " << BB->getName() << " not found\n";
   exit(1);
@@ -866,7 +865,8 @@ void LLPEAnalysisPass::parseArgs(Function &F,
     int64_t size = getInteger(sizeStr, "-llpe-special-location size");
     SpecialLocationDescriptor &sd = specialLocations[SpecF];
     sd.storeSize = (uint64_t)size;
-    ImprovedValSetSingle *Init = new ImprovedValSetSingle(ValSetTypeScalar);
+    ImprovedValSetSingle *Init =
+        new (IVSAllocator.Allocate()) ImprovedValSetSingle(ValSetTypeScalar);
     Init->setOverdef();
     sd.store.store = Init;
   }

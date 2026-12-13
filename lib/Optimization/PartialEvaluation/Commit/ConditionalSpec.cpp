@@ -78,6 +78,8 @@ void InlineAttempt::markBlockAndSuccsReachableUnspecialised(uint32_t idx,
 
   // Mark all successors reachable too.
   ShadowBBInvar *BBI = getBBInvar(idx);
+  if (isa<ReturnInst>(BBI->BB->getTerminator()))
+    hasFailedReturn = true;
   for (uint32_t i = 0, ilim = BBI->succIdxs.size(); i != ilim; ++i)
     markBlockAndSuccsReachableUnspecialised(BBI->succIdxs[i], 0);
 }
@@ -102,7 +104,7 @@ void InlineAttempt::addBlockAndPreds(uint32_t idx, DenseSet<uint32_t> &Set) {
 void InlineAttempt::setTargetCall(std::pair<BasicBlock *, uint32_t> &arg,
                                   uint32_t stackIdx) {
 
-  uint32_t blockIdx = findBlock(invarInfo, arg.first->getName());
+  uint32_t blockIdx = findBlock(invarInfo, arg.first);
   targetCallInfo = new IATargetInfo(blockIdx, arg.second, stackIdx);
 
   addBlockAndPreds(blockIdx, targetCallInfo->mayReachTarget);
@@ -538,20 +540,7 @@ void IntegrationAttempt::applyMemoryPathConditionsFrom(
 
 // Can this function return having bailed to unspecialised code due to a
 // runtime check failure?
-bool InlineAttempt::hasFailedReturnPath() {
-
-  for (uint32_t i = 0; i < nBBs; ++i) {
-
-    ShadowBBInvar *BBI = getBBInvar(i);
-    if (!isa<ReturnInst>(BBI->BB->getTerminator()))
-      continue;
-
-    if (blocksReachableOnFailure && blocksReachableOnFailure->count(i))
-      return true;
-  }
-
-  return false;
-}
+bool InlineAttempt::hasFailedReturnPath() { return hasFailedReturn; }
 
 // Functions to generate unspecialised paths out of specialised code,
 // and to generate runtime checks that branch into them.
@@ -584,9 +573,8 @@ void InlineAttempt::initFailedBlockCommit() {
   failedBlocks.resize(nBBs);
   failedBlockMap = new ValueToValueMapTy(
       NextPowerOf2((blocksReachableOnFailure->size() * 3) - 1));
-  PHIForwards =
-      new DenseMap<std::pair<Instruction *, BasicBlock *>, PHINode *>();
-  ForwardingPHIs = new DenseSet<PHINode *>();
+  PHIForwards = 0;
+  ForwardingPHIs = 0;
 }
 
 void IntegrationAttempt::finishFailedBlockCommit() {}
@@ -984,6 +972,8 @@ IntegrationAttempt::emitPathConditionChecks(ShadowBB *BB) {
 // code block, to account for extra control-flow merges from specialised code.
 BasicBlock::iterator InlineAttempt::skipMergePHIs(BasicBlock::iterator it) {
 
+  if (!ForwardingPHIs)
+    return it;
   PHINode *PN;
   while ((PN = dyn_cast<PHINode>(it)) && ForwardingPHIs->count(PN))
     ++it;
@@ -1248,6 +1238,9 @@ Value *InlineAttempt::tryGetLocalFailedValue(Value *V, BasicBlock *UseBlock) {
     return 0;
 
   Instruction *CloneI = cast<Instruction>(it2->second);
+
+  if (!PHIForwards)
+    return CloneI;
 
   DenseMap<std::pair<Instruction *, BasicBlock *>, PHINode *>::iterator it =
       PHIForwards->find(std::make_pair(CloneI, UseBlock));
@@ -1810,6 +1803,10 @@ void InlineAttempt::createForwardingPHIs(ShadowInstructionInvar &OrigSI,
               // In this case there are no block splits:
               if (PreheaderInst != NewI) {
                 BasicBlock *thisFailedBlock = failedBlocks[j].front().first;
+                if (!PHIForwards)
+                  PHIForwards =
+                      new DenseMap<std::pair<Instruction *, BasicBlock *>,
+                                   PHINode *>();
                 (*PHIForwards)[std::make_pair(NewI, thisFailedBlock)] =
                     cast<PHINode>(PreheaderInst);
               }
@@ -1967,6 +1964,8 @@ void InlineAttempt::createForwardingPHIs(ShadowInstructionInvar &OrigSI,
         // Further subdivisions of this block should use the new PHI
         thisBlockInst =
             insertMergePHI(OrigSI, specPreds, unspecPreds, insertBlock);
+        if (!ForwardingPHIs)
+          ForwardingPHIs = new DenseSet<PHINode *>();
         ForwardingPHIs->insert(cast<PHINode>(thisBlockInst));
 
         if (headerPred.first) {
@@ -1983,9 +1982,13 @@ void InlineAttempt::createForwardingPHIs(ShadowInstructionInvar &OrigSI,
       }
 
       // Map instruction users to the appropriate local forward:
-      if (thisBlockInst != NewI)
+      if (thisBlockInst != NewI) {
+        if (!PHIForwards)
+          PHIForwards =
+              new DenseMap<std::pair<Instruction *, BasicBlock *>, PHINode *>();
         (*PHIForwards)[std::make_pair(NewI, insertBlock)] =
             cast<PHINode>(thisBlockInst);
+      }
 
     } else {
 
@@ -2029,8 +2032,13 @@ void InlineAttempt::createForwardingPHIs(ShadowInstructionInvar &OrigSI,
       unspecPreds.push_back(std::make_pair(previt->first, thisBlockInst));
 
       thisBlockInst = insertMergePHI(OrigSI, specPreds, unspecPreds, it->first);
+      if (!ForwardingPHIs)
+        ForwardingPHIs = new DenseSet<PHINode *>();
       ForwardingPHIs->insert(cast<PHINode>(thisBlockInst));
 
+      if (!PHIForwards)
+        PHIForwards =
+            new DenseMap<std::pair<Instruction *, BasicBlock *>, PHINode *>();
       (*PHIForwards)[std::make_pair(NewI, it->first)] =
           cast<PHINode>(thisBlockInst);
     }
@@ -2259,13 +2267,27 @@ void IntegrationAttempt::getLocalSplitInsts(ShadowBB *BB, bool *splitInsts) {
 
 bool IntegrationAttempt::hasSplitInsts(ShadowBB *BB) {
 
-  std::unique_ptr<bool[]> splits(new bool[BB->insts.size()]);
-  memset(splits.get(), 0, sizeof(bool) * BB->insts.size());
-  getLocalSplitInsts(BB, splits.get());
+  if (BB->insts.size() <= 1)
+    return false;
 
-  for (uint32_t i = 0, ilim = BB->insts.size(); i != ilim; ++i)
-    if (splits[i])
+  for (uint32_t i = 0, ilim = BB->insts.size() - 1; i != ilim; ++i) {
+    ShadowInstruction *SI = &BB->insts[i];
+    InlineAttempt *IA;
+    if ((IA = getInlineAttempt(SI)) && IA->isEnabled() &&
+        IA->hasFailedReturnPath())
       return true;
+    if (requiresRuntimeCheck(ShadowValue(SI), true)) {
+      if (i + 1 != ilim && inst_is<PHINode>(SI) &&
+          inst_is<PHINode>(&BB->insts[i + 1]))
+        continue;
+      if (SI->needsRuntimeCheck == RUNTIME_CHECK_READ_LLIOWD) {
+        if (i != 0)
+          return true;
+      } else {
+        return true;
+      }
+    }
+  }
 
   return false;
 }
@@ -2406,16 +2428,12 @@ BasicBlock *InlineAttempt::getSubBlockForInst(uint32_t blockIdx,
 
   SmallVector<std::pair<BasicBlock *, uint32_t>, 1> &splits =
       failedBlocks[blockIdx];
-  SmallVector<std::pair<BasicBlock *, uint32_t>, 1>::iterator it = splits
-                                                                       .begin(),
-                                                              itend =
-                                                                  splits.end();
-
-  while (it->second < instIdx) {
-    ++it;
-    release_assert(it != itend);
-  }
-
+  auto it = std::lower_bound(
+      splits.begin(), splits.end(), instIdx,
+      [](const std::pair<BasicBlock *, uint32_t> &Entry, uint32_t Val) {
+        return Entry.second < Val;
+      });
+  release_assert(it != splits.end());
   return it->first;
 }
 
@@ -2690,20 +2708,16 @@ void InlineAttempt::populateFailedBlock(uint32_t idx) {
             incomingEdges;
         collectSpecIncomingEdges(idx, it->second - 1, incomingEdges);
 
+        SmallPtrSet<BasicBlock *, 8> DoneBlocks;
+        for (const auto &SP : specPreds)
+          DoneBlocks.insert(SP.second);
+
         for (SmallVector<std::pair<BasicBlock *, IntegrationAttempt *>,
                          4>::iterator it = incomingEdges.begin(),
                                       itend = incomingEdges.end();
              it != itend; ++it) {
 
-          bool blockAlreadyDone = false;
-          for (SmallVector<std::pair<Value *, BasicBlock *>, 4>::iterator
-                   findit = specPreds.begin(),
-                   finditend = specPreds.end();
-               findit != finditend && !blockAlreadyDone; ++findit)
-            if (findit->second == it->first)
-              blockAlreadyDone = true;
-
-          if (!blockAlreadyDone) {
+          if (DoneBlocks.insert(it->first).second) {
 
             Value *newVal =
                 it->second->getSpecValue(/*blockIdx =*/idx, failedInst, failedI,
@@ -3132,18 +3146,21 @@ IntegrationAttempt::emitOrdinaryInstCheck(
 
 void llvm::escapePercent(std::string &msg) {
 
-  // Replace % with %% throughout msg.
+  // Replace % with %% throughout msg in a single pass.
+  size_t first = msg.find('%');
+  if (first == std::string::npos)
+    return;
 
-  size_t pos = 0;
-  while (pos < msg.size()) {
-
-    pos = msg.find("%", pos);
-    if (pos == std::string::npos)
-      break;
-
-    msg.insert(pos, "%");
-    pos += 2;
+  std::string out;
+  out.reserve(msg.size() + 8);
+  out.append(msg, 0, first);
+  for (size_t i = first, e = msg.size(); i != e; ++i) {
+    char c = msg[i];
+    out.push_back(c);
+    if (c == '%')
+      out.push_back('%');
   }
+  msg.swap(out);
 }
 
 // Emit a 'printf' call for debugging when specialisations are entered and

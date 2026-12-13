@@ -106,6 +106,10 @@ static Function *getFunctionFor(Value *V) {
 // confuse downstream alias analysis a little.
 void llvm::forwardReferences(Value *Fwd, Module *M) {
 
+  if (Fwd->use_empty())
+    return;
+
+  Function *FwdF = getFunctionFor(Fwd);
   GlobalVariable *NewGV = 0;
 
   SmallVector<std::pair<Use *, Instruction *>, 4> replaceUses;
@@ -116,7 +120,7 @@ void llvm::forwardReferences(Value *Fwd, Module *M) {
 
     if (Instruction *UserI = dyn_cast<Instruction>(V)) {
 
-      if (UserI->getParent()->getParent() != getFunctionFor(Fwd)) {
+      if (UserI->getParent()->getParent() != FwdF) {
 
         // This user is non-local: replace it. Use aux list because Use::set
         // invalidates a user_iterator.
@@ -135,18 +139,8 @@ void llvm::forwardReferences(Value *Fwd, Module *M) {
         if (PHINode *PN = dyn_cast<PHINode>(UserI)) {
 
           // The load needs to go at the end of the predecessor block, since it
-          // can't go right before a phi. Find the particular predecessor
-          // corresponding to this use:
-          int32_t phiOpIdx = -1;
-
-          for (uint32_t i = 0, ilim = PN->getNumIncomingValues();
-               i != ilim && phiOpIdx == -1; ++i)
-            if ((&PN->getOperandUse(PN->getOperandNumForIncomingValue(i))) ==
-                &U)
-              phiOpIdx = i;
-
-          release_assert(phiOpIdx != -1 && "No PHI corresponding Use?");
-          InsertBefore = PN->getIncomingBlock(phiOpIdx)->getTerminator();
+          // can't go right before a phi. O(1) lookup via Use.
+          InsertBefore = PN->getIncomingBlock(U)->getTerminator();
 
         } else {
 
@@ -154,10 +148,10 @@ void llvm::forwardReferences(Value *Fwd, Module *M) {
           InsertBefore = UserI;
         }
 
-        Instruction *Fwd = new LoadInst(
+        Instruction *FwdLoad = new LoadInst(
             cast<PointerType>(NewGV->getType())->getPointerElementType(), NewGV,
             "", InsertBefore);
-        replaceUses.push_back(std::make_pair(&U, Fwd));
+        replaceUses.push_back(std::make_pair(&U, FwdLoad));
       }
     }
   }
@@ -183,6 +177,9 @@ void InlineAttempt::fixNonLocalStackUses() {
   for (std::vector<AllocData>::iterator it = localAllocas.begin(),
                                         itend = localAllocas.end();
        it != itend; ++it) {
+
+    if (!it->committedVal)
+      continue;
 
     // Replace any placeholder select instructions so that def->use
     // relationships are all present.

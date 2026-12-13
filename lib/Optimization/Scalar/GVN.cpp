@@ -508,16 +508,16 @@ bool GVNPass::ValueTable::exists(Value *V) const {
 /// lookup_or_add - Returns the value number for the specified value, assigning
 /// it a new number if it did not have one before.
 uint32_t GVNPass::ValueTable::lookupOrAdd(Value *V) {
-  DenseMap<Value*, uint32_t>::iterator VI = valueNumbering.find(V);
+  if (!isa<Instruction>(V)) {
+    auto [It, Inserted] = valueNumbering.try_emplace(V, nextValueNumber);
+    return Inserted ? nextValueNumber++ : It->second;
+  }
+
+  DenseMap<Value *, uint32_t>::iterator VI = valueNumbering.find(V);
   if (VI != valueNumbering.end())
     return VI->second;
 
-  if (!isa<Instruction>(V)) {
-    valueNumbering[V] = nextValueNumber;
-    return nextValueNumber++;
-  }
-
-  Instruction* I = cast<Instruction>(V);
+  Instruction *I = cast<Instruction>(V);
   Expression exp;
   switch (I->getOpcode()) {
     case Instruction::Call:
@@ -618,8 +618,11 @@ void GVNPass::ValueTable::clear() {
 
 /// Remove a value from the value numbering.
 void GVNPass::ValueTable::erase(Value *V) {
-  uint32_t Num = valueNumbering.lookup(V);
-  valueNumbering.erase(V);
+  auto It = valueNumbering.find(V);
+  if (It == valueNumbering.end())
+    return;
+  uint32_t Num = It->second;
+  valueNumbering.erase(It);
   // If V is PHINode, V <--> value number is an one-to-one mapping.
   if (isa<PHINode>(V))
     NumberingPhi.erase(Num);
@@ -1287,9 +1290,6 @@ bool GVNPass::PerformLoadPRE(LoadInst *Load, AvailValInBlkVect &ValuesPerBlock,
   // that we only have to insert *one* load (which means we're basically moving
   // the load, not inserting a new one).
 
-  SmallPtrSet<BasicBlock *, 4> Blockers(UnavailableBlocks.begin(),
-                                        UnavailableBlocks.end());
-
   // Let's find the first basic block with more than one predecessor.  Walk
   // backwards through predecessors if needed.
   BasicBlock *LoadBB = Load->getParent();
@@ -1298,39 +1298,27 @@ bool GVNPass::PerformLoadPRE(LoadInst *Load, AvailValInBlkVect &ValuesPerBlock,
   // Check that there is no implicit control flow instructions above our load in
   // its block. If there is an instruction that doesn't always pass the
   // execution to the following instruction, then moving through it may become
-  // invalid. For example:
-  //
-  // int arr[LEN];
-  // int index = ???;
-  // ...
-  // guard(0 <= index && index < LEN);
-  // use(arr[index]);
-  //
-  // It is illegal to move the array access to any point above the guard,
-  // because if the index is out of bounds we should deoptimize rather than
-  // access the array.
-  // Check that there is no guard in this block above our instruction.
+  // invalid.
   bool MustEnsureSafetyOfSpeculativeExecution =
       ICF->isDominatedByICFIFromSameBlock(Load);
 
-  while (TmpBB->getSinglePredecessor()) {
-    TmpBB = TmpBB->getSinglePredecessor();
-    if (TmpBB == LoadBB) // Infinite (unreachable) loop.
-      return false;
-    if (Blockers.count(TmpBB))
-      return false;
+  if (BasicBlock *SinglePred = TmpBB->getSinglePredecessor()) {
+    SmallPtrSet<BasicBlock *, 4> Blockers(UnavailableBlocks.begin(),
+                                          UnavailableBlocks.end());
+    do {
+      TmpBB = SinglePred;
+      if (TmpBB == LoadBB) // Infinite (unreachable) loop.
+        return false;
+      if (Blockers.count(TmpBB))
+        return false;
 
-    // If any of these blocks has more than one successor (i.e. if the edge we
-    // just traversed was critical), then there are other paths through this
-    // block along which the load may not be anticipated.  Hoisting the load
-    // above this block would be adding the load to execution paths along
-    // which it was not previously executed.
-    if (TmpBB->getTerminator()->getNumSuccessors() != 1)
-      return false;
+      if (TmpBB->getTerminator()->getNumSuccessors() != 1)
+        return false;
 
-    // Check that there is no implicit control flow in a block above.
-    MustEnsureSafetyOfSpeculativeExecution =
-        MustEnsureSafetyOfSpeculativeExecution || ICF->hasICF(TmpBB);
+      MustEnsureSafetyOfSpeculativeExecution =
+          MustEnsureSafetyOfSpeculativeExecution || ICF->hasICF(TmpBB);
+      SinglePred = TmpBB->getSinglePredecessor();
+    } while (SinglePred);
   }
 
   assert(TmpBB);
@@ -1340,6 +1328,8 @@ bool GVNPass::PerformLoadPRE(LoadInst *Load, AvailValInBlkVect &ValuesPerBlock,
   // available.
   MapVector<BasicBlock *, Value *> PredLoads;
   DenseMap<BasicBlock *, AvailabilityState> FullyAvailableBlocks;
+  FullyAvailableBlocks.reserve(ValuesPerBlock.size() +
+                               UnavailableBlocks.size());
   for (const AvailableValueInBlock &AV : ValuesPerBlock)
     FullyAvailableBlocks[AV.BB] = AvailabilityState::Available;
   for (BasicBlock *UnavailableBB : UnavailableBlocks)
@@ -1975,7 +1965,10 @@ GVNPass::ValueTable::assignExpNewValueNum(Expression &Exp) {
 /// defined in \p BB.
 bool GVNPass::ValueTable::areAllValsInBB(uint32_t Num, const BasicBlock *BB,
                                          GVNPass &Gvn) {
-  LeaderTableEntry *Vals = &Gvn.LeaderTable[Num];
+  auto It = Gvn.LeaderTable.find(Num);
+  if (It == Gvn.LeaderTable.end())
+    return false;
+  const LeaderTableEntry *Vals = &It->second;
   while (Vals && Vals->BB == BB)
     Vals = Vals->Next;
   return !Vals;
@@ -2000,9 +1993,12 @@ bool GVNPass::ValueTable::areCallValsEqual(uint32_t Num, uint32_t NewNum,
                                            const BasicBlock *PhiBlock,
                                            GVNPass &Gvn) {
   CallInst *Call = nullptr;
-  LeaderTableEntry *Vals = &Gvn.LeaderTable[Num];
+  auto It = Gvn.LeaderTable.find(Num);
+  if (It == Gvn.LeaderTable.end())
+    return false;
+  const LeaderTableEntry *Vals = &It->second;
   while (Vals) {
-    Call = dyn_cast<CallInst>(Vals->Val);
+    Call = dyn_cast_or_null<CallInst>(Vals->Val);
     if (Call && Call->getParent() == PhiBlock)
       break;
     Vals = Vals->Next;
@@ -2034,11 +2030,13 @@ bool GVNPass::ValueTable::areCallValsEqual(uint32_t Num, uint32_t NewNum,
 uint32_t GVNPass::ValueTable::phiTranslateImpl(const BasicBlock *Pred,
                                                const BasicBlock *PhiBlock,
                                                uint32_t Num, GVNPass &Gvn) {
-  if (PHINode *PN = NumberingPhi[Num]) {
-    for (unsigned i = 0; i != PN->getNumIncomingValues(); ++i) {
-      if (PN->getParent() == PhiBlock && PN->getIncomingBlock(i) == Pred)
-        if (uint32_t TransVal = lookup(PN->getIncomingValue(i), false))
-          return TransVal;
+  if (PHINode *PN = NumberingPhi.lookup(Num)) {
+    if (PN->getParent() == PhiBlock) {
+      for (unsigned i = 0, e = PN->getNumIncomingValues(); i != e; ++i) {
+        if (PN->getIncomingBlock(i) == Pred)
+          if (uint32_t TransVal = lookup(PN->getIncomingValue(i), false))
+            return TransVal;
+      }
     }
     return Num;
   }
@@ -2076,7 +2074,7 @@ uint32_t GVNPass::ValueTable::phiTranslateImpl(const BasicBlock *Pred,
     }
   }
 
-  if (uint32_t NewNum = expressionNumbering[Exp]) {
+  if (uint32_t NewNum = expressionNumbering.lookup(Exp)) {
     if (Exp.opcode == Instruction::Call && NewNum != Num)
       return areCallValsEqual(Num, NewNum, Pred, PhiBlock, Gvn) ? NewNum : Num;
     return NewNum;
@@ -2098,8 +2096,12 @@ void GVNPass::ValueTable::eraseTranslateCacheEntry(
 // question.  This is fast because dominator tree queries consist of only
 // a few comparisons of DFS numbers.
 Value *GVNPass::findLeader(const BasicBlock *BB, uint32_t num) {
-  LeaderTableEntry Vals = LeaderTable[num];
-  if (!Vals.Val) return nullptr;
+  auto It = LeaderTable.find(num);
+  if (It == LeaderTable.end())
+    return nullptr;
+  const LeaderTableEntry &Vals = It->second;
+  if (!Vals.Val)
+    return nullptr;
 
   Value *Val = nullptr;
   if (DT->dominates(Vals.BB, BB)) {
@@ -2600,12 +2602,12 @@ bool GVNPass::performScalarPREInsertion(Instruction *Instr, BasicBlock *Pred,
     // find a value number, and should give up before we hurt ourselves.
     // FIXME: Rewrite the infrastructure to let it easier to value number
     // and process newly inserted instructions.
-    if (!VN.exists(Op)) {
+    uint32_t OpVN = VN.lookup(Op, false);
+    if (!OpVN) {
       success = false;
       break;
     }
-    uint32_t TValNo =
-        VN.phiTranslate(Pred, Curr, VN.lookup(Op), *this);
+    uint32_t TValNo = VN.phiTranslate(Pred, Curr, OpVN, *this);
     if (Value *V = findLeader(Pred, TValNo)) {
       Instr->setOperand(i, V);
     } else {
@@ -2627,7 +2629,6 @@ bool GVNPass::performScalarPREInsertion(Instruction *Instr, BasicBlock *Pred,
   ICF->insertInstructionTo(Instr, Pred);
 
   unsigned Num = VN.lookupOrAdd(Instr);
-  VN.add(Instr, Num);
 
   // Update the availability map to include the new instruction.
   addToLeaderTable(Num, Instr, Pred);
@@ -2684,6 +2685,7 @@ bool GVNPass::performScalarPRE(Instruction *CurInst) {
   if (InvalidBlockRPONumbers)
     assignBlockRPONumber(*CurrentBlock->getParent());
 
+  const uint32_t CurrentBlockRPO = BlockRPONumber.lookup(CurrentBlock);
   SmallVector<std::pair<Value *, BasicBlock *>, 8> predMap;
   for (BasicBlock *P : predecessors(CurrentBlock)) {
     // We're not interested in PRE where blocks with predecessors that are
@@ -2697,7 +2699,7 @@ bool GVNPass::performScalarPRE(Instruction *CurInst) {
     // by phi in the loop header).
     assert(BlockRPONumber.count(P) && BlockRPONumber.count(CurrentBlock) &&
            "Invalid BlockRPONumber map.");
-    if (BlockRPONumber[P] >= BlockRPONumber[CurrentBlock] &&
+    if (BlockRPONumber.lookup(P) >= CurrentBlockRPO &&
         llvm::any_of(CurInst->operands(), [&](const Use &U) {
           if (auto *Inst = dyn_cast<Instruction>(U.get()))
             return Inst->getParent() == CurrentBlock;
@@ -2710,9 +2712,10 @@ bool GVNPass::performScalarPRE(Instruction *CurInst) {
     uint32_t TValNo = VN.phiTranslate(P, CurrentBlock, ValNo, *this);
     Value *predV = findLeader(P, TValNo);
     if (!predV) {
+      if (++NumWithout > 1)
+        return false;
       predMap.push_back(std::make_pair(static_cast<Value *>(nullptr), P));
       PREPred = P;
-      ++NumWithout;
     } else if (predV == CurInst) {
       /* CurInst dominates this predecessor. */
       NumWithout = 2;
@@ -2991,15 +2994,17 @@ void GVNPass::addDeadBlock(BasicBlock *BB) {
       }
     }
 
-    // Now poison the incoming values from the dead predecessors.
-    for (BasicBlock *P : predecessors(B)) {
-      if (!DeadBlocks.count(P))
-        continue;
-      for (PHINode &Phi : B->phis()) {
-        Phi.setIncomingValueForBlock(P, PoisonValue::get(Phi.getType()));
-        if (MD)
-          MD->invalidateCachedPointerInfo(&Phi);
+    // Now poison the incoming values from the dead predecessors in O(K * M).
+    for (PHINode &Phi : B->phis()) {
+      bool Modified = false;
+      for (unsigned i = 0, e = Phi.getNumIncomingValues(); i != e; ++i) {
+        if (DeadBlocks.count(Phi.getIncomingBlock(i))) {
+          Phi.setIncomingValue(i, PoisonValue::get(Phi.getType()));
+          Modified = true;
+        }
       }
+      if (Modified && MD)
+        MD->invalidateCachedPointerInfo(&Phi);
     }
   }
 }

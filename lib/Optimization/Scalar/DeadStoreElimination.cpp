@@ -449,14 +449,23 @@ memoryIsNotModifiedBetween(Instruction *FirstI, Instruction *SecondI,
     if (B != FirstBB) {
       assert(B != &FirstBB->getParent()->getEntryBlock() &&
           "Should not hit the entry block because SI must be dominated by LI");
+      bool NeedsTrans = Addr.NeedsPHITranslationFromBlock(B);
+      if (NeedsTrans && !Addr.IsPotentiallyPHITranslatable())
+        return false;
       for (BasicBlock *Pred : predecessors(B)) {
-        PHITransAddr PredAddr = Addr;
-        if (PredAddr.NeedsPHITranslationFromBlock(B)) {
-          if (!PredAddr.IsPotentiallyPHITranslatable())
-            return false;
-          if (PredAddr.PHITranslateValue(B, Pred, DT, false))
-            return false;
+        if (!NeedsTrans) {
+          auto Inserted = Visited.insert(std::make_pair(Pred, Ptr));
+          if (!Inserted.second) {
+            if (Ptr != Inserted.first->second)
+              return false;
+            continue;
+          }
+          WorkList.push_back(std::make_pair(Pred, Addr));
+          continue;
         }
+        PHITransAddr PredAddr = Addr;
+        if (PredAddr.PHITranslateValue(B, Pred, DT, false))
+          return false;
         Value *TranslatedPtr = PredAddr.getAddr();
         auto Inserted = Visited.insert(std::make_pair(Pred, TranslatedPtr));
         if (!Inserted.second) {
@@ -742,6 +751,7 @@ struct DSEState {
   BatchAAResults BatchAA;
 
   MemorySSA &MSSA;
+  MemorySSAUpdater MSSAU;
   DominatorTree &DT;
   PostDominatorTree &PDT;
   const TargetLibraryInfo &TLI;
@@ -761,6 +771,40 @@ struct DSEState {
   // Keep track of all of the objects that are invisible to the caller after
   // the function returns.
   DenseMap<const Value *, bool> InvisibleToCallerAfterRet;
+  // Per-instruction pointer decomposition cache to avoid repeated
+  // stripPointerCasts / getUnderlyingObject / GetPointerBaseWithConstantOffset
+  // calls across quadratic pairwise overwrite queries.
+  struct WritePtrInfo {
+    const Value *RawPtr = nullptr;
+    const Value *Ptr = nullptr;
+    const Value *UndObj = nullptr;
+    const Value *BasePtr = nullptr;
+    int64_t BaseOff = 0;
+    bool HasBase = false;
+  };
+  DenseMap<const Instruction *, WritePtrInfo> WritePtrCache;
+
+  WritePtrInfo &getWritePtrInfo(const Instruction *I, const Value *RawPtr) {
+    auto &Info = WritePtrCache[I];
+    if (Info.RawPtr != RawPtr) {
+      Info.RawPtr = RawPtr;
+      Info.Ptr = RawPtr->stripPointerCasts();
+      Info.UndObj = getUnderlyingObject(Info.Ptr);
+      Info.BasePtr = nullptr;
+      Info.BaseOff = 0;
+      Info.HasBase = false;
+    }
+    return Info;
+  }
+
+  void ensureBaseOffset(WritePtrInfo &Info) {
+    if (!Info.HasBase) {
+      Info.BaseOff = 0;
+      Info.BasePtr =
+          GetPointerBaseWithConstantOffset(Info.Ptr, Info.BaseOff, DL);
+      Info.HasBase = true;
+    }
+  }
   // Keep track of blocks with throwing instructions not modeled in MemorySSA.
   SmallPtrSet<BasicBlock *, 16> ThrowingBlocks;
   // Post-order numbers for each basic block. Used to figure out if memory
@@ -782,10 +826,11 @@ struct DSEState {
   DSEState(Function &F, AliasAnalysis &AA, MemorySSA &MSSA, DominatorTree &DT,
            PostDominatorTree &PDT, const TargetLibraryInfo &TLI,
            const LoopInfo &LI)
-      : F(F), AA(AA), EI(DT, LI), BatchAA(AA, &EI), MSSA(MSSA), DT(DT),
-        PDT(PDT), TLI(TLI), DL(F.getParent()->getDataLayout()), LI(LI) {
+      : F(F), AA(AA), EI(DT, LI), BatchAA(AA, &EI), MSSA(MSSA), MSSAU(&MSSA),
+        DT(DT), PDT(PDT), TLI(TLI), DL(F.getParent()->getDataLayout()), LI(LI) {
     // Collect blocks with throwing instructions not modeled in MemorySSA and
     // alloc-like objects.
+    PostOrderNumbers.reserve(F.size());
     unsigned PO = 0;
     for (BasicBlock *BB : post_order(&F)) {
       PostOrderNumbers[BB] = PO++;
@@ -815,6 +860,36 @@ struct DSEState {
     });
   }
 
+  struct KillingDefCache {
+    const Value *Ptr = nullptr;
+    const Value *UndObj = nullptr;
+    Optional<uint64_t> UndObjSize;
+    const Value *BasePtr = nullptr;
+    int64_t BaseOff = 0;
+    Optional<bool> InvisibleOnUnwind;
+    Optional<bool> InvisibleAfterRet;
+
+    bool isInvisibleOnUnwind(DSEState &State) {
+      if (!InvisibleOnUnwind)
+        InvisibleOnUnwind = State.isInvisibleToCallerOnUnwind(UndObj);
+      return *InvisibleOnUnwind;
+    }
+
+    bool isInvisibleAfterRet(DSEState &State) {
+      if (!InvisibleAfterRet)
+        InvisibleAfterRet = State.isInvisibleToCallerAfterRet(UndObj);
+      return *InvisibleAfterRet;
+    }
+  };
+
+  struct DomMemoryDefResult {
+    MemoryAccess *Access = nullptr;
+    Optional<MemoryLocation> Loc;
+    OverwriteResult OR = OW_Unknown;
+    int64_t KillingOffset = 0;
+    int64_t DeadOffset = 0;
+  };
+
   /// Return 'OW_Complete' if a store to the 'KillingLoc' location (by \p
   /// KillingI instruction) completely overwrites a store to the 'DeadLoc'
   /// location (by \p DeadI instruction).
@@ -823,26 +898,49 @@ struct DSEState {
   /// case, use isPartialOverwrite to check if \p KillingI partially overwrites
   /// \p DeadI. Returns 'OR_None' if \p KillingI is known to not overwrite the
   /// \p DeadI. Returns 'OW_Unknown' if nothing can be determined.
-  OverwriteResult isOverwrite(const Instruction *KillingI,
-                              const Instruction *DeadI,
-                              const MemoryLocation &KillingLoc,
-                              const MemoryLocation &DeadLoc,
-                              int64_t &KillingOff, int64_t &DeadOff) {
+  OverwriteResult isOverwriteImpl(const Instruction *KillingI,
+                                  const Instruction *DeadI,
+                                  const MemoryLocation &KillingLoc,
+                                  const MemoryLocation &DeadLoc,
+                                  int64_t &KillingOff, int64_t &DeadOff,
+                                  KillingDefCache *KCache = nullptr,
+                                  bool LoopIndepAlreadyChecked = false) {
     // AliasAnalysis does not always account for loops. Limit overwrite checks
     // to dependencies for which we can guarantee they are independent of any
     // loops they are in.
-    if (!isGuaranteedLoopIndependent(DeadI, KillingI, DeadLoc))
+    if (!LoopIndepAlreadyChecked &&
+        !isGuaranteedLoopIndependent(DeadI, KillingI, DeadLoc))
       return OW_Unknown;
 
-    const Value *DeadPtr = DeadLoc.Ptr->stripPointerCasts();
-    const Value *KillingPtr = KillingLoc.Ptr->stripPointerCasts();
-    const Value *DeadUndObj = getUnderlyingObject(DeadPtr);
-    const Value *KillingUndObj = getUnderlyingObject(KillingPtr);
+    const Value *DeadPtr;
+    const Value *DeadUndObj;
+    {
+      WritePtrInfo &DeadInfo = getWritePtrInfo(DeadI, DeadLoc.Ptr);
+      DeadPtr = DeadInfo.Ptr;
+      DeadUndObj = DeadInfo.UndObj;
+    }
+    const Value *KillingPtr;
+    const Value *KillingUndObj;
+    if (KCache) {
+      KillingPtr = KCache->Ptr;
+      KillingUndObj = KCache->UndObj;
+    } else {
+      WritePtrInfo &KillingInfo = getWritePtrInfo(KillingI, KillingLoc.Ptr);
+      KillingPtr = KillingInfo.Ptr;
+      KillingUndObj = KillingInfo.UndObj;
+    }
 
     // Check whether the killing store overwrites the whole object, in which
     // case the size/offset of the dead store does not matter.
     if (DeadUndObj == KillingUndObj && KillingLoc.Size.isPrecise()) {
-      uint64_t KillingUndObjSize = getPointerSize(KillingUndObj, DL, TLI, &F);
+      uint64_t KillingUndObjSize;
+      if (KCache) {
+        if (!KCache->UndObjSize)
+          KCache->UndObjSize = getPointerSize(KillingUndObj, DL, TLI, &F);
+        KillingUndObjSize = *KCache->UndObjSize;
+      } else {
+        KillingUndObjSize = getPointerSize(KillingUndObj, DL, TLI, &F);
+      }
       if (KillingUndObjSize != MemoryLocation::UnknownSize &&
           KillingUndObjSize == KillingLoc.Size.getValue())
         return OW_Complete;
@@ -869,6 +967,55 @@ struct DSEState {
 
     const uint64_t KillingSize = KillingLoc.Size.getValue();
     const uint64_t DeadSize = DeadLoc.Size.getValue();
+
+    // Fast path: identical stripped pointers (already loop-independent).
+    if (DeadPtr == KillingPtr && KillingSize >= DeadSize)
+      return OW_Complete;
+
+    // Fast path for same underlying object: try base + constant offset before
+    // invoking BatchAA.alias. When both pointers decompose to the same base
+    // pointer, exact byte-interval comparison determines OW_Complete /
+    // OW_MaybePartial / OW_None directly without expensive AA queries.
+    bool TriedBaseDecomp = false;
+    if (DeadUndObj == KillingUndObj) {
+      TriedBaseDecomp = true;
+      const Value *DeadBasePtr;
+      {
+        WritePtrInfo &DeadInfo = getWritePtrInfo(DeadI, DeadLoc.Ptr);
+        ensureBaseOffset(DeadInfo);
+        DeadBasePtr = DeadInfo.BasePtr;
+        DeadOff = DeadInfo.BaseOff;
+      }
+      const Value *KillingBasePtr;
+      if (KCache) {
+        if (!KCache->BasePtr) {
+          KCache->BaseOff = 0;
+          KCache->BasePtr =
+              GetPointerBaseWithConstantOffset(KillingPtr, KCache->BaseOff, DL);
+        }
+        KillingBasePtr = KCache->BasePtr;
+        KillingOff = KCache->BaseOff;
+      } else {
+        WritePtrInfo &KillingInfo = getWritePtrInfo(KillingI, KillingLoc.Ptr);
+        ensureBaseOffset(KillingInfo);
+        KillingBasePtr = KillingInfo.BasePtr;
+        KillingOff = KillingInfo.BaseOff;
+      }
+      if (DeadBasePtr == KillingBasePtr) {
+        if (DeadOff >= KillingOff) {
+          if (uint64_t(DeadOff - KillingOff) + DeadSize <= KillingSize)
+            return OW_Complete;
+          else if (uint64_t(DeadOff - KillingOff) < KillingSize)
+            return OW_MaybePartial;
+        } else if (uint64_t(KillingOff - DeadOff) < DeadSize) {
+          return OW_MaybePartial;
+        }
+        return OW_None;
+      }
+    } else if (isa<AllocaInst>(DeadUndObj) && isa<AllocaInst>(KillingUndObj)) {
+      // Two distinct stack allocas in the same function never alias.
+      return OW_None;
+    }
 
     // Query the alias information
     AliasResult AAR = BatchAA.alias(KillingLoc, DeadLoc);
@@ -901,54 +1048,20 @@ struct DSEState {
       return OW_Unknown;
     }
 
-    // Okay, we have stores to two completely different pointers.  Try to
-    // decompose the pointer into a "base + constant_offset" form.  If the base
-    // pointers are equal, then we can reason about the two stores.
-    DeadOff = 0;
-    KillingOff = 0;
-    const Value *DeadBasePtr =
-        GetPointerBaseWithConstantOffset(DeadPtr, DeadOff, DL);
-    const Value *KillingBasePtr =
-        GetPointerBaseWithConstantOffset(KillingPtr, KillingOff, DL);
+    // Already checked DeadBasePtr == KillingBasePtr above when
+    // DeadUndObj == KillingUndObj, and they differed.
+    assert(TriedBaseDecomp && "Expected base decomposition to have run");
+    (void)TriedBaseDecomp;
+    return OW_Unknown;
+  }
 
-    // If the base pointers still differ, we have two completely different
-    // stores.
-    if (DeadBasePtr != KillingBasePtr)
-      return OW_Unknown;
-
-    // The killing access completely overlaps the dead store if and only if
-    // both start and end of the dead one is "inside" the killing one:
-    //    |<->|--dead--|<->|
-    //    |-----killing------|
-    // Accesses may overlap if and only if start of one of them is "inside"
-    // another one:
-    //    |<->|--dead--|<-------->|
-    //    |-------killing--------|
-    //           OR
-    //    |-------dead-------|
-    //    |<->|---killing---|<----->|
-    //
-    // We have to be careful here as *Off is signed while *.Size is unsigned.
-
-    // Check if the dead access starts "not before" the killing one.
-    if (DeadOff >= KillingOff) {
-      // If the dead access ends "not after" the killing access then the
-      // dead one is completely overwritten by the killing one.
-      if (uint64_t(DeadOff - KillingOff) + DeadSize <= KillingSize)
-        return OW_Complete;
-      // If start of the dead access is "before" end of the killing access
-      // then accesses overlap.
-      else if ((uint64_t)(DeadOff - KillingOff) < KillingSize)
-        return OW_MaybePartial;
-    }
-    // If start of the killing access is "before" end of the dead access then
-    // accesses overlap.
-    else if ((uint64_t)(KillingOff - DeadOff) < DeadSize) {
-      return OW_MaybePartial;
-    }
-
-    // Can reach here only if accesses are known not to overlap.
-    return OW_None;
+  OverwriteResult isOverwrite(const Instruction *KillingI,
+                              const Instruction *DeadI,
+                              const MemoryLocation &KillingLoc,
+                              const MemoryLocation &DeadLoc,
+                              int64_t &KillingOff, int64_t &DeadOff) {
+    return isOverwriteImpl(KillingI, DeadI, KillingLoc, DeadLoc, KillingOff,
+                           DeadOff);
   }
 
   bool isInvisibleToCallerAfterRet(const Value *V) {
@@ -1127,15 +1240,13 @@ struct DSEState {
 
     // If the terminator is a free-like call, all accesses to the underlying
     // object can be considered terminated.
-    if (getUnderlyingObject(Loc.Ptr) !=
-        getUnderlyingObject(MaybeTermLoc->first.Ptr))
+    const Value *LocUO = getUnderlyingObject(Loc.Ptr);
+    if (LocUO != getUnderlyingObject(MaybeTermLoc->first.Ptr))
       return false;
 
     auto TermLoc = MaybeTermLoc->first;
-    if (MaybeTermLoc->second) {
-      const Value *LocUO = getUnderlyingObject(Loc.Ptr);
+    if (MaybeTermLoc->second)
       return BatchAA.isMustAlias(TermLoc.Ptr, LocUO);
-    }
     int64_t InstWriteOffset = 0;
     int64_t DepWriteOffset = 0;
     return isOverwrite(MaybeTerm, AccessI, TermLoc, Loc, InstWriteOffset,
@@ -1204,9 +1315,9 @@ struct DSEState {
   // there is no such MemoryDef, return None. The returned value may not
   // (completely) overwrite \p KillingLoc. Currently we bail out when we
   // encounter an aliasing MemoryUse (read).
-  Optional<MemoryAccess *>
+  Optional<DomMemoryDefResult>
   getDomMemoryDef(MemoryDef *KillingDef, MemoryAccess *StartAccess,
-                  const MemoryLocation &KillingLoc, const Value *KillingUndObj,
+                  const MemoryLocation &KillingLoc, KillingDefCache &KCache,
                   unsigned &ScanLimit, unsigned &WalkerStepLimit,
                   bool IsMemTerm, unsigned &PartialLimit) {
     if (ScanLimit == 0 || WalkerStepLimit == 0) {
@@ -1216,6 +1327,7 @@ struct DSEState {
 
     MemoryAccess *Current = StartAccess;
     Instruction *KillingI = KillingDef->getMemoryInst();
+    BasicBlock *KillingBB = KillingI->getParent();
     LLVM_DEBUG(dbgs() << "  trying to get dominating access\n");
 
     // Only optimize defining access of KillingDef when directly starting at its
@@ -1229,6 +1341,9 @@ struct DSEState {
 
     // Find the next clobbering Mod access for DefLoc, starting at StartAccess.
     Optional<MemoryLocation> CurrentLoc;
+    OverwriteResult FoundOR = OW_Unknown;
+    int64_t FoundKillingOff = 0;
+    int64_t FoundDeadOff = 0;
     for (;; Current = cast<MemoryDef>(Current)->getDefiningAccess()) {
       LLVM_DEBUG({
         dbgs() << "   visiting " << *Current;
@@ -1246,7 +1361,7 @@ struct DSEState {
 
       // Cost of a step. Accesses in the same block are more likely to be valid
       // candidates for elimination, hence consider them cheaper.
-      unsigned StepCost = KillingDef->getBlock() == Current->getBlock()
+      unsigned StepCost = KillingBB == Current->getBlock()
                               ? MemorySSASameBBStepCost
                               : MemorySSAOtherBBStepCost;
       if (WalkerStepLimit <= StepCost) {
@@ -1259,7 +1374,7 @@ struct DSEState {
       // caller is responsible for traversing them.
       if (isa<MemoryPhi>(Current)) {
         LLVM_DEBUG(dbgs() << "   ...  found MemoryPhi\n");
-        return Current;
+        return DomMemoryDefResult{Current, None, OW_Unknown, 0, 0};
       }
 
       // Below, check if CurrentDef is a valid candidate to be eliminated by
@@ -1267,21 +1382,25 @@ struct DSEState {
       MemoryDef *CurrentDef = cast<MemoryDef>(Current);
       Instruction *CurrentI = CurrentDef->getMemoryInst();
 
-      if (canSkipDef(CurrentDef, !isInvisibleToCallerOnUnwind(KillingUndObj))) {
+      if (canSkipDef(CurrentDef, !KCache.isInvisibleOnUnwind(*this))) {
         CanOptimize = false;
         continue;
       }
 
       // Before we try to remove anything, check for any extra throwing
       // instructions that block us from DSEing
-      if (mayThrowBetween(KillingI, CurrentI, KillingUndObj)) {
+      if (!ThrowingBlocks.empty() && !KCache.isInvisibleOnUnwind(*this) &&
+          (KillingBB != CurrentI->getParent() ||
+           ThrowingBlocks.count(KillingBB))) {
         LLVM_DEBUG(dbgs() << "  ... skip, may throw!\n");
         return None;
       }
 
       // Check for anything that looks like it will be a barrier to further
       // removal
-      if (isDSEBarrier(KillingUndObj, CurrentI)) {
+      if (isDSEBarrier(CurrentI,
+                       CurrentI->mayThrow() ? KCache.isInvisibleOnUnwind(*this)
+                                            : false)) {
         LLVM_DEBUG(dbgs() << "  ... skip, barrier\n");
         return None;
       }
@@ -1333,8 +1452,9 @@ struct DSEState {
       } else {
         int64_t KillingOffset = 0;
         int64_t DeadOffset = 0;
-        auto OR = isOverwrite(KillingI, CurrentI, KillingLoc, *CurrentLoc,
-                              KillingOffset, DeadOffset);
+        auto OR = isOverwriteImpl(KillingI, CurrentI, KillingLoc, *CurrentLoc,
+                                  KillingOffset, DeadOffset, &KCache,
+                                  /*LoopIndepAlreadyChecked=*/true);
         if (CanOptimize) {
           // CurrentDef is the earliest write clobber of KillingDef. Use it as
           // optimized access. Do not optimize if CurrentDef is already the
@@ -1365,6 +1485,9 @@ struct DSEState {
           }
           PartialLimit -= 1;
         }
+        FoundOR = OR;
+        FoundKillingOff = KillingOffset;
+        FoundDeadOff = DeadOffset;
       }
       break;
     };
@@ -1374,10 +1497,11 @@ struct DSEState {
     // the blocks with killing (=completely overwriting MemoryDefs) and check if
     // they cover all paths from MaybeDeadAccess to any function exit.
     SmallPtrSet<Instruction *, 16> KillingDefs;
-    KillingDefs.insert(KillingDef->getMemoryInst());
+    KillingDefs.insert(KillingI);
     MemoryAccess *MaybeDeadAccess = Current;
     MemoryLocation MaybeDeadLoc = *CurrentLoc;
     Instruction *MaybeDeadI = cast<MemoryDef>(MaybeDeadAccess)->getMemoryInst();
+    Optional<unsigned> MaybeDeadPO;
     LLVM_DEBUG(dbgs() << "  Checking for reads of " << *MaybeDeadAccess << " ("
                       << *MaybeDeadI << ")\n");
 
@@ -1402,10 +1526,14 @@ struct DSEState {
       NumDomMemDefChecks++;
 
       if (isa<MemoryPhi>(UseAccess)) {
-        if (any_of(KillingDefs, [this, UseAccess](Instruction *KI) {
-              return DT.properlyDominates(KI->getParent(),
-                                          UseAccess->getBlock());
-            })) {
+        bool Dominated =
+            KillingDefs.size() == 1
+                ? DT.properlyDominates(KillingBB, UseAccess->getBlock())
+                : any_of(KillingDefs, [this, UseAccess](Instruction *KI) {
+                    return DT.properlyDominates(KI->getParent(),
+                                                UseAccess->getBlock());
+                  });
+        if (Dominated) {
           LLVM_DEBUG(dbgs() << " ... skipping, dominated by killing block\n");
           continue;
         }
@@ -1417,9 +1545,13 @@ struct DSEState {
       Instruction *UseInst = cast<MemoryUseOrDef>(UseAccess)->getMemoryInst();
       LLVM_DEBUG(dbgs() << " (" << *UseInst << ")\n");
 
-      if (any_of(KillingDefs, [this, UseInst](Instruction *KI) {
-            return DT.dominates(KI, UseInst);
-          })) {
+      bool Dominated =
+          KillingDefs.size() == 1
+              ? DT.dominates(KillingI, UseInst)
+              : any_of(KillingDefs, [this, UseInst](Instruction *KI) {
+                  return DT.dominates(KI, UseInst);
+                });
+      if (Dominated) {
         LLVM_DEBUG(dbgs() << " ... skipping, dominated by killing def\n");
         continue;
       }
@@ -1433,13 +1565,13 @@ struct DSEState {
         continue;
       }
 
-      if (isNoopIntrinsic(cast<MemoryUseOrDef>(UseAccess)->getMemoryInst())) {
+      if (isNoopIntrinsic(UseInst)) {
         LLVM_DEBUG(dbgs() << "    ... adding uses of intrinsic\n");
         PushMemUses(UseAccess);
         continue;
       }
 
-      if (UseInst->mayThrow() && !isInvisibleToCallerOnUnwind(KillingUndObj)) {
+      if (UseInst->mayThrow() && !KCache.isInvisibleOnUnwind(*this)) {
         LLVM_DEBUG(dbgs() << "  ... found throwing instruction\n");
         return None;
       }
@@ -1481,9 +1613,10 @@ struct DSEState {
       if (MemoryDef *UseDef = dyn_cast<MemoryDef>(UseAccess)) {
         if (isCompleteOverwrite(MaybeDeadLoc, MaybeDeadI, UseInst)) {
           BasicBlock *MaybeKillingBlock = UseInst->getParent();
-          if (PostOrderNumbers.find(MaybeKillingBlock)->second <
-              PostOrderNumbers.find(MaybeDeadAccess->getBlock())->second) {
-            if (!isInvisibleToCallerAfterRet(KillingUndObj)) {
+          if (!MaybeDeadPO)
+            MaybeDeadPO = PostOrderNumbers.find(MaybeDeadAccess->getBlock())->second;
+          if (PostOrderNumbers.find(MaybeKillingBlock)->second < *MaybeDeadPO) {
+            if (!KCache.isInvisibleAfterRet(*this)) {
               LLVM_DEBUG(dbgs()
                          << "    ... found killing def " << *UseInst << "\n");
               KillingDefs.insert(UseInst);
@@ -1501,7 +1634,15 @@ struct DSEState {
     // For accesses to locations visible after the function returns, make sure
     // that the location is dead (=overwritten) along all paths from
     // MaybeDeadAccess to the exit.
-    if (!isInvisibleToCallerAfterRet(KillingUndObj)) {
+    if (!KCache.isInvisibleAfterRet(*this)) {
+      if (KillingDefs.size() == 1 &&
+          PDT.dominates(KillingBB, MaybeDeadAccess->getBlock()))
+        return DomMemoryDefResult{MaybeDeadAccess, MaybeDeadLoc, FoundOR,
+                                  FoundKillingOff, FoundDeadOff};
+
+      if (KillingDefs.size() == 1 && !AnyUnreachableExit)
+        return None;
+
       SmallPtrSet<BasicBlock *, 16> KillingBlocks;
       for (Instruction *KD : KillingDefs)
         KillingBlocks.insert(KD->getParent());
@@ -1530,9 +1671,10 @@ struct DSEState {
 
       // If CommonPred itself is in the set of killing blocks, we're done.
       if (KillingBlocks.count(CommonPred))
-        return {MaybeDeadAccess};
+        return DomMemoryDefResult{MaybeDeadAccess, MaybeDeadLoc, FoundOR,
+                                  FoundKillingOff, FoundDeadOff};
 
-      SetVector<BasicBlock *> WorkList;
+      SmallSetVector<BasicBlock *, 16> WorkList;
       // If CommonPred is null, there are multiple exits from the function.
       // They all have to be added to the worklist.
       if (CommonPred)
@@ -1570,12 +1712,12 @@ struct DSEState {
 
     // No aliasing MemoryUses of MaybeDeadAccess found, MaybeDeadAccess is
     // potentially dead.
-    return {MaybeDeadAccess};
+    return DomMemoryDefResult{MaybeDeadAccess, MaybeDeadLoc, FoundOR,
+                              FoundKillingOff, FoundDeadOff};
   }
 
   // Delete dead memory defs
   void deleteDeadInstruction(Instruction *SI) {
-    MemorySSAUpdater Updater(&MSSA);
     SmallVector<Instruction *, 32> NowDeadInsts;
     NowDeadInsts.push_back(SI);
     --NumFastOther;
@@ -1594,7 +1736,7 @@ struct DSEState {
           SkipStores.insert(MD);
         }
 
-        Updater.removeMemoryAccess(MA);
+        MSSAU.removeMemoryAccess(MA);
       }
 
       auto I = IOLs.find(DeadInst->getParent());
@@ -1608,26 +1750,10 @@ struct DSEState {
             NowDeadInsts.push_back(OpI);
         }
 
+      WritePtrCache.erase(DeadInst);
       EI.removeInstruction(DeadInst);
       DeadInst->eraseFromParent();
     }
-  }
-
-  // Check for any extra throws between \p KillingI and \p DeadI that block
-  // DSE.  This only checks extra maythrows (those that aren't MemoryDef's).
-  // MemoryDef that may throw are handled during the walk from one def to the
-  // next.
-  bool mayThrowBetween(Instruction *KillingI, Instruction *DeadI,
-                       const Value *KillingUndObj) {
-    // First see if we can ignore it by using the fact that KillingI is an
-    // alloca/alloca like object that is not visible to the caller during
-    // execution of the function.
-    if (KillingUndObj && isInvisibleToCallerOnUnwind(KillingUndObj))
-      return false;
-
-    if (KillingI->getParent() == DeadI->getParent())
-      return ThrowingBlocks.count(KillingI->getParent());
-    return !ThrowingBlocks.empty();
   }
 
   // Check if \p DeadI acts as a DSE barrier for \p KillingI. The following
@@ -1635,10 +1761,10 @@ struct DSEState {
   //  * A memory instruction that may throw and \p KillingI accesses a non-stack
   //  object.
   //  * Atomic stores stronger that monotonic.
-  bool isDSEBarrier(const Value *KillingUndObj, Instruction *DeadI) {
+  bool isDSEBarrier(Instruction *DeadI, bool InvisibleOnUnwind) {
     // If DeadI may throw it acts as a barrier, unless we are to an
     // alloca/alloca like object that does not escape.
-    if (DeadI->mayThrow() && !isInvisibleToCallerOnUnwind(KillingUndObj))
+    if (DeadI->mayThrow() && !InvisibleOnUnwind)
       return true;
 
     // If DeadI is an atomic load/store stronger than monotonic, do not try to
@@ -1759,15 +1885,14 @@ struct DSEState {
                  Malloc->getArgOperand(0), IRB, TLI);
     if (!Calloc)
       return false;
-    MemorySSAUpdater Updater(&MSSA);
     auto *LastDef =
-      cast<MemoryDef>(Updater.getMemorySSA()->getMemoryAccess(Malloc));
+      cast<MemoryDef>(MSSAU.getMemorySSA()->getMemoryAccess(Malloc));
     auto *NewAccess =
-      Updater.createMemoryAccessAfter(cast<Instruction>(Calloc), LastDef,
-                                      LastDef);
+      MSSAU.createMemoryAccessAfter(cast<Instruction>(Calloc), LastDef,
+                                    LastDef);
     auto *NewAccessMD = cast<MemoryDef>(NewAccess);
-    Updater.insertDef(NewAccessMD, /*RenameUses=*/true);
-    Updater.removeMemoryAccess(Malloc);
+    MSSAU.insertDef(NewAccessMD, /*RenameUses=*/true);
+    MSSAU.removeMemoryAccess(Malloc);
     Malloc->replaceAllUsesWith(Calloc);
     Malloc->eraseFromParent();
     return true;
@@ -1815,7 +1940,7 @@ struct DSEState {
         // Look through phi accesses. Recursively scan all phi accesses by
         // adding them to a worklist. Bail when we run into a memory def that
         // does not match LoadAccess.
-        SetVector<MemoryAccess *> ToCheck;
+        SmallSetVector<MemoryAccess *, 16> ToCheck;
         MemoryAccess *Current =
             MSSA.getWalker()->getClobberingMemoryAccess(Def);
         // We don't want to bail when we run into the store memory def. But,
@@ -1853,7 +1978,7 @@ struct DSEState {
 
   bool removePartiallyOverlappedStores(InstOverlapIntervalsTy &IOL) {
     bool Changed = false;
-    for (auto OI : IOL) {
+    for (auto &OI : IOL) {
       Instruction *DeadI = OI.first;
       MemoryLocation Loc = *getLocForWrite(DeadI);
       assert(isRemovable(DeadI) && "Expect only removable instruction");
@@ -1903,15 +2028,16 @@ struct DSEState {
           return true;
         if (auto *MemSetI = dyn_cast<MemSetInst>(UpperInst)) {
           if (auto *SI = dyn_cast<StoreInst>(DefInst)) {
+            Value *StoredByte = isBytewiseValue(SI->getValueOperand(), DL);
+            if (!StoredByte || StoredByte != MemSetI->getOperand(1))
+              return false;
             // MemSetInst must have a write location.
             MemoryLocation UpperLoc = *getLocForWrite(UpperInst);
             int64_t InstWriteOffset = 0;
             int64_t DepWriteOffset = 0;
             auto OR = isOverwrite(UpperInst, DefInst, UpperLoc, *MaybeDefLoc,
                                   InstWriteOffset, DepWriteOffset);
-            Value *StoredByte = isBytewiseValue(SI->getValueOperand(), DL);
-            return StoredByte && StoredByte == MemSetI->getOperand(1) &&
-                   OR == OW_Complete;
+            return OR == OW_Complete;
           }
         }
         return false;
@@ -1936,6 +2062,8 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
   bool MadeChange = false;
 
   DSEState State(F, AA, MSSA, DT, PDT, TLI, LI);
+  // Worklist of MemoryAccesses that may be killed by KillingDef (reused).
+  SmallSetVector<MemoryAccess *, 16> ToCheck;
   // For each store:
   for (unsigned I = 0; I < State.MemDefs.size(); I++) {
     MemoryDef *KillingDef = State.MemDefs[I];
@@ -1943,8 +2071,9 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
       continue;
     Instruction *KillingI = KillingDef->getMemoryInst();
 
+    bool IsMemTerm = State.isMemTerminatorInst(KillingI);
     Optional<MemoryLocation> MaybeKillingLoc;
-    if (State.isMemTerminatorInst(KillingI))
+    if (IsMemTerm)
       MaybeKillingLoc = State.getLocForTerminator(KillingI).map(
           [](const std::pair<MemoryLocation, bool> &P) { return P.first; });
     else
@@ -1957,48 +2086,50 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
     }
     MemoryLocation KillingLoc = *MaybeKillingLoc;
     assert(KillingLoc.Ptr && "KillingLoc should not be null");
-    const Value *KillingUndObj = getUnderlyingObject(KillingLoc.Ptr);
+    DSEState::KillingDefCache KCache;
+    KCache.Ptr = KillingLoc.Ptr->stripPointerCasts();
+    KCache.UndObj = getUnderlyingObject(KCache.Ptr);
+    const Value *KillingUndObj = KCache.UndObj;
     LLVM_DEBUG(dbgs() << "Trying to eliminate MemoryDefs killed by "
                       << *KillingDef << " (" << *KillingI << ")\n");
 
     unsigned ScanLimit = MemorySSAScanLimit;
     unsigned WalkerStepLimit = MemorySSAUpwardsStepLimit;
     unsigned PartialLimit = MemorySSAPartialStoreLimit;
-    // Worklist of MemoryAccesses that may be killed by KillingDef.
-    SetVector<MemoryAccess *> ToCheck;
+    ToCheck.clear();
     ToCheck.insert(KillingDef->getDefiningAccess());
 
     bool Shortend = false;
-    bool IsMemTerm = State.isMemTerminatorInst(KillingI);
     // Check if MemoryAccesses in the worklist are killed by KillingDef.
     for (unsigned I = 0; I < ToCheck.size(); I++) {
       MemoryAccess *Current = ToCheck[I];
       if (State.SkipStores.count(Current))
         continue;
 
-      Optional<MemoryAccess *> MaybeDeadAccess = State.getDomMemoryDef(
-          KillingDef, Current, KillingLoc, KillingUndObj, ScanLimit,
-          WalkerStepLimit, IsMemTerm, PartialLimit);
+      Optional<DSEState::DomMemoryDefResult> MaybeDeadAccess =
+          State.getDomMemoryDef(KillingDef, Current, KillingLoc, KCache,
+                                ScanLimit, WalkerStepLimit, IsMemTerm,
+                                PartialLimit);
 
       if (!MaybeDeadAccess) {
         LLVM_DEBUG(dbgs() << "  finished walk\n");
         continue;
       }
 
-      MemoryAccess *DeadAccess = *MaybeDeadAccess;
+      MemoryAccess *DeadAccess = MaybeDeadAccess->Access;
       LLVM_DEBUG(dbgs() << " Checking if we can kill " << *DeadAccess);
       if (isa<MemoryPhi>(DeadAccess)) {
         LLVM_DEBUG(dbgs() << "\n  ... adding incoming values to worklist\n");
+        BasicBlock *PhiBlock = DeadAccess->getBlock();
+        unsigned PhiPO = State.PostOrderNumbers.lookup(PhiBlock);
         for (Value *V : cast<MemoryPhi>(DeadAccess)->incoming_values()) {
           MemoryAccess *IncomingAccess = cast<MemoryAccess>(V);
           BasicBlock *IncomingBlock = IncomingAccess->getBlock();
-          BasicBlock *PhiBlock = DeadAccess->getBlock();
 
           // We only consider incoming MemoryAccesses that come before the
           // MemoryPhi. Otherwise we could discover candidates that do not
           // strictly dominate our starting def.
-          if (State.PostOrderNumbers[IncomingBlock] >
-              State.PostOrderNumbers[PhiBlock])
+          if (State.PostOrderNumbers.lookup(IncomingBlock) > PhiPO)
             ToCheck.insert(IncomingAccess);
         }
         continue;
@@ -2012,7 +2143,7 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
       if (!DebugCounter::shouldExecute(MemorySSACounter))
         continue;
 
-      MemoryLocation DeadLoc = *State.getLocForWrite(DeadI);
+      MemoryLocation DeadLoc = *MaybeDeadAccess->Loc;
 
       if (IsMemTerm) {
         const Value *DeadUndObj = getUnderlyingObject(DeadLoc.Ptr);
@@ -2024,11 +2155,10 @@ static bool eliminateDeadStores(Function &F, AliasAnalysis &AA, MemorySSA &MSSA,
         ++NumFastStores;
         MadeChange = true;
       } else {
-        // Check if DeadI overwrites KillingI.
-        int64_t KillingOffset = 0;
-        int64_t DeadOffset = 0;
-        OverwriteResult OR = State.isOverwrite(
-            KillingI, DeadI, KillingLoc, DeadLoc, KillingOffset, DeadOffset);
+        // Reuse overwrite analysis computed during getDomMemoryDef.
+        int64_t KillingOffset = MaybeDeadAccess->KillingOffset;
+        int64_t DeadOffset = MaybeDeadAccess->DeadOffset;
+        OverwriteResult OR = MaybeDeadAccess->OR;
         if (OR == OW_MaybePartial) {
           auto Iter = State.IOLs.insert(
               std::make_pair<BasicBlock *, InstOverlapIntervalsTy>(

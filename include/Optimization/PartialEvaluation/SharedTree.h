@@ -92,22 +92,16 @@ ChildType *
 SharedTreeNode<ChildType, ExtraState>::getReadableStoreFor(uint32_t idx,
                                                            uint32_t height) {
 
-  uint32_t nextChild =
-      (idx >> (height * HEAPTREEORDERLOG2)) & (HEAPTREEORDER - 1);
-
-  if (!children[nextChild])
-    return 0;
-
-  if (height == 0) {
-
-    // Our children are leaves.
-    return (ChildType *)children[nextChild];
-
-  } else {
-
-    // Walk further down the tree.
-    return ((SharedTreeNode *)children[nextChild])
-        ->getReadableStoreFor(idx, height - 1);
+  SharedTreeNode *cur = this;
+  for (uint32_t h = height;; --h) {
+    uint32_t nextChild =
+        (idx >> (h * HEAPTREEORDERLOG2)) & (HEAPTREEORDER - 1);
+    void *c = cur->children[nextChild];
+    if (!c)
+      return 0;
+    if (h == 0)
+      return (ChildType *)c;
+    cur = (SharedTreeNode *)c;
   }
 }
 
@@ -116,30 +110,24 @@ ChildType *SharedTreeNode<ChildType, ExtraState>::getOrCreateStoreFor(
     uint32_t idx, uint32_t height, bool *isNewStore) {
 
   // This node already known writable.
-
-  uint32_t nextChild =
-      (idx >> (height * HEAPTREEORDERLOG2)) & (HEAPTREEORDER - 1);
-
-  if (height == 0) {
-
-    bool mustCreate = *isNewStore = (children[nextChild] == 0);
-    if (mustCreate)
-      children[nextChild] = new ChildType();
-    return (ChildType *)children[nextChild];
-
-  } else {
-
+  SharedTreeNode *cur = this;
+  for (uint32_t h = height; h != 0; --h) {
+    uint32_t nextChild =
+        (idx >> (h * HEAPTREEORDERLOG2)) & (HEAPTREEORDER - 1);
     SharedTreeNode *child;
-
-    if (!children[nextChild])
+    if (!cur->children[nextChild])
       child = new SharedTreeNode();
     else
       child =
-          ((SharedTreeNode *)children[nextChild])->getWritableNode(height - 1);
-
-    children[nextChild] = child;
-    return child->getOrCreateStoreFor(idx, height - 1, isNewStore);
+          ((SharedTreeNode *)cur->children[nextChild])->getWritableNode(h - 1);
+    cur->children[nextChild] = child;
+    cur = child;
   }
+  uint32_t leafChild = idx & (HEAPTREEORDER - 1);
+  bool mustCreate = *isNewStore = (cur->children[leafChild] == 0);
+  if (mustCreate)
+    cur->children[leafChild] = new ChildType();
+  return (ChildType *)cur->children[leafChild];
 }
 
 template <class ChildType, class ExtraState>
@@ -246,11 +234,15 @@ void SharedTreeNode<ChildType, ExtraState>::mergeHeaps(
 
         if ((!*it) || !((*it)->children[i])) {
 
-          if (height == 0)
-            delete ((ChildType *)children[i]);
-          else
+          if (height == 0) {
+            ChildType *child = (ChildType *)children[i];
+            child->dropReference();
+            delete child;
+          } else {
             ((SharedTreeNode *)children[i])
-                ->dropReference(idx + i, height - 1, 0);
+                ->dropReference(idx + (i << (height * HEAPTREEORDERLOG2)),
+                                height - 1, 0);
+          }
           children[i] = 0;
         }
       }
@@ -353,24 +345,27 @@ void SharedTreeNode<ChildType, ExtraState>::mergeHeaps(
 
       // Recursively merge this child.
       // CoW break this subtree if necessary.
+      void *origChild = children[i];
       children[i] =
           ((SharedTreeNode *)children[i])->getWritableNode(height - 1);
 
       uint32_t newIdx = idx | (i << (HEAPTREEORDERLOG2 * height));
       SmallVector<SharedTreeNode *, 4> otherChildren;
-      for (SmallVector<void **, 4>::iterator it = incomingPtrs.begin(),
-                                             itend = incomingPtrs.end();
-           it != itend; ++it) {
+      for (SmallVector<void **, 4>::iterator it = incomingPtrs.begin();
+           it != uniqend; ++it) {
 
+        if (*it == &(children[i]))
+          continue;
         if (!*it)
           otherChildren.push_back(0);
-        else
+        else if (**it != origChild)
           otherChildren.push_back((SharedTreeNode *)**it);
       }
 
-      ((SharedTreeNode *)children[i])
-          ->mergeHeaps(otherChildren, allOthersClobbered, height - 1, newIdx,
-                       visitor);
+      if (!otherChildren.empty())
+        ((SharedTreeNode *)children[i])
+            ->mergeHeaps(otherChildren, allOthersClobbered, height - 1, newIdx,
+                         visitor);
     }
   }
 }
@@ -421,16 +416,9 @@ template <class ChildType, class ExtraState> struct SharedTreeRoot {
 
 static inline uint32_t getRequiredHeight(uint32_t idx) {
 
-  uint32_t height = 0;
-
-  do {
-
-    idx >>= HEAPTREEORDERLOG2;
-    ++height;
-
-  } while (idx);
-
-  return height;
+  if (idx == 0)
+    return 1;
+  return ((31u - llvm::countLeadingZeros(idx)) / HEAPTREEORDERLOG2) + 1u;
 }
 
 template <class ChildType, class ExtraState>
@@ -446,7 +434,7 @@ ChildType *SharedTreeRoot<ChildType, ExtraState>::getReadableStoreFor(
   if (idx < 0)
     return 0;
 
-  if (getRequiredHeight(idx) > height)
+  if (mustGrowFor((uint32_t)idx))
     return 0;
 
   // OK search:
@@ -651,7 +639,16 @@ bool SharedStoreMap<ChildType, ExtraState>::dropReference(
     ret = true;
 
     LFV3(errs() << "Local map " << this << " freed\n");
-    clear(stack_depth, simplified);
+    uint32_t i = 0;
+    for (typename std::vector<ChildType>::iterator it = store.begin(),
+                                                   itend = store.end();
+         it != itend; ++it, ++i) {
+      if (!it->isValid())
+        continue;
+      if (simplified && it->derefWillAllowSimplify())
+        simplified->push_back(ShadowValue::getPtrIdx(stack_depth, i));
+      it->dropReference();
+    }
 
     delete this;
 
@@ -1013,6 +1010,10 @@ void MergeBlockVisitor<ChildType, ExtraState>::mergeHeaps(
   release_assert(incomingRoots[0]->heap.height != 0 &&
                  "If heaps differ at least one must be initialised!");
 
+  NodeType *origTargetRoot = toMap->heap.root;
+  uint32_t origTargetHeight = toMap->heap.height;
+  uint32_t maxHeight = incomingRoots[0]->heap.height;
+
   if (!toMap->heap.root) {
 
     // Target has no heap at all yet -- make one.
@@ -1027,18 +1028,20 @@ void MergeBlockVisitor<ChildType, ExtraState>::mergeHeaps(
   }
 
   // Grow the target heap to the tallest height seen.
-  if (toMap->heap.height != incomingRoots[0]->heap.height)
-    toMap->heap.growToHeight(incomingRoots[0]->heap.height);
+  if (toMap->heap.height != maxHeight)
+    toMap->heap.growToHeight(maxHeight);
 
   // Start the tree merge:
   SmallVector<NodeType *, 4> roots;
+  SmallVector<MapType *, 4> grownMaps;
   for (typename SmallVector<MapType *, 4>::iterator it = incomingRoots.begin();
        it != uniqend; ++it) {
 
-    if (toMap->heap.root == (*it)->heap.root)
+    MapType *thisMap = *it;
+    if (thisMap == toMap || toMap->heap.root == thisMap->heap.root ||
+        (thisMap->heap.root == origTargetRoot &&
+         thisMap->heap.height == origTargetHeight))
       continue;
-
-    LocalStoreMap<ChildType, ExtraState> *thisMap = *it;
 
     // Temporarily grow heaps that are shorter than the target to make the merge
     // easier to code. Leave their height attribute unchanged as an indicator we
@@ -1049,23 +1052,19 @@ void MergeBlockVisitor<ChildType, ExtraState>::mergeHeaps(
       uint32_t oldHeight = thisMap->heap.height;
       thisMap->heap.growToHeight(toMap->heap.height);
       thisMap->heap.height = oldHeight;
+      grownMaps.push_back(thisMap);
     }
 
     roots.push_back(thisMap->heap.root);
   }
 
-  toMap->heap.root->mergeHeaps(roots, toMap->allOthersClobbered,
-                               toMap->heap.height - 1, 0, this);
+  if (!roots.empty())
+    toMap->heap.root->mergeHeaps(roots, toMap->allOthersClobbered,
+                                 toMap->heap.height - 1, 0, this);
 
-  for (typename SmallVector<MapType *, 4>::iterator it = incomingRoots.begin();
-       it != uniqend; ++it) {
+  for (MapType *thisMap : grownMaps) {
 
-    if ((*it)->heap.height == 0)
-      continue;
-
-    LocalStoreMap<ChildType, ExtraState> *thisMap = *it;
-    uint32_t tempFramesToRemove =
-        incomingRoots[0]->heap.height - thisMap->heap.height;
+    uint32_t tempFramesToRemove = maxHeight - thisMap->heap.height;
 
     for (uint32_t i = 0; i < tempFramesToRemove; ++i) {
       NodeType *removeNode = thisMap->heap.root;
@@ -1101,8 +1100,9 @@ void MergeBlockVisitor<ChildType, ExtraState>::mergeFrames(
     return;
 
   // CoW break stack frame if necessary
+  FrameType *origToFrame = toMap->frames[idx];
   FrameType *mergeToFrame = toMap->frames[idx] =
-      toMap->frames[idx]->getWritableStoreMap();
+      origToFrame->getWritableStoreMap();
   std::vector<ChildType> &mergeToStore = mergeToFrame->store;
 
   InlineAttempt *thisFrameIA = mergeToFrame->IA;
@@ -1114,7 +1114,7 @@ void MergeBlockVisitor<ChildType, ExtraState>::mergeFrames(
        it != uniqend; ++it) {
 
     FrameType *mergeFromFrame = *it;
-    if (mergeFromFrame == mergeToFrame)
+    if (mergeFromFrame == mergeToFrame || mergeFromFrame == origToFrame)
       continue;
     std::vector<ChildType> &mergeFromStore = mergeFromFrame->store;
 
@@ -1181,7 +1181,7 @@ void MergeBlockVisitor<ChildType, ExtraState>::mergeFrames(
          incit != uniqend; ++incit) {
 
       SharedStoreMap<ChildType, ExtraState> *mergeFromFrame = *incit;
-      if (mergeFromFrame == mergeToFrame)
+      if (mergeFromFrame == mergeToFrame || mergeFromFrame == origToFrame)
         continue;
 
       ChildType *mergeFromLoc;
@@ -1192,13 +1192,18 @@ void MergeBlockVisitor<ChildType, ExtraState>::mergeFrames(
       else
         mergeFromLoc = &(ChildType::getEmptyStore());
 
+      if (ChildType::EQ(mergeFromLoc, mergeToLoc))
+        continue;
+
       incomingStores.push_back(mergeFromLoc);
     }
 
-    std::sort(incomingStores.begin(), incomingStores.end(), ChildType::LT);
-    /* typename SmallVector<ChildType*, 4>::iterator storeuniqend =  */
-    /*   std::unique(incomingStores.begin(), incomingStores.end(),
-     * ChildType::EQ); */
+    if (incomingStores.size() > 1) {
+      std::sort(incomingStores.begin(), incomingStores.end(), ChildType::LT);
+      auto storeuniqend = std::unique(incomingStores.begin(),
+                                      incomingStores.end(), ChildType::EQ);
+      incomingStores.erase(storeuniqend, incomingStores.end());
+    }
 
     for (typename SmallVector<ChildType *, 4>::iterator
              incit = incomingStores.begin(),
@@ -1221,6 +1226,13 @@ void MergeBlockVisitor<ChildType, ExtraState>::doMerge() {
 
   if (incomingBlocks.empty())
     return;
+
+  if (incomingBlocks.size() == 1) {
+    newMap = ChildType::getMapForBlock(incomingBlocks[0]);
+    if (verbose)
+      ExtraState::dump(newMap);
+    return;
+  }
 
   // Discard wholesale block duplicates:
   SmallVector<MapType *, 4> incomingStores;

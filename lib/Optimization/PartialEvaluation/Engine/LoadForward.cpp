@@ -50,11 +50,11 @@ static void checkIVSNull(ImprovedValSetSingle &IVS) {
 // out. They might describe a whole object, or if Underlying is set describe an
 // overlay atop that map.
 ImprovedValSetMulti::ImprovedValSetMulti(uint64_t ASize)
-    : ImprovedValSet(true), Map(GlobalIHP->IMapAllocator), MapRefCount(1),
+    : ImprovedValSet(true), Map(GlobalIHP->IMapAllocator),
       Underlying(0), CoveredBytes(0), AllocSize(ASize) {}
 
 ImprovedValSetMulti::ImprovedValSetMulti(const ImprovedValSetMulti &other)
-    : ImprovedValSet(true), Map(GlobalIHP->IMapAllocator), MapRefCount(1),
+    : ImprovedValSet(true), Map(GlobalIHP->IMapAllocator),
       Underlying(other.Underlying), CoveredBytes(other.CoveredBytes),
       AllocSize(other.AllocSize) {
 
@@ -115,13 +115,16 @@ bool IntegrationAttempt::tryResolveLoadFromVararg(ShadowInstruction *LoadI,
 
   // A special case: loading from a symbolic vararg:
 
-  ImprovedValSetSingle PtrPB;
-  if (!getImprovedValSetSingle(LoadI->getOperand(0), PtrPB))
+  ImprovedValSetSingle Scratch;
+  bool Init = false;
+  const ImprovedValSetSingle *PtrPB =
+      getImprovedValSetSingleRef(LoadI->getOperand(0), Scratch, Init);
+  if (!Init)
     return false;
 
-  if (PtrPB.SetType == ValSetTypeVarArg && PtrPB.Values.size() == 1) {
+  if (PtrPB->SetType == ValSetTypeVarArg && PtrPB->Values.size() == 1) {
 
-    ImprovedVal &IV = PtrPB.Values[0];
+    ImprovedVal IV = PtrPB->Values[0];
     if (IV.getVaArgType() != ImprovedVal::va_baseptr) {
 
       ShadowInstruction *PtrI = IV.V.getInst();
@@ -168,7 +171,7 @@ bool IntegrationAttempt::tryResolveLoadFromConstant(
 }
 
 // Check if PB is a set of definite pointers, potentially including nulls.
-static bool shouldMultiload(ImprovedValSetSingle &PB) {
+static bool shouldMultiload(const ImprovedValSetSingle &PB) {
 
   if (PB.isWhollyUnknown() || PB.Values.size() == 0)
     return false;
@@ -199,8 +202,9 @@ static bool shouldMultiload(ImprovedValSetSingle &PB) {
 }
 
 // Try to execute load LI which reads from a set of 2+ pointers.
-static bool tryMultiload(ShadowInstruction *LI, ImprovedValSet *&NewIV,
-                         std::string *report) {
+static bool tryMultiload(ShadowInstruction *LI,
+                         const ImprovedValSetSingle &LIPB,
+                         ImprovedValSet *&NewIV, std::string *report) {
 
   uint64_t LoadSize = GlobalTD->getTypeStoreSize(LI->getType());
 
@@ -208,9 +212,6 @@ static bool tryMultiload(ShadowInstruction *LI, ImprovedValSet *&NewIV,
   // pointers.
   ImprovedValSetSingle *NewPB = newIVS();
   NewIV = NewPB;
-
-  ImprovedValSetSingle LIPB;
-  getImprovedValSetSingle(LI->getOperand(0), LIPB);
 
   std::unique_ptr<raw_string_ostream> RSO(
       report ? new raw_string_ostream(*report) : 0);
@@ -238,14 +239,15 @@ static bool tryMultiload(ShadowInstruction *LI, ImprovedValSet *&NewIV,
 
     // Permit readValRange to allocate and return a multi if appropriate (i.e.
     // if it finds the desired range includes a non-scalar value)
-    readValRange(LIPB.Values[i].V, LIPB.Values[i].Offset, LoadSize, LI->parent,
+    ShadowValue PtrV = LIPB.Values[i].V;
+    readValRange(PtrV, LIPB.Values[i].Offset, LoadSize, LI->parent,
                  ThisPB, LIPB.Values.size() == 1 ? &ThisMulti : 0,
                  ThisError.get());
 
     // Sharing now contingent on this object!
     if (ThisMulti || !ThisPB.isWhollyUnknown()) {
 
-      LI->parent->IA->noteDependency(LIPB.Values[i].V);
+      LI->parent->IA->noteDependency(PtrV);
     }
 
     if (ThisMulti) {
@@ -289,7 +291,6 @@ bool IntegrationAttempt::tryForwardLoadPB(ShadowInstruction *LI,
                                           ImprovedValSet *&NewPB,
                                           bool &loadedVararg) {
 
-  ImprovedValSetSingle ConstResult;
   std::unique_ptr<std::string> error(pass->verboseOverdef ? new std::string()
                                                           : 0);
 
@@ -298,11 +299,13 @@ bool IntegrationAttempt::tryForwardLoadPB(ShadowInstruction *LI,
 
   bool ret;
 
-  ImprovedValSetSingle LoadPtrPB;
-  getImprovedValSetSingle(LI->getOperand(0), LoadPtrPB);
-  if (shouldMultiload(LoadPtrPB)) {
+  ImprovedValSetSingle Scratch;
+  bool Init = false;
+  const ImprovedValSetSingle *LoadPtrPB =
+      getImprovedValSetSingleRef(LI->getOperand(0), Scratch, Init);
+  if (shouldMultiload(*LoadPtrPB)) {
 
-    ret = tryMultiload(LI, NewPB, error.get());
+    ret = tryMultiload(LI, *LoadPtrPB, NewPB, error.get());
     if (ImprovedValSetSingle *NewIVS = dyn_cast<ImprovedValSetSingle>(NewPB)) {
 
       if (NewIVS->SetType == ValSetTypeVarArg)
@@ -321,10 +324,10 @@ bool IntegrationAttempt::tryForwardLoadPB(ShadowInstruction *LI,
     if (error.get()) {
       raw_string_ostream RSO(*error);
       RSO << "Load vague ";
-      printPB(RSO, LoadPtrPB, true);
+      printPB(RSO, *LoadPtrPB, true);
     }
 
-    if (LoadPtrPB.isOldValue()) {
+    if (LoadPtrPB->isOldValue()) {
       ImprovedValSetSingle *NewIVS = newIVS();
       NewPB = NewIVS;
       NewIVS->SetType = ValSetTypeOldOverdef;
@@ -510,14 +513,14 @@ LocStore *ShadowBB::getWritableStoreFor(ShadowValue &V, int64_t Offset,
     // depending on whether we're about to cover the whole store or not:
     if (writeWholeObject && willWriteSingleObject) {
       LFV3(errs() << "Create new store with blank single\n");
-      ret->store = new ImprovedValSetSingle();
+      ret->store = newIVS();
     } else {
       // Defer the rest of the multimap to the base object.
       ImprovedValSetMulti *M = new ImprovedValSetMulti(ASize);
       if (writeWholeObject) {
         M->Underlying = 0;
       } else if (localStore->allOthersClobbered) {
-        M->Underlying = new ImprovedValSetSingle(ValSetTypeUnknown, true);
+        M->Underlying = newOverdefIVS();
       } else {
         M->Underlying = 0;
         LFV3(errs() << "Create new store with multi based on " << M->Underlying
@@ -545,12 +548,18 @@ LocStore *ShadowBB::getWritableStoreFor(ShadowValue &V, int64_t Offset,
 
       // Might delete the Multi:
       M->dropReference();
-      ret->store = new ImprovedValSetSingle();
+      ret->store = newIVS();
       LFV3(errs() << "Free multi " << M << " and replace with single "
                   << ret->store << "\n");
 
     } else {
 
+      ImprovedValSetSingle *S = cast<ImprovedValSetSingle>(ret->store);
+      if (!S->isWritableSingle()) {
+        ImprovedValSetSingle *Copy = copyIVS(S);
+        S->dropReference();
+        ret->store = Copy;
+      }
       LFV3(errs() << "Retain existing single " << ret->store << "\n");
     }
 
@@ -698,8 +707,8 @@ void llvm::readValRangeFrom(ShadowValue &V, uint64_t Offset, uint64_t Size,
                             bool &shouldTryMulti, std::string *error) {
 
   const ImprovedValSetSingle *IVS = dyn_cast<ImprovedValSetSingle>(store);
-  uint64_t IVSSize = ReadBB->getAllocSize(V);
-  ImprovedValSetMulti *IVM;
+  uint64_t IVSSize = IVS ? ReadBB->getAllocSize(V) : 0;
+  ImprovedValSetMulti *IVM = nullptr;
   ImprovedValSetMulti::MapIt it;
 
   LFV3(errs() << "Read range " << Offset << "-" << (Offset + Size) << "\n");
@@ -1065,6 +1074,9 @@ bool ImprovedValSetSingle::coerceToType(Type *Target, uint64_t TargetSize,
     Values[i].V = ShadowValue(
         constFromBytes((unsigned char *)PV.partialBuf, Target, GlobalTD));
   }
+
+  if (Values.size() > 1)
+    std::sort(Values.begin(), Values.end());
 
   return true;
 }
@@ -1500,6 +1512,27 @@ void llvm::getIVSSubVals(const ImprovedValSetSingle &Src, uint64_t Offset,
 // Try to extract Src[Offset:Offset+Size] into Dest.
 void llvm::getIVSSubVal(const ImprovedValSetSingle &Src, uint64_t Offset,
                         uint64_t Size, ImprovedValSetSingle &Dest) {
+
+  if (Src.isWhollyUnknown() || Src.Values.size() == 0 ||
+      Src.SetType == ValSetTypeScalarSplat ||
+      Src.SetType == ValSetTypeVarArg) {
+    Dest = Src;
+    return;
+  }
+
+  if (Src.SetType != ValSetTypeScalar) {
+    if (Offset == 0 && Size == Src.Values[0].V.getValSize())
+      Dest = Src;
+    else
+      Dest.setOverdef();
+    return;
+  }
+
+  if (Src.Values.size() == 1 && Offset == 0 &&
+      Size == GlobalTD->getTypeStoreSize(Src.Values[0].V.getNonPointerType())) {
+    Dest = Src;
+    return;
+  }
 
   SmallVector<IVSRange, 4> Subvals;
   getIVSSubVals(Src, Offset, Size, 0, Subvals);
@@ -2022,6 +2055,9 @@ void llvm::truncateConstVal(ImprovedValSetMulti::MapIt &it, uint64_t off,
     }
   }
 
+  if (newVal.Values.size() > 1)
+    std::sort(newVal.Values.begin(), newVal.Values.end());
+
   uint64_t oldStart = it.start(), oldStop = it.stop();
   it.erase();
   it.insert(oldStart, oldStop, newVal);
@@ -2347,9 +2383,10 @@ void llvm::executeAllocInst(ShadowInstruction *SI, AllocData &AD,
   if (AllocType) {
     Constant *Undef = UndefValue::get(AllocType);
     ImprovedVal IV(ShadowValue(Undef), 0);
-    initVal = new ImprovedValSetSingle(IV, ValSetTypeScalar);
+    initVal = new (GlobalIHP->IVSAllocator.Allocate())
+        ImprovedValSetSingle(IV, ValSetTypeScalar);
   } else {
-    initVal = new ImprovedValSetSingle(ValSetTypeUnknown, true);
+    initVal = newOverdefIVS();
   }
 
   ShadowValue AllocSV = ShadowValue::getPtrIdx(frame, idx);
@@ -2780,6 +2817,7 @@ DenseMap<Function *, specialfunctions> llvm::SpecialFunctionMap;
 
 void llvm::initSpecialFunctionsMap(Module &M) {
 
+  SpecialFunctionMap.clear();
   if (Function *F1 = M.getFunction("malloc"))
     SpecialFunctionMap[F1] = SF_MALLOC;
   if (Function *F2 = M.getFunction("realloc"))
@@ -2792,6 +2830,24 @@ void llvm::initSpecialFunctionsMap(Module &M) {
     SpecialFunctionMap[F5] = SF_VACOPY;
   if (Function *F6 = M.getFunction("integrator_same_object"))
     SpecialFunctionMap[F6] = SF_SAMEOBJECT;
+
+  if (GlobalIHP) {
+    GlobalIHP->sysOpenFn = M.getFunction("open");
+    GlobalIHP->vfsFunctions.clear();
+    auto regVFS = [&](StringRef Name, LLPEAnalysisPass::VFSFnKind Kind) {
+      if (Function *Fn = M.getFunction(Name))
+        GlobalIHP->vfsFunctions[Fn] = Kind;
+    };
+    regVFS("read", LLPEAnalysisPass::VFS_READ);
+    regVFS("llseek", LLPEAnalysisPass::VFS_LSEEK);
+    regVFS("lseek", LLPEAnalysisPass::VFS_LSEEK);
+    regVFS("lseek64", LLPEAnalysisPass::VFS_LSEEK);
+    regVFS("close", LLPEAnalysisPass::VFS_CLOSE);
+    regVFS("stat", LLPEAnalysisPass::VFS_STAT);
+    regVFS("fstat", LLPEAnalysisPass::VFS_FSTAT);
+    regVFS("isatty", LLPEAnalysisPass::VFS_ISATTY);
+    regVFS("recvfrom", LLPEAnalysisPass::VFS_RECVFROM);
+  }
 }
 
 // Can Ptr alias objects that existed before the specialisation root was
@@ -2829,7 +2885,7 @@ static bool containsGlobalObjects(ImprovedValSetSingle &Ptr, ShadowBB *BB) {
 // of pointers or extent-list containing pointers.
 struct ReachableObjectVisitor {
 
-  SmallSet<ShadowValue, 8> seenObjects;
+  SmallDenseSet<ShadowValue, 16> seenObjects;
 
   virtual ~ReachableObjectVisitor() {}
 
@@ -2980,9 +3036,11 @@ static void setValueMayAliasOld(ShadowValue V, ShadowBB *BB) {
 
   } else {
 
-    ImprovedValSetSingle IVS;
-    getImprovedValSetSingle(V, IVS);
-    setObjectsMayAliasOld(IVS, BB);
+    ImprovedValSetSingle Scratch;
+    bool Init = false;
+    const ImprovedValSetSingle *IVS =
+        getImprovedValSetSingleRef(V, Scratch, Init);
+    setObjectsMayAliasOld(*IVS, BB);
   }
 }
 
@@ -3026,9 +3084,11 @@ static void setValueThreadGlobal(ShadowValue V, ShadowBB *BB) {
 
   } else {
 
-    ImprovedValSetSingle IVS;
-    getImprovedValSetSingle(V, IVS);
-    setObjectsThreadGlobal(IVS, BB);
+    ImprovedValSetSingle Scratch;
+    bool Init = false;
+    const ImprovedValSetSingle *IVS =
+        getImprovedValSetSingleRef(V, Scratch, Init);
+    setObjectsThreadGlobal(*IVS, BB);
   }
 }
 
@@ -3270,59 +3330,72 @@ void llvm::executeUnexpandedCall(ShadowInstruction *SI) {
 
 void ShadowBB::setAllObjectsMayAliasOld() {
 
+  if (localStore->es.noAliasOldObjects.empty() ||
+      localStore->es.noAliasOldObjects.ptr ==
+          localStore->es.unescapedObjects.ptr)
+    return;
+
   localStore = localStore->getWritableFrameList();
 
-  DenseSet<ShadowValue> *preservePtr[1] = {&localStore->es.unescapedObjects};
+  SharedShadowValueSet *preservePtr[1] = {&localStore->es.unescapedObjects};
 
-  intersectSets(&localStore->es.noAliasOldObjects,
-                MutableArrayRef<DenseSet<ShadowValue> *>(preservePtr));
+  intersectSharedSets(localStore->es.noAliasOldObjects,
+                      MutableArrayRef<SharedShadowValueSet *>(preservePtr));
 }
 
 void ShadowBB::setAllObjectsThreadGlobal() {
+
+  if (localStore->es.threadLocalObjects.empty() ||
+      localStore->es.threadLocalObjects.ptr ==
+          localStore->es.unescapedObjects.ptr)
+    return;
 
   localStore = localStore->getWritableFrameList();
 
   // Preserve unescaped objects from losing their thread-local status.
 
-  DenseSet<ShadowValue> *preservePtr[1] = {&localStore->es.unescapedObjects};
+  SharedShadowValueSet *preservePtr[1] = {&localStore->es.unescapedObjects};
 
-  intersectSets(&localStore->es.threadLocalObjects,
-                MutableArrayRef<DenseSet<ShadowValue> *>(preservePtr));
+  intersectSharedSets(localStore->es.threadLocalObjects,
+                      MutableArrayRef<SharedShadowValueSet *>(preservePtr));
 }
 
 // Clobber (overwrite with unknown) everything except the object-set Save.
 // This is used when e.g. writing through an unknown pointer, but one which is
 // known not to alias objects that predate specialistion, or not to alias
 // unescaped thread-local objects, or...
-void ShadowBB::clobberAllExcept(DenseSet<ShadowValue> &Save, bool verbose) {
+void ShadowBB::clobberAllExcept(const SharedShadowValueSet &Save,
+                                bool verbose) {
 
-  std::vector<std::pair<ShadowValue, ImprovedValSet *>> SaveVals;
+  SharedShadowValueSet SaveCopy = Save;
+  SmallVector<std::pair<ShadowValue, ImprovedValSet *>, 8> SaveVals;
 
-  for (DenseSet<ShadowValue>::iterator it = Save.begin(), itend = Save.end();
-       it != itend; ++it) {
+  if (const DenseSet<ShadowValue> *SaveSet = SaveCopy.getSet()) {
+    SaveVals.reserve(SaveSet->size());
+    for (DenseSet<ShadowValue>::const_iterator it = SaveSet->begin(),
+                                               itend = SaveSet->end();
+         it != itend; ++it) {
 
-    LocStore *CurrentVal = getReadableStoreFor(*it);
-    if (!CurrentVal)
-      CurrentVal = &LocStore::getEmptyStore();
-    SaveVals.push_back(
-        std::make_pair(*it, CurrentVal->store->getReadableCopy()));
-    if (verbose)
-      errs() << "Sparing " << itcache(*it) << "\n";
+      LocStore *CurrentVal = getReadableStoreFor(*it);
+      if (!CurrentVal)
+        CurrentVal = &LocStore::getEmptyStore();
+      SaveVals.push_back(
+          std::make_pair(*it, CurrentVal->store->getReadableCopy()));
+      if (verbose)
+        errs() << "Sparing " << itcache(*it) << "\n";
+    }
   }
 
   localStore = localStore->getEmptyMap();
   localStore->allOthersClobbered = true;
 
-  for (std::vector<std::pair<ShadowValue, ImprovedValSet *>>::iterator
-           it = SaveVals.begin(),
-           itend = SaveVals.end();
-       it != itend; ++it) {
+  for (auto &Entry : SaveVals) {
 
     bool isNew;
-    LocStore *newStore = getOrCreateStoreFor(it->first, &isNew);
+    LocStore *newStore = getOrCreateStoreFor(Entry.first, &isNew);
     release_assert(isNew);
 
-    newStore->store = it->second;
+    newStore->store = Entry.second;
   }
 }
 
@@ -3530,17 +3603,20 @@ void llvm::executeWriteInst(ShadowValue *Ptr, ImprovedValSetSingle &PtrSet,
             Type *newType =
                 WriteSI->parent->IA->getValueType(ValPB.Values[0].V);
 
-            if (ValPB.canCoerceToType(oldType, PtrSize, 0, false)) {
+            ImprovedValSetSingle TryVal = ValPB;
+            if (TryVal.coerceToType(oldType, PtrSize, 0, false)) {
 
-              ValPB.coerceToType(oldType, PtrSize, 0, false);
+              ValPB = std::move(TryVal);
               LFV3(errs() << "Read-modify-write failure coercing to type "
                           << (*oldType) << "\n");
 
-            } else if ((!ValPB.isWhollyUnknown()) && ValPB.Values.size() > 0 &&
-                       oldValSet.canCoerceToType(newType, PtrSize, 0, false)) {
+            } else if ((!ValPB.isWhollyUnknown()) && ValPB.Values.size() > 0) {
 
-              oldValSet.coerceToType(newType, PtrSize, 0, false);
-
+              ImprovedValSetSingle TryOld = oldValSet;
+              if (TryOld.coerceToType(newType, PtrSize, 0, false))
+                oldValSet = std::move(TryOld);
+              else
+                ValPB.setOverdef();
             } else {
               ValPB.setOverdef();
             }
@@ -3566,6 +3642,15 @@ void llvm::executeWriteInst(ShadowValue *Ptr, ImprovedValSetSingle &PtrSet,
 void llvm::propagateStoreFlags(ImprovedValSetSingle &PtrSet,
                                ImprovedValSetSingle &ValPB, ShadowBB *StoreBB) {
 
+  // Fast path: non-pointer values cannot leak pointers or change aliasing sets.
+  if (ValPB.isWhollyUnknown()) {
+    if (ValPB.SetType == ValSetTypeScalar)
+      return;
+  } else {
+    if (ValPB.SetType != ValSetTypePB)
+      return;
+  }
+
   // Propagate is-thread-local and may-alias-old-objects information
 
   bool targetMayAliasOld =
@@ -3573,11 +3658,10 @@ void llvm::propagateStoreFlags(ImprovedValSetSingle &PtrSet,
   bool targetIsThreadGlobal =
       PtrSet.isWhollyUnknown() || containsGlobalObjects(PtrSet, StoreBB);
 
-  if (ValPB.isWhollyUnknown()) {
+  if (!targetMayAliasOld && !targetIsThreadGlobal)
+    return;
 
-    // If we know the value is a non-pointer, this has no effect.
-    if (ValPB.SetType == ValSetTypeScalar)
-      return;
+  if (ValPB.isWhollyUnknown()) {
 
     if (targetMayAliasOld && !ValPB.isOldValue())
       StoreBB->setAllObjectsMayAliasOld();
@@ -3671,6 +3755,8 @@ static void scalarSplatToScalar(ImprovedValSetSingle &IVS, Type *targetType) {
 
   IVS.SetType = ValSetTypeScalar;
   IVS.coerceToType(targetType, GlobalTD->getTypeStoreSize(targetType), 0);
+  if (IVS.Values.size() > 1)
+    std::sort(IVS.Values.begin(), IVS.Values.end());
 }
 
 // Merge otherVal into consumeVal, using parameters expressed through Visitor
@@ -3780,6 +3866,13 @@ void LocStore::mergeStores(LocStore *mergeFromStore, LocStore *mergeToStore,
     if (ImprovedValSetSingle *IVS2 =
             dyn_cast<ImprovedValSetSingle>(mergeFromStore->store)) {
       LFV3(errs() << "Merge in another single\n");
+      if (*IVS == *IVS2)
+        return;
+      if (!IVS->isWritableSingle()) {
+        ImprovedValSetSingle *Copy = copyIVS(IVS);
+        IVS->dropReference();
+        mergeToStore->store = IVS = Copy;
+      }
       IVS->merge(*IVS2);
       return;
     }
@@ -4003,7 +4096,7 @@ void LocStore::mergeStores(LocStore *mergeFromStore, LocStore *mergeToStore,
 
       insertit.insert(finalit->first.first, finalit->first.second,
                       finalit->second);
-      insertit = newStore->Map.end();
+      ++insertit;
     }
 
     LFV3(errs() << "Merge result:\n");
@@ -4022,7 +4115,7 @@ void LocStore::simplifyStore(LocStore *LS) {
 
   while ((IVM = dyn_cast_or_null<ImprovedValSetMulti>(LS->store)) &&
          (IVM2 = dyn_cast_or_null<ImprovedValSetMulti>(IVM->Underlying)) &&
-         IVM->MapRefCount == 1 && IVM2->MapRefCount == 1) {
+         IVM->RefCount == 1 && IVM2->RefCount == 1) {
 
     /*
     errs() << "Simplify:\n";
@@ -4111,34 +4204,110 @@ void llvm::intersectSets(DenseSet<ShadowValue> *Target,
   Target->insert(toKeep.begin(), toKeep.end());
 }
 
+void llvm::intersectSharedSets(SharedShadowValueSet &Target,
+                               MutableArrayRef<SharedShadowValueSet *> Merge) {
+  if (Target.empty())
+    return;
+
+  SmallVector<const DenseSet<ShadowValue> *, 4> Distinct;
+  for (SharedShadowValueSet *Other : Merge) {
+    if (Other->empty()) {
+      Target.reset();
+      return;
+    }
+    if (Other->ptr == Target.ptr)
+      continue;
+    const DenseSet<ShadowValue> *S = Other->getSet();
+    if (llvm::find(Distinct, S) == Distinct.end())
+      Distinct.push_back(S);
+  }
+
+  if (Distinct.empty())
+    return;
+
+  if (Distinct.size() > 1) {
+    std::sort(Distinct.begin(), Distinct.end(), sizeLT);
+  }
+
+  const DenseSet<ShadowValue> *TargetSet = Target.getSet();
+  SmallVector<ShadowValue, 8> toKeep;
+
+  if (TargetSet->size() <= Distinct[0]->size()) {
+    bool AnyDropped = false;
+    for (const ShadowValue &V : *TargetSet) {
+      bool Keep = true;
+      for (const DenseSet<ShadowValue> *S : Distinct) {
+        if (!S->count(V)) {
+          Keep = false;
+          break;
+        }
+      }
+      if (Keep)
+        toKeep.push_back(V);
+      else
+        AnyDropped = true;
+    }
+    if (!AnyDropped)
+      return;
+  } else {
+    const DenseSet<ShadowValue> *Smallest = Distinct[0];
+    for (const ShadowValue &V : *Smallest) {
+      if (!TargetSet->count(V))
+        continue;
+      bool Keep = true;
+      for (size_t i = 1, e = Distinct.size(); i != e; ++i) {
+        if (!Distinct[i]->count(V)) {
+          Keep = false;
+          break;
+        }
+      }
+      if (Keep)
+        toKeep.push_back(V);
+    }
+    if (toKeep.size() == TargetSet->size())
+      return;
+  }
+
+  if (toKeep.empty()) {
+    Target.reset();
+    return;
+  }
+
+  if (Target.ptr->refCount == 1) {
+    DenseSet<ShadowValue> &T = Target.ptr->set;
+    T.clear();
+    T.insert(toKeep.begin(), toKeep.end());
+  } else {
+    auto *NewNode = new SharedShadowValueSet::Node();
+    NewNode->set.reserve(toKeep.size());
+    NewNode->set.insert(toKeep.begin(), toKeep.end());
+    Target.reset();
+    Target.ptr = NewNode;
+  }
+}
+
 // Debug dump functions:
 
 static void dumpSets(OrdinaryLocalStore *Map) {
 
   errs() << "Not-old:\n";
-  for (DenseSet<ShadowValue>::iterator it = Map->es.noAliasOldObjects.begin(),
-                                       itend = Map->es.noAliasOldObjects.end();
-       it != itend; ++it) {
-
-    errs() << itcache(*it) << "\n";
+  if (const DenseSet<ShadowValue> *S = Map->es.noAliasOldObjects.getSet()) {
+    for (const ShadowValue &V : *S)
+      errs() << itcache(V) << "\n";
   }
   errs() << "\n\n";
 
   errs() << "Thread-local:\n";
-  for (DenseSet<ShadowValue>::iterator it = Map->es.threadLocalObjects.begin(),
-                                       itend = Map->es.threadLocalObjects.end();
-       it != itend; ++it) {
-
-    errs() << itcache(*it) << "\n";
+  if (const DenseSet<ShadowValue> *S = Map->es.threadLocalObjects.getSet()) {
+    for (const ShadowValue &V : *S)
+      errs() << itcache(V) << "\n";
   }
   errs() << "\n\n";
 
   errs() << "Unescaped:\n";
-  for (DenseSet<ShadowValue>::iterator it = Map->es.unescapedObjects.begin(),
-                                       itend = Map->es.unescapedObjects.end();
-       it != itend; ++it) {
-
-    errs() << itcache(*it) << "\n";
+  if (const DenseSet<ShadowValue> *S = Map->es.unescapedObjects.getSet()) {
+    for (const ShadowValue &V : *S)
+      errs() << itcache(V) << "\n";
   }
   errs() << "\n\n";
 }
@@ -4156,31 +4325,31 @@ void OrdinaryStoreExtraState::doMerge(
 
   // All flag sets should be big-intersected.
 
-  {
+  if (!toMap->es.noAliasOldObjects.empty()) {
 
-    SmallVector<DenseSet<ShadowValue> *, 4> NAOSets;
+    SmallVector<SharedShadowValueSet *, 4> NAOSets;
     for (SmallVector<OrdinaryLocalStore *, 4>::iterator it = fromBegin;
          it != fromEnd; ++it)
       NAOSets.push_back(&(*it)->es.noAliasOldObjects);
-    intersectSets(&toMap->es.noAliasOldObjects, NAOSets);
+    intersectSharedSets(toMap->es.noAliasOldObjects, NAOSets);
   }
 
-  {
+  if (!toMap->es.threadLocalObjects.empty()) {
 
-    SmallVector<DenseSet<ShadowValue> *, 4> TLSets;
+    SmallVector<SharedShadowValueSet *, 4> TLSets;
     for (SmallVector<OrdinaryLocalStore *, 4>::iterator it = fromBegin;
          it != fromEnd; ++it)
       TLSets.push_back(&(*it)->es.threadLocalObjects);
-    intersectSets(&toMap->es.threadLocalObjects, TLSets);
+    intersectSharedSets(toMap->es.threadLocalObjects, TLSets);
   }
 
-  {
+  if (!toMap->es.unescapedObjects.empty()) {
 
-    SmallVector<DenseSet<ShadowValue> *, 4> EscSets;
+    SmallVector<SharedShadowValueSet *, 4> EscSets;
     for (SmallVector<OrdinaryLocalStore *, 4>::iterator it = fromBegin;
          it != fromEnd; ++it)
       EscSets.push_back(&(*it)->es.unescapedObjects);
-    intersectSets(&toMap->es.unescapedObjects, EscSets);
+    intersectSharedSets(toMap->es.unescapedObjects, EscSets);
   }
 
   if (verbose)
@@ -4194,6 +4363,41 @@ void OrdinaryStoreExtraState::doMerge(
 // becomes reachable on iteration 2.
 // TODO: invariants like that have been removed, so could probably drop the
 // return value and tests on same.
+bool llvm::mergeBlockStores(ShadowBB *BB, bool inLoopAnalyser) {
+
+  LFV3(errs() << "Start block store merge\n");
+
+  OrdinaryMerger V(BB->IA, BB->useSpecialVarargMerge, /* verbose = */ false);
+  BB->IA->visitNormalPredecessorsBW(BB, &V, /* ctx = */ 0);
+  V.doMerge();
+
+  if (!V.newMap) {
+    BB->localStore = 0;
+    return false;
+  }
+
+  BB->localStore = V.newMap;
+
+  FDStoreMerger FDV;
+  FDV.incomingBlocks = V.incomingBlocks;
+  FDV.doMerge();
+  BB->fdStore = FDV.newStore;
+
+  if (!inLoopAnalyser) {
+    TLMerger TLV(BB->IA, false);
+    TLV.incomingBlocks = V.incomingBlocks;
+    TLV.doMerge();
+    BB->tlStore = TLV.newMap;
+
+    DSEMerger DSEV(BB->IA, false);
+    DSEV.incomingBlocks = V.incomingBlocks;
+    DSEV.doMerge();
+    BB->dseStore = DSEV.newMap;
+  }
+
+  return true;
+}
+
 bool llvm::doBlockStoreMerge(ShadowBB *BB) {
 
   // We're entering BB; one or more live predecessor blocks exist and we must
@@ -4225,7 +4429,10 @@ bool llvm::doBlockStoreMerge(ShadowBB *BB) {
 
   BB->localStore = V.newMap;
 
-  doBlockFDStoreMerge(BB);
+  FDStoreMerger FDV;
+  FDV.incomingBlocks = V.incomingBlocks;
+  FDV.doMerge();
+  BB->fdStore = FDV.newStore;
 
   return true;
 }
@@ -4317,5 +4524,6 @@ ShadowInstruction *IntegrationAttempt::getAllocInst(ShadowValue V) {
   return AD->allocValue.u.I;
 }
 
-static ImprovedValSetSingle NormalEmptyMap(ValSetTypeDeallocated, false);
+static ImprovedValSetSingle NormalEmptyMap(ValSetTypeDeallocated, false,
+                                           UINT32_MAX);
 LocStore llvm::NormalEmptyMapPtr(&NormalEmptyMap);

@@ -48,10 +48,10 @@ endfunction()
 
 check_selection(all all ON
   "alias;checker;dataflow;optimization;solver;verifier;ir;cfl"
-  "alias;analysis;checker;cfl;concurrency;dataflow;fuzzing;ir;security;solvers;symbolicexecution;transform;utils;verification")
+  "alias;analysis;checker;cfl;concurrency;dataflow;fuzzing;ir;optimization;security;solvers;symbolicexecution;transform;utils;verification")
 check_selection(all all OFF
   "alias;checker;dataflow;optimization;solver;verifier;ir"
-  "alias;analysis;checker;concurrency;dataflow;fuzzing;ir;security;solvers;symbolicexecution;transform;utils;verification")
+  "alias;analysis;checker;concurrency;dataflow;fuzzing;ir;optimization;security;solvers;symbolicexecution;transform;utils;verification")
 check_selection("" "" ON "" "")
 check_selection("Alias;IR;Alias" "Concurrency;alias/aliaswrapper;Concurrency" OFF
   "alias;ir" "concurrency;alias/aliaswrapper")

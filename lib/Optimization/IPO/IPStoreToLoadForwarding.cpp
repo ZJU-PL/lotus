@@ -2,32 +2,16 @@
 // Walks MemorySSA def-use chains to find a unique reaching store value for the
 // same pointer. If exactly one value is found and no conflicts are seen, the
 // load is replaced with that value.
-//
-// Pseudocode:
-//   for each shadow.mem.load + following Load L:
-//     targetPtr = stripCasts(L.ptr)
-//     BFS over MemorySSA value starting at TLVar of load:
-//       - on shadow.mem.store -> capture Store value if pointer matches target
-//       - on shadow.mem.arg.mod/ref_mod/new -> follow non-primed (arg 1)
-//       - on shadow.mem.in -> jump to callers via shadow.mem.arg.primed(idx)
-//       - on shadow.mem.out -> follow users in callee (return path)
-//       - on PHI -> visit operands
-//       - on arg.init/global.init/ref -> stop (base/unsupported)
-//     if exactly one reaching value, rewrite L to that value and drop load call
 
 //===----------------------------------------------------------------------===//
 /// @file IPStoreToLoadForwarding.cpp
 /// @brief Inter-procedural Store-to-Load Forwarding pass implementation
-///
-/// This file implements an inter-procedural store-to-load forwarding pass
-/// that replaces load instructions with the value from a preceding store
-/// when it can be proven that the store reaches the load.
-///
-/// The pass uses MemorySSA def-use chain traversal to find reaching stores
-/// across function boundaries, enabling forward propagation of stored values.
-///
 ///===----------------------------------------------------------------------===//
 
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/DenseSet.h"
+#include "llvm/ADT/Optional.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/Instructions.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -38,9 +22,10 @@
 #include "llvm/Support/raw_ostream.h"
 
 #include "IR/ShadowMemSSA/ShadowMemSSA.h"
+#include "ShadowMemIPOHelpers.h"
 
-#include <deque>
-#include <unordered_set>
+#include <algorithm>
+#include <tuple>
 
 namespace previrt {
 namespace transforms {
@@ -54,282 +39,352 @@ static cl::opt<bool> OnlySingletonForward(
     cl::init(true));
 
 namespace {
-static const Function *findCalledFunction(const CallBase *MemSsaCB) {
-  if (!MemSsaCB) {
-    return nullptr;
-  }
-  const Instruction *I = MemSsaCB;
-  for (auto It = I->getIterator(), End = I->getParent()->end(); It != End;
-       ++It) {
-    if (const auto *CB = dyn_cast<CallBase>(&*It)) {
-      const Function *Called = CB->getCalledFunction();
-      if (!Called) {
-        continue;
-      }
-      if (Called->getName().startswith("shadow.mem")) {
-        continue;
-      }
-      return Called;
-    }
-  }
-  return nullptr;
-}
 
-/// @brief State structure for tracking store-to-load forwarding search
-struct ForwardSearchState {
-  /// @brief The target pointer being searched for
+struct QueryKey {
+  const Value *StartVal;
   const Value *TargetPtr;
-  /// @brief The type of the value being loaded
-  Type *TargetTy;
-  /// @brief Reference to the MemorySSA calls manager
-  const ShadowMemSSACallsManager &MMan;
-  /// @brief Set to true if a conflict is detected during search
-  bool Conflict = false;
-  /// @brief The value from the reaching store, if found
-  const Value *ReachingStoreVal = nullptr;
+  const Type *TargetTy;
 
-  /// @brief Constructor
-  ForwardSearchState(const Value *Ptr, Type *Ty, const ShadowMemSSACallsManager &M)
-      : TargetPtr(Ptr), TargetTy(Ty), MMan(M) {}
-
-  /// @brief Merge a candidate store value into the state
-  /// @param Candidate The value from the store instruction
-  /// @param StorePtr The pointer used by the store (after stripPointerCasts)
-  /// @return true if the merge was successful, false otherwise
-  bool merge(const Value *Candidate, const Value *StorePtr) {
-    if (Conflict)
-      return false;
-    if (StorePtr != TargetPtr)
-      return false;
-    if (!Candidate || Candidate->getType() != TargetTy) {
-      Conflict = true;
-      return false;
-    }
-    if (!ReachingStoreVal) {
-      ReachingStoreVal = Candidate;
-      return true;
-    }
-    if (ReachingStoreVal != Candidate) {
-      Conflict = true;
-      return false;
-    }
-    return true;
+  bool operator==(const QueryKey &O) const {
+    return StartVal == O.StartVal && TargetPtr == O.TargetPtr &&
+           TargetTy == O.TargetTy;
   }
 };
 
-/// @brief Add an instruction to the search queue if valid
-static void enqueueIfInstruction(std::deque<const Value *> &Q, const Value *V) {
-  if (dyn_cast_or_null<const Instruction>(V)) {
-    Q.push_back(V);
-  }
-}
+} // namespace
+} // namespace transforms
+} // namespace previrt
 
-/// @brief Get the next non-debug instruction after the given instruction
+namespace llvm {
+template <> struct DenseMapInfo<previrt::transforms::QueryKey> {
+  static previrt::transforms::QueryKey getEmptyKey() {
+    return {DenseMapInfo<const Value *>::getEmptyKey(), nullptr, nullptr};
+  }
+  static previrt::transforms::QueryKey getTombstoneKey() {
+    return {DenseMapInfo<const Value *>::getTombstoneKey(), nullptr, nullptr};
+  }
+  static unsigned getHashValue(const previrt::transforms::QueryKey &K) {
+    return detail::combineHashValue(
+        detail::combineHashValue(
+            DenseMapInfo<const Value *>::getHashValue(K.StartVal),
+            DenseMapInfo<const Value *>::getHashValue(K.TargetPtr)),
+        DenseMapInfo<const Type *>::getHashValue(K.TargetTy));
+  }
+  static bool isEqual(const previrt::transforms::QueryKey &A,
+                      const previrt::transforms::QueryKey &B) {
+    return A == B;
+  }
+};
+} // namespace llvm
+
+namespace previrt {
+namespace transforms {
+namespace {
+
 static const Instruction *nextNonDebugInst(const Instruction *I) {
   if (!I)
     return nullptr;
   auto It = std::next(I->getIterator());
   auto End = I->getParent()->end();
-  while (It != End && isa<DbgInfoIntrinsic>(&*It)) {
+  while (It != End && isa<DbgInfoIntrinsic>(&*It))
     ++It;
-  }
   return (It == End) ? nullptr : &*It;
 }
 
-/// @brief Explore callers when a shadow.mem.in node is encountered.
-///
-static void exploreFunIn(const CallBase *CB, const Function *F, unsigned Idx,
-                         ForwardSearchState &State,
-                         std::deque<const Value *> &Q) {
-  (void)CB;
-  for (const Use &U : F->uses()) {
-    const User *Usr = U.getUser();
-    const CallBase *CI = dyn_cast<CallBase>(Usr);
-    if (!CI)
-      continue;
-    // Only handle direct calls where the callee is exactly F.
-    if (CI->getCalledFunction() != F)
-      continue;
-    const analysis::ShadowMemSSACallSite *CS = State.MMan.getCallSite(CI);
-    if (!CS)
-      continue;
-    if (Idx >= CS->numParams())
-      continue;
-    enqueueIfInstruction(Q, CS->getPrimed(Idx));
+class ForwardingSolver {
+  detail::ShadowMemFnTable &Fns;
+  detail::LazyShadowMemIndex &Index;
+  bool SingletonOnly;
+
+  SmallVector<const Value *, 64> Q;
+  DenseSet<const Value *> Visited;
+  DenseMap<const Function *, SmallVector<const CallBase *, 4>> DirectCallers;
+  DenseMap<const CallBase *, const StoreInst *> ShadowStoreToSI;
+  DenseMap<QueryKey, Optional<const Value *>> QueryCache;
+
+  const SmallVector<const CallBase *, 4> &getDirectCallers(const Function *F) {
+    auto It = DirectCallers.find(F);
+    if (It != DirectCallers.end())
+      return It->second;
+    SmallVector<const CallBase *, 4> Callers;
+    for (const Use &U : F->uses()) {
+      const auto *CI = dyn_cast<CallBase>(U.getUser());
+      if (CI && CI->getCalledFunction() == F)
+        Callers.push_back(CI);
+    }
+    return DirectCallers.try_emplace(F, std::move(Callers)).first->second;
   }
-}
 
-/// @brief Find the reaching store value for a load instruction via backward BFS.
-///
-static bool findReachingStore(const Value *StartVal,
-                              ForwardSearchState &State) {
-  std::deque<const Value *> Q;
-  std::unordered_set<const Value *> Visited;
-  enqueueIfInstruction(Q, StartVal);
+  const StoreInst *getStoreForShadowStore(const CallBase *CB) {
+    auto It = ShadowStoreToSI.find(CB);
+    if (It != ShadowStoreToSI.end())
+      return It->second;
+    const auto *SI = dyn_cast_or_null<StoreInst>(nextNonDebugInst(CB));
+    ShadowStoreToSI[CB] = SI;
+    return SI;
+  }
 
-  while (!Q.empty() && !State.Conflict) {
-    const Value *V = Q.front();
-    Q.pop_front();
-    if (!Visited.insert(V).second)
-      continue;
+  void enqueueIfInstruction(const Value *V) {
+    if (V && isa<Instruction>(V) && Visited.insert(V).second)
+      Q.push_back(V);
+  }
 
-    if (const CallBase *CB = dyn_cast<CallBase>(V)) {
-      if (isShadowMemStore(CB, OnlySingletonForward)) {
-        if (const Instruction *Next = nextNonDebugInst(CB)) {
-          if (const auto *SI = dyn_cast<StoreInst>(Next)) {
-            const Value *StorePtr =
-                SI->getPointerOperand()->stripPointerCasts();
-            State.merge(SI->getValueOperand(), StorePtr);
-          }
-        }
-        continue;
+public:
+  ForwardingSolver(detail::ShadowMemFnTable &Table,
+                   detail::LazyShadowMemIndex &Idx, bool OnlySingleton)
+      : Fns(Table), Index(Idx), SingletonOnly(OnlySingleton) {}
+
+  void invalidateCache() { QueryCache.clear(); }
+
+  const Value *findReachingStore(const Value *StartVal, const Value *TargetPtr,
+                                 Type *TargetTy) {
+    QueryKey Key{StartVal, TargetPtr, TargetTy};
+    auto CacheIt = QueryCache.find(Key);
+    if (CacheIt != QueryCache.end())
+      return CacheIt->second.getValueOr(nullptr);
+
+    Q.clear();
+    Visited.clear();
+    bool Conflict = false;
+    const Value *ReachingStoreVal = nullptr;
+
+    auto mergeStore = [&](const Value *Candidate, const Value *StorePtr) {
+      if (Conflict || StorePtr != TargetPtr)
+        return;
+      if (!Candidate || Candidate->getType() != TargetTy) {
+        Conflict = true;
+        return;
       }
-
-      if (isShadowMemArgMod(CB, OnlySingletonForward) ||
-          isShadowMemArgRefMod(CB, OnlySingletonForward) ||
-          isShadowMemArgNew(CB, OnlySingletonForward)) {
-        const int64_t Idx = getShadowMemParamIdx(CB);
-        const Function *Callee = findCalledFunction(CB);
-        if (Idx >= 0 && Callee) {
-          if (const ShadowMemSSAFunction *CalleeInfo =
-                  State.MMan.getFunction(Callee)) {
-            enqueueIfInstruction(
-                Q, CalleeInfo->getOutFormal(static_cast<unsigned>(Idx)));
-          }
-        }
-        // For mod/ref_mod, the pre-call state is also a possible reaching def.
-        if (!isShadowMemArgNew(CB, OnlySingletonForward)) {
-          enqueueIfInstruction(
-              Q, getShadowMemParamNonPrimed(CB, OnlySingletonForward));
-        }
-        continue;
+      if (!ReachingStoreVal) {
+        ReachingStoreVal = Candidate;
+        return;
       }
+      if (ReachingStoreVal != Candidate)
+        Conflict = true;
+    };
 
-      if (isShadowMemFunIn(CB, OnlySingletonForward)) {
-        int64_t Idx = getShadowMemParamIdx(CB);
-        if (Idx >= 0) {
-          exploreFunIn(CB, CB->getFunction(), static_cast<unsigned>(Idx), State,
-                       Q);
-        }
-        continue;
-      }
+    enqueueIfInstruction(StartVal);
 
-      if (isShadowMemFunOut(CB, OnlySingletonForward)) {
-        int64_t Idx = getShadowMemParamIdx(CB);
-        if (Idx < 0) {
-          State.Conflict = true;
-          continue;
-        }
-        enqueueIfInstruction(Q, CB->getArgOperand(1));
-        const ShadowMemSSAFunction *FunInfo = State.MMan.getFunction(CB->getFunction());
-        if (!FunInfo) {
-          State.Conflict = true;
-          continue;
-        }
-        const Value *InFormal = FunInfo->getInFormal(static_cast<unsigned>(Idx));
-        enqueueIfInstruction(Q, InFormal);
-        for (const Use &U : CB->getFunction()->uses()) {
-          const CallBase *Caller = dyn_cast<CallBase>(U.getUser());
-          if (!Caller || Caller->getCalledFunction() != CB->getFunction()) {
+    for (size_t Head = 0; Head < Q.size() && !Conflict; ++Head) {
+      const Value *V = Q[Head];
+
+      if (const auto *CB = dyn_cast<CallBase>(V)) {
+        const ShadowMemOp Op = Fns.classify(CB);
+        if (Op != ShadowMemOp::NON_MEM_SSA &&
+            detail::ShadowMemFnTable::matchesSingleton(CB, Op, SingletonOnly)) {
+          switch (Op) {
+          case ShadowMemOp::MEM_SSA_STORE: {
+            if (const StoreInst *SI = getStoreForShadowStore(CB)) {
+              const Value *StorePtr =
+                  SI->getPointerOperand()->stripPointerCasts();
+              mergeStore(SI->getValueOperand(), StorePtr);
+            }
             continue;
           }
-          const ShadowMemSSACallSite *CS = State.MMan.getCallSite(Caller);
-          if (!CS) {
-            State.Conflict = true;
+          case ShadowMemOp::MEM_SSA_ARG_MOD:
+          case ShadowMemOp::MEM_SSA_ARG_REF_MOD:
+          case ShadowMemOp::MEM_SSA_ARG_NEW: {
+            const int64_t Idx = detail::ShadowMemFnTable::getParamIdx(CB);
+            const Function *Callee = Index.findCalledFunction(CB);
+            if (Idx >= 0 && Callee) {
+              if (const detail::LocalFunSummary *CalleeInfo =
+                      Index.getFunction(Callee)) {
+                enqueueIfInstruction(
+                    CalleeInfo->getOutFormal(static_cast<unsigned>(Idx)));
+              }
+            }
+            if (Op != ShadowMemOp::MEM_SSA_ARG_NEW)
+              enqueueIfInstruction(CB->getArgOperand(1));
             continue;
           }
-          if (static_cast<unsigned>(Idx) >= CS->numParams()) {
+          case ShadowMemOp::MEM_SSA_FUN_IN: {
+            const int64_t Idx = detail::ShadowMemFnTable::getParamIdx(CB);
+            if (Idx >= 0) {
+              const unsigned UIdx = static_cast<unsigned>(Idx);
+              for (const CallBase *CI : getDirectCallers(CB->getFunction())) {
+                const detail::LocalCallSiteSummary *CS = Index.getCallSite(CI);
+                if (!CS || UIdx >= CS->numParams())
+                  continue;
+                const detail::LocalActualParam &Param = CS->param(UIdx);
+                assert(Param.isRefMod(SingletonOnly) ||
+                       Param.isMod(SingletonOnly) ||
+                       Param.isNew(SingletonOnly));
+                enqueueIfInstruction(Param.getPrimed(SingletonOnly));
+              }
+            }
             continue;
           }
-          if (!CS->isMod(static_cast<unsigned>(Idx)) &&
-              !CS->isRefMod(static_cast<unsigned>(Idx)) &&
-              !CS->isNew(static_cast<unsigned>(Idx))) {
+          case ShadowMemOp::MEM_SSA_FUN_OUT: {
+            const int64_t Idx = detail::ShadowMemFnTable::getParamIdx(CB);
+            if (Idx < 0) {
+              Conflict = true;
+              continue;
+            }
+            const unsigned UIdx = static_cast<unsigned>(Idx);
+            enqueueIfInstruction(CB->getArgOperand(1));
+            const detail::LocalFunSummary *FunInfo =
+                Index.getFunction(CB->getFunction());
+            if (!FunInfo) {
+              Conflict = true;
+              continue;
+            }
+            enqueueIfInstruction(FunInfo->getInFormal(UIdx));
+            for (const CallBase *Caller : getDirectCallers(CB->getFunction())) {
+              const detail::LocalCallSiteSummary *CS =
+                  Index.getCallSite(Caller);
+              if (!CS) {
+                Conflict = true;
+                continue;
+              }
+              if (UIdx >= CS->numParams())
+                continue;
+              const detail::LocalActualParam &Param = CS->param(UIdx);
+              if (!Param.isMod(SingletonOnly) &&
+                  !Param.isRefMod(SingletonOnly) &&
+                  !Param.isNew(SingletonOnly))
+                continue;
+              enqueueIfInstruction(Param.getNonPrimed(SingletonOnly));
+            }
             continue;
           }
-          enqueueIfInstruction(Q, CS->getNonPrimed(static_cast<unsigned>(Idx)));
+          case ShadowMemOp::MEM_SSA_ARG_INIT:
+          case ShadowMemOp::MEM_SSA_GLOBAL_INIT:
+          case ShadowMemOp::MEM_SSA_ARG_REF:
+            continue;
+          default:
+            break;
+          }
         }
-        continue;
       }
 
-      if (isShadowMemArgInit(CB, OnlySingletonForward) ||
-          isShadowMemGlobalInit(CB, OnlySingletonForward) ||
-          isShadowMemArgRef(CB, OnlySingletonForward)) {
-        // Base cases: arg.init and global.init are initial values (no
-        // preceding store to forward). arg.ref is a read-only use — no store.
-        // Stop BFS here.
-        continue;
+      if (const auto *PN = dyn_cast<PHINode>(V)) {
+        for (const Value *OpVal : PN->incoming_values())
+          enqueueIfInstruction(OpVal);
       }
     }
 
-    if (const PHINode *PN = dyn_cast<PHINode>(V)) {
-      for (const Value *Op : PN->incoming_values())
-        enqueueIfInstruction(Q, Op);
-    }
+    const Value *Result = (!Conflict && ReachingStoreVal) ? ReachingStoreVal
+                                                          : nullptr;
+    QueryCache[Key] =
+        Result ? Optional<const Value *>(Result) : Optional<const Value *>();
+    return Result;
   }
+};
 
-  return State.ReachingStoreVal && !State.Conflict;
-}
 } // namespace
 
-/// @brief Inter-procedural Store-to-Load Forwarding pass
-///
-/// This pass replaces load instructions with the value from a preceding store
-/// when it can be proven that the store's value reaches the load. The pass
-/// performs interprocedural analysis by walking MemorySSA def-use chains
-/// across function boundaries.
 class IPStoreToLoadForwarding : public ModulePass {
 public:
-  /// @brief Unique pass identifier
   static char ID;
 
-  /// @brief Default constructor
   IPStoreToLoadForwarding() : ModulePass(ID) {}
 
-  /// @brief Run the store-to-load forwarding pass on a module
-  /// @param M The LLVM module to process
-  /// @return true if any loads were forwarded, false otherwise
   bool runOnModule(Module &M) override {
     if (M.begin() == M.end())
       return false;
 
-    unsigned NumForwarded = 0;
-    ShadowMemSSACallsManager MMan(M, *this, OnlySingletonForward);
+    Function *ShadowLoadFn = M.getFunction("shadow.mem.load");
+    if (!ShadowLoadFn || ShadowLoadFn->use_empty())
+      return false;
 
+    const bool SingletonOnly = OnlySingletonForward;
+
+    // Collect qualifying (shadow.mem.load, LoadInst) pairs directly via
+    // use-list without scanning instructions of unrelated functions/blocks.
+    struct LoadCand {
+      CallBase *CB;
+      LoadInst *LI;
+    };
+    DenseMap<BasicBlock *, SmallVector<LoadCand, 4>> BBToLoads;
+    DenseMap<Function *, unsigned> FuncCandBBCount;
+
+    for (User *U : ShadowLoadFn->users()) {
+      auto *CB = dyn_cast<CallBase>(U);
+      if (!CB || CB->getCalledFunction() != ShadowLoadFn)
+        continue;
+      if (!detail::ShadowMemFnTable::matchesSingleton(
+              CB, ShadowMemOp::MEM_SSA_LOAD, SingletonOnly))
+        continue;
+      BasicBlock *BB = CB->getParent();
+      auto NextIt = std::next(CB->getIterator());
+      if (NextIt == BB->end())
+        continue;
+      auto *LI = dyn_cast<LoadInst>(&*NextIt);
+      if (!LI)
+        continue;
+      auto &Vec = BBToLoads[BB];
+      if (Vec.empty())
+        ++FuncCandBBCount[BB->getParent()];
+      Vec.push_back({CB, LI});
+    }
+
+    if (FuncCandBBCount.empty())
+      return false;
+
+    detail::ShadowMemFnTable Fns(M);
+    detail::LazyShadowMemIndex Index(Fns, SingletonOnly);
+    ForwardingSolver Solver(Fns, Index, SingletonOnly);
+    unsigned NumForwarded = 0;
+
+    // Process functions and blocks in deterministic module order, sorting
+    // multi-load BBs by instruction order to preserve chained forwarding.
+    DenseMap<const Instruction *, uint32_t> InstOrder;
     for (Function &F : M) {
       if (F.isDeclaration())
         continue;
+      auto FIt = FuncCandBBCount.find(&F);
+      if (FIt == FuncCandBBCount.end())
+        continue;
+      unsigned RemBBs = FIt->second;
       for (BasicBlock &BB : F) {
-        for (auto It = BB.begin(); It != BB.end();) {
-          Instruction *Inst = &*It++;
-          CallBase *CB = dyn_cast<CallBase>(Inst);
-          if (!CB || !isShadowMemLoad(CB, OnlySingletonForward))
-            continue;
-          // It now points to the instruction after CB (the load).
-          if (It == BB.end())
-            continue;
-          LoadInst *LI = dyn_cast<LoadInst>(&*It);
-          if (!LI)
-            continue;
-
-          const Value *Ptr = LI->getPointerOperand()->stripPointerCasts();
-          ForwardSearchState State(Ptr, LI->getType(), MMan);
-          if (!findReachingStore(CB->getArgOperand(1), State))
-            continue;
-
-          LI->replaceAllUsesWith(const_cast<Value *>(State.ReachingStoreVal));
-
-          // State: It -> LI (the load we just matched).
-          // Advance It past LI before erasing.
-          ++It;                  // It now points to the instruction after LI.
-          LI->eraseFromParent(); // LI is now invalid; It is still valid.
-
-          if (CB->use_empty()) {
-            // CB is the shadow.mem.load call before LI (now erased).
-            // It does not affect the current It position.
-            CB->eraseFromParent();
-          }
-          NumForwarded++;
+        auto BIt = BBToLoads.find(&BB);
+        if (BIt == BBToLoads.end())
+          continue;
+        auto &Loads = BIt->second;
+        if (Loads.size() > 1) {
+          InstOrder.clear();
+          uint32_t Idx = 0;
+          for (const Instruction &I : BB)
+            InstOrder[&I] = Idx++;
+          std::sort(Loads.begin(), Loads.end(),
+                    [&](const LoadCand &A, const LoadCand &B) {
+                      return InstOrder.lookup(A.CB) < InstOrder.lookup(B.CB);
+                    });
         }
+
+        for (LoadCand &Cand : Loads) {
+          CallBase *CB = Cand.CB;
+          LoadInst *LI = Cand.LI;
+          const Value *Ptr = LI->getPointerOperand()->stripPointerCasts();
+          const Value *ForwardVal = Solver.findReachingStore(
+              CB->getArgOperand(1), Ptr, LI->getType());
+          if (!ForwardVal)
+            continue;
+
+          // Only invalidate memoized BFS results if replacing LI can change a
+          // stored value operand or any stripped pointer operand.
+          bool MayAffectStores =
+              LI->getType()->isPointerTy() && !LI->use_empty();
+          if (!MayAffectStores) {
+            for (const User *LU : LI->users()) {
+              if (isa<StoreInst>(LU)) {
+                MayAffectStores = true;
+                break;
+              }
+            }
+          }
+
+          LI->replaceAllUsesWith(const_cast<Value *>(ForwardVal));
+          LI->eraseFromParent();
+          if (CB->use_empty())
+            CB->eraseFromParent();
+          if (MayAffectStores)
+            Solver.invalidateCache();
+          ++NumForwarded;
+        }
+
+        if (--RemBBs == 0)
+          break;
       }
     }
 
@@ -339,17 +394,8 @@ public:
     return NumForwarded > 0;
   }
 
-  /// @brief Specify analysis dependencies and preserves
-  /// @param AU Analysis usage information to populate
-  void getAnalysisUsage(AnalysisUsage &AU) const override {
-    // This pass erases load instructions, which invalidates analyses that
-    // track instruction pointers. Do not claim setPreservesCFG() since
-    // erasing instructions can invalidate MemorySSA and similar analyses.
-    (void)AU;
-  }
+  void getAnalysisUsage(AnalysisUsage &AU) const override { (void)AU; }
 
-  /// @brief Get the name of this pass
-  /// @return The pass name as a string reference
   StringRef getPassName() const override {
     return "Interprocedural Store-to-Load Forwarding";
   }

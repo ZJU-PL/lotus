@@ -1,10 +1,13 @@
 #include "IR/ShadowMemSSA/ShadowMemSSA.h"
+#include "Optimization/IPO/IPDeadStoreElimination.h"
+#include "Optimization/IPO/IPRedundantLoadElimination.h"
 #include "Optimization/IPO/IPStoreSinking.h"
 #include "Optimization/IPO/IPStoreToLoadForwarding.h"
 #include "TestUtils/LLVMHelpers.h"
 
 #include "llvm/IR/InstIterator.h"
 #include "llvm/IR/LegacyPassManager.h"
+#include "llvm/IR/Verifier.h"
 #include "llvm/Pass.h"
 
 #include <gtest/gtest.h>
@@ -205,4 +208,231 @@ TEST(IPOShadowMemSSATest, StoreSinkingDoesNotTreatBenignPointerOperandUseAsHazar
   ASSERT_NE(LoadAfter, nullptr);
   EXPECT_TRUE(CmpAfter->comesBefore(StoreAfter));
   EXPECT_TRUE(StoreAfter->comesBefore(LoadAfter));
+}
+
+TEST(IPOShadowMemSSATest, DeadStoreEliminationTerminatesOnDeadCyclesAndKeepsLive) {
+  LLVMContext Context;
+  auto Module = parseTestModule(Context, R"(
+    declare i32 @shadow.mem.store(i32, i32, i8*)
+    declare void @shadow.mem.load(i32, i32, i8*)
+
+    @dead_glob = global i32 0
+    @live_glob = global i32 0
+
+    define i32 @main(i1 %cond) {
+    entry:
+      %m_dead = call i32 @shadow.mem.store(i32 1, i32 0, i8* bitcast (i32* @dead_glob to i8*))
+      store i32 11, i32* @dead_glob, align 4
+      %m_live = call i32 @shadow.mem.store(i32 2, i32 0, i8* bitcast (i32* @live_glob to i8*))
+      store i32 22, i32* @live_glob, align 4
+      br label %loop
+
+    loop:
+      %dead_phi = phi i32 [ %m_dead, %entry ], [ %dead_phi, %loop ]
+      br i1 %cond, label %loop, label %exit
+
+    exit:
+      call void @shadow.mem.load(i32 2, i32 %m_live, i8* bitcast (i32* @live_glob to i8*))
+      %v = load i32, i32* @live_glob, align 4
+      ret i32 %v
+    }
+  )");
+
+  auto *DSE = createIPDeadStoreEliminationPass();
+  ASSERT_NE(DSE, nullptr);
+  bool Changed = DSE->runOnModule(*Module);
+  delete DSE;
+
+  EXPECT_TRUE(Changed);
+  EXPECT_FALSE(verifyModule(*Module, &errs()));
+
+  Function *Main = Module->getFunction("main");
+  ASSERT_NE(Main, nullptr);
+  unsigned DeadStores = 0;
+  unsigned LiveStores = 0;
+  for (Instruction &I : instructions(Main)) {
+    if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      if (SI->getPointerOperand() == Module->getNamedGlobal("dead_glob"))
+        ++DeadStores;
+      else if (SI->getPointerOperand() == Module->getNamedGlobal("live_glob"))
+        ++LiveStores;
+    }
+  }
+  EXPECT_EQ(DeadStores, 0u);
+  EXPECT_EQ(LiveStores, 1u);
+}
+
+TEST(IPOShadowMemSSATest, RedundantLoadEliminationDeduplicatesAndRespectsAtomic) {
+  LLVMContext Context;
+  auto Module = parseTestModule(Context, R"(
+    declare void @shadow.mem.load(i32, i32, i8*)
+
+    @g = global i32 0
+
+    define i32 @dedup_plain() {
+    entry:
+      call void @shadow.mem.load(i32 1, i32 5, i8* bitcast (i32* @g to i8*))
+      %a = load i32, i32* @g, align 4
+      call void @shadow.mem.load(i32 1, i32 5, i8* bitcast (i32* @g to i8*))
+      %b = load i32, i32* @g, align 4
+      %sum = add i32 %a, %b
+      ret i32 %sum
+    }
+
+    define i32 @respect_ordered_atomic() {
+    entry:
+      call void @shadow.mem.load(i32 1, i32 5, i8* bitcast (i32* @g to i8*))
+      %a = load i32, i32* @g, align 4
+      %atom = load atomic i32, i32* @g seq_cst, align 4
+      call void @shadow.mem.load(i32 1, i32 5, i8* bitcast (i32* @g to i8*))
+      %b = load i32, i32* @g, align 4
+      %s1 = add i32 %a, %atom
+      %s2 = add i32 %s1, %b
+      ret i32 %s2
+    }
+  )");
+
+  auto *RLE = createIPRedundantLoadEliminationPass();
+  ASSERT_NE(RLE, nullptr);
+  bool Changed = RLE->runOnModule(*Module);
+  delete RLE;
+
+  EXPECT_TRUE(Changed);
+  EXPECT_FALSE(verifyModule(*Module, &errs()));
+
+  auto countLoads = [](Function *F) {
+    unsigned Count = 0;
+    for (Instruction &I : instructions(F))
+      if (isa<LoadInst>(&I))
+        ++Count;
+    return Count;
+  };
+  EXPECT_EQ(countLoads(Module->getFunction("dedup_plain")), 1u);
+  EXPECT_EQ(countLoads(Module->getFunction("respect_ordered_atomic")), 3u);
+}
+
+TEST(IPOShadowMemSSATest, StoreSinkingCascadesUnblockedStoresAndStopsAtBarrier) {
+  LLVMContext Context;
+  auto Module = parseTestModule(Context, R"(
+    declare i32 @shadow.mem.store(i32, i32, i8*)
+    declare void @shadow.mem.load(i32, i32, i8*)
+
+    @g1 = global i32 0
+    @g2 = global i32 0
+
+    define i32 @cascade(i32 %x) {
+    entry:
+      %s1 = call i32 @shadow.mem.store(i32 1, i32 0, i8* bitcast (i32* @g1 to i8*))
+      store i32 10, i32* @g1, align 4
+      %alu1 = add i32 %x, 1
+      %s2 = call i32 @shadow.mem.store(i32 1, i32 %s1, i8* bitcast (i32* @g1 to i8*))
+      store i32 20, i32* @g1, align 4
+      %alu2 = add i32 %alu1, 2
+      call void @shadow.mem.load(i32 1, i32 %s2, i8* bitcast (i32* @g1 to i8*))
+      %v1 = load i32, i32* @g1, align 4
+      %res = add i32 %alu2, %v1
+      ret i32 %res
+    }
+
+    define i32 @blocked_by_load(i32 %x) {
+    entry:
+      %s = call i32 @shadow.mem.store(i32 2, i32 0, i8* bitcast (i32* @g2 to i8*))
+      store i32 30, i32* @g2, align 4
+      %barrier = load i32, i32* @g1, align 4
+      call void @shadow.mem.load(i32 2, i32 %s, i8* bitcast (i32* @g2 to i8*))
+      %v2 = load i32, i32* @g2, align 4
+      %r = add i32 %barrier, %v2
+      ret i32 %r
+    }
+  )");
+
+  auto *Sink = createIPStoreSinkingPass();
+  ASSERT_NE(Sink, nullptr);
+  bool Changed = Sink->runOnModule(*Module);
+  delete Sink;
+
+  EXPECT_TRUE(Changed);
+  EXPECT_FALSE(verifyModule(*Module, &errs()));
+
+  Function *Cascade = Module->getFunction("cascade");
+  ASSERT_NE(Cascade, nullptr);
+  Instruction *Alu2 = nullptr;
+  StoreInst *St10 = nullptr;
+  StoreInst *St20 = nullptr;
+  for (Instruction &I : instructions(Cascade)) {
+    if (I.getName() == "alu2")
+      Alu2 = &I;
+    if (auto *SI = dyn_cast<StoreInst>(&I)) {
+      if (auto *CI = dyn_cast<ConstantInt>(SI->getValueOperand())) {
+        if (CI->getZExtValue() == 10)
+          St10 = SI;
+        else if (CI->getZExtValue() == 20)
+          St20 = SI;
+      }
+    }
+  }
+  ASSERT_NE(Alu2, nullptr);
+  ASSERT_NE(St10, nullptr);
+  ASSERT_NE(St20, nullptr);
+  // Chained stores should both sink past %alu2 while preserving relative order.
+  EXPECT_TRUE(Alu2->comesBefore(St10));
+  EXPECT_TRUE(St10->comesBefore(St20));
+
+  // Store in blocked_by_load must NOT sink past the intervening %barrier load.
+  Function *Blocked = Module->getFunction("blocked_by_load");
+  ASSERT_NE(Blocked, nullptr);
+  StoreInst *St30 = nullptr;
+  Instruction *Barrier = nullptr;
+  for (Instruction &I : instructions(Blocked)) {
+    if (auto *SI = dyn_cast<StoreInst>(&I))
+      St30 = SI;
+    if (I.getName() == "barrier")
+      Barrier = &I;
+  }
+  ASSERT_NE(St30, nullptr);
+  ASSERT_NE(Barrier, nullptr);
+  EXPECT_TRUE(St30->comesBefore(Barrier));
+}
+
+TEST(IPOShadowMemSSATest, StoreToLoadForwardingMultipleLoadsFromSameStore) {
+  LLVMContext Context;
+  auto Module = parseTestModule(Context, R"(
+    declare i32 @shadow.mem.store(i32, i32, i8*)
+    declare void @shadow.mem.load(i32, i32, i8*)
+
+    @glob = global i32 0
+
+    define i32 @multi_load() {
+    entry:
+      %m1 = call i32 @shadow.mem.store(i32 0, i32 0, i8* bitcast (i32* @glob to i8*))
+      store i32 99, i32* @glob, align 4
+      call void @shadow.mem.load(i32 0, i32 %m1, i8* bitcast (i32* @glob to i8*))
+      %a = load i32, i32* @glob, align 4
+      call void @shadow.mem.load(i32 0, i32 %m1, i8* bitcast (i32* @glob to i8*))
+      %b = load i32, i32* @glob, align 4
+      %sum = add i32 %a, %b
+      ret i32 %sum
+    }
+  )");
+
+  auto *Forward = createIPStoreToLoadForwardingPass();
+  ASSERT_NE(Forward, nullptr);
+  bool Changed = Forward->runOnModule(*Module);
+  delete Forward;
+
+  EXPECT_TRUE(Changed);
+  EXPECT_FALSE(verifyModule(*Module, &errs()));
+
+  Function *F = Module->getFunction("multi_load");
+  ASSERT_NE(F, nullptr);
+  for (Instruction &I : instructions(F)) {
+    if (auto *Add = dyn_cast<BinaryOperator>(&I)) {
+      auto *Op0 = dyn_cast<ConstantInt>(Add->getOperand(0));
+      auto *Op1 = dyn_cast<ConstantInt>(Add->getOperand(1));
+      ASSERT_NE(Op0, nullptr);
+      ASSERT_NE(Op1, nullptr);
+      EXPECT_EQ(Op0->getSExtValue(), 99);
+      EXPECT_EQ(Op1->getSExtValue(), 99);
+    }
+  }
 }

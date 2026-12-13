@@ -82,6 +82,7 @@ bool SWPrefetchingLLVMPass::doInitialization(Module &M) {
           Reader->getSamplesFor(F);
       if (SamplesReaded) {
         AutoFDOMapping = true;
+        break;
       }
     }
 

@@ -36,6 +36,7 @@
 #include "llvm/Support/raw_ostream.h"
 #include "llvm/Transforms/Utils/ValueMapper.h"
 
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -86,7 +87,16 @@ struct ShadowBB;
 struct TrackedStore;
 
 #ifndef LLVM_EFFICIENT_PRINTING
-class PersistPrinter {};
+class ModuleSlotTracker;
+class PersistPrinter {
+  const Module *M;
+  std::unique_ptr<ModuleSlotTracker> MST;
+
+public:
+  explicit PersistPrinter(const Module *M = nullptr);
+  ~PersistPrinter();
+  ModuleSlotTracker &getTracker(const Module *FallbackM);
+};
 #else
 class PersistPrinter; // Opaque here, defined in AsmWriter
 #endif
@@ -512,6 +522,19 @@ public:
 
   PersistPrinter *persistPrinter;
 
+  enum VFSFnKind : uint8_t {
+    VFS_NONE = 0,
+    VFS_READ,
+    VFS_LSEEK,
+    VFS_CLOSE,
+    VFS_STAT,
+    VFS_FSTAT,
+    VFS_ISATTY,
+    VFS_RECVFROM
+  };
+  Function *sysOpenFn;
+  SmallDenseMap<Function *, VFSFnKind, 16> vfsFunctions;
+
   // JN: llvm 5.0 requires a non-default constructor for
   // DICompositeType. I comment all the stuff related to fake debug
   // so it's easier to port.
@@ -523,7 +546,9 @@ public:
   std::string statsFile;
   unsigned maxContexts;
 
-  LLPEAnalysisPass() : ModulePass(ID), cacheDisabled(false) {
+  LLPEAnalysisPass()
+      : ModulePass(ID), cacheDisabled(false), persistPrinter(nullptr),
+        sysOpenFn(nullptr) {
     mallocAlignment = 0;
   }
 
@@ -814,17 +839,16 @@ inline bool operator==(const ImprovedValSetSingle &PB1,
   if (PB1.Overdef)
     return true;
 
-  if (PB1.Values.size() != PB2.Values.size())
+  const size_t N = PB1.Values.size();
+  if (N != PB2.Values.size())
     return false;
 
-  // These are sets, so changing the order like this is acceptable
-  ImprovedValSetSingle *MPB1 = const_cast<ImprovedValSetSingle *>(&PB1);
-  ImprovedValSetSingle *MPB2 = const_cast<ImprovedValSetSingle *>(&PB2);
+  if (N == 0)
+    return true;
+  if (N == 1)
+    return PB1.Values[0] == PB2.Values[0];
 
-  std::sort(MPB1->Values.begin(), MPB1->Values.end());
-  std::sort(MPB2->Values.begin(), MPB2->Values.end());
-
-  for (unsigned i = 0; i < PB1.Values.size(); ++i)
+  for (size_t i = 0; i < N; ++i)
     if (PB1.Values[i] != PB2.Values[i])
       return false;
 
@@ -998,6 +1022,7 @@ public:
 
   Function &F;
   const ShadowLoopInvar *L;
+  InlineAttempt *funcRoot;
 
   ShadowBB **BBs;
   uint32_t nBBs;
@@ -1031,10 +1056,11 @@ public:
   bool mayUnwind;
 
   IntegrationAttempt(LLPEAnalysisPass *Pass, Function &_F,
-                     const ShadowLoopInvar *_L, int depth, int sdepth)
+                     const ShadowLoopInvar *_L, int depth, int sdepth,
+                     InlineAttempt *Root = nullptr)
       : improvableInstructions(0), improvedInstructions(0),
         residualInstructions(-1), nesting_depth(depth), stack_depth(sdepth),
-        pass(Pass), F(_F), L(_L), totalIntegrationGoodness(0),
+        pass(Pass), F(_F), L(_L), funcRoot(Root), totalIntegrationGoodness(0),
         integrationGoodnessValid(false), peelChildren(1), pendingEdges(0),
         barrierState(BARRIER_NONE), tentativeLoadsRun(false),
         readsTentativeData(false), containsCheckedReads(false),
@@ -1066,7 +1092,7 @@ public:
 
   // Simple state-tracking helpers:
 
-  virtual InlineAttempt *getFunctionRoot() = 0;
+  InlineAttempt *getFunctionRoot() const { return funcRoot; }
 
   ShadowBB *getBB(uint32_t idx, bool *inScope = 0) {
 
@@ -1251,8 +1277,8 @@ public:
   // VFS call forwarding:
 
   virtual ReadFile *tryGetReadFile(ShadowInstruction *CI);
-  bool tryPromoteOpenCall(ShadowInstruction *CI);
-  bool tryResolveVFSCall(ShadowInstruction *);
+  bool tryPromoteOpenCall(ShadowInstruction *CI, Function *CalledF = nullptr);
+  bool tryResolveVFSCall(ShadowInstruction *, Function *CalledF = nullptr);
   bool executeStatCall(ShadowInstruction *SI, Function *F,
                        std::string &Filename);
   WalkInstructionResult isVfsCallUsingFD(ShadowInstruction *VFSCall,
@@ -1611,8 +1637,6 @@ public:
   void dropExitingStoreRefs();
   void dropLatchStoreRef();
 
-  virtual InlineAttempt *getFunctionRoot() { return parent->getFunctionRoot(); }
-
   void visitVariant(ShadowInstructionInvar *VI, DIVisitor &Visitor);
   virtual bool visitNextIterationPHI(ShadowInstructionInvar *I,
                                      DIVisitor &Visitor);
@@ -1828,6 +1852,7 @@ public:
   bool isPathCondition : 1;
   bool enabled : 1;
   bool isStackTop : 1;
+  bool hasFailedReturn : 1;
 
   IATargetInfo *targetCallInfo;
 
@@ -1855,8 +1880,6 @@ public:
   bool isShared() { return Callers.size() > 1; }
 
   virtual BasicBlock *getEntryBlock();
-
-  virtual InlineAttempt *getFunctionRoot() { return this; }
 
   bool isOwnCallUnused();
 
@@ -2274,6 +2297,7 @@ void writeExtents(SmallVector<IVSRange, 4> &copyValues, ShadowValue &Ptr,
 Constant *PVToConst(PartialVal &PV, uint64_t Size, LLVMContext &);
 
 bool doBlockStoreMerge(ShadowBB *BB);
+bool mergeBlockStores(ShadowBB *BB, bool inLoopAnalyser);
 void doCallStoreMerge(ShadowInstruction *SI);
 void doCallStoreMerge(ShadowBB *BB, InlineAttempt *IA);
 
@@ -2304,6 +2328,8 @@ Value *getValAsType(Value *V, Type *Ty, BasicBlock *insertAtEnd);
 void valueEscaped(ShadowValue, ShadowBB *);
 void intersectSets(DenseSet<ShadowValue> *Target,
                    MutableArrayRef<DenseSet<ShadowValue> *> Merge);
+void intersectSharedSets(SharedShadowValueSet &Target,
+                         MutableArrayRef<SharedShadowValueSet *> Merge);
 
 bool requiresRuntimeCheck(ShadowValue V, bool includeSpecialChecks);
 PHINode *makePHI(Type *Ty, const Twine &Name, BasicBlock *emitBB);

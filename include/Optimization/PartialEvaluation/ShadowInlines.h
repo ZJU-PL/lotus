@@ -89,7 +89,7 @@ using OrdinaryMerger = MergeBlockVisitor<LocStore, OrdinaryStoreExtraState>;
 using DSEMerger = MergeBlockVisitor<DSEMapPointer, DSEStoreExtraState>;
 using TLMerger = MergeBlockVisitor<TLMapPointer, TLStoreExtraState>;
 
-enum ValSetType {
+enum ValSetType : uint8_t {
 
   ValSetTypeUnknown,
   ValSetTypePB, // Pointers; the Offset member is set, and the values must be of
@@ -327,40 +327,36 @@ template <> struct DenseMapInfo<ShadowValue> {
   }
 
   static unsigned getHashValue(const ShadowValue &V) {
-    void *hashPtr;
     switch (V.t) {
     case SHADOWVAL_INVAL:
-      hashPtr = 0;
-      break;
+      return TypeInfo::getHashValue((int)V.t);
     case SHADOWVAL_ARG:
-      hashPtr = V.u.A;
-      break;
+      return PairInfo::getHashValue(std::make_pair((int)V.t, (void *)V.u.A));
     case SHADOWVAL_INST:
-      hashPtr = V.u.I;
-      break;
+      return PairInfo::getHashValue(std::make_pair((int)V.t, (void *)V.u.I));
     case SHADOWVAL_GV:
-      hashPtr = V.u.GV;
-      break;
+      return PairInfo::getHashValue(std::make_pair((int)V.t, (void *)V.u.GV));
     case SHADOWVAL_OTHER:
-      hashPtr = V.u.V;
-      break;
+      return PairInfo::getHashValue(std::make_pair((int)V.t, (void *)V.u.V));
     case SHADOWVAL_PTRIDX:
     case SHADOWVAL_FDIDX:
-    case SHADOWVAL_FDIDX64:
-      // Should work due to the union.
-      hashPtr = V.u.V;
-      break;
+    case SHADOWVAL_FDIDX64: {
+      unsigned h = (unsigned)V.t * 37u;
+      h ^= DenseMapInfo<uint32_t>::getHashValue((uint32_t)V.u.PtrOrFd.frame) *
+           31u;
+      h ^= DenseMapInfo<uint32_t>::getHashValue(V.u.PtrOrFd.idx);
+      return h;
+    }
     case SHADOWVAL_CI8:
     case SHADOWVAL_CI16:
     case SHADOWVAL_CI32:
-    case SHADOWVAL_CI64:
-      hashPtr = (void *)V.u.CI;
-      break;
-      /* default: */
-      /*   release_assert(0 && "Bad value type"); */
-      /*   hashPtr = 0; */
+    case SHADOWVAL_CI64: {
+      unsigned h = (unsigned)V.t * 37u;
+      h ^= DenseMapInfo<uint64_t>::getHashValue(V.u.CI);
+      return h;
     }
-    return PairInfo::getHashValue(std::make_pair((int)V.t, hashPtr));
+    }
+    return 0;
   }
 
   static bool isEqual(const ShadowValue &V1, const ShadowValue &V2) {
@@ -470,44 +466,77 @@ using IVSRange = std::pair<std::pair<uint64_t, uint64_t>, ImprovedValSetSingle>;
 struct ImprovedValSet {
 
   bool isMulti;
-  ImprovedValSet(bool M) : isMulti(M) {}
-  virtual bool dropReference() = 0;
-  virtual bool isWritableMulti() = 0;
-  virtual ImprovedValSet *getReadableCopy() = 0;
-  virtual void print(raw_ostream &, bool brief = false) const = 0;
-  virtual ~ImprovedValSet() {}
-  virtual bool isWhollyUnknown() const = 0;
+  ValSetType SetType;
+  bool Overdef;
+  uint32_t RefCount;
+
+  ImprovedValSet(bool M, ValSetType T = ValSetTypeUnknown, bool OD = false,
+                 uint32_t RC = 1)
+      : isMulti(M), SetType(T), Overdef(OD), RefCount(RC) {}
+  inline bool dropReference();
+  inline bool isWritableMulti() const { return isMulti && RefCount == 1; }
+  inline ImprovedValSet *getReadableCopy() {
+    if (RefCount != UINT32_MAX)
+      ++RefCount;
+    return this;
+  }
+  inline void print(raw_ostream &, bool brief = false) const;
+  inline bool isWhollyUnknown() const;
 };
 
 struct ImprovedValSetSingle : public ImprovedValSet {
 
   static bool classof(const ImprovedValSet *IVS) { return !IVS->isMulti; }
 
-  ValSetType SetType;
   SmallVector<ImprovedVal, 1> Values;
-  bool Overdef;
 
   ImprovedValSetSingle()
-      : ImprovedValSet(false), SetType(ValSetTypeUnknown), Overdef(false) {}
+      : ImprovedValSet(false, ValSetTypeUnknown, false, 1) {}
   ImprovedValSetSingle(ValSetType T)
-      : ImprovedValSet(false), SetType(T), Overdef(false) {}
+      : ImprovedValSet(false, T, false, 1) {}
   ImprovedValSetSingle(ValSetType T, bool OD)
-      : ImprovedValSet(false), SetType(T), Overdef(OD) {}
+      : ImprovedValSet(false, T, OD, 1) {}
+  ImprovedValSetSingle(ValSetType T, bool OD, uint32_t RC)
+      : ImprovedValSet(false, T, OD, RC) {}
   ImprovedValSetSingle(ImprovedVal V, ValSetType T)
-      : ImprovedValSet(false), SetType(T), Overdef(false) {
+      : ImprovedValSet(false, T, false, 1) {
     Values.push_back(V);
   }
+  ImprovedValSetSingle(const ImprovedValSetSingle &Other)
+      : ImprovedValSet(false, Other.SetType, Other.Overdef, 1),
+        Values(Other.Values) {}
+  ImprovedValSetSingle(ImprovedValSetSingle &&Other) noexcept
+      : ImprovedValSet(false, Other.SetType, Other.Overdef, 1),
+        Values(std::move(Other.Values)) {}
+  ImprovedValSetSingle &operator=(const ImprovedValSetSingle &Other) {
+    if (this != &Other) {
+      SetType = Other.SetType;
+      Overdef = Other.Overdef;
+      Values = Other.Values;
+    }
+    return *this;
+  }
+  ImprovedValSetSingle &operator=(ImprovedValSetSingle &&Other) noexcept {
+    if (this != &Other) {
+      SetType = Other.SetType;
+      Overdef = Other.Overdef;
+      Values = std::move(Other.Values);
+    }
+    return *this;
+  }
 
-  virtual ~ImprovedValSetSingle() {}
+  ~ImprovedValSetSingle() {}
 
-  virtual bool dropReference();
+  bool isWritableSingle() const { return RefCount == 1; }
+
+  bool dropReference();
 
   bool isInitialised() const {
     return Overdef || SetType == ValSetTypeDeallocated ||
            SetType == ValSetTypeOldOverdef || Values.size() > 0;
   }
 
-  virtual bool isWhollyUnknown() const {
+  bool isWhollyUnknown() const {
     return Overdef || SetType == ValSetTypeDeallocated ||
            SetType == ValSetTypeOldOverdef || Values.size() == 0;
   }
@@ -524,7 +553,7 @@ struct ImprovedValSetSingle : public ImprovedValSet {
 
       ImprovedVal &ThisV = *(it - 1);
       if (ThisV.V == Base)
-        Values.erase(it);
+        Values.erase(it - 1);
     }
   }
 
@@ -567,25 +596,37 @@ struct ImprovedValSetSingle : public ImprovedValSet {
 
     if (SetType == ValSetTypePB) {
 
-      for (SmallVector<ImprovedVal, 1>::iterator it = Values.begin(),
-                                                 endit = Values.end();
-           it != endit; ++it) {
-
-        if (it->V == V.V) {
-
-          if (it->Offset != V.Offset)
-            it->Offset = LLONG_MAX;
-          return *this;
+      if (Values.empty() || Values.back().V < V.V) {
+        Values.push_back(V);
+      } else {
+        auto it = Values.begin(), endit = Values.end();
+        for (; it != endit; ++it) {
+          if (it->V == V.V) {
+            if (it->Offset != V.Offset)
+              it->Offset = LLONG_MAX;
+            return *this;
+          }
+          if (V.V < it->V)
+            break;
         }
+        Values.insert(it, V);
       }
 
     } else {
 
-      if (std::count(Values.begin(), Values.end(), V))
-        return *this;
+      if (Values.empty() || Values.back() < V) {
+        Values.push_back(V);
+      } else {
+        auto it = Values.begin(), endit = Values.end();
+        for (; it != endit; ++it) {
+          if (*it == V)
+            return *this;
+          if (V < *it)
+            break;
+        }
+        Values.insert(it, V);
+      }
     }
-
-    Values.push_back(V);
 
     if (Values.size() > PBMAX)
       setOverdef();
@@ -694,15 +735,11 @@ struct ImprovedValSetSingle : public ImprovedValSet {
     Overdef = false;
   }
 
-  ImprovedValSet *getReadableCopy() { return new ImprovedValSetSingle(*this); }
-
-  bool isWritableMulti() { return false; }
-
   bool coerceToType(Type *Target, uint64_t TargetSize, std::string *error,
                     bool allowImplicitPtrToInt = true);
   bool canCoerceToType(Type *Target, uint64_t TargetSize, std::string *error,
                        bool allowImplicitPtrToInt = true);
-  virtual void print(raw_ostream &, bool brief = false) const;
+  void print(raw_ostream &, bool brief = false) const;
 };
 
 // Traits for half-open integers that never coalesce:
@@ -751,7 +788,6 @@ struct ImprovedValSetMulti : public ImprovedValSet {
   using MapIt = MapTy::iterator;
   using ConstMapIt = MapTy::const_iterator;
   MapTy Map;
-  uint32_t MapRefCount;
   ImprovedValSet *Underlying;
   uint64_t CoveredBytes;
   uint64_t AllocSize;
@@ -759,20 +795,33 @@ struct ImprovedValSetMulti : public ImprovedValSet {
   ImprovedValSetMulti(uint64_t ASize);
   ImprovedValSetMulti(const ImprovedValSetMulti &other);
 
-  virtual ~ImprovedValSetMulti() {}
+  ~ImprovedValSetMulti() {}
 
   static bool classof(const ImprovedValSet *IVS) { return IVS->isMulti; }
-  virtual bool dropReference();
-  bool isWritableMulti() { return MapRefCount == 1; }
-  ImprovedValSet *getReadableCopy() {
-    MapRefCount++;
-    return this;
-  }
+  bool dropReference();
+  bool isWhollyUnknown() const { return false; }
 
-  virtual bool isWhollyUnknown() const { return false; }
-
-  virtual void print(raw_ostream &, bool brief = false) const;
+  void print(raw_ostream &, bool brief = false) const;
 };
+
+inline bool ImprovedValSet::dropReference() {
+  if (isMulti)
+    return static_cast<ImprovedValSetMulti *>(this)->dropReference();
+  return static_cast<ImprovedValSetSingle *>(this)->dropReference();
+}
+
+inline void ImprovedValSet::print(raw_ostream &RSO, bool brief) const {
+  if (isMulti)
+    static_cast<const ImprovedValSetMulti *>(this)->print(RSO, brief);
+  else
+    static_cast<const ImprovedValSetSingle *>(this)->print(RSO, brief);
+}
+
+inline bool ImprovedValSet::isWhollyUnknown() const {
+  if (isMulti)
+    return false;
+  return static_cast<const ImprovedValSetSingle *>(this)->isWhollyUnknown();
+}
 
 inline bool IVIsInitialised(ImprovedValSet *IV) {
 
@@ -875,7 +924,7 @@ struct LocStore {
 
   bool derefWillAllowSimplify() {
     return store && isa<ImprovedValSetMulti>(store) &&
-           cast<ImprovedValSetMulti>(store)->MapRefCount == 2;
+           cast<ImprovedValSetMulti>(store)->RefCount == 2;
   }
 };
 
@@ -1029,16 +1078,93 @@ struct ShadowBBInvar {
   inline uint32_t succs_size();
 };
 
+struct SharedShadowValueSet {
+  struct Node {
+    DenseSet<ShadowValue> set;
+    uint32_t refCount;
+    Node() : refCount(1) {}
+    Node(const DenseSet<ShadowValue> &s) : set(s), refCount(1) {}
+  };
+
+  Node *ptr;
+
+  SharedShadowValueSet() : ptr(nullptr) {}
+  SharedShadowValueSet(const SharedShadowValueSet &other) : ptr(other.ptr) {
+    if (ptr)
+      ++ptr->refCount;
+  }
+  SharedShadowValueSet(SharedShadowValueSet &&other) noexcept : ptr(other.ptr) {
+    other.ptr = nullptr;
+  }
+  SharedShadowValueSet &operator=(const SharedShadowValueSet &other) {
+    if (ptr == other.ptr)
+      return *this;
+    reset();
+    ptr = other.ptr;
+    if (ptr)
+      ++ptr->refCount;
+    return *this;
+  }
+  SharedShadowValueSet &operator=(SharedShadowValueSet &&other) noexcept {
+    if (this == &other)
+      return *this;
+    reset();
+    ptr = other.ptr;
+    other.ptr = nullptr;
+    return *this;
+  }
+  ~SharedShadowValueSet() { reset(); }
+
+  void reset() {
+    if (ptr && --ptr->refCount == 0)
+      delete ptr;
+    ptr = nullptr;
+  }
+
+  bool empty() const { return !ptr || ptr->set.empty(); }
+  size_t size() const { return ptr ? ptr->set.size() : 0; }
+  bool count(const ShadowValue &V) const { return ptr && ptr->set.count(V); }
+
+  DenseSet<ShadowValue> &writable() {
+    if (!ptr)
+      ptr = new Node();
+    else if (ptr->refCount > 1) {
+      Node *newNode = new Node(ptr->set);
+      --ptr->refCount;
+      ptr = newNode;
+    }
+    return ptr->set;
+  }
+
+  void insert(const ShadowValue &V) {
+    if (count(V))
+      return;
+    writable().insert(V);
+  }
+
+  void erase(const ShadowValue &V) {
+    if (!count(V))
+      return;
+    writable().erase(V);
+    if (ptr->set.empty())
+      reset();
+  }
+
+  const DenseSet<ShadowValue> *getSet() const {
+    return ptr ? &ptr->set : nullptr;
+  }
+};
+
 struct OrdinaryStoreExtraState {
 
   // Objects that are certainly not effected by thread yields.
-  DenseSet<ShadowValue> threadLocalObjects;
+  SharedShadowValueSet threadLocalObjects;
   // Objects that are certainly not reachable from objects older than
   // specialisation start
-  DenseSet<ShadowValue> noAliasOldObjects;
+  SharedShadowValueSet noAliasOldObjects;
   // Objects all of whose pointers are known, and therefore are not aliased by
   // unknown pointers.
-  DenseSet<ShadowValue> unescapedObjects;
+  SharedShadowValueSet unescapedObjects;
 
   void copyFrom(const OrdinaryStoreExtraState &es) { *this = es; }
   static void
@@ -1076,6 +1202,14 @@ using DSEMapTy =
                 IntervalMapImpl::NodeSizer<uint64_t, DSEMapEntry>::LeafSize,
                 HalfOpenNoMerge>;
 
+struct RefCountedDSEMap {
+  DSEMapTy Map;
+  uint32_t RefCount;
+
+  RefCountedDSEMap(DSEMapTy::Allocator &Alloc, uint32_t RC = 1)
+      : Map(Alloc), RefCount(RC) {}
+};
+
 struct TrackedAlloc {
 
   ShadowInstruction *SI;
@@ -1093,11 +1227,11 @@ extern DSEMapPointer DSEEmptyMapPtr;
 
 struct DSEMapPointer {
 
-  DSEMapTy *M;
+  RefCountedDSEMap *M;
   TrackedAlloc *A;
 
   DSEMapPointer() : M(0), A(0) {}
-  DSEMapPointer(DSEMapTy *_M, TrackedAlloc *_A) : M(_M), A(_A) {}
+  DSEMapPointer(RefCountedDSEMap *_M, TrackedAlloc *_A) : M(_M), A(_A) {}
   DSEMapPointer(const DSEMapPointer &other) : M(other.M), A(other.A) {}
   DSEMapPointer &operator=(const DSEMapPointer &other) = default;
 
@@ -1105,18 +1239,21 @@ struct DSEMapPointer {
 
   static bool LT(const DSEMapPointer *a, const DSEMapPointer *b) {
 
-    return a->M < b->M;
+    if (a->M != b->M)
+      return a->M < b->M;
+    return a->A < b->A;
   }
 
   static bool EQ(const DSEMapPointer *a, const DSEMapPointer *b) {
 
-    return a->M == b->M;
+    return a->M == b->M && a->A == b->A;
   }
 
   static LocalStoreMap<DSEMapPointer, DSEStoreExtraState> *
   getMapForBlock(ShadowBB *BB);
   bool isValid() { return !!M; }
   void checkMergedResult() {}
+  void makeWritable();
   DSEMapPointer getReadableCopy();
   bool dropReference();
   void release();
@@ -1150,14 +1287,22 @@ using TLMapTy =
                 IntervalMapImpl::NodeSizer<uint64_t, bool>::LeafSize,
                 HalfOpenWithMerge>;
 
+struct RefCountedTLMap {
+  TLMapTy Map;
+  uint32_t RefCount;
+
+  RefCountedTLMap(TLMapTy::Allocator &Alloc, uint32_t RC = 1)
+      : Map(Alloc), RefCount(RC) {}
+};
+
 extern TLMapPointer TLEmptyMapPtr;
 
 struct TLMapPointer {
 
-  TLMapTy *M;
+  RefCountedTLMap *M;
 
   TLMapPointer() : M(0) {}
-  TLMapPointer(TLMapTy *_M) : M(_M) {}
+  TLMapPointer(RefCountedTLMap *_M) : M(_M) {}
   TLMapPointer(const TLMapPointer &other) : M(other.M) {}
   TLMapPointer &operator=(const TLMapPointer &other) = default;
 
@@ -1177,6 +1322,7 @@ struct TLMapPointer {
   getMapForBlock(ShadowBB *BB);
   bool isValid() { return !!M; }
   void checkMergedResult() {}
+  void makeWritable();
   TLMapPointer getReadableCopy();
   bool dropReference();
   void print(raw_ostream &RSO, bool brief);
@@ -1329,7 +1475,7 @@ struct ShadowBB {
   void setAllObjectsThreadGlobal();
   void clobberMayAliasOldObjects();
   void clobberGlobalObjects();
-  void clobberAllExcept(DenseSet<ShadowValue> &Save, bool verbose);
+  void clobberAllExcept(const SharedShadowValueSet &Save, bool verbose);
   BasicBlock *getCommittedBreakBlockAt(uint32_t);
   DSEMapPointer *getWritableDSEStore(ShadowValue O);
   TLMapPointer *getWritableTLStore(ShadowValue O);
@@ -1420,6 +1566,8 @@ struct ShadowFunctionInvar {
 
   PathConditions *pathConditions;
   SmallVector<ShadowLoopInvar *, 4> TopLevelLoops;
+  DenseMap<BasicBlock *, uint32_t> BBIndices;
+  SmallVector<uint32_t, 4> returnBlockIdxs;
 
   ShadowFunctionInvar() : frameSize(0), pathConditions(0) {}
 };
@@ -1954,38 +2102,85 @@ inline void addValToPB(ShadowValue &V, ImprovedValSetSingle &ResultPB) {
   }
 }
 
+inline const ImprovedValSetSingle *
+getImprovedValSetSingleRef(ShadowValue V, ImprovedValSetSingle &Scratch,
+                           bool &Initialised) {
+  switch (V.t) {
+  case SHADOWVAL_INST:
+  case SHADOWVAL_ARG: {
+    const ImprovedValSetSingle *IVS =
+        dyn_cast_or_null<ImprovedValSetSingle>(getIVSRef(V));
+    if (!IVS) {
+      Scratch.setOverdef();
+      Initialised = true;
+      return &Scratch;
+    }
+    Initialised = IVS->isInitialised();
+    return IVS;
+  }
+  case SHADOWVAL_GV:
+    Scratch.set(ImprovedVal(V, 0), ValSetTypePB);
+    Initialised = true;
+    return &Scratch;
+  case SHADOWVAL_CI8:
+  case SHADOWVAL_CI16:
+  case SHADOWVAL_CI32:
+  case SHADOWVAL_CI64:
+    Scratch.set(V, ValSetTypeScalar);
+    Initialised = true;
+    return &Scratch;
+  case SHADOWVAL_OTHER: {
+    std::pair<ValSetType, ImprovedVal> VPB = getValPB(V.getVal());
+    if (VPB.first == ValSetTypeUnknown) {
+      Initialised = false;
+      return &Scratch;
+    }
+    Scratch.set(VPB.second, VPB.first);
+    Initialised = true;
+    return &Scratch;
+  }
+  default:
+    release_assert(0 && "Bad value type in getImprovedValSetSingleRef");
+    llvm_unreachable("Bad value type in getImprovedValSetSingleRef");
+  }
+}
+
 inline bool getBaseAndOffset(ShadowValue SV, ShadowValue &Base, int64_t &Offset,
                              bool ignoreNull = false) {
 
-  ImprovedValSetSingle SVPB;
-  if (!getImprovedValSetSingle(SV, SVPB))
+  ImprovedValSetSingle Scratch;
+  bool Init = false;
+  const ImprovedValSetSingle *SVPB =
+      getImprovedValSetSingleRef(SV, Scratch, Init);
+  if (!Init)
     return false;
 
-  if (SVPB.SetType != ValSetTypePB || SVPB.Overdef || SVPB.Values.size() == 0)
+  if (SVPB->SetType != ValSetTypePB || SVPB->Overdef ||
+      SVPB->Values.size() == 0)
     return false;
 
   if (!ignoreNull) {
-    if (SVPB.Values.size() != 1)
+    if (SVPB->Values.size() != 1)
       return false;
 
-    Base = SVPB.Values[0].V;
-    Offset = SVPB.Values[0].Offset;
+    Base = SVPB->Values[0].V;
+    Offset = SVPB->Values[0].Offset;
     return true;
   } else {
 
     bool setAlready = false;
 
     // Search for a unique non-null value:
-    for (uint32_t i = 0, ilim = SVPB.Values.size(); i != ilim; ++i) {
+    for (uint32_t i = 0, ilim = SVPB->Values.size(); i != ilim; ++i) {
 
-      if (SVPB.Values[i].V.isVal() &&
-          isa<ConstantPointerNull>(SVPB.Values[i].V.getVal()))
+      if (SVPB->Values[i].V.isVal() &&
+          isa<ConstantPointerNull>(SVPB->Values[i].V.getVal()))
         continue;
 
       if (!setAlready) {
         setAlready = true;
-        Base = SVPB.Values[i].V;
-        Offset = SVPB.Values[i].Offset;
+        Base = SVPB->Values[i].V;
+        Offset = SVPB->Values[i].Offset;
       } else {
         Base = ShadowValue();
         return false;

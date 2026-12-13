@@ -73,7 +73,7 @@ void postCommitOptimiseBlocks(T itstart, T itend, Callback &CB,
   // TODO: improve DIE to catch more cases like this before synthesis, or adopt
   // on-demand synthesis to similar effect.
 
-  std::vector<Instruction *> Del;
+  SmallVector<Instruction *, 16> Del;
 
   for (T it = itstart; it != itend; ++it) {
 
@@ -86,18 +86,16 @@ void postCommitOptimiseBlocks(T itstart, T itend, Callback &CB,
     }
   }
 
-  for (std::vector<Instruction *>::iterator Delit = Del.begin(),
-                                            Delend = Del.end();
-       Delit != Delend; ++Delit)
-    DeleteDeadInstruction(*Delit);
+  for (Instruction *DeadI : Del)
+    DeleteDeadInstruction(DeadI);
 
   Del.clear();
 
   // Now coalesce any long chains of BBs.
 
-  std::vector<std::vector<BasicBlock *>> Chains;
+  SmallVector<SmallVector<BasicBlock *, 8>, 16> Chains;
 
-  DenseSet<BasicBlock *> Seen;
+  SmallPtrSet<BasicBlock *, 32> Seen;
 
   for (T it = itstart; it != itend; ++it) {
 
@@ -111,46 +109,23 @@ void postCommitOptimiseBlocks(T itstart, T itend, Callback &CB,
 
     Seen.insert(BB);
 
-    Chains.resize(Chains.size() + 1);
-    std::vector<BasicBlock *> &Chain = Chains.back();
-    Chain.push_back(BB);
+    BasicBlock *NextBB = getChainNext(BB);
+    if (!NextBB)
+      continue;
 
-    while (BasicBlock *NextBB = getChainNext(BB)) {
+    Chains.emplace_back();
+    SmallVector<BasicBlock *, 8> &Chain = Chains.back();
+    Chain.push_back(BB);
+    do {
       Chain.push_back(NextBB);
       Seen.insert(NextBB);
       BB = NextBB;
-    }
-
-    if (Chain.size() == 1)
-      Chains.pop_back();
-    else {
-
-      /*
-      errs() << "Chain: ";
-
-      for(std::vector<BasicBlock*>::iterator it = Chain.begin(),
-            itend = Chain.end(); it != itend; ++it) {
-
-        if(it != Chain.begin())
-          errs() << ", ";
-
-        errs() << (*it)->getName();
-
-      }
-
-      errs() << "\n";
-      */
-    }
+    } while ((NextBB = getChainNext(BB)));
   }
 
   // Merge each chain found
 
-  for (std::vector<std::vector<BasicBlock *>>::iterator
-           chainit = Chains.begin(),
-           itend = Chains.end();
-       chainit != itend; ++chainit) {
-
-    std::vector<BasicBlock *> &Chain = *chainit;
+  for (SmallVector<BasicBlock *, 8> &Chain : Chains) {
 
     BasicBlock *Start = Chain[0];
     CB.willReplace(Start);

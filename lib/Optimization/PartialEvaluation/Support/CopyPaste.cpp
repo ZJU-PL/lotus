@@ -13,8 +13,11 @@
 #include "llvm/IR/DerivedTypes.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Type.h"
+#include "llvm/Support/SwapByteOrder.h"
 
 #include "Optimization/PartialEvaluation/LLPECopyPaste.h"
+
+#include <cstring>
 
 using namespace llvm;
 
@@ -231,15 +234,23 @@ bool llvm::XXXReadDataFromGlobal(Constant *C, uint64_t ByteOffset,
   }
 
   if (ConstantFP *CFP = dyn_cast<ConstantFP>(C)) {
-    if (CFP->getType()->isDoubleTy()) {
-      C = FoldBitCast(C, Type::getInt64Ty(C->getContext()), TD);
-      return XXXReadDataFromGlobal(C, ByteOffset, CurPtr, BytesLeft, TD);
+    unsigned IntBytes = 0;
+    if (CFP->getType()->isDoubleTy())
+      IntBytes = 8;
+    else if (CFP->getType()->isFloatTy())
+      IntBytes = 4;
+    else
+      return false;
+
+    uint64_t Val = CFP->getValueAPF().bitcastToAPInt().getZExtValue();
+    for (unsigned i = 0; i != BytesLeft && ByteOffset != IntBytes; ++i) {
+      int n = ByteOffset;
+      if (!TD.isLittleEndian())
+        n = IntBytes - n - 1;
+      CurPtr[i] = (unsigned char)(Val >> (n * 8));
+      ++ByteOffset;
     }
-    if (CFP->getType()->isFloatTy()) {
-      C = FoldBitCast(C, Type::getInt32Ty(C->getContext()), TD);
-      return XXXReadDataFromGlobal(C, ByteOffset, CurPtr, BytesLeft, TD);
-    }
-    return false;
+    return true;
   }
 
   if (ConstantStruct *CS = dyn_cast<ConstantStruct>(C)) {
@@ -277,6 +288,21 @@ bool llvm::XXXReadDataFromGlobal(Constant *C, uint64_t ByteOffset,
       CurEltOffset = NextEltOffset;
     }
     // not reached.
+  }
+
+  if (ConstantDataSequential *CDS = dyn_cast<ConstantDataSequential>(C)) {
+    uint64_t EltByteSize = CDS->getElementByteSize();
+    uint64_t AllocEltSize = TD.getTypeAllocSize(CDS->getElementType());
+    if (EltByteSize == AllocEltSize &&
+        (EltByteSize == 1 || TD.isLittleEndian() == sys::IsLittleEndianHost)) {
+      StringRef Raw = CDS->getRawDataValues();
+      if (ByteOffset < Raw.size()) {
+        uint64_t CopyLen =
+            std::min<uint64_t>(BytesLeft, Raw.size() - ByteOffset);
+        std::memcpy(CurPtr, Raw.data() + ByteOffset, CopyLen);
+      }
+      return true;
+    }
   }
 
   if (isa<ConstantArray>(C) || isa<ConstantVector>(C) ||

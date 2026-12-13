@@ -190,6 +190,10 @@ static SmallVector<SmallSetVector<Value *, 8>, 0>
 collectPromotionCandidates(MemorySSA *MSSA, AliasAnalysis *AA, Loop *L);
 
 namespace {
+bool isHoistableAndSinkableInst(Instruction &I);
+} // namespace
+
+namespace {
 struct LoopInvariantCodeMotion {
   bool runOnLoop(Loop *L, AAResults *AA, LoopInfo *LI, DominatorTree *DT,
                  BlockFrequencyInfo *BFI, TargetLibraryInfo *TLI,
@@ -399,13 +403,6 @@ bool LoopInvariantCodeMotion::runOnLoop(
   // there is currently no general solution for this. Similar issues could also
   // potentially happen in other passes where instructions are being moved
   // across that edge.
-  bool HasCoroSuspendInst = llvm::any_of(L->getBlocks(), [](BasicBlock *BB) {
-    return llvm::any_of(*BB, [](Instruction &I) {
-      IntrinsicInst *II = dyn_cast<IntrinsicInst>(&I);
-      return II && II->getIntrinsicID() == Intrinsic::coro_suspend;
-    });
-  });
-
   MemorySSAUpdater MSSAU(MSSA);
   SinkAndHoistLICMFlags Flags(LicmMssaOptCap, LicmMssaNoAccForPromotionCap,
                               /*IsSink=*/true, L, MSSA);
@@ -417,15 +414,6 @@ bool LoopInvariantCodeMotion::runOnLoop(
   ICFLoopSafetyInfo SafetyInfo;
   SafetyInfo.computeLoopSafetyInfo(L);
 
-  // We want to visit all of the instructions in this loop... that are not parts
-  // of our subloops (they have already had their invariants hoisted out of
-  // their loop, into this loop, so there is no need to process the BODIES of
-  // the subloops).
-  //
-  // Traverse the body of the loop in depth first order on the dominator tree so
-  // that we are guaranteed to see definitions before we see uses.  This allows
-  // us to sink instructions in one pass, without iteration.  After sinking
-  // instructions, we perform another pass to hoist them out of the loop.
   if (L->hasDedicatedExits())
     Changed |= LoopNestMode
                    ? sinkRegionForLoopNest(DT->getNode(L->getHeader()), AA, LI,
@@ -441,13 +429,20 @@ bool LoopInvariantCodeMotion::runOnLoop(
 
   // Now that all loop invariants have been removed from the loop, promote any
   // memory references to scalars that we can.
-  // Don't sink stores from loops without dedicated block exits. Exits
-  // containing indirect branches are not transformed by loop simplify,
-  // make sure we catch that. An additional load may be generated in the
-  // preheader for SSA updater, so also avoid sinking when no preheader
-  // is available.
   if (!DisablePromotion && Preheader && L->hasDedicatedExits() &&
-      !Flags.tooManyMemoryAccesses() && !HasCoroSuspendInst) {
+      !Flags.tooManyMemoryAccesses()) {
+    // Only scan for coro.suspend if promotion is actually enabled and the
+    // module declares llvm.coro.suspend.
+    bool HasCoroSuspendInst = false;
+    if (L->getHeader()->getModule()->getFunction("llvm.coro.suspend")) {
+      HasCoroSuspendInst = llvm::any_of(L->getBlocks(), [](BasicBlock *BB) {
+        return llvm::any_of(*BB, [](Instruction &I) {
+          auto *II = dyn_cast<IntrinsicInst>(&I);
+          return II && II->getIntrinsicID() == Intrinsic::coro_suspend;
+        });
+      });
+    }
+    if (!HasCoroSuspendInst) {
     // Figure out the loop exits and their insertion points
     SmallVector<BasicBlock *, 8> ExitBlocks;
     L->getUniqueExitBlocks(ExitBlocks);
@@ -495,6 +490,7 @@ bool LoopInvariantCodeMotion::runOnLoop(
         formLCSSARecursively(*L, *DT, LI, SE);
 
       Changed |= Promoted;
+    }
     }
   }
 
@@ -566,7 +562,7 @@ bool llvm::sinkRegion(DomTreeNode *N, AAResults *AA, LoopInfo *LI,
       //
       bool FreeInLoop = false;
       bool LoopNestMode = OutermostLoop != nullptr;
-      if (!I.mayHaveSideEffects() &&
+      if (!I.mayHaveSideEffects() && isHoistableAndSinkableInst(I) &&
           isNotUsedOrFreeInLoop(I, LoopNestMode ? OutermostLoop : CurLoop,
                                 SafetyInfo, TTI, FreeInLoop, LoopNestMode) &&
           canSinkOrHoistInst(I, AA, DT, CurLoop, /*CurAST*/ nullptr, MSSAU,
@@ -856,12 +852,18 @@ bool llvm::hoistRegion(DomTreeNode *N, AAResults *AA, LoopInfo *LI,
   // Keep track of instructions that have been hoisted, as they may need to be
   // re-hoisted if they end up not dominating all of their uses.
   SmallVector<Instruction *, 16> HoistedInstructions;
+  // Also track all moved instructions so ScalarEvolution invalidation can be
+  // performed once in a single shared def-use traversal instead of O(N)
+  // redundant SE->forgetValue() walks.
+  SmallVector<Instruction *, 16> HoistedForSE;
 
   // For PHI hoisting to work we need to hoist blocks before their successors.
   // We can do this by iterating through the blocks in the loop in reverse
   // post-order.
   LoopBlocksRPO Worklist(CurLoop);
   Worklist.perform(LI);
+  const DataLayout &DL = CurLoop->getHeader()->getModule()->getDataLayout();
+  Instruction *PreheaderTerm = CurLoop->getLoopPreheader()->getTerminator();
   bool Changed = false;
   for (BasicBlock *BB : Worklist) {
     // Only need to process the contents of this block if it is not part of a
@@ -873,8 +875,7 @@ bool llvm::hoistRegion(DomTreeNode *N, AAResults *AA, LoopInfo *LI,
       // Try constant folding this instruction.  If all the operands are
       // constants, it is technically hoistable, but it would be better to
       // just fold it.
-      if (Constant *C = ConstantFoldInstruction(
-              &I, I.getModule()->getDataLayout(), TLI)) {
+      if (Constant *C = ConstantFoldInstruction(&I, DL, TLI)) {
         LLVM_DEBUG(dbgs() << "LICM folding inst: " << I << "  --> " << *C
                           << '\n');
         // FIXME MSSA: Such replacements may make accesses unoptimized (D51960).
@@ -885,22 +886,18 @@ bool llvm::hoistRegion(DomTreeNode *N, AAResults *AA, LoopInfo *LI,
         continue;
       }
 
-      // Try hoisting the instruction out to the preheader.  We can only do
-      // this if all of the operands of the instruction are loop invariant and
-      // if it is safe to hoist the instruction. We also check block frequency
-      // to make sure instruction only gets hoisted into colder blocks.
-      // TODO: It may be safe to hoist if we are hoisting to a conditional block
-      // and we have accurately duplicated the control flow from the loop header
-      // to that block.
-      if (CurLoop->hasLoopInvariantOperands(&I) &&
+      // Try hoisting the instruction out to the preheader.
+      if (isHoistableAndSinkableInst(I) &&
+          CurLoop->hasLoopInvariantOperands(&I) &&
           canSinkOrHoistInst(I, AA, DT, CurLoop, /*CurAST*/ nullptr, MSSAU,
                              true, &Flags, ORE) &&
-          isSafeToExecuteUnconditionally(
-              I, DT, TLI, CurLoop, SafetyInfo, ORE,
-              CurLoop->getLoopPreheader()->getTerminator(), AllowSpeculation)) {
+          isSafeToExecuteUnconditionally(I, DT, TLI, CurLoop, SafetyInfo, ORE,
+                                         PreheaderTerm, AllowSpeculation)) {
         hoist(I, DT, CurLoop, CFH.getOrCreateHoistedBlock(BB), SafetyInfo,
-              MSSAU, SE, ORE);
+              MSSAU, /*SE=*/nullptr, ORE);
         HoistedInstructions.push_back(&I);
+        if (SE)
+          HoistedForSE.push_back(&I);
         Changed = true;
         continue;
       }
@@ -925,29 +922,35 @@ bool llvm::hoistRegion(DomTreeNode *N, AAResults *AA, LoopInfo *LI,
         eraseInstruction(I, *SafetyInfo, MSSAU);
 
         hoist(*ReciprocalDivisor, DT, CurLoop, CFH.getOrCreateHoistedBlock(BB),
-              SafetyInfo, MSSAU, SE, ORE);
+              SafetyInfo, MSSAU, /*SE=*/nullptr, ORE);
         HoistedInstructions.push_back(ReciprocalDivisor);
+        if (SE)
+          HoistedForSE.push_back(ReciprocalDivisor);
         Changed = true;
         continue;
       }
 
-      auto IsInvariantStart = [&](Instruction &I) {
-        using namespace PatternMatch;
-        return I.use_empty() &&
-               match(&I, m_Intrinsic<Intrinsic::invariant_start>());
-      };
-      auto MustExecuteWithoutWritesBefore = [&](Instruction &I) {
-        return SafetyInfo->isGuaranteedToExecute(I, DT, CurLoop) &&
-               SafetyInfo->doesNotWriteMemoryBefore(I, CurLoop);
-      };
-      if ((IsInvariantStart(I) || isGuard(&I)) &&
-          CurLoop->hasLoopInvariantOperands(&I) &&
-          MustExecuteWithoutWritesBefore(I)) {
-        hoist(I, DT, CurLoop, CFH.getOrCreateHoistedBlock(BB), SafetyInfo,
-              MSSAU, SE, ORE);
-        HoistedInstructions.push_back(&I);
-        Changed = true;
-        continue;
+      if (isa<IntrinsicInst>(&I)) {
+        auto IsInvariantStart = [&](Instruction &Inst) {
+          using namespace PatternMatch;
+          return Inst.use_empty() &&
+                 match(&Inst, m_Intrinsic<Intrinsic::invariant_start>());
+        };
+        auto MustExecuteWithoutWritesBefore = [&](Instruction &Inst) {
+          return SafetyInfo->isGuaranteedToExecute(Inst, DT, CurLoop) &&
+                 SafetyInfo->doesNotWriteMemoryBefore(Inst, CurLoop);
+        };
+        if ((IsInvariantStart(I) || isGuard(&I)) &&
+            CurLoop->hasLoopInvariantOperands(&I) &&
+            MustExecuteWithoutWritesBefore(I)) {
+          hoist(I, DT, CurLoop, CFH.getOrCreateHoistedBlock(BB), SafetyInfo,
+                MSSAU, /*SE=*/nullptr, ORE);
+          HoistedInstructions.push_back(&I);
+          if (SE)
+            HoistedForSE.push_back(&I);
+          Changed = true;
+          continue;
+        }
       }
 
       if (PHINode *PN = dyn_cast<PHINode>(&I)) {
@@ -958,7 +961,9 @@ bool llvm::hoistRegion(DomTreeNode *N, AAResults *AA, LoopInfo *LI,
             PN->setIncomingBlock(
                 i, CFH.getOrCreateHoistedBlock(PN->getIncomingBlock(i)));
           hoist(*PN, DT, CurLoop, CFH.getOrCreateHoistedBlock(BB), SafetyInfo,
-                MSSAU, SE, ORE);
+                MSSAU, /*SE=*/nullptr, ORE);
+          if (SE)
+            HoistedForSE.push_back(PN);
           assert(DT->dominates(PN, BB) && "Conditional PHIs not expected");
           Changed = true;
           continue;
@@ -995,9 +1000,35 @@ bool llvm::hoistRegion(DomTreeNode *N, AAResults *AA, LoopInfo *LI,
         LLVM_DEBUG(dbgs() << "LICM rehoisting to ";
                    printNameOrAsOperand(dbgs(), HoistPoint->getParent())
                    << ": " << *I << "\n");
-        moveInstructionBefore(*I, *HoistPoint, *SafetyInfo, MSSAU, SE);
+        moveInstructionBefore(*I, *HoistPoint, *SafetyInfo, MSSAU,
+                              /*SE=*/nullptr);
         HoistPoint = I;
         Changed = true;
+      }
+    }
+  }
+  if (SE && !HoistedForSE.empty()) {
+    // Perform batched ScalarEvolution invalidation with a single shared
+    // def-use traversal. Any entry in SE's ValueExprMap holds a CallbackVH
+    // on the Value (so hasValueHandle() is true). When we reach an instruction
+    // with a ValueHandle, SE->forgetValue() invalidates it and all of its
+    // transitive def-use users, so we do not need to walk its users again.
+    SmallPtrSet<Instruction *, 32> Visited;
+    SmallVector<Instruction *, 32> SEWorklist;
+    for (Instruction *I : HoistedForSE) {
+      if (Visited.insert(I).second)
+        SEWorklist.push_back(I);
+    }
+    while (!SEWorklist.empty()) {
+      Instruction *Inst = SEWorklist.pop_back_val();
+      if (Inst->hasValueHandle()) {
+        SE->forgetValue(Inst);
+        continue;
+      }
+      for (User *U : Inst->users()) {
+        auto *UserInsn = cast<Instruction>(U);
+        if (Visited.insert(UserInsn).second)
+          SEWorklist.push_back(UserInsn);
       }
     }
   }
@@ -1229,19 +1260,23 @@ bool llvm::canSinkOrHoistInst(Instruction &I, AAResults *AA, DominatorTree *DT,
       // writes to this memory in the loop, we can hoist or sink.
       if (AAResults::onlyAccessesArgPointees(Behavior)) {
         // TODO: expand to writeable arguments
-        for (Value *Op : CI->args())
-          if (Op->getType()->isPointerTy()) {
-            bool Invalidated;
-            if (CurAST)
-              Invalidated = pointerInvalidatedByLoop(
-                  MemoryLocation::getBeforeOrAfter(Op), CurAST, CurLoop, AA);
-            else
-              Invalidated = pointerInvalidatedByLoopWithMSSA(
-                  MSSA, cast<MemoryUse>(MSSA->getMemoryAccess(CI)), CurLoop, I,
-                  *Flags);
-            if (Invalidated)
+        if (CurAST) {
+          for (Value *Op : CI->args())
+            if (Op->getType()->isPointerTy()) {
+              if (pointerInvalidatedByLoop(MemoryLocation::getBeforeOrAfter(Op),
+                                           CurAST, CurLoop, AA))
+                return false;
+            }
+        } else {
+          if (llvm::any_of(CI->args(), [](Value *Op) {
+                return Op->getType()->isPointerTy();
+              })) {
+            if (pointerInvalidatedByLoopWithMSSA(
+                    MSSA, cast<MemoryUse>(MSSA->getMemoryAccess(CI)), CurLoop,
+                    I, *Flags))
               return false;
           }
+        }
         return true;
       }
 
@@ -1402,7 +1437,7 @@ static bool isNotUsedOrFreeInLoop(const Instruction &I, const Loop *CurLoop,
                                   TargetTransformInfo *TTI, bool &FreeInLoop,
                                   bool LoopNestMode) {
   const auto &BlockColors = SafetyInfo->getBlockColors();
-  bool IsFree = isFreeInLoop(I, CurLoop, TTI);
+  Optional<bool> IsFree;
   for (const User *U : I.users()) {
     const Instruction *UI = cast<Instruction>(U);
     if (const PHINode *PN = dyn_cast<PHINode>(UI)) {
@@ -1429,7 +1464,9 @@ static bool isNotUsedOrFreeInLoop(const Instruction &I, const Loop *CurLoop,
     }
 
     if (CurLoop->contains(UI)) {
-      if (IsFree) {
+      if (!IsFree)
+        IsFree = isFreeInLoop(I, CurLoop, TTI);
+      if (*IsFree) {
         FreeInLoop = true;
         continue;
       }
@@ -1618,8 +1655,7 @@ static void splitPredecessorsOfLoopExit(PHINode *PN, DominatorTree *DT,
   //
   const auto &BlockColors = SafetyInfo->getBlockColors();
   SmallSetVector<BasicBlock *, 8> PredBBs(pred_begin(ExitBB), pred_end(ExitBB));
-  while (!PredBBs.empty()) {
-    BasicBlock *PredBB = *PredBBs.begin();
+  for (BasicBlock *PredBB : PredBBs) {
     assert(CurLoop->contains(PredBB) &&
            "Expect all predecessors are in the loop");
     if (PN->getBasicBlockIndex(PredBB) >= 0) {
@@ -1634,7 +1670,6 @@ static void splitPredecessorsOfLoopExit(PHINode *PN, DominatorTree *DT,
         // element in BlockColors might cause the map to be reallocated.
         SafetyInfo->copyColors(NewPred, PredBB);
     }
-    PredBBs.remove(PredBB);
   }
 }
 

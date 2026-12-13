@@ -280,8 +280,11 @@ private:
   /// Scan the list of values corresponding to a given
   /// value number, and remove the given instruction if encountered.
   void removeFromLeaderTable(uint32_t N, Instruction *I, BasicBlock *BB) {
+    auto It = LeaderTable.find(N);
+    if (It == LeaderTable.end())
+      return;
     LeaderTableEntry *Prev = nullptr;
-    LeaderTableEntry *Curr = &LeaderTable[N];
+    LeaderTableEntry *Curr = &It->second;
 
     while (Curr && (Curr->Val != I || Curr->BB != BB)) {
       Prev = Curr;

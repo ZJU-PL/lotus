@@ -64,6 +64,9 @@ auto optimiseModule(Module *M, OptimizationLevel OptLevel)
   if (!M)
     throw std::invalid_argument("Null ptr argument!");
 
+  if (M->empty() && M->global_empty() && M->alias_empty() && M->ifunc_empty())
+    return PreservedAnalyses::all();
+
   LoopAnalysisManager LAM;
   FunctionAnalysisManager FAM;
   CGSCCAnalysisManager CGAM;

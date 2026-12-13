@@ -39,6 +39,13 @@ std::pair<ValSetType, ImprovedVal> llvm::getValPB(Value *V) {
   if (!C)
     return std::make_pair(ValSetTypeUnknown, ImprovedVal());
 
+  if (ConstantInt *CI = dyn_cast<ConstantInt>(C)) {
+
+    return std::make_pair(
+        ValSetTypeScalar,
+        ShadowValue::getInt(CI->getType(), CI->getLimitedValue()));
+  }
+
   if (ConstantExpr *CE = dyn_cast<ConstantExpr>(C)) {
 
     switch (CE->getOpcode()) {
@@ -264,12 +271,6 @@ std::pair<ValSetType, ImprovedVal> llvm::getValPB(Value *V) {
 
     return std::make_pair(ValSetTypePB, ImprovedVal(ShadowValue(C), 0));
 
-  } else if (ConstantInt *CI = dyn_cast<ConstantInt>(C)) {
-
-    return std::make_pair(
-        ValSetTypeScalar,
-        ShadowValue::getInt(CI->getType(), CI->getLimitedValue()));
-
   } else {
 
     return std::make_pair(ValSetTypeScalar, ShadowValue(C));
@@ -287,15 +288,18 @@ static Function *getReplacementFunction(ShadowValue CCalledV) {
   if (!C) {
 
     Constant *OnlyVal = 0;
-    ImprovedValSetSingle PB;
-    if (getImprovedValSetSingle(CalledV, PB)) {
+    ImprovedValSetSingle Scratch;
+    bool Init = false;
+    const ImprovedValSetSingle *PB =
+        getImprovedValSetSingleRef(CalledV, Scratch, Init);
+    if (Init) {
 
-      if (!PB.Overdef) {
+      if (!PB->Overdef) {
 
-        for (unsigned i = 0; i < PB.Values.size(); ++i) {
+        for (unsigned i = 0; i < PB->Values.size(); ++i) {
 
           Constant *ThisVal =
-              dyn_cast_or_null<Constant>(PB.Values[i].V.getVal());
+              dyn_cast_or_null<Constant>(PB->Values[i].V.getVal());
           if (!ThisVal) {
             OnlyVal = 0;
             break;
@@ -324,6 +328,11 @@ static Function *getReplacementFunction(ShadowValue CCalledV) {
 
 Function *llvm::getCalledFunction(ShadowInstruction *SI) {
 
+  if (const CallBase *CB = dyn_cast<CallBase>(SI->invar->I)) {
+    if (Function *DirectF = CB->getCalledFunction())
+      return DirectF;
+  }
+
   ShadowValue Op;
 
   if (inst_is<CallInst>(SI))
@@ -345,18 +354,23 @@ Function *llvm::getCalledFunction(ShadowInstruction *SI) {
 
 bool ImprovedValSetSingle::dropReference() {
 
-  // Singles can never be shared
-  LFV3(errs() << "Drop ref on single val: deleted\n");
-  delete this;
+  if (RefCount == UINT32_MAX)
+    return false;
 
-  return true;
+  if (!(--RefCount)) {
+    LFV3(errs() << "Drop ref on single val: deleted\n");
+    deleteIVS(this);
+    return true;
+  }
+
+  return false;
 }
 
 bool ImprovedValSetMulti::dropReference() {
 
   bool ret = false;
 
-  if (!(--MapRefCount)) {
+  if (!(--RefCount)) {
 
     ret = true;
 
@@ -368,7 +382,7 @@ bool ImprovedValSetMulti::dropReference() {
 
   } else {
 
-    LFV3(errs() << "Drop ref on multi: new refcount " << MapRefCount << "\n");
+    LFV3(errs() << "Drop ref on multi: new refcount " << RefCount << "\n");
   }
 
   return ret;
@@ -381,7 +395,7 @@ void ImprovedValSetSingle::print(raw_ostream &RSO, bool brief) const {
 
 void ImprovedValSetMulti::print(raw_ostream &RSO, bool brief) const {
 
-  RSO << "Multi [" << MapRefCount << "]: {\n";
+  RSO << "Multi [" << RefCount << "]: {\n";
 
   for (ConstMapIt it = Map.begin(), itend = Map.end(); it != itend; ++it) {
 

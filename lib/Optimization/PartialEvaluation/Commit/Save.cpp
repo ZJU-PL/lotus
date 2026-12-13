@@ -839,6 +839,10 @@ Value *llvm::getValAsType(Value *V, Type *Ty, BasicBlock *insertAtEnd) {
 // Add an empty phi node to emitBB.
 PHINode *llvm::makePHI(Type *Ty, const Twine &Name, BasicBlock *emitBB) {
 
+  // Fast path: empty block or block containing only PHI nodes.
+  if (emitBB->empty() || isa<PHINode>(&emitBB->back()))
+    return PHINode::Create(Ty, 0, Name, emitBB);
+
   // Manually check for existing non-PHI instructions because BB->getFirstNonPHI
   // assumes a finished block
 
@@ -1543,7 +1547,7 @@ bool IntegrationAttempt::emitVFSCall(
   // End of read call handling.
   // seek calls:
 
-  {
+  if (!pass->resolvedSeekCalls.empty()) {
 
     DenseMap<ShadowInstruction *, SeekFile>::iterator it =
         pass->resolvedSeekCalls.find(I);
@@ -1558,58 +1562,59 @@ bool IntegrationAttempt::emitVFSCall(
     }
   }
 
-  Function *CalledF = getCalledFunction(I);
-
   // Check whether it's valid to assume stat returns zero for the given file:
 
   if ((!pass->omitChecks) &&
-      I->needsRuntimeCheck == RUNTIME_CHECK_READ_LLIOWD &&
-      (CalledF->getName() == "stat" || CalledF->getName() == "fstat")) {
+      I->needsRuntimeCheck == RUNTIME_CHECK_READ_LLIOWD) {
+    Function *CalledF = getCalledFunction(I);
+    if (CalledF &&
+        (CalledF->getName() == "stat" || CalledF->getName() == "fstat")) {
 
-    LLVMContext &Context = emitBB->getContext();
+      LLVMContext &Context = emitBB->getContext();
 
-    // Emit an lliowd_ok check, and if it fails branch to the real stat
-    // instruction.
-    Type *Int32Ty = IntegerType::get(Context, 32);
-    FunctionType *CheckFT = FunctionType::get(Int32Ty, false);
-    Value *CheckFn =
-        F.getParent()->getOrInsertFunction("lliowd_ok", CheckFT).getCallee();
-    Value *CheckResult =
-        CallInst::Create(CheckFT, CheckFn, ArrayRef<Value *>(),
-                         VerboseNames ? "readcheck" : "", emitBB);
+      // Emit an lliowd_ok check, and if it fails branch to the real stat
+      // instruction.
+      Type *Int32Ty = IntegerType::get(Context, 32);
+      FunctionType *CheckFT = FunctionType::get(Int32Ty, false);
+      Value *CheckFn =
+          F.getParent()->getOrInsertFunction("lliowd_ok", CheckFT).getCallee();
+      Value *CheckResult =
+          CallInst::Create(CheckFT, CheckFn, ArrayRef<Value *>(),
+                           VerboseNames ? "readcheck" : "", emitBB);
 
-    Constant *Zero32 = Constant::getNullValue(Int32Ty);
-    Value *CheckTest =
-        new ICmpInst(*emitBB, CmpInst::ICMP_EQ, CheckResult, Zero32);
+      Constant *Zero32 = Constant::getNullValue(Int32Ty);
+      Value *CheckTest =
+          new ICmpInst(*emitBB, CmpInst::ICMP_EQ, CheckResult, Zero32);
 
-    BasicBlock *failTarget =
-        getFunctionRoot()->getSubBlockForInst(BB->invar->idx, I->invar->idx);
+      BasicBlock *failTarget =
+          getFunctionRoot()->getSubBlockForInst(BB->invar->idx, I->invar->idx);
 
-    // Print failure notice if building a verbose specialisation:
-    if (pass->verbosePCs) {
+      // Print failure notice if building a verbose specialisation:
+      if (pass->verbosePCs) {
 
-      std::string message;
-      {
-        raw_string_ostream RSO(message);
-        RSO << "Denied permission to use specialised files on (f)stat in "
-            << emitBB->getName() << "\n";
+        std::string message;
+        {
+          raw_string_ostream RSO(message);
+          RSO << "Denied permission to use specialised files on (f)stat in "
+              << emitBB->getName() << "\n";
+        }
+
+        emitRuntimePrint(emitBBIter->breakBlock, message, 0);
+
+        BranchInst::Create(failTarget, emitBBIter->breakBlock);
+        failTarget = emitBBIter->breakBlock;
       }
 
-      emitRuntimePrint(emitBBIter->breakBlock, message, 0);
+      ++emitBBIter;
 
-      BranchInst::Create(failTarget, emitBBIter->breakBlock);
-      failTarget = emitBBIter->breakBlock;
+      // Branch to the real read instruction on failure:
+      BasicBlock *successTarget = emitBBIter->specBlock;
+
+      release_assert(successTarget && failTarget && CheckTest);
+      BranchInst::Create(failTarget, successTarget, CheckTest, emitBB);
+
+      return true;
     }
-
-    ++emitBBIter;
-
-    // Branch to the real read instruction on failure:
-    BasicBlock *successTarget = emitBBIter->specBlock;
-
-    release_assert(successTarget && failTarget && CheckTest);
-    BranchInst::Create(failTarget, successTarget, CheckTest, emitBB);
-
-    return true;
   }
 
   // Neither read nor seek nor stat (or any of those which couldn't be
@@ -3059,10 +3064,14 @@ void IntegrationAttempt::commitInstructions() {
 // objects or file descriptors.
 static void unregisterCommittedAllocations(BasicBlock *BB) {
 
+  if (GlobalIHP->committedHeapAllocations.empty() &&
+      GlobalIHP->committedFDs.empty())
+    return;
+
   for (BasicBlock::iterator BI = BB->begin(), BE = BB->end(); BI != BE; ++BI) {
 
     Instruction *I = &*BI;
-    {
+    if (!GlobalIHP->committedHeapAllocations.empty()) {
       DenseMap<Value *, uint32_t>::iterator findit =
           GlobalIHP->committedHeapAllocations.find(I);
       if (findit != GlobalIHP->committedHeapAllocations.end()) {
@@ -3072,7 +3081,7 @@ static void unregisterCommittedAllocations(BasicBlock *BB) {
       }
     }
 
-    {
+    if (!GlobalIHP->committedFDs.empty()) {
       DenseMap<Value *, uint32_t>::iterator findit =
           GlobalIHP->committedFDs.find(I);
       if (findit != GlobalIHP->committedFDs.end()) {
@@ -3287,7 +3296,7 @@ void IntegrationAttempt::releaseMemoryPostCommit() {
         if (SI->i.PB)
           deleteIV(SI->i.PB);
 
-        {
+        if (!pass->trackedStores.empty()) {
           DenseMap<ShadowInstruction *, TrackedStore *>::iterator findit =
               pass->trackedStores.find(SI);
           if (findit != pass->trackedStores.end()) {
@@ -3296,7 +3305,7 @@ void IntegrationAttempt::releaseMemoryPostCommit() {
           }
         }
 
-        {
+        if (!pass->trackedAllocs.empty()) {
           DenseMap<ShadowInstruction *, TrackedAlloc *>::iterator findit =
               pass->trackedAllocs.find(SI);
           if (findit != pass->trackedAllocs.end()) {
@@ -3305,11 +3314,16 @@ void IntegrationAttempt::releaseMemoryPostCommit() {
           }
         }
 
-        pass->indirectDIEUsers.erase(SI);
-        pass->memcpyValues.erase(SI);
-        pass->forwardableOpenCalls.erase(SI);
-        pass->resolvedReadCalls.erase(SI);
-        pass->resolvedSeekCalls.erase(SI);
+        if (!pass->indirectDIEUsers.empty())
+          pass->indirectDIEUsers.erase(SI);
+        if (!pass->memcpyValues.empty())
+          pass->memcpyValues.erase(SI);
+        if (!pass->forwardableOpenCalls.empty())
+          pass->forwardableOpenCalls.erase(SI);
+        if (!pass->resolvedReadCalls.empty())
+          pass->resolvedReadCalls.erase(SI);
+        if (!pass->resolvedSeekCalls.empty())
+          pass->resolvedSeekCalls.erase(SI);
       }
 
       delete BB;

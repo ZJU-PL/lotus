@@ -185,7 +185,7 @@ void TrackedStore::derefBytes(uint64_t nBytes) {
 }
 
 static DSEMapTy::Allocator DSEMapAllocator;
-static DSEMapTy DSEEmptyMap(DSEMapAllocator);
+static RefCountedDSEMap DSEEmptyMap(DSEMapAllocator, UINT32_MAX);
 DSEMapPointer llvm::DSEEmptyMapPtr(&DSEEmptyMap, 0);
 
 DSELocalStore *DSEMapPointer::getMapForBlock(ShadowBB *BB) {
@@ -270,49 +270,44 @@ static bool GCStores(DSEMapTy::iterator argit) {
   return entry.size() == 0;
 }
 
-DSEMapPointer DSEMapPointer::getReadableCopy() {
+void DSEMapPointer::makeWritable() {
+  if (M->RefCount == 1)
+    return;
 
-  // Get a copy of this DSEMap. Called when a DSE map is duplicated due to
-  // control flow divergence. At present we always do a real copy and update the
-  // byte counts of all referenced stores. Take the opportunity to exclude any
-  // stores that turn out to have been needed, both here and at the target (the
-  // information is of no further value).
-
-  DSEMapTy *newMap = new DSEMapTy(DSEMapAllocator);
-
-  for (DSEMapTy::iterator it = M->begin(), itend = M->end(); it != itend;) {
-
-    const DSEMapEntry &oldEntry = it.value();
-
-    uint64_t entrySize = (it.stop() - it.start());
-
-    if (GCStores(it)) {
-
-      it.erase();
-
-    } else {
-
+  RefCountedDSEMap *newM = new RefCountedDSEMap(DSEMapAllocator);
+  if (M->RefCount != UINT32_MAX) {
+    DSEMapTy::iterator dstIt = newM->Map.end();
+    for (DSEMapTy::iterator it = M->Map.begin(), itend = M->Map.end();
+         it != itend; ++it) {
+      const DSEMapEntry &oldEntry = it.value();
+      uint64_t entrySize = (it.stop() - it.start());
       DSEMapEntry newEntry;
-
-      for (DSEMapEntry::const_iterator entryit = oldEntry.begin();
-           entryit != oldEntry.end(); ++entryit) {
-
-        TrackedStore *thisStore = *entryit;
+      for (TrackedStore *thisStore : oldEntry) {
+        if (!thisStore->canKill())
+          continue;
         newEntry.push_back(thisStore);
         thisStore->outstandingBytes += entrySize;
       }
-
-      newMap->insert(it.start(), it.stop(), newEntry);
-
-      ++it;
+      if (!newEntry.empty()) {
+        dstIt.insert(it.start(), it.stop(), newEntry);
+        ++dstIt;
+      }
     }
+    --M->RefCount;
   }
+  M = newM;
+}
+
+DSEMapPointer DSEMapPointer::getReadableCopy() {
+
+  if (M->RefCount != UINT32_MAX)
+    ++M->RefCount;
 
   // Add a reference to the allocation:
   if (A)
     ++A->nRefs;
 
-  return DSEMapPointer(newMap, A);
+  return DSEMapPointer(M, A);
 }
 
 static void derefBytes(DSEMapEntry *entry, uint64_t nBytes) {
@@ -322,25 +317,24 @@ static void derefBytes(DSEMapEntry *entry, uint64_t nBytes) {
     (*entryit)->derefBytes(nBytes);
 }
 
+static void releaseDSEMapRef(RefCountedDSEMap *M) {
+  if (!M || M->RefCount == UINT32_MAX)
+    return;
+  if (--M->RefCount == 0) {
+    for (DSEMapTy::iterator it = M->Map.begin(), itend = M->Map.end();
+         it != itend; ++it) {
+      uint64_t entrySize = (it.stop() - it.start());
+      const DSEMapEntry &oldEntry = it.value();
+      derefBytes(const_cast<DSEMapEntry *>(&oldEntry), entrySize);
+    }
+    delete M;
+  }
+}
+
 void DSEMapPointer::release() {
 
-  // The store entries themselves are not reference counted, so drop refs to all
-  // mentioned TrackedStores and delete the map.
-
-  for (DSEMapTy::iterator it = M->begin(), itend = M->end(); it != itend;
-       ++it) {
-
-    uint64_t entrySize = (it.stop() - it.start());
-
-    // Hack around IntervalMap's immutable values -- we certainly
-    // don't alter the DSEMapEntry in such a way that would affect
-    // an equality comparison, but we do need to mutate the TrackedStores it
-    // contains.
-    const DSEMapEntry &oldEntry = it.value();
-    derefBytes(const_cast<DSEMapEntry *>(&oldEntry), entrySize);
-  }
-
-  M->clear();
+  releaseDSEMapRef(M);
+  M = &DSEEmptyMap;
 
   if (A) {
     A->dropReference();
@@ -350,8 +344,13 @@ void DSEMapPointer::release() {
 
 bool DSEMapPointer::dropReference() {
 
-  release();
-  delete M;
+  releaseDSEMapRef(M);
+  M = 0;
+
+  if (A) {
+    A->dropReference();
+    A = 0;
+  }
 
   return true;
 }
@@ -383,7 +382,7 @@ static void setAllNeeded(DSELocalStore::FrameType &frame) {
        it != itend; ++it) {
 
     if (it->isValid()) {
-      setAllNeeded(*it->M);
+      setAllNeeded(it->M->Map);
       if (it->A)
         it->A->isNeeded = true;
     }
@@ -400,7 +399,7 @@ static void setAllNeeded(DSELocalStore::NodeType *node, uint32_t height) {
       DSEMapPointer *child = (DSEMapPointer *)node->children[i];
 
       if (child && child->isValid()) {
-        setAllNeeded(*child->M);
+        setAllNeeded(child->M->Map);
         if (child->A)
           child->A->isNeeded = true;
       }
@@ -441,9 +440,6 @@ void DSEMapPointer::mergeStores(DSEMapPointer *mergeFrom,
                                 DSEMapPointer *mergeTo, uint64_t ASize,
                                 DSEMerger *Visitor) {
 
-  // Just union the two stores together. They can't be the same store.
-  release_assert(mergeFrom != mergeTo && mergeFrom->M != mergeTo->M);
-
   // Merge the allocation tracking: target map should have it if it doesn't
   // already.
   if ((!mergeTo->A) && mergeFrom->A) {
@@ -452,21 +448,25 @@ void DSEMapPointer::mergeStores(DSEMapPointer *mergeFrom,
     mergeTo->A->nRefs++;
   }
 
-  // The union should be per-byte, so insert a split in mergeTo whereever one
-  // exists in mergeFrom. Take the opportunity to garbage collect: anything with
-  // isNeeded set should be omitted.
+  if (mergeFrom == mergeTo || mergeFrom->M == mergeTo->M ||
+      mergeFrom->M->Map.empty())
+    return;
 
-  for (DSEMapTy::iterator fromit = mergeFrom->M->begin();
-       fromit != mergeFrom->M->end();) {
-
-    if (GCStores(fromit))
-      fromit.erase();
-    else
-      ++fromit;
+  if (mergeTo->M->Map.empty()) {
+    // Fast path: mergeTo is empty, share mergeFrom->M directly.
+    releaseDSEMapRef(mergeTo->M);
+    mergeTo->M = mergeFrom->M;
+    if (mergeTo->M->RefCount != UINT32_MAX)
+      ++mergeTo->M->RefCount;
+    return;
   }
 
-  for (DSEMapTy::iterator toit = mergeTo->M->begin();
-       toit != mergeTo->M->end();) {
+  mergeTo->makeWritable();
+
+  // Garbage collect dead entries in writable mergeTo; mergeFrom may be shared
+  // so only read killable stores from it without mutating mergeFrom->M.
+  for (DSEMapTy::iterator toit = mergeTo->M->Map.begin();
+       toit != mergeTo->M->Map.end();) {
 
     if (GCStores(toit))
       toit.erase();
@@ -474,9 +474,23 @@ void DSEMapPointer::mergeStores(DSEMapPointer *mergeFrom,
       ++toit;
   }
 
-  // Nothing to do?
-  if (mergeFrom->M->empty())
+  if (mergeTo->M->Map.empty()) {
+    releaseDSEMapRef(mergeTo->M);
+    mergeTo->M = mergeFrom->M;
+    if (mergeTo->M->RefCount != UINT32_MAX)
+      ++mergeTo->M->RefCount;
     return;
+  }
+
+  auto entryHasKillable = [](const DSEMapEntry &E) {
+    for (const TrackedStore *S : E)
+      if (S->canKill())
+        return true;
+    return false;
+  };
+
+  DSEMapTy &ToMap = mergeTo->M->Map;
+  DSEMapTy &FromMap = mergeFrom->M->Map;
 
   // If we're trying to merge entries that are awkwardly aligned (e.g.
   // from: |    rec1     | rec2 | rec3 |
@@ -485,24 +499,26 @@ void DSEMapPointer::mergeStores(DSEMapPointer *mergeFrom,
   // as many breaks and completely covers the from-map:
   //  new-to: | rec4 | rec5a| rec5b| rec6 |
 
-  for (DSEMapTy::iterator fromit = mergeFrom->M->begin(),
-                          fromend = mergeFrom->M->end();
+  for (DSEMapTy::iterator fromit = FromMap.begin(), fromend = FromMap.end();
        fromit != fromend; ++fromit) {
 
-    DSEMapTy::iterator toit = mergeTo->M->find(fromit.start());
+    if (!entryHasKillable(fromit.value()))
+      continue;
 
-    if (toit == mergeTo->M->end() || toit.start() > fromit.start()) {
+    DSEMapTy::iterator toit = ToMap.find(fromit.start());
+
+    if (toit == ToMap.end() || toit.start() > fromit.start()) {
 
       // Fill in gap in the merge-to sequence:
 
       uint64_t stop;
-      if (toit == mergeTo->M->end())
+      if (toit == ToMap.end())
         stop = fromit.stop();
       else
         stop = std::min(toit.start(), fromit.stop());
-      mergeTo->M->insert(fromit.start(), stop, DSEMapEntry());
+      ToMap.insert(fromit.start(), stop, DSEMapEntry());
 
-      toit = mergeTo->M->find(fromit.start());
+      toit = ToMap.find(fromit.start());
 
     } else if (toit.start() < fromit.start()) {
 
@@ -510,71 +526,74 @@ void DSEMapPointer::mergeStores(DSEMapPointer *mergeFrom,
 
       uint64_t oldStop = toit.stop();
       toit.setStopUnchecked(fromit.start());
-      mergeTo->M->insert(fromit.start(), oldStop, toit.value());
+      ToMap.insert(fromit.start(), oldStop, toit.value());
 
-      toit = mergeTo->M->find(fromit.start());
+      toit = ToMap.find(fromit.start());
     }
 
     // Check for gaps within this from range:
     // This to-entry must end within the span of fromit.
-    while (toit != mergeTo->M->end() && toit.stop() < fromit.stop()) {
+    while (toit != ToMap.end() && toit.stop() < fromit.stop()) {
 
       // Next to-entry:
       DSEMapTy::iterator nextto = toit;
       ++nextto;
 
       // Gap?
-      if (nextto == mergeTo->M->end() || nextto.start() != toit.stop()) {
+      if (nextto == ToMap.end() || nextto.start() != toit.stop()) {
 
         uint64_t stop;
-        if (nextto == mergeTo->M->end())
+        if (nextto == ToMap.end())
           stop = fromit.stop();
         else
           stop = std::min(nextto.start(), fromit.stop());
-        mergeTo->M->insert(toit.stop(), stop, DSEMapEntry());
-        toit = mergeTo->M->find(toit.stop());
+        ToMap.insert(toit.stop(), stop, DSEMapEntry());
+        toit = ToMap.find(toit.stop());
       }
 
       ++toit;
     }
 
     // Last entry over-long?
-    if (toit != mergeTo->M->end() && toit.start() < fromit.stop() &&
+    if (toit != ToMap.end() && toit.start() < fromit.stop() &&
         toit.stop() > fromit.stop()) {
 
       uint64_t oldStop = toit.stop();
       toit.setStopUnchecked(fromit.stop());
-      mergeTo->M->insert(fromit.stop(), oldStop, toit.value());
+      ToMap.insert(fromit.stop(), oldStop, toit.value());
     }
   }
 
-  // The to-sequence should now be defined everywhere the from-sequence is, and
-  // has a break at least as often as the from-sequence. Add missing store refs
-  // into the to-sequence and account for the new outstanding bytes that result.
+  // The to-sequence should now be defined everywhere the killable from-sequence
+  // is, and has a break at least as often. Add missing store refs into the
+  // to-sequence and account for the new outstanding bytes that result.
 
-  // mergeFrom->M already known not-empty due to check above.
-  DSEMapTy::iterator fromit = mergeFrom->M->begin();
-  DSEMapTy::iterator toit = mergeTo->M->find(fromit.start());
-
-  for (; fromit != mergeFrom->M->end(); ++fromit) {
+  DSEMapTy::iterator toit = ToMap.begin();
+  for (DSEMapTy::iterator fromit = FromMap.begin(), fromend = FromMap.end();
+       fromit != fromend; ++fromit) {
 
     const DSEMapEntry &fromEntry = fromit.value();
+    if (!entryHasKillable(fromEntry))
+      continue;
 
-    for (; toit != mergeTo->M->end() && toit.stop() <= fromit.stop(); ++toit) {
+    while (toit != ToMap.end() && toit.stop() <= fromit.start())
+      ++toit;
+
+    for (; toit != ToMap.end() && toit.stop() <= fromit.stop(); ++toit) {
 
       const DSEMapEntry &toEntry = toit.value();
       uint64_t entrySize = toit.stop() - toit.start();
 
       bool willAdd = false;
 
-      for (DSEMapEntry::const_iterator it = fromEntry.begin(),
-                                       itend = fromEntry.end();
-           it != itend && !willAdd; ++it) {
-
-        TrackedStore *fromStore = *it;
+      for (TrackedStore *fromStore : fromEntry) {
+        if (!fromStore->canKill())
+          continue;
         if (std::find(toEntry.begin(), toEntry.end(), fromStore) ==
-            toEntry.end())
+            toEntry.end()) {
           willAdd = true;
+          break;
+        }
       }
 
       if (!willAdd)
@@ -582,13 +601,9 @@ void DSEMapPointer::mergeStores(DSEMapPointer *mergeFrom,
 
       DSEMapEntry newEntry = toEntry;
 
-      // Reset willAdd so the second loop actually iterates to add new entries.
-      willAdd = false;
-      for (DSEMapEntry::const_iterator it = fromEntry.begin(),
-                                       itend = fromEntry.end();
-           it != itend; ++it) {
-
-        TrackedStore *fromStore = *it;
+      for (TrackedStore *fromStore : fromEntry) {
+        if (!fromStore->canKill())
+          continue;
         if (std::find(toEntry.begin(), toEntry.end(), fromStore) !=
             toEntry.end())
           continue;
@@ -608,13 +623,23 @@ void DSEMapPointer::mergeStores(DSEMapPointer *mergeFrom,
 // Mark this object range (Offset, Offset+Size] used.
 void DSEMapPointer::useWriters(int64_t Offset, uint64_t Size) {
 
+  if (M->Map.empty())
+    return;
+
   uint64_t End = (uint64_t)(Offset + Size);
+  {
+    DSEMapTy::iterator checkIt = M->Map.find(Offset);
+    if (checkIt == M->Map.end() || checkIt.start() >= End)
+      return;
+  }
+
+  makeWritable();
 
   // Knock out whole map entries wherever they overlap, because records with
   // isNeeded = true are never any use and are only retained to save from having
   // to keep a reverse index from TrackedStores to maps they are stored in.
 
-  for (DSEMapTy::iterator it = M->find(Offset), itend = M->end();
+  for (DSEMapTy::iterator it = M->Map.find(Offset), itend = M->Map.end();
        it != itend && it.start() < End; it.erase()) {
 
     const DSEMapEntry &E = it.value();
@@ -631,12 +656,14 @@ void DSEMapPointer::useWriters(int64_t Offset, uint64_t Size) {
 void DSEMapPointer::setWriter(int64_t Offset, uint64_t Size,
                               ShadowInstruction *SI) {
 
+  makeWritable();
+
   // Punch a hole in this map and insert SI as a new writer.
   // Release each store that drops out of the map this way.
 
   uint64_t End = (uint64_t)(Offset + Size);
 
-  for (DSEMapTy::iterator it = M->find(Offset), itend = M->end();
+  for (DSEMapTy::iterator it = M->Map.find(Offset), itend = M->Map.end();
        it != itend && it.start() < End;) {
 
     if (((int64_t)it.start()) < Offset) {
@@ -649,7 +676,7 @@ void DSEMapPointer::setWriter(int64_t Offset, uint64_t Size,
       if (oldStop > End) {
 
         // Punched a hole in a single value: duplicate it and we're done.
-        M->insert(End, oldStop, it.value());
+        M->Map.insert(End, oldStop, it.value());
         break;
       }
 
@@ -675,7 +702,7 @@ void DSEMapPointer::setWriter(int64_t Offset, uint64_t Size,
   TrackedStore *newStore = new TrackedStore(SI, Size);
   DSEMapEntry newEntry;
   newEntry.push_back(newStore);
-  M->insert(Offset, End, newEntry);
+  M->Map.insert(Offset, End, newEntry);
 }
 
 DSEMapPointer *ShadowBB::getWritableDSEStore(ShadowValue O) {
@@ -685,7 +712,7 @@ DSEMapPointer *ShadowBB::getWritableDSEStore(ShadowValue O) {
   DSEMapPointer *ret = dseStore->getOrCreateStoreFor(O, &isNewStore);
 
   if (isNewStore) {
-    ret->M = new DSEMapTy(DSEMapAllocator);
+    ret->M = &DSEEmptyMap;
     // The TrackedAlloc will be filled in for Allocas and mallocs by our caller.
     ret->A = 0;
   }
@@ -999,9 +1026,6 @@ void IntegrationAttempt::DSEAnalyseInstruction(ShadowInstruction *I,
     // The Atomics also write to memory, but I don't call DSEHandleWrite because
     // they should never be deleted in any case.
 
-    ShadowValue Pointer = I->getOperand(0);
-    uint64_t LoadSize = GlobalTD->getTypeStoreSize(I->getType());
-
     // If isThreadLocal == TLS_MUSTCHECK then the load will happen for real
     // despite its known value.
     if (I->isThreadLocal != TLS_MUSTCHECK && mayBeReplaced(I) &&
@@ -1022,6 +1046,8 @@ void IntegrationAttempt::DSEAnalyseInstruction(ShadowInstruction *I,
     }
 
     // Otherwise the load will happen for real at runtime:
+    ShadowValue Pointer = I->getOperand(0);
+    uint64_t LoadSize = GlobalTD->getTypeStoreSize(I->getType());
     DSEHandleRead(Pointer, LoadSize, BB);
 
   } else if (inst_is<StoreInst>(I)) {

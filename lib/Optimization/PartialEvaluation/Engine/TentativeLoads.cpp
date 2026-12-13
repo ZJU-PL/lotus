@@ -45,28 +45,44 @@ static void TLProgress() {
 
 // Allocator and shared empty-store object.
 static TLMapTy::Allocator TLMapAllocator;
-static TLMapTy TLEmptyMap(TLMapAllocator);
+static RefCountedTLMap TLEmptyMap(TLMapAllocator, UINT32_MAX);
 TLMapPointer llvm::TLEmptyMapPtr(&TLEmptyMap);
 
 TLLocalStore *TLMapPointer::getMapForBlock(ShadowBB *BB) { return BB->tlStore; }
 
-// Copy the store entries. The entries themselves may still be shared.
-TLMapPointer TLMapPointer::getReadableCopy() {
+void TLMapPointer::makeWritable() {
+  if (M->RefCount == 1)
+    return;
 
-  TLMapTy *newMap = new TLMapTy(TLMapAllocator);
-  for (TLMapTy::iterator it = M->begin(), itend = M->end(); it != itend; ++it)
-    newMap->insert(it.start(), it.stop(), *it);
-
-  return TLMapPointer(newMap);
+  RefCountedTLMap *newM = new RefCountedTLMap(TLMapAllocator);
+  if (M->RefCount != UINT32_MAX) {
+    TLMapTy::iterator dstIt = newM->Map.end();
+    for (TLMapTy::iterator it = M->Map.begin(), itend = M->Map.end();
+         it != itend; ++it) {
+      dstIt.insert(it.start(), it.stop(), *it);
+      ++dstIt;
+    }
+    --M->RefCount;
+  }
+  M = newM;
 }
 
-// Maps themselves are not shared at the moment, so just delete it.
+TLMapPointer TLMapPointer::getReadableCopy() {
+
+  if (M->RefCount != UINT32_MAX)
+    ++M->RefCount;
+  return TLMapPointer(M);
+}
+
 bool TLMapPointer::dropReference() {
 
-  delete M;
+  if (M && M->RefCount != UINT32_MAX && --M->RefCount == 0) {
+    delete M;
+    M = 0;
+    return true;
+  }
   M = 0;
-
-  return true;
+  return false;
 }
 
 // Merge two is-known-good arrays. An offset is good if it's good in both
@@ -74,33 +90,50 @@ bool TLMapPointer::dropReference() {
 void TLMapPointer::mergeStores(TLMapPointer *mergeFrom, TLMapPointer *mergeTo,
                                uint64_t ASize, TLMerger *Visitor) {
 
-  // Intersect the sets per byte. The values are just booleans, so overwriting
-  // without erasing is fine.
+  if (mergeFrom->M == mergeTo->M || mergeTo->M->Map.empty())
+    return;
 
-  SmallVector<std::pair<uint64_t, uint64_t>, 4> keepRanges;
-
-  for (TLMapTy::iterator it = mergeFrom->M->begin(),
-                         itend = mergeFrom->M->end();
-       it != itend; ++it) {
-
-    for (TLMapTy::iterator toit = mergeTo->M->find(it.start()),
-                           toitend = mergeTo->M->end();
-         toit != toitend && toit.start() < it.stop(); ++toit) {
-
-      // Intersect ranges:
-      uint64_t keepStart = std::max(toit.start(), it.start());
-      uint64_t keepStop = std::min(toit.stop(), it.stop());
-      keepRanges.push_back(std::make_pair(keepStart, keepStop));
-    }
+  if (mergeFrom->M->Map.empty()) {
+    mergeTo->dropReference();
+    mergeTo->M = &TLEmptyMap;
+    return;
   }
 
-  mergeTo->M->clear();
-  for (SmallVector<std::pair<uint64_t, uint64_t>, 4>::iterator
-           it = keepRanges.begin(),
-           itend = keepRanges.end();
-       it != itend; ++it) {
+  // Linear two-pointer intersection of sorted disjoint half-open intervals.
+  SmallVector<std::pair<uint64_t, uint64_t>, 4> keepRanges;
+  TLMapTy::iterator fit = mergeFrom->M->Map.begin(),
+                    fend = mergeFrom->M->Map.end();
+  TLMapTy::iterator tit = mergeTo->M->Map.begin(),
+                    tend = mergeTo->M->Map.end();
 
-    mergeTo->M->insert(it->first, it->second, true);
+  while (fit != fend && tit != tend) {
+    uint64_t start = std::max(fit.start(), tit.start());
+    uint64_t stop = std::min(fit.stop(), tit.stop());
+    if (start < stop)
+      keepRanges.push_back(std::make_pair(start, stop));
+    if (fit.stop() < tit.stop())
+      ++fit;
+    else
+      ++tit;
+  }
+
+  if (keepRanges.empty()) {
+    mergeTo->dropReference();
+    mergeTo->M = &TLEmptyMap;
+    return;
+  }
+
+  if (mergeTo->M->RefCount == 1) {
+    mergeTo->M->Map.clear();
+  } else {
+    mergeTo->dropReference();
+    mergeTo->M = new RefCountedTLMap(TLMapAllocator);
+  }
+
+  TLMapTy::iterator dstIt = mergeTo->M->Map.end();
+  for (const auto &R : keepRanges) {
+    dstIt.insert(R.first, R.second, true);
+    ++dstIt;
   }
 }
 
@@ -113,7 +146,9 @@ TLMapPointer *ShadowBB::getWritableTLStore(ShadowValue O) {
   TLMapPointer *ret = tlStore->getOrCreateStoreFor(O, &isNewStore);
 
   if (isNewStore)
-    ret->M = new TLMapTy(TLMapAllocator);
+    ret->M = new RefCountedTLMap(TLMapAllocator);
+  else
+    ret->makeWritable();
 
   return ret;
 }
@@ -129,10 +164,7 @@ static void markAllObjectsTentative(ShadowInstruction *SI, ShadowBB *BB) {
 
   if (inst_is<LoadInst>(SI) || inst_is<AtomicRMWInst>(SI))
     errs() << "Clobber all at " << SI->parent->IA->F.getName() << ","
-           << SI->parent->invar->BB->getName() << ","
-           << std::distance(SI->parent->invar->BB->begin(),
-                            BasicBlock::iterator(SI->invar->I))
-           << "\n";
+           << SI->parent->invar->BB->getName() << "," << SI->invar->idx << "\n";
 }
 
 // Note that GoodPtr[Offset:Offset+Len] has been checked and need not be
@@ -191,7 +223,8 @@ static void markGoodBytes(ShadowValue GoodPtr, uint64_t Len,
   } else {
 
     // Figure out what offsets need marking, if any.
-    TLMapTy::iterator it = store->M->find(start), itend = store->M->end();
+    TLMapTy::iterator it = store->M->Map.find(start),
+                      itend = store->M->Map.end();
 
     if (it == itend || it.start() >= stop) {
 
@@ -233,7 +266,7 @@ static void markGoodBytes(ShadowValue GoodPtr, uint64_t Len,
              itend = addRanges.end();
          it != itend; ++it) {
 
-      writeStore->M->insert(it->first, it->second, true);
+      writeStore->M->Map.insert(it->first, it->second, true);
     }
   }
 }
@@ -348,8 +381,10 @@ static void walkCopyInst(ShadowValue CopyFrom, ShadowValue CopyTo,
 // Update the TL store in whatever way is required by SI.
 static void updateTLStore(ShadowInstruction *SI, bool contextEnabled) {
 
-  if (inst_is<AllocaInst>(SI)) {
-
+  switch (SI->invar->I->getOpcode()) {
+  case Instruction::Alloca: {
+    if (!contextEnabled || !SI->parent->tlStore->allOthersClobbered)
+      return;
     // Alloca: mark all good.
     ShadowValue SV(SI);
     ShadowValue Base;
@@ -359,147 +394,158 @@ static void updateTLStore(ShadowInstruction *SI, bool contextEnabled) {
                       ->localAllocas[Base.u.PtrOrFd.idx]
                       .storeSize,
                   contextEnabled, SI->parent);
-
-  } else if (LoadInst *LI = dyn_cast_inst<LoadInst>(SI)) {
-
+    return;
+  }
+  case Instruction::Load: {
+    LoadInst *LI = cast_inst<LoadInst>(SI);
     // Load: mark good (our caller will have emitted a check if necessary)
     // unless the load is itself a synchronisation point.
     if ((LI->isVolatile() || SI->hasOrderingConstraint()) &&
         !SI->parent->IA->pass->atomicOpIsSimple(LI))
       markAllObjectsTentative(SI, SI->parent);
-    else
+    else if (contextEnabled && SI->parent->tlStore->allOthersClobbered)
       markGoodBytes(SI->getOperand(0),
                     GlobalTD->getTypeStoreSize(LI->getType()), contextEnabled,
                     SI->parent);
-
-  } else if (StoreInst *StoreI = dyn_cast_inst<StoreInst>(SI)) {
-
-    // I don't think there's a need to regard a volatile /store/ as a yield
-    // point, as this is *outgoing* interthread communication if it
-    // communication at all. Compare pthread_unlock which is not a yield point
-    // to pthread_lock, which is.
-    // if(StoreI->isVolatile())
-    // markAllObjectsTentative(SI, SI->parent);
-    // else
+    return;
+  }
+  case Instruction::Store: {
+    if (!contextEnabled || !SI->parent->tlStore->allOthersClobbered)
+      return;
+    StoreInst *StoreI = cast_inst<StoreInst>(SI);
     markGoodBytes(
         SI->getOperand(1),
         GlobalTD->getTypeStoreSize(StoreI->getValueOperand()->getType()),
         contextEnabled, SI->parent);
-
-  } else if (SI->readsMemoryDirectly() && SI->hasOrderingConstraint()) {
-
-    // Might create a synchronisation edge:
-    if (SI->isThreadLocal == TLS_MUSTCHECK &&
-        !SI->parent->IA->pass->atomicOpIsSimple(SI->invar->I))
-      markAllObjectsTentative(SI, SI->parent);
-    else
-      markGoodBytes(SI->getOperand(0),
-                    GlobalTD->getTypeStoreSize(SI->getType()), contextEnabled,
-                    SI->parent);
-
-  } else if (inst_is<FenceInst>(SI)) {
-
+    return;
+  }
+  case Instruction::AtomicRMW:
+  case Instruction::AtomicCmpXchg: {
+    if (SI->hasOrderingConstraint()) {
+      if (SI->isThreadLocal == TLS_MUSTCHECK &&
+          !SI->parent->IA->pass->atomicOpIsSimple(SI->invar->I))
+        markAllObjectsTentative(SI, SI->parent);
+      else if (contextEnabled && SI->parent->tlStore->allOthersClobbered)
+        markGoodBytes(SI->getOperand(0),
+                      GlobalTD->getTypeStoreSize(SI->getType()), contextEnabled,
+                      SI->parent);
+    }
+    return;
+  }
+  case Instruction::Fence:
     // Explicit thread yield:
     markAllObjectsTentative(SI, SI->parent);
+    return;
+  case Instruction::Call:
+  case Instruction::Invoke:
+    break;
+  default:
+    return;
+  }
 
-  } else if (inst_is<CallInst>(SI) || inst_is<InvokeInst>(SI)) {
+  if (inst_is<MemSetInst>(SI)) {
 
-    if (inst_is<MemSetInst>(SI)) {
+    if (!contextEnabled || !SI->parent->tlStore->allOthersClobbered)
+      return;
 
-      // Memset: mark good.
-      uint64_t MemSize;
-      if (!tryGetConstantInt(SI->getCallArgOperand(2), MemSize))
-        return;
+    // Memset: mark good.
+    uint64_t MemSize;
+    if (!tryGetConstantInt(SI->getCallArgOperand(2), MemSize))
+      return;
 
-      markGoodBytes(SI->getCallArgOperand(0), MemSize, contextEnabled,
+    markGoodBytes(SI->getCallArgOperand(0), MemSize, contextEnabled,
+                  SI->parent);
+
+  } else if (inst_is<MemTransferInst>(SI)) {
+
+    if (!contextEnabled || !SI->parent->tlStore->allOthersClobbered)
+      return;
+
+    // Memcpy: mark both args good.
+    walkCopyInst(SI->getCallArgOperand(0), SI->getCallArgOperand(1),
+                 SI->getCallArgOperand(2), contextEnabled, SI->parent);
+
+  } else {
+
+    CallInst *CallI = dyn_cast_inst<CallInst>(SI);
+
+    Function *F = getCalledFunction(SI);
+    DenseMap<Function *, specialfunctions>::iterator findit;
+    if (ReadFile *RF = SI->parent->IA->tryGetReadFile(SI)) {
+
+      // Read from file: mark buffer good.
+      markGoodBytes(SI->getCallArgOperand(1), RF->readSize, contextEnabled,
                     SI->parent);
 
-    } else if (inst_is<MemTransferInst>(SI)) {
+    } else if ((findit = SpecialFunctionMap.find(F)) !=
+               SpecialFunctionMap.end()) {
 
-      // Memcpy: mark both args good.
-      walkCopyInst(SI->getCallArgOperand(0), SI->getCallArgOperand(1),
-                   SI->getCallArgOperand(2), contextEnabled, SI->parent);
+      switch (findit->second) {
 
-    } else {
+      case SF_REALLOC:
 
-      CallInst *CallI = dyn_cast_inst<CallInst>(SI);
+        // Realloc == copy + malloc.
+        walkCopyInst(SI, SI->getCallArgOperand(0), SI->getCallArgOperand(1),
+                     contextEnabled, SI->parent);
+        // Fall through to:
 
-      Function *F = getCalledFunction(SI);
-      DenseMap<Function *, specialfunctions>::iterator findit;
-      if (ReadFile *RF = SI->parent->IA->tryGetReadFile(SI)) {
+      case SF_MALLOC:
 
-        // Read from file: mark buffer good.
-        markGoodBytes(SI->getCallArgOperand(1), RF->readSize, contextEnabled,
-                      SI->parent);
-
-      } else if ((findit = SpecialFunctionMap.find(F)) !=
-                 SpecialFunctionMap.end()) {
-
-        switch (findit->second) {
-
-        case SF_REALLOC:
-
-          // Realloc == copy + malloc.
-          walkCopyInst(SI, SI->getCallArgOperand(0), SI->getCallArgOperand(1),
-                       contextEnabled, SI->parent);
-          // Fall through to:
-
-        case SF_MALLOC:
-
-        {
-
-          // Malloc: mark all good.
-          ShadowValue SV(SI);
-          ShadowValue Base;
-          getBaseObject(SV, Base);
-
-          markGoodBytes(SV, GlobalIHP->heap[Base.u.PtrOrFd.idx].storeSize,
-                        contextEnabled, SI->parent);
-        }
-
-        default:
+      {
+        if (!contextEnabled || !SI->parent->tlStore->allOthersClobbered)
           break;
+
+        // Malloc: mark all good.
+        ShadowValue SV(SI);
+        ShadowValue Base;
+        getBaseObject(SV, Base);
+
+        markGoodBytes(SV, GlobalIHP->heap[Base.u.PtrOrFd.idx].storeSize,
+                      contextEnabled, SI->parent);
+      }
+
+      default:
+        break;
+      }
+
+    } else if (CallI && (((!F) && !GlobalIHP->programSingleThreaded) ||
+                         GlobalIHP->yieldFunctions.count(F))) {
+
+      // Unknown function or explicitly-annotated yield function -- may
+      // overwrite anything; everything needs re-checking.
+
+      if (GlobalIHP->pessimisticLocks.count(CallI)) {
+
+        // Pessimistic locks clobber at specialisation time, so we already
+        // assume everything was overwritten; no runtime checking required.
+        return;
+      }
+
+      SmallDenseMap<CallInst *, std::vector<GlobalVariable *>, 4>::iterator
+          findit = GlobalIHP->lockDomains.find(CallI);
+
+      if (findit != GlobalIHP->lockDomains.end()) {
+
+        // This a bit of a hack -- the user can annotate a particular yield
+        // function as only clobbering some particular globals.
+
+        for (std::vector<GlobalVariable *>::iterator
+                 it = findit->second.begin(),
+                 itend = findit->second.end();
+             it != itend; ++it) {
+
+          ShadowGV *SGV =
+              &GlobalIHP->shadowGlobals[GlobalIHP->getShadowGlobalIndex(*it)];
+          ShadowValue SV(SGV);
+          TLMapPointer *TLObj = SI->parent->getWritableTLStore(SV);
+          // Mark whole object tentative:
+          TLObj->M->Map.clear();
         }
 
-      } else if (CallI && (((!F) && !GlobalIHP->programSingleThreaded) ||
-                           GlobalIHP->yieldFunctions.count(F))) {
+      } else {
 
-        // Unknown function or explicitly-annotated yield function -- may
-        // overwrite anything; everything needs re-checking.
-
-        if (GlobalIHP->pessimisticLocks.count(CallI)) {
-
-          // Pessimistic locks clobber at specialisation time, so we already
-          // assume everything was overwritten; no runtime checking required.
-          return;
-        }
-
-        SmallDenseMap<CallInst *, std::vector<GlobalVariable *>, 4>::iterator
-            findit = GlobalIHP->lockDomains.find(CallI);
-
-        if (findit != GlobalIHP->lockDomains.end()) {
-
-          // This a bit of a hack -- the user can annotate a particular yield
-          // function as only clobbering some particular globals.
-
-          for (std::vector<GlobalVariable *>::iterator
-                   it = findit->second.begin(),
-                   itend = findit->second.end();
-               it != itend; ++it) {
-
-            ShadowGV *SGV =
-                &GlobalIHP->shadowGlobals[GlobalIHP->getShadowGlobalIndex(*it)];
-            ShadowValue SV(SGV);
-            TLMapPointer *TLObj = SI->parent->getWritableTLStore(SV);
-            // Mark whole object tentative:
-            TLObj->M->clear();
-          }
-
-        } else {
-
-          // No explicit domain given; clobbers everything.
-          markAllObjectsTentative(SI, SI->parent);
-        }
+        // No explicit domain given; clobbers everything.
+        markAllObjectsTentative(SI, SI->parent);
       }
     }
   }
@@ -530,16 +576,16 @@ static bool shouldCheckRead(ImprovedVal &Ptr, uint64_t Size, ShadowBB *BB) {
 
   if (verbose) {
 
-    for (TLMapTy::iterator it = Map->M->begin(), itend = Map->M->end();
+    for (TLMapTy::iterator it = Map->M->Map.begin(), itend = Map->M->Map.end();
          it != itend; ++it) {
 
       errs() << it.start() << "-" << it.stop() << "\n";
     }
   }
 
-  TLMapTy::iterator it = Map->M->find(Ptr.Offset);
+  TLMapTy::iterator it = Map->M->Map.find(Ptr.Offset);
   bool coveredByMap =
-      (it != Map->M->end() && ((int64_t)it.start()) <= Ptr.Offset &&
+      (it != Map->M->Map.end() && ((int64_t)it.start()) <= Ptr.Offset &&
        ((int64_t)it.stop()) >= Ptr.Offset + ((int64_t)Size));
 
   return !coveredByMap;

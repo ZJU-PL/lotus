@@ -311,6 +311,8 @@ ShadowFunctionInvar *LLPEAnalysisPass::getFunctionInvarInfo(Function &F) {
     BasicBlock *BB = TopOrderedBlocks[i];
 
     BBIndices[BB] = i;
+    if (isa<ReturnInst>(BB->getTerminator()))
+      RetInfo.returnBlockIdxs.push_back(i);
 
     uint32_t j;
     BasicBlock::iterator it, endit;
@@ -509,6 +511,7 @@ ShadowFunctionInvar *LLPEAnalysisPass::getFunctionInvarInfo(Function &F) {
     ShadowLoopInvar *newL = getLoopInfo(&RetInfo, BBIndices, *it, thisDT, 0);
     RetInfo.TopLevelLoops.push_back(newL);
   }
+  RetInfo.BBIndices = std::move(BBIndices);
 
   // Count alloca instructions at the start of the function; this will control
   // how large the std::vector that represents the frame will be initialised.
@@ -879,14 +882,12 @@ bool ShadowValue::objectAvailable() const {
 // intermediate block that e.g. prints a notice of specialisation failure.
 BasicBlock *ShadowBB::getCommittedBreakBlockAt(uint32_t idx) {
 
-  for (uint32_t i = 0, ilim = committedBlocks.size(); i != ilim; ++i) {
-
-    CommittedBlock &Block = committedBlocks[i];
-    if (Block.startIndex <= idx) {
-
-      if (i + 1 == ilim || committedBlocks[i + 1].startIndex > idx)
-        return Block.breakBlock;
-    }
+  auto it = std::upper_bound(
+      committedBlocks.begin(), committedBlocks.end(), idx,
+      [](uint32_t val, const CommittedBlock &B) { return val < B.startIndex; });
+  if (it != committedBlocks.begin()) {
+    --it;
+    return it->breakBlock;
   }
 
   release_assert("Failed to find block index");

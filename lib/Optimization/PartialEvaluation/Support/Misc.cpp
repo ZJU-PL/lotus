@@ -22,13 +22,11 @@
 
 using namespace llvm;
 
-// LLVM 14: isIdentifiedObject was in AliasAnalysis and is not in public API.
-// Reimplement for PE: true for globals, allocas, and functions.
-bool llvm::isIdentifiedObject(const Value *V) {
-  if (!V || !V->getType()->isPointerTy())
-    return false;
-  V = V->stripPointerCasts();
-  return isa<GlobalValue>(V) || isa<AllocaInst>(V);
+// InlineAttempt::addIgnoredBlock is referenced by CommandLine.cpp when
+// -llpe-ignore-block is specified on the root function.
+void InlineAttempt::addIgnoredBlock(std::string &name) {
+  uint32_t idx = findBlock(invarInfo, name);
+  markBlockAndSuccsReachableUnspecialised(idx, 0);
 }
 
 // A context's parent is usually unique, except when function instance sharing
@@ -43,7 +41,7 @@ Module &IntegrationAttempt::getModule() { return *(F.getParent()); }
 // Find live return values from this function.
 void InlineAttempt::getLiveReturnVals(SmallVector<ShadowValue, 4> &Vals) {
 
-  for (uint32_t i = 0; i < nBBs; ++i) {
+  for (uint32_t i : invarInfo->returnBlockIdxs) {
 
     if (ShadowBB *BB = BBs[i]) {
 
@@ -52,7 +50,7 @@ void InlineAttempt::getLiveReturnVals(SmallVector<ShadowValue, 4> &Vals) {
       // The localStore check determines whether this block was
       // abandoned due to e.g. a call that cannot return.
 
-      if (inst_is<ReturnInst>(TI) && BB->localStore)
+      if (BB->localStore)
         Vals.push_back(TI->getOperand(0));
     }
   }
@@ -61,14 +59,10 @@ void InlineAttempt::getLiveReturnVals(SmallVector<ShadowValue, 4> &Vals) {
 // Visit live return blocks from this function.
 void InlineAttempt::visitLiveReturnBlocks(ShadowBBVisitor &V) {
 
-  for (uint32_t i = 0; i < nBBs; ++i) {
+  for (uint32_t i : invarInfo->returnBlockIdxs) {
 
-    if (ShadowBB *BB = BBs[i]) {
-
-      ShadowInstruction *TI = &(BB->insts.back());
-      if (inst_is<ReturnInst>(TI))
-        V.visit(BB, 0, false);
-    }
+    if (ShadowBB *BB = BBs[i])
+      V.visit(BB, 0, false);
   }
 }
 
@@ -314,6 +308,9 @@ Constant *llvm::constFromBytes(unsigned char *Bytes, Type *Ty,
     // I *think* arrays are always dense, i.e. it's for the child type to
     // specify padding.
     Type *EType = ATy->getElementType();
+    if (EType->isIntegerTy(8))
+      return ConstantDataArray::get(Ty->getContext(),
+                                    ArrayRef<uint8_t>(Bytes, ECount));
     uint64_t ESize = (TD->getTypeSizeInBits(EType) + 7) / 8;
     std::vector<Constant *> Elems;
     Elems.reserve(ECount);

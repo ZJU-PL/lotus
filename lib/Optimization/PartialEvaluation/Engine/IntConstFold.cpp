@@ -53,13 +53,32 @@ bool llvm::IHPFoldIntOp(ShadowInstruction *SI,
 
   } else if (OpInts.size() == 2) {
 
-    const APInt C1V(
-        cast<IntegerType>(SI->getOperand(0).getNonPointerType())->getBitWidth(),
-        OpInts[0]);
-    const APInt C2V(
-        cast<IntegerType>(SI->getOperand(1).getNonPointerType())->getBitWidth(),
-        OpInts[1]);
-    switch (SI->invar->I->getOpcode()) {
+    const unsigned Opcode = SI->invar->I->getOpcode();
+    if (Opcode == Instruction::ICmp) {
+      const ICmpInst *ICI = cast<ICmpInst>(SI->invar->I);
+      IntegerType *Op0Ty = dyn_cast<IntegerType>(ICI->getOperand(0)->getType());
+      IntegerType *Op1Ty = dyn_cast<IntegerType>(ICI->getOperand(1)->getType());
+      if (!Op0Ty || !Op1Ty || Op0Ty != Op1Ty ||
+          Ops[0].second.V.getNonPointerType() != Op0Ty ||
+          Ops[1].second.V.getNonPointerType() != Op1Ty)
+        return false;
+      const APInt C1V(Op0Ty->getBitWidth(), OpInts[0]);
+      const APInt C2V(Op1Ty->getBitWidth(), OpInts[1]);
+      bool Res = ICmpInst::compare(C1V, C2V, ICI->getPredicate());
+      Improved = ImprovedVal(
+          ShadowValue(ConstantInt::getBool(ICI->getContext(), Res)));
+      return true;
+    }
+
+    IntegerType *Op0Ty =
+        dyn_cast<IntegerType>(SI->getOperand(0).getNonPointerType());
+    IntegerType *Op1Ty =
+        dyn_cast<IntegerType>(SI->getOperand(1).getNonPointerType());
+    if (!Op0Ty || !Op1Ty)
+      return false;
+    const APInt C1V(Op0Ty->getBitWidth(), OpInts[0]);
+    const APInt C2V(Op1Ty->getBitWidth(), OpInts[1]);
+    switch (Opcode) {
     default:
       return false;
     case Instruction::Add:

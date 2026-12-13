@@ -1,3 +1,6 @@
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/STLExtras.h"
 #include "llvm/IR/IRBuilder.h"
 #include "llvm/IR/Intrinsics.h"
 
@@ -10,146 +13,141 @@ namespace llvm {
 bool SWPrefetchingLLVMPass::InjectPrefechesOnePhiPartTwo(
     Instruction *I, LoopInfo &LI, Instruction *Phi,
     SmallVector<Instruction *, 20> &DepInstrs, int64_t prefetchDist) {
-  bool done = false;
   bool nonCanonical = false;
   Instruction *phi = Phi;
-  ValueMap<Instruction *, Value *> Transforms;
+  SmallDenseMap<Instruction *, Value *, 32> Transforms;
   IRBuilder<> Builder(I);
+  LLVMContext &Ctx = I->getFunction()->getParent()->getContext();
 
   Loop *curLoop = LI.getLoopFor(phi->getParent());
-  if (!getLoopEndCondxxx(curLoop)) {
+  Value *EndCond = getLoopEndCondxxx(curLoop);
+  PHINode *CanonIV = nullptr;
+  bool CheckedCanonIV = false;
+  auto getCanonIV = [&]() -> PHINode * {
+    if (!CheckedCanonIV) {
+      CanonIV = getCanonicalishInductionVariable(curLoop);
+      CheckedCanonIV = true;
+    }
+    return CanonIV;
+  };
+
+  if (!EndCond) {
     SmallVector<Instruction *, 4> DepPhiInsts;
-    for (auto &curDep : DepInstrs) {
-      if (curDep == phi) {
-        SetVector<Instruction *> BBInsts;
-        auto *B = curLoop->getExitingBlock();
-        if (B) {
-          for (Instruction &J : *B) {
-            BBInsts.insert(&J);
-          }
-          for (int i = BBInsts.size() - 1; i >= 0; i--) {
-            CmpInst *CI = dyn_cast<CmpInst>(BBInsts[i]);
-            if (CI) {
-              DepPhiInsts.push_back(CI);
-              Use *OperandList = CI->getOperandList();
-              Use *NumOfOperands = OperandList + CI->getNumOperands();
-              for (Use *op = OperandList; op < NumOfOperands; op++) {
-                if (dyn_cast<Instruction>(op->get())) {
-                  Instruction *OPInstr = dyn_cast<Instruction>(op->get());
-                  DepPhiInsts.push_back(OPInstr);
-                }
-              }
-            }
+    SmallPtrSet<Instruction *, 32> DepInstrSet;
+    bool HasNullDep = false;
+    bool BuiltDepSet = false;
+    const size_t OrigSize = DepInstrs.size();
+    for (size_t i = 0; i < OrigSize; ++i) {
+      Instruction *curDep = DepInstrs[i];
+      if (curDep != phi)
+        continue;
+
+      if (BasicBlock *B = curLoop->getExitingBlock()) {
+        for (Instruction &J : llvm::reverse(*B)) {
+          auto *CI = dyn_cast<CmpInst>(&J);
+          if (!CI)
+            continue;
+          DepPhiInsts.push_back(CI);
+          for (Value *Op : CI->operands()) {
+            if (auto *OPInstr = dyn_cast<Instruction>(Op))
+              DepPhiInsts.push_back(OPInstr);
           }
         }
-        if (curDep == getCanonicalishInductionVariable(curLoop)) {
-          Instruction *NewInstr = dyn_cast<Instruction>(Builder.CreateAdd(
-              curDep,
-              curDep->getType()->isIntegerTy(64)
-                  ? ConstantInt::get(
-                        Type::getInt64Ty(
-                            (curDep->getFunction())->getParent()->getContext()),
-                        prefetchDist)
-                  : ConstantInt::get(
-                        Type::getInt32Ty(((curDep->getFunction())->getParent())
-                                             ->getContext()),
-                        prefetchDist)));
-          Transforms.insert(
-              std::pair<Instruction *, Instruction *>(curDep, NewInstr));
-          for (auto &s : DepPhiInsts) {
-            DepInstrs.push_back(s);
+      }
+      if (curDep == getCanonIV()) {
+        Instruction *NewInstr = dyn_cast<Instruction>(Builder.CreateAdd(
+            curDep,
+            curDep->getType()->isIntegerTy(64)
+                ? ConstantInt::get(Type::getInt64Ty(Ctx), prefetchDist)
+                : ConstantInt::get(Type::getInt32Ty(Ctx), prefetchDist)));
+        Transforms.try_emplace(curDep, NewInstr);
+        if (!BuiltDepSet) {
+          for (Instruction *D : DepInstrs) {
+            if (D)
+              DepInstrSet.insert(D);
+            else
+              HasNullDep = true;
           }
-          for (auto &s : DepPhiInsts) {
-            Use *OpsInstr = s->getOperandList();
-            int64_t sNumOp = s->getNumOperands();
-            for (int64_t index = 0; index < sNumOp; index++) {
-              Value *ops = OpsInstr[index].get();
-              Instruction *m = dyn_cast<Instruction>(ops);
-              if (!(std::find(DepInstrs.begin(), DepInstrs.end(), m) !=
-                    DepInstrs.end())) {
-                if (!(dyn_cast<ConstantInt>(ops))) {
-                  DepInstrs.push_back(m);
-                }
-              }
+          BuiltDepSet = true;
+        }
+        for (Instruction *s : DepPhiInsts) {
+          DepInstrs.push_back(s);
+          if (s)
+            DepInstrSet.insert(s);
+          else
+            HasNullDep = true;
+        }
+        for (Instruction *s : DepPhiInsts) {
+          for (Value *ops : s->operands()) {
+            Instruction *m = dyn_cast<Instruction>(ops);
+            bool Present = m ? (DepInstrSet.count(m) != 0) : HasNullDep;
+            if (!Present && !isa<ConstantInt>(ops)) {
+              DepInstrs.push_back(m);
+              if (m)
+                DepInstrSet.insert(m);
+              else
+                HasNullDep = true;
             }
           }
         }
       }
     }
   } else {
-    for (auto &curDep : DepInstrs) {
-      if (Transforms.count(curDep)) {
+    for (Instruction *curDep : DepInstrs) {
+      if (Transforms.count(curDep))
         continue;
-      }
-      if (curDep == phi) {
-        if (curDep == getCanonicalishInductionVariable(curLoop)) {
-          Value *EndCond = getLoopEndCondxxx(curLoop);
-          Instruction *IncInstr = GetIncomingValue(curLoop, phi);
-          ConstantInt *UpdateInd = getValueAddedToIndVar(curLoop, IncInstr);
-          Instruction *mod;
-          if (UpdateInd->isNegative()) {
-            int64_t curprefetchDist = 0 - prefetchDist;
-            Instruction *NewInstr = dyn_cast<Instruction>(Builder.CreateAdd(
-                curDep, curDep->getType()->isIntegerTy(64)
-                            ? ConstantInt::get(
-                                  Type::getInt64Ty(
-                                      ((curDep->getFunction())->getParent())
-                                          ->getContext()),
-                                  curprefetchDist)
-                            : ConstantInt::get(
-                                  Type::getInt32Ty(
-                                      ((curDep->getFunction())->getParent())
-                                          ->getContext()),
-                                  curprefetchDist)));
-            if (EndCond->getType() != NewInstr->getType()) {
-              Instruction *cast = CastInst::CreateIntegerCast(
-                  EndCond, NewInstr->getType(), true);
-              Builder.Insert(cast);
-              Value *cmp =
-                  Builder.CreateICmp(CmpInst::ICMP_SGT, cast, NewInstr);
-              mod = dyn_cast<Instruction>(
-                  Builder.CreateSelect(cmp, cast, NewInstr));
-            } else {
-              Value *cmp =
-                  Builder.CreateICmp(CmpInst::ICMP_SGT, EndCond, NewInstr);
-              mod = dyn_cast<Instruction>(
-                  Builder.CreateSelect(cmp, EndCond, NewInstr));
-            }
-            Transforms.insert(
-                std::pair<Instruction *, Instruction *>(curDep, NewInstr));
+      if (curDep != phi)
+        continue;
+      if (curDep == getCanonIV()) {
+        Instruction *IncInstr = GetIncomingValue(curLoop, phi);
+        ConstantInt *UpdateInd = getValueAddedToIndVar(curLoop, IncInstr);
+        Instruction *mod = nullptr;
+        if (UpdateInd->isNegative()) {
+          int64_t curprefetchDist = 0 - prefetchDist;
+          Instruction *NewInstr = dyn_cast<Instruction>(Builder.CreateAdd(
+              curDep, curDep->getType()->isIntegerTy(64)
+                          ? ConstantInt::get(Type::getInt64Ty(Ctx),
+                                             curprefetchDist)
+                          : ConstantInt::get(Type::getInt32Ty(Ctx),
+                                             curprefetchDist)));
+          if (EndCond->getType() != NewInstr->getType()) {
+            Instruction *cast = CastInst::CreateIntegerCast(
+                EndCond, NewInstr->getType(), true);
+            Builder.Insert(cast);
+            Value *cmp = Builder.CreateICmp(CmpInst::ICMP_SGT, cast, NewInstr);
+            mod = dyn_cast<Instruction>(
+                Builder.CreateSelect(cmp, cast, NewInstr));
           } else {
-            Instruction *NewInstr = dyn_cast<Instruction>(Builder.CreateAdd(
-                curDep, curDep->getType()->isIntegerTy(64)
-                            ? ConstantInt::get(
-                                  Type::getInt64Ty(
-                                      ((curDep->getFunction())->getParent())
-                                          ->getContext()),
-                                  prefetchDist)
-                            : ConstantInt::get(
-                                  Type::getInt32Ty(
-                                      ((curDep->getFunction())->getParent())
-                                          ->getContext()),
-                                  prefetchDist)));
-            if (EndCond->getType() != NewInstr->getType()) {
-              Instruction *cast = CastInst::CreateIntegerCast(
-                  EndCond, NewInstr->getType(), true);
-              Builder.Insert(cast);
-              Value *cmp =
-                  Builder.CreateICmp(CmpInst::ICMP_SLT, cast, NewInstr);
-              mod = dyn_cast<Instruction>(
-                  Builder.CreateSelect(cmp, cast, NewInstr));
-            } else {
-              Value *cmp =
-                  Builder.CreateICmp(CmpInst::ICMP_SLT, EndCond, NewInstr);
-              mod = dyn_cast<Instruction>(
-                  Builder.CreateSelect(cmp, EndCond, NewInstr));
-            }
-            Transforms.insert(
-                std::pair<Instruction *, Instruction *>(curDep, mod));
+            Value *cmp =
+                Builder.CreateICmp(CmpInst::ICMP_SGT, EndCond, NewInstr);
+            mod = dyn_cast<Instruction>(
+                Builder.CreateSelect(cmp, EndCond, NewInstr));
           }
+          (void)mod;
+          Transforms.try_emplace(curDep, NewInstr);
         } else {
-          nonCanonical = true;
+          Instruction *NewInstr = dyn_cast<Instruction>(Builder.CreateAdd(
+              curDep,
+              curDep->getType()->isIntegerTy(64)
+                  ? ConstantInt::get(Type::getInt64Ty(Ctx), prefetchDist)
+                  : ConstantInt::get(Type::getInt32Ty(Ctx), prefetchDist)));
+          if (EndCond->getType() != NewInstr->getType()) {
+            Instruction *cast = CastInst::CreateIntegerCast(
+                EndCond, NewInstr->getType(), true);
+            Builder.Insert(cast);
+            Value *cmp = Builder.CreateICmp(CmpInst::ICMP_SLT, cast, NewInstr);
+            mod = dyn_cast<Instruction>(
+                Builder.CreateSelect(cmp, cast, NewInstr));
+          } else {
+            Value *cmp =
+                Builder.CreateICmp(CmpInst::ICMP_SLT, EndCond, NewInstr);
+            mod = dyn_cast<Instruction>(
+                Builder.CreateSelect(cmp, EndCond, NewInstr));
+          }
+          Transforms.try_emplace(curDep, mod);
         }
+      } else {
+        nonCanonical = true;
       }
     }
   }
@@ -159,60 +157,43 @@ bool SWPrefetchingLLVMPass::InjectPrefechesOnePhiPartTwo(
         dyn_cast<GetElementPtrInst>(Builder.CreateInBoundsGEP(
             phi->getType(), phi,
             phi->getType()->isIntegerTy(64)
-                ? ConstantInt::get(
-                      Type::getInt64Ty(
-                          ((phi->getFunction())->getParent())->getContext()),
-                      prefetchDist)
-                : ConstantInt::get(
-                      Type::getInt32Ty(
-                          ((phi->getFunction())->getParent())->getContext()),
-                      prefetchDist)));
-    Transforms.insert(
-        std::pair<Instruction *, GetElementPtrInst *>(phi, newPhi));
+                ? ConstantInt::get(Type::getInt64Ty(Ctx), prefetchDist)
+                : ConstantInt::get(Type::getInt32Ty(Ctx), prefetchDist)));
+    Transforms.try_emplace(phi, newPhi);
   }
 
-  for (int index = DepInstrs.size() - 1; index >= 0; index--) {
-    auto &curDep = DepInstrs[index];
-    if (!dyn_cast<PHINode>(curDep)) {
+  for (int index = static_cast<int>(DepInstrs.size()) - 1; index >= 0;
+       --index) {
+    Instruction *curDep = DepInstrs[index];
+    if (!isa<PHINode>(curDep)) {
       Instruction *NewInstr = curDep->clone();
       Use *OpListNewInstr = NewInstr->getOperandList();
-      int64_t NewInstrsNumOp = NewInstr->getNumOperands();
-      for (int64_t operandIndex = 0; operandIndex < NewInstrsNumOp;
-           operandIndex++) {
-        Value *op = OpListNewInstr[operandIndex].get();
-        if (dyn_cast<GetElementPtrInst>(op)) {
-          GetElementPtrInst *opIsInstr = dyn_cast<GetElementPtrInst>(op);
-          if (Transforms.count(opIsInstr)) {
-            NewInstr->setOperand(operandIndex, Transforms.lookup(opIsInstr));
-          }
-        } else if (Instruction *opIsInstr = dyn_cast<Instruction>(op)) {
-          if (Transforms.count(opIsInstr)) {
-            NewInstr->setOperand(operandIndex, Transforms.lookup(opIsInstr));
-          }
+      const unsigned NumOps = NewInstr->getNumOperands();
+      for (unsigned operandIndex = 0; operandIndex < NumOps; ++operandIndex) {
+        if (auto *opIsInstr =
+                dyn_cast<Instruction>(OpListNewInstr[operandIndex].get())) {
+          auto It = Transforms.find(opIsInstr);
+          if (It != Transforms.end())
+            NewInstr->setOperand(operandIndex, It->second);
         }
       }
       NewInstr->insertBefore(I);
-      Transforms.insert(
-          std::pair<Instruction *, Instruction *>(curDep, NewInstr));
+      Transforms.try_emplace(curDep, NewInstr);
     }
   }
 
-  Type *I8 =
-      Type::getInt8PtrTy(((I->getFunction())->getParent())->getContext());
-  Type *I32 = Type::getInt32Ty((I->getParent())->getContext());
+  Type *I8Ptr = Type::getInt8PtrTy(Ctx);
+  Type *I32 = Type::getInt32Ty(Ctx);
   Function *PrefetchFunc = Intrinsic::getDeclaration(
-      (I->getFunction())->getParent(), Intrinsic::prefetch, I8);
+      I->getFunction()->getParent(), Intrinsic::prefetch, I8Ptr);
   Instruction *oldGep = dyn_cast<Instruction>(I->getOperand(0));
   Instruction *gep = dyn_cast<Instruction>(Transforms.lookup(oldGep));
-  Instruction *cast = dyn_cast<Instruction>(Builder.CreateBitCast(
-      gep,
-      Type::getInt8PtrTy(((I->getFunction())->getParent())->getContext())));
+  Instruction *cast = dyn_cast<Instruction>(Builder.CreateBitCast(gep, I8Ptr));
   Value *ar[] = {cast, ConstantInt::get(I32, 0), ConstantInt::get(I32, 3),
                  ConstantInt::get(I32, 1)};
   CallInst *call = CallInst::Create(PrefetchFunc, ar);
   call->insertBefore(I);
-  done = true;
-  return done;
+  return true;
 }
 
 bool SWPrefetchingLLVMPass::InjectPrefechesOnePhiPartOne(
@@ -236,7 +217,8 @@ bool SWPrefetchingLLVMPass::InjectPrefechesOnePhiPartOne(
     SmallVector<Instruction *, 10> SearchLoads;
     SmallVector<Instruction *, 20> SearchInstrs;
     SmallVector<Instruction *, 10> SearchPhis;
-    for (int index = DependentLoadsToCurLoadx.size() - 1; index >= 0; index--) {
+    for (int index = static_cast<int>(DependentLoadsToCurLoadx.size()) - 1;
+         index >= 0; --index) {
       if (IsDep(DependentLoadsToCurLoadx[index], LI, SearchPhi, SearchLoads,
                 SearchInstrs, SearchPhis)) {
         if (DependentPhisx[0] == SearchPhis[0]) {

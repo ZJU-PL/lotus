@@ -100,37 +100,40 @@ static std::string TruncStr(std::string str, unsigned maxlen) {
 // recognises both forms of escape sequence)
 static std::string escapeHTML(std::string Str) {
 
-  for (unsigned i = 0; i != Str.length(); ++i) {
+  size_t first = Str.find_first_of("&\\\t<>\"");
+  if (first == std::string::npos)
+    return Str;
+
+  std::string Out;
+  Out.reserve(Str.size() + 16);
+  Out.append(Str, 0, first);
+  for (size_t i = first, e = Str.length(); i != e; ++i) {
     switch (Str[i]) {
     case '&':
-      Str.replace(i, 1, "&amp;");
-      i += 4;
+      Out.append("&amp;");
       break;
     case '\\':
-      Str.insert(Str.begin() + i, '\\');
-      ++i;
+      Out.append("\\\\");
       break;
     case '\t':
-      Str.insert(Str.begin() + i, ' '); // Convert to two spaces
-      ++i;
-      Str[i] = ' ';
+      Out.append("  ");
       break;
     case '<':
-      Str.replace(i, 1, "&lt;");
-      i += 3;
+      Out.append("&lt;");
       break;
     case '>':
-      Str.replace(i, 1, "&gt;");
-      i += 3;
+      Out.append("&gt;");
       break;
     case '"':
-      Str.replace(i, 1, "&quot;");
-      i += 5;
+      Out.append("&quot;");
+      break;
+    default:
+      Out.push_back(Str[i]);
       break;
     }
   }
 
-  return Str;
+  return Out;
 }
 
 // Stringify V, with abbreviation and escaping.
@@ -670,24 +673,20 @@ void IntegrationAttempt::describeLoopAsDOT(const ShadowLoopInvar *DescribeL,
     const std::vector<std::pair<uint32_t, uint32_t>> &exitEdges =
         DescribeL->exitEdges;
 
+    SmallDenseMap<uint32_t, SmallVector<ShadowBBInvar *, 4>, 8> EdgesBySrc;
+    for (const auto &E : exitEdges)
+      EdgesBySrc[E.first].push_back(getBBInvar(E.second));
+
     for (SmallVector<ShadowBBInvar *, 4>::iterator
              it = liveExitingBlocks.begin(),
              it2 = liveExitingBlocks.end();
          it != it2; ++it) {
 
       ShadowBBInvar *BBI = *it;
-      SmallVector<ShadowBBInvar *, 4> Targets;
-
-      for (std::vector<std::pair<uint32_t, uint32_t>>::const_iterator
-               it3 = exitEdges.begin(),
-               it4 = exitEdges.end();
-           it3 != it4; ++it3) {
-
-        if (it3->first == BBI->idx) {
-
-          Targets.push_back(getBBInvar(it3->second));
-        }
-      }
+      auto EdgeIt = EdgesBySrc.find(BBI->idx);
+      SmallVector<ShadowBBInvar *, 4> EmptyTargets;
+      SmallVector<ShadowBBInvar *, 4> &Targets =
+          EdgeIt != EdgesBySrc.end() ? EdgeIt->second : EmptyTargets;
 
       describeBlockAsDOT(BBI, getBB(*BBI), DescribeL, &deferredEdges, Out,
                          &Targets, brief, loopTerminated);
@@ -917,11 +916,7 @@ void IntegrationAttempt::describeTreeAsDOT(std::string path) {
     if (it->first->getType()->isVoidTy()) {
       // Name the call after a BB plus offset
       Instruction *I = it->first->invar->I;
-      BasicBlock::iterator BI(I);
-      int j;
-      for (j = 0; BI != I->getParent()->begin(); --BI, ++j) {
-      }
-      RSO << I->getParent()->getName() << "+" << j;
+      RSO << I->getParent()->getName() << "+" << it->first->invar->idx;
     } else {
       // Use the call's given name (pull it out of the full call printout)
       std::string callDesc;

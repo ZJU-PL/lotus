@@ -22,6 +22,7 @@
 #include "llvm/IR/Function.h"
 #include "llvm/IR/Instruction.h"
 #include "llvm/IR/Module.h"
+#include "llvm/IR/ModuleSlotTracker.h"
 #include "llvm/Support/FormattedStream.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -146,8 +147,8 @@ void DSEMapPointer::print(raw_ostream &RSO, bool brief) {
   if (!M)
     return;
 
-  for (DSEMapTy::iterator it = M->begin(), itend = M->end(); it != itend;
-       ++it) {
+  for (DSEMapTy::iterator it = M->Map.begin(), itend = M->Map.end();
+       it != itend; ++it) {
 
     errs() << it.start() << "-" << it.stop() << ": { ";
     const DSEMapEntry &entry = it.value();
@@ -200,71 +201,104 @@ raw_ostream &operator<<(raw_ostream &Stream, const IntegrationAttempt &P) {
 
 #ifndef LLVM_EFFICIENT_PRINTING
 
-// Simple implementations of instruction printing if the LLVM core assembly
-// printer hasn't been patched to make this much more efficient. This becomes a
-// problem once we get beyond hundreds of instructions.
+// Efficient cached printing backed by a shared lazy ModuleSlotTracker.
 
-PersistPrinter *llvm::getPersistPrinter(Module *) {
-  return new PersistPrinter();
+PersistPrinter::PersistPrinter(const Module *M) : M(M) {}
+
+PersistPrinter::~PersistPrinter() = default;
+
+ModuleSlotTracker &PersistPrinter::getTracker(const Module *FallbackM) {
+  const Module *TargetM = M ? M : FallbackM;
+  if (!MST || MST->getModule() != TargetM)
+    MST = std::make_unique<ModuleSlotTracker>(TargetM,
+                                              /*ShouldInitializeAllMetadata=*/true);
+  return *MST;
 }
 
-void llvm::getInstructionsText(PersistPrinter *, const Function *IF,
+PersistPrinter *llvm::getPersistPrinter(Module *M) {
+  return new PersistPrinter(M);
+}
+
+void llvm::getInstructionsText(PersistPrinter *PP, const Function *IF,
                                DenseMap<const Value *, std::string> &IMap,
                                DenseMap<const Value *, std::string> &BriefMap) {
 
-  for (Function::const_iterator FI = IF->begin(), FE = IF->end(); FI != FE;
-       ++FI) {
+  std::unique_ptr<ModuleSlotTracker> LocalMST;
+  ModuleSlotTracker *MSTPtr;
+  if (PP) {
+    MSTPtr = &PP->getTracker(IF->getParent());
+  } else {
+    LocalMST = std::make_unique<ModuleSlotTracker>(
+        IF->getParent(), /*ShouldInitializeAllMetadata=*/true);
+    MSTPtr = LocalMST.get();
+  }
+  ModuleSlotTracker &MST = *MSTPtr;
+  MST.incorporateFunction(*IF);
 
-    const BasicBlock *BB = &*FI;
-    for (BasicBlock::const_iterator BI = BB->begin(), BE = BB->end(); BI != BE;
-         ++BI) {
+  size_t EstCount = IF->arg_size();
+  for (const BasicBlock &BB : *IF)
+    EstCount += BB.size();
+  IMap.reserve(EstCount);
+  BriefMap.reserve(EstCount);
 
-      const Instruction *I = &*BI;
-      std::string instText;
-      {
-        raw_string_ostream RSO(instText);
-        RSO << *I;
+  std::string instText;
+  raw_string_ostream RSO(instText);
+
+  for (const BasicBlock &BB : *IF) {
+    for (const Instruction &I : BB) {
+      instText.clear();
+      I.print(RSO, MST);
+      RSO.flush();
+
+      IMap[&I] = instText;
+      if (I.getType()->isVoidTy()) {
+        BriefMap[&I] = instText;
+      } else {
+        size_t EqPos = instText.find('=');
+        BriefMap[&I] =
+            (EqPos != std::string::npos && EqPos > 0)
+                ? instText.substr(0, EqPos - 1)
+                : instText;
       }
-
-      IMap[I] = instText;
-      if (I->getType()->isVoidTy())
-        BriefMap[I] = instText;
-      else
-        BriefMap[I] = instText.substr(0, instText.find("=") - 1);
     }
   }
 
-  for (Function::const_arg_iterator AI = IF->arg_begin(), AE = IF->arg_end();
-       AI != AE; ++AI) {
+  for (const Argument &A : IF->args()) {
+    instText.clear();
+    A.print(RSO, MST);
+    RSO.flush();
 
-    std::string argText;
-    {
-      raw_string_ostream RSO(argText);
-      RSO << *AI;
-    }
-
-    IMap[(const Argument *)AI] = argText;
-    BriefMap[(const Argument *)AI] = argText;
+    IMap[&A] = instText;
+    BriefMap[&A] = instText;
   }
 }
 
 void llvm::getGVText(
-    PersistPrinter *, const Module *M,
+    PersistPrinter *PP, const Module *M,
     DenseMap<const GlobalVariable *, std::string> &GVMap,
     DenseMap<const GlobalVariable *, std::string> &BriefGVMap) {
 
-  for (Module::const_global_iterator it = M->global_begin(),
-                                     itend = M->global_end();
-       it != itend; ++it) {
+  std::unique_ptr<ModuleSlotTracker> LocalMST;
+  ModuleSlotTracker *MSTPtr;
+  if (PP) {
+    MSTPtr = &PP->getTracker(M);
+  } else {
+    LocalMST = std::make_unique<ModuleSlotTracker>(
+        M, /*ShouldInitializeAllMetadata=*/true);
+    MSTPtr = LocalMST.get();
+  }
+  ModuleSlotTracker &MST = *MSTPtr;
 
-    std::string GVText;
-    {
-      raw_string_ostream RSO(GVText);
-      RSO << *it;
-    }
+  std::string GVText;
+  raw_string_ostream RSO(GVText);
 
-    GVMap[&*it] = GVText;
-    BriefGVMap[&*it] = GVText;
+  for (const GlobalVariable &GV : M->globals()) {
+    GVText.clear();
+    GV.print(RSO, MST);
+    RSO.flush();
+
+    GVMap[&GV] = GVText;
+    BriefGVMap[&GV] = GVText;
   }
 }
 

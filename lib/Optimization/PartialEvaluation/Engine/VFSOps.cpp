@@ -177,6 +177,11 @@ void FDStoreMerger::doMerge() {
   if (incomingBlocks.empty())
     return;
 
+  if (incomingBlocks.size() == 1) {
+    newStore = incomingBlocks[0]->fdStore;
+    return;
+  }
+
   // Discard wholesale block duplicates:
   SmallVector<FDStore *, 4> incomingStores;
   incomingStores.reserve(
@@ -298,19 +303,25 @@ FDGlobalState::FDGlobalState(bool _isFifo)
 
 // Try to discover an 'open' call made by SI, and extract the filename, mode
 // etc. If we do, update the local FD table.
-bool IntegrationAttempt::tryPromoteOpenCall(ShadowInstruction *SI) {
+bool IntegrationAttempt::tryPromoteOpenCall(ShadowInstruction *SI,
+                                            Function *CalledF) {
 
   // No currently-accepted VFS call can be invoked.
   if (!inst_is<CallInst>(SI))
     return false;
 
-  if (Function *SysOpen = F.getParent()->getFunction("open")) {
+  Function *SysOpen = pass->sysOpenFn;
+  if (!SysOpen)
+    return false;
+
+  if (SysOpen) {
     const FunctionType *FT = SysOpen->getFunctionType();
     if (FT->getNumParams() == 2 && FT->getReturnType()->isIntegerTy(32) &&
         FT->getParamType(0)->isPointerTy() &&
         FT->getParamType(1)->isIntegerTy(32) && FT->isVarArg()) {
 
-      if (Function *FCalled = getCalledFunction(SI)) {
+      Function *FCalled = CalledF ? CalledF : getCalledFunction(SI);
+      if (FCalled) {
 
         if (FCalled == SysOpen) {
 
@@ -514,24 +525,26 @@ bool IntegrationAttempt::executeStatCall(ShadowInstruction *SI, Function *F,
 // Try to find a VFS function call made by SI, and if we find one try to execute
 // it at specialisation time. Return value: is this a VFS call (regardless of
 // whether we resolved it successfully)
-bool IntegrationAttempt::tryResolveVFSCall(ShadowInstruction *SI) {
+bool IntegrationAttempt::tryResolveVFSCall(ShadowInstruction *SI,
+                                           Function *CalledF) {
 
   // No currently-accepted VFS call can be invoked.
   if (!inst_is<CallInst>(SI))
     return false;
 
-  Function *F = getCalledFunction(SI);
+  if (pass->vfsFunctions.empty())
+    return false;
+
+  Function *F = CalledF ? CalledF : getCalledFunction(SI);
   if (!F)
     return false;
 
-  const FunctionType *FT = F->getFunctionType();
-
-  if (!(F->getName() == "read" || F->getName() == "llseek" ||
-        F->getName() == "lseek" || F->getName() == "lseek64" ||
-        F->getName() == "close" || F->getName() == "stat" ||
-        F->getName() == "fstat" || F->getName() == "isatty" ||
-        F->getName() == "recvfrom"))
+  auto vfsIt = pass->vfsFunctions.find(F);
+  if (vfsIt == pass->vfsFunctions.end())
     return false;
+
+  const FunctionType *FT = F->getFunctionType();
+  LLPEAnalysisPass::VFSFnKind Kind = vfsIt->second;
 
   if (SI->i.PB) {
 
@@ -541,7 +554,7 @@ bool IntegrationAttempt::tryResolveVFSCall(ShadowInstruction *SI) {
   }
   SI->i.PB = newOverdefIVS();
 
-  if (F->getName() == "stat") {
+  if (Kind == LLPEAnalysisPass::VFS_STAT) {
 
     // TODO: Add LF resolution code notifying file size. All users so far have
     // just used stat as an existence test. Similarly set errno = ENOENT as

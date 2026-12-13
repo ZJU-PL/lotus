@@ -789,33 +789,23 @@ bool IntegrationAttempt::tryFoldPointerCmp(
   // ptrtoint'd pointer against an integer null. The code for case 1 works for
   // these; all other cases require that both values resolved to pointers.
 
-  Type *I64 = Type::getInt64Ty(CmpI->getContext());
-  Constant *zero = ConstantInt::get(I64, 0);
-  Constant *one = ConstantInt::get(I64, 1);
-
   // 1. Comparison between two null pointers, or a null pointer and a resolved
   // pointer:
 
-  Constant *op0Arg = 0, *op1Arg = 0;
-  if (op0Null)
-    op0Arg = zero;
-  else if (op0UGO || op0Fun)
-    op0Arg = one;
+  int op0Kind = op0Null ? 0 : ((op0UGO || op0Fun) ? 1 : -1);
+  int op1Kind = op1Null ? 0 : ((op1UGO || op1Fun) ? 1 : -1);
 
-  if (op1Null)
-    op1Arg = zero;
-  else if (op1UGO || op1Fun)
-    op1Arg = one;
-
-  if (op0Arg && op1Arg && (op0Arg == zero || op1Arg == zero)) {
+  if (op0Kind >= 0 && op1Kind >= 0 && (op0Kind == 0 || op1Kind == 0)) {
 
     ImpType = ValSetTypeScalar;
-    Improved = ShadowValue(ConstantFoldCompareInstOperands(
-        CmpI->getPredicate(), op0Arg, op1Arg, *GlobalTD));
+    bool Res = ICmpInst::compare(APInt(64, (uint64_t)op0Kind),
+                                 APInt(64, (uint64_t)op1Kind),
+                                 CmpI->getPredicate());
+    Improved = ShadowValue(ConstantInt::getBool(CmpI->getContext(), Res));
 
     if (comparingHeapPointer && needsRuntimeCheck && !pass->omitMallocChecks) {
 
-      ShadowValue &heapOp = op0Arg == zero ? op1 : op0;
+      ShadowValue &heapOp = op0Kind == 0 ? op1 : op0;
 
       if (!heapPointerAlreadyTested(heapOp, SI))
         (*needsRuntimeCheck) = RUNTIME_CHECK_AS_EXPECTED;
@@ -836,11 +826,12 @@ bool IntegrationAttempt::tryFoldPointerCmp(
     // pointer won't wrap the address space and end up with something large and
     // positive.
 
-    op0Arg = ConstantInt::get(I64, Ops[0].second.Offset);
-    op1Arg = ConstantInt::get(I64, Ops[1].second.Offset);
+    bool Res = ICmpInst::compare(
+        APInt(64, (uint64_t)Ops[0].second.Offset),
+        APInt(64, (uint64_t)Ops[1].second.Offset),
+        static_cast<ICmpInst::Predicate>(getSignedPred(CmpI->getPredicate())));
     ImpType = ValSetTypeScalar;
-    Improved.V = ShadowValue(ConstantFoldCompareInstOperands(
-        getSignedPred(CmpI->getPredicate()), op0Arg, op1Arg, *GlobalTD));
+    Improved.V = ShadowValue(ConstantInt::getBool(CmpI->getContext(), Res));
     return true;
   }
 
@@ -2301,8 +2292,9 @@ bool IntegrationAttempt::tryEvaluateOrdinaryInst(ShadowInstruction *SI,
   } else {
     ImprovedValSetSingle *NewIVS = newIVS();
     NewPB = NewIVS;
-    std::vector<std::pair<ValSetType, ImprovedVal>> Ops(SI->getNumOperands());
-    return tryEvaluateOrdinaryInst(SI, *NewIVS, &Ops[0], 0);
+    SmallVector<std::pair<ValSetType, ImprovedVal>, 4> Ops(
+        SI->getNumOperands());
+    return tryEvaluateOrdinaryInst(SI, *NewIVS, Ops.data(), 0);
   }
 }
 
@@ -2397,42 +2389,8 @@ bool IntegrationAttempt::getNewResult(ShadowInstruction *SI,
 // in the specialised program: allocations and file descriptors. However this
 // method was too memory-inefficient, so for the time being they are never
 // eliminated unless they are trivially unused.
-static bool willUseIndirectly(ImprovedValSet *IV) {
-
-  if (ImprovedValSetSingle *IVS = dyn_cast_or_null<ImprovedValSetSingle>(IV)) {
-
-    if ((IVS->SetType == ValSetTypeFD || IVS->SetType == ValSetTypePB) &&
-        IVS->Values.size() == 1)
-      return true;
-  }
-
-  return false;
-}
-
 void IntegrationAttempt::noteIndirectUse(ShadowValue V, ImprovedValSet *NewPB) {
-
-  if (willUseIndirectly(NewPB)) {
-
-    ImprovedValSetSingle *NewIVS = cast<ImprovedValSetSingle>(NewPB);
-    if (NewIVS->Values[0].V.isPtrIdx()) {
-
-      AllocData *AD = getAllocData(NewIVS->Values[0].V);
-      if (AD->allocValue.isInst() && !AD->isCommitted) {
-        // std::vector<std::pair<ShadowValue, uint32_t> >& Users =
-        // GlobalIHP->indirectDIEUsers[AD->allocValue];
-        // Users.push_back(std::make_pair(V, V.getCtx()->SeqNumber));
-      }
-
-    } else if (NewIVS->Values[0].V.isFdIdx()) {
-
-      FDGlobalState &FDS = pass->fds[NewIVS->Values[0].V.getFd()];
-      if (!FDS.isCommitted) {
-        // std::vector<std::pair<ShadowValue, uint32_t> >& Users =
-        // GlobalIHP->indirectDIEUsers[ShadowValue(FDS.SI)];
-        // Users.push_back(std::make_pair(V, V.getCtx()->SeqNumber));
-      }
-    }
-  }
+  // Indirect DIE user tracking is disabled for memory efficiency.
 }
 
 // Main entry point for this file: (re-)evaluate general instruction or argument

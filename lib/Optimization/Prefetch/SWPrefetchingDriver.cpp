@@ -1,11 +1,43 @@
+#include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/STLExtras.h"
+
 #include "Optimization/Prefetch/PrefetchHints.h"
 
 #include <algorithm>
 #include <cstdint>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace llvm {
+
+namespace {
+struct CaptureSigKey {
+  size_t NumInstrs;
+  size_t NumLoads;
+  size_t NumPhis;
+
+  bool operator==(const CaptureSigKey &O) const {
+    return NumInstrs == O.NumInstrs && NumLoads == O.NumLoads &&
+           NumPhis == O.NumPhis;
+  }
+};
+} // namespace
+
+template <> struct DenseMapInfo<CaptureSigKey> {
+  static CaptureSigKey getEmptyKey() { return {~size_t(0), 0, 0}; }
+  static CaptureSigKey getTombstoneKey() { return {~size_t(0) - 1, 0, 0}; }
+  static unsigned getHashValue(const CaptureSigKey &K) {
+    return detail::combineHashValue(
+        detail::combineHashValue(DenseMapInfo<size_t>::getHashValue(K.NumInstrs),
+                                 DenseMapInfo<size_t>::getHashValue(K.NumLoads)),
+        DenseMapInfo<size_t>::getHashValue(K.NumPhis));
+  }
+  static bool isEqual(const CaptureSigKey &A, const CaptureSigKey &B) {
+    return A == B;
+  }
+};
 
 using namespace sampleprof;
 
@@ -21,121 +53,121 @@ bool SWPrefetchingLLVMPass::runOnFunction(Function &F) {
   const bool wantStatic =
       PrefetchDistanceProviderMode == PrefetchDistanceProvider::StaticAnalysis;
 
-  if (wantProfile && !Reader) {
+  if (wantProfile && !Reader)
     return false;
-  }
+
   bool samplesExist = false;
   const FunctionSamples *SamplesReaded = nullptr;
   if (Reader) {
     SamplesReaded = Reader->getSamplesFor(F);
-    if (SamplesReaded) {
+    if (SamplesReaded)
       samplesExist = true;
-    }
   }
 
   if (wantProfile && samplesExist) {
-    int64_t prefechDist;
     SmallVector<Instruction *, 30> AllCurLoads;
     SmallVector<int64_t, 30> AllPrefetchDist;
-    SmallVector<int64_t, 20> correctMapping;
     std::vector<SmallVector<Instruction *, 20>> AllCapturedInstrs;
     std::vector<SmallVector<Instruction *, 10>> AllCapturedPhis;
     std::vector<SmallVector<Instruction *, 10>> AllCapturedLoads;
 
     for (auto &BB : F) {
-      bool isBBLoop = LI.getLoopFor(&BB);
-      if (isBBLoop) {
-        for (auto &I : BB) {
-          const ErrorOr<Hints> T = getHints(I, SamplesReaded);
-          if (T) {
-            if (LoadInst *curLoad = dyn_cast<LoadInst>(&I)) {
-              for (const auto &S_V : *T) {
-                prefechDist = static_cast<int64_t>(S_V.second);
-                Instruction *phi = nullptr;
-                SmallVector<Instruction *, 10> Loads;
-                SmallVector<Instruction *, 20> Instrs;
-                SmallVector<Instruction *, 10> Phis;
+      if (!LI.getLoopFor(&BB))
+        continue;
+      for (auto &I : BB) {
+        auto *curLoad = dyn_cast<LoadInst>(&I);
+        if (!curLoad)
+          continue;
+        const ErrorOr<Hints> T = getHints(I, SamplesReaded);
+        if (!T || T->empty())
+          continue;
 
-                if (SearchAlgorithm(curLoad, LI, phi, Loads, Instrs, Phis)) {
-                  for (size_t index = 0; index < Phis.size(); index++) {
-                    Instrs.push_back(Phis[Phis.size() - 1 - index]);
-                  }
-                  AllCurLoads.push_back(curLoad);
-                  AllPrefetchDist.push_back(prefechDist);
-                  AllCapturedInstrs.push_back(Instrs);
-                  AllCapturedPhis.push_back(Phis);
-                  AllCapturedLoads.push_back(Loads);
-                }
-              }
-            }
+        Instruction *phi = nullptr;
+        SmallVector<Instruction *, 10> Loads;
+        SmallVector<Instruction *, 20> Instrs;
+        SmallVector<Instruction *, 10> Phis;
+        if (!SearchAlgorithm(curLoad, LI, phi, Loads, Instrs, Phis))
+          continue;
+        for (size_t index = 0; index < Phis.size(); ++index)
+          Instrs.push_back(Phis[Phis.size() - 1 - index]);
+
+        const size_t NumHints = T->size();
+        size_t HintIdx = 0;
+        for (const auto &S_V : *T) {
+          ++HintIdx;
+          AllCurLoads.push_back(curLoad);
+          AllPrefetchDist.push_back(static_cast<int64_t>(S_V.second));
+          if (HintIdx == NumHints) {
+            AllCapturedInstrs.push_back(std::move(Instrs));
+            AllCapturedPhis.push_back(std::move(Phis));
+            AllCapturedLoads.push_back(std::move(Loads));
+          } else {
+            AllCapturedInstrs.push_back(Instrs);
+            AllCapturedPhis.push_back(Phis);
+            AllCapturedLoads.push_back(Loads);
           }
         }
       }
     }
 
+    // O(N) detection of duplicate capture signatures belonging to >= 2 distinct
+    // loads (replaces O(N^3) nested scans + std::find).
     bool correctMappingCheck = false;
-    SmallVector<Instruction *, 10> AlreadyPrefetched;
-
+    DenseMap<CaptureSigKey, Instruction *> SigToLoad;
     if (AllCurLoads.size() > 1) {
-      for (size_t i = 0; i < AllCurLoads.size(); i++) {
-        for (size_t j = 0; j < AllCurLoads.size(); j++) {
-          if (AllCapturedInstrs[i].size() == AllCapturedInstrs[j].size() &&
-              AllCurLoads[i] != AllCurLoads[j]) {
-            if (AllCapturedLoads[i].size() == AllCapturedLoads[j].size() &&
-                AllCapturedPhis[i].size() == AllCapturedPhis[j].size()) {
-              if (!(std::find(correctMapping.begin(), correctMapping.end(),
-                              i) != correctMapping.end())) {
-                correctMapping.push_back(i);
-                correctMappingCheck = true;
-              }
-            }
-          }
+      SigToLoad.reserve(AllCurLoads.size());
+      for (size_t i = 0, E = AllCurLoads.size(); i < E; ++i) {
+        CaptureSigKey Key{AllCapturedInstrs[i].size(),
+                          AllCapturedLoads[i].size(),
+                          AllCapturedPhis[i].size()};
+        auto [It, Inserted] = SigToLoad.try_emplace(Key, AllCurLoads[i]);
+        if (!Inserted && It->second != nullptr && It->second != AllCurLoads[i]) {
+          It->second = nullptr; // Sentinel: >= 2 distinct loads share signature
+          correctMappingCheck = true;
         }
       }
     }
+
+    SmallPtrSet<Instruction *, 16> AlreadyPrefetched;
     if (correctMappingCheck) {
-      for (size_t j = 0; j < AllCurLoads.size(); j++) {
-        if (!(std::find(correctMapping.begin(), correctMapping.end(), j) !=
-              correctMapping.end())) {
-          if (!(std::find(AlreadyPrefetched.begin(), AlreadyPrefetched.end(),
-                          AllCurLoads[j]) != AlreadyPrefetched.end())) {
-            AlreadyPrefetched.push_back(AllCurLoads[j]);
-            if (AllCapturedPhis[j].size() > 1) {
-              if (InjectPrefeches(AllCurLoads[j], LI, AllCapturedPhis[j],
-                                  AllCapturedLoads[j], AllCapturedInstrs[j],
-                                  AllPrefetchDist[j], true)) {
-                modified = true;
-              }
-            } else if (AllCapturedPhis[j].size() == 1 &&
-                       AllCapturedLoads[j].size() != 0) {
-              if (InjectPrefechesOnePhiPartOne(
-                      AllCurLoads[j], LI, AllCapturedPhis[j],
-                      AllCapturedLoads[j], AllCapturedInstrs[j],
-                      AllPrefetchDist[j], true)) {
-                modified = true;
-              }
-            }
+      for (size_t j = 0, E = AllCurLoads.size(); j < E; ++j) {
+        CaptureSigKey Key{AllCapturedInstrs[j].size(),
+                          AllCapturedLoads[j].size(),
+                          AllCapturedPhis[j].size()};
+        if (SigToLoad.lookup(Key) == nullptr)
+          continue;
+        if (!AlreadyPrefetched.insert(AllCurLoads[j]).second)
+          continue;
+        if (AllCapturedPhis[j].size() > 1) {
+          if (InjectPrefeches(AllCurLoads[j], LI, AllCapturedPhis[j],
+                              AllCapturedLoads[j], AllCapturedInstrs[j],
+                              AllPrefetchDist[j], true)) {
+            modified = true;
+          }
+        } else if (AllCapturedPhis[j].size() == 1 &&
+                   !AllCapturedLoads[j].empty()) {
+          if (InjectPrefechesOnePhiPartOne(
+                  AllCurLoads[j], LI, AllCapturedPhis[j], AllCapturedLoads[j],
+                  AllCapturedInstrs[j], AllPrefetchDist[j], true)) {
+            modified = true;
           }
         }
       }
-    }
-    if (!correctMappingCheck) {
-      for (size_t j = 0; j < AllCurLoads.size(); j++) {
-        if (!(std::find(AlreadyPrefetched.begin(), AlreadyPrefetched.end(),
-                        AllCurLoads[j]) != AlreadyPrefetched.end())) {
-          AlreadyPrefetched.push_back(AllCurLoads[j]);
-          if (AllCapturedPhis[j].size() > 1) {
-            if (InjectPrefeches(AllCurLoads[j], LI, AllCapturedPhis[j],
-                                AllCapturedLoads[j], AllCapturedInstrs[j],
-                                AllPrefetchDist[j], true)) {
-              modified = true;
-            }
-          } else if (AllCapturedPhis[j].size() == 1) {
-            if (InjectPrefechesOnePhiPartOne(
-                    AllCurLoads[j], LI, AllCapturedPhis[j], AllCapturedLoads[j],
-                    AllCapturedInstrs[j], AllPrefetchDist[j], true)) {
-              modified = true;
-            }
+    } else {
+      for (size_t j = 0, E = AllCurLoads.size(); j < E; ++j) {
+        if (!AlreadyPrefetched.insert(AllCurLoads[j]).second)
+          continue;
+        if (AllCapturedPhis[j].size() > 1) {
+          if (InjectPrefeches(AllCurLoads[j], LI, AllCapturedPhis[j],
+                              AllCapturedLoads[j], AllCapturedInstrs[j],
+                              AllPrefetchDist[j], true)) {
+            modified = true;
+          }
+        } else if (AllCapturedPhis[j].size() == 1) {
+          if (InjectPrefechesOnePhiPartOne(
+                  AllCurLoads[j], LI, AllCapturedPhis[j], AllCapturedLoads[j],
+                  AllCapturedInstrs[j], AllPrefetchDist[j], true)) {
+            modified = true;
           }
         }
       }
@@ -144,25 +176,22 @@ bool SWPrefetchingLLVMPass::runOnFunction(Function &F) {
 
   auto parseDistanceList = [&](const cl::list<std::string> &Distances,
                                int64_t &Out) -> bool {
-    if (Distances.empty()) {
+    if (Distances.empty())
       return false;
-    }
-    for (auto &e : Distances) {
+    for (const auto &e : Distances)
       Out = std::stoull(e);
-    }
     return true;
   };
 
   auto runStaticDistancePrefetch = [&](int64_t pd) {
-    SmallVector<Instruction *, 10> AllLoadsDepToPhix;
+    DenseMap<Instruction *, size_t> LoadToIdx;
     std::vector<SmallVector<Instruction *, 20>> AllDependentInstsx;
     std::vector<SmallVector<Instruction *, 10>> AllDependentPhisx;
     SmallVector<Instruction *, 10> StrideLoadsx;
     SmallVector<Instruction *, 10> StrideLoadsToKeepx;
     SmallVector<Instruction *, 10> IndirectLoadsx;
     SmallVector<Instruction *, 10> IndirectLoadsToKeepx;
-    SmallVector<Instruction *, 10> LoadsToRemovex;
-    SmallVector<int, 10> LoadsIndexx;
+    SmallVector<size_t, 10> LoadsIndexx;
 
     std::vector<SmallVector<Instruction *, 20>>
         AllDependentInstrsToIndirectLoadx;
@@ -170,126 +199,107 @@ bool SWPrefetchingLLVMPass::runOnFunction(Function &F) {
     std::vector<SmallVector<Instruction *, 10>> AllDependentPhisToStrideLoadx;
     std::vector<SmallVector<Instruction *, 10>> AllDependentPhisToIndirectLoadx;
 
-    for (auto &BB : F) {
-      bool isBBLoop = LI.getLoopFor(&BB);
-      for (auto &I : BB) {
-        if (isBBLoop) {
-          if (LoadInst *curLoad = dyn_cast<LoadInst>(&I)) {
-            Instruction *phi = nullptr;
-            SmallVector<Instruction *, 10> DependentLoadsToCurLoadx;
-            SmallVector<Instruction *, 20> DependentInstrsToCurLoadx;
-            SmallVector<Instruction *, 10> DependentPhisx;
-            if (IsDep(curLoad, LI, phi, DependentLoadsToCurLoadx,
-                      DependentInstrsToCurLoadx, DependentPhisx)) {
-              if (DependentLoadsToCurLoadx.size() > 0) {
-                int indexOfDepLoad = 0;
-                bool DepPhiOfDepLoad = false;
-                for (auto &s : DependentLoadsToCurLoadx) {
-                  for (size_t i = 0; i < AllLoadsDepToPhix.size(); i++) {
-                    if (AllLoadsDepToPhix[i] == s) {
-                      DepPhiOfDepLoad = true;
-                      indexOfDepLoad = i;
-                    }
-                  }
-                  if (DepPhiOfDepLoad) {
-                    bool foundall = false;
-                    for (auto &d : AllDependentInstsx[indexOfDepLoad]) {
-                      for (auto &sd : DependentInstrsToCurLoadx) {
-                        if (d == sd) {
-                          foundall = true;
-                        }
-                      }
-                      if (!foundall) {
-                        continue;
-                      }
-                    }
-                    if (foundall) {
-                      SmallVector<Instruction *, 20>
-                          DependentInstrsToIndirectLoadx;
-                      SmallVector<Instruction *, 20>
-                          DependentInstrsToStrideLoadx;
-                      SmallVector<Instruction *, 10>
-                          DependentPhistoIndirectLoadx;
-                      SmallVector<Instruction *, 10> DependentPhistoStrideLoadx;
+    SmallPtrSet<Instruction *, 32> CurDepInstSet;
 
-                      IndirectLoadsx.push_back(curLoad);
-                      StrideLoadsx.push_back(s);
-                      for (auto &si : DependentInstrsToCurLoadx) {
-                        DependentInstrsToIndirectLoadx.push_back(si);
-                      }
-                      for (auto &di : AllDependentInstsx[indexOfDepLoad]) {
-                        DependentInstrsToStrideLoadx.push_back(di);
-                      }
-                      for (auto &si : DependentPhisx) {
-                        DependentPhistoIndirectLoadx.push_back(si);
-                      }
-                      for (auto &di : AllDependentPhisx[indexOfDepLoad]) {
-                        DependentPhistoStrideLoadx.push_back(di);
-                      }
-                      AllDependentInstrsToIndirectLoadx.push_back(
-                          DependentInstrsToIndirectLoadx);
-                      AllDependentInstrsToStrideLoadx.push_back(
-                          DependentInstrsToStrideLoadx);
-                      AllDependentPhisToIndirectLoadx.push_back(
-                          DependentPhistoIndirectLoadx);
-                      AllDependentPhisToStrideLoadx.push_back(
-                          DependentPhistoStrideLoadx);
-                    }
-                    DepPhiOfDepLoad = false;
-                  }
-                }
-              }
-              AllLoadsDepToPhix.push_back(curLoad);
-              AllDependentInstsx.push_back(DependentInstrsToCurLoadx);
-              AllDependentPhisx.push_back(DependentPhisx);
+    for (auto &BB : F) {
+      if (!LI.getLoopFor(&BB))
+        continue;
+      for (auto &I : BB) {
+        auto *curLoad = dyn_cast<LoadInst>(&I);
+        if (!curLoad)
+          continue;
+        Instruction *phi = nullptr;
+        SmallVector<Instruction *, 10> DependentLoadsToCurLoadx;
+        SmallVector<Instruction *, 20> DependentInstrsToCurLoadx;
+        SmallVector<Instruction *, 10> DependentPhisx;
+        if (!IsDep(curLoad, LI, phi, DependentLoadsToCurLoadx,
+                   DependentInstrsToCurLoadx, DependentPhisx))
+          continue;
+
+        if (!DependentLoadsToCurLoadx.empty()) {
+          bool BuiltSet = false;
+          for (Instruction *s : DependentLoadsToCurLoadx) {
+            auto It = LoadToIdx.find(s);
+            if (It == LoadToIdx.end())
+              continue;
+            const size_t indexOfDepLoad = It->second;
+            if (!BuiltSet) {
+              CurDepInstSet.clear();
+              CurDepInstSet.insert(DependentInstrsToCurLoadx.begin(),
+                                   DependentInstrsToCurLoadx.end());
+              BuiltSet = true;
+            }
+            const bool foundAny = llvm::any_of(
+                AllDependentInstsx[indexOfDepLoad],
+                [&](Instruction *d) { return CurDepInstSet.count(d) != 0; });
+            if (foundAny) {
+              IndirectLoadsx.push_back(curLoad);
+              StrideLoadsx.push_back(s);
+              AllDependentInstrsToIndirectLoadx.push_back(
+                  DependentInstrsToCurLoadx);
+              AllDependentInstrsToStrideLoadx.push_back(
+                  AllDependentInstsx[indexOfDepLoad]);
+              AllDependentPhisToIndirectLoadx.push_back(DependentPhisx);
+              AllDependentPhisToStrideLoadx.push_back(
+                  AllDependentPhisx[indexOfDepLoad]);
             }
           }
         }
+
+        LoadToIdx[curLoad] = AllDependentInstsx.size();
+        AllDependentInstsx.push_back(std::move(DependentInstrsToCurLoadx));
+        AllDependentPhisx.push_back(std::move(DependentPhisx));
       }
     }
 
-    for (size_t x = 0; x < StrideLoadsx.size(); x++) {
-      for (size_t y = 0; y < IndirectLoadsx.size(); y++) {
-        if (StrideLoadsx[x] == IndirectLoadsx[y]) {
-          if (AllDependentPhisToStrideLoadx[x] ==
-              AllDependentPhisToIndirectLoadx[y]) {
-            LoadsToRemovex.push_back(StrideLoadsx[x]);
-          }
+    // Build index of IndirectLoadsx -> positions to avoid O(M^2) pair scans.
+    DenseMap<Instruction *, SmallVector<size_t, 2>> IndirectLoadIndices;
+    IndirectLoadIndices.reserve(IndirectLoadsx.size());
+    for (size_t y = 0, E = IndirectLoadsx.size(); y < E; ++y)
+      IndirectLoadIndices[IndirectLoadsx[y]].push_back(y);
+
+    SmallPtrSet<Instruction *, 16> LoadsToRemoveSet;
+    for (size_t x = 0, E = StrideLoadsx.size(); x < E; ++x) {
+      auto It = IndirectLoadIndices.find(StrideLoadsx[x]);
+      if (It == IndirectLoadIndices.end())
+        continue;
+      for (size_t y : It->second) {
+        if (AllDependentPhisToStrideLoadx[x] ==
+            AllDependentPhisToIndirectLoadx[y]) {
+          LoadsToRemoveSet.insert(StrideLoadsx[x]);
+          break;
         }
       }
     }
 
-    for (size_t x = 0; x < StrideLoadsx.size(); x++) {
-      bool kept = false;
-      if (LoadsToRemovex.size() > 0) {
-        for (size_t y = 0; y < LoadsToRemovex.size(); y++) {
-          if (StrideLoadsx[x] != LoadsToRemovex[y] &&
-              IndirectLoadsx[x] != LoadsToRemovex[y]) {
-            kept = true;
-          }
-        }
-        if (kept) {
-          StrideLoadsToKeepx.push_back(StrideLoadsx[x]);
-          LoadsIndexx.push_back(x);
-          IndirectLoadsToKeepx.push_back(IndirectLoadsx[x]);
-        }
-      } else {
+    const size_t RemoveCount = LoadsToRemoveSet.size();
+    for (size_t x = 0, E = StrideLoadsx.size(); x < E; ++x) {
+      bool kept = true;
+      if (RemoveCount > 0) {
+        size_t Matched = LoadsToRemoveSet.count(StrideLoadsx[x]);
+        if (IndirectLoadsx[x] != StrideLoadsx[x])
+          Matched += LoadsToRemoveSet.count(IndirectLoadsx[x]);
+        kept = RemoveCount > Matched;
+      }
+      if (kept) {
         StrideLoadsToKeepx.push_back(StrideLoadsx[x]);
         LoadsIndexx.push_back(x);
         IndirectLoadsToKeepx.push_back(IndirectLoadsx[x]);
       }
     }
-    for (size_t x = 0; x < IndirectLoadsToKeepx.size(); x++) {
+
+    for (size_t x = 0, E = IndirectLoadsToKeepx.size(); x < E; ++x) {
+      const size_t Idx = LoadsIndexx[x];
       if (InjectPrefechesOnePhiPartTwo(
               IndirectLoadsToKeepx[x], LI,
-              AllDependentPhisToIndirectLoadx[LoadsIndexx[x]][0],
-              AllDependentInstrsToIndirectLoadx[LoadsIndexx[x]], pd)) {
+              AllDependentPhisToIndirectLoadx[Idx][0],
+              AllDependentInstrsToIndirectLoadx[Idx], pd)) {
         modified = true;
       }
-      if (InjectPrefechesOnePhiPartTwo(
-              StrideLoadsToKeepx[x], LI,
-              AllDependentPhisToStrideLoadx[LoadsIndexx[x]][0],
-              AllDependentInstrsToStrideLoadx[LoadsIndexx[x]], pd * 2)) {
+      if (InjectPrefechesOnePhiPartTwo(StrideLoadsToKeepx[x], LI,
+                                       AllDependentPhisToStrideLoadx[Idx][0],
+                                       AllDependentInstrsToStrideLoadx[Idx],
+                                       pd * 2)) {
         modified = true;
       }
     }
@@ -298,20 +308,17 @@ bool SWPrefetchingLLVMPass::runOnFunction(Function &F) {
   if (wantProfile) {
     if (!AutoFDOMapping) {
       int64_t pd = 0;
-      if (parseDistanceList(LBR_dist, pd)) {
+      if (parseDistanceList(LBR_dist, pd))
         runStaticDistancePrefetch(pd);
-      }
     }
   } else if (wantLBR) {
     int64_t pd = 0;
-    if (parseDistanceList(LBR_dist, pd)) {
+    if (parseDistanceList(LBR_dist, pd))
       runStaticDistancePrefetch(pd);
-    }
   } else if (wantLLM) {
     int64_t pd = 0;
-    if (parseDistanceList(LLM_dist, pd)) {
+    if (parseDistanceList(LLM_dist, pd))
       runStaticDistancePrefetch(pd);
-    }
   } else if (wantStatic) {
     // Reserved for static-analysis driven distances.
   }

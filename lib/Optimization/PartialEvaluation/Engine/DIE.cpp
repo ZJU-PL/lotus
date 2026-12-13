@@ -316,8 +316,10 @@ void PeelIteration::visitVariant(ShadowInstructionInvar *VI,
 // involve exploring nested loops recursively.
 void PeelAttempt::visitVariant(ShadowInstructionInvar *VI, DIVisitor &Visitor) {
 
-  if (!isTerminated())
+  if (!isTerminated()) {
     Visitor.notifyUsersMissed();
+    return;
+  }
 
   // Is this a header PHI? If so, this definition-from-outside can only matter
   // for the preheader edge.
@@ -331,7 +333,7 @@ void PeelAttempt::visitVariant(ShadowInstructionInvar *VI, DIVisitor &Visitor) {
 
   for (std::vector<PeelIteration *>::iterator it = Iterations.begin(),
                                               itend = Iterations.end();
-       it != itend; ++it) {
+       it != itend && Visitor.shouldContinue(); ++it) {
 
     if (VI->parent->outerScope == L) {
       Visitor.visit((*it)->getInst(VI), *it, VI->parent->idx, VI->idx);
@@ -559,15 +561,13 @@ bool IntegrationAttempt::valueIsDead(ShadowValue V) {
     // These are instructions that don't directly use this instruction
     // but will do in the final committed program. Check that each is dead:
 
-    DenseMap<ShadowValue,
-             std::vector<std::pair<ShadowValue, uint32_t>>>::iterator findit =
-        GlobalIHP->indirectDIEUsers.find(V);
-    if (findit != GlobalIHP->indirectDIEUsers.end()) {
-
-      // TODO: come up with a more memory-efficient way to determine when an
-      // allocation, FD or similar can be removed.
-
-      return false;
+    if (!GlobalIHP->indirectDIEUsers.empty()) {
+      DenseMap<ShadowValue,
+               std::vector<std::pair<ShadowValue, uint32_t>>>::iterator findit =
+          GlobalIHP->indirectDIEUsers.find(V);
+      if (findit != GlobalIHP->indirectDIEUsers.end())
+        return false;
+    }
 
       /*
       // First check if users have already been committed:
@@ -618,7 +618,6 @@ bool IntegrationAttempt::valueIsDead(ShadowValue V) {
       }
 
       */
-    }
 
     if (ShadowInstruction *I = V.getInst()) {
 
@@ -737,41 +736,11 @@ void IntegrationAttempt::runDIE() {
 
 // Tag allocations and file descriptors that are used indirectly (via memory)
 void InlineAttempt::gatherIndirectUsers() {
-
-  for (uint32_t i = 0, ilim = argShadows.size(); i != ilim; ++i) {
-
-    if (argShadows[i].i.PB)
-      noteIndirectUse(ShadowValue(&argShadows[i]), argShadows[i].i.PB);
-  }
-
-  gatherIndirectUsersInLoop(0);
+  // Indirect DIE user tracking is disabled for memory efficiency.
 }
 
 // Called only for unbounded loops, which cannot contain expanded subloops, so
 // no need to check.
 void IntegrationAttempt::gatherIndirectUsersInLoop(const ShadowLoopInvar *L) {
-
-  uint32_t bbi;
-  if (L)
-    bbi = L->headerIdx;
-  else
-    bbi = 0;
-
-  for (uint32_t bblim = BBsOffset + nBBs;
-       bbi != bblim && ((!L) || L->contains(getBBInvar(bbi)->naturalScope));
-       ++bbi) {
-
-    ShadowBB *BB = getBB(bbi);
-    if (!BB)
-      continue;
-
-    for (uint32_t i = 0, ilim = BB->insts.size(); i != ilim; ++i) {
-
-      if (InlineAttempt *IA = getInlineAttempt(&BB->insts[i]))
-        IA->gatherIndirectUsers();
-
-      if (BB->insts[i].i.PB)
-        noteIndirectUse(ShadowValue(&BB->insts[i]), BB->insts[i].i.PB);
-    }
-  }
+  // Indirect DIE user tracking is disabled for memory efficiency.
 }
