@@ -8,6 +8,7 @@
 
 #include "Utils/Algorithms/PathExpressions/Regex.h"
 
+#include <charconv>
 #include <string>
 
 namespace lotus {
@@ -69,15 +70,28 @@ private:
   std::string nodeList_;
   std::string edgeList_;
 
+  static void appendInt(std::string &out, const int val) {
+    char buf[16];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+    out.append(buf, ptr);
+  }
+
   int addNode(const std::string &label) {
-    nodeList_ += std::to_string(nextNodeId_) + " " + label + "\n";
+    appendInt(nodeList_, nextNodeId_);
+    nodeList_.push_back(' ');
+    nodeList_.append(label);
+    nodeList_.push_back('\n');
     return nextNodeId_++;
   }
 
   void addEdge(const int sourceId, const int targetId,
                const std::string &label) {
-    edgeList_ += std::to_string(sourceId) + " " + std::to_string(targetId) +
-                 " " + label + "\n";
+    appendInt(edgeList_, sourceId);
+    edgeList_.push_back(' ');
+    appendInt(edgeList_, targetId);
+    edgeList_.push_back(' ');
+    edgeList_.append(label);
+    edgeList_.push_back('\n');
   }
 
   void addLeftEdge(const int sourceId, const int targetId) {

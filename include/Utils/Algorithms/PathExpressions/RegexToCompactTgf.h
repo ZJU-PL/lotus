@@ -9,8 +9,8 @@
 
 #include "Utils/Algorithms/PathExpressions/Regex.h"
 
+#include <charconv>
 #include <string>
-#include <typeindex>
 
 namespace lotus {
 namespace pathexpressions {
@@ -18,9 +18,9 @@ namespace pathexpressions {
 namespace detail {
 template <typename L> struct RegexToCompactTgfArg {
   RegexToCompactTgfArg(const int parentId, const IRegex<L> &parent)
-      : parentId_(parentId), parentType_(std::type_index(typeid(parent))) {}
+      : parentId_(parentId), parentKind_(parent.getKind()) {}
   int parentId_;
-  std::type_index parentType_;
+  RegexKind parentKind_;
   int childOffset_ = 0;
 };
 } // namespace detail
@@ -75,9 +75,19 @@ private:
   std::string nodeList_;
   std::string edgeList_;
 
+  static void appendInt(std::string &out, const int val) {
+    char buf[16];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), val);
+    out.append(buf, ptr);
+  }
+
   void addEdge(const int sourceId, const int targetId, const int label) {
-    edgeList_ += std::to_string(sourceId) + " " + std::to_string(targetId) +
-                 " " + std::to_string(label) + "\n";
+    appendInt(edgeList_, sourceId);
+    edgeList_.push_back(' ');
+    appendInt(edgeList_, targetId);
+    edgeList_.push_back(' ');
+    appendInt(edgeList_, label);
+    edgeList_.push_back('\n');
   }
 
   void linkNextNodeToParent(Arg *arg) {
@@ -89,7 +99,10 @@ private:
 
   int addNodeLinkedToParent(const std::string &label, Arg *arg) {
     linkNextNodeToParent(arg);
-    nodeList_ += std::to_string(nextNodeId_) + " " + label + "\n";
+    appendInt(nodeList_, nextNodeId_);
+    nodeList_.push_back(' ');
+    nodeList_.append(label);
+    nodeList_.push_back('\n');
     return nextNodeId_++;
   }
 
@@ -99,7 +112,7 @@ private:
                                         const RegexRef<L> &rightChild) {
     Arg childArg(0, node);
     Arg *childArgPtr = arg;
-    if (!arg || std::type_index(typeid(node)) != arg->parentType_) {
+    if (!arg || node.getKind() != arg->parentKind_) {
       const int nodeId = addNodeLinkedToParent(nodeLabel, arg);
       childArg = Arg(nodeId, node);
       childArgPtr = &childArg;

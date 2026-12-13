@@ -27,6 +27,7 @@ template <typename N, typename L> struct ILabeledEdge {
   /// HashSet).
   virtual std::size_t hashCode() const = 0;
   virtual bool equals(const ILabeledEdge<N, L> &other) const = 0;
+  virtual bool isGenericEdge() const { return false; }
 };
 
 namespace detail {
@@ -86,9 +87,13 @@ public:
     return h;
   }
 
+  bool isGenericEdge() const override { return true; }
+
   bool equals(const ILabeledEdge<N, L> &other) const override {
-    const auto *o = dynamic_cast<const GenericLabeledEdge<N, L> *>(&other);
-    return o != nullptr && source_ == o->source_ && label_ == o->label_ &&
+    if (!other.isGenericEdge())
+      return false;
+    const auto *o = static_cast<const GenericLabeledEdge<N, L> *>(&other);
+    return source_ == o->source_ && label_ == o->label_ &&
            target_ == o->target_;
   }
 

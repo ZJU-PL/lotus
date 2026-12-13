@@ -14,8 +14,10 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstdint>
 #include <limits>
 #include <memory>
+#include <queue>
 #include <stdexcept>
 #include <type_traits>
 #include <unordered_map>
@@ -26,9 +28,12 @@ namespace lotus {
 namespace pathexpressions {
 
 namespace detail {
-struct IntPairHash {
-  std::size_t operator()(const std::pair<int, int> &p) const {
-    return std::hash<int>()(p.first) ^ (std::hash<int>()(p.second) << 1);
+struct UInt64Hash {
+  std::size_t operator()(std::uint64_t x) const noexcept {
+    x = (x ^ (x >> 30)) * 0xbf58476d1ce4e5b9ULL;
+    x = (x ^ (x >> 27)) * 0x94d049bb133111ebULL;
+    x = x ^ (x >> 31);
+    return static_cast<std::size_t>(x);
   }
 };
 } // namespace detail
@@ -48,19 +53,19 @@ public:
   /// Path expression (regex) from \p source to \p target.
   /// Nodes must be in the graph.
   RegexRefT exprBetween(const N &source, const N &target) {
-    assert(graph_.getNodes().count(source) &&
+    assert(nodeToInt_.count(source) &&
            "Tried to compute path expression starting at non-existing node");
-    assert(graph_.getNodes().count(target) &&
+    assert(nodeToInt_.count(target) &&
            "Tried to compute path expression ending at non-existing node");
 
-    auto it = allPathsFromNode_.find(source);
-    if (it == allPathsFromNode_.end()) {
+    const int sIdx = intOf(source);
+    const int tIdx = intOf(target);
+    auto &paths = allPathsFromNode_[static_cast<std::size_t>(sIdx)];
+    if (paths.empty()) {
       eliminate();
-      auto allPathsFromSource = solve(source, extractPathSequence());
-      it = allPathsFromNode_.emplace(source, std::move(allPathsFromSource))
-               .first;
+      paths = solve(sIdx, pathSequence_);
     }
-    return it->second.at(static_cast<std::size_t>(intOf(target)));
+    return paths[static_cast<std::size_t>(tIdx)];
   }
 
 private:
@@ -70,11 +75,23 @@ private:
     int target;
   };
 
+  static constexpr std::size_t kDenseThreshold = 1024;
+
+  static std::uint64_t packPair(int u, int v) noexcept {
+    return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(u)) << 32) |
+           static_cast<std::uint32_t>(v);
+  }
+
   const Graph &graph_;
   std::unordered_map<N, int> nodeToInt_;
   std::vector<N> intToNode_;
-  std::unordered_map<std::pair<int, int>, RegexRefT, detail::IntPairHash> P_;
-  std::unordered_map<N, std::vector<RegexRefT>> allPathsFromNode_;
+  std::vector<RegexRefT> denseP_;
+  std::unordered_map<std::uint64_t, RegexRefT, detail::UInt64Hash> sparseP_;
+  std::vector<std::vector<int>> outSuccs_;
+  std::vector<std::vector<int>> inPreds_;
+  std::vector<PathExpression> pathSequence_;
+  std::vector<std::vector<RegexRefT>> allPathsFromNode_;
+  std::size_t numNodes_ = 0;
   bool eliminated_ = false;
 
   void mapNodesToInt() {
@@ -90,9 +107,12 @@ private:
     }
 
     const std::size_t n = nodes.size();
+    numNodes_ = n;
     if (n == 0) {
       return;
     }
+    allPathsFromNode_.resize(n);
+    nodeToInt_.reserve(n);
 
     std::unordered_map<N, std::size_t> rawIdx;
     rawIdx.reserve(n);
@@ -138,73 +158,94 @@ private:
 
     std::vector<std::size_t> order;
     order.reserve(n);
-    if (n <= 1024) {
-      std::vector<bool> eliminated(n, false);
-      std::vector<std::size_t> inDeg(n, 0), outDeg(n, 0);
-      for (std::size_t i = 0; i < n; ++i) {
-        inDeg[i] = preds[i].size();
-        outDeg[i] = succs[i].size();
+    std::vector<std::uint8_t> eliminated(n, 0);
+    std::vector<std::size_t> inDeg(n, 0), outDeg(n, 0);
+    for (std::size_t i = 0; i < n; ++i) {
+      inDeg[i] = preds[i].size();
+      outDeg[i] = succs[i].size();
+    }
+
+    auto computeTier = [&](std::size_t v) -> std::uint8_t {
+      return (inDeg[v] == 0) ? 2 : ((outDeg[v] == 0) ? 1 : 0);
+    };
+
+    struct HeapEntry {
+      std::uint8_t tier;
+      std::size_t score;
+      std::size_t v;
+      bool operator>(const HeapEntry &o) const noexcept {
+        if (tier != o.tier)
+          return tier > o.tier;
+        if (score != o.score)
+          return score > o.score;
+        return v > o.v;
       }
-      // Dense adjacency bitset/byte table for fast min-fill simulation on
-      // medium-sized CFGs.
-      std::vector<uint8_t> hasEdge(n * n, 0);
+    };
+
+    std::priority_queue<HeapEntry, std::vector<HeapEntry>,
+                        std::greater<HeapEntry>>
+        pq;
+    for (std::size_t v = 0; v < n; ++v) {
+      pq.push({computeTier(v), inDeg[v] * outDeg[v], v});
+    }
+
+    // Dense adjacency byte table for O(1) edge lookup on medium-sized graphs;
+    // sorted succs[u] binary search for larger graphs.
+    const bool useDenseAdj = (n <= kDenseThreshold);
+    std::vector<std::uint8_t> hasEdge;
+    if (useDenseAdj) {
+      hasEdge.assign(n * n, 0);
       for (std::size_t u = 0; u < n; ++u) {
         for (std::size_t v : succs[u]) {
           hasEdge[u * n + v] = 1;
         }
       }
-      for (std::size_t step = 0; step < n; ++step) {
-        std::size_t best = n;
-        std::size_t bestTier = 3;
-        std::size_t bestScore = std::numeric_limits<std::size_t>::max();
-        for (std::size_t v = 0; v < n; ++v) {
-          if (eliminated[v]) {
+    }
+
+    std::vector<std::size_t> livePreds, liveSuccs;
+    while (order.size() < n && !pq.empty()) {
+      const HeapEntry top = pq.top();
+      pq.pop();
+      const std::size_t best = top.v;
+      if (eliminated[best]) {
+        continue;
+      }
+      if (top.tier != computeTier(best) ||
+          top.score != inDeg[best] * outDeg[best]) {
+        continue;
+      }
+
+      eliminated[best] = 1;
+      order.push_back(best);
+
+      livePreds.clear();
+      liveSuccs.clear();
+      for (std::size_t u : preds[best]) {
+        if (!eliminated[u]) {
+          livePreds.push_back(u);
+        }
+      }
+      for (std::size_t w : succs[best]) {
+        if (!eliminated[w]) {
+          liveSuccs.push_back(w);
+        }
+      }
+      for (std::size_t u : livePreds) {
+        if (outDeg[u] > 0) {
+          --outDeg[u];
+        }
+      }
+      for (std::size_t w : liveSuccs) {
+        if (inDeg[w] > 0) {
+          --inDeg[w];
+        }
+      }
+      for (std::size_t u : livePreds) {
+        for (std::size_t w : liveSuccs) {
+          if (u == w) {
             continue;
           }
-          // Tier 0: interior nodes (in > 0 && out > 0)
-          // Tier 1: pure exits (out == 0, in > 0)
-          // Tier 2: pure entries / isolated (in == 0)
-          const std::size_t tier =
-              (inDeg[v] == 0) ? 2 : ((outDeg[v] == 0) ? 1 : 0);
-          const std::size_t score = inDeg[v] * outDeg[v];
-          if (tier < bestTier || (tier == bestTier && score < bestScore)) {
-            best = v;
-            bestTier = tier;
-            bestScore = score;
-            if (bestTier == 0 && bestScore <= 1) {
-              break;
-            }
-          }
-        }
-        eliminated[best] = true;
-        order.push_back(best);
-        // Simulate eliminating `best` for remaining vertices.
-        std::vector<std::size_t> livePreds, liveSuccs;
-        for (std::size_t u : preds[best]) {
-          if (!eliminated[u]) {
-            livePreds.push_back(u);
-          }
-        }
-        for (std::size_t w : succs[best]) {
-          if (!eliminated[w]) {
-            liveSuccs.push_back(w);
-          }
-        }
-        for (std::size_t u : livePreds) {
-          if (outDeg[u] > 0) {
-            --outDeg[u];
-          }
-        }
-        for (std::size_t w : liveSuccs) {
-          if (inDeg[w] > 0) {
-            --inDeg[w];
-          }
-        }
-        for (std::size_t u : livePreds) {
-          for (std::size_t w : liveSuccs) {
-            if (u == w) {
-              continue;
-            }
+          if (useDenseAdj) {
             if (!hasEdge[u * n + w]) {
               hasEdge[u * n + w] = 1;
               succs[u].push_back(w);
@@ -212,12 +253,22 @@ private:
               ++outDeg[u];
               ++inDeg[w];
             }
+          } else {
+            auto it = std::lower_bound(succs[u].begin(), succs[u].end(), w);
+            if (it == succs[u].end() || *it != w) {
+              succs[u].insert(it, w);
+              preds[w].push_back(u);
+              ++outDeg[u];
+              ++inDeg[w];
+            }
           }
         }
       }
-    } else {
-      for (std::size_t i = 0; i < n; ++i) {
-        order.push_back(i);
+      for (std::size_t u : livePreds) {
+        pq.push({computeTier(u), inDeg[u] * outDeg[u], u});
+      }
+      for (std::size_t w : liveSuccs) {
+        pq.push({computeTier(w), inDeg[w] * outDeg[w], w});
       }
     }
 
@@ -238,16 +289,48 @@ private:
     return it->second;
   }
 
-  RegexRefT pathExpr(const int source, const int target) const {
-    const auto it = P_.find({source, target});
-    if (it == P_.end()) {
-      return Regex<L>::emptySet();
+  bool useDenseP() const noexcept { return numNodes_ <= kDenseThreshold; }
+
+  const RegexRefT *findPathExpr(const int source, const int target) const {
+    if (useDenseP()) {
+      const RegexRefT &ref =
+          denseP_[static_cast<std::size_t>(source) * numNodes_ +
+                  static_cast<std::size_t>(target)];
+      return ref ? &ref : nullptr;
     }
-    return it->second;
+    const auto it = sparseP_.find(packPair(source, target));
+    return (it != sparseP_.end()) ? &it->second : nullptr;
+  }
+
+  RegexRefT pathExpr(const int source, const int target) const {
+    if (const RegexRefT *p = findPathExpr(source, target)) {
+      return *p;
+    }
+    return Regex<L>::emptySet();
   }
 
   void updatePathExpr(const int source, const int target, RegexRefT newExpr) {
-    P_[{source, target}] = std::move(newExpr);
+    if (useDenseP()) {
+      RegexRefT &slot =
+          denseP_[static_cast<std::size_t>(source) * numNodes_ +
+                  static_cast<std::size_t>(target)];
+      if (!slot && source != target) {
+        outSuccs_[static_cast<std::size_t>(source)].push_back(target);
+        inPreds_[static_cast<std::size_t>(target)].push_back(source);
+      }
+      slot = std::move(newExpr);
+    } else {
+      auto [it, inserted] =
+          sparseP_.emplace(packPair(source, target), std::move(newExpr));
+      if (inserted) {
+        if (source != target) {
+          outSuccs_[static_cast<std::size_t>(source)].push_back(target);
+          inPreds_[static_cast<std::size_t>(target)].push_back(source);
+        }
+      } else {
+        it->second = std::move(newExpr);
+      }
+    }
   }
 
   /// Tarjan's elimination phase: fill P(u,v) for all u,v.
@@ -255,13 +338,27 @@ private:
     if (eliminated_)
       return;
 
-    const int n = static_cast<int>(intToNode_.size());
+    const int n = static_cast<int>(numNodes_);
+    outSuccs_.assign(numNodes_, {});
+    inPreds_.assign(numNodes_, {});
+    if (useDenseP()) {
+      denseP_.assign(numNodes_ * numNodes_, nullptr);
+    } else {
+      sparseP_.clear();
+      sparseP_.reserve(numNodes_ * 4 + graph_.getEdges().size() * 2);
+    }
+
     auto insertEdge = [&](const auto &edge) {
       const int head = intOf(edge->getSource());
       const int tail = intOf(edge->getTarget());
-      auto pht = pathExpr(head, tail);
-      pht = Regex<L>::simplifiedUnion(Regex<L>::literal(edge->getLabel()), pht);
-      updatePathExpr(head, tail, std::move(pht));
+      auto lit = Regex<L>::literal(edge->getLabel());
+      if (const RegexRefT *existing = findPathExpr(head, tail)) {
+        updatePathExpr(
+            head, tail,
+            Regex<L>::simplifiedUnion(std::move(lit), *existing));
+      } else {
+        updatePathExpr(head, tail, std::move(lit));
+      }
     };
     if (const auto *orderedEdges = graph_.getOrderedEdges()) {
       for (const auto &edge : *orderedEdges) {
@@ -274,79 +371,104 @@ private:
     }
 
     for (int v = 0; v < n; v++) {
-      auto pvv = pathExpr(v, v);
-      pvv = Regex<L>::simplifiedStar(pvv);
-      updatePathExpr(v, v, pvv);
-      for (int u = v + 1; u < n; u++) {
-        auto puv = pathExpr(u, v);
-        if (puv->isEmptySet()) {
+      RegexRefT pvv = Regex<L>::simplifiedStar(pathExpr(v, v));
+      const bool pvvIsEps = (pvv->getKind() == RegexKind::Epsilon);
+      if (!pvvIsEps) {
+        updatePathExpr(v, v, pvv);
+      }
+
+      const auto &predsV = inPreds_[static_cast<std::size_t>(v)];
+      const auto &succsV = outSuccs_[static_cast<std::size_t>(v)];
+      for (int u : predsV) {
+        if (u <= v) {
           continue;
         }
-        puv = Regex<L>::simplifiedConcatenation(puv, pvv);
-        updatePathExpr(u, v, puv);
-        for (int w = v + 1; w < n; w++) {
-          const auto pvw = pathExpr(v, w);
-          if (pvw->isEmptySet()) {
+        RegexRefT puv = pathExpr(u, v);
+        if (!pvvIsEps) {
+          puv = Regex<L>::simplifiedConcatenation(std::move(puv), pvv);
+          updatePathExpr(u, v, puv);
+        }
+        for (int w : succsV) {
+          if (w <= v) {
             continue;
           }
-          const auto oldPuw = pathExpr(u, w);
-          const auto a = Regex<L>::simplifiedConcatenation(puv, pvw);
-          const auto puw = Regex<L>::simplifiedUnion(oldPuw, a);
-          updatePathExpr(u, w, puw);
+          const RegexRefT *pvwPtr = findPathExpr(v, w);
+          if (!pvwPtr) {
+            continue;
+          }
+          RegexRefT a = Regex<L>::simplifiedConcatenation(puv, *pvwPtr);
+          if (const RegexRefT *oldPuwPtr = findPathExpr(u, w)) {
+            updatePathExpr(
+                u, w,
+                Regex<L>::simplifiedUnion(*oldPuwPtr, std::move(a)));
+          } else {
+            updatePathExpr(u, w, std::move(a));
+          }
         }
       }
     }
+    buildPathSequence();
     eliminated_ = true;
   }
 
-  std::vector<PathExpression> extractPathSequence() const {
-    const int n = static_cast<int>(graph_.getNodes().size());
-    std::vector<PathExpression> pathSequence;
+  void buildPathSequence() {
+    const int n = static_cast<int>(numNodes_);
+    pathSequence_.clear();
     for (int u = 0; u < n; u++) {
-      for (int w = u; w < n; w++) {
-        const auto reg = pathExpr(u, w);
-        if (!reg->isEmptySet() && !reg->isEpsilon()) {
-          pathSequence.push_back({reg, u, w});
+      auto &succs = outSuccs_[static_cast<std::size_t>(u)];
+      std::sort(succs.begin(), succs.end());
+      if (const RegexRefT *diag = findPathExpr(u, u)) {
+        if ((*diag)->getKind() != RegexKind::EmptySet &&
+            (*diag)->getKind() != RegexKind::Epsilon) {
+          pathSequence_.push_back({*diag, u, u});
+        }
+      }
+      for (int w : succs) {
+        if (w > u) {
+          if (const RegexRefT *reg = findPathExpr(u, w)) {
+            if ((*reg)->getKind() != RegexKind::EmptySet &&
+                (*reg)->getKind() != RegexKind::Epsilon) {
+              pathSequence_.push_back({*reg, u, w});
+            }
+          }
         }
       }
     }
     for (int u = n - 1; u >= 0; u--) {
-      for (int w = 0; w < u; w++) {
-        const auto reg = pathExpr(u, w);
-        if (!reg->isEmptySet()) {
-          pathSequence.push_back({reg, u, w});
+      for (int w : outSuccs_[static_cast<std::size_t>(u)]) {
+        if (w < u) {
+          if (const RegexRefT *reg = findPathExpr(u, w)) {
+            if ((*reg)->getKind() != RegexKind::EmptySet) {
+              pathSequence_.push_back({*reg, u, w});
+            }
+          }
         }
       }
     }
-    return pathSequence;
   }
 
   std::vector<RegexRefT>
-  solve(const N &source,
+  solve(const int sourceIdx,
         const std::vector<PathExpression> &pathSequence) const {
-    const std::size_t n = graph_.getNodes().size();
-    std::vector<RegexRefT> allPathsFromSource(n, Regex<L>::emptySet());
-    allPathsFromSource.at(static_cast<std::size_t>(intOf(source))) =
+    std::vector<RegexRefT> allPathsFromSource(numNodes_, Regex<L>::emptySet());
+    allPathsFromSource[static_cast<std::size_t>(sourceIdx)] =
         Regex<L>::epsilon();
 
     for (const auto &seqElement : pathSequence) {
+      const int vi = seqElement.source;
+      const auto &regexVi = allPathsFromSource[static_cast<std::size_t>(vi)];
+      if (regexVi->getKind() == RegexKind::EmptySet) {
+        continue;
+      }
       if (seqElement.source == seqElement.target) {
-        const int vi = seqElement.source;
-        const auto regexVi =
-            allPathsFromSource.at(static_cast<std::size_t>(vi));
-        allPathsFromSource.at(static_cast<std::size_t>(vi)) =
+        allPathsFromSource[static_cast<std::size_t>(vi)] =
             Regex<L>::simplifiedConcatenation(regexVi, seqElement.expr);
       } else {
-        const int vi = seqElement.source;
         const int wi = seqElement.target;
-        const auto regexVi =
-            allPathsFromSource.at(static_cast<std::size_t>(vi));
-        const auto inter =
+        auto inter =
             Regex<L>::simplifiedConcatenation(regexVi, seqElement.expr);
-        const auto regexWi =
-            allPathsFromSource.at(static_cast<std::size_t>(wi));
-        allPathsFromSource.at(static_cast<std::size_t>(wi)) =
-            Regex<L>::simplifiedUnion(regexWi, inter);
+        auto &regexWi = allPathsFromSource[static_cast<std::size_t>(wi)];
+        regexWi = Regex<L>::simplifiedUnion(std::move(regexWi), std::move(inter));
       }
     }
     return allPathsFromSource;

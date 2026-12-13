@@ -197,3 +197,33 @@ TEST(PathExpressionsTest, FactorsDeepAssociativeConcatsAbsorptionAndMultiArm) {
       Regex<char>::concat(a, Regex<char>::union_(b, c)), d);
   EXPECT_TRUE(u2->equals(*expectedArm));
 }
+
+TEST(PathExpressionsTest, LargeSparseGraphAndMultiSourceQueries) {
+  GenericLabeledGraph<int, int> g;
+  constexpr int kNodes = 1100;
+  for (int i = 0; i < kNodes; ++i) {
+    g.addNode(i);
+  }
+  int edgeId = 0;
+  for (int i = 0; i + 1 < kNodes; ++i) {
+    g.addEdge(i, edgeId++, i + 1);
+    if (i % 5 == 0 && i + 2 < kNodes) {
+      g.addEdge(i, edgeId++, i + 2);
+    }
+    if (i > 10 && i % 50 == 0) {
+      g.addEdge(i, edgeId++, i - 3);
+    }
+  }
+
+  PathExpressionComputer<int, int> comp(g);
+  auto e0 = comp.exprBetween(0, kNodes - 1);
+  EXPECT_FALSE(e0->isEmptySet());
+  EXPECT_FALSE(e0->isEpsilon());
+
+  auto eMid = comp.exprBetween(500, kNodes - 1);
+  EXPECT_FALSE(eMid->isEmptySet());
+
+  // No path from last node back to node 0 (back-edges only go back 3 steps).
+  auto eBack = comp.exprBetween(kNodes - 1, 0);
+  EXPECT_TRUE(eBack->isEmptySet());
+}
