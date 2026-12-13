@@ -353,24 +353,40 @@ void ConcurrencyChecker::runAnalyses() {
   m_context = std::make_unique<ConcurrencyContext>(m_module, m_aliasAnalysis);
   const ModuleConcurrencySummary &moduleSummary = m_context->getSummary();
 
+  bool hasLinuxKernel = moduleSummary.has_linux_kernel;
+  if (m_checkLinuxKernel && !hasLinuxKernel) {
+    static const kernel::LinuxKernelSemanticRegistry &kernelRegistry = []() -> const kernel::LinuxKernelSemanticRegistry & {
+      static kernel::LinuxKernelSemanticRegistry reg;
+      reg.load(kernel::LinuxKernelConfig::withPreemptRT(false));
+      return reg;
+    }();
+    for (const Function &F : m_module) {
+      if (!F.isIntrinsic() &&
+          kernelRegistry.lookup(F.getName()) != nullptr) {
+        hasLinuxKernel = true;
+        break;
+      }
+    }
+  }
+
   // Config-driven activation: run only analyses required by enabled checks
   // (Goblint-style)
   bool needMHP = m_checkDataRaces || m_checkDeadlocks ||
                  m_checkAtomicityViolations || m_checkCondVars ||
-                 (m_checkLinuxKernel && moduleSummary.has_linux_kernel);
+                 (m_checkLinuxKernel && hasLinuxKernel);
   bool needLockSet = m_checkDataRaces || m_checkDeadlocks ||
                      m_checkAtomicityViolations || m_checkCondVars ||
                      m_checkLockMismatches || m_checkStarvation;
-  bool needEscape = m_checkDataRaces;
-  bool needThreadLocal = m_checkDataRaces;
-  bool needStaticSharing = m_checkDataRaces;
+  bool needEscape = m_checkDataRaces || m_checkAtomicityViolations;
+  bool needThreadLocal = m_checkDataRaces || m_checkAtomicityViolations;
+  bool needStaticSharing = m_checkDataRaces || m_checkAtomicityViolations;
   bool needHappensBefore =
-      m_checkDataRaces || m_checkDeadlocks ||
-      (m_checkLinuxKernel && moduleSummary.has_linux_kernel);
+      m_checkDataRaces || m_checkDeadlocks || m_checkAtomicityViolations ||
+      (m_checkLinuxKernel && hasLinuxKernel);
   bool needOpenMP = m_checkOpenMP;
   bool needMPI = m_checkMPI;
   bool needCUDA = m_checkCUDA;
-  bool needLinuxKernel = m_checkLinuxKernel && moduleSummary.has_linux_kernel;
+  bool needLinuxKernel = m_checkLinuxKernel && hasLinuxKernel;
 
   if (needMHP) {
     if (m_mhpBackend == MHPBackendKind::StaticVectorClock) {
@@ -427,12 +443,20 @@ void ConcurrencyChecker::runAnalyses() {
 
   if (needStaticSharing) {
     auto canStaticSharingProveThreadLocal = [&]() -> bool {
-      std::vector<const Function *> threadEntries;
-      if (Function *mainFn = m_module.getFunction("main")) {
-        if (!mainFn->isDeclaration()) {
-          threadEntries.push_back(mainFn);
-        }
+      // StaticThreadSharingAnalysis only models `main` + direct `isTDFork`
+      // spawns. Do NOT trust its DefinitelyThreadLocal verdicts in library
+      // modules (no defined `main`) or modules using OpenMP/CUDA/LinuxKernel
+      // concurrency primitives whose parallel tasks it does not discover.
+      if (moduleSummary.has_openmp || moduleSummary.has_cuda ||
+          hasLinuxKernel) {
+        return false;
       }
+      Function *mainFn = m_module.getFunction("main");
+      if (!mainFn || mainFn->isDeclaration()) {
+        return false;
+      }
+      std::vector<const Function *> threadEntries;
+      threadEntries.push_back(mainFn);
       bool hasFork = false;
       for (const Function &F : m_module) {
         if (F.isDeclaration()) {
@@ -449,12 +473,10 @@ void ConcurrencyChecker::runAnalyses() {
           }
           const Function *entryFn =
               dyn_cast<Function>(entry->stripPointerCasts());
-          if (!entryFn) {
+          if (!entryFn || entryFn->isDeclaration()) {
             return false;
           }
-          if (!entryFn->isDeclaration()) {
-            threadEntries.push_back(entryFn);
-          }
+          threadEntries.push_back(entryFn);
         }
       }
 

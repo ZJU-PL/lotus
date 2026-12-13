@@ -8,9 +8,12 @@
 
 #include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/LoopInfo.h>
 #include <llvm/Analysis/PostDominators.h>
+#include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
@@ -111,8 +114,10 @@ NestingResult analyzeCFGRegionNesting(const Function &func,
     }
 
     auto &prevOut = outState[bb];
+    const bool startChanged =
+        !prevOut.lastStart && state.lastStart != nullptr;
     if (prevOut.initialized && prevOut.minDepth == state.minDepth &&
-        prevOut.maxDepth == state.maxDepth) {
+        prevOut.maxDepth == state.maxDepth && !startChanged) {
       continue;
     }
     prevOut = state;
@@ -126,7 +131,8 @@ NestingResult analyzeCFGRegionNesting(const Function &func,
       } else {
         int newMin = std::min(sIn.minDepth, state.minDepth);
         int newMax = std::max(sIn.maxDepth, state.maxDepth);
-        if (newMin != sIn.minDepth || newMax != sIn.maxDepth) {
+        const bool gainedStart = !sIn.lastStart && state.lastStart != nullptr;
+        if (newMin != sIn.minDepth || newMax != sIn.maxDepth || gainedStart) {
           sIn.minDepth = newMin;
           sIn.maxDepth = newMax;
           if (!sIn.lastStart)
@@ -139,7 +145,8 @@ NestingResult analyzeCFGRegionNesting(const Function &func,
   }
 
   for (const BasicBlock &bb : func) {
-    if (!isa<ReturnInst>(bb.getTerminator()))
+    const Instruction *term = bb.getTerminator();
+    if (!term || (!isa<ReturnInst>(term) && !isa<ResumeInst>(term)))
       continue;
     auto it = outState.find(&bb);
     if (it != outState.end() && it->second.initialized &&
@@ -391,6 +398,7 @@ OpenMPChecker::checkNowaitMissingBarrier() const {
     };
 
     DenseMap<const BasicBlock *, const Instruction *> inWorkshare, outWorkshare;
+    DenseSet<const BasicBlock *> visited;
     std::deque<const BasicBlock *> worklist;
     DenseSet<const BasicBlock *> inQueue;
     const BasicBlock *entry = &func.getEntryBlock();
@@ -428,13 +436,16 @@ OpenMPChecker::checkNowaitMissingBarrier() const {
         }
       }
 
-      if (outWorkshare.count(bb) && outWorkshare[bb] == pending)
+      const bool firstVisit = visited.insert(bb).second;
+      if (!firstVisit && outWorkshare.count(bb) && outWorkshare[bb] == pending)
         continue;
       outWorkshare[bb] = pending;
       for (const BasicBlock *succ : successors(bb)) {
-        if (!pending)
-          continue;
-        if (!inWorkshare.count(succ) || inWorkshare[succ] == nullptr) {
+        if (!inWorkshare.count(succ)) {
+          inWorkshare[succ] = pending;
+          if (inQueue.insert(succ).second)
+            worklist.push_back(succ);
+        } else if (pending && inWorkshare[succ] == nullptr) {
           inWorkshare[succ] = pending;
           if (inQueue.insert(succ).second)
             worklist.push_back(succ);
@@ -488,7 +499,17 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkMissingFlush() const {
       LI = ownedLI.get();
     }
 
-    for (const Loop *L : *LI) {
+    SmallVector<const Loop *, 8> allLoops;
+    SmallVector<const Loop *, 8> loopWorklist(LI->begin(), LI->end());
+    while (!loopWorklist.empty()) {
+      const Loop *curLoop = loopWorklist.pop_back_val();
+      allLoops.push_back(curLoop);
+      for (const Loop *subLoop : curLoop->getSubLoops()) {
+        loopWorklist.push_back(subLoop);
+      }
+    }
+
+    for (const Loop *L : allLoops) {
       bool hasFlushOrSync = false;
       bool hasSideEffectCallOrStore = false;
       const Instruction *nonAtomicSharedLoad = nullptr;
@@ -502,8 +523,10 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkMissingFlush() const {
             if (load->isAtomic()) {
               hasFlushOrSync = true;
             } else if (!load->isVolatile()) {
-              const Value *ptr = load->getPointerOperand()->stripPointerCasts();
-              if (isa<GlobalValue>(ptr) || isa<Argument>(ptr)) {
+              const Value *ptr =
+                  getUnderlyingObject(load->getPointerOperand());
+              if (isa_and_nonnull<GlobalValue>(ptr) ||
+                  isa_and_nonnull<Argument>(ptr)) {
                 // Check if this load feeds the loop exit branch condition.
                 for (const User *u : load->users()) {
                   if (isa<ICmpInst>(u) || isa<BranchInst>(u)) {
@@ -644,6 +667,7 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkTaskwaitMissing() const {
 
     // CFG-aware forward propagation of an unsynchronized spawned OpenMP task.
     DenseMap<const BasicBlock *, const Instruction *> inTask, outTask;
+    DenseSet<const BasicBlock *> visited;
     std::deque<const BasicBlock *> worklist;
     DenseSet<const BasicBlock *> inQueue;
     const BasicBlock *entry = &func.getEntryBlock();
@@ -662,7 +686,8 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkTaskwaitMissing() const {
         if (const auto *call = dyn_cast<CallBase>(&inst)) {
           if (const Function *callee = call->getCalledFunction()) {
             StringRef name = callee->getName();
-            if (name.contains("__kmpc_omp_task") && !name.contains("wait")) {
+            if (name.contains("__kmpc_omp_task") && !name.contains("wait") &&
+                !name.contains("alloc") && !name.contains("complete")) {
               pendingTask = &inst;
             } else if (name.contains("__kmpc_omp_taskwait") ||
                        name.contains("__kmpc_omp_wait_deps") ||
@@ -671,8 +696,8 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkTaskwaitMissing() const {
               pendingTask = nullptr;
             }
           }
-        } else if (isa<ReturnInst>(&inst) && pendingTask &&
-                   reported.insert(pendingTask).second) {
+        } else if ((isa<ReturnInst>(&inst) || isa<ResumeInst>(&inst)) &&
+                   pendingTask && reported.insert(pendingTask).second) {
           ConcurrencyBugReport report(
               ConcurrencyBugType::OMP_TASKWAIT_MISSING,
               "OpenMP task created without taskwait before function returns",
@@ -683,13 +708,16 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkTaskwaitMissing() const {
         }
       }
 
-      if (outTask.count(bb) && outTask[bb] == pendingTask)
+      const bool firstVisit = visited.insert(bb).second;
+      if (!firstVisit && outTask.count(bb) && outTask[bb] == pendingTask)
         continue;
       outTask[bb] = pendingTask;
       for (const BasicBlock *succ : successors(bb)) {
-        if (!pendingTask)
-          continue;
-        if (!inTask.count(succ) || inTask[succ] == nullptr) {
+        if (!inTask.count(succ)) {
+          inTask[succ] = pendingTask;
+          if (inQueue.insert(succ).second)
+            worklist.push_back(succ);
+        } else if (pendingTask && inTask[succ] == nullptr) {
           inTask[succ] = pendingTask;
           if (inQueue.insert(succ).second)
             worklist.push_back(succ);
@@ -717,19 +745,39 @@ OpenMPChecker::checkNestedParallelDisabled() const {
       if (!callee || !callee->getName().contains("__kmpc_fork_call"))
         continue;
 
-      for (const User *U : func.users()) {
-        if (const auto *call_inst = dyn_cast<CallBase>(U)) {
-          const Function *inner_callee = call_inst->getCalledFunction();
-          if (inner_callee &&
-              inner_callee->getName().contains("__kmpc_fork_call")) {
-            ConcurrencyBugReport report(
-                ConcurrencyBugType::OMP_NESTED_PARALLEL_DISABLED,
-                "Nested parallel region may not execute - "
-                "OMP_MAX_ACTIVE_LEVELS might be 1",
-                BugDescription::BI_LOW, BugDescription::BC_WARNING);
-            report.addStep(&inst, "Nested parallel region detected");
-            reports.push_back(std::move(report));
-            break;
+      // Walk through bitcast/GEP ConstantExprs because Clang lowers
+      // __kmpc_fork_call microtask operands via function-pointer bitcasts.
+      std::deque<const Value *> userWorklist;
+      DenseSet<const Value *> seenUsers;
+      userWorklist.push_back(&func);
+      seenUsers.insert(&func);
+      bool reportedNested = false;
+      while (!userWorklist.empty() && !reportedNested) {
+        const Value *curVal = userWorklist.front();
+        userWorklist.pop_front();
+        for (const User *U : curVal->users()) {
+          if (const auto *call_inst = dyn_cast<CallBase>(U)) {
+            const Function *inner_callee = call_inst->getCalledFunction();
+            if (!inner_callee && call_inst->getCalledOperand()) {
+              inner_callee = dyn_cast<Function>(
+                  call_inst->getCalledOperand()->stripPointerCasts());
+            }
+            if (inner_callee &&
+                inner_callee->getName().contains("__kmpc_fork_call")) {
+              ConcurrencyBugReport report(
+                  ConcurrencyBugType::OMP_NESTED_PARALLEL_DISABLED,
+                  "Nested parallel region may not execute - "
+                  "OMP_MAX_ACTIVE_LEVELS might be 1",
+                  BugDescription::BI_LOW, BugDescription::BC_WARNING);
+              report.addStep(&inst, "Nested parallel region detected");
+              reports.push_back(std::move(report));
+              reportedNested = true;
+              break;
+            }
+          } else if (const auto *ce = dyn_cast<ConstantExpr>(U)) {
+            if (ce->isCast() && seenUsers.insert(ce).second) {
+              userWorklist.push_back(ce);
+            }
           }
         }
       }
@@ -834,9 +882,17 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkIfFalseParallel() const {
             set_num_threads_inst = &inst;
           }
         }
+      } else if (callee->getName().contains("__kmpc_push_num_threads") &&
+                 call->arg_size() >= 3) {
+        if (const auto *ci = dyn_cast<ConstantInt>(call->getArgOperand(2))) {
+          if (ci->getSExtValue() <= 1) {
+            set_num_threads_inst = &inst;
+          }
+        }
       }
 
-      if (m_threadAPI->getType(callee) == ThreadAPI::TD_FORK) {
+      const auto ty = m_threadAPI->getType(callee);
+      if (ty == ThreadAPI::TD_FORK || ty == ThreadAPI::TD_OMP_PARALLEL_START) {
         fork_inst = &inst;
       }
     }
@@ -935,35 +991,30 @@ OpenMPChecker::checkLastprivateMissing() const {
   }
 
   for (const Function &func : m_module) {
-    if (func.isDeclaration())
+    if (func.isDeclaration() || func.empty())
       continue;
 
-    bool saw_loop_init = false;
-    bool saw_loop_fini = false;
-    const Instruction *loop_init_inst = nullptr;
-
-    for (const Instruction &inst : instructions(func)) {
-      const auto *call = dyn_cast<CallBase>(&inst);
-      if (!call)
-        continue;
-      const Function *callee = call->getCalledFunction();
+    auto isLoopInit = [&](const Instruction *inst) {
+      const auto *call = dyn_cast<CallBase>(inst);
+      const Function *callee = call ? call->getCalledFunction() : nullptr;
       if (!callee)
-        continue;
-
+        return false;
       const auto type = m_threadAPI->getType(callee);
-      if (type == ThreadAPI::TD_OMP_FOR_STATIC_INIT ||
-          type == ThreadAPI::TD_OMP_FOR_DISPATCH_INIT) {
-        saw_loop_init = true;
-        if (!loop_init_inst)
-          loop_init_inst = &inst;
-      }
-      if (type == ThreadAPI::TD_OMP_FOR_STATIC_FINI ||
-          type == ThreadAPI::TD_OMP_FOR_DISPATCH_FINI) {
-        saw_loop_fini = true;
-      }
-    }
+      return type == ThreadAPI::TD_OMP_FOR_STATIC_INIT ||
+             type == ThreadAPI::TD_OMP_FOR_DISPATCH_INIT;
+    };
+    auto isLoopFini = [&](const Instruction *inst) {
+      const auto *call = dyn_cast<CallBase>(inst);
+      const Function *callee = call ? call->getCalledFunction() : nullptr;
+      if (!callee)
+        return false;
+      const auto type = m_threadAPI->getType(callee);
+      return type == ThreadAPI::TD_OMP_FOR_STATIC_FINI ||
+             type == ThreadAPI::TD_OMP_FOR_DISPATCH_FINI;
+    };
 
-    if (saw_loop_init && !saw_loop_fini && loop_init_inst) {
+    NestingResult nesting = analyzeCFGRegionNesting(func, isLoopInit, isLoopFini);
+    for (const Instruction *loop_init_inst : nesting.unclosedStarts) {
       ConcurrencyBugReport report(
           ConcurrencyBugType::OMP_LASTPRIVATE_MISSING,
           "OpenMP worksharing loop init has no matching finalize; trailing "
@@ -985,36 +1036,76 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkCopyinNotShared() const {
   }
 
   for (const Function &func : m_module) {
-    if (func.isDeclaration())
+    if (func.isDeclaration() || func.empty())
       continue;
 
-    const Instruction *copyprivate_inst = nullptr;
-    bool saw_single_region = false;
-    for (const Instruction &inst : instructions(func)) {
-      const auto *call = dyn_cast<CallBase>(&inst);
-      if (!call)
-        continue;
-      const Function *callee = call->getCalledFunction();
-      if (!callee)
-        continue;
+    // CFG-aware single-region depth propagation so copyprivate outside an
+    // active single region is detected even when another single region exists
+    // elsewhere in the function.
+    struct SingleDepth {
+      int minDepth = 0;
+      bool initialized = false;
+    };
+    DenseMap<const BasicBlock *, SingleDepth> inState, outState;
+    std::deque<const BasicBlock *> worklist;
+    DenseSet<const BasicBlock *> inQueue;
+    const BasicBlock *entry = &func.getEntryBlock();
+    inState[entry] = {0, true};
+    worklist.push_back(entry);
+    inQueue.insert(entry);
+    DenseSet<const Instruction *> reportedCopyprivate;
+    constexpr int kMaxSingleDepthClamp = 16;
 
-      if (m_threadAPI->getType(callee) == ThreadAPI::TD_OMP_SINGLE_START ||
-          m_threadAPI->getType(callee) == ThreadAPI::TD_OMP_SINGLE_END) {
-        saw_single_region = true;
-      }
-      if (callee->getName().contains("copyprivate")) {
-        copyprivate_inst = &inst;
-      }
-    }
+    while (!worklist.empty()) {
+      const BasicBlock *bb = worklist.front();
+      worklist.pop_front();
+      inQueue.erase(bb);
 
-    if (copyprivate_inst && !saw_single_region) {
-      ConcurrencyBugReport report(
-          ConcurrencyBugType::OMP_COPYIN_NOT_SHARED,
-          "copyprivate/copyin-style operation appears outside single region",
-          BugDescription::BI_MEDIUM, BugDescription::BC_WARNING);
-      report.addStep(copyprivate_inst,
-                     "copyprivate-like operation observed without single");
-      reports.push_back(std::move(report));
+      SingleDepth state = inState[bb];
+      for (const Instruction &inst : *bb) {
+        const auto *call = dyn_cast<CallBase>(&inst);
+        const Function *callee = call ? call->getCalledFunction() : nullptr;
+        if (!callee)
+          continue;
+
+        const auto ty = m_threadAPI->getType(callee);
+        if (ty == ThreadAPI::TD_OMP_SINGLE_START) {
+          state.minDepth = std::min(state.minDepth + 1, kMaxSingleDepthClamp);
+        } else if (ty == ThreadAPI::TD_OMP_SINGLE_END) {
+          state.minDepth = std::max(0, state.minDepth - 1);
+        } else if (callee->getName().contains("copyprivate") &&
+                   state.minDepth == 0 &&
+                   reportedCopyprivate.insert(&inst).second) {
+          ConcurrencyBugReport report(
+              ConcurrencyBugType::OMP_COPYIN_NOT_SHARED,
+              "copyprivate/copyin-style operation appears outside single "
+              "region",
+              BugDescription::BI_MEDIUM, BugDescription::BC_WARNING);
+          report.addStep(&inst,
+                         "copyprivate-like operation reachable outside single");
+          reports.push_back(std::move(report));
+        }
+      }
+
+      auto &prevOut = outState[bb];
+      if (prevOut.initialized && prevOut.minDepth == state.minDepth)
+        continue;
+      prevOut = state;
+      for (const BasicBlock *succ : successors(bb)) {
+        auto &sIn = inState[succ];
+        if (!sIn.initialized) {
+          sIn = state;
+          if (inQueue.insert(succ).second)
+            worklist.push_back(succ);
+        } else {
+          const int newMin = std::min(sIn.minDepth, state.minDepth);
+          if (newMin != sIn.minDepth) {
+            sIn.minDepth = newMin;
+            if (inQueue.insert(succ).second)
+              worklist.push_back(succ);
+          }
+        }
+      }
     }
   }
 
@@ -1026,6 +1117,42 @@ OpenMPChecker::checkBarrierInCritical() const {
   std::vector<ConcurrencyBugReport> reports;
   if (!m_threadAPI) {
     return reports;
+  }
+
+  // Precompute functions whose dynamic extent may execute a barrier (so
+  // barriers invoked through helper functions inside a critical region are
+  // caught too, per the OpenMP specification).
+  DenseMap<const Function *, SmallVector<const Function *, 4>> callers;
+  DenseSet<const Function *> mayBarrier;
+  std::deque<const Function *> barQueue;
+  for (const Function &F : m_module) {
+    if (F.isDeclaration())
+      continue;
+    for (const Instruction &I : instructions(F)) {
+      const auto *cb = dyn_cast<CallBase>(&I);
+      if (!cb)
+        continue;
+      const Function *callee = m_threadAPI->getCallee(cb);
+      if (!callee)
+        continue;
+      if (m_threadAPI->getType(callee) == ThreadAPI::TD_BAR_WAIT) {
+        if (mayBarrier.insert(&F).second)
+          barQueue.push_back(&F);
+      } else if (!callee->isDeclaration()) {
+        callers[callee].push_back(&F);
+      }
+    }
+  }
+  while (!barQueue.empty()) {
+    const Function *cur = barQueue.front();
+    barQueue.pop_front();
+    auto it = callers.find(cur);
+    if (it == callers.end())
+      continue;
+    for (const Function *caller : it->second) {
+      if (mayBarrier.insert(caller).second)
+        barQueue.push_back(caller);
+    }
   }
 
   for (const Function &func : m_module) {
@@ -1055,24 +1182,33 @@ OpenMPChecker::checkBarrierInCritical() const {
       CritState state = inState[bb];
       for (const Instruction &inst : *bb) {
         const auto *call = dyn_cast<CallBase>(&inst);
-        const Function *callee = call ? call->getCalledFunction() : nullptr;
+        const Function *callee = call ? m_threadAPI->getCallee(call) : nullptr;
         if (!callee)
           continue;
 
         const auto type = m_threadAPI->getType(callee);
-        if (type == ThreadAPI::TD_ACQUIRE &&
-            m_threadAPI->semanticTagStartsWith(callee, "critical")) {
-          ++state.maxDepth;
+        constexpr int kMaxCritDepthClamp = 16;
+        const bool isCritStart =
+            type == ThreadAPI::TD_OMP_CRITICAL_START ||
+            (type == ThreadAPI::TD_ACQUIRE &&
+             m_threadAPI->semanticTagStartsWith(callee, "critical"));
+        const bool isCritEnd =
+            type == ThreadAPI::TD_OMP_CRITICAL_END ||
+            (type == ThreadAPI::TD_RELEASE &&
+             m_threadAPI->semanticTagStartsWith(callee, "critical"));
+        if (isCritStart) {
+          state.maxDepth = std::min(state.maxDepth + 1, kMaxCritDepthClamp);
           if (!state.entry)
             state.entry = &inst;
-        } else if (type == ThreadAPI::TD_RELEASE &&
-                   m_threadAPI->semanticTagStartsWith(callee, "critical")) {
+        } else if (isCritEnd) {
           if (state.maxDepth > 0) {
             --state.maxDepth;
             if (state.maxDepth == 0)
               state.entry = nullptr;
           }
-        } else if (type == ThreadAPI::TD_BAR_WAIT && state.maxDepth > 0 &&
+        } else if ((type == ThreadAPI::TD_BAR_WAIT ||
+                    mayBarrier.count(callee) != 0) &&
+                   state.maxDepth > 0 &&
                    reportedBarriers.insert(&inst).second) {
           ConcurrencyBugReport report(
               ConcurrencyBugType::OMP_BARRIER_IN_CRITICAL,
@@ -1080,19 +1216,27 @@ OpenMPChecker::checkBarrierInCritical() const {
               BugDescription::BI_HIGH, BugDescription::BC_ERROR);
           if (state.entry)
             report.addStep(state.entry, "critical region begins here");
-          report.addStep(&inst, "barrier inside critical may deadlock");
+          report.addStep(
+              &inst, type == ThreadAPI::TD_BAR_WAIT
+                         ? "barrier inside critical may deadlock"
+                         : "call to function containing barrier inside "
+                           "critical may deadlock");
           reports.push_back(std::move(report));
         }
       }
 
       auto &prevOut = outState[bb];
-      if (prevOut.initialized && prevOut.maxDepth == state.maxDepth)
+      const bool entryGained = !prevOut.entry && state.entry != nullptr;
+      if (prevOut.initialized && prevOut.maxDepth == state.maxDepth &&
+          !entryGained)
         continue;
       prevOut = state;
 
       for (const BasicBlock *succ : successors(bb)) {
         auto &sIn = inState[succ];
-        if (!sIn.initialized || state.maxDepth > sIn.maxDepth) {
+        const bool succGainsEntry = !sIn.entry && state.entry != nullptr;
+        if (!sIn.initialized || state.maxDepth > sIn.maxDepth ||
+            succGainsEntry) {
           sIn.initialized = true;
           sIn.maxDepth = std::max(sIn.maxDepth, state.maxDepth);
           if (!sIn.entry)
@@ -1114,42 +1258,73 @@ std::vector<ConcurrencyBugReport> OpenMPChecker::checkPrivateInLoop() const {
   }
 
   for (const Function &func : m_module) {
-    if (func.isDeclaration())
+    if (func.isDeclaration() || func.empty())
       continue;
 
-    bool in_loop_region = false;
+    // CFG-aware forward propagation of active OpenMP worksharing loop regions.
+    DenseMap<const BasicBlock *, const Instruction *> inLoop, outLoop;
+    DenseSet<const BasicBlock *> visited;
+    std::deque<const BasicBlock *> worklist;
+    DenseSet<const BasicBlock *> inQueue;
+    const BasicBlock *entry = &func.getEntryBlock();
+    inLoop[entry] = nullptr;
+    worklist.push_back(entry);
+    inQueue.insert(entry);
+
     const Instruction *loop_enter = nullptr;
     const Instruction *task_call_in_loop = nullptr;
 
-    for (const Instruction &inst : instructions(func)) {
-      const auto *call = dyn_cast<CallBase>(&inst);
-      if (!call)
-        continue;
-      const Function *callee = call->getCalledFunction();
-      if (!callee)
-        continue;
+    while (!worklist.empty()) {
+      const BasicBlock *bb = worklist.front();
+      worklist.pop_front();
+      inQueue.erase(bb);
 
-      const auto type = m_threadAPI->getType(callee);
-      if (type == ThreadAPI::TD_OMP_FOR_STATIC_INIT ||
-          type == ThreadAPI::TD_OMP_FOR_DISPATCH_INIT ||
-          type == ThreadAPI::TD_OMP_LOOP_STATIC_INIT ||
-          type == ThreadAPI::TD_OMP_LOOP_DYNAMIC_INIT ||
-          type == ThreadAPI::TD_OMP_LOOP_GUIDANCE_INIT) {
-        in_loop_region = true;
-        if (!loop_enter)
-          loop_enter = &inst;
-        continue;
+      const Instruction *activeLoop = inLoop[bb];
+      for (const Instruction &inst : *bb) {
+        const auto *call = dyn_cast<CallBase>(&inst);
+        const Function *callee = call ? call->getCalledFunction() : nullptr;
+        if (!callee)
+          continue;
+
+        const auto type = m_threadAPI->getType(callee);
+        if (type == ThreadAPI::TD_OMP_FOR_STATIC_INIT ||
+            type == ThreadAPI::TD_OMP_FOR_DISPATCH_INIT ||
+            type == ThreadAPI::TD_OMP_LOOP_STATIC_INIT ||
+            type == ThreadAPI::TD_OMP_LOOP_DYNAMIC_INIT ||
+            type == ThreadAPI::TD_OMP_LOOP_GUIDANCE_INIT) {
+          activeLoop = &inst;
+          continue;
+        }
+
+        if (activeLoop && (type == ThreadAPI::TD_OMP_TASK ||
+                           type == ThreadAPI::TD_OMP_TASK_WITH_DEPS ||
+                           type == ThreadAPI::TD_OMP_TASKLOOP)) {
+          if (!task_call_in_loop) {
+            loop_enter = activeLoop;
+            task_call_in_loop = &inst;
+          }
+        }
+
+        if (type == ThreadAPI::TD_OMP_FOR_STATIC_FINI ||
+            type == ThreadAPI::TD_OMP_FOR_DISPATCH_FINI) {
+          activeLoop = nullptr;
+        }
       }
 
-      if (in_loop_region && (type == ThreadAPI::TD_OMP_TASK ||
-                             type == ThreadAPI::TD_OMP_TASK_WITH_DEPS ||
-                             type == ThreadAPI::TD_OMP_TASKLOOP)) {
-        task_call_in_loop = &inst;
-      }
-
-      if (type == ThreadAPI::TD_OMP_FOR_STATIC_FINI ||
-          type == ThreadAPI::TD_OMP_FOR_DISPATCH_FINI) {
-        in_loop_region = false;
+      const bool firstVisit = visited.insert(bb).second;
+      if (!firstVisit && outLoop.count(bb) && outLoop[bb] == activeLoop)
+        continue;
+      outLoop[bb] = activeLoop;
+      for (const BasicBlock *succ : successors(bb)) {
+        if (!inLoop.count(succ)) {
+          inLoop[succ] = activeLoop;
+          if (inQueue.insert(succ).second)
+            worklist.push_back(succ);
+        } else if (activeLoop && inLoop[succ] == nullptr) {
+          inLoop[succ] = activeLoop;
+          if (inQueue.insert(succ).second)
+            worklist.push_back(succ);
+        }
       }
     }
 

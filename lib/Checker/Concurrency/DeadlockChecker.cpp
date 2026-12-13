@@ -3,15 +3,17 @@
  * Author: rainoftime
  *
  * Deadlock detection (Goblint-style):
- * - Build blocking lock-order graph (L' -> L with acquire site and must-held
- *   gate locks), skipping non-blocking try_lock and shared-read/shared-read
- *   rwlock edges.
+ * - Build blocking lock-order graph (L' -> L with acquire site, exclusive
+ *   must-held gate locks, and held/requested shared-vs-exclusive lock modes),
+ *   skipping non-blocking try_lock edges.
  * - Decompose into SCCs (Tarjan) and enumerate elementary cycles via Johnson's
  *   algorithm.
  * - Report a deadlock only when:
  *   1. Acquire events in the cycle are concurrently feasible (MHP & not
- *      strictly ordered by happens-before on a non-overlapping thread).
- *   2. The cycle is not protected by a common outer must-held gate lock.
+ *      strictly ordered by happens-before on a non-overlapping thread) and
+ *      every lock in the cycle has at least one exclusive side.
+ *   2. The cycle is not protected by a common outer exclusive must-held gate
+ *      lock.
  */
 #include "Checker/Concurrency/DeadlockChecker.h"
 
@@ -82,7 +84,10 @@ void DeadlockChecker::buildLockOrderGraph(LockOrderGraph &graph) const {
           !m_threadAPI->isWriteLockAcquire(inst);
 
       LockSet mayHeld = m_locksetAnalysis->getMayLockSetAt(inst);
-      LockSet mustHeld = m_locksetAnalysis->getMustLockSetAt(inst);
+      // Only exclusive (write) must-held locks serialize threads and can act
+      // as a common gate lock preventing inner lock-order deadlocks. Shared
+      // read-locks allow concurrent entry and do NOT prevent inner deadlocks.
+      LockSet mustExclusiveHeld = m_locksetAnalysis->getMustWriteLockSetAt(inst);
       LockSet mayReadHeld = m_locksetAnalysis->getMayReadLockSetAt(inst);
       LockSet mayWriteHeld = m_locksetAnalysis->getMayWriteLockSetAt(inst);
 
@@ -93,18 +98,20 @@ void DeadlockChecker::buildLockOrderGraph(LockOrderGraph &graph) const {
         if (!canonHeld || m_locksetAnalysis->locksMustMatch(canonHeld, canonLock))
           continue;
 
-        // Shared-read holding + shared-read acquiring cannot deadlock each
-        // other on an rwlock.
+        // Keep shared-read edges with their mode flags so cycles such as
+        // T1: rdlock(rw1)->rdlock(rw2) vs T2: wrlock(rw2)->wrlock(rw1) are not
+        // lost; pure shared-shared waits are filtered per-lock during cycle
+        // witness validation.
         const bool heldOnlyShared =
             mayReadHeld.count(held) != 0 && mayWriteHeld.count(held) == 0;
-        if (reqIsSharedRead && heldOnlyShared)
-          continue;
 
         if (seenTriples.insert({canonHeld, canonLock, inst}).second) {
           LockOrderEdge edge;
           edge.toLock = canonLock;
           edge.acquireInst = inst;
-          edge.gateLocks = mustHeld;
+          edge.gateLocks = mustExclusiveHeld;
+          edge.heldExclusive = !heldOnlyShared;
+          edge.reqExclusive = !reqIsSharedRead;
           graph[canonHeld].push_back(std::move(edge));
         }
       }
@@ -186,13 +193,23 @@ DeadlockChecker::findLockOrderCycles(const LockOrderGraph &graph) const {
 
   m_cycleBudgetExceeded = false;
 
-  // Assign deterministic integer IDs to all lock vertices.
+  // Assign deterministic integer IDs to all lock vertices, unifying distinct
+  // LockID pointers that LockSetAnalysis proves must match so lock-order cycles
+  // cannot be split across alias-equivalent vertices.
   std::vector<LockID> nodes;
   std::unordered_map<LockID, size_t> nodeToIdx;
   auto internNode = [&](LockID l) -> size_t {
     auto it = nodeToIdx.find(l);
     if (it != nodeToIdx.end())
       return it->second;
+    if (m_locksetAnalysis && l) {
+      for (size_t i = 0; i < nodes.size(); ++i) {
+        if (nodes[i] && m_locksetAnalysis->locksMustMatch(l, nodes[i])) {
+          nodeToIdx.emplace(l, i);
+          return i;
+        }
+      }
+    }
     size_t idx = nodes.size();
     nodes.push_back(l);
     nodeToIdx.emplace(l, idx);
@@ -368,30 +385,60 @@ DeadlockChecker::findLockOrderCycles(const LockOrderGraph &graph) const {
       edgeChoices.push_back(&pairEdges.at({u, v}));
     }
 
-    // Backtrack over concrete acquire-site choices (bounded combinatorially
-    // per cycle to stay polynomial while finding the first feasible witness).
+    // Backtrack over concrete acquire-site choices with incremental pruning on
+    // lock-mode incompatibility and MHP/HB feasibility.
     std::vector<LockOrderEdge> chosen(k);
     bool foundWitness = false;
     size_t attempts = 0;
-    constexpr size_t kMaxWitnessAttempts = 256;
+    constexpr size_t kMaxWitnessAttempts = 1024;
+
+    auto pairCanCoexist = [&](const Instruction *a,
+                              const Instruction *b) -> bool {
+      if (!a || !b)
+        return false;
+      if (!m_mhpAnalysis)
+        return true;
+      if (!m_mhpAnalysis->mayHappenInParallel(a, b))
+        return false;
+      if (m_hbAnalysis && (m_hbAnalysis->happensBefore(a, b) ||
+                           m_hbAnalysis->happensBefore(b, a))) {
+        return false;
+      }
+      return true;
+    };
 
     std::function<void(size_t)> pickEdges = [&](size_t pos) {
       if (foundWitness || attempts >= kMaxWitnessAttempts)
         return;
       if (pos == k) {
         ++attempts;
-        std::vector<const Instruction *> acquires;
-        acquires.reserve(k);
-        for (size_t i = 0; i < k; ++i)
-          acquires.push_back(chosen[i].acquireInst);
-        if (!cycleCanHappenInParallel(acquires))
-          return;
         if (cycleHasCommonGateLock(chosen, cycleLocks))
           return;
         foundWitness = true;
         return;
       }
       for (const LockOrderEdge &e : *edgeChoices[pos]) {
+        if (attempts >= kMaxWitnessAttempts)
+          break;
+        // At lock L_pos, waiter chosen[pos-1] blocks on holder e iff at least
+        // one side uses L_pos exclusively.
+        if (pos > 0 && !chosen[pos - 1].reqExclusive && !e.heldExclusive)
+          continue;
+        // Closing edge at lock L_0: waiter e blocks on holder chosen[0] iff at
+        // least one side uses L_0 exclusively.
+        if (pos + 1 == k && !e.reqExclusive && !chosen[0].heldExclusive)
+          continue;
+
+        bool compatible = true;
+        for (size_t prev = 0; prev < pos; ++prev) {
+          if (!pairCanCoexist(chosen[prev].acquireInst, e.acquireInst)) {
+            compatible = false;
+            break;
+          }
+        }
+        if (!compatible)
+          continue;
+
         chosen[pos] = e;
         pickEdges(pos + 1);
         if (foundWitness || attempts >= kMaxWitnessAttempts)
@@ -400,6 +447,9 @@ DeadlockChecker::findLockOrderCycles(const LockOrderGraph &graph) const {
     };
 
     pickEdges(0);
+    if (!foundWitness && attempts >= kMaxWitnessAttempts) {
+      m_cycleBudgetExceeded = true;
+    }
     if (foundWitness) {
       Cycle witness;
       witness.reserve(k);
@@ -540,16 +590,11 @@ std::vector<ConcurrencyBugReport> DeadlockChecker::detectLostWakeups() const {
 
       bool canWake = true;
       if (m_mhpAnalysis) {
-        bool parallel =
+        const bool parallel =
             m_mhpAnalysis->mayHappenInParallel(waitInst, signalInst);
-        bool orderedAfter =
-            m_hbAnalysis && m_hbAnalysis->mustPrecede(waitInst, signalInst);
-        canWake = parallel || orderedAfter;
-        if (!canWake &&
-            !(m_hbAnalysis &&
-              m_hbAnalysis->mustPrecede(signalInst, waitInst))) {
-          canWake = true;
-        }
+        const bool signalAlwaysBeforeWait =
+            m_hbAnalysis && m_hbAnalysis->mustPrecede(signalInst, waitInst);
+        canWake = parallel && !signalAlwaysBeforeWait;
       }
 
       if (canWake) {
@@ -650,34 +695,42 @@ DeadlockChecker::detectBarrierDivergence() const {
       continue;
     }
 
-    bool hasParallelPair = false;
-    for (size_t i = 0; i < waits.size() && !hasParallelPair; ++i) {
-      if (m_mhpAnalysis &&
+    // Check every wait site individually: even if two waits on this barrier can
+    // execute concurrently, a third wait site that cannot run concurrently with
+    // any peer (or itself) will stall indefinitely.
+    for (size_t i = 0; i < waits.size(); ++i) {
+      bool hasConcurrentPartner = false;
+      if (!m_mhpAnalysis ||
           m_mhpAnalysis->mayHappenInParallel(waits[i], waits[i])) {
-        hasParallelPair = true;
-        break;
-      }
-      for (size_t j = i + 1; j < waits.size(); ++j) {
-        if (!m_mhpAnalysis ||
-            m_mhpAnalysis->mayHappenInParallel(waits[i], waits[j])) {
-          hasParallelPair = true;
-          break;
+        hasConcurrentPartner = true;
+      } else {
+        for (size_t j = 0; j < waits.size(); ++j) {
+          if (i == j)
+            continue;
+          if (m_mhpAnalysis->mayHappenInParallel(waits[i], waits[j])) {
+            hasConcurrentPartner = true;
+            break;
+          }
         }
       }
-    }
 
-    if (!hasParallelPair) {
-      std::string desc = "Potential barrier divergence on barrier " +
-                         describeValue(barrierVal) +
-                         ": threads using this barrier do not appear to reach "
-                         "it concurrently.";
-      ConcurrencyBugReport report(ConcurrencyBugType::DEADLOCK, desc,
-                                  BugDescription::BI_HIGH,
-                                  BugDescription::BC_ERROR);
-      report.addStep(waits.front(), "Barrier wait that may stall");
-      report.addStep(waits.back(),
-                     "Another barrier wait that cannot run concurrently");
-      reports.push_back(std::move(report));
+      if (!hasConcurrentPartner) {
+        std::string desc = "Potential barrier divergence on barrier " +
+                           describeValue(barrierVal) +
+                           ": barrier wait cannot execute concurrently with "
+                           "any matching participant.";
+        ConcurrencyBugReport report(ConcurrencyBugType::DEADLOCK, desc,
+                                    BugDescription::BI_HIGH,
+                                    BugDescription::BC_ERROR);
+        report.addStep(waits[i], "Barrier wait that may stall indefinitely");
+        const Instruction *otherWait =
+            (i == 0 && waits.size() > 1) ? waits[1] : waits[0];
+        if (otherWait && otherWait != waits[i]) {
+          report.addStep(otherWait,
+                         "Other barrier wait that cannot run concurrently");
+        }
+        reports.push_back(std::move(report));
+      }
     }
   }
 

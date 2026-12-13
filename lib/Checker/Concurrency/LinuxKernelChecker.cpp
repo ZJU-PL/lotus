@@ -73,6 +73,24 @@ std::vector<ConcurrencyBugReport> LinuxKernelChecker::checkLinuxKernelBugs() {
              "Linux kernel lock ordering inversion", BugDescription::BI_HIGH, p,
              "Lock order acquisition 1", "Lock order acquisition 2");
   }
+  for (const auto &cycle : results.lock_dependency_cycles) {
+    // 2-lock cycles are already materialized in results.lock_order_inversions;
+    // preserve multi-lock (>= 3) dependency cycles so they are never dropped.
+    if (cycle.evidence.size() < 3) {
+      continue;
+    }
+    ConcurrencyBugReport report(
+        ConcurrencyBugType::LINUX_KERNEL_LOCK_ORDER_INVERSION,
+        "Linux kernel multi-lock dependency cycle (" +
+            std::to_string(cycle.evidence.size()) + " locks)",
+        BugDescription::BI_HIGH, BugDescription::BC_ERROR);
+    for (size_t i = 0; i < cycle.evidence.size(); ++i) {
+      report.addStep(cycle.evidence[i],
+                     "Lock order acquisition " + std::to_string(i + 1) +
+                         " in dependency cycle");
+    }
+    reports.push_back(std::move(report));
+  }
   for (const Instruction *inst : results.sleep_in_atomic) {
     emitSingle(ConcurrencyBugType::LINUX_KERNEL_SLEEP_IN_ATOMIC,
                "Sleeping operation invoked inside Linux kernel atomic/spinlock context",

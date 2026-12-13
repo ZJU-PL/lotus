@@ -186,10 +186,14 @@ std::vector<ConcurrencyBugReport> MPIChecker::checkMPIBugs() {
   for (const auto &pair : results.buffer_overlaps) {
     ConcurrencyBugReport report(
         ConcurrencyBugType::MPI_BUFFER_OVERLAP,
-        "MPI_Sendrecv may use overlapping send and receive buffers",
+        "MPI communication operations may use overlapping buffers",
         BugDescription::BI_HIGH, BugDescription::BC_ERROR);
     report.addStep(pair.first,
-                   "Sendrecv operation with same buffer for send and receive");
+                   "MPI operation with potentially overlapping buffer");
+    if (pair.second && pair.second != pair.first) {
+      report.addStep(pair.second,
+                     "Conflicting MPI operation overlapping the same buffer");
+    }
     reports.push_back(std::move(report));
   }
 

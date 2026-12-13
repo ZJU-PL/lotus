@@ -65,6 +65,8 @@ private:
     mhp::LockID toLock = nullptr;
     const llvm::Instruction *acquireInst = nullptr;
     mhp::LockSet gateLocks;
+    bool heldExclusive = true;
+    bool reqExclusive = true;
   };
   using LockOrderGraph =
       std::unordered_map<mhp::LockID, std::vector<LockOrderEdge>>;

@@ -2,5 +2,6 @@ lotus_collect_test_sources(checker_tests
   ConcurrencyCheckerTest.cpp
   ConcurrencyCheckerCUDAAndSynchronizationTest.cpp
   ConcurrencyCheckerOpenMPAndMPITest.cpp
-  ConcurrencyCheckerPrecisionAndHardeningTest.cpp)
+  ConcurrencyCheckerPrecisionAndHardeningTest.cpp
+  ConcurrencyCheckerSoundnessTest.cpp)
 lotus_collect_test_sources(checker_tests StarvationCheckerTest.cpp)

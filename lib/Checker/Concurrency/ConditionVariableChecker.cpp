@@ -63,7 +63,11 @@ bool ConditionVariableChecker::isWaitInsideLoop(
 
   // If `func` is a thin cond_wait helper wrapper (taking the condvar as a
   // parameter), check whether all direct call sites invoke it inside a loop.
+  // If the helper's address is taken or it is externally visible, an unknown
+  // caller may invoke it outside a loop.
   const Function *func = waitInst->getFunction();
+  if (func->hasAddressTaken() || !func->hasLocalLinkage())
+    return false;
   const Value *cond = m_threadAPI ? m_threadAPI->getCondVal(waitInst) : nullptr;
   const Value *condBase = cond ? getUnderlyingObject(cond) : nullptr;
   if (!condBase || !isa<Argument>(condBase))
@@ -225,11 +229,51 @@ ConditionVariableChecker::checkConditionVariables() {
                   BugDescription::BI_HIGH, BugDescription::BC_ERROR);
               report.addStep(&inst, "Wait called without holding lock");
               reports.push_back(std::move(report));
+            } else if (!m_locksetAnalysis->mustHoldLock(&inst, mutex)) {
+              ConcurrencyBugReport report(
+                  ConcurrencyBugType::COND_VAR_MISUSE,
+                  "Mutex may not be held on all paths when calling condition "
+                  "variable wait",
+                  BugDescription::BI_MEDIUM, BugDescription::BC_WARNING);
+              report.addStep(&inst,
+                             "Wait reachable along a path where mutex is not "
+                             "held");
+              reports.push_back(std::move(report));
+            } else {
+              // Condition variable wait requires an exclusive lock, not a
+              // shared read-lock.
+              LockSet mustWrite = m_locksetAnalysis->getMustWriteLockSetAt(&inst);
+              bool heldExclusively = false;
+              for (LockID wl : mustWrite) {
+                if (wl && (sameSyncObject(wl, mutex) ||
+                           m_locksetAnalysis->locksMustMatch(wl, mutex))) {
+                  heldExclusively = true;
+                  break;
+                }
+              }
+              if (!heldExclusively) {
+                LockSet mayRead = m_locksetAnalysis->getMayReadLockSetAt(&inst);
+                for (LockID rl : mayRead) {
+                  if (rl && (sameSyncObject(rl, mutex) ||
+                             m_locksetAnalysis->locksMustMatch(rl, mutex))) {
+                    ConcurrencyBugReport report(
+                        ConcurrencyBugType::COND_VAR_MISUSE,
+                        "Condition variable wait called while holding a shared "
+                        "read-lock instead of an exclusive mutex",
+                        BugDescription::BI_HIGH, BugDescription::BC_ERROR);
+                    report.addStep(&inst,
+                                   "Wait requires an exclusively held mutex");
+                    reports.push_back(std::move(report));
+                    break;
+                  }
+                }
+              }
             }
 
-            // 3. Check if an additional unrelated mutex is definitely held
-            // while sleeping in cond_wait (classic deadlock hazard).
+            // 3. Check if an additional unrelated mutex is held while sleeping
+            // in cond_wait (classic deadlock hazard).
             LockSet mustHeld = m_locksetAnalysis->getMustLockSetAt(&inst);
+            bool reportedExtraLock = false;
             for (LockID held : mustHeld) {
               if (!held || sameSyncObject(held, mutex))
                 continue;
@@ -243,7 +287,26 @@ ConditionVariableChecker::checkConditionVariables() {
                   "Wait only releases its own mutex while another lock stays "
                   "held");
               reports.push_back(std::move(report));
+              reportedExtraLock = true;
               break;
+            }
+            if (!reportedExtraLock) {
+              LockSet mayHeld = m_locksetAnalysis->getMayLockSetAt(&inst);
+              for (LockID held : mayHeld) {
+                if (!held || sameSyncObject(held, mutex))
+                  continue;
+                ConcurrencyBugReport report(
+                    ConcurrencyBugType::COND_VAR_MISUSE,
+                    "Condition variable wait may be called while holding "
+                    "another unrelated mutex (deadlock risk)",
+                    BugDescription::BI_MEDIUM, BugDescription::BC_WARNING);
+                report.addStep(
+                    &inst,
+                    "Wait only releases its own mutex while another lock may "
+                    "still be held on an execution path");
+                reports.push_back(std::move(report));
+                break;
+              }
             }
           }
 

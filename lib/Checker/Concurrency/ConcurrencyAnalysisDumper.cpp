@@ -55,11 +55,16 @@ MHPPairSample sampleMHPPairs(Module &module, IMHPAnalysis *mhpAnalysis,
   std::vector<bool> selfOverlaps;
   groups.reserve(byThread.size());
   selfOverlaps.reserve(byThread.size());
+  constexpr ThreadID kUnknownThread = std::numeric_limits<ThreadID>::max();
   for (const auto &kv : byThread) {
     groups.emplace_back(kv.first, &kv.second);
-    const bool overlaps =
-        !kv.second.empty() &&
-        mhpAnalysis->mayHappenInParallel(kv.second.front(), kv.second.front());
+    bool overlaps = (kv.first == kUnknownThread);
+    for (const Instruction *inst : kv.second) {
+      if (overlaps || mhpAnalysis->mayHappenInParallel(inst, inst)) {
+        overlaps = true;
+        break;
+      }
+    }
     selfOverlaps.push_back(overlaps);
   }
 

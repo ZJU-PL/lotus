@@ -30,7 +30,7 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       emitted_races;
 
   for (const cuda::KernelSummary &summary : m_analysis->getKernelSummaries()) {
-    if (summary.has_warp_divergence) {
+    if (summary.has_warp_divergence || !summary.divergence_regions.empty()) {
       ConcurrencyBugReport report(
           ConcurrencyBugType::CUDA_WARP_DIVERGENCE,
           "CUDA warp divergence from thread-dependent control flow",
@@ -49,7 +49,7 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       reports.push_back(std::move(report));
     }
 
-    if (summary.has_shared_race) {
+    if (summary.has_shared_race || !summary.shared_races.empty()) {
       ConcurrencyBugReport report(ConcurrencyBugType::CUDA_SHARED_MEMORY_RACE,
                                   "Potential shared-memory race inside a block",
                                   BugDescription::BI_HIGH,
@@ -116,7 +116,7 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       }
     }
 
-    if (summary.has_global_race) {
+    if (summary.has_global_race || !summary.global_races.empty()) {
       ConcurrencyBugReport report(
           ConcurrencyBugType::CUDA_GLOBAL_MEMORY_RACE,
           "Potential global/device-memory race across CUDA threads",
@@ -187,7 +187,7 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       }
     }
 
-    if (summary.has_barrier_mismatch) {
+    if (summary.has_barrier_mismatch || !summary.barrier_mismatches.empty()) {
       ConcurrencyBugReport report(ConcurrencyBugType::CUDA_BARRIER_MISMATCH,
                                   "Potential CUDA barrier mismatch or deadlock",
                                   BugDescription::BI_HIGH,
@@ -203,7 +203,7 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       reports.push_back(std::move(report));
     }
 
-    if (summary.has_bank_conflict) {
+    if (summary.has_bank_conflict || !summary.bank_conflicts.empty()) {
       ConcurrencyBugReport report(
           ConcurrencyBugType::CUDA_BANK_CONFLICT,
           "Shared-memory bank conflict detected from per-lane bank mapping",
@@ -219,7 +219,7 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       reports.push_back(std::move(report));
     }
 
-    if (summary.has_uncoalesced_access) {
+    if (summary.has_uncoalesced_access || !summary.coalescing_issues.empty()) {
       ConcurrencyBugReport report(ConcurrencyBugType::CUDA_UNCOALESCED_ACCESS,
                                   "Global-memory access is not fully coalesced",
                                   BugDescription::BI_MEDIUM,
@@ -236,7 +236,7 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       reports.push_back(std::move(report));
     }
 
-    if (summary.has_volatile_missing) {
+    if (summary.has_volatile_missing || !summary.volatile_missing.empty()) {
       ConcurrencyBugReport report(
           ConcurrencyBugType::CUDA_VOLATILE_MISSING,
           "Potential missing volatile qualifier on inter-thread CUDA memory",
@@ -249,7 +249,8 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       reports.push_back(std::move(report));
     }
 
-    if (summary.dimensions.hasSymbolicGrid() ||
+    if (summary.has_symbolic_grid || summary.has_symbolic_block ||
+        summary.dimensions.hasSymbolicGrid() ||
         summary.dimensions.hasSymbolicBlock()) {
       ConcurrencyBugReport report(
           ConcurrencyBugType::CUDA_SYMBOLIC_CONFIG_RISK,
@@ -264,18 +265,25 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
       reports.push_back(std::move(report));
     }
 
+    ConcurrencyBugReport spaceMismatchReport(
+        ConcurrencyBugType::CUDA_SHARED_GLOBAL_SPACE_MISMATCH,
+        "CUDA memory space or base object could not be classified precisely",
+        BugDescription::BI_LOW, BugDescription::BC_WARNING);
     for (const cuda::AccessInfo &access : summary.accesses) {
-      if ((!access.exact_space || access.space == cuda::MemorySpace::Unknown) &&
-          access.inst) {
-        ConcurrencyBugReport report(
-            ConcurrencyBugType::CUDA_SHARED_GLOBAL_SPACE_MISMATCH,
-            "CUDA memory space could not be classified precisely",
-            BugDescription::BI_LOW, BugDescription::BC_WARNING);
-        report.addStep(access.inst, "Address space was not resolved exactly to "
-                                    "shared/global/local/constant");
-        reports.push_back(std::move(report));
-        break;
+      if (!access.inst)
+        continue;
+      if (!access.exact_space || access.space == cuda::MemorySpace::Unknown ||
+          access.has_ambiguous_base || access.has_unresolved_base) {
+        spaceMismatchReport.addStep(
+            access.inst,
+            (!access.exact_space || access.space == cuda::MemorySpace::Unknown)
+                ? "Address space was not resolved exactly to "
+                  "shared/global/local/constant"
+                : "Pointer base object is ambiguous or unresolved");
       }
+    }
+    if (!spaceMismatchReport.steps.empty()) {
+      reports.push_back(std::move(spaceMismatchReport));
     }
   }
 
@@ -284,19 +292,29 @@ std::vector<ConcurrencyBugReport> CUDAChecker::checkCUDABugs() {
         ConcurrencyBugType::CUDA_INTER_KERNEL_HAZARD,
         "Potential inter-kernel global/device-memory hazard",
         BugDescription::BI_HIGH, BugDescription::BC_ERROR);
+    const Instruction *firstInst =
+        race.first_launch ? race.first_launch : race.first_transfer;
+    const Instruction *secondInst =
+        race.second_launch ? race.second_launch : race.second_transfer;
+    const std::string firstActor =
+        race.first_kernel
+            ? (std::string("Launch of kernel '") +
+               race.first_kernel->getName().str() + "'")
+            : (race.first_transfer ? "CUDA memory transfer"
+                                   : "Launch of kernel '<unknown>'");
+    const std::string secondActor =
+        race.second_kernel
+            ? (std::string("Launch of kernel '") +
+               race.second_kernel->getName().str() + "'")
+            : (race.second_transfer ? "CUDA memory transfer"
+                                    : "Launch of kernel '<unknown>'");
     report.addStep(
-        race.first_launch,
-        std::string("Launch of kernel '") +
-            (race.first_kernel ? race.first_kernel->getName().str()
-                               : "<unknown>") +
-            "' is " +
+        firstInst,
+        firstActor + " is " +
             (race.ordering_reason ? race.ordering_reason : "unordered"));
     report.addStep(
-        race.second_launch,
-        std::string("Launch of kernel '") +
-            (race.second_kernel ? race.second_kernel->getName().str()
-                                : "<unknown>") +
-            "' may access the same memory without device ordering (" +
+        secondInst,
+        secondActor + " may access the same memory without device ordering (" +
             std::string(cuda::CUDAAnalysis::toString(race.ordering_source)) +
             ")");
     reports.push_back(std::move(report));

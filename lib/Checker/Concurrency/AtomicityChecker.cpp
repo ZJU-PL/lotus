@@ -26,6 +26,8 @@
 #include <algorithm>
 #include <cstdint>
 #include <deque>
+#include <limits>
+#include <set>
 #include <string>
 #include <tuple>
 #include <unordered_map>
@@ -38,11 +40,13 @@
 #include <llvm/Analysis/PostDominators.h>
 #include <llvm/Analysis/ValueTracking.h>
 #include <llvm/IR/CFG.h>
+#include <llvm/IR/Constants.h>
 #include <llvm/IR/DataLayout.h>
 #include <llvm/IR/DebugInfoMetadata.h>
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Operator.h>
 #include <llvm/Support/raw_ostream.h>
@@ -64,12 +68,88 @@ std::string formatLoc(const Instruction &I) {
   return OS.str();
 }
 
-bool isWrite(const Instruction &I) {
-  if (auto *S = dyn_cast<StoreInst>(&I))
-    return !S->isVolatile();
-  if (isa<AtomicRMWInst>(&I) || isa<AtomicCmpXchgInst>(&I))
-    return true;
+struct AtomicityAccessOperand {
+  const Value *ptr = nullptr;
+  bool isWrite = false;
+  uint64_t sizeBytes = 0; // 0 = unknown
+};
+
+bool isLibcMemOp(const CallBase *cb, bool &isTransfer) {
+  isTransfer = false;
+  if (!cb || isa<MemIntrinsic>(cb))
+    return false;
+  const Function *callee = cb->getCalledFunction();
+  if (!callee || !callee->isDeclaration())
+    return false;
+  StringRef name = callee->getName();
+  if (name == "memcpy" || name == "memmove" || name == "__memcpy_chk" ||
+      name == "__memmove_chk") {
+    if (cb->arg_size() >= 3 && cb->getArgOperand(0)->getType()->isPointerTy() &&
+        cb->getArgOperand(1)->getType()->isPointerTy()) {
+      isTransfer = true;
+      return true;
+    }
+  } else if (name == "memset" || name == "__memset_chk") {
+    if (cb->arg_size() >= 3 && cb->getArgOperand(0)->getType()->isPointerTy()) {
+      isTransfer = false;
+      return true;
+    }
+  }
   return false;
+}
+
+bool isStaticSharingSupportedInst(const Instruction *inst) {
+  return isa<LoadInst>(inst) || isa<StoreInst>(inst) ||
+         isa<AtomicRMWInst>(inst) || isa<AtomicCmpXchgInst>(inst) ||
+         isa<MemIntrinsic>(inst);
+}
+
+uint64_t getTypeSizeOrZero(const Type *ty, const DataLayout &DL) {
+  if (!ty || !ty->isSized())
+    return 0;
+  return DL.getTypeStoreSize(const_cast<Type *>(ty));
+}
+
+SmallVector<AtomicityAccessOperand, 2>
+getAtomicityAccessOperands(const Instruction *inst, const DataLayout &DL) {
+  SmallVector<AtomicityAccessOperand, 2> ops;
+  if (!inst)
+    return ops;
+  if (const auto *L = dyn_cast<LoadInst>(inst)) {
+    ops.push_back(
+        {L->getPointerOperand(), false, getTypeSizeOrZero(L->getType(), DL)});
+  } else if (const auto *S = dyn_cast<StoreInst>(inst)) {
+    ops.push_back({S->getPointerOperand(), true,
+                   getTypeSizeOrZero(S->getValueOperand()->getType(), DL)});
+  } else if (const auto *RMW = dyn_cast<AtomicRMWInst>(inst)) {
+    ops.push_back({RMW->getPointerOperand(), true,
+                   getTypeSizeOrZero(RMW->getValOperand()->getType(), DL)});
+  } else if (const auto *CAS = dyn_cast<AtomicCmpXchgInst>(inst)) {
+    ops.push_back({CAS->getPointerOperand(), true,
+                   getTypeSizeOrZero(CAS->getCompareOperand()->getType(), DL)});
+  } else if (const auto *MS = dyn_cast<MemSetInst>(inst)) {
+    uint64_t len = 0;
+    if (const auto *CI = dyn_cast_or_null<ConstantInt>(MS->getLength()))
+      len = CI->getZExtValue();
+    ops.push_back({MS->getRawDest(), true, len});
+  } else if (const auto *MT = dyn_cast<MemTransferInst>(inst)) {
+    uint64_t len = 0;
+    if (const auto *CI = dyn_cast_or_null<ConstantInt>(MT->getLength()))
+      len = CI->getZExtValue();
+    ops.push_back({MT->getRawDest(), true, len});
+    ops.push_back({MT->getRawSource(), false, len});
+  } else if (const auto *CB = dyn_cast<CallBase>(inst)) {
+    bool isTransfer = false;
+    if (isLibcMemOp(CB, isTransfer)) {
+      uint64_t len = 0;
+      if (const auto *CI = dyn_cast_or_null<ConstantInt>(CB->getArgOperand(2)))
+        len = CI->getZExtValue();
+      ops.push_back({CB->getArgOperand(0), true, len});
+      if (isTransfer)
+        ops.push_back({CB->getArgOperand(1), false, len});
+    }
+  }
+  return ops;
 }
 
 bool isAtomicInst(const Instruction &I) {
@@ -80,23 +160,6 @@ bool isAtomicInst(const Instruction &I) {
   if (const auto *S = dyn_cast<StoreInst>(&I))
     return S->isAtomic();
   return false;
-}
-
-uint64_t getAccessByteSize(const Instruction *inst, const DataLayout &DL) {
-  if (!inst)
-    return 0;
-  Type *ty = nullptr;
-  if (const auto *L = dyn_cast<LoadInst>(inst))
-    ty = L->getType();
-  else if (const auto *S = dyn_cast<StoreInst>(inst))
-    ty = S->getValueOperand()->getType();
-  else if (const auto *RMW = dyn_cast<AtomicRMWInst>(inst))
-    ty = RMW->getValOperand()->getType();
-  else if (const auto *CAS = dyn_cast<AtomicCmpXchgInst>(inst))
-    ty = CAS->getCompareOperand()->getType();
-  if (!ty || !ty->isSized())
-    return 0;
-  return DL.getTypeStoreSize(ty);
 }
 
 bool isIgnorableStructType(const StructType *st) {
@@ -126,8 +189,7 @@ bool isIgnorableStructType(const StructType *st) {
       "pthread_rwlock_t", "pthread_spinlock_t", "pthread_once_t",
       "__pthread_mutex_s", "__pthread_cond_s", "mutex", "recursive_mutex",
       "shared_mutex", "timed_mutex", "condition_variable", "once_flag",
-      "atomic_flag", "atomic_t", "atomic", "spinlock_t", "FILE", "__FILE",
-      "_IO_FILE", "__jmp_buf_tag"};
+      "spinlock_t", "FILE", "__FILE", "_IO_FILE", "__jmp_buf_tag"};
   for (const char *ig : kIgnorable) {
     if (name.equals(ig))
       return true;
@@ -167,8 +229,8 @@ bool isIgnorableAccess(const Instruction *inst, const Value *loc) {
   return false;
 }
 
-bool areDisjointConstantOffsetLocations(const Instruction *i1, const Value *p1,
-                                        const Instruction *i2, const Value *p2,
+bool areDisjointConstantOffsetLocations(const Value *p1, uint64_t s1,
+                                        const Value *p2, uint64_t s2,
                                         const DataLayout &DL) {
   if (!p1 || !p2)
     return false;
@@ -184,17 +246,20 @@ bool areDisjointConstantOffsetLocations(const Instruction *i1, const Value *p1,
     const bool b2Distinct = isa<GlobalVariable>(b2) || isa<AllocaInst>(b2);
     return b1Distinct && b2Distinct;
   }
-  const uint64_t s1 = getAccessByteSize(i1, DL);
-  const uint64_t s2 = getAccessByteSize(i2, DL);
   if (s1 == 0 || s2 == 0)
     return false;
-  if (off1 < 0 || off2 < 0)
+  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  if (s1 > static_cast<uint64_t>(kMaxI64) ||
+      s2 > static_cast<uint64_t>(kMaxI64))
     return false;
-  const uint64_t start1 = static_cast<uint64_t>(off1);
-  const uint64_t start2 = static_cast<uint64_t>(off2);
-  const uint64_t end1 = start1 + s1;
-  const uint64_t end2 = start2 + s2;
-  return end1 <= start2 || end2 <= start1;
+  const int64_t sz1 = static_cast<int64_t>(s1);
+  const int64_t sz2 = static_cast<int64_t>(s2);
+  if ((off1 > 0 && off1 > kMaxI64 - sz1) ||
+      (off2 > 0 && off2 > kMaxI64 - sz2))
+    return false;
+  const int64_t end1 = off1 + sz1;
+  const int64_t end2 = off2 + sz2;
+  return end1 <= off2 || end2 <= off1;
 }
 
 // Per-function cached CFG reachability using compact bitvectors computed lazily
@@ -271,12 +336,24 @@ struct FunctionReachability {
 };
 
 // Returns true if there exists a CFG path from `from` to `to` along which
-// `commonLock` is not must-held at some intermediate instruction.
+// `commonLock` is not must-held (in exclusive mode if `requireExclusive`) at
+// some intermediate instruction.
 bool hasUnprotectedGapBetween(const Instruction *from, const Instruction *to,
                               LockID commonLock, const LockSetAnalysis *lsa,
-                              FunctionReachability &reach) {
+                              FunctionReachability &reach,
+                              bool requireExclusive = false) {
   if (!from || !to || !commonLock || !lsa)
     return true;
+  auto holdsRequiredLock = [&](const Instruction *inst) -> bool {
+    if (!requireExclusive)
+      return lsa->mustHoldLock(inst, commonLock);
+    LockSet mustWrite = lsa->getMustWriteLockSetAt(inst);
+    for (LockID l : mustWrite) {
+      if (lsa->locksMustMatch(l, commonLock))
+        return true;
+    }
+    return false;
+  };
   const BasicBlock *fromBB = from->getParent();
   const BasicBlock *toBB = to->getParent();
 
@@ -288,7 +365,7 @@ bool hasUnprotectedGapBetween(const Instruction *from, const Instruction *to,
         foundToAfterFrom = true;
         break;
       }
-      if (!lsa->mustHoldLock(cur, commonLock))
+      if (!holdsRequiredLock(cur))
         return true;
     }
     if (foundToAfterFrom)
@@ -297,7 +374,7 @@ bool hasUnprotectedGapBetween(const Instruction *from, const Instruction *to,
 
   for (const Instruction *cur = from->getNextNode(); cur;
        cur = cur->getNextNode()) {
-    if (!lsa->mustHoldLock(cur, commonLock))
+    if (!holdsRequiredLock(cur))
       return true;
   }
 
@@ -318,7 +395,7 @@ bool hasUnprotectedGapBetween(const Instruction *from, const Instruction *to,
       for (const Instruction &I : *bb) {
         if (&I == to)
           break;
-        if (!lsa->mustHoldLock(&I, commonLock))
+        if (!holdsRequiredLock(&I))
           return true;
       }
       continue;
@@ -330,7 +407,7 @@ bool hasUnprotectedGapBetween(const Instruction *from, const Instruction *to,
     if (!reach.getReachableFrom(bbIt->second).test(toIdx))
       continue;
     for (const Instruction &I : *bb) {
-      if (!lsa->mustHoldLock(&I, commonLock))
+      if (!holdsRequiredLock(&I))
         return true;
     }
     for (const BasicBlock *succ : successors(bb)) {
@@ -421,6 +498,65 @@ bool hasLocalDataOrControlDependence(const Instruction *A1,
   return false;
 }
 
+// Returns true if two non-write reads A1 and A2 feed a common downstream
+// instruction (classic R-W-R non-repeatable read, e.g. `x + x` or `x == x`).
+bool haveCommonDownstreamConsumer(const Instruction *A1,
+                                  const Instruction *A2) {
+  if (!A1 || !A2 || A1 == A2 || A1->getType()->isVoidTy() ||
+      A2->getType()->isVoidTy() || A1->getFunction() != A2->getFunction())
+    return false;
+
+  auto collectForwardUses = [](const Instruction *root,
+                               DenseSet<const Instruction *> &out) {
+    SmallVector<const Value *, 16> wl;
+    wl.push_back(root);
+    unsigned budget = 32;
+    while (!wl.empty() && budget-- > 0) {
+      const Value *cur = wl.pop_back_val();
+      for (const User *u : cur->users()) {
+        const auto *uInst = dyn_cast<Instruction>(u);
+        if (!uInst || uInst->getFunction() != root->getFunction())
+          continue;
+        if (out.insert(uInst).second &&
+            (isa<CastInst>(uInst) || isa<BinaryOperator>(uInst) ||
+             isa<UnaryOperator>(uInst) || isa<ICmpInst>(uInst) ||
+             isa<FCmpInst>(uInst) || isa<SelectInst>(uInst) ||
+             isa<PHINode>(uInst) || isa<GetElementPtrInst>(uInst))) {
+          wl.push_back(uInst);
+        }
+      }
+    }
+  };
+
+  DenseSet<const Instruction *> uses1;
+  collectForwardUses(A1, uses1);
+  if (uses1.empty())
+    return false;
+
+  SmallVector<const Value *, 16> wl;
+  DenseSet<const Instruction *> seen2;
+  wl.push_back(A2);
+  unsigned budget = 32;
+  while (!wl.empty() && budget-- > 0) {
+    const Value *cur = wl.pop_back_val();
+    for (const User *u : cur->users()) {
+      const auto *uInst = dyn_cast<Instruction>(u);
+      if (!uInst || uInst->getFunction() != A2->getFunction())
+        continue;
+      if (uses1.count(uInst))
+        return true;
+      if (seen2.insert(uInst).second &&
+          (isa<CastInst>(uInst) || isa<BinaryOperator>(uInst) ||
+           isa<UnaryOperator>(uInst) || isa<ICmpInst>(uInst) ||
+           isa<FCmpInst>(uInst) || isa<SelectInst>(uInst) ||
+           isa<PHINode>(uInst) || isa<GetElementPtrInst>(uInst))) {
+        wl.push_back(uInst);
+      }
+    }
+  }
+  return false;
+}
+
 } // namespace
 
 AtomicityChecker::AtomicityChecker(Module &M, IMHPAnalysis *MHP,
@@ -476,34 +612,98 @@ void AtomicityChecker::collectCriticalSections() {
 
     for (const auto &[Acq, AcqLock] : acquires) {
       const Instruction *bestRel = nullptr;
+      SmallVector<const Instruction *, 4> matchingRels;
+      DenseSet<const Instruction *> matchingRelSet;
       for (const auto &[Rel, RelLock] : releases) {
         if (!locksMatch(AcqLock, RelLock))
           continue;
-        if (!DT->dominates(Acq, Rel) || !PDT->dominates(Rel, Acq))
+        if (!DT->dominates(Acq, Rel))
           continue;
-        if (!bestRel || DT->dominates(Rel, bestRel)) {
-          bestRel = Rel;
+        matchingRels.push_back(Rel);
+        matchingRelSet.insert(Rel);
+        if (PDT->dominates(Rel, Acq)) {
+          if (!bestRel || DT->dominates(Rel, bestRel)) {
+            bestRel = Rel;
+          }
         }
       }
-      if (!bestRel)
+      if (matchingRels.empty())
         continue;
 
-      CriticalSection CS{Acq, bestRel, {}};
-      for (Instruction &J : instructions(F)) {
-        if (&J == Acq || &J == bestRel || !isMemoryAccess(&J))
-          continue;
-        if (DT->dominates(Acq, &J) && PDT->dominates(bestRel, &J)) {
-          CS.Body.push_back(&J);
+      if (bestRel) {
+        CriticalSection CS{Acq, bestRel, {}};
+        for (Instruction &J : instructions(F)) {
+          if (&J == Acq || &J == bestRel || !isMemoryAccess(&J))
+            continue;
+          if (DT->dominates(Acq, &J) && PDT->dominates(bestRel, &J)) {
+            CS.Body.push_back(&J);
+          }
+        }
+        m_csPerFunc[&F].push_back(std::move(CS));
+        continue;
+      }
+
+      // Fallback when a critical section has multiple/early-return unlock paths
+      // (so no single unlock post-dominates the acquire): walk forward along
+      // CFG edges from Acq and stop at matching releases of AcqLock.
+      CriticalSection CS{Acq, matchingRels.front(), {}};
+      DenseSet<const BasicBlock *> visitedBBs;
+      DenseSet<const Instruction *> addedBody;
+      SmallVector<const BasicBlock *, 16> worklist;
+
+      bool stoppedInAcqBB = false;
+      for (const Instruction *cur = Acq->getNextNode(); cur;
+           cur = cur->getNextNode()) {
+        if (matchingRelSet.count(cur)) {
+          stoppedInAcqBB = true;
+          break;
+        }
+        if (isMemoryAccess(cur) && addedBody.insert(cur).second) {
+          CS.Body.push_back(cur);
         }
       }
-      m_csPerFunc[&F].push_back(std::move(CS));
+      if (!stoppedInAcqBB) {
+        for (const BasicBlock *succ : successors(Acq->getParent())) {
+          if (visitedBBs.insert(succ).second)
+            worklist.push_back(succ);
+        }
+      }
+      while (!worklist.empty()) {
+        const BasicBlock *bb = worklist.pop_back_val();
+        bool stopped = false;
+        for (const Instruction &J : *bb) {
+          if (matchingRelSet.count(&J)) {
+            stopped = true;
+            break;
+          }
+          if (isMemoryAccess(&J) && addedBody.insert(&J).second) {
+            CS.Body.push_back(&J);
+          }
+        }
+        if (!stopped) {
+          for (const BasicBlock *succ : successors(bb)) {
+            if (visitedBBs.insert(succ).second)
+              worklist.push_back(succ);
+          }
+        }
+      }
+      if (!CS.Body.empty()) {
+        m_csPerFunc[&F].push_back(std::move(CS));
+      }
     }
   }
 }
 
 bool AtomicityChecker::isMemoryAccess(const Instruction *inst) const {
-  return isa<LoadInst>(inst) || isa<StoreInst>(inst) ||
-         isa<AtomicRMWInst>(inst) || isa<AtomicCmpXchgInst>(inst);
+  if (isa<LoadInst>(inst) || isa<StoreInst>(inst) ||
+      isa<AtomicRMWInst>(inst) || isa<AtomicCmpXchgInst>(inst) ||
+      isa<MemIntrinsic>(inst))
+    return true;
+  if (const auto *CB = dyn_cast_or_null<CallBase>(inst)) {
+    bool isTransfer = false;
+    return isLibcMemOp(CB, isTransfer);
+  }
+  return false;
 }
 
 const Value *
@@ -518,6 +718,13 @@ AtomicityChecker::getMemoryLocation(const Instruction *inst) const {
     return RMW->getPointerOperand();
   if (const auto *CAS = dyn_cast<AtomicCmpXchgInst>(inst))
     return CAS->getPointerOperand();
+  if (const auto *MI = dyn_cast<MemIntrinsic>(inst))
+    return MI->getRawDest();
+  if (const auto *CB = dyn_cast<CallBase>(inst)) {
+    bool isTransfer = false;
+    if (isLibcMemOp(CB, isTransfer))
+      return CB->getArgOperand(0);
+  }
   return nullptr;
 }
 
@@ -530,8 +737,27 @@ bool AtomicityChecker::mayAlias(const Value *v1, const Value *v2) const {
   const Value *s2 = v2->stripPointerCasts();
   if (s1 == s2)
     return true;
-  if (m_aliasAnalysis)
-    return m_aliasAnalysis->mayAlias(s1, s2);
+  if (m_aliasAnalysis) {
+    if (m_aliasAnalysis->mayAlias(s1, s2))
+      return true;
+    std::vector<const Value *> pts;
+    if (s1->getType()->isPointerTy() &&
+        m_aliasAnalysis->getPointsToSet(s1, pts)) {
+      for (const Value *target : pts) {
+        if (target == s2 || m_aliasAnalysis->mayAlias(target, s2))
+          return true;
+      }
+    }
+    pts.clear();
+    if (s2->getType()->isPointerTy() &&
+        m_aliasAnalysis->getPointsToSet(s2, pts)) {
+      for (const Value *target : pts) {
+        if (target == s1 || m_aliasAnalysis->mayAlias(target, s1))
+          return true;
+      }
+    }
+    return false;
+  }
   return true;
 }
 
@@ -548,31 +774,47 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
                                      const Value *loc) -> bool {
     if (!inst || !loc)
       return true;
-    if (isIgnorableAccess(inst, loc))
+    const bool isBulkMemOp =
+        isa<MemIntrinsic>(inst) ||
+        (isa<CallBase>(inst) && [&]() {
+          bool isTransfer = false;
+          return isLibcMemOp(cast<CallBase>(inst), isTransfer);
+        }());
+    if (!isBulkMemOp && isIgnorableAccess(inst, loc))
       return true;
     if (m_threadLocalAnalysis &&
         m_threadLocalAnalysis->accessesThreadLocalStorage(inst))
       return true;
-    if (m_staticThreadSharingAnalysis &&
+    if (m_staticThreadSharingAnalysis && isStaticSharingSupportedInst(inst) &&
         m_staticThreadSharingAnalysis->classify(inst) ==
             lotus::StaticThreadSharingAnalysis::SharingClassification::
                 DefinitelyThreadLocal)
       return true;
-    const Value *base = getUnderlyingObject(loc);
-    if (isa<AllocaInst>(base)) {
-      if (!m_escapeAnalysis || !m_escapeAnalysis->isEscaped(base))
+    if (m_escapeAnalysis && !m_escapeAnalysis->isEscaped(loc)) {
+      SmallVector<const Value *, 4> objs;
+      if (loc->getType()->isPointerTy()) {
+        getUnderlyingObjects(loc->stripPointerCasts(), objs);
+      }
+      // Only unescaped stack allocations are guaranteed thread-local: external
+      // calls (e.g. pthread_getspecific, shmat, getters) return pointers that
+      // EscapeAnalysis does not seed and may alias shared state.
+      bool allLocal = !objs.empty();
+      for (const Value *obj : objs) {
+        if (!isa_and_nonnull<AllocaInst>(obj) ||
+            m_escapeAnalysis->isEscaped(obj)) {
+          allLocal = false;
+          break;
+        }
+      }
+      if (allLocal)
         return true;
-    } else if (m_escapeAnalysis && isa<CallBase>(base) &&
-               !m_escapeAnalysis->isEscaped(base)) {
-      return true;
     }
     return false;
   };
 
-  auto locationsMayOverlap = [&](const Instruction *i1, const Value *p1,
-                                 const Instruction *i2,
-                                 const Value *p2) -> bool {
-    if (areDisjointConstantOffsetLocations(i1, p1, i2, p2, DL))
+  auto locationsMayOverlap = [&](const Value *p1, uint64_t s1, const Value *p2,
+                                 uint64_t s2) -> bool {
+    if (areDisjointConstantOffsetLocations(p1, s1, p2, s2, DL))
       return false;
     return mayAlias(p1, p2);
   };
@@ -580,7 +822,8 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
   // Phase 1: Compare conflicting parallel critical sections protected by
   // different locks (without a common outer must-held lock).
   SmallVector<std::pair<const CriticalSection *, mhp::LockID>, 16> AllSections;
-  DenseMap<const Instruction *, SmallVector<const CriticalSection *, 2>>
+  DenseMap<const Instruction *,
+           SmallVector<std::pair<const CriticalSection *, mhp::LockID>, 2>>
       instToCS;
   for (auto &FuncPair : m_csPerFunc) {
     for (const auto &CS : FuncPair.second) {
@@ -589,21 +832,12 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
                      : m_threadAPI->getAnalysisLockIdentity(CS.Acquire);
       AllSections.push_back({&CS, l});
       for (const Instruction *bodyInst : CS.Body) {
-        instToCS[bodyInst].push_back(&CS);
+        instToCS[bodyInst].push_back({&CS, l});
       }
     }
   }
 
-  DenseMap<const Function *, std::unique_ptr<DominatorTree>> domCache;
   DenseMap<const Function *, std::unique_ptr<PostDominatorTree>> postDomCache;
-  auto getDomTree = [&](const Function *F) -> const DominatorTree & {
-    if (m_context)
-      return m_context->getDominatorTree(*F);
-    auto &entry = domCache[F];
-    if (!entry)
-      entry = std::make_unique<DominatorTree>(const_cast<Function &>(*F));
-    return *entry;
-  };
   auto getPostDomTree = [&](const Function *F) -> const PostDominatorTree & {
     if (m_context)
       return m_context->getPostDominatorTree(*F);
@@ -625,16 +859,20 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
       if (!Lock2)
         continue;
 
-      if (Lock1->stripPointerCasts() == Lock2->stripPointerCasts() ||
-          (m_locksetAnalysis && m_locksetAnalysis->locksMustMatch(Lock1, Lock2)))
+      // Skip same-lock critical sections only when at least one side acquires
+      // the lock exclusively (two shared read-lock critical sections on the
+      // same rwlock can execute concurrently).
+      const bool cs1SharedOnly =
+          m_threadAPI && m_threadAPI->isReadLockAcquire(CS1.Acquire) &&
+          !m_threadAPI->isWriteLockAcquire(CS1.Acquire);
+      const bool cs2SharedOnly =
+          m_threadAPI && m_threadAPI->isReadLockAcquire(CS2.Acquire) &&
+          !m_threadAPI->isWriteLockAcquire(CS2.Acquire);
+      if ((!cs1SharedOnly || !cs2SharedOnly) &&
+          (Lock1->stripPointerCasts() == Lock2->stripPointerCasts() ||
+           (m_locksetAnalysis &&
+            m_locksetAnalysis->locksMustMatch(Lock1, Lock2))))
         continue;
-
-      if (CS1.Acquire->getFunction() == CS2.Acquire->getFunction()) {
-        const DominatorTree &DT = getDomTree(CS1.Acquire->getFunction());
-        if (DT.dominates(CS1.Acquire, CS2.Acquire) ||
-            DT.dominates(CS2.Acquire, CS1.Acquire))
-          continue;
-      }
 
       if (!m_mhpAnalysis->mayHappenInParallel(CS1.Acquire, CS2.Acquire))
         continue;
@@ -644,38 +882,48 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
         continue;
 
       for (const Instruction *I1 : CS1.Body) {
-        const Value *Loc1 = getMemoryLocation(I1);
-        if (isDefinitelyThreadLocal(I1, Loc1))
-          continue;
+        const auto ops1 = getAtomicityAccessOperands(I1, DL);
         for (const Instruction *I2 : CS2.Body) {
-          if (!(isWrite(*I1) || isWrite(*I2)))
-            continue;
-          const Value *Loc2 = getMemoryLocation(I2);
-          if (isDefinitelyThreadLocal(I2, Loc2))
-            continue;
-          if (m_locksetAnalysis &&
-              m_locksetAnalysis->mustMutuallyExclude(
-                  I1,
-                  isWrite(*I1) ? mhp::MemoryAccessKind::Write
-                               : mhp::MemoryAccessKind::Read,
-                  I2,
-                  isWrite(*I2) ? mhp::MemoryAccessKind::Write
-                               : mhp::MemoryAccessKind::Read))
-            continue;
-          if (!locationsMayOverlap(I1, Loc1, I2, Loc2))
-            continue;
+          const auto ops2 = getAtomicityAccessOperands(I2, DL);
+          bool reportedPair = false;
+          for (const auto &op1 : ops1) {
+            if (isDefinitelyThreadLocal(I1, op1.ptr))
+              continue;
+            for (const auto &op2 : ops2) {
+              if (!(op1.isWrite || op2.isWrite))
+                continue;
+              if (isDefinitelyThreadLocal(I2, op2.ptr))
+                continue;
+              if (m_locksetAnalysis &&
+                  m_locksetAnalysis->mustMutuallyExclude(
+                      I1,
+                      op1.isWrite ? mhp::MemoryAccessKind::Write
+                                  : mhp::MemoryAccessKind::Read,
+                      I2,
+                      op2.isWrite ? mhp::MemoryAccessKind::Write
+                                  : mhp::MemoryAccessKind::Read))
+                continue;
+              if (!locationsMayOverlap(op1.ptr, op1.sizeBytes, op2.ptr,
+                                       op2.sizeBytes))
+                continue;
 
-          std::string Desc =
-              "Potential atomicity violation between disjoint critical "
-              "sections at " +
-              formatLoc(*I1) + " and " + formatLoc(*I2);
+              std::string Desc =
+                  "Potential atomicity violation between disjoint critical "
+                  "sections at " +
+                  formatLoc(*I1) + " and " + formatLoc(*I2);
 
-          ConcurrencyBugReport report(ConcurrencyBugType::ATOMICITY_VIOLATION,
-                                      Desc, BugDescription::BI_MEDIUM,
-                                      BugDescription::BC_WARNING);
-          report.addStep(I1, "Access 1 in Critical Section 1");
-          report.addStep(I2, "Access 2 in Critical Section 2");
-          Reports.push_back(std::move(report));
+              ConcurrencyBugReport report(
+                  ConcurrencyBugType::ATOMICITY_VIOLATION, Desc,
+                  BugDescription::BI_MEDIUM, BugDescription::BC_WARNING);
+              report.addStep(I1, "Access 1 in Critical Section 1");
+              report.addStep(I2, "Access 2 in Critical Section 2");
+              Reports.push_back(std::move(report));
+              reportedPair = true;
+              break;
+            }
+            if (reportedPair)
+              break;
+          }
         }
       }
     }
@@ -688,6 +936,7 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
     const Value *Loc = nullptr;
     const Value *Base = nullptr;
     const Function *Func = nullptr;
+    uint64_t SizeBytes = 0;
     bool IsWrite = false;
     bool IsAtomic = false;
     bool HasLock = false;
@@ -696,30 +945,45 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
   std::vector<AccessRecord> sharedAccesses;
   std::unordered_map<mhp::ThreadID, bool> threadSelfOverlaps;
 
+  constexpr mhp::ThreadID kUnknownThread =
+      std::numeric_limits<mhp::ThreadID>::max();
   for (Function &F : m_module) {
     if (F.isDeclaration())
       continue;
     for (Instruction &I : instructions(F)) {
       if (!isMemoryAccess(&I))
         continue;
-      const Value *Loc = getMemoryLocation(&I);
-      if (isDefinitelyThreadLocal(&I, Loc))
+      const auto operands = getAtomicityAccessOperands(&I, DL);
+      if (operands.empty())
         continue;
       const mhp::ThreadID tid = m_mhpAnalysis->getThreadID(&I);
-      if (threadSelfOverlaps.find(tid) == threadSelfOverlaps.end()) {
-        threadSelfOverlaps.emplace(tid,
-                                   m_mhpAnalysis->mayHappenInParallel(&I, &I));
-      }
+      const bool selfOverlap =
+          (tid == kUnknownThread) || m_mhpAnalysis->mayHappenInParallel(&I, &I);
       const bool hasLock =
           m_locksetAnalysis && !m_locksetAnalysis->getMayLockSetAt(&I).empty();
-      const Value *base = getUnderlyingObject(Loc);
-      sharedAccesses.push_back(
-          {&I, Loc, base, &F, isWrite(I), isAtomicInst(I), hasLock, tid});
+      const bool isAtomic = isAtomicInst(I);
+      for (const AtomicityAccessOperand &op : operands) {
+        if (isDefinitelyThreadLocal(&I, op.ptr))
+          continue;
+        auto &selfEntry = threadSelfOverlaps[tid];
+        selfEntry = selfEntry || selfOverlap;
+        const Value *base = getUnderlyingObject(op.ptr);
+        sharedAccesses.push_back({&I, op.ptr, base, &F, op.sizeBytes,
+                                  op.isWrite, isAtomic, hasLock, tid});
+      }
     }
   }
 
-  if (sharedAccesses.size() < 3 ||
-      (threadSelfOverlaps.size() == 1 && !threadSelfOverlaps.begin()->second)) {
+  bool anySelfOverlap = false;
+  for (const auto &kv : threadSelfOverlaps) {
+    if (kv.second) {
+      anySelfOverlap = true;
+      break;
+    }
+  }
+  const size_t minRequiredAccesses = anySelfOverlap ? 2 : 3;
+  if (sharedAccesses.size() < minRequiredAccesses ||
+      (threadSelfOverlaps.size() == 1 && !anySelfOverlap)) {
     return Reports;
   }
 
@@ -748,36 +1012,80 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
       buckets[getBaseId(nullptr)].push_back(idx);
       continue;
     }
-    const size_t baseId = getBaseId(rec.Base);
-    buckets[baseId].push_back(idx);
+    SmallVector<const Value *, 4> underlyingBases;
+    if (rec.Loc->getType()->isPointerTy()) {
+      getUnderlyingObjects(rec.Loc, underlyingBases);
+    }
+    if (underlyingBases.empty() && rec.Base) {
+      underlyingBases.push_back(rec.Base);
+    }
 
-    if (rec.Loc->getType()->isPointerTy() && !isa<GlobalVariable>(rec.Base) &&
-        !isa<AllocaInst>(rec.Base)) {
-      auto ptsIt = ptsCache.find(rec.Loc);
+    bool addedWide = false;
+    for (const Value *base : underlyingBases) {
+      if (!base)
+        continue;
+      const size_t baseId = getBaseId(base);
+      buckets[baseId].push_back(idx);
+
+      if (isa<GlobalVariable>(base) || isa<AllocaInst>(base))
+        continue;
+
+      if (!base->getType()->isPointerTy()) {
+        if (!addedWide) {
+          addedWide = true;
+          wideAccesses.push_back(idx);
+        }
+        continue;
+      }
+
+      const Value *ptsKey =
+          (rec.Loc != base && rec.Loc->getType()->isPointerTy()) ? rec.Loc
+                                                                 : base;
+      auto ptsIt = ptsCache.find(ptsKey);
       if (ptsIt == ptsCache.end()) {
         std::vector<size_t> targetIds;
         std::vector<const Value *> pts;
-        if (m_aliasAnalysis->getPointsToSet(rec.Loc, pts)) {
+        bool hasPts =
+            m_aliasAnalysis->getPointsToSet(ptsKey, pts) && !pts.empty();
+        if (!hasPts && ptsKey != base) {
+          pts.clear();
+          hasPts = m_aliasAnalysis->getPointsToSet(base, pts) && !pts.empty();
+        }
+        if (hasPts) {
           targetIds.reserve(pts.size());
           for (const Value *target : pts) {
-            const Value *targetBase = getUnderlyingObject(target);
-            if (targetBase && targetBase != rec.Base) {
-              targetIds.push_back(getBaseId(targetBase));
+            SmallVector<const Value *, 2> targetBases;
+            if (target && target->getType()->isPointerTy()) {
+              getUnderlyingObjects(target, targetBases);
+            }
+            if (targetBases.empty()) {
+              if (const Value *tb = getUnderlyingObject(target))
+                targetBases.push_back(tb);
+            }
+            for (const Value *targetBase : targetBases) {
+              if (targetBase && targetBase != base &&
+                  !isa<ConstantPointerNull>(targetBase) &&
+                  !isa<UndefValue>(targetBase)) {
+                targetIds.push_back(getBaseId(targetBase));
+              }
             }
           }
           std::sort(targetIds.begin(), targetIds.end());
           targetIds.erase(std::unique(targetIds.begin(), targetIds.end()),
                           targetIds.end());
         }
-        ptsIt = ptsCache.try_emplace(rec.Loc, std::move(targetIds)).first;
+        ptsIt = ptsCache.try_emplace(ptsKey, std::move(targetIds)).first;
       }
       const auto &targetIds = ptsIt->second;
-      if (targetIds.size() <= kMaxDirectBucketFanout) {
+      if (targetIds.empty() || targetIds.size() > kMaxDirectBucketFanout) {
+        if (!addedWide) {
+          addedWide = true;
+          wideAccesses.push_back(idx);
+        }
+      } else {
         for (size_t tid : targetIds) {
           buckets[tid].push_back(idx);
         }
-      } else {
-        wideAccesses.push_back(idx);
       }
     }
   }
@@ -790,14 +1098,25 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
     return *entry;
   };
 
-  auto inSameCriticalSection = [&](const Instruction *A1,
-                                   const Instruction *A2) -> bool {
+  auto inSameCriticalSectionForLock = [&](const Instruction *A1,
+                                          const Instruction *A2,
+                                          LockID lock,
+                                          bool requireExclusive) -> bool {
+    if (!lock || !m_locksetAnalysis)
+      return false;
     auto it1 = instToCS.find(A1);
     auto it2 = instToCS.find(A2);
     if (it1 == instToCS.end() || it2 == instToCS.end())
       return false;
-    for (const CriticalSection *cs1 : it1->second) {
-      for (const CriticalSection *cs2 : it2->second) {
+    for (const auto &[cs1, l1] : it1->second) {
+      if (!l1 || !m_locksetAnalysis->locksMustMatch(l1, lock))
+        continue;
+      if (requireExclusive && m_threadAPI &&
+          m_threadAPI->isReadLockAcquire(cs1->Acquire) &&
+          !m_threadAPI->isWriteLockAcquire(cs1->Acquire)) {
+        continue;
+      }
+      for (const auto &[cs2, l2] : it2->second) {
         if (cs1 == cs2)
           return true;
       }
@@ -805,32 +1124,77 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
     return false;
   };
 
-  auto continuouslyProtectedByOneLock = [&](const Instruction *A1,
-                                            const Instruction *A2,
-                                            FunctionReachability &reach) -> bool {
-    if (!m_locksetAnalysis)
-      return false;
-    if (inSameCriticalSection(A1, A2))
-      return true;
-    LockSet must1 = m_locksetAnalysis->getMustLockSetAt(A1);
-    if (must1.empty())
-      return false;
-    LockSet must2 = m_locksetAnalysis->getMustLockSetAt(A2);
-    if (must2.empty())
-      return false;
+  struct ContinuousLock {
+    LockID lock = nullptr;
+    bool exclusive = false;
+  };
 
-    for (LockID l1 : must1) {
-      bool heldAt2 = false;
-      for (LockID l2 : must2) {
-        if (m_locksetAnalysis->locksMustMatch(l1, l2)) {
-          heldAt2 = true;
-          break;
+  // Compute all locks continuously must-held along every path from A1 to A2.
+  // A continuously-held lock prevents an interleaver AK from running between A1
+  // and A2 ONLY when AK itself must-holds that lock in a conflicting mode.
+  auto collectContinuousLocks = [&](const Instruction *A1,
+                                    const Instruction *A2,
+                                    FunctionReachability &reach)
+      -> SmallVector<ContinuousLock, 4> {
+    SmallVector<ContinuousLock, 4> result;
+    if (!m_locksetAnalysis)
+      return result;
+
+    auto lockMatchesAny = [&](LockID target, const LockSet &set) -> bool {
+      for (LockID other : set) {
+        if (m_locksetAnalysis->locksMustMatch(target, other))
+          return true;
+      }
+      return false;
+    };
+
+    LockSet mustWrite1 = m_locksetAnalysis->getMustWriteLockSetAt(A1);
+    LockSet mustWrite2 = m_locksetAnalysis->getMustWriteLockSetAt(A2);
+    for (LockID l1 : mustWrite1) {
+      if (!lockMatchesAny(l1, mustWrite2))
+        continue;
+      if (inSameCriticalSectionForLock(A1, A2, l1, /*requireExclusive=*/true) ||
+          !hasUnprotectedGapBetween(A1, A2, l1, m_locksetAnalysis, reach,
+                                    /*requireExclusive=*/true)) {
+        result.push_back({l1, true});
+      }
+    }
+
+    LockSet mustRead1 = m_locksetAnalysis->getMustReadLockSetAt(A1);
+    LockSet mustRead2 = m_locksetAnalysis->getMustReadLockSetAt(A2);
+    for (LockID l1 : mustRead1) {
+      if (lockMatchesAny(l1, mustWrite1) || !lockMatchesAny(l1, mustRead2))
+        continue;
+      if (inSameCriticalSectionForLock(A1, A2, l1,
+                                       /*requireExclusive=*/false) ||
+          !hasUnprotectedGapBetween(A1, A2, l1, m_locksetAnalysis, reach,
+                                    /*requireExclusive=*/false)) {
+        result.push_back({l1, false});
+      }
+    }
+    return result;
+  };
+
+  auto continuousLocksExcludeInterleaver =
+      [&](const SmallVector<ContinuousLock, 4> &contLocks,
+          const Instruction *AK) -> bool {
+    if (contLocks.empty() || !m_locksetAnalysis)
+      return false;
+    LockSet akMustWrite = m_locksetAnalysis->getMustWriteLockSetAt(AK);
+    for (const ContinuousLock &cl : contLocks) {
+      if (cl.exclusive) {
+        // Exclusive lock continuously held across [A1, A2] excludes any
+        // interleaver that must-holds the same lock (read or write).
+        if (m_locksetAnalysis->mustHoldLock(AK, cl.lock))
+          return true;
+      } else {
+        // Shared read-lock continuously held across [A1, A2] excludes an
+        // interleaver only if the interleaver must-holds it exclusively.
+        for (LockID akLock : akMustWrite) {
+          if (m_locksetAnalysis->locksMustMatch(cl.lock, akLock))
+            return true;
         }
       }
-      if (!heldAt2)
-        continue;
-      if (!hasUnprotectedGapBetween(A1, A2, l1, m_locksetAnalysis, reach))
-        return true;
     }
     return false;
   };
@@ -849,12 +1213,19 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
     return nullptr;
   };
 
-  DenseSet<const Instruction *> reportedFirst;
+  std::set<std::pair<const Instruction *, const char *>> reportedFirstPattern;
   std::set<std::tuple<const Function *, const Value *, const char *>>
       reportedFuncBasePattern;
 
+  // Also check wide/unknown-PTS accesses together as a bucket so pairs of
+  // aliasing wide accesses in the same function can form (A1, A2).
+  if (!wideAccesses.empty()) {
+    buckets.push_back(wideAccesses);
+  }
+
   for (auto &bucket : buckets) {
-    if (bucket.size() + wideAccesses.size() < 3 || bucket.empty())
+    if (bucket.size() + wideAccesses.size() < minRequiredAccesses ||
+        bucket.empty())
       continue;
     std::sort(bucket.begin(), bucket.end());
     bucket.erase(std::unique(bucket.begin(), bucket.end()), bucket.end());
@@ -868,28 +1239,38 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
     DenseMap<const Function *, SmallVector<size_t, 4>> perFunc;
     SmallVector<size_t, 8> writeInterleavers;
     SmallVector<size_t, 8> readInterleavers;
+    DenseSet<size_t> registeredInterleavers;
 
+    DenseSet<size_t> inPerFunc;
     auto registerCandidate = [&](size_t idx, bool addToPerFunc) {
       const AccessRecord &rec = sharedAccesses[idx];
-      if (rec.IsWrite) {
-        hasWrite = true;
-        writeInterleavers.push_back(idx);
-      } else {
-        readInterleavers.push_back(idx);
+      if (registeredInterleavers.insert(idx).second) {
+        if (rec.IsWrite) {
+          hasWrite = true;
+          writeInterleavers.push_back(idx);
+        } else {
+          readInterleavers.push_back(idx);
+        }
       }
       if (!hasMultiThreadOrSelfOverlap &&
           (rec.Tid != firstTid || threadSelfOverlaps[rec.Tid])) {
         hasMultiThreadOrSelfOverlap = true;
       }
-      if (addToPerFunc) {
+      if (addToPerFunc && inPerFunc.insert(idx).second) {
         perFunc[rec.Func].push_back(idx);
       }
     };
 
     for (size_t idx : bucket)
       registerCandidate(idx, true);
-    for (size_t idx : wideAccesses)
-      registerCandidate(idx, false);
+    for (size_t idx : wideAccesses) {
+      // If a wide/unknown-PTS access lives in a function that also touches this
+      // bucket directly, include it in perFunc so mixed (direct, wide) pairs
+      // (A1, A2) in the same function are checked too.
+      const bool sameFuncAsBucket =
+          perFunc.count(sharedAccesses[idx].Func) != 0;
+      registerCandidate(idx, sameFuncAsBucket);
+    }
 
     if (!hasWrite || !hasMultiThreadOrSelfOverlap)
       continue;
@@ -900,53 +1281,65 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
       if (funcAccesses.size() < 2)
         continue;
 
-      // Skip functions that have zero candidate accesses with locks, atomics,
-      // or a potential read-before-write/read dependence.
       FunctionReachability &reach = getReach(F1);
       const PostDominatorTree &PDT = getPostDomTree(F1);
 
       for (size_t a = 0; a < funcAccesses.size(); ++a) {
         const AccessRecord &A1 = sharedAccesses[funcAccesses[a]];
-        if (reportedFirst.count(A1.Inst))
-          continue;
 
-        for (size_t b = a + 1; b < funcAccesses.size(); ++b) {
+        for (size_t b = 0; b < funcAccesses.size(); ++b) {
+          if (b == a)
+            continue;
           const AccessRecord &A2 = sharedAccesses[funcAccesses[b]];
 
           // Require an atomicity relationship between A1 and A2:
           // (1) split critical section or mixed lock protection,
-          // (2) atomic operation pair (e.g., atomic load + atomic store), or
-          // (3) local data/control dependence (check-then-act / RMW).
+          // (2) atomic operation pair (e.g., atomic load + atomic store),
+          // (3) memory RAW/WAW dependence (A1 writes overlapping location),
+          // (4) local data/control dependence (check-then-act / RMW), or
+          // (5) common downstream consumer of two reads (R-W-R).
           const bool lockOrAtomicPair =
               A1.HasLock || A2.HasLock || A1.IsAtomic || A2.IsAtomic;
           if (!reach.canReach(A1.Inst, A2.Inst))
             continue;
-          if (!locationsMayOverlap(A1.Inst, A1.Loc, A2.Inst, A2.Loc))
+          if (!locationsMayOverlap(A1.Loc, A1.SizeBytes, A2.Loc, A2.SizeBytes))
             continue;
-          if (!lockOrAtomicPair &&
-              !hasLocalDataOrControlDependence(A1.Inst, A2.Inst, PDT, reach))
+          const bool hasRel =
+              lockOrAtomicPair || A1.IsWrite ||
+              hasLocalDataOrControlDependence(A1.Inst, A2.Inst, PDT, reach) ||
+              (!A1.IsWrite && !A2.IsWrite &&
+               haveCommonDownstreamConsumer(A1.Inst, A2.Inst));
+          if (!hasRel)
             continue;
-          if (continuouslyProtectedByOneLock(A1.Inst, A2.Inst, reach))
-            continue;
+
+          const auto continuousLocks =
+              collectContinuousLocks(A1.Inst, A2.Inst, reach);
 
           auto findWitness = [&](const SmallVector<size_t, 8> &pool)
               -> std::pair<const Instruction *, const char *> {
             for (size_t kIdx : pool) {
               const AccessRecord &AK = sharedAccesses[kIdx];
-              if (AK.Inst == A1.Inst || AK.Inst == A2.Inst)
-                continue;
-              if (AK.Func == F1 && !threadSelfOverlaps[A1.Tid])
+              const bool sameStaticInst =
+                  (AK.Inst == A1.Inst || AK.Inst == A2.Inst);
+              // A multi-instance thread function (e.g. worker() spawned twice)
+              // can interleave its own static access instruction from a sibling
+              // thread instance between A1 and A2.
+              if (sameStaticInst &&
+                  !m_mhpAnalysis->mayHappenInParallel(AK.Inst, AK.Inst))
                 continue;
               const char *pat =
                   isUnserializableTriple(A1.IsWrite, AK.IsWrite, A2.IsWrite);
               if (!pat)
                 continue;
-              if (!locationsMayOverlap(A1.Inst, A1.Loc, AK.Inst, AK.Loc))
+              if (continuousLocksExcludeInterleaver(continuousLocks, AK.Inst))
+                continue;
+              if (!locationsMayOverlap(A1.Loc, A1.SizeBytes, AK.Loc,
+                                       AK.SizeBytes))
                 continue;
               if (!(m_mhpAnalysis->mayHappenInParallel(A1.Inst, AK.Inst) ||
                     m_mhpAnalysis->mayHappenInParallel(A2.Inst, AK.Inst)))
                 continue;
-              if (m_happensBeforeAnalysis &&
+              if (m_happensBeforeAnalysis && !sameStaticInst &&
                   (m_happensBeforeAnalysis->happensBefore(AK.Inst, A1.Inst) ||
                    m_happensBeforeAnalysis->happensBefore(A2.Inst, AK.Inst)))
                 continue;
@@ -966,11 +1359,12 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
           if (!witnessInterleaver)
             continue;
 
-          reportedFirst.insert(A1.Inst);
+          if (!reportedFirstPattern.emplace(A1.Inst, patternName).second)
+            continue;
           if (!reportedFuncBasePattern
                    .emplace(F1, A1.Base, patternName)
                    .second) {
-            break;
+            continue;
           }
 
           std::string Desc = std::string("Potential atomicity violation [") +
@@ -986,13 +1380,71 @@ std::vector<ConcurrencyBugReport> AtomicityChecker::checkAtomicityViolations() {
                          "Interleaving concurrent access from another thread");
           report.addStep(A2.Inst, "Second access in atomic region candidate");
           Reports.push_back(std::move(report));
-          break;
         }
       }
     }
   }
 
   return Reports;
+}
+
+// Returns true if two non-write reads A1 and A2 feed a common downstream
+// instruction (classic R-W-R non-repeatable read, e.g. `x + x` or `x == x`).
+bool haveCommonDownstreamConsumer(const Instruction *A1,
+                                  const Instruction *A2) {
+  if (!A1 || !A2 || A1 == A2 || A1->getType()->isVoidTy() ||
+      A2->getType()->isVoidTy() || A1->getFunction() != A2->getFunction())
+    return false;
+
+  auto collectForwardUses = [](const Instruction *root,
+                               DenseSet<const Instruction *> &out) {
+    SmallVector<const Value *, 16> wl;
+    wl.push_back(root);
+    unsigned budget = 32;
+    while (!wl.empty() && budget-- > 0) {
+      const Value *cur = wl.pop_back_val();
+      for (const User *u : cur->users()) {
+        const auto *uInst = dyn_cast<Instruction>(u);
+        if (!uInst || uInst->getFunction() != root->getFunction())
+          continue;
+        if (out.insert(uInst).second &&
+            (isa<CastInst>(uInst) || isa<BinaryOperator>(uInst) ||
+             isa<UnaryOperator>(uInst) || isa<ICmpInst>(uInst) ||
+             isa<FCmpInst>(uInst) || isa<SelectInst>(uInst) ||
+             isa<PHINode>(uInst) || isa<GetElementPtrInst>(uInst))) {
+          wl.push_back(uInst);
+        }
+      }
+    }
+  };
+
+  DenseSet<const Instruction *> uses1;
+  collectForwardUses(A1, uses1);
+  if (uses1.empty())
+    return false;
+
+  SmallVector<const Value *, 16> wl;
+  DenseSet<const Instruction *> seen2;
+  wl.push_back(A2);
+  unsigned budget = 32;
+  while (!wl.empty() && budget-- > 0) {
+    const Value *cur = wl.pop_back_val();
+    for (const User *u : cur->users()) {
+      const auto *uInst = dyn_cast<Instruction>(u);
+      if (!uInst || uInst->getFunction() != A2->getFunction())
+        continue;
+      if (uses1.count(uInst))
+        return true;
+      if (seen2.insert(uInst).second &&
+          (isa<CastInst>(uInst) || isa<BinaryOperator>(uInst) ||
+           isa<UnaryOperator>(uInst) || isa<ICmpInst>(uInst) ||
+           isa<FCmpInst>(uInst) || isa<SelectInst>(uInst) ||
+           isa<PHINode>(uInst) || isa<GetElementPtrInst>(uInst))) {
+        wl.push_back(uInst);
+      }
+    }
+  }
+  return false;
 }
 
 } // namespace concurrency

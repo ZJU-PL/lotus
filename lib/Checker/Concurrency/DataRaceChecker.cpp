@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <deque>
+#include <limits>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
@@ -68,6 +69,32 @@ uint64_t getTypeSizeOrZero(const Type *ty, const DataLayout &DL) {
   return DL.getTypeStoreSize(const_cast<Type *>(ty));
 }
 
+bool isLibcMemOp(const CallBase *cb, bool &isTransfer) {
+  isTransfer = false;
+  if (!cb || isa<MemIntrinsic>(cb)) {
+    return false;
+  }
+  const Function *callee = cb->getCalledFunction();
+  if (!callee || !callee->isDeclaration()) {
+    return false;
+  }
+  StringRef name = callee->getName();
+  if (name == "memcpy" || name == "memmove" || name == "__memcpy_chk" ||
+      name == "__memmove_chk") {
+    if (cb->arg_size() >= 3 && cb->getArgOperand(0)->getType()->isPointerTy() &&
+        cb->getArgOperand(1)->getType()->isPointerTy()) {
+      isTransfer = true;
+      return true;
+    }
+  } else if (name == "memset" || name == "__memset_chk") {
+    if (cb->arg_size() >= 3 && cb->getArgOperand(0)->getType()->isPointerTy()) {
+      isTransfer = false;
+      return true;
+    }
+  }
+  return false;
+}
+
 SmallVector<AccessOperand, 2> getAccessOperands(const Instruction *inst,
                                                 const DataLayout &DL) {
   SmallVector<AccessOperand, 2> ops;
@@ -99,6 +126,18 @@ SmallVector<AccessOperand, 2> getAccessOperands(const Instruction *inst,
     }
     ops.push_back({mtrans->getRawDest(), true, len});
     ops.push_back({mtrans->getRawSource(), false, len});
+  } else if (const auto *cb = dyn_cast<CallBase>(inst)) {
+    bool isTransfer = false;
+    if (isLibcMemOp(cb, isTransfer)) {
+      uint64_t len = 0;
+      if (const auto *ci = dyn_cast_or_null<ConstantInt>(cb->getArgOperand(2))) {
+        len = ci->getZExtValue();
+      }
+      ops.push_back({cb->getArgOperand(0), true, len});
+      if (isTransfer) {
+        ops.push_back({cb->getArgOperand(1), false, len});
+      }
+    }
   }
   return ops;
 }
@@ -247,10 +286,9 @@ bool isIgnorableStructType(const StructType *st) {
       "counting_semaphore",
       "binary_semaphore",
       "jthread",
-      // Atomic and low-level primitives
-      "atomic_flag",
-      "atomic_t",
-      "atomic",
+      // Low-level lock primitives (do NOT ignore atomic structs: non-atomic
+      // accesses to atomic storage are real data races; atomic-atomic pairs are
+      // already filtered by isAtomicOperation).
       "spinlock_t",
       "lock_class_key",
       // File I/O & setjmp buffers
@@ -346,13 +384,58 @@ bool areDisjointConstantOffsetOperands(const AccessOperand &op1,
   }
 
   // Same base object: disjoint if byte intervals [off, off + size) do not
-  // intersect.
+  // intersect (computed without signed integer overflow).
   if (op1.sizeBytes == 0 || op2.sizeBytes == 0) {
     return false;
   }
-  const int64_t end1 = off1 + static_cast<int64_t>(op1.sizeBytes);
-  const int64_t end2 = off2 + static_cast<int64_t>(op2.sizeBytes);
+  constexpr int64_t kMaxI64 = std::numeric_limits<int64_t>::max();
+  if (op1.sizeBytes > static_cast<uint64_t>(kMaxI64) ||
+      op2.sizeBytes > static_cast<uint64_t>(kMaxI64)) {
+    return false;
+  }
+  const int64_t sz1 = static_cast<int64_t>(op1.sizeBytes);
+  const int64_t sz2 = static_cast<int64_t>(op2.sizeBytes);
+  if ((off1 > 0 && off1 > kMaxI64 - sz1) ||
+      (off2 > 0 && off2 > kMaxI64 - sz2)) {
+    return false;
+  }
+  const int64_t end1 = off1 + sz1;
+  const int64_t end2 = off2 + sz2;
   return end1 <= off2 || end2 <= off1;
+}
+
+bool areDistinctSizeOrOffsetSameBaseAtomics(const Instruction *inst1,
+                                             const Instruction *inst2,
+                                             const DataLayout &DL) {
+  const auto ops1 = getAccessOperands(inst1, DL);
+  const auto ops2 = getAccessOperands(inst2, DL);
+  if (ops1.size() != 1 || ops2.size() != 1) {
+    return false;
+  }
+  const AccessOperand &op1 = ops1[0];
+  const AccessOperand &op2 = ops2[0];
+  if (!op1.ptr || !op2.ptr || op1.sizeBytes == 0 || op2.sizeBytes == 0) {
+    return false;
+  }
+  int64_t off1 = 0;
+  int64_t off2 = 0;
+  const Value *b1 = GetPointerBaseWithConstantOffset(stripValue(op1.ptr), off1, DL);
+  const Value *b2 = GetPointerBaseWithConstantOffset(stripValue(op2.ptr), off2, DL);
+  if (!b1 || !b2 || stripValue(b1) != stripValue(b2)) {
+    return false;
+  }
+  // Overlapping atomics on the same base with different sizes or misaligned
+  // offsets are a mixed-size / torn atomic data race in C11/C++11.
+  if (areDisjointConstantOffsetOperands(op1, op2, DL)) {
+    return false;
+  }
+  return off1 != off2 || op1.sizeBytes != op2.sizeBytes;
+}
+
+bool isStaticSharingSupportedInst(const Instruction *inst) {
+  return isa<LoadInst>(inst) || isa<StoreInst>(inst) ||
+         isa<AtomicRMWInst>(inst) || isa<AtomicCmpXchgInst>(inst) ||
+         isa<MemIntrinsic>(inst);
 }
 
 } // namespace
@@ -381,7 +464,9 @@ bool DataRaceChecker::wouldReportDataRaceCore(const Instruction *inst1,
                                               const Instruction *inst2) const {
   if (!isWriteAccess(inst1) && !isWriteAccess(inst2))
     return false;
-  if (isAtomicOperation(inst1) && isAtomicOperation(inst2))
+  if (isAtomicOperation(inst1) && isAtomicOperation(inst2) &&
+      !areDistinctSizeOrOffsetSameBaseAtomics(inst1, inst2,
+                                              m_module.getDataLayout()))
     return false;
   if (!m_mhpAnalysis->mayHappenInParallel(inst1, inst2))
     return false;
@@ -415,7 +500,7 @@ bool DataRaceChecker::wouldReportDataRace(const Instruction *inst1,
         m_threadLocalAnalysis->accessesThreadLocalStorage(inst)) {
       return true;
     }
-    if (m_staticThreadSharingAnalysis &&
+    if (m_staticThreadSharingAnalysis && isStaticSharingSupportedInst(inst) &&
         m_staticThreadSharingAnalysis->classify(inst) ==
             lotus::StaticThreadSharingAnalysis::SharingClassification::
                 DefinitelyThreadLocal) {
@@ -426,7 +511,9 @@ bool DataRaceChecker::wouldReportDataRace(const Instruction *inst1,
 
   if (!isWriteAccess(inst1) && !isWriteAccess(inst2))
     return false;
-  if (isAtomicOperation(inst1) && isAtomicOperation(inst2))
+  if (isAtomicOperation(inst1) && isAtomicOperation(inst2) &&
+      !areDistinctSizeOrOffsetSameBaseAtomics(inst1, inst2,
+                                              m_module.getDataLayout()))
     return false;
   if (isDefinitelyThreadLocalAccess(inst1) ||
       isDefinitelyThreadLocalAccess(inst2)) {
@@ -451,14 +538,20 @@ std::vector<ConcurrencyBugReport> DataRaceChecker::checkDataRaces() {
   std::vector<bool> accessIsWrite(numAccesses, false);
   std::vector<ThreadID> accessThread(numAccesses, 0);
   std::unordered_map<ThreadID, bool> threadSelfOverlaps;
+  constexpr ThreadID kUnknownThread = std::numeric_limits<ThreadID>::max();
   for (size_t idx = 0; idx < numAccesses; ++idx) {
     const Instruction *I = accesses[idx];
     accessIsWrite[idx] = isWriteAccess(I);
     const ThreadID tid = m_mhpAnalysis->getThreadID(I);
     accessThread[idx] = tid;
-    if (threadSelfOverlaps.find(tid) == threadSelfOverlaps.end()) {
-      threadSelfOverlaps.emplace(tid, m_mhpAnalysis->mayHappenInParallel(I, I));
-    }
+    // Aggregate across ALL instructions in `tid` (not just the first) so a
+    // loop-spawned or multi-instance access later in the same thread group is
+    // never masked by an earlier non-overlapping instruction. Also treat
+    // kUnknownThread as self-overlapping because distinct threads may share it.
+    const bool selfOverlap =
+        (tid == kUnknownThread) || m_mhpAnalysis->mayHappenInParallel(I, I);
+    auto &entry = threadSelfOverlaps[tid];
+    entry = entry || selfOverlap;
   }
 
   if (threadSelfOverlaps.size() == 1 && !threadSelfOverlaps.begin()->second) {
@@ -496,6 +589,7 @@ std::vector<ConcurrencyBugReport> DataRaceChecker::checkDataRaces() {
   DenseMap<const Value *, size_t> ptsLocToStorageIdx;
   std::vector<size_t> wideAccesses;
   std::vector<size_t> wideAccessPtsIdx;
+  std::vector<size_t> unknownAliasAccesses;
   std::vector<uint32_t> baseSeenStamp;
   uint32_t curStamp = 0;
 
@@ -512,49 +606,99 @@ std::vector<ConcurrencyBugReport> DataRaceChecker::checkDataRaces() {
       curStamp = 1;
     }
 
+    bool addedToUnknownAlias = false;
+    auto markUnknownAlias = [&]() {
+      if (!addedToUnknownAlias) {
+        addedToUnknownAlias = true;
+        unknownAliasAccesses.push_back(idx);
+      }
+    };
+
     for (const AccessOperand &op : operands) {
       const Value *loc = op.ptr;
       if (!loc)
         continue;
-      const Value *base = getUnderlyingCached(loc);
-      if (!base)
-        continue;
-      const size_t baseId = getBaseId(base);
 
-      if (baseSeenStamp.size() <= baseId)
-        baseSeenStamp.resize(baseId + 1, 0);
-      if (baseSeenStamp[baseId] != curStamp) {
-        baseSeenStamp[baseId] = curStamp;
-        byBase[baseId].push_back(idx);
+      SmallVector<const Value *, 4> underlyingBases;
+      if (loc->getType()->isPointerTy()) {
+        llvm::getUnderlyingObjects(loc, underlyingBases);
+      }
+      if (underlyingBases.empty()) {
+        if (const Value *singleBase = getUnderlyingCached(loc)) {
+          underlyingBases.push_back(singleBase);
+        }
       }
 
-      if (m_aliasAnalysis && base->getType()->isPointerTy() &&
-          !isa<GlobalVariable>(base) && !isa<AllocaInst>(base)) {
-        auto cacheIt = ptsLocToStorageIdx.find(base);
+      for (const Value *base : underlyingBases) {
+        if (!base)
+          continue;
+        const size_t baseId = getBaseId(base);
+
+        if (baseSeenStamp.size() <= baseId)
+          baseSeenStamp.resize(baseId + 1, 0);
+        if (baseSeenStamp[baseId] != curStamp) {
+          baseSeenStamp[baseId] = curStamp;
+          byBase[baseId].push_back(idx);
+        }
+
+        if (isa<GlobalVariable>(base) || isa<AllocaInst>(base)) {
+          continue;
+        }
+
+        // Without alias analysis, or when points-to analysis has no concrete
+        // targets for a non-global/non-alloca pointer, route the access to the
+        // sound unknown-alias fallback so it is compared against all buckets.
+        if (!m_aliasAnalysis || !base->getType()->isPointerTy()) {
+          markUnknownAlias();
+          continue;
+        }
+
+        const Value *ptsKey =
+            (loc != base && loc->getType()->isPointerTy()) ? loc : base;
+        auto cacheIt = ptsLocToStorageIdx.find(ptsKey);
         if (cacheIt == ptsLocToStorageIdx.end()) {
           std::vector<const Value *> pts;
           std::vector<size_t> targetIds;
           DenseSet<size_t> seenTargetIds;
-          if (m_aliasAnalysis->getPointsToSet(base, pts) && !pts.empty()) {
+          bool hasPts =
+              m_aliasAnalysis->getPointsToSet(ptsKey, pts) && !pts.empty();
+          if (!hasPts && ptsKey != base) {
+            pts.clear();
+            hasPts = m_aliasAnalysis->getPointsToSet(base, pts) && !pts.empty();
+          }
+          if (hasPts) {
             targetIds.reserve(std::min<size_t>(pts.size(), 256));
             for (const Value *target : pts) {
-              const Value *targetBase = getUnderlyingCached(target);
-              if (!targetBase)
-                continue;
-              const size_t tid = getBaseId(targetBase);
-              if (seenTargetIds.insert(tid).second) {
-                targetIds.push_back(tid);
+              SmallVector<const Value *, 2> targetBases;
+              if (target && target->getType()->isPointerTy()) {
+                llvm::getUnderlyingObjects(target, targetBases);
+              }
+              if (targetBases.empty()) {
+                if (const Value *tb = getUnderlyingCached(target)) {
+                  targetBases.push_back(tb);
+                }
+              }
+              for (const Value *targetBase : targetBases) {
+                if (!targetBase || isa<ConstantPointerNull>(targetBase) ||
+                    isa<UndefValue>(targetBase))
+                  continue;
+                const size_t tid = getBaseId(targetBase);
+                if (seenTargetIds.insert(tid).second) {
+                  targetIds.push_back(tid);
+                }
               }
             }
           }
           size_t storageIdx = ptsStorage.size();
           ptsStorage.push_back(std::move(targetIds));
-          cacheIt = ptsLocToStorageIdx.try_emplace(base, storageIdx).first;
+          cacheIt = ptsLocToStorageIdx.try_emplace(ptsKey, storageIdx).first;
         }
 
         const size_t storageIdx = cacheIt->second;
         const auto &targetIds = ptsStorage[storageIdx];
-        if (targetIds.size() > kMaxDirectBucketFanout) {
+        if (targetIds.empty()) {
+          markUnknownAlias();
+        } else if (targetIds.size() > kMaxDirectBucketFanout) {
           wideAccesses.push_back(idx);
           wideAccessPtsIdx.push_back(storageIdx);
         } else {
@@ -748,41 +892,11 @@ std::vector<ConcurrencyBugReport> DataRaceChecker::checkDataRaces() {
     std::vector<size_t> wideBucket = wideAccesses;
     checkBucket(wideBucket);
 
-    struct WideRepKey {
-      int compRoot;
-      ThreadID tid;
-      bool isWrite;
-      size_t ptsIdx;
-      bool operator==(const WideRepKey &o) const {
-        return compRoot == o.compRoot && tid == o.tid &&
-               isWrite == o.isWrite && ptsIdx == o.ptsIdx;
-      }
-    };
-    struct WideRepKeyHash {
-      size_t operator()(const WideRepKey &k) const {
-        size_t h = std::hash<int>{}(k.compRoot);
-        h ^= std::hash<ThreadID>{}(k.tid) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        h ^= std::hash<size_t>{}(k.ptsIdx) + 0x9e3779b9 + (h << 6) + (h >> 2);
-        return h ^ (k.isWrite ? 1u : 0u);
-      }
-    };
-    std::unordered_set<WideRepKey, WideRepKeyHash> seenWideReps;
-    seenWideReps.reserve(wideAccesses.size());
-
     for (size_t wi = 0; wi < wideAccesses.size(); ++wi) {
       const size_t wIdx = wideAccesses[wi];
       const bool wIsWrite = accessIsWrite[wIdx];
       const ThreadID wTid = accessThread[wIdx];
       const size_t wPtsIdx = wideAccessPtsIdx[wi];
-      const int compRoot =
-          ufParent[wIdx] >= 0 ? findRoot(static_cast<int>(wIdx)) : -1;
-      const bool hasMustLocks =
-          m_locksetAnalysis &&
-          !m_locksetAnalysis->getMustLockSetAt(accesses[wIdx]).empty();
-      if (compRoot >= 0 && !hasMustLocks &&
-          !seenWideReps.insert({compRoot, wTid, wIsWrite, wPtsIdx}).second) {
-        continue;
-      }
       const bool wSelfOverlap = threadSelfOverlaps[wTid];
       for (size_t targetBaseId : ptsStorage[wPtsIdx]) {
         if (targetBaseId >= byBase.size())
@@ -802,6 +916,27 @@ std::vector<ConcurrencyBugReport> DataRaceChecker::checkDataRaces() {
           if (wouldReportDataRaceCore(accesses[wIdx], accesses[otherIdx])) {
             unite(wIdx, otherIdx);
           }
+        }
+      }
+    }
+  }
+
+  if (!unknownAliasAccesses.empty()) {
+    for (size_t uIdx : unknownAliasAccesses) {
+      const bool uIsWrite = accessIsWrite[uIdx];
+      const ThreadID uTid = accessThread[uIdx];
+      const bool uSelfOverlap = threadSelfOverlaps[uTid];
+      for (size_t otherIdx = 0; otherIdx < numAccesses; ++otherIdx) {
+        if (otherIdx == uIdx)
+          continue;
+        if (!uIsWrite && !accessIsWrite[otherIdx])
+          continue;
+        if (accessThread[otherIdx] == uTid && !uSelfOverlap)
+          continue;
+        if (inSameComponent(uIdx, otherIdx))
+          continue;
+        if (wouldReportDataRaceCore(accesses[uIdx], accesses[otherIdx])) {
+          unite(uIdx, otherIdx);
         }
       }
     }
@@ -888,7 +1023,7 @@ void DataRaceChecker::collectVariableAccesses(
           m_threadLocalAnalysis->accessesThreadLocalStorage(inst)) {
         continue;
       }
-      if (m_staticThreadSharingAnalysis &&
+      if (m_staticThreadSharingAnalysis && isStaticSharingSupportedInst(inst) &&
           m_staticThreadSharingAnalysis->classify(inst) ==
               lotus::StaticThreadSharingAnalysis::SharingClassification::
                   DefinitelyThreadLocal) {
@@ -896,7 +1031,14 @@ void DataRaceChecker::collectVariableAccesses(
       }
 
       // Keep the instruction if ANY operand may access non-private, non-sync
-      // shared memory.
+      // shared memory. Do not suppress whole-struct bulk memory ops (memcpy /
+      // memmove / memset) solely because a sync primitive lives at offset 0.
+      const bool isBulkMemOp =
+          isa<MemIntrinsic>(inst) ||
+          (isa<CallBase>(inst) && [&]() {
+            bool isTransfer = false;
+            return isLibcMemOp(cast<CallBase>(inst), isTransfer);
+          }());
       bool hasCandidateOperand = false;
       for (const AccessOperand &op : operands) {
         const Value *memLoc = op.ptr;
@@ -904,13 +1046,24 @@ void DataRaceChecker::collectVariableAccesses(
           continue;
         if (isOpenMPPrivateLikeAccess(inst, memLoc))
           continue;
-        if (isSyncObjectAccess(memLoc))
+        if (!isBulkMemOp && isSyncObjectAccess(memLoc))
           continue;
-        if (isIgnorableAccessForRace(inst, memLoc))
+        if (!isBulkMemOp && isIgnorableAccessForRace(inst, memLoc))
           continue;
         if (m_escapeAnalysis && !m_escapeAnalysis->isEscaped(memLoc)) {
-          const Value *baseObj = getUnderlyingObject(memLoc->stripPointerCasts());
-          if (isa_and_nonnull<AllocaInst>(baseObj)) {
+          SmallVector<const Value *, 4> objs;
+          if (memLoc->getType()->isPointerTy()) {
+            getUnderlyingObjects(memLoc->stripPointerCasts(), objs);
+          }
+          bool allUnescapedAllocas = !objs.empty();
+          for (const Value *obj : objs) {
+            if (!isa_and_nonnull<AllocaInst>(obj) ||
+                m_escapeAnalysis->isEscaped(obj)) {
+              allUnescapedAllocas = false;
+              break;
+            }
+          }
+          if (allUnescapedAllocas) {
             continue;
           }
         }
@@ -948,11 +1101,17 @@ bool DataRaceChecker::isOpenMPPrivateLikeAccess(const Instruction *inst,
     base = stripValue(loc);
   }
 
+  // Require at least one matching task AND that EVERY task executing `func`
+  // classifies this base/offset as private-like (otherwise another task site
+  // invoking `func` with a shared capture can still race).
+  bool sawMatchingTask = false;
   for (const auto &task_uptr : semantics->getTasks()) {
     const OpenMP::Task *task = task_uptr.get();
     if (!task || task->task_function != func) {
       continue;
     }
+    sawMatchingTask = true;
+    bool taskProvesPrivate = false;
     for (const OpenMP::DataSharingEntry &entry : task->data_sharing_entries) {
       if (!isPrivateLike(entry.attribute) || !entry.canonical_base) {
         continue;
@@ -960,13 +1119,17 @@ bool DataRaceChecker::isOpenMPPrivateLikeAccess(const Instruction *inst,
       if (entry.canonical_base != base) {
         continue;
       }
-      if (entry.has_precise_offset && precise && entry.offset != offset) {
+      if (entry.has_precise_offset && (!precise || entry.offset != offset)) {
         continue;
       }
-      return true;
+      taskProvesPrivate = true;
+      break;
+    }
+    if (!taskProvesPrivate) {
+      return false;
     }
   }
-  return false;
+  return sawMatchingTask;
 }
 
 bool DataRaceChecker::mayAccessSameLocation(const Instruction *inst1,
@@ -1069,14 +1232,28 @@ bool DataRaceChecker::mayAlias(const Value *v1, const Value *v2) const {
 }
 
 bool DataRaceChecker::isMemoryAccess(const Instruction *inst) const {
-  return isa<LoadInst>(inst) || isa<StoreInst>(inst) ||
-         isa<AtomicRMWInst>(inst) || isa<AtomicCmpXchgInst>(inst) ||
-         isa<MemIntrinsic>(inst);
+  if (isa<LoadInst>(inst) || isa<StoreInst>(inst) ||
+      isa<AtomicRMWInst>(inst) || isa<AtomicCmpXchgInst>(inst) ||
+      isa<MemIntrinsic>(inst)) {
+    return true;
+  }
+  if (const auto *cb = dyn_cast_or_null<CallBase>(inst)) {
+    bool isTransfer = false;
+    return isLibcMemOp(cb, isTransfer);
+  }
+  return false;
 }
 
 bool DataRaceChecker::isWriteAccess(const Instruction *inst) const {
-  return isa<StoreInst>(inst) || isa<AtomicRMWInst>(inst) ||
-         isa<AtomicCmpXchgInst>(inst) || isa<MemIntrinsic>(inst);
+  if (isa<StoreInst>(inst) || isa<AtomicRMWInst>(inst) ||
+      isa<AtomicCmpXchgInst>(inst) || isa<MemIntrinsic>(inst)) {
+    return true;
+  }
+  if (const auto *cb = dyn_cast_or_null<CallBase>(inst)) {
+    bool isTransfer = false;
+    return isLibcMemOp(cb, isTransfer);
+  }
+  return false;
 }
 
 bool DataRaceChecker::isAtomicOperation(const Instruction *inst) const {
@@ -1106,6 +1283,11 @@ const Value *DataRaceChecker::getMemoryLocation(const Instruction *inst) const {
     return cmpxchg->getPointerOperand();
   if (const auto *mi = dyn_cast<MemIntrinsic>(inst))
     return mi->getRawDest();
+  if (const auto *cb = dyn_cast<CallBase>(inst)) {
+    bool isTransfer = false;
+    if (isLibcMemOp(cb, isTransfer))
+      return cb->getArgOperand(0);
+  }
   return nullptr;
 }
 
@@ -1179,7 +1361,7 @@ void DataRaceChecker::buildSyncObjectSet() {
         }
       }
 
-      if (v)
+      if (v && v->getType()->isPointerTy())
         m_syncObjects.insert(v->stripPointerCasts());
     }
   }
@@ -1233,6 +1415,40 @@ std::string DataRaceChecker::getAccessPath(const Instruction *inst) const {
   }
   os << " <" << getInstructionLocation(inst) << ">";
   return os.str();
+}
+
+bool areDistinctSizeOrOffsetSameBaseAtomics(const Instruction *inst1,
+                                             const Instruction *inst2,
+                                             const DataLayout &DL) {
+  const auto ops1 = getAccessOperands(inst1, DL);
+  const auto ops2 = getAccessOperands(inst2, DL);
+  if (ops1.size() != 1 || ops2.size() != 1) {
+    return false;
+  }
+  const AccessOperand &op1 = ops1[0];
+  const AccessOperand &op2 = ops2[0];
+  if (!op1.ptr || !op2.ptr || op1.sizeBytes == 0 || op2.sizeBytes == 0) {
+    return false;
+  }
+  int64_t off1 = 0;
+  int64_t off2 = 0;
+  const Value *b1 = GetPointerBaseWithConstantOffset(stripValue(op1.ptr), off1, DL);
+  const Value *b2 = GetPointerBaseWithConstantOffset(stripValue(op2.ptr), off2, DL);
+  if (!b1 || !b2 || stripValue(b1) != stripValue(b2)) {
+    return false;
+  }
+  // Overlapping atomics on the same base with different sizes or misaligned
+  // offsets are a mixed-size / torn atomic data race in C11/C++11.
+  if (areDisjointConstantOffsetOperands(op1, op2, DL)) {
+    return false;
+  }
+  return off1 != off2 || op1.sizeBytes != op2.sizeBytes;
+}
+
+bool isStaticSharingSupportedInst(const Instruction *inst) {
+  return isa<LoadInst>(inst) || isa<StoreInst>(inst) ||
+         isa<AtomicRMWInst>(inst) || isa<AtomicCmpXchgInst>(inst) ||
+         isa<MemIntrinsic>(inst);
 }
 
 } // namespace concurrency

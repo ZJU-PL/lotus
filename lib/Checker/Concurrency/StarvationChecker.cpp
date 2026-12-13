@@ -81,10 +81,14 @@ StarvationChecker::StarvationChecker(llvm::Module &module,
                                      mhp::LockSetAnalysis &locks)
     : module_(module), locks_(locks), threadAPI_(ThreadAPI::getThreadAPI()),
       blockingFunctions_{
-          "sleep",    "usleep",       "nanosleep",  "read",         "recv",
-          "recvfrom", "recvmsg",      "accept",     "accept4",      "poll",
-          "select",   "pselect",      "epoll_wait", "pthread_join", "thrd_join",
-          "sem_wait", "sem_timedwait"} {}
+          "sleep",       "usleep",       "nanosleep",   "read",
+          "pread",       "write",        "pwrite",      "recv",
+          "recvfrom",    "recvmsg",      "send",        "sendto",
+          "sendmsg",     "accept",       "accept4",     "connect",
+          "poll",        "ppoll",        "select",      "pselect",
+          "epoll_wait",  "epoll_pwait",  "waitpid",     "wait4",
+          "flock",       "fsync",        "fdatasync",   "pthread_join",
+          "thrd_join",   "sem_wait",     "sem_timedwait"} {}
 
 void StarvationChecker::addBlockingFunction(std::string name) {
   blockingFunctions_.insert(std::move(name));
@@ -141,8 +145,18 @@ StarvationChecker::analyze(const llvm::Function &function) const {
     lock = canonical(lock);
     if (!lock)
       return;
-    state.released.erase(lock);
-    state.mayReleased.erase(lock);
+    for (auto it = state.released.begin(); it != state.released.end();) {
+      if (locks_.locksMustMatch(*it, lock))
+        it = state.released.erase(it);
+      else
+        ++it;
+    }
+    for (auto it = state.mayReleased.begin(); it != state.mayReleased.end();) {
+      if (locks_.locksMustMatch(*it, lock))
+        it = state.mayReleased.erase(it);
+      else
+        ++it;
+    }
     auto inserted = state.held.emplace(lock, site);
     if (conditionalAcquire) {
       if (inserted.second) {
@@ -234,19 +248,23 @@ StarvationChecker::analyze(const llvm::Function &function) const {
         pair.nonblockingLock = threadAPI_->isTryLock(call);
         emit(std::move(pair));
         // The lockset service handles RAII constructors, wrapper objects and
-        // try-lock status. A try-lock can be held on a feasible success path.
+        // try-lock status. A try-lock can be held on a feasible success path,
+        // so mark conditional acquisitions accurately in the summary domain.
+        const bool condAcq =
+            threadAPI_->isConditionalLockAcquire(call) ||
+            threadAPI_->isTryLock(call);
         auto underlying =
             call->arg_empty()
                 ? std::vector<mhp::LockID>{}
                 : locks_.getUnderlyingRAIILocks(call, call->getArgOperand(0));
         if (!underlying.empty()) {
           for (const auto *lock : underlying)
-            acquire(state, lock, call);
+            acquire(state, lock, call, condAcq);
         } else {
           const auto *lock = locks_.getLockValue(call);
           if (const auto *wrapperLock = locks_.getCppWrapperLockValue(call))
             lock = wrapperLock;
-          acquire(state, lock, call);
+          acquire(state, lock, call, condAcq);
         }
         continue;
       }
@@ -278,10 +296,26 @@ StarvationChecker::analyze(const llvm::Function &function) const {
         emit(std::move(pair));
         continue; // The waited mutex is reacquired on return.
       }
+      auto isBlockingThreadAPI = [&](const llvm::CallBase *cb) -> bool {
+        if (!threadAPI_ || !cb)
+          return false;
+        if (threadAPI_->isTDJoin(cb) || threadAPI_->isTDBarWait(cb))
+          return true;
+        const ThreadAPI::TD_TYPE ty = threadAPI_->getType(cb);
+        return ty == ThreadAPI::TD_FUTURE_GET ||
+               ty == ThreadAPI::TD_FUTURE_WAIT ||
+               ty == ThreadAPI::TD_ATOMIC_WAIT ||
+               ty == ThreadAPI::TD_LATCH_WAIT ||
+               ty == ThreadAPI::TD_LATCH_ARRIVE_WAIT ||
+               ty == ThreadAPI::TD_BARRIER_ARRIVE_WAIT ||
+               ty == ThreadAPI::TD_BARRIER_WAIT_CPP20 ||
+               ty == ThreadAPI::TD_SEMAPHORE_ACQUIRE;
+      };
       if (!target || target->hasFnAttribute("lotus.arbitrary-code")) {
         emit(makePair(EventKind::Callback));
       } else if (blockingNames.count(target->getName()) ||
-                 target->hasFnAttribute("lotus.may-block")) {
+                 target->hasFnAttribute("lotus.may-block") ||
+                 isBlockingThreadAPI(call)) {
         emit(makePair(EventKind::BlockingCall));
       }
       auto found = summaries_.find(target);

@@ -153,6 +153,7 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
     bool hasRAIICtor = false;
     std::unordered_set<LockID> locallyAcquiredLocks;
     std::unordered_set<LockID> locallyAcquiredByNonTryLock;
+    std::unordered_set<LockID> locallyAcquiredByTryLock;
     std::unordered_set<LockID> locallyAcquiredParamLocks;
 
     for (inst_iterator J = inst_begin(func), E = inst_end(func); J != E; ++J) {
@@ -163,7 +164,9 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
         if (LockID l = m_locksetAnalysis->getLockValue(I)) {
           LockID canon = m_locksetAnalysis->getCanonicalLock(l);
           locallyAcquiredLocks.insert(canon);
-          if (!m_threadAPI->isTryLock(I)) {
+          if (m_threadAPI->isTryLock(I)) {
+            locallyAcquiredByTryLock.insert(canon);
+          } else {
             locallyAcquiredByNonTryLock.insert(canon);
           }
           if ((rawLock && isParameterDerivedLock(rawLock, func)) ||
@@ -254,17 +257,28 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
             (func.hasAddressTaken() ||
              (!func.hasLocalLinkage() && getDirectCallSites().empty()));
 
-        // Report unlock-without-lock only when LockSetAnalysis proves the lock
-        // is not even in the may-lockset here AND no caller holds the lock when
-        // invoking this helper function.
-        if (!isUnlockWrapper && !m_locksetAnalysis->mayHoldLock(inst, lock) &&
-            !callerMayHoldLock(lock)) {
-          ConcurrencyBugReport report(ConcurrencyBugType::LOCK_MISMATCH,
-                                      "Unlock called without holding the lock",
-                                      BugDescription::BI_HIGH,
-                                      BugDescription::BC_ERROR);
-          report.addStep(inst, "Unlock operation without matching held lock");
-          reports.push_back(std::move(report));
+        // Report definite unlock-without-lock when not even in the may-lockset
+        // (and no caller holds it), and path-sensitive warning when may-held on
+        // some paths but not must-held on all paths.
+        if (!isUnlockWrapper && !callerMayHoldLock(lock)) {
+          if (!m_locksetAnalysis->mayHoldLock(inst, lock)) {
+            ConcurrencyBugReport report(
+                ConcurrencyBugType::LOCK_MISMATCH,
+                "Unlock called without holding the lock",
+                BugDescription::BI_HIGH, BugDescription::BC_ERROR);
+            report.addStep(inst, "Unlock operation without matching held lock");
+            reports.push_back(std::move(report));
+          } else if (!m_locksetAnalysis->mustHoldLock(inst, lock)) {
+            ConcurrencyBugReport report(
+                ConcurrencyBugType::LOCK_MISMATCH,
+                "Potential unlock without holding the lock on an execution "
+                "path",
+                BugDescription::BI_MEDIUM, BugDescription::BC_WARNING);
+            report.addStep(
+                inst,
+                "Unlock operation reachable on a path where lock is not held");
+            reports.push_back(std::move(report));
+          }
         }
       } else if (m_threadAPI->isTDAcquire(inst)) {
         // Non-blocking try-locks and shared read-locks do not self-deadlock on
@@ -293,6 +307,15 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
               "Double lock: attempting to acquire a lock already held",
               BugDescription::BI_HIGH, BugDescription::BC_ERROR);
           report.addStep(inst, "Second acquisition of already-held lock");
+          reports.push_back(std::move(report));
+        } else if (m_locksetAnalysis->mayHoldLock(inst, lock)) {
+          ConcurrencyBugReport report(
+              ConcurrencyBugType::LOCK_MISMATCH,
+              "Potential double lock: attempting to acquire a lock that may "
+              "already be held",
+              BugDescription::BI_MEDIUM, BugDescription::BC_WARNING);
+          report.addStep(inst,
+                         "Acquisition reachable on a path where lock is held");
           reports.push_back(std::move(report));
         }
       }
@@ -365,6 +388,15 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
         LockID canon = m_locksetAnalysis->getCanonicalLock(lock);
         if (!canon)
           return false;
+        bool acquiredByTry = false;
+        for (LockID tryLock : locallyAcquiredByTryLock) {
+          if (m_locksetAnalysis->locksMustMatch(canon, tryLock)) {
+            acquiredByTry = true;
+            break;
+          }
+        }
+        if (!acquiredByTry)
+          return false;
         for (LockID nonTry : locallyAcquiredByNonTryLock) {
           if (m_locksetAnalysis->locksMustMatch(canon, nonTry))
             return false;
@@ -372,7 +404,16 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
         return true;
       };
 
-      auto isLocallyAcquired = [&](LockID lock) -> bool {
+      LockSet entryMayLocks;
+      if (!func.empty() && !func.getEntryBlock().empty()) {
+        entryMayLocks =
+            m_locksetAnalysis->getMayLockSetAt(&func.getEntryBlock().front());
+      }
+
+      // Include locks acquired directly in `func` OR transitively via a callee
+      // acquire wrapper (as long as the lock was not already held at `func`
+      // entry), so leaks via wrapper functions are caught at the caller.
+      auto isAcquiredInFuncOrCallee = [&](LockID lock) -> bool {
         LockID canon = m_locksetAnalysis->getCanonicalLock(lock);
         if (!canon)
           return false;
@@ -380,7 +421,11 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
           if (m_locksetAnalysis->locksMustMatch(canon, local))
             return true;
         }
-        return false;
+        for (LockID entryLock : entryMayLocks) {
+          if (m_locksetAnalysis->locksMustMatch(canon, entryLock))
+            return false;
+        }
+        return true;
       };
 
       for (const Instruction *term : normalReturns) {
@@ -388,7 +433,7 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
         LockSet mayHeld = m_locksetAnalysis->getMayLockSetAt(term);
 
         for (LockID lock : mayHeld) {
-          if (!lock || !isLocallyAcquired(lock))
+          if (!lock || !isAcquiredInFuncOrCallee(lock))
             continue;
           if (isIntentionalAcquireWrapper(lock) ||
               isIntentionalTryLockWrapper(lock))
@@ -404,17 +449,34 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
             continue;
           }
 
-          // Merged-return early-exit leak detection: if `lock` is in mayHeld
-          // at a return block AND at least one incoming predecessor edge enters
-          // the return block while definitely holding `lock`, that path leaked
-          // the lock without unlocking.
+          // Merged-return early-exit leak detection: walk backward from the
+          // return block along predecessors where `lock` is may-held; if any
+          // reaching block definitely holds `lock` at its terminator without
+          // releasing it, an early-exit path leaked the lock even across
+          // intermediate merge/cleanup blocks.
           const BasicBlock *retBB = term->getParent();
           bool hasLeakingPredecessor = false;
-          for (const BasicBlock *pred : predecessors(retBB)) {
-            const Instruction *predTerm = pred ? pred->getTerminator() : nullptr;
-            if (predTerm && m_locksetAnalysis->mustHoldLock(predTerm, lock)) {
-              hasLeakingPredecessor = true;
-              break;
+          std::deque<const BasicBlock *> revWorklist;
+          std::unordered_set<const BasicBlock *> revVisited;
+          revWorklist.push_back(retBB);
+          revVisited.insert(retBB);
+          while (!revWorklist.empty() && !hasLeakingPredecessor) {
+            const BasicBlock *curBB = revWorklist.front();
+            revWorklist.pop_front();
+            for (const BasicBlock *pred : predecessors(curBB)) {
+              const Instruction *predTerm =
+                  pred ? pred->getTerminator() : nullptr;
+              if (!predTerm)
+                continue;
+              if (m_locksetAnalysis->mustHoldLock(predTerm, lock)) {
+                hasLeakingPredecessor = true;
+                break;
+              }
+              if (totalRel > 0 &&
+                  m_locksetAnalysis->mayHoldLock(predTerm, lock) &&
+                  revVisited.insert(pred).second) {
+                revWorklist.push_back(pred);
+              }
             }
           }
           if (hasLeakingPredecessor) {
@@ -430,14 +492,23 @@ std::vector<ConcurrencyBugReport> LockMismatchChecker::checkLockMisuse() {
 
       for (const Instruction *term : unwindExits) {
         LockSet mustHeld = m_locksetAnalysis->getMustLockSetAt(term);
-        for (LockID lock : mustHeld) {
-          if (!lock || !isLocallyAcquired(lock))
+        LockSet mayHeld = m_locksetAnalysis->getMayLockSetAt(term);
+        for (LockID lock : mayHeld) {
+          if (!lock || !isAcquiredInFuncOrCallee(lock))
             continue;
+          const bool definite = mustHeld.count(lock) != 0;
           ConcurrencyBugReport report(
               ConcurrencyBugType::LOCK_MISMATCH,
-              "Lock leak: function unwinds via exception with lock held",
-              BugDescription::BI_HIGH, BugDescription::BC_ERROR);
-          report.addStep(term, "Exceptional exit while holding lock");
+              definite
+                  ? "Lock leak: function unwinds via exception with lock held"
+                  : "Lock leak: function may unwind via exception with lock "
+                    "held",
+              definite ? BugDescription::BI_HIGH : BugDescription::BI_MEDIUM,
+              definite ? BugDescription::BC_ERROR : BugDescription::BC_WARNING);
+          report.addStep(term, definite
+                                   ? "Exceptional exit while holding lock"
+                                   : "Exceptional exit reachable while holding "
+                                     "lock");
           reports.push_back(std::move(report));
         }
       }
