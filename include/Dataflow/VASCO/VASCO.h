@@ -2,7 +2,10 @@
 
 #include "Dataflow/VASCO/Adapters/LLVM/DefaultLLVMProgramRepresentation.h"
 #include "Dataflow/VASCO/Analyses/LLVMCopyConstantAnalysis.h"
+#include "Dataflow/VASCO/Analyses/LLVMFullConstantPropagation.h"
+#include "Dataflow/VASCO/Analyses/LLVMKnownBitsAnalysis.h"
 #include "Dataflow/VASCO/Analyses/LLVMLiveVariablesAnalysis.h"
+#include "Dataflow/VASCO/Analyses/LLVMMustDereferenceAnalysis.h"
 #include "Dataflow/VASCO/Analyses/LLVMNullnessAnalysis.h"
 #include "Dataflow/VASCO/Analyses/LLVMPointsToAnalysis.h"
 #include "Dataflow/VASCO/Analyses/LLVMSignAnalysis.h"
@@ -16,6 +19,5 @@
 #include "Dataflow/VASCO/Core/ProgramRepresentation.h"
 #include "Dataflow/VASCO/Solver/BackwardInterProceduralAnalysis.h"
 #include "Dataflow/VASCO/Solver/ForwardInterProceduralAnalysis.h"
-#include "Dataflow/VASCO/Solver/OldForwardInterProceduralAnalysis.h"
 #include "Dataflow/VASCO/Support/LLVMPointsToMemory.h"
 #include "Dataflow/VASCO/Support/LLVMPointsToTypes.h"

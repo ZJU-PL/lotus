@@ -297,8 +297,7 @@ protected:
     }
 
     MayChangeTopContext = true;
-    const auto MaybeTargets = this->programRepresentation().resolveTargets(
-        CurrentContext->getMethod(), Node);
+    const auto MaybeTargets = resolveCallTargets(CurrentContext, Node, In);
     if (!MaybeTargets.has_value()) {
       this->addTransition(CallSiteType(CurrentContext, Node), nullptr);
       return unknownCallFlowFunction(CurrentContext, Node, In);
@@ -336,7 +335,7 @@ protected:
     if (Hit) {
       return this->meet(Out, callLocalFlowFunction(CurrentContext, Node, In));
     }
-    return callLocalFlowFunction(CurrentContext, Node, In);
+    return unresolvedCallFlowFunction(CurrentContext, Node, In);
   }
 
   std::optional<std::size_t>
@@ -504,6 +503,15 @@ protected:
   virtual A unknownCallFlowFunction(ContextPtr Context, const N &Node,
                                     const A &InValue) {
     return callLocalFlowFunction(Context, Node, InValue);
+  }
+  virtual A unresolvedCallFlowFunction(ContextPtr Context, const N &Node,
+                                       const A &InValue) {
+    return callLocalFlowFunction(Context, Node, InValue);
+  }
+  virtual std::optional<std::vector<M>>
+  resolveCallTargets(ContextPtr Context, const N &Node, const A &) {
+    return this->programRepresentation().resolveTargets(Context->getMethod(),
+                                                        Node);
   }
 };
 

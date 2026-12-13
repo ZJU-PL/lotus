@@ -1,5 +1,7 @@
 #include "Dataflow/VASCO/Analyses/LLVMPointsToAnalysis.h"
 
+#include <algorithm>
+
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/GlobalVariable.h>
 #include <llvm/IR/Operator.h>
@@ -60,9 +62,9 @@ PointsToAnalysis::DomainType PointsToAnalysis::meet(const DomainType &LHS,
   return Result;
 }
 
-std::optional<PointsToAnalysis::DomainType>
-PointsToAnalysis::flowFunction(ContextPtr Context, const NodeType &Node,
-                               const DomainType &InValue) {
+PointsToAnalysis::DomainType
+PointsToAnalysis::normalFlowFunction(ContextPtr Context, const NodeType &Node,
+                                     const DomainType &InValue) {
   const auto ContextId = Context != nullptr ? Context->getId() : 0;
 
   switch (Node->getOpcode()) {
@@ -72,29 +74,6 @@ PointsToAnalysis::flowFunction(ContextPtr Context, const NodeType &Node,
     OutValue.assign(PointsToValue::forValue(Alloca),
                     singletonLocation(classifyObject(Alloca, ContextId)));
     return OutValue;
-  }
-
-  case llvm::Instruction::Call:
-  case llvm::Instruction::Invoke:
-  case llvm::Instruction::CallBr: {
-    auto *Call = llvm::cast<llvm::CallBase>(Node);
-    if (CachedDataLayout != nullptr) {
-      const auto &Info = getExternalCallInfo(Call);
-      if (Info.IsRealloc) {
-        DomainType OutValue = copy(InValue);
-        if (handleReallocCall(*Call, OutValue, InValue, ContextId)) {
-          return OutValue;
-        }
-      }
-      if (Info.Summary.Effect != ExternalCallEffect::Unknown) {
-        DomainType OutValue = copy(InValue);
-        if (handleExternalCall(*Call, Info.Summary, OutValue, InValue,
-                               ContextId)) {
-          return OutValue;
-        }
-      }
-    }
-    return flowCall(Context, Node, InValue);
   }
 
   case llvm::Instruction::Load: {
@@ -138,6 +117,149 @@ PointsToAnalysis::flowFunction(ContextPtr Context, const NodeType &Node,
   }
 }
 
+PointsToAnalysis::ResolverReturn
+PointsToAnalysis::resolveCallTargets(ContextPtr Context, const NodeType &Node,
+                                     const DomainType &InValue) {
+  auto *Call = llvm::dyn_cast<llvm::CallBase>(Node);
+  if (Call == nullptr) {
+    return std::vector<MethodType>{};
+  }
+
+  if (CachedDataLayout != nullptr) {
+    const auto Info = getExternalCallInfo(Call);
+    if (Info.IsRealloc && !Call->arg_empty() &&
+        Call->getType()->isPointerTy()) {
+      return std::vector<MethodType>{};
+    }
+    if (Info.Summary.Effect != ExternalCallEffect::Unknown) {
+      return std::vector<MethodType>{};
+    }
+  }
+
+  auto Targets = Program.resolveTargets(Context->getMethod(), Node);
+  if ((!Targets.has_value() || Targets->empty()) && Call->isIndirectCall()) {
+    Targets = resolveIndirectTargets(Call, InValue);
+  }
+  if (Targets.has_value()) {
+    Targets->erase(std::remove(Targets->begin(), Targets->end(), nullptr),
+                   Targets->end());
+  }
+  return Targets;
+}
+
+PointsToAnalysis::DomainType PointsToAnalysis::callEntryFlowFunction(
+    ContextPtr, const MethodType &TargetMethod, const NodeType &Node,
+    const DomainType &InValue) {
+  DomainType EntryValue = getSeededGlobals();
+  auto *Call = llvm::dyn_cast<llvm::CallBase>(Node);
+  if (Call == nullptr || TargetMethod == nullptr) {
+    return EntryValue;
+  }
+
+  auto *ArgIt = TargetMethod->arg_begin();
+  for (unsigned I = 0; I < Call->arg_size() && ArgIt != TargetMethod->arg_end();
+       ++I, ++ArgIt) {
+    if (!isPointerLike(&*ArgIt)) {
+      continue;
+    }
+    EntryValue.assign(PointsToValue::forValue(&*ArgIt),
+                      pointsToSetOfValue(Call->getArgOperand(I), InValue));
+  }
+
+  return EntryValue;
+}
+
+PointsToAnalysis::DomainType PointsToAnalysis::callExitFlowFunction(
+    ContextPtr Context, const MethodType &TargetMethod, const NodeType &Node,
+    const DomainType &ExitValue) {
+  DomainType Returned = topValue();
+  auto *Call = llvm::dyn_cast<llvm::CallBase>(Node);
+  if (Call == nullptr) {
+    return Returned;
+  }
+
+  const auto ContextId = Context != nullptr ? Context->getId() : 0;
+  if (Program.isPhantomMethod(TargetMethod)) {
+    const auto &InValue = Context->getValueBefore(Node);
+    if (CachedDataLayout != nullptr) {
+      const auto Info = getExternalCallInfo(Call);
+      if (Info.Summary.Effect != ExternalCallEffect::Unknown) {
+        Returned = InValue;
+        if (handleExternalCall(*Call, Info.Summary, Returned, InValue,
+                               ContextId)) {
+          return Returned;
+        }
+      }
+    }
+    Returned = InValue;
+    summarizeUnknownCallEffects(*Call, Returned, InValue, ContextId);
+    return Returned;
+  }
+
+  if (Call->getType()->isPointerTy()) {
+    Returned.assign(PointsToValue::forValue(Call),
+                    ExitValue.pointsTo(PointsToValue::returnValue()));
+  }
+
+  for (const auto &Entry : ExitValue.getRoots()) {
+    if (!Entry.first.IsReturnValue && Entry.first.Value != nullptr &&
+        llvm::isa<llvm::GlobalVariable>(Entry.first.Value)) {
+      Returned.assign(Entry.first, Entry.second);
+    }
+  }
+  Returned.unionMemoryFrom(ExitValue);
+  return Returned;
+}
+
+PointsToAnalysis::DomainType
+PointsToAnalysis::callLocalFlowFunction(ContextPtr Context,
+                                        const NodeType &Node,
+                                        const DomainType &InValue) {
+  const auto ContextId = Context != nullptr ? Context->getId() : 0;
+  if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Node);
+      Call != nullptr && CachedDataLayout != nullptr) {
+    const auto Info = getExternalCallInfo(Call);
+    if (Info.IsRealloc && !Call->arg_empty() &&
+        Call->getType()->isPointerTy()) {
+      DomainType OutValue = copy(InValue);
+      if (handleReallocCall(*Call, OutValue, InValue, ContextId)) {
+        return OutValue;
+      }
+    }
+    if (Info.Summary.Effect != ExternalCallEffect::Unknown) {
+      DomainType OutValue = copy(InValue);
+      if (handleExternalCall(*Call, Info.Summary, OutValue, InValue,
+                             ContextId)) {
+        return OutValue;
+      }
+    }
+  }
+
+  DomainType AfterCall = copy(InValue);
+  if (isPointerLike(Node)) {
+    AfterCall.erase(PointsToValue::forValue(Node));
+  }
+  return AfterCall;
+}
+
+PointsToAnalysis::DomainType
+PointsToAnalysis::unknownCallFlowFunction(ContextPtr Context,
+                                          const NodeType &Node,
+                                          const DomainType &InValue) {
+  DomainType Unknown = copy(InValue);
+  if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Node)) {
+    summarizeUnknownCallEffects(*Call, Unknown, InValue,
+                                Context != nullptr ? Context->getId() : 0);
+  }
+  return Unknown;
+}
+
+PointsToAnalysis::DomainType
+PointsToAnalysis::unresolvedCallFlowFunction(ContextPtr, const NodeType &,
+                                             const DomainType &) {
+  return topValue();
+}
+
 bool PointsToAnalysis::isPointerLike(const llvm::Value *Value) const {
   return Value != nullptr && Value->getType()->isPointerTy();
 }
@@ -146,7 +268,17 @@ const llvm::DataLayout *PointsToAnalysis::dataLayout() const {
   return CachedDataLayout;
 }
 
-const PointsToAnalysis::DomainType &PointsToAnalysis::getSeededGlobals() const {
+PointsToAnalysis::DomainType PointsToAnalysis::getSeededGlobals() const {
+  if (this->ParallelExecutionActive) {
+    std::lock_guard<std::mutex> Lock(CacheMutex);
+    if (!CachedGlobalState.has_value()) {
+      DomainType Seeded;
+      seedGlobals(Seeded);
+      CachedGlobalState = std::move(Seeded);
+    }
+    return *CachedGlobalState;
+  }
+
   if (!CachedGlobalState.has_value()) {
     DomainType Seeded;
     seedGlobals(Seeded);
@@ -155,63 +287,89 @@ const PointsToAnalysis::DomainType &PointsToAnalysis::getSeededGlobals() const {
   return *CachedGlobalState;
 }
 
-const PointsToAnalysis::CachedExternalCallInfo &
+PointsToAnalysis::CachedExternalCallInfo
 PointsToAnalysis::getExternalCallInfo(const llvm::CallBase *Call) const {
-  auto It = ExternalCallCache.find(Call);
-  if (It != ExternalCallCache.end()) {
-    return It->second;
-  }
+  auto LookupOrCompute = [&]() -> CachedExternalCallInfo {
+    auto It = ExternalCallCache.find(Call);
+    if (It != ExternalCallCache.end()) {
+      return It->second;
+    }
 
-  CachedExternalCallInfo Info;
-  if (CachedDataLayout != nullptr && Call != nullptr) {
-    MemoryModel Model(*CachedDataLayout);
-    Info.IsRealloc = Model.isReallocLikeAllocator(Call);
-    Info.Summary = Model.classifyExternalCall(Call);
+    CachedExternalCallInfo Info;
+    if (CachedDataLayout != nullptr && Call != nullptr) {
+      MemoryModel Model(*CachedDataLayout);
+      Info.IsRealloc = Model.isReallocLikeAllocator(Call);
+      Info.Summary = Model.classifyExternalCall(Call);
+    }
+    ExternalCallCache.try_emplace(Call, Info);
+    return Info;
+  };
+
+  if (this->ParallelExecutionActive) {
+    std::lock_guard<std::mutex> Lock(CacheMutex);
+    return LookupOrCompute();
   }
-  return ExternalCallCache.try_emplace(Call, Info).first->second;
+  return LookupOrCompute();
 }
 
 std::optional<std::int64_t>
 PointsToAnalysis::getConstantGEPOffset(const llvm::GEPOperator *GEP) const {
-  auto It = GEPOffsetCache.find(GEP);
-  if (It != GEPOffsetCache.end()) {
-    return It->second;
-  }
+  auto LookupOrCompute = [&]() -> std::optional<std::int64_t> {
+    auto It = GEPOffsetCache.find(GEP);
+    if (It != GEPOffsetCache.end()) {
+      return It->second;
+    }
 
-  std::optional<std::int64_t> Offset;
-  if (CachedDataLayout != nullptr && GEP != nullptr) {
-    MemoryModel Model(*CachedDataLayout);
-    Offset = Model.computeConstantGEPOffset(GEP);
+    std::optional<std::int64_t> Offset;
+    if (CachedDataLayout != nullptr && GEP != nullptr) {
+      MemoryModel Model(*CachedDataLayout);
+      Offset = Model.computeConstantGEPOffset(GEP);
+    }
+    GEPOffsetCache.try_emplace(GEP, Offset);
+    return Offset;
+  };
+
+  if (this->ParallelExecutionActive) {
+    std::lock_guard<std::mutex> Lock(CacheMutex);
+    return LookupOrCompute();
   }
-  GEPOffsetCache.try_emplace(GEP, Offset);
-  return Offset;
+  return LookupOrCompute();
 }
 
 MemoryLayout PointsToAnalysis::getCachedLayout(const llvm::Value *Value) const {
   if (CachedDataLayout == nullptr || Value == nullptr) {
     return MemoryLayout::unknown();
   }
-  auto It = ValueLayoutCache.find(Value);
-  if (It != ValueLayoutCache.end()) {
-    return It->second;
-  }
 
-  MemoryModel Model(*CachedDataLayout);
-  MemoryLayout Layout;
-  if (auto *Argument = llvm::dyn_cast<llvm::Argument>(Value)) {
-    Layout = Model.layoutForArgument(Argument);
-  } else if (auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Value)) {
-    Layout = Model.layoutForStack(Alloca);
-  } else if (auto *Global = llvm::dyn_cast<llvm::GlobalVariable>(Value)) {
-    Layout = Model.layoutForGlobal(Global);
-  } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Value)) {
-    Layout = Model.layoutForHeapCall(Call);
-  } else {
-    Layout = Model.layoutForValue(Value);
-  }
+  auto LookupOrCompute = [&]() -> MemoryLayout {
+    auto It = ValueLayoutCache.find(Value);
+    if (It != ValueLayoutCache.end()) {
+      return It->second;
+    }
 
-  ValueLayoutCache.try_emplace(Value, Layout);
-  return Layout;
+    MemoryModel Model(*CachedDataLayout);
+    MemoryLayout Layout;
+    if (auto *Argument = llvm::dyn_cast<llvm::Argument>(Value)) {
+      Layout = Model.layoutForArgument(Argument);
+    } else if (auto *Alloca = llvm::dyn_cast<llvm::AllocaInst>(Value)) {
+      Layout = Model.layoutForStack(Alloca);
+    } else if (auto *Global = llvm::dyn_cast<llvm::GlobalVariable>(Value)) {
+      Layout = Model.layoutForGlobal(Global);
+    } else if (auto *Call = llvm::dyn_cast<llvm::CallBase>(Value)) {
+      Layout = Model.layoutForHeapCall(Call);
+    } else {
+      Layout = Model.layoutForValue(Value);
+    }
+
+    ValueLayoutCache.try_emplace(Value, Layout);
+    return Layout;
+  };
+
+  if (this->ParallelExecutionActive) {
+    std::lock_guard<std::mutex> Lock(CacheMutex);
+    return LookupOrCompute();
+  }
+  return LookupOrCompute();
 }
 
 void PointsToAnalysis::seedGlobals(DomainType &State) const {
@@ -858,9 +1016,19 @@ PointsToAnalysis::resolveIndirectTargets(const llvm::CallBase *Call,
     return std::vector<MethodType>{};
   }
 
+  const auto *CalledOp = Call->getCalledOperand();
+  const auto CalleeTargets = pointsToSetOfValue(CalledOp, State);
+  if (CalleeTargets.empty()) {
+    // Avoid prematurely marking an unreached indirect call as default before
+    // predecessor points-to flow has arrived (e.g., under parallel scheduling).
+    if (!llvm::isa<llvm::ConstantPointerNull>(CalledOp) &&
+        State.getRoots().empty() && State.getMemory().empty()) {
+      return std::vector<MethodType>{};
+    }
+    return std::nullopt;
+  }
+
   std::vector<MethodType> Targets;
-  const auto CalleeTargets =
-      pointsToSetOfValue(Call->getCalledOperand(), State);
   for (const auto &Target : CalleeTargets) {
     if (Target.Object.kind() == AllocationSiteKind::Function) {
       auto *Function = llvm::dyn_cast<llvm::Function>(
@@ -877,135 +1045,6 @@ PointsToAnalysis::resolveIndirectTargets(const llvm::CallBase *Call,
     return std::nullopt;
   }
   return Targets;
-}
-
-std::optional<PointsToAnalysis::DomainType>
-PointsToAnalysis::processKnownCall(ContextPtr CallerContext, NodeType Node,
-                                   const MethodType &Method,
-                                   const DomainType &EntryValue) {
-  if (Program.isPhantomMethod(Method)) {
-    DomainType ExitValue = EntryValue;
-    if (Method->getReturnType()->isPointerTy()) {
-      ExitValue.assign(PointsToValue::returnValue(), summaryLocation());
-    } else {
-      ExitValue.clearReturnValue();
-    }
-    return ExitValue;
-  }
-  return this->processCall(CallerContext, Node, Method, EntryValue);
-}
-
-std::optional<PointsToAnalysis::DomainType> PointsToAnalysis::processCallTarget(
-    ContextPtr CallerContext, NodeType Call, const MethodType &Method,
-    const DomainType &InValue, DomainType &Accumulated) {
-  if (Call == nullptr || Method == nullptr) {
-    return std::nullopt;
-  }
-
-  auto *CallBase = llvm::dyn_cast<llvm::CallBase>(Call);
-  if (CallBase == nullptr || CachedDataLayout == nullptr) {
-    return std::nullopt;
-  }
-
-  const auto ContextId = CallerContext != nullptr ? CallerContext->getId() : 0;
-
-  // Phantom (declaration-only) callees go through the external library model
-  // so well-known libc functions get precise summaries instead of a blanket
-  // argument escape. This preserves call-graph transitions for callers that
-  // need a concrete callee identity.
-  if (Program.isPhantomMethod(Method)) {
-    const auto &Summary = getExternalCallInfo(CallBase).Summary;
-    if (Summary.Effect != ExternalCallEffect::Unknown) {
-      DomainType Returned = InValue;
-      const bool Handled =
-          handleExternalCall(*CallBase, Summary, Returned, InValue, ContextId);
-      if (Handled) {
-        Accumulated.unionWith(Returned);
-        return Returned;
-      }
-    }
-  }
-
-  DomainType EntryValue = getSeededGlobals();
-  auto *ArgIt = Method->arg_begin();
-  for (unsigned I = 0; I < CallBase->arg_size() && ArgIt != Method->arg_end();
-       ++I, ++ArgIt) {
-    if (!isPointerLike(&*ArgIt)) {
-      continue;
-    }
-    EntryValue.assign(PointsToValue::forValue(&*ArgIt),
-                      pointsToSetOfValue(CallBase->getArgOperand(I), InValue));
-  }
-
-  auto ExitValue = processKnownCall(CallerContext, Call, Method, EntryValue);
-  if (!ExitValue.has_value()) {
-    return std::nullopt;
-  }
-
-  DomainType Returned = InValue;
-  if (CallBase->getType()->isPointerTy()) {
-    Returned.assign(PointsToValue::forValue(Call),
-                    ExitValue->pointsTo(PointsToValue::returnValue()));
-  }
-
-  for (const auto &Entry : ExitValue->getRoots()) {
-    if (!Entry.first.IsReturnValue && Entry.first.Value != nullptr &&
-        llvm::isa<llvm::GlobalVariable>(Entry.first.Value)) {
-      Returned.assign(Entry.first, Entry.second);
-    }
-  }
-  Returned.unionMemoryFrom(*ExitValue);
-
-  if (Program.isPhantomMethod(Method)) {
-    summarizeUnknownCallEffects(*CallBase, Returned, Returned, ContextId);
-  }
-
-  Accumulated.unionWith(Returned);
-  return Returned;
-}
-
-std::optional<PointsToAnalysis::DomainType>
-PointsToAnalysis::flowCall(ContextPtr Context, NodeType Call,
-                           const DomainType &InValue) {
-  auto *CallBase = llvm::dyn_cast<llvm::CallBase>(Call);
-  if (CallBase == nullptr) {
-    return std::nullopt;
-  }
-
-  auto Targets = Program.resolveTargets(Context->getMethod(), Call);
-  if ((!Targets.has_value() || Targets->empty()) &&
-      CallBase->isIndirectCall()) {
-    Targets = resolveIndirectTargets(CallBase, InValue);
-  }
-
-  if (!Targets.has_value()) {
-    this->ContextTransitions.addTransition(
-        typename Base::CallSiteType(Context, Call), nullptr);
-    DomainType Unknown = InValue;
-    summarizeUnknownCallEffects(*CallBase, Unknown, InValue, Context->getId());
-    return Unknown;
-  }
-
-  if (Targets->empty()) {
-    return InValue;
-  }
-
-  DomainType Result = topValue();
-  bool AnyResolved = false;
-  for (auto *Target : *Targets) {
-    if (!Target) {
-      continue;
-    }
-    auto Returned = processCallTarget(Context, Call, Target, InValue, Result);
-    if (Returned.has_value()) {
-      AnyResolved = true;
-    }
-  }
-
-  if (!AnyResolved) {
-    return std::nullopt;
-  }
-  return Result;
 }
 
 const DefaultLLVMProgramRepresentation *PointsToAnalysis::llvmProgram() const {
@@ -1135,8 +1174,8 @@ PointsToAnalysis::getCallTargets(const llvm::CallBase *Call) const {
 
   const auto &Table = this->getContextTransitionTable();
   if (auto *F = Call->getFunction()) {
-    auto *CallNode =
-        const_cast<llvm::Instruction *>(static_cast<const llvm::Instruction *>(Call));
+    auto *CallNode = const_cast<llvm::Instruction *>(
+        static_cast<const llvm::Instruction *>(Call));
     for (const auto &Context :
          this->getContexts(const_cast<llvm::Function *>(F))) {
       typename Base::CallSiteType Site(Context, CallNode);
@@ -1176,8 +1215,8 @@ bool PointsToAnalysis::isDefaultCallSite(const llvm::CallBase *Call) const {
   }
 
   if (auto *F = Call->getFunction()) {
-    auto *CallNode =
-        const_cast<llvm::Instruction *>(static_cast<const llvm::Instruction *>(Call));
+    auto *CallNode = const_cast<llvm::Instruction *>(
+        static_cast<const llvm::Instruction *>(Call));
     for (const auto &Context :
          this->getContexts(const_cast<llvm::Function *>(F))) {
       typename Base::CallSiteType Site(Context, CallNode);

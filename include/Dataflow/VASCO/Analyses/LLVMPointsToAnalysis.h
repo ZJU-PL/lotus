@@ -2,9 +2,10 @@
 
 #include "Dataflow/VASCO/Adapters/LLVM/DefaultLLVMProgramRepresentation.h"
 #include "Dataflow/VASCO/Core/ProgramRepresentation.h"
-#include "Dataflow/VASCO/Solver/OldForwardInterProceduralAnalysis.h"
+#include "Dataflow/VASCO/Solver/ForwardInterProceduralAnalysis.h"
 #include "Dataflow/VASCO/Support/LLVMPointsToMemory.h"
 
+#include <mutex>
 #include <optional>
 #include <set>
 #include <vector>
@@ -21,7 +22,7 @@ namespace vasco {
 namespace llvmir {
 
 class PointsToAnalysis
-    : public OldForwardInterProceduralAnalysis<
+    : public ForwardInterProceduralAnalysis<
           llvm::Function *, llvm::Instruction *, PointsToGraph> {
 public:
   using MethodType = llvm::Function *;
@@ -82,27 +83,42 @@ public:
   DefaultLLVMProgramRepresentation::ResolveTargetsFn callTargetResolver() const;
 
 protected:
-  std::optional<DomainType> flowFunction(ContextPtr Context,
-                                         const NodeType &Node,
-                                         const DomainType &InValue) override;
-
-private:
   using Base =
-      OldForwardInterProceduralAnalysis<llvm::Function *, llvm::Instruction *,
-                                        PointsToGraph>;
+      ForwardInterProceduralAnalysis<llvm::Function *, llvm::Instruction *,
+                                     PointsToGraph>;
   using ResolverReturn = std::optional<std::vector<MethodType>>;
 
+  DomainType normalFlowFunction(ContextPtr Context, const NodeType &Node,
+                                const DomainType &InValue) override;
+  DomainType callEntryFlowFunction(ContextPtr Context,
+                                   const MethodType &TargetMethod,
+                                   const NodeType &Node,
+                                   const DomainType &InValue) override;
+  DomainType callExitFlowFunction(ContextPtr Context,
+                                  const MethodType &TargetMethod,
+                                  const NodeType &Node,
+                                  const DomainType &ExitValue) override;
+  DomainType callLocalFlowFunction(ContextPtr Context, const NodeType &Node,
+                                   const DomainType &InValue) override;
+  DomainType unknownCallFlowFunction(ContextPtr Context, const NodeType &Node,
+                                     const DomainType &InValue) override;
+  DomainType unresolvedCallFlowFunction(ContextPtr Context,
+                                        const NodeType &Node,
+                                        const DomainType &InValue) override;
+  ResolverReturn resolveCallTargets(ContextPtr Context, const NodeType &Node,
+                                    const DomainType &InValue) override;
+
+private:
   bool isPointerLike(const llvm::Value *Value) const;
   const llvm::DataLayout *dataLayout() const;
-  const DomainType &getSeededGlobals() const;
+  DomainType getSeededGlobals() const;
   void seedGlobals(DomainType &State) const;
 
   struct CachedExternalCallInfo {
     bool IsRealloc = false;
     ExternalCallSummary Summary;
   };
-  const CachedExternalCallInfo &
-  getExternalCallInfo(const llvm::CallBase *Call) const;
+  CachedExternalCallInfo getExternalCallInfo(const llvm::CallBase *Call) const;
   std::optional<std::int64_t>
   getConstantGEPOffset(const llvm::GEPOperator *GEP) const;
   MemoryLayout getCachedLayout(const llvm::Value *Value) const;
@@ -156,23 +172,13 @@ private:
 
   ResolverReturn resolveIndirectTargets(const llvm::CallBase *Call,
                                         const DomainType &State) const;
-  std::optional<DomainType> processKnownCall(ContextPtr CallerContext,
-                                             NodeType Node,
-                                             const MethodType &Method,
-                                             const DomainType &EntryValue);
-  std::optional<DomainType> processCallTarget(ContextPtr CallerContext,
-                                              NodeType Call,
-                                              const MethodType &Method,
-                                              const DomainType &InValue,
-                                              DomainType &Accumulated);
-  std::optional<DomainType> flowCall(ContextPtr Context, NodeType Call,
-                                     const DomainType &InValue);
 
   const DefaultLLVMProgramRepresentation *llvmProgram() const;
 
   const ProgramRepresentation<MethodType, NodeType> &Program;
   const DefaultLLVMProgramRepresentation *CachedLLVMProgram = nullptr;
   const llvm::DataLayout *CachedDataLayout = nullptr;
+  mutable std::mutex CacheMutex;
   mutable std::optional<DomainType> CachedGlobalState;
   mutable llvm::DenseMap<const llvm::Value *, MemoryLayout> ValueLayoutCache;
   mutable llvm::DenseMap<const llvm::CallBase *, CachedExternalCallInfo>

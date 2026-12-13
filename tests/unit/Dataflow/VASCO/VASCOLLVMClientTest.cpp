@@ -1006,4 +1006,71 @@ TEST_F(VASCOLLVMClientTest, PointsToAnalysisRespectsMemcpySourceAndDestinationOf
       vasco::llvmir::MemoryLocation::exact(vasco::llvmir::PointsToObject::stack(B))));
 }
 
+TEST_F(VASCOLLVMClientTest, PointsToAnalysisParallelMatchesSequential) {
+  auto Module = parse(R"(
+    define i8* @id(i8* %p) {
+    entry:
+      ret i8* %p
+    }
+
+    define i8* @worker1() {
+    entry:
+      %a = alloca i8
+      %r1 = call i8* @id(i8* %a)
+      ret i8* %r1
+    }
+
+    define i8* @worker2() {
+    entry:
+      %b = alloca i8
+      %r2 = call i8* @id(i8* %b)
+      ret i8* %r2
+    }
+  )");
+
+  auto *W1 = Module->getFunction("worker1");
+  auto *W2 = Module->getFunction("worker2");
+  ASSERT_NE(W1, nullptr);
+  ASSERT_NE(W2, nullptr);
+
+  vasco::llvmir::DefaultLLVMProgramRepresentation Program(Module.get(),
+                                                          {W1, W2});
+
+  vasco::llvmir::PointsToAnalysis Serial(Program);
+  Serial.doAnalysis();
+
+  vasco::llvmir::PointsToAnalysis Parallel(Program);
+  Parallel.setParallelContextScheduling(true);
+  Parallel.setContextStepBudget(2);
+  Parallel.doAnalysis();
+
+  auto *A = lotus::unittest::findInstructionByName(W1, "a");
+  auto *R1 = lotus::unittest::findInstructionByName(W1, "r1");
+  auto *B = lotus::unittest::findInstructionByName(W2, "b");
+  auto *R2 = lotus::unittest::findInstructionByName(W2, "r2");
+  ASSERT_NE(A, nullptr);
+  ASSERT_NE(R1, nullptr);
+  ASSERT_NE(B, nullptr);
+  ASSERT_NE(R2, nullptr);
+
+  EXPECT_EQ(Parallel.getContexts(Module->getFunction("id")).size(),
+            Serial.getContexts(Module->getFunction("id")).size());
+
+  const auto ParR1 = Parallel.getPointsToSet(R1);
+  const auto ParR2 = Parallel.getPointsToSet(R2);
+  EXPECT_TRUE(containsLocation(
+      ParR1,
+      vasco::llvmir::MemoryLocation::exact(vasco::llvmir::PointsToObject::stack(A))));
+  EXPECT_FALSE(containsLocation(
+      ParR1,
+      vasco::llvmir::MemoryLocation::exact(vasco::llvmir::PointsToObject::stack(B))));
+  EXPECT_TRUE(containsLocation(
+      ParR2,
+      vasco::llvmir::MemoryLocation::exact(vasco::llvmir::PointsToObject::stack(B))));
+  EXPECT_FALSE(containsLocation(
+      ParR2,
+      vasco::llvmir::MemoryLocation::exact(vasco::llvmir::PointsToObject::stack(A))));
+  EXPECT_GT(Parallel.getSchedulerStats().summary_publications, 0U);
+}
+
 } // namespace

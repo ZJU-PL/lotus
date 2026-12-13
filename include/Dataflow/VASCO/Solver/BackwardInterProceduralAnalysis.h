@@ -294,6 +294,9 @@ protected:
     if (!IsCall) {
       return normalFlowFunction(CurrentContext, Node, Out);
     }
+    if (!shouldAnalyzeCall(CurrentContext, Node, Out)) {
+      return this->topValue();
+    }
 
     MayChangeTopContext = true;
     const auto MaybeTargets = this->programRepresentation().resolveTargets(
@@ -333,7 +336,8 @@ protected:
     }
 
     if (Hit) {
-      return this->meet(In, callLocalFlowFunction(CurrentContext, Node, Out));
+      return combineCallFlow(CurrentContext, Node, In,
+                             callLocalFlowFunction(CurrentContext, Node, Out));
     }
     return this->topValue();
   }
@@ -479,6 +483,13 @@ protected:
   virtual A unknownCallFlowFunction(ContextPtr Context, const N &Node,
                                     const A &OutValue) {
     return callLocalFlowFunction(Context, Node, OutValue);
+  }
+  virtual A combineCallFlow(ContextPtr, const N &, const A &CallFlow,
+                            const A &LocalFlow) {
+    return this->meet(CallFlow, LocalFlow);
+  }
+  virtual bool shouldAnalyzeCall(ContextPtr, const N &, const A &) const {
+    return true;
   }
 };
 

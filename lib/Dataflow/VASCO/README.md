@@ -50,9 +50,6 @@ header-only so it stays parameterized over method, CFG-node, and lattice types.
   implements the forward algorithm corresponding to Figure 1 in the paper.
 - `Solver/BackwardInterProceduralAnalysis.h`
   provides the backward dual of the same algorithm.
-- `Solver/OldForwardInterProceduralAnalysis.h`
-  keeps the older stack-driven forward engine used by the migrated LLVM
-  points-to client.
 
 In the forward solver, call handling is split exactly along the paper's API:
 
@@ -95,8 +92,17 @@ Lotus provides an LLVM-facing instantiation of the generic framework:
   ports the paper's sign-analysis example to LLVM IR.
 - `Analyses/LLVMCopyConstantAnalysis.h`
   ports copy-constant propagation.
+- `Analyses/LLVMFullConstantPropagation.h`
+  adds non-distributive interprocedural constant propagation over integer
+  arithmetic, bitwise, shift, comparison, cast, select, and phi instructions.
+- `Analyses/LLVMKnownBitsAnalysis.h`
+  tracks bit-level `(Zero, One, Unknown)` tristate invariants across bitwise,
+  carry-propagating arithmetic, shift, cast, and comparison operations.
 - `Analyses/LLVMLiveVariablesAnalysis.h`
   adds a backward interprocedural liveness client over LLVM SSA values.
+- `Analyses/LLVMMustDereferenceAnalysis.h`
+  adds a backward interprocedural must-dereference (`nonnull` precondition)
+  analysis over a lifted intersection lattice.
 - `Analyses/LLVMNullnessAnalysis.h`
   tracks whether pointer-valued SSA results are null, non-null, or maybe-null.
 - `Analyses/LLVMPointsToAnalysis.h`
