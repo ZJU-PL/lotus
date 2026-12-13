@@ -65,28 +65,54 @@ using CacheTy = std::unordered_map<CacheKey, CacheEntry, CacheKeyHash>;
 /// function fingerprint changes.
 static CacheTy EquivCache;
 
-uint64_t computeFunctionFingerprint(const Function &F) {
-  hash_code H = hash_value(F.getName());
-  H = hash_combine(H, F.arg_size(), F.size());
+/// Cheap order-sensitive 64-bit mixer (Fx-style). The fingerprint is computed
+/// on every query, so it must be much lighter than llvm::hash_combine.
+inline void fpMix(uint64_t &H, uint64_t V) {
+  H = ((H << 5) | (H >> 59)) ^ V;
+  H *= 0x517cc1b727220a95ULL;
+}
 
-  for (const Argument &A : F.args())
-    H = hash_combine(H, A.getArgNo(), A.getType());
+inline uint64_t fpPtr(const void *P) {
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(P));
+}
+
+uint64_t computeFunctionFingerprint(const Function &F) {
+  uint64_t H = static_cast<uint64_t>(hash_value(F.getName()));
+  fpMix(H, F.arg_size());
+  fpMix(H, F.size());
+
+  for (const Argument &A : F.args()) {
+    fpMix(H, A.getArgNo());
+    fpMix(H, fpPtr(A.getType()));
+  }
 
   for (const BasicBlock &BB : F) {
-    H = hash_combine(H, BB.size(), BB.hasName() ? BB.getName() : StringRef{});
+    fpMix(H, BB.size());
+    fpMix(H, BB.hasName() ? static_cast<uint64_t>(hash_value(BB.getName()))
+                          : static_cast<uint64_t>(hash_value(StringRef{})));
     for (const Instruction &I : BB) {
-      H = hash_combine(H, I.getOpcode(), I.getType(), I.getNumOperands());
+      fpMix(H, I.getOpcode());
+      fpMix(H, fpPtr(I.getType()));
+      fpMix(H, I.getNumOperands());
 
       if (const auto *GEP = dyn_cast<GetElementPtrInst>(&I))
-        H = hash_combine(H, GEP->getSourceElementType());
-      if (const auto *CB = dyn_cast<CallBase>(&I))
-        H = hash_combine(H, CB->getCalledOperand(), CB->arg_size());
-      for (const Value *Op : I.operands())
-        H = hash_combine(H, Op, Op->getType());
+        fpMix(H, fpPtr(GEP->getSourceElementType()));
+      if (const auto *CB = dyn_cast<CallBase>(&I)) {
+        fpMix(H, fpPtr(CB->getCalledOperand()));
+        fpMix(H, CB->arg_size());
+      }
+      for (const Value *Op : I.operands()) {
+        fpMix(H, fpPtr(Op));
+        fpMix(H, fpPtr(Op->getType()));
+      }
     }
   }
 
-  return static_cast<uint64_t>(H);
+  // Final avalanche.
+  H ^= H >> 32;
+  H *= 0x9e3779b97f4a7c15ULL;
+  H ^= H >> 29;
+  return H;
 }
 
 /// Extract the parent function of a value
@@ -205,17 +231,6 @@ bool UnderApproxAA::mustAlias(const Value *V1, const Value *V2) {
     return false;
   }
 
-  // Get optional analyses from providers
-  MemorySSA *MSSA = nullptr;
-  DominatorTree *DT = nullptr;
-
-  if (MSSAProvider) {
-    MSSA = MSSAProvider(*const_cast<Function *>(QueryF));
-  }
-  if (DTProvider) {
-    DT = DTProvider(*const_cast<Function *>(QueryF));
-  }
-
   // Create cache key
   CacheKey Key{QueryF, MSSAProvider, DTProvider};
 
@@ -224,6 +239,15 @@ bool UnderApproxAA::mustAlias(const Value *V1, const Value *V2) {
   const uint64_t Fingerprint = computeFunctionFingerprint(*QueryF);
   auto &Entry = EquivCache[Key];
   if (!Entry.DB || Entry.Fingerprint != Fingerprint) {
+    // Optional analyses are only needed to (re)build the database, so the
+    // providers are consulted lazily here rather than on every query.
+    MemorySSA *MSSA = nullptr;
+    DominatorTree *DT = nullptr;
+    if (MSSAProvider)
+      MSSA = MSSAProvider(*const_cast<Function *>(QueryF));
+    if (DTProvider)
+      DT = DTProvider(*const_cast<Function *>(QueryF));
+
     // Note: const_cast is necessary because EquivDB constructor takes
     // a non-const Function&, but we only have const Function* from
     // getParentFunction. This is safe because EquivDB only reads the IR.

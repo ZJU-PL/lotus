@@ -17,6 +17,7 @@
 
 #include "Alias/Infrastructure/Spec/AliasSpecManager.h"
 
+#include <queue>
 #include <utility>
 
 AllocAA::AllocAA(Module &M,
@@ -32,12 +33,11 @@ AllocAA::AllocAA(Module &M,
   // -------------------------------------------------------------------------
   // Step 1: Seed function-name sets from the shared AliasSpecManager.
   //
-  // We create a *local* specMgr here (separate from the member `specManager`)
-  // solely to extract name lists.  The member `specManager` is used later in
-  // collectAllocations / isPrimitiveArrayPointer for per-Function queries.
+  // The member `specManager` already loaded the spec files during member
+  // construction; reuse it for the name lists instead of parsing every spec
+  // file a second time.
   // -------------------------------------------------------------------------
-  lotus::alias::AliasSpecManager specMgr;
-  specMgr.initialize(M);
+  const lotus::alias::AliasSpecManager &specMgr = specManager;
 
   // Populate allocatorFunctionNames with all names the spec considers
   // allocators (malloc, calloc, realloc, operator new, etc.).
@@ -222,13 +222,11 @@ bool AllocAA::areIdenticalGEPAccessesInSameLoop(GetElementPtrInst *gep1,
 }
 
 bool AllocAA::isReadOnly(StringRef functionName) {
-  return readOnlyFunctionNames.find(functionName.str()) !=
-         readOnlyFunctionNames.end();
+  return readOnlyFunctionNames.count(functionName) != 0;
 }
 
 bool AllocAA::isMemoryless(StringRef functionName) {
-  return memorylessFunctionNames.find(functionName.str()) !=
-         memorylessFunctionNames.end();
+  return memorylessFunctionNames.count(functionName) != 0;
 }
 
 void AllocAA::collectCGUnderFunctionMain(Module &M, CallGraph &callGraph) {
@@ -242,7 +240,7 @@ void AllocAA::collectCGUnderFunctionMain(Module &M, CallGraph &callGraph) {
   // We use a separate `reached` set to avoid revisiting functions and to
   // handle recursive call graphs without infinite loops.
   std::queue<Function *> funcToTraverse;
-  std::set<Function *> reached;
+  DenseSet<Function *> reached;
   funcToTraverse.push(main);
   reached.insert(main);
   while (!funcToTraverse.empty()) {
@@ -258,19 +256,17 @@ void AllocAA::collectCGUnderFunctionMain(Module &M, CallGraph &callGraph) {
       if (!F || F->empty())
         continue;
 
-      if (reached.find(F) != reached.end())
+      if (!reached.insert(F).second)
         continue;
-      reached.insert(F);
       funcToTraverse.push(F);
     }
   }
 
-  CGUnderMain.clear();
-  CGUnderMain.insert(reached.begin(), reached.end());
+  CGUnderMain = std::move(reached);
 }
 
 void AllocAA::collectAllocations(Module &M, CallGraph &callGraph) {
-  std::set<Function *> allocatorFns;
+  DenseSet<Function *> allocatorFns;
 
   // Walk all functions in the module and pick out declarations (i.e., external
   // functions with no body) that the spec manager recognises as allocators.
@@ -288,8 +284,8 @@ void AllocAA::collectAllocations(Module &M, CallGraph &callGraph) {
 }
 
 void AllocAA::collectFunctionCallsTo(CallGraph &callGraph,
-                                     std::set<Function *> &called,
-                                     std::set<CallInst *> &calls) {
+                                     DenseSet<Function *> &called,
+                                     DenseSet<CallInst *> &calls) {
   // For each function reachable from main, inspect its outgoing call-graph
   // edges and record any CallInst that targets a function in `called`.
   for (auto *caller : CGUnderMain) {
@@ -297,7 +293,7 @@ void AllocAA::collectFunctionCallsTo(CallGraph &callGraph,
     for (auto &callRecord :
          make_range(funcCGNode->begin(), funcCGNode->end())) {
       auto *F = callRecord.second->getFunction();
-      if (called.find(F) == called.end())
+      if (!called.count(F))
         continue;
 
       // callRecord.first is a WeakTrackingVH (value handle) to the call site.
@@ -314,7 +310,7 @@ void AllocAA::collectFunctionCallsTo(CallGraph &callGraph,
 }
 
 bool AllocAA::collectUserInstructions(
-    Value *V, std::set<Instruction *> &userInstructions) {
+    Value *V, SmallPtrSetImpl<Instruction *> &userInstructions) {
   for (auto *user : V->users()) {
     Instruction *I = nullptr;
     if (isa<Instruction>(user)) {
@@ -364,7 +360,7 @@ void AllocAA::collectPrimitiveArrayValues(Module &M) {
 
     // Collect all user instructions.  If any user is an unrecognised
     // non-instruction (e.g., a multi-use constant expression), bail out.
-    std::set<Instruction *> scopedUsers;
+    SmallPtrSet<Instruction *, 8> scopedUsers;
     if (!collectUserInstructions(&GV, scopedUsers))
       continue;
 
@@ -372,9 +368,10 @@ void AllocAA::collectPrimitiveArrayValues(Module &M) {
     // from main.  Globals used only by dead code are irrelevant.
     bool relevantToMain = false;
     for (auto *I : scopedUsers) {
-      relevantToMain |= CGUnderMain.find(I->getFunction()) != CGUnderMain.end();
-      if (relevantToMain)
+      if (CGUnderMain.count(I->getFunction())) {
+        relevantToMain = true;
         break;
+      }
     }
     if (!relevantToMain)
       continue;
@@ -393,7 +390,7 @@ void AllocAA::collectPrimitiveArrayValues(Module &M) {
   // pointer is used only in ways that qualify it as a primitive array.
   // -----------------------------------------------------------------------
   for (auto *call : allocatorCalls) {
-    std::set<Instruction *> allUsers;
+    SmallPtrSet<Instruction *, 8> allUsers;
     if (!collectUserInstructions(call, allUsers))
       continue;
     if (isPrimitiveArray(call, allUsers))
@@ -402,7 +399,7 @@ void AllocAA::collectPrimitiveArrayValues(Module &M) {
 }
 
 bool AllocAA::isPrimitiveArrayPointer(
-    Value *V, std::set<Instruction *> &userInstructions) {
+    Value *V, SmallPtrSetImpl<Instruction *> &userInstructions) {
   // A "primitive array pointer" is a value (typically a global variable of
   // pointer type, e.g., `int **g`) that is used exclusively to:
   //   (a) Receive a freshly-allocated array (store of a single-use allocator
@@ -440,7 +437,7 @@ bool AllocAA::isPrimitiveArrayPointer(
       // A load of the pointer is acceptable if the loaded value is itself
       // used only as a primitive array (i.e., all uses of the loaded pointer
       // are GEPs that don't escape, or read-only calls).
-      std::set<Instruction *> allUsers;
+      SmallPtrSet<Instruction *, 8> allUsers;
       if (collectUserInstructions(load, allUsers) &&
           isPrimitiveArray(load, allUsers)) {
         continue;
@@ -456,8 +453,8 @@ bool AllocAA::isPrimitiveArrayPointer(
   return isPrimitive;
 }
 
-bool AllocAA::isPrimitiveArray(Value *V,
-                               std::set<Instruction *> &userInstructions) {
+bool AllocAA::isPrimitiveArray(
+    Value *V, SmallPtrSetImpl<Instruction *> &userInstructions) {
   // A value is a "primitive array" if every use of it is one of:
   //   1. A CastInst whose result is also a primitive array (recursive).
   //      This handles the common pattern of bitcasting a malloc result from
@@ -474,7 +471,7 @@ bool AllocAA::isPrimitiveArray(Value *V,
   for (auto *I : userInstructions) {
     // Case 1: Cast — recursively check the cast result.
     if (auto *cast = dyn_cast<CastInst>(I)) {
-      std::set<Instruction *> castUsers;
+      SmallPtrSet<Instruction *, 8> castUsers;
       if (collectUserInstructions(cast, castUsers) &&
           isPrimitiveArray(cast, castUsers))
         continue;
@@ -483,16 +480,16 @@ bool AllocAA::isPrimitiveArray(Value *V,
     // We seed the `checked` set with the GEP itself to avoid re-visiting it
     // in the recursive escape analysis.
     if (auto *GEPUser = dyn_cast<GetElementPtrInst>(I)) {
-      if (doesValueNotEscape({GEPUser}, GEPUser))
+      SmallPtrSet<Instruction *, 16> checked;
+      checked.insert(GEPUser);
+      if (doesValueNotEscape(checked, GEPUser))
         continue;
     }
     // Case 3: Call to a known read-only function.
     if (auto *callUser = dyn_cast<CallInst>(I)) {
       auto *calleeFn = callUser->getCalledFunction();
       if (calleeFn != nullptr) {
-        auto fnName = calleeFn->getName();
-        if (readOnlyFunctionNames.find(fnName.str()) !=
-            readOnlyFunctionNames.end())
+        if (readOnlyFunctionNames.count(calleeFn->getName()))
           continue;
       }
     }
@@ -505,7 +502,7 @@ bool AllocAA::isPrimitiveArray(Value *V,
   return isPrimitive;
 }
 
-bool AllocAA::doesValueNotEscape(std::set<Instruction *> checked,
+bool AllocAA::doesValueNotEscape(SmallPtrSetImpl<Instruction *> &checked,
                                  Instruction *I) {
   // Walk every use of I.  If any use is not an Instruction (e.g., a constant
   // expression that appears in a global initialiser), the value has escaped
@@ -519,9 +516,8 @@ bool AllocAA::doesValueNotEscape(std::set<Instruction *> checked,
     auto *userI = cast<Instruction>(user);
     // Cycle guard: if we have already visited this instruction on the current
     // path, skip it to avoid infinite recursion.
-    if (checked.find(userI) != checked.end())
+    if (!checked.insert(userI).second)
       continue;
-    checked.insert(userI);
 
     // -----------------------------------------------------------------------
     // Terminator instructions
@@ -657,7 +653,7 @@ void AllocAA::collectMemorylessFunctions(Module &M) {
     // calls bar() and bar() is memoryless, foo() will not be recognised as
     // memoryless because the CallInst to bar() disqualifies it.
     if (isMemoryless) {
-      memorylessFunctionNames.insert(F->getName().str());
+      memorylessFunctionNames.insert(F->getName());
     }
   }
 }
@@ -672,7 +668,7 @@ Value *AllocAA::getLocalPrimitiveArray(Value *V) {
   if (auto *cast = dyn_cast<CastInst>(V))
     targetV = cast->getOperand(0);
   if (auto *I = dyn_cast<Instruction>(targetV)) {
-    if (primitiveArrayLocals.find(I) != primitiveArrayLocals.end()) {
+    if (primitiveArrayLocals.count(I)) {
       return I;
     }
   }
@@ -684,7 +680,7 @@ Value *AllocAA::getGlobalValuePrimitiveArray(Value *V) {
   if (auto *cast = dyn_cast<CastInst>(V))
     targetV = cast->getOperand(0);
   if (auto *GV = dyn_cast<GlobalValue>(targetV)) {
-    if (primitiveArrayGlobals.find(GV) != primitiveArrayGlobals.end()) {
+    if (primitiveArrayGlobals.count(GV)) {
       return GV;
     }
   }

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SparseBitVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/MemoryLocation.h"
@@ -17,6 +18,7 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <vector>
 
 using InterProceduralRACousot = InterProceduralRA<Cousot>;
 
@@ -26,29 +28,16 @@ namespace {
 // Representation of types as sequences of primitive values (now bits!)
 class Primitives {
 public:
-  // Holds a Primitive Layout for a determined Type
-  struct PrimitiveLayout {
-    Type *type;
-    std::vector<int> layout;
-    PrimitiveLayout(Type *ty, std::vector<int> lay) {
-      type = ty;
-      layout = lay;
-    }
-  };
-  struct NumPrimitive {
-    Type *type;
-    int num;
-    NumPrimitive(Type *ty, int n) {
-      type = ty;
-      num = n;
-    }
-  };
-  std::vector<PrimitiveLayout *> PrimitiveLayouts;
-  std::vector<NumPrimitive *> NumPrimitives;
-  std::vector<int> getPrimitiveLayout(Type *type);
+  // Memoized primitive layout / primitive count per Type.  Both caches are
+  // keyed by Type* so lookups are O(1) (they used to be linear scans).
+  // The layout cache is node-based so that references returned by
+  // getPrimitiveLayout stay valid while further layouts are computed.
+  std::unordered_map<Type *, std::vector<int>> PrimitiveLayouts;
+  llvm::DenseMap<Type *, int> NumPrimitives;
+  const std::vector<int> &getPrimitiveLayout(Type *type);
   int getNumPrimitives(Type *type);
   llvm::Type *getTypeInside(Type *type, int i);
-  int getSumBehind(std::vector<int> v, unsigned int i);
+  int getSumBehind(const std::vector<int> &v, unsigned int i);
 };
 ////////////////////////////////////////////////////////////////////////////////
 
@@ -59,33 +48,30 @@ class Constraint;
 void *global_variable_translator;
 
 template <class V> class BitVectorPositionTranslator {
-  std::unordered_map<V, int> v_to_i;
-  std::unordered_map<int, V> i_to_v;
-  unsigned next_i;
+  // Position of every value (one hash lookup per query) and the inverse
+  // mapping as a dense vector (positions are handed out consecutively).
+  llvm::DenseMap<V, unsigned> v_to_i;
+  std::vector<V> i_to_v;
 
 public:
   bool addValue(V v) {
-    if (!v_to_i.count(v)) {
-      v_to_i[v] = next_i;
-      i_to_v[next_i] = v;
-      ++next_i;
-      return true;
-    } else {
-      return false;
-    }
+    auto r = v_to_i.try_emplace(v, (unsigned)i_to_v.size());
+    if (r.second)
+      i_to_v.push_back(v);
+    return r.second;
   }
 
   unsigned getPosition(V v) {
-    if (!(v_to_i.count(v)))
-      addValue(v);
-    return v_to_i[v];
+    auto r = v_to_i.try_emplace(v, (unsigned)i_to_v.size());
+    if (r.second)
+      i_to_v.push_back(v);
+    return r.first->second;
   }
 
   V getValue(unsigned i) {
-    if (i_to_v.count(i))
+    if (i < i_to_v.size())
       return i_to_v[i];
-    else
-      return NULL;
+    return NULL;
   }
 };
 
@@ -152,17 +138,22 @@ public:
   public:
     using iterator = VariableSetIterator;
 
-    void insert(Variable *v) {
-      trans->addValue(v);
-      set.set(trans->getPosition(v));
+    void insert(Variable *v) { set.set(trans->getPosition(v)); }
+    int count(Variable *v) { return set.test(trans->getPosition(v)) ? 1 : 0; }
+
+    // Bit-vector helpers used by the solver to update a whole set at once
+    // instead of going through one hash lookup per element.
+    unsigned bitOf(Variable *v) { return trans->getPosition(v); }
+    Variable *fromBit(unsigned bit) { return trans->getValue(bit); }
+    /// Elements of A that are not in B, as a raw bit vector.
+    static SparseBitVector<> difference(const VariableSet &A,
+                                        const VariableSet &B) {
+      SparseBitVector<> R;
+      R.intersectWithComplement(A.set, B.set);
+      return R;
     }
-    int count(Variable *v) {
-      trans->addValue(v);
-      if (set.test(trans->getPosition(v)))
-        return 1;
-      else
-        return 0;
-    }
+    /// this = this ∩ Other.
+    void intersectWith(const VariableSet &Other) { set &= Other.set; }
 
     iterator begin() { return iterator(set.begin(), this); }
 
@@ -215,7 +206,11 @@ public:
     bool global;
     bool alloca;
     bool call;
-    std::unordered_set<const Value *> locs;
+    // Allocation sites this pointer may derive from, as a bit vector indexed
+    // by the allocation-site number handed out in propagateTypes().
+    llvm::SparseBitVector<> locs;
+    // Epoch stamp used by propagateAlloca() to avoid per-BFS visited sets.
+    unsigned visitStamp = 0;
 
     DepNode(const Value *V) : v(V) {
       arg = false;
@@ -302,7 +297,7 @@ private:
   void propagateArgs(std::set<DepNode *> &args);
   void propagateGlobals(std::set<DepNode *> &globals);
   void propagateUnks(std::set<DepNode *> &unks);
-  void propagateAlloca(DepNode *);
+  void propagateAlloca(DepNode *, unsigned allocIdx, unsigned stamp);
 
   // Times
   float phase1;
@@ -326,7 +321,7 @@ public:
   void add(const Constraint *);
   void push(const Constraint *);
   void printConstraints(raw_ostream &OS);
-  std::unordered_map<const Constraint *, bool> getConstraints() {
+  const std::unordered_map<const Constraint *, bool> &getConstraints() const {
     return constraints;
   }
   int getNumConstraints() { return constraints.size(); }

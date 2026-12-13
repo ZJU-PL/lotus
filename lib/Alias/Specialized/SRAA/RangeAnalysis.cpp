@@ -502,8 +502,9 @@ static RegisterPass<InterProceduralRA<CropDFS>>
 // ========================================================================== //
 Range::Range() : l(Min), u(Max), type(Regular) {}
 
-Range::Range(APInt lb, APInt ub, RangeType rType) : l(lb), u(ub), type(rType) {
-  if (lb.sgt(ub))
+Range::Range(APInt lb, APInt ub, RangeType rType)
+    : l(std::move(lb)), u(std::move(ub)), type(rType) {
+  if (l.sgt(u))
     type = Empty;
 }
 
@@ -1270,12 +1271,12 @@ SymbInterval::~SymbInterval() {}
 Range SymbInterval::fixIntersects(VarNode *bound, VarNode *sink) {
   // Get the lower and the upper bound of the
   // node which bounds this intersection.
-  APInt l = bound->getRange().getLower();
-  APInt u = bound->getRange().getUpper();
+  const APInt &l = bound->getRange().getLower();
+  const APInt &u = bound->getRange().getUpper();
 
   // Get the lower and upper bound of the interval of this operation
-  APInt lower = sink->getRange().getLower();
-  APInt upper = sink->getRange().getUpper();
+  const APInt &lower = sink->getRange().getLower();
+  const APInt &upper = sink->getRange().getUpper();
 
   switch (this->getOperation()) {
   case ICmpInst::ICMP_EQ: // equal
@@ -1420,7 +1421,6 @@ BasicOp::~BasicOp() { delete intersect; }
 /// Replace symbolic intervals with hard-wired constants.
 void BasicOp::fixIntersects(VarNode *V) {
   if (SymbInterval *SI = dyn_cast<SymbInterval>(getIntersect())) {
-    Range r = SI->fixIntersects(V, getSink());
     this->setIntersect(SI->fixIntersects(V, getSink()));
   }
 }
@@ -1454,7 +1454,7 @@ UnaryOp::~UnaryOp() {}
 Range UnaryOp::eval() const {
 
   unsigned bw = getSink()->getValue()->getType()->getPrimitiveSizeInBits();
-  Range oprnd = source->getRange();
+  const Range &oprnd = source->getRange();
   Range result(Min, Max, Unknown);
 
   if (oprnd.isRegular()) {
@@ -1590,8 +1590,8 @@ BinaryOp::~BinaryOp() {}
 /// taking as its operands the source1 and the source2.
 Range BinaryOp::eval() const {
 
-  Range op1 = this->getSource1()->getRange();
-  Range op2 = this->getSource2()->getRange();
+  const Range &op1 = this->getSource1()->getRange();
+  const Range &op2 = this->getSource2()->getRange();
   Range result(Min, Max, Unknown);
 
   // only evaluate if all operands are Regular
@@ -2471,15 +2471,13 @@ void ConstraintGraph::insertConstantIntoVector(APInt constantval) {
  */
 APInt getFirstGreaterFromVector(const SmallVector<APInt, 2> &constantvector,
                                 const APInt &val) {
-  for (SmallVectorImpl<APInt>::const_iterator vit = constantvector.begin(),
-                                              vend = constantvector.end();
-       vit != vend; ++vit) {
-    const APInt &vapint = *vit;
-
-    if (vapint.sge(val)) {
-      return vapint;
-    }
-  }
+  // constantvector is sorted in ascending order (see buildConstantVector):
+  // find the first element that is >= val.
+  auto it = std::lower_bound(
+      constantvector.begin(), constantvector.end(), val,
+      [](const APInt &elem, const APInt &v) { return elem.slt(v); });
+  if (it != constantvector.end())
+    return *it;
 
   return Max;
 }
@@ -2489,16 +2487,13 @@ APInt getFirstGreaterFromVector(const SmallVector<APInt, 2> &constantvector,
  */
 APInt getFirstLessFromVector(const SmallVector<APInt, 2> &constantvector,
                              const APInt &val) {
-  for (SmallVectorImpl<APInt>::const_reverse_iterator
-           vit = constantvector.rbegin(),
-           vend = constantvector.rend();
-       vit != vend; ++vit) {
-    const APInt &vapint = *vit;
-
-    if (vapint.sle(val)) {
-      return vapint;
-    }
-  }
+  // Find the last element that is <= val: the element just before the first
+  // one that is > val.
+  auto it = std::upper_bound(
+      constantvector.begin(), constantvector.end(), val,
+      [](const APInt &v, const APInt &elem) { return v.slt(elem); });
+  if (it != constantvector.begin())
+    return *(it - 1);
 
   return Min;
 }
@@ -2683,26 +2678,28 @@ bool Meet::widen(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
   Range oldInterval = op->getSink()->getRange();
   Range newInterval = op->eval();
 
-  APInt oldLower = oldInterval.getLower();
-  APInt oldUpper = oldInterval.getUpper();
-  APInt newLower = newInterval.getLower();
-  APInt newUpper = newInterval.getUpper();
+  const APInt &oldLower = oldInterval.getLower();
+  const APInt &oldUpper = oldInterval.getUpper();
+  const APInt &newLower = newInterval.getLower();
+  const APInt &newUpper = newInterval.getUpper();
 
-  // Jump-set
-  APInt nlconstant = getFirstLessFromVector(*constantvector, newLower);
-  APInt nuconstant = getFirstGreaterFromVector(*constantvector, newUpper);
-
+  // Jump-set: the jump constants are only looked up on the paths that
+  // actually widen a bound.
   if (oldInterval.isUnknown()) {
     op->getSink()->setRange(newInterval);
   } else {
     if (newLower.slt(oldLower) && newUpper.sgt(oldUpper)) {
-      op->getSink()->setRange(Range(nlconstant, nuconstant));
+      op->getSink()->setRange(
+          Range(getFirstLessFromVector(*constantvector, newLower),
+                getFirstGreaterFromVector(*constantvector, newUpper)));
     } else {
       if (newLower.slt(oldLower)) {
-        op->getSink()->setRange(Range(nlconstant, oldUpper));
+        op->getSink()->setRange(
+            Range(getFirstLessFromVector(*constantvector, newLower), oldUpper));
       } else {
         if (newUpper.sgt(oldUpper)) {
-          op->getSink()->setRange(Range(oldLower, nuconstant));
+          op->getSink()->setRange(Range(
+              oldLower, getFirstGreaterFromVector(*constantvector, newUpper)));
         }
       }
     }
@@ -2722,10 +2719,10 @@ bool Meet::growth(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
   if (oldInterval.isUnknown())
     op->getSink()->setRange(newInterval);
   else {
-    APInt oldLower = oldInterval.getLower();
-    APInt oldUpper = oldInterval.getUpper();
-    APInt newLower = newInterval.getLower();
-    APInt newUpper = newInterval.getUpper();
+    const APInt &oldLower = oldInterval.getLower();
+    const APInt &oldUpper = oldInterval.getUpper();
+    const APInt &newLower = newInterval.getLower();
+    const APInt &newUpper = newInterval.getUpper();
     if (newLower.slt(oldLower))
       if (newUpper.sgt(oldUpper))
         op->getSink()->setRange(Range());
@@ -3504,8 +3501,8 @@ void Nuutila::visit(Value *V, std::stack<Value *> &stack, UseMap *useMap) {
   root[V] = V;
 
   // Visit every node defined in an instruction that uses V
-  for (SmallPtrSetIterator<BasicOp *> sit = (*useMap)[V].begin(),
-                                      send = (*useMap)[V].end();
+  SmallPtrSet<BasicOp *, 8> &Vuses = (*useMap)[V];
+  for (SmallPtrSetIterator<BasicOp *> sit = Vuses.begin(), send = Vuses.end();
        sit != send; ++sit) {
     BasicOp *op = *sit;
     Value *name = const_cast<Value *>(op->getSink()->getValue());

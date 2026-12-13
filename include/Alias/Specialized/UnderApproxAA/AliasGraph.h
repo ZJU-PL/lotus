@@ -161,7 +161,8 @@ private:
   NodeId mergeNodes(NodeId I, NodeId J);
   void removeVarFromNode(NodeId N, VarId V);
   void ensureInEdgesCapacity(NodeId N);
-  void rebuildWithoutNodes(const llvm::SmallSet<NodeId, 16> &Remove);
+  /// \p Remove is a per-node mask (non-zero = remove), sized numNodes().
+  void rebuildWithoutNodes(const std::vector<char> &Remove);
   /// Remove only empty nodes with no in-edges (paper §4.1 eager elimination).
   void gcEmptyNodesWithNoInEdges();
 };

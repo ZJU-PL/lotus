@@ -11,6 +11,7 @@
 #include "llvm/IR/User.h"
 #include "llvm/Pass.h"
 #include "llvm/Support/Casting.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Debug.h"
 #include "llvm/Support/raw_ostream.h"
 
@@ -51,7 +52,7 @@ static RegisterPass<StrictRelations>
 ////////////////////////////////////////////////////////////////////////////////
 // Primitives class implementation
 // Returns the sum of previous elements of vector
-int Primitives::getSumBehind(std::vector<int> v, unsigned int i) {
+int Primitives::getSumBehind(const std::vector<int> &v, unsigned int i) {
   int s = 0;
   if (i > v.size())
     i = v.size();
@@ -77,9 +78,9 @@ Type *Primitives::getTypeInside(Type *type, int i) {
 // Returns the number of primitive elements of type
 int Primitives::getNumPrimitives(Type *type) {
   // Verifies if this number of primitives was calculated already
-  for (unsigned int i = 0; i < NumPrimitives.size(); i++)
-    if (NumPrimitives[i]->type == type)
-      return NumPrimitives[i]->num;
+  auto cached = NumPrimitives.find(type);
+  if (cached != NumPrimitives.end())
+    return cached->second;
 
   // if not
   int np;
@@ -109,56 +110,40 @@ int Primitives::getNumPrimitives(Type *type) {
     // assert(np > 0 && "Unrecognized type");
   }
 
-  NumPrimitives.insert(NumPrimitives.end(), new NumPrimitive(type, np));
+  NumPrimitives.try_emplace(type, np);
   return np;
 }
 
 // Returns a vector with the primitive layout of type
-std::vector<int> Primitives::getPrimitiveLayout(Type *type) {
+const std::vector<int> &Primitives::getPrimitiveLayout(Type *type) {
   // Verifies if this layout was calculated already
-  for (unsigned int i = 0; i < PrimitiveLayouts.size(); i++)
-    if (PrimitiveLayouts[i]->type == type)
-      return PrimitiveLayouts[i]->layout;
+  auto cached = PrimitiveLayouts.find(type);
+  if (cached != PrimitiveLayouts.end())
+    return cached->second;
 
   // if not
-
+  std::vector<int> pm;
   if (type->isArrayTy()) {
     int num = type->getArrayNumElements();
-    std::vector<int> pm(num);
     Type *arrtype = type->getArrayElementType();
     int arrtypenum = getNumPrimitives(arrtype);
-    for (int i = 0; i < num; i++)
-      pm[i] = arrtypenum;
-    PrimitiveLayouts.insert(PrimitiveLayouts.end(),
-                            new PrimitiveLayout(type, pm));
-    return pm;
+    pm.assign(num, arrtypenum);
   } else if (type->isStructTy()) {
     int num = type->getStructNumElements();
-    std::vector<int> pm(num);
+    pm.resize(num);
     for (int i = 0; i < num; i++) {
       Type *structelemtype = type->getStructElementType(i);
       pm[i] = getNumPrimitives(structelemtype);
     }
-    PrimitiveLayouts.insert(PrimitiveLayouts.end(),
-                            new PrimitiveLayout(type, pm));
-    return pm;
   } else if (type->isVectorTy()) {
     int num = cast<VectorType>(type)->getElementCount().getKnownMinValue();
-    std::vector<int> pm(num);
     Type *arrtype = type->getScalarType();
     int arrtypenum = getNumPrimitives(arrtype);
-    for (int i = 0; i < num; i++)
-      pm[i] = arrtypenum;
-    PrimitiveLayouts.insert(PrimitiveLayouts.end(),
-                            new PrimitiveLayout(type, pm));
-    return pm;
+    pm.assign(num, arrtypenum);
   } else {
-    std::vector<int> pm(1);
-    pm[0] = 1;
-    PrimitiveLayouts.insert(PrimitiveLayouts.end(),
-                            new PrimitiveLayout(type, pm));
-    return pm;
+    pm.assign(1, 1);
   }
+  return PrimitiveLayouts.emplace(type, std::move(pm)).first->second;
 }
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -186,11 +171,16 @@ void StrictRelations::getAnalysisUsage(AnalysisUsage &AU) const {
 // Compares Values
 StrictRelations::CompareResult StrictRelations::compareValues(const Value *V1,
                                                               const Value *V2) {
-  if (variables.count(V1) and variables.count(V2)) {
-    if (variables[V1]->GT.count(variables[V2]))
-      return L;
-    else if (variables[V1]->LT.count(variables[V2]))
-      return G;
+  auto it1 = variables.find(V1);
+  if (it1 != variables.end()) {
+    auto it2 = variables.find(V2);
+    if (it2 != variables.end()) {
+      Variable *a = it1->second, *b = it2->second;
+      if (a->GT.count(b))
+        return L;
+      else if (a->LT.count(b))
+        return G;
+    }
   }
   Range r1, r2;
 
@@ -276,43 +266,54 @@ AliasResult StrictRelations::alias(const MemoryLocation &LocA,
   const Value *p1, *p2;
   p1 = LocA.Ptr;
   p2 = LocB.Ptr;
-  if (nodes[p1]->mustalias == nodes[p2]->mustalias)
+  auto n1 = nodes.find(p1);
+  auto n2 = nodes.find(p2);
+  // Pointers unknown to the dependence graph cannot be disambiguated.
+  if (n1 == nodes.end() or n2 == nodes.end())
+    return AliasResult::MayAlias;
+  if (n1->second->mustalias == n2->second->mustalias)
     return AliasResult::MustAlias;
 
-  bool t3 = aliastest3(p1, p2);
-  if (t3) {
+  if (aliastest3(p1, p2) or aliastest2(p1, p2) or aliastest1(p1, p2)) {
     NumNoAlias++;
     return AliasResult::NoAlias;
   }
-
-  bool t2 = aliastest2(p1, p2);
-  if (t2) {
-    NumNoAlias++;
-    return AliasResult::NoAlias;
-  }
-
-  bool t1 = aliastest1(p1, p2);
-  if (t1) {
-    NumNoAlias++;
-    return AliasResult::NoAlias;
-  }
-
-  if (t1 or t2 or t3) {
-    NumNoAlias++;
-    return AliasResult::NoAlias;
-  } else
-    return AliasResult::MayAlias;
-
   return AliasResult::MayAlias;
 }
 
-bool StrictRelations::aliastest1(const Value *p1, const Value *p2) {
-  clock_t t;
-  t = clock();
+// Per-query wall-clock accounting.  clock() is a system call, so it is only
+// sampled when -sraa-time-queries is given; otherwise the timers cost nothing.
+static cl::opt<bool>
+    TimeQueries("sraa-time-queries",
+                cl::desc("Measure the time spent in each SRAA alias test"),
+                cl::init(false), cl::Hidden);
 
-  if (nodes.count(p1) and nodes.count(p2)) {
-    DepNode *dp1 = nodes[p1];
-    DepNode *dp2 = nodes[p2];
+namespace {
+class QueryTimer {
+  float &acc;
+  clock_t start;
+  const bool on;
+
+public:
+  explicit QueryTimer(float &Acc) : acc(Acc), start(0), on(TimeQueries) {
+    if (on)
+      start = clock();
+  }
+  ~QueryTimer() {
+    if (on)
+      acc += ((float)(clock() - start)) / CLOCKS_PER_SEC;
+  }
+};
+} // namespace
+
+bool StrictRelations::aliastest1(const Value *p1, const Value *p2) {
+  QueryTimer timer(test1);
+
+  auto n1 = nodes.find(p1);
+  auto n2 = nodes.find(p2);
+  if (n1 != nodes.end() and n2 != nodes.end()) {
+    DepNode *dp1 = n1->second;
+    DepNode *dp2 = n2->second;
 
     // Local tree verification
     if (dp1->local_root == dp2->local_root) {
@@ -332,107 +333,73 @@ bool StrictRelations::aliastest1(const Value *p1, const Value *p2) {
       if (diff(dp1->path_to_root[ancestor].second,
                dp2->path_to_root[ancestor].second)) {
         NumNoAlias1++;
-        t = clock() - t;
-        test1 += ((float)t) / CLOCKS_PER_SEC;
         return true;
       }
     }
   }
-  t = clock() - t;
-  test1 += ((float)t) / CLOCKS_PER_SEC;
   return false;
 }
 
 bool StrictRelations::aliastest2(const Value *p1, const Value *p2) {
-  clock_t t;
-  t = clock();
+  QueryTimer timer(test2);
 
-  if (!variables.count(p1))
-    variables[p1] = new StrictRelations::Variable(p1);
-  if (!variables.count(p2))
-    variables[p2] = new StrictRelations::Variable(p2);
-  Variable *v1 = variables[p1];
-  Variable *v2 = variables[p2];
+  Variable *&v1 = variables[p1];
+  if (!v1)
+    v1 = new StrictRelations::Variable(p1);
+  Variable *&v2 = variables[p2];
+  if (!v2)
+    v2 = new StrictRelations::Variable(p2);
   if (v1->LT.count(v2) or v1->GT.count(v2)) {
     NumNoAlias2++;
-    t = clock() - t;
-    test2 += ((float)t) / CLOCKS_PER_SEC;
     return true;
   }
   if (const GetElementPtrInst *gep1 = dyn_cast<GetElementPtrInst>(p1))
     if (const GetElementPtrInst *gep2 = dyn_cast<GetElementPtrInst>(p2)) {
       if (nodes[gep1->getPointerOperand()]->mustalias ==
           nodes[gep2->getPointerOperand()]->mustalias) {
-        t = clock() - t;
-        test2 += ((float)t) / CLOCKS_PER_SEC;
         if (disjointGEPs(gep1, gep2)) {
           NumNoAlias2++;
           return true;
-        } else {
-          return false;
         }
+        return false;
       }
     }
-  t = clock() - t;
-  test2 += ((float)t) / CLOCKS_PER_SEC;
   return false;
 }
 
 bool StrictRelations::aliastest3(const Value *p1, const Value *p2) {
-  clock_t t;
-  t = clock();
+  QueryTimer timer(test3);
 
   DepNode *dp1 = nodes[p1];
   DepNode *dp2 = nodes[p2];
 
-  if (dp1->unk or dp2->unk) {
-    t = clock() - t;
-    test3 += ((float)t) / CLOCKS_PER_SEC;
+  if (dp1->unk or dp2->unk)
     return false;
-  }
 
-  if (dp1->inedges.empty() and !dp1->arg and !dp1->alloca and !dp1->global) {
-    t = clock() - t;
-    test3 += ((float)t) / CLOCKS_PER_SEC;
+  if (dp1->inedges.empty() and !dp1->arg and !dp1->alloca and !dp1->global)
     return false;
-  }
 
-  if (dp2->inedges.empty() and !dp2->arg and !dp2->alloca and !dp2->global) {
-    t = clock() - t;
-    test3 += ((float)t) / CLOCKS_PER_SEC;
+  if (dp2->inedges.empty() and !dp2->arg and !dp2->alloca and !dp2->global)
     return false;
-  }
 
   if (dp1->arg and !dp2->arg and !dp2->global) {
     NumNoAlias3++;
-    t = clock() - t;
-    test3 += ((float)t) / CLOCKS_PER_SEC;
     return true;
   }
 
   if (dp2->arg and !dp1->arg and !dp1->global) {
     NumNoAlias3++;
-    t = clock() - t;
-    test3 += ((float)t) / CLOCKS_PER_SEC;
     return true;
   }
 
-  if (dp1->locs.empty() or dp2->locs.empty()) {
-    t = clock() - t;
-    test3 += ((float)t) / CLOCKS_PER_SEC;
+  if (dp1->locs.empty() or dp2->locs.empty())
     return false;
-  }
 
-  for (const auto *i : dp1->locs)
-    if (dp2->locs.count(i)) {
-      t = clock() - t;
-      test3 += ((float)t) / CLOCKS_PER_SEC;
-      return false;
-    }
+  // Two pointers may alias iff they may derive from a common allocation site.
+  if (dp1->locs.intersects(dp2->locs))
+    return false;
 
   NumNoAlias3++;
-  t = clock() - t;
-  test3 += ((float)t) / CLOCKS_PER_SEC;
   return true;
 }
 
@@ -1211,7 +1178,7 @@ void StrictRelations::DepNode::coalesce(StrictRelations::DepNode *other) {
 }
 
 void StrictRelations::buildDepGraph(Module &M) {
-  std::set<const Value *> pointers;
+  DenseSet<const Value *> pointers;
   /// Go through global variables to find arrays, structs and pointers
   for (auto i = M.global_begin(), e = M.global_end(); i != e; i++) {
     // Since all globals are pointers, all are inserted
@@ -1245,12 +1212,39 @@ void StrictRelations::buildDepGraph(Module &M) {
   }
 
   NumNodes = pointers.size();
+  nodes.reserve(pointers.size());
   for (const auto *i : pointers) {
     nodes[i] = new DepNode(i);
   }
 
-  // Finding edges
-  for (auto i : nodes) {
+  // Returns the node of V, creating it on first use.
+  auto getNode = [&](const Value *V) -> DepNode * {
+    DepNode *&N = nodes[V];
+    if (!N)
+      N = new DepNode(V);
+    return N;
+  };
+
+  // Return values of each callee, collected once per function instead of
+  // rescanning the callee body for every call site.
+  DenseMap<const Function *, SmallVector<const Value *, 2>> returnValues;
+  auto getReturnValues =
+      [&](Function *CF) -> const SmallVectorImpl<const Value *> & {
+    auto It = returnValues.find(CF);
+    if (It != returnValues.end())
+      return It->second;
+    SmallVector<const Value *, 2> Rets;
+    for (auto j = inst_begin(CF), e = inst_end(CF); j != e; j++)
+      if (isa<const ReturnInst>(*j))
+        Rets.push_back(((ReturnInst *)&(*j))->getReturnValue());
+    return returnValues.try_emplace(CF, std::move(Rets)).first->second;
+  };
+
+  // Finding edges.  Iterate over a snapshot: creating nodes below must not
+  // invalidate the iteration.
+  std::vector<std::pair<const Value *, DepNode *>> snapshot(nodes.begin(),
+                                                             nodes.end());
+  for (auto i : snapshot) {
     if (const Argument *p = dyn_cast<Argument>(i.first)) {
       const Function *F = p->getParent();
       // Go through all the uses of the argument's function, the calls are
@@ -1262,9 +1256,7 @@ void StrictRelations::buildDepGraph(Module &M) {
           int ano = p->getArgNo();
           if (ano <= anum) {
             const Value *base = caller->getArgOperand(ano);
-            if (!nodes.count(base))
-              nodes[base] = new DepNode(base);
-            DepNode::addEdge(i.second, nodes[base], Range(Zero, Zero));
+            DepNode::addEdge(i.second, getNode(base), Range(Zero, Zero));
             NumEdges++;
           } else {
             /// TODO: support standard values in cases where the argument
@@ -1290,20 +1282,14 @@ void StrictRelations::buildDepGraph(Module &M) {
             lotus::alias::FunctionCategory::Reallocator) {
           /// realloc is connected with it's first argument
           const Value *base = p->getOperand(0);
-          if (!nodes.count(base))
-            nodes[base] = new DepNode(base);
-          DepNode::addEdge(i.second, nodes[base], Range(Zero, Zero));
+          DepNode::addEdge(i.second, getNode(base), Range(Zero, Zero));
           NumEdges++;
         } else {
-          for (auto j = inst_begin(CF), e = inst_end(CF); j != e; j++)
-            if (isa<const ReturnInst>(*j)) {
-              /// create edge
-              const Value *ret_ptr = ((ReturnInst *)&(*j))->getReturnValue();
-              if (!nodes.count(ret_ptr))
-                nodes[ret_ptr] = new DepNode(ret_ptr);
-              DepNode::addEdge(i.second, nodes[ret_ptr], Range(Zero, Zero));
-              NumEdges++;
-            }
+          for (const Value *ret_ptr : getReturnValues(CF)) {
+            /// create edge
+            DepNode::addEdge(i.second, getNode(ret_ptr), Range(Zero, Zero));
+            NumEdges++;
+          }
         }
       }
     } else if (const GetElementPtrInst *p =
@@ -1313,39 +1299,33 @@ void StrictRelations::buildDepGraph(Module &M) {
       // Geting bit range of offset
       Range r = processGEP(base, p->idx_begin(), p->idx_end());
 
-      if (!nodes.count(base))
-        nodes[base] = new DepNode(base);
+      DepNode *baseNode = getNode(base);
       if (r == Range(Zero, Zero))
-        nodes[base]->coalesce(i.second);
-      DepNode::addEdge(i.second, nodes[base], r);
+        baseNode->coalesce(i.second);
+      DepNode::addEdge(i.second, baseNode, r);
       NumEdges++;
     } else if (const BitCastInst *p = dyn_cast<BitCastInst>(i.first)) {
       const Value *base = p->getOperand(0);
-      if (!nodes.count(base))
-        nodes[base] = new DepNode(base);
-      nodes[base]->coalesce(i.second);
-      DepNode::addEdge(i.second, nodes[base], Range(Zero, Zero));
+      DepNode *baseNode = getNode(base);
+      baseNode->coalesce(i.second);
+      DepNode::addEdge(i.second, baseNode, Range(Zero, Zero));
       NumEdges++;
     } else if (const SExtInst *p = dyn_cast<SExtInst>(i.first)) {
       const Value *base = p->getOperand(0);
-      if (!nodes.count(base))
-        nodes[base] = new DepNode(base);
-      nodes[base]->coalesce(i.second);
-      DepNode::addEdge(i.second, nodes[base], Range(Zero, Zero));
+      DepNode *baseNode = getNode(base);
+      baseNode->coalesce(i.second);
+      DepNode::addEdge(i.second, baseNode, Range(Zero, Zero));
       NumEdges++;
     } else if (const ZExtInst *p = dyn_cast<ZExtInst>(i.first)) {
       const Value *base = p->getOperand(0);
-      if (!nodes.count(base))
-        nodes[base] = new DepNode(base);
-      nodes[base]->coalesce(i.second);
-      DepNode::addEdge(i.second, nodes[base], Range(Zero, Zero));
+      DepNode *baseNode = getNode(base);
+      baseNode->coalesce(i.second);
+      DepNode::addEdge(i.second, baseNode, Range(Zero, Zero));
       NumEdges++;
     } else if (const PHINode *p = dyn_cast<PHINode>(i.first)) {
       for (unsigned int j = 0; j < p->getNumIncomingValues(); j++) {
         const Value *base = p->getIncomingValue(j);
-        if (!nodes.count(base))
-          nodes[base] = new DepNode(base);
-        DepNode::addEdge(i.second, nodes[base], Range(Zero, Zero));
+        DepNode::addEdge(i.second, getNode(base), Range(Zero, Zero));
         NumEdges++;
       }
     } else if (const GEPOperator *p = dyn_cast<GEPOperator>(i.first)) {
@@ -1354,18 +1334,15 @@ void StrictRelations::buildDepGraph(Module &M) {
       // Geting bit range of offset
       Range r = processGEP(base, p->idx_begin(), p->idx_end());
 
-      if (!nodes.count(base))
-        nodes[base] = new DepNode(base);
-      DepNode::addEdge(i.second, nodes[base], r);
+      DepNode::addEdge(i.second, getNode(base), r);
       NumEdges++;
     } else if (const ConstantExpr *p = dyn_cast<ConstantExpr>(i.first)) {
       const char *operation = p->getOpcodeName();
       if (strcmp(operation, "bitcast") == 0) {
         const Value *base = p->getOperand(0);
-        if (!nodes.count(base))
-          nodes[base] = new DepNode(base);
-        nodes[base]->coalesce(i.second);
-        DepNode::addEdge(i.second, nodes[base], Range(Zero, Zero));
+        DepNode *baseNode = getNode(base);
+        baseNode->coalesce(i.second);
+        DepNode::addEdge(i.second, baseNode, Range(Zero, Zero));
         NumEdges++;
       }
     }
@@ -1407,7 +1384,7 @@ void StrictRelations::propagateTypes() {
   std::set<DepNode *> args;
   std::set<DepNode *> globals;
   std::set<DepNode *> unks;
-  std::set<DepNode *> allocas;
+  std::vector<DepNode *> allocas;
   for (auto i : nodes) {
     if (i.second->arg) {
       args.insert(i.second);
@@ -1419,99 +1396,85 @@ void StrictRelations::propagateTypes() {
       unks.insert(i.second);
     }
     if (i.second->alloca) {
-      allocas.insert(i.second);
+      allocas.push_back(i.second);
     }
   }
-  std::queue<DepNode *> to_visit;
-  std::unordered_set<DepNode *> visited;
   // Propagating args
   propagateArgs(args);
   // Propagating globals
   propagateGlobals(globals);
   // Propagating unks
   propagateUnks(unks);
-  // Propagating allocas
+  // Propagating allocas: each allocation site gets a bit index and a BFS
+  // epoch stamp (stamps start at 1; 0 means "never visited").
+  unsigned allocIdx = 0;
   for (auto *i : allocas) {
-    propagateAlloca(i);
+    propagateAlloca(i, allocIdx, allocIdx + 1);
+    ++allocIdx;
+  }
+}
+
+// Marks every node reachable from `seeds` through *reverse* dependence edges
+// (i.e. the nodes that derive from a seed), calling visit(node) on each one.
+// visit returns whether the node's predecessors should be explored too.
+// Every node is processed at most once.
+template <class VisitFn>
+static void forEachDerivedNode(const std::set<StrictRelations::DepNode *> &seeds,
+                               VisitFn visit) {
+  std::vector<StrictRelations::DepNode *> to_visit;
+  std::unordered_set<StrictRelations::DepNode *> visited;
+  for (auto *i : seeds)
+    if (visited.insert(i).second)
+      to_visit.push_back(i);
+  while (!to_visit.empty()) {
+    StrictRelations::DepNode *current = to_visit.back();
+    to_visit.pop_back();
+    if (!visit(current))
+      continue;
+    for (auto *i : current->outedges)
+      if (visited.insert(i->in).second)
+        to_visit.push_back(i->in);
   }
 }
 
 void StrictRelations::propagateArgs(std::set<DepNode *> &args) {
-  std::queue<DepNode *> to_visit;
-  std::unordered_set<DepNode *> visited;
-
-  for (auto *i : args)
-    to_visit.push(i);
-  while (!(to_visit.empty())) {
-    DepNode *current = to_visit.front();
-    to_visit.pop();
-    visited.insert(current);
-    if (!(current->call)) {
-      current->arg = true;
-      for (auto *i : current->outedges) {
-        if (!(visited.count(i->in))) {
-          to_visit.push(i->in);
-        }
-      }
-    }
-  }
+  forEachDerivedNode(args, [](DepNode *current) {
+    if (current->call)
+      return false;
+    current->arg = true;
+    return true;
+  });
 }
 
 void StrictRelations::propagateGlobals(std::set<DepNode *> &globals) {
-  std::queue<DepNode *> to_visit;
-  std::unordered_set<DepNode *> visited;
-
-  for (auto *i : globals)
-    to_visit.push(i);
-  while (!(to_visit.empty())) {
-    DepNode *current = to_visit.front();
-    to_visit.pop();
+  forEachDerivedNode(globals, [](DepNode *current) {
     current->global = true;
-    visited.insert(current);
-
-    for (auto *i : current->outedges) {
-      if (!(visited.count(i->in))) {
-        to_visit.push(i->in);
-      }
-    }
-  }
+    return true;
+  });
 }
 
 void StrictRelations::propagateUnks(std::set<DepNode *> &unks) {
-  std::queue<DepNode *> to_visit;
-  std::unordered_set<DepNode *> visited;
-
-  for (auto *i : unks)
-    to_visit.push(i);
-  while (!(to_visit.empty())) {
-    DepNode *current = to_visit.front();
-    to_visit.pop();
+  forEachDerivedNode(unks, [](DepNode *current) {
     current->unk = true;
-    visited.insert(current);
-
-    for (auto *i : current->outedges) {
-      if (!(visited.count(i->in))) {
-        to_visit.push(i->in);
-      }
-    }
-  }
+    return true;
+  });
 }
 
-void StrictRelations::propagateAlloca(DepNode *alloca) {
-  std::queue<DepNode *> to_visit;
-  std::unordered_set<DepNode *> visited;
-
-  to_visit.push(alloca);
-  const Value *a = alloca->v;
-  while (!(to_visit.empty())) {
-    DepNode *current = to_visit.front();
-    to_visit.pop();
-    current->locs.insert(a);
-    visited.insert(current);
+void StrictRelations::propagateAlloca(DepNode *alloca, unsigned allocIdx,
+                                      unsigned stamp) {
+  std::vector<DepNode *> to_visit;
+  alloca->visitStamp = stamp;
+  to_visit.push_back(alloca);
+  while (!to_visit.empty()) {
+    DepNode *current = to_visit.back();
+    to_visit.pop_back();
+    current->locs.set(allocIdx);
 
     for (auto *i : current->outedges) {
-      if (!(visited.count(i->in))) {
-        to_visit.push(i->in);
+      DepNode *pred = i->in;
+      if (pred->visitStamp != stamp) {
+        pred->visitStamp = stamp;
+        to_visit.push_back(pred);
       }
     }
   }
@@ -1551,13 +1514,17 @@ void StrictRelations::DepNode::getPathToRoot() {
 // WorkListEngine definitions
 
 void WorkListEngine::solve() {
-  for (auto i : constraints)
-    push(i.first);
+  for (auto &i : constraints) {
+    if (!i.second) {
+      worklist.push(i.first);
+      i.second = true;
+    }
+  }
 
   while (!worklist.empty()) {
     const Constraint *c = worklist.front();
     worklist.pop();
-    constraints[c] = false;
+    constraints.find(c)->second = false;
     DEBUG_WITH_TYPE("worklist", errs() << "=> ");
     DEBUG_WITH_TYPE("worklist", c->print(errs()));
     c->resolve();
@@ -1566,8 +1533,7 @@ void WorkListEngine::solve() {
 }
 
 void WorkListEngine::add(const Constraint *C) {
-  if (!constraints.count(C))
-    constraints[C] = false;
+  constraints.try_emplace(C, false);
 }
 
 WorkListEngine::~WorkListEngine() {
@@ -1584,9 +1550,10 @@ void WorkListEngine::printConstraints(raw_ostream &OS) {
 }
 
 void WorkListEngine::push(const Constraint *C) {
-  if (constraints.count(C) and !constraints.at(C)) {
+  auto It = constraints.find(C);
+  if (It != constraints.end() and !It->second) {
     worklist.push(C);
-    constraints[C] = true;
+    It->second = true;
   }
 }
 ////////////////////////////////////////////////////////////////////////////////
@@ -1619,27 +1586,51 @@ void insertGT(StrictRelations::Variable *x, StrictRelations::Variable *y,
 }
 
 // LT(x) U= LT(y)
+//
+// Only the elements of LT(y) that are missing from LT(x) need any work, so
+// compute that difference with a single bit-vector operation instead of
+// probing every element of LT(y) individually.
 void unionLT(StrictRelations::Variable *x, StrictRelations::Variable *y,
              StrictRelations::VariableSet &changed) {
-  for (auto *i : y->LT) {
-    insertLT(x, i, changed);
+  if (x == y)
+    return;
+  SparseBitVector<> fresh =
+      StrictRelations::VariableSet::difference(y->LT, x->LT);
+  fresh.reset(x->LT.bitOf(x));
+  for (unsigned bit : fresh) {
+    auto *i = x->LT.fromBit(bit);
+    x->LT.insert(i);
+    changed.insert(x);
+    if (!i->GT.count(x)) {
+      i->GT.insert(x);
+      changed.insert(i);
+    }
   }
 }
 
 // GT(x) U= GT(y)
 void unionGT(StrictRelations::Variable *x, StrictRelations::Variable *y,
              StrictRelations::VariableSet &changed) {
-  for (auto *i : y->GT) {
-    insertGT(x, i, changed);
+  if (x == y)
+    return;
+  SparseBitVector<> fresh =
+      StrictRelations::VariableSet::difference(y->GT, x->GT);
+  fresh.reset(x->GT.bitOf(x));
+  for (unsigned bit : fresh) {
+    auto *i = x->GT.fromBit(bit);
+    x->GT.insert(i);
+    changed.insert(x);
+    if (!i->LT.count(x)) {
+      i->LT.insert(x);
+      changed.insert(i);
+    }
   }
 }
 
 StrictRelations::VariableSet intersect(StrictRelations::VariableSet &s1,
                                        StrictRelations::VariableSet &s2) {
-  StrictRelations::VariableSet r;
-  for (auto *i : s1)
-    if (s2.count(i))
-      r.insert(i);
+  StrictRelations::VariableSet r = s1;
+  r.intersectWith(s2);
   return r;
 }
 

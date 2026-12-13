@@ -102,6 +102,10 @@
 #include "Alias/Infrastructure/Spec/AliasSpecManager.h"
 #include "Utils/LLVM/SystemHeaders.h"
 
+#include <llvm/ADT/DenseSet.h>
+#include <llvm/ADT/SmallPtrSet.h>
+#include <llvm/ADT/StringSet.h>
+
 /**
  * @class AllocAA
  * @brief Allocation-site-aware alias analysis utility.
@@ -296,7 +300,7 @@ private:
    * All subsequent collection passes are restricted to this set so that
    * dead code is ignored.
    */
-  std::set<Function *> CGUnderMain;
+  llvm::DenseSet<Function *> CGUnderMain;
 
   /**
    * @brief All `CallInst`s that invoke a known memory-allocator function
@@ -308,7 +312,7 @@ private:
    * TODO: These should become objects representing the full usage of these
    * allocated arrays.
    */
-  std::set<CallInst *> allocatorCalls;
+  llvm::DenseSet<CallInst *> allocatorCalls;
 
   /**
    * @brief Names of functions that allocate contiguous memory
@@ -316,7 +320,7 @@ private:
    *
    * Seeded from `AliasSpecManager::getAllocatorNames()` during construction.
    */
-  std::set<std::string> allocatorFunctionNames;
+  llvm::StringSet<> allocatorFunctionNames;
 
   /**
    * @brief Names of functions that only read memory (no writes through
@@ -325,7 +329,7 @@ private:
    * Used by `isPrimitiveArray` to allow calls to read-only functions without
    * disqualifying the array from being "primitive".
    */
-  std::set<std::string> readOnlyFunctionNames;
+  llvm::StringSet<> readOnlyFunctionNames;
 
   /**
    * @brief Names of functions that perform no memory operations at all
@@ -334,7 +338,7 @@ private:
    * Seeded from `AliasSpecManager` and extended by
    * `collectMemorylessFunctions`.
    */
-  std::set<std::string> memorylessFunctionNames;
+  llvm::StringSet<> memorylessFunctionNames;
 
   /**
    * @brief Global variables that are primitive arrays.
@@ -345,7 +349,7 @@ private:
    *
    * Populated by `collectPrimitiveArrayValues`.
    */
-  std::set<GlobalValue *> primitiveArrayGlobals;
+  llvm::DenseSet<GlobalValue *> primitiveArrayGlobals;
 
   /**
    * @brief Local (heap-allocated) values that are primitive arrays.
@@ -355,7 +359,7 @@ private:
    *
    * Populated by `collectPrimitiveArrayValues`.
    */
-  std::set<Instruction *> primitiveArrayLocals;
+  llvm::DenseSet<Instruction *> primitiveArrayLocals;
 
   /**
    * @brief Shared library-function specification manager.
@@ -406,8 +410,8 @@ private:
    * @param calls      Output set; matching `CallInst`s are inserted here.
    */
   void collectFunctionCallsTo(CallGraph &callGraph,
-                              std::set<Function *> &called,
-                              std::set<CallInst *> &calls);
+                              llvm::DenseSet<Function *> &called,
+                              llvm::DenseSet<CallInst *> &calls);
 
   /**
    * @brief Extend `memorylessFunctionNames` by scanning `CGUnderMain`.
@@ -445,7 +449,7 @@ private:
    *                          was encountered.
    */
   bool collectUserInstructions(Value *V,
-                               std::set<Instruction *> &userInstructions);
+                               llvm::SmallPtrSetImpl<Instruction *> &userInstructions);
 
   /**
    * @brief Populate `primitiveArrayGlobals` and `primitiveArrayLocals`.
@@ -474,8 +478,8 @@ private:
    * @param userInstructions  Pre-collected set of user instructions of @p V.
    * @return                  `true` if @p V is a primitive array pointer.
    */
-  bool isPrimitiveArrayPointer(Value *V,
-                               std::set<Instruction *> &userInstructions);
+  bool isPrimitiveArrayPointer(
+      Value *V, llvm::SmallPtrSetImpl<Instruction *> &userInstructions);
 
   /**
    * @brief Determine whether @p V (an array value) is a primitive array.
@@ -493,7 +497,8 @@ private:
    * @param userInstructions  Pre-collected set of user instructions of @p V.
    * @return                  `true` if @p V is a primitive array.
    */
-  bool isPrimitiveArray(Value *V, std::set<Instruction *> &userInstructions);
+  bool isPrimitiveArray(Value *V,
+                        llvm::SmallPtrSetImpl<Instruction *> &userInstructions);
 
   /**
    * @brief Recursively determine whether the value produced by @p I does not
@@ -509,13 +514,16 @@ private:
    *    themselves non-escaping.
    *  - An integer-typed instruction whose result is non-escaping.
    *
-   * The @p checked set prevents infinite recursion on cycles in the use graph.
+   * The @p checked set is shared across the whole traversal (it is passed by
+   * reference, never copied): it both prevents infinite recursion on cycles
+   * and ensures every instruction is examined at most once.
    *
    * @param checked  Set of already-visited instructions (cycle guard).
    * @param I        The instruction whose result is being tested.
    * @return         `true` if the value does not escape; `false` otherwise.
    */
-  bool doesValueNotEscape(std::set<Instruction *> checked, Instruction *I);
+  bool doesValueNotEscape(llvm::SmallPtrSetImpl<Instruction *> &checked,
+                          Instruction *I);
 
   // =========================================================================
   // Primitive-array lookup helpers

@@ -35,15 +35,13 @@ void AliasGraph::ensureInEdgesCapacity(NodeId N) {
 void AliasGraph::addEdge(NodeId From, FieldLabel F, NodeId To) {
   if (From >= nodes_.size() || To >= nodes_.size())
     return;
-  auto It = nodes_[From].OutEdges.find(F);
-  if (It != nodes_[From].OutEdges.end()) {
-    NodeId OldTo = It->second;
+  auto Ins = nodes_[From].OutEdges.try_emplace(F, To);
+  if (!Ins.second) {
+    NodeId OldTo = Ins.first->second;
     if (OldTo == To)
       return;
     removeInEdge(OldTo, From, F);
-    It->second = To;
-  } else {
-    nodes_[From].OutEdges[F] = To;
+    Ins.first->second = To;
   }
   addInEdge(To, From, F);
 }
@@ -76,12 +74,12 @@ void AliasGraph::removeVarFromNode(NodeId N, VarId V) {
   varToNode_.erase(V);
 }
 
-void AliasGraph::rebuildWithoutNodes(const llvm::SmallSet<NodeId, 16> &Remove) {
+void AliasGraph::rebuildWithoutNodes(const std::vector<char> &Remove) {
   const size_t n = nodes_.size();
   std::vector<NodeId> OldToNew(n, kNoNode);
   NodeId next = 0;
   for (NodeId N = 0; N < n; ++N) {
-    if (Remove.count(N))
+    if (Remove[N])
       continue;
     OldToNew[N] = next++;
   }
@@ -89,17 +87,19 @@ void AliasGraph::rebuildWithoutNodes(const llvm::SmallSet<NodeId, 16> &Remove) {
   AliasGraph NewG;
   NewG.nodes_.resize(next);
   NewG.inEdges_.resize(next);
+  NewG.varToNode_.reserve(varToNode_.size());
 
   for (NodeId N = 0; N < n; ++N) {
-    if (Remove.count(N))
+    if (Remove[N])
       continue;
     NodeId M = OldToNew[N];
-    NewG.nodes_[M].Vars = nodes_[N].Vars;
-    for (VarId V : nodes_[N].Vars)
+    // *this is replaced wholesale below, so the var set can be moved.
+    NewG.nodes_[M].Vars = std::move(nodes_[N].Vars);
+    for (VarId V : NewG.nodes_[M].Vars)
       NewG.varToNode_[V] = M;
     for (const auto &E : nodes_[N].OutEdges) {
       NodeId T = E.second;
-      if (Remove.count(T))
+      if (Remove[T])
         continue;
       NewG.nodes_[M].OutEdges[E.first] = OldToNew[T];
       NewG.inEdges_[OldToNew[T]].push_back({M, E.first});
@@ -157,10 +157,10 @@ NodeId AliasGraph::mergeNodes(NodeId I, NodeId J) {
   Node &Nj = nodes_[J];
 
   // 1) Move all vars from J to I
-  for (VarId V : Nj.Vars)
+  for (VarId V : Nj.Vars) {
     varToNode_[V] = I;
-  for (VarId V : Nj.Vars)
     Ni.Vars.insert(V);
+  }
   Nj.Vars.clear();
 
   // 2) Merge outgoing edges: for each field f in J, merge targets if I also has
@@ -314,14 +314,10 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
         continue;
       NodeId j = ItG2->second;
       uint64_t k = key(i, j);
-      NodeId R;
-      auto ItR = PairToNode.find(k);
-      if (ItR == PairToNode.end()) {
-        R = Result.addNode();
-        PairToNode[k] = R;
-      } else {
-        R = ItR->second;
-      }
+      auto InsR = PairToNode.try_emplace(k, kNoNode);
+      if (InsR.second)
+        InsR.first->second = Result.addNode();
+      NodeId R = InsR.first->second;
       Result.nodes_[R].Vars.insert(V);
       Result.varToNode_[V] = R;
     }
@@ -338,7 +334,7 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
     uint64_t k = Worklist[idx++];
     NodeId i = static_cast<NodeId>(k / n2);
     NodeId j = static_cast<NodeId>(k % n2);
-    NodeId Rij = PairToNode[k];
+    NodeId Rij = PairToNode.lookup(k);
 
     for (const auto &E1 : G1.nodes_[i].OutEdges) {
       FieldLabel f = E1.first;
@@ -348,11 +344,11 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
         continue;
       NodeId l = It2->second;
       uint64_t kkl = key(k1, l);
-      auto ItR = PairToNode.find(kkl);
+      auto InsR = PairToNode.try_emplace(kkl, kNoNode);
       NodeId Rkl;
-      if (ItR == PairToNode.end()) {
+      if (InsR.second) {
         Rkl = Result.addNode();
-        PairToNode[kkl] = Rkl;
+        InsR.first->second = Rkl;
         Worklist.push_back(kkl);
         // Node (k1,l): vars = vars(k1) ∩ vars(l) (paper: "possibly empty")
         for (VarId V : G1.nodes_[k1].Vars) {
@@ -362,7 +358,7 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
         for (VarId V : Result.nodes_[Rkl].Vars)
           Result.varToNode_[V] = Rkl;
       } else {
-        Rkl = ItR->second;
+        Rkl = InsR.first->second;
       }
       Result.addEdge(Rij, f, Rkl);
     }
@@ -381,16 +377,19 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
 
 void AliasGraph::gcEmptyNodesWithNoInEdges() {
   while (true) {
-    llvm::SmallSet<NodeId, 16> Remove;
     const size_t n = nodes_.size();
+    std::vector<char> Remove(n, 0);
+    bool Any = false;
     for (NodeId N = 0; N < n; ++N) {
       if (!nodes_[N].Vars.empty())
         continue;
       size_t In = N < inEdges_.size() ? inEdges_[N].size() : 0;
-      if (In == 0)
-        Remove.insert(N);
+      if (In == 0) {
+        Remove[N] = 1;
+        Any = true;
+      }
     }
-    if (Remove.empty())
+    if (!Any)
       return;
     rebuildWithoutNodes(Remove);
   }
@@ -402,23 +401,28 @@ void AliasGraph::gcEmptyNodesWithNoInEdges() {
 
 void AliasGraph::gc() {
   while (true) {
-    llvm::SmallSet<NodeId, 16> Remove;
     const size_t n = nodes_.size();
+    std::vector<char> Remove(n, 0);
+    bool Any = false;
 
     for (NodeId N = 0; N < n; ++N) {
       if (nodes_[N].Vars.empty()) {
         size_t In = N < inEdges_.size() ? inEdges_[N].size() : 0;
         size_t Out = nodes_[N].OutEdges.size();
-        if (In == 0 || (In == 1 && Out == 0))
-          Remove.insert(N);
+        if (In == 0 || (In == 1 && Out == 0)) {
+          Remove[N] = 1;
+          Any = true;
+        }
       } else if (nodes_[N].Vars.size() == 1) {
         size_t In = N < inEdges_.size() ? inEdges_[N].size() : 0;
         size_t Out = nodes_[N].OutEdges.size();
-        if (In == 0 && Out == 0)
-          Remove.insert(N);
+        if (In == 0 && Out == 0) {
+          Remove[N] = 1;
+          Any = true;
+        }
       }
     }
-    if (Remove.empty())
+    if (!Any)
       return;
     rebuildWithoutNodes(Remove);
   }
@@ -469,14 +473,15 @@ void AliasGraph::allAliases(
   std::unordered_set<StateKey, StateKeyHash> Visited;
 
   while (!Q.empty()) {
-    State S = Q.front();
+    State S = std::move(Q.front());
     Q.pop();
     StateKey Key{S.Node, std::vector<FieldLabel>(S.Path.begin(), S.Path.end())};
     if (!Visited.insert(std::move(Key)).second)
       continue;
 
-    for (VarId V : getNodeVars(S.Node))
-      Out.push_back({V, S.Path});
+    if (S.Node < nodes_.size())
+      for (VarId V : nodes_[S.Node].Vars)
+        Out.push_back({V, S.Path});
 
     if (S.Path.size() >= maxLength)
       continue;
@@ -486,8 +491,10 @@ void AliasGraph::allAliases(
     for (const auto &P : inEdges_[S.Node]) {
       NodeId Pred = P.first;
       FieldLabel F = P.second;
-      llvm::SmallVector<FieldLabel, 4> NewPath(S.Path.begin(), S.Path.end());
-      NewPath.insert(NewPath.begin(), F);
+      llvm::SmallVector<FieldLabel, 4> NewPath;
+      NewPath.reserve(S.Path.size() + 1);
+      NewPath.push_back(F);
+      NewPath.append(S.Path.begin(), S.Path.end());
       Q.push({Pred, std::move(NewPath)});
     }
   }

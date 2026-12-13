@@ -152,8 +152,10 @@ public:
   Range();
   Range(APInt lb, APInt ub, RangeType type = Regular);
   ~Range();
-  APInt getLower() const { return l; }
-  APInt getUpper() const { return u; }
+  // Return by reference: these accessors sit on the hot path of every range
+  // operation and used to copy an APInt on each call.
+  const APInt &getLower() const { return l; }
+  const APInt &getUpper() const { return u; }
   void setLower(const APInt &newl) { this->l = newl; }
   void setUpper(const APInt &newu) { this->u = newu; }
   bool isUnknown() const { return type == Unknown; }
@@ -207,7 +209,7 @@ public:
   /// Initializes the value of the node.
   void init(bool outside);
   /// Returns the range of the variable represented by this node.
-  Range getRange() const { return interval; }
+  const Range &getRange() const { return interval; }
   /// Returns the variable represented by this node.
   const Value *getValue() const { return V; }
   /// Changes the status of the variable represented by this node.

@@ -84,8 +84,22 @@ private:
     }
   };
 
-  struct PointerKeyHash {
-    size_t operator()(const PointerKey &Key) const;
+  /// DenseMapInfo-style traits for PointerKey.
+  struct PointerKeyInfo {
+    static PointerKey getEmptyKey() {
+      PointerKey K;
+      K.Base = llvm::DenseMapInfo<const llvm::Value *>::getEmptyKey();
+      return K;
+    }
+    static PointerKey getTombstoneKey() {
+      PointerKey K;
+      K.Base = llvm::DenseMapInfo<const llvm::Value *>::getTombstoneKey();
+      return K;
+    }
+    static unsigned getHashValue(const PointerKey &Key);
+    static bool isEqual(const PointerKey &LHS, const PointerKey &RHS) {
+      return LHS == RHS;
+    }
   };
 
   struct SlotId {
@@ -97,8 +111,19 @@ private:
     }
   };
 
-  struct SlotIdHash {
-    size_t operator()(const SlotId &Slot) const;
+  /// DenseMapInfo-style traits for SlotId.
+  struct SlotIdInfo {
+    static SlotId getEmptyKey() {
+      return SlotId{llvm::DenseMapInfo<const llvm::Value *>::getEmptyKey(), 0};
+    }
+    static SlotId getTombstoneKey() {
+      return SlotId{llvm::DenseMapInfo<const llvm::Value *>::getTombstoneKey(),
+                    0};
+    }
+    static unsigned getHashValue(const SlotId &Slot);
+    static bool isEqual(const SlotId &LHS, const SlotId &RHS) {
+      return LHS == RHS;
+    }
   };
 
   struct PathAtom {
@@ -155,7 +180,7 @@ private:
   struct MustAliasState {
     AliasGraph Graph;
     llvm::DenseMap<const llvm::Value *, PointerRef> ExprEnv;
-    std::unordered_map<SlotId, PointerRef, SlotIdHash> MustStore;
+    llvm::DenseMap<SlotId, PointerRef, SlotIdInfo> MustStore;
   };
 
   // Core solver.
@@ -176,6 +201,7 @@ private:
   PointerRef makeRootRef(PointerRef::Kind Kind, const llvm::Value *Base);
   PointerRef makeAccessPathRef(const PointerRef &BaseRef,
                                const AccessPath &Suffix);
+  VarId internAccessPathVar(const PointerKey &Key);
   PointerRef attachRef(MustAliasState &State, const PointerRef &Ref);
   PointerRef rootOf(const PointerRef &Ref) const;
   PointerRef::Kind classifyRootKind(const llvm::Value *Base) const;
@@ -199,8 +225,10 @@ private:
   bool tryGetSingletonSlot(const llvm::Value *Ptr, SlotId &Out) const;
   void killUnknownCallEffects(const llvm::CallBase &CB, MustAliasState &State);
   bool isNonEscapingLocalAlloca(const llvm::Value *Obj) const;
-  bool slotReachableFromCallArgs(const llvm::CallBase &CB, const SlotId &Slot,
-                                 MustAliasState &State);
+  bool slotReachableFromRefs(const SlotId &Slot,
+                             const llvm::SmallVectorImpl<PointerRef> &ArgRefs,
+                             MustAliasState &State);
+  void ensureStoreIndex() const;
   bool dominatesInst(const llvm::Instruction *Def,
                      const llvm::Instruction *Use) const;
 
@@ -211,7 +239,7 @@ private:
                                  unsigned Depth = 0) const;
 
   // Summaries.
-  FunctionSummary summarizeFunction(const llvm::Function *Callee) const;
+  const FunctionSummary &summarizeFunction(const llvm::Function *Callee) const;
   SummaryRef summarizePointerValue(const llvm::Value *V,
                                    const llvm::Function *Callee,
                                    unsigned Depth = 0) const;
@@ -234,10 +262,24 @@ private:
   llvm::DenseMap<const llvm::Value *, PointerRef> DefinitionRefs;
   mutable MustAliasState QueryState;
 
-  std::unordered_map<PointerKey, VarId, PointerKeyHash> PointerInterner;
+  llvm::DenseMap<PointerKey, VarId, PointerKeyInfo> PointerInterner;
   llvm::DenseMap<VarId, PointerRef> RefByVar;
   std::unordered_map<PathAtom, FieldLabel, PathAtomHash> PathInterner;
   mutable llvm::DenseMap<const llvm::Value *, bool> NonEscapingAllocas;
+
+  // Memoized pure helpers (the IR is not mutated during the DB's lifetime).
+  struct SlotCacheEntry {
+    bool Valid = false;
+    SlotId Slot;
+  };
+  mutable llvm::DenseMap<const llvm::Value *, SlotCacheEntry> SlotCache;
+  mutable llvm::DenseMap<const llvm::Value *, std::string> IndexExprCache;
+  // Lazily built index used by the DominatorTree load-recovery fallback.
+  mutable bool StoreIndexBuilt = false;
+  mutable llvm::DenseMap<SlotId, llvm::SmallVector<const llvm::StoreInst *, 2>,
+                         SlotIdInfo>
+      StoresBySlot;
+  mutable llvm::SmallVector<const llvm::Instruction *, 16> MayWriteInsts;
   mutable std::unordered_map<const llvm::Function *, FunctionSummary>
       SummaryCache;
   mutable std::unordered_set<const llvm::Function *> SummaryInProgress;
