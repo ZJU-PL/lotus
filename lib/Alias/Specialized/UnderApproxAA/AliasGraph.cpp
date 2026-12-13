@@ -10,7 +10,6 @@
 #include "Alias/Specialized/UnderApproxAA/AliasGraph.h"
 
 #include <algorithm>
-#include <queue>
 #include <unordered_set>
 #include <vector>
 
@@ -303,38 +302,49 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
   auto key = [n2](NodeId i, NodeId j) { return uint64_t(i) * n2 + j; };
 
   // Step 1: Materialize non-empty intersections using variable-to-node
-  // indexing. For each node i in G1 and each var V in i, find j=node(V) in G2
-  // and add V to (i,j).
-  for (NodeId i = 0; i < n1; ++i) {
-    if (G1.nodeEmpty(i))
+  // indexing. Iterate whichever graph has fewer variables.
+  const bool IterateG1 = G1.varToNode_.size() <= G2.varToNode_.size();
+  const auto &SmallMap = IterateG1 ? G1.varToNode_ : G2.varToNode_;
+  const auto &OtherMap = IterateG1 ? G2.varToNode_ : G1.varToNode_;
+  Result.varToNode_.reserve(SmallMap.size());
+
+  for (const auto &KV : SmallMap) {
+    VarId V = KV.first;
+    auto ItOther = OtherMap.find(V);
+    if (ItOther == OtherMap.end())
       continue;
-    for (VarId V : G1.nodes_[i].Vars) {
-      auto ItG2 = G2.varToNode_.find(V);
-      if (ItG2 == G2.varToNode_.end())
-        continue;
-      NodeId j = ItG2->second;
-      uint64_t k = key(i, j);
-      auto InsR = PairToNode.try_emplace(k, kNoNode);
-      if (InsR.second)
-        InsR.first->second = Result.addNode();
-      NodeId R = InsR.first->second;
-      Result.nodes_[R].Vars.insert(V);
-      Result.varToNode_[V] = R;
-    }
+    NodeId i = IterateG1 ? KV.second : ItOther->second;
+    NodeId j = IterateG1 ? ItOther->second : KV.second;
+    uint64_t k = key(i, j);
+    auto InsR = PairToNode.try_emplace(k, kNoNode);
+    if (InsR.second)
+      InsR.first->second = Result.addNode();
+    NodeId R = InsR.first->second;
+    Result.nodes_[R].Vars.insert(V);
+    Result.varToNode_[V] = R;
   }
 
   // Step 2: Repeatedly: if (i,j) exists, for every label f with i--f-->k in G1
   // and j--f-->l in G2, add (k,l) if not present (vars = vars(k) ∩ vars(l)),
   // and edge (i,j)--f-->(k,l).
-  std::vector<uint64_t> Worklist;
-  for (const auto &KV : PairToNode)
-    Worklist.push_back(KV.first);
+  struct WorkItem {
+    NodeId i;
+    NodeId j;
+    NodeId Rij;
+  };
+  std::vector<WorkItem> Worklist;
+  Worklist.reserve(PairToNode.size());
+  for (const auto &KV : PairToNode) {
+    NodeId i = static_cast<NodeId>(KV.first / n2);
+    NodeId j = static_cast<NodeId>(KV.first % n2);
+    Worklist.push_back({i, j, KV.second});
+  }
   size_t idx = 0;
   while (idx < Worklist.size()) {
-    uint64_t k = Worklist[idx++];
-    NodeId i = static_cast<NodeId>(k / n2);
-    NodeId j = static_cast<NodeId>(k % n2);
-    NodeId Rij = PairToNode.lookup(k);
+    const WorkItem W = Worklist[idx++];
+    NodeId i = W.i;
+    NodeId j = W.j;
+    NodeId Rij = W.Rij;
 
     for (const auto &E1 : G1.nodes_[i].OutEdges) {
       FieldLabel f = E1.first;
@@ -349,14 +359,18 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
       if (InsR.second) {
         Rkl = Result.addNode();
         InsR.first->second = Rkl;
-        Worklist.push_back(kkl);
+        Worklist.push_back({k1, l, Rkl});
         // Node (k1,l): vars = vars(k1) ∩ vars(l) (paper: "possibly empty")
-        for (VarId V : G1.nodes_[k1].Vars) {
-          if (G2.nodes_[l].Vars.count(V))
+        const auto &V1 = G1.nodes_[k1].Vars;
+        const auto &V2 = G2.nodes_[l].Vars;
+        const auto &Smaller = V1.size() <= V2.size() ? V1 : V2;
+        const auto &Larger = V1.size() <= V2.size() ? V2 : V1;
+        for (VarId V : Smaller) {
+          if (Larger.count(V)) {
             Result.nodes_[Rkl].Vars.insert(V);
+            Result.varToNode_[V] = Rkl;
+          }
         }
-        for (VarId V : Result.nodes_[Rkl].Vars)
-          Result.varToNode_[V] = Rkl;
       } else {
         Rkl = InsR.first->second;
       }
@@ -376,23 +390,42 @@ AliasGraph AliasGraph::intersect(const AliasGraph &G1, const AliasGraph &G2) {
 //===----------------------------------------------------------------------===//
 
 void AliasGraph::gcEmptyNodesWithNoInEdges() {
-  while (true) {
-    const size_t n = nodes_.size();
-    std::vector<char> Remove(n, 0);
-    bool Any = false;
-    for (NodeId N = 0; N < n; ++N) {
-      if (!nodes_[N].Vars.empty())
+  const size_t n = nodes_.size();
+  if (n == 0)
+    return;
+
+  std::vector<char> Remove(n, 0);
+  std::vector<uint32_t> InDeg(n, 0);
+  llvm::SmallVector<NodeId, 16> Worklist;
+
+  for (NodeId N = 0; N < n; ++N) {
+    uint32_t In =
+        N < inEdges_.size() ? static_cast<uint32_t>(inEdges_[N].size()) : 0u;
+    InDeg[N] = In;
+    if (In == 0 && nodes_[N].Vars.empty()) {
+      Remove[N] = 1;
+      Worklist.push_back(N);
+    }
+  }
+
+  if (Worklist.empty())
+    return;
+
+  size_t Head = 0;
+  while (Head < Worklist.size()) {
+    NodeId N = Worklist[Head++];
+    for (const auto &E : nodes_[N].OutEdges) {
+      NodeId T = E.second;
+      if (Remove[T])
         continue;
-      size_t In = N < inEdges_.size() ? inEdges_[N].size() : 0;
-      if (In == 0) {
-        Remove[N] = 1;
-        Any = true;
+      if (--InDeg[T] == 0 && nodes_[T].Vars.empty()) {
+        Remove[T] = 1;
+        Worklist.push_back(T);
       }
     }
-    if (!Any)
-      return;
-    rebuildWithoutNodes(Remove);
   }
+
+  rebuildWithoutNodes(Remove);
 }
 
 //===----------------------------------------------------------------------===//
@@ -400,32 +433,67 @@ void AliasGraph::gcEmptyNodesWithNoInEdges() {
 //===----------------------------------------------------------------------===//
 
 void AliasGraph::gc() {
-  while (true) {
-    const size_t n = nodes_.size();
-    std::vector<char> Remove(n, 0);
-    bool Any = false;
+  const size_t n = nodes_.size();
+  if (n == 0)
+    return;
 
-    for (NodeId N = 0; N < n; ++N) {
-      if (nodes_[N].Vars.empty()) {
-        size_t In = N < inEdges_.size() ? inEdges_[N].size() : 0;
-        size_t Out = nodes_[N].OutEdges.size();
-        if (In == 0 || (In == 1 && Out == 0)) {
-          Remove[N] = 1;
-          Any = true;
-        }
-      } else if (nodes_[N].Vars.size() == 1) {
-        size_t In = N < inEdges_.size() ? inEdges_[N].size() : 0;
-        size_t Out = nodes_[N].OutEdges.size();
-        if (In == 0 && Out == 0) {
-          Remove[N] = 1;
-          Any = true;
+  std::vector<char> Remove(n, 0);
+  std::vector<uint32_t> InDeg(n, 0);
+  std::vector<uint32_t> OutDeg(n, 0);
+  llvm::SmallVector<NodeId, 16> Worklist;
+
+  auto shouldRemove = [&](NodeId N) -> bool {
+    const size_t VarCnt = nodes_[N].Vars.size();
+    const uint32_t In = InDeg[N];
+    const uint32_t Out = OutDeg[N];
+    if (VarCnt == 0)
+      return In == 0 || (In == 1 && Out == 0);
+    if (VarCnt == 1)
+      return In == 0 && Out == 0;
+    return false;
+  };
+
+  for (NodeId N = 0; N < n; ++N) {
+    InDeg[N] =
+        N < inEdges_.size() ? static_cast<uint32_t>(inEdges_[N].size()) : 0u;
+    OutDeg[N] = static_cast<uint32_t>(nodes_[N].OutEdges.size());
+    if (shouldRemove(N)) {
+      Remove[N] = 1;
+      Worklist.push_back(N);
+    }
+  }
+
+  if (Worklist.empty())
+    return;
+
+  size_t Head = 0;
+  while (Head < Worklist.size()) {
+    NodeId N = Worklist[Head++];
+    for (const auto &E : nodes_[N].OutEdges) {
+      NodeId T = E.second;
+      if (!Remove[T]) {
+        --InDeg[T];
+        if (shouldRemove(T)) {
+          Remove[T] = 1;
+          Worklist.push_back(T);
         }
       }
     }
-    if (!Any)
-      return;
-    rebuildWithoutNodes(Remove);
+    if (N < inEdges_.size()) {
+      for (const auto &P : inEdges_[N]) {
+        NodeId Pred = P.first;
+        if (!Remove[Pred]) {
+          --OutDeg[Pred];
+          if (shouldRemove(Pred)) {
+            Remove[Pred] = 1;
+            Worklist.push_back(Pred);
+          }
+        }
+      }
+    }
   }
+
+  rebuildWithoutNodes(Remove);
 }
 
 //===----------------------------------------------------------------------===//
@@ -448,13 +516,9 @@ void AliasGraph::allAliases(
   }
   // N is the node reached by Base + Path. Find all (var, path) that reach N
   // with path length <= maxLength. We do BFS backwards from N up to maxLength.
-  struct State {
-    NodeId Node;
-    llvm::SmallVector<FieldLabel, 4> Path;
-  };
   struct StateKey {
     NodeId Node;
-    std::vector<FieldLabel> Path;
+    llvm::SmallVector<FieldLabel, 4> Path;
 
     bool operator==(const StateKey &Other) const {
       return Node == Other.Node && Path == Other.Path;
@@ -468,16 +532,15 @@ void AliasGraph::allAliases(
       return H;
     }
   };
-  std::queue<State> Q;
-  Q.push({N, {}});
+  std::vector<StateKey> Q;
   std::unordered_set<StateKey, StateKeyHash> Visited;
+  StateKey Init{N, {}};
+  Visited.insert(Init);
+  Q.push_back(std::move(Init));
 
-  while (!Q.empty()) {
-    State S = std::move(Q.front());
-    Q.pop();
-    StateKey Key{S.Node, std::vector<FieldLabel>(S.Path.begin(), S.Path.end())};
-    if (!Visited.insert(std::move(Key)).second)
-      continue;
+  size_t Head = 0;
+  while (Head < Q.size()) {
+    const StateKey S = Q[Head++];
 
     if (S.Node < nodes_.size())
       for (VarId V : nodes_[S.Node].Vars)
@@ -491,11 +554,13 @@ void AliasGraph::allAliases(
     for (const auto &P : inEdges_[S.Node]) {
       NodeId Pred = P.first;
       FieldLabel F = P.second;
-      llvm::SmallVector<FieldLabel, 4> NewPath;
-      NewPath.reserve(S.Path.size() + 1);
-      NewPath.push_back(F);
-      NewPath.append(S.Path.begin(), S.Path.end());
-      Q.push({Pred, std::move(NewPath)});
+      StateKey Next;
+      Next.Node = Pred;
+      Next.Path.reserve(S.Path.size() + 1);
+      Next.Path.push_back(F);
+      Next.Path.append(S.Path.begin(), S.Path.end());
+      if (Visited.insert(Next).second)
+        Q.push_back(std::move(Next));
     }
   }
 }

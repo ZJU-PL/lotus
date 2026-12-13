@@ -17,7 +17,6 @@
 
 #include "Alias/Infrastructure/Spec/AliasSpecManager.h"
 
-#include <queue>
 #include <utility>
 
 AllocAA::AllocAA(Module &M,
@@ -179,46 +178,34 @@ bool AllocAA::areIdenticalGEPAccessesInSameLoop(GetElementPtrInst *gep1,
   if (gep1->getFunction() != gep2->getFunction())
     return false;
 
-  // Both GEPs must reside in basic blocks that belong to the same innermost
-  // loop.  If either is outside any loop, or they are in different loops,
-  // we cannot conclude they perform the same access pattern.
-  auto &LI = this->getLoopInfo(*gep1->getFunction());
-  if (LI.getLoopFor(gep1->getParent()) != LI.getLoopFor(gep2->getParent()))
+  if (gep1->getNumIndices() != gep2->getNumIndices())
     return false;
 
-  // Check that the base pointer operands refer to the same object.
-  // Two cases are handled:
-  //   (a) Both GEPs directly use the same Value* as their pointer operand.
-  //   (b) Both GEPs use loads from the same pointer (i.e., they both load
-  //       from the same global/alloca and then index into the loaded array).
+  // Check that the base pointer operands refer to the same object before
+  // querying LoopInfo, which may be lazy/non-trivial.
   auto *gepOp1 = gep1->getPointerOperand();
   auto *gepOp2 = gep2->getPointerOperand();
   if (gepOp1 != gepOp2) {
     // Try case (b): both pointer operands must be loads from the same address.
-    Value *accessed = nullptr;
-    if (auto *load = dyn_cast<LoadInst>(gepOp1)) {
-      accessed = load->getPointerOperand();
-    } else
-      return false; // gepOp1 is not a load — cannot match.
-    if (auto *load = dyn_cast<LoadInst>(gepOp2)) {
-      if (accessed != load->getPointerOperand())
-        return false; // Loads from different addresses.
-    } else
-      return false; // gepOp2 is not a load — cannot match.
-  }
-
-  // Finally, all index operands must be the same Value* (syntactic equality).
-  // This is a conservative structural check: it does not perform value
-  // numbering, so two GEPs with equivalent but distinct index computations
-  // will not be recognised as identical.
-  auto indexCount = 0;
-  for (auto &indexV1 : gep1->indices()) {
-    auto &indexV2 = *(gep2->idx_begin() + indexCount++);
-    if (indexV1 != indexV2)
+    auto *load1 = dyn_cast<LoadInst>(gepOp1);
+    auto *load2 = dyn_cast<LoadInst>(gepOp2);
+    if (!load1 || !load2 ||
+        load1->getPointerOperand() != load2->getPointerOperand())
       return false;
   }
 
-  return true;
+  // All index operands must be the same Value* (syntactic equality).
+  for (auto it1 = gep1->idx_begin(), it2 = gep2->idx_begin(),
+            e1 = gep1->idx_end();
+       it1 != e1; ++it1, ++it2) {
+    if (*it1 != *it2)
+      return false;
+  }
+
+  // Both GEPs must reside in basic blocks that belong to the same innermost
+  // loop.
+  auto &LI = this->getLoopInfo(*gep1->getFunction());
+  return LI.getLoopFor(gep1->getParent()) == LI.getLoopFor(gep2->getParent());
 }
 
 bool AllocAA::isReadOnly(StringRef functionName) {
@@ -237,15 +224,12 @@ void AllocAA::collectCGUnderFunctionMain(Module &M, CallGraph &callGraph) {
   assert(main != nullptr);
 
   // BFS over the call graph starting from main.
-  // We use a separate `reached` set to avoid revisiting functions and to
-  // handle recursive call graphs without infinite loops.
-  std::queue<Function *> funcToTraverse;
+  SmallVector<Function *, 32> funcToTraverse;
   DenseSet<Function *> reached;
-  funcToTraverse.push(main);
+  funcToTraverse.push_back(main);
   reached.insert(main);
-  while (!funcToTraverse.empty()) {
-    auto *func = funcToTraverse.front();
-    funcToTraverse.pop();
+  for (size_t head = 0; head < funcToTraverse.size(); ++head) {
+    auto *func = funcToTraverse[head];
 
     auto *funcCGNode = callGraph[func];
     for (auto &callRecord :
@@ -258,7 +242,7 @@ void AllocAA::collectCGUnderFunctionMain(Module &M, CallGraph &callGraph) {
 
       if (!reached.insert(F).second)
         continue;
-      funcToTraverse.push(F);
+      funcToTraverse.push_back(F);
     }
   }
 
@@ -480,10 +464,14 @@ bool AllocAA::isPrimitiveArray(
     // We seed the `checked` set with the GEP itself to avoid re-visiting it
     // in the recursive escape analysis.
     if (auto *GEPUser = dyn_cast<GetElementPtrInst>(I)) {
+      if (nonEscapingInsts.count(GEPUser))
+        continue;
       SmallPtrSet<Instruction *, 16> checked;
       checked.insert(GEPUser);
-      if (doesValueNotEscape(checked, GEPUser))
+      if (doesValueNotEscape(checked, GEPUser)) {
+        nonEscapingInsts.insert(checked.begin(), checked.end());
         continue;
+      }
     }
     // Case 3: Call to a known read-only function.
     if (auto *callUser = dyn_cast<CallInst>(I)) {
@@ -504,106 +492,75 @@ bool AllocAA::isPrimitiveArray(
 
 bool AllocAA::doesValueNotEscape(SmallPtrSetImpl<Instruction *> &checked,
                                  Instruction *I) {
+  if (nonEscapingInsts.count(I))
+    return true;
+
   // Walk every use of I.  If any use is not an Instruction (e.g., a constant
   // expression that appears in a global initialiser), the value has escaped
   // to a context we cannot analyse.
-  User *unkUser = nullptr;
   for (auto *user : I->users()) {
-    if (!isa<Instruction>(user)) {
-      unkUser = user;
-      break;
-    }
-    auto *userI = cast<Instruction>(user);
-    // Cycle guard: if we have already visited this instruction on the current
-    // path, skip it to avoid infinite recursion.
-    if (!checked.insert(userI).second)
+    auto *userI = dyn_cast<Instruction>(user);
+    if (!userI)
+      return false;
+    // Cycle guard / memoization: skip already-proven or currently-active nodes.
+    if (nonEscapingInsts.count(userI) || !checked.insert(userI).second)
       continue;
 
     // -----------------------------------------------------------------------
     // Terminator instructions
     // -----------------------------------------------------------------------
-    // Branch and switch instructions use the value only as a condition or
-    // selector — they do not propagate the pointer anywhere.
-    Instruction *userInst;
-    if (true && ((userInst = dyn_cast<Instruction>(user)) != nullptr) &&
-        userInst->isTerminator()) {
-      if (isa<BranchInst>(user) || isa<SwitchInst>(user))
+    if (userI->isTerminator()) {
+      if (isa<BranchInst>(userI) || isa<SwitchInst>(userI))
         continue;
-      if (isa<ReturnInst>(user)) {
-        // A return of an integer value is acceptable: the integer cannot be
-        // reinterpreted as a pointer by any downstream use of the original
-        // array value, because at no point along the use chain are pointer-
-        // typed instructions permitted.
-        //
-        // NOTE: Technically, a program could treat the returned integer as
-        // a pointer, but since at no point along the uses of the original
-        // value are pointer based instructions permitted, no intentional
-        // pointer value can be returned here.
-        auto *returnV = cast<ReturnInst>(user)->getReturnValue();
+      if (auto *ret = dyn_cast<ReturnInst>(userI)) {
+        auto *returnV = ret->getReturnValue();
         if (isa<IntegerType>(returnV->getType()))
           continue;
       }
-      // Any other terminator (e.g., unreachable, invoke) is unknown.
-      unkUser = user;
-      break;
+      return false;
     }
 
     // -----------------------------------------------------------------------
     // Store instructions
     // -----------------------------------------------------------------------
-    // A store is acceptable only if BOTH the stored value AND the storage
-    // location are themselves non-escaping.  This prevents the array pointer
-    // from being written into a location that could be read by unknown code.
-    if (auto *store = dyn_cast<StoreInst>(user)) {
+    if (auto *store = dyn_cast<StoreInst>(userI)) {
       auto *stored = store->getValueOperand();
-      auto storedDoesNotEscape = false;
-      // Only integer-typed stored values are considered non-escaping.
-      // A pointer-typed stored value would propagate the array address.
+      bool storedDoesNotEscape = false;
       if (isa<IntegerType>(stored->getType())) {
         if (auto *storedI = dyn_cast<Instruction>(stored)) {
-          if (doesValueNotEscape(checked, storedI))
+          if (nonEscapingInsts.count(storedI) ||
+              !checked.insert(storedI).second ||
+              doesValueNotEscape(checked, storedI))
             storedDoesNotEscape = true;
         }
         if (isa<ConstantData>(stored))
           storedDoesNotEscape = true;
       }
+      if (!storedDoesNotEscape)
+        return false;
 
-      // The storage location must also be non-escaping.  The simplest case
-      // is that the storage IS the instruction I itself (i.e., we are storing
-      // into the array, not storing the array pointer somewhere else).
       auto *storage = store->getPointerOperand();
-      auto storageDoesNotEscape = storage == (Value *)I;
-      if (!storageDoesNotEscape) {
-        if (auto *storageI = dyn_cast<Instruction>(storage)) {
-          if (doesValueNotEscape(checked, storageI))
-            storageDoesNotEscape = true;
-        }
-      }
-
-      if (storedDoesNotEscape && storageDoesNotEscape)
+      if (storage == (Value *)I)
         continue;
-      unkUser = user;
-      break;
+      if (auto *storageI = dyn_cast<Instruction>(storage)) {
+        if (nonEscapingInsts.count(storageI) ||
+            !checked.insert(storageI).second ||
+            doesValueNotEscape(checked, storageI))
+          continue;
+      }
+      return false;
     }
 
     // -----------------------------------------------------------------------
     // Integer-typed instructions
     // -----------------------------------------------------------------------
-    // An integer computation derived from the array pointer (e.g., ptrtoint,
-    // arithmetic on the address) is acceptable as long as the integer result
-    // itself does not escape.
     if (isa<IntegerType>(userI->getType())) {
       if (doesValueNotEscape(checked, userI))
         continue;
     }
-    // Any other use (pointer-typed instruction, call, etc.) is unknown.
-    unkUser = user;
-    break;
-  }
-
-  if (unkUser) {
     return false;
   }
+
   return true;
 }
 

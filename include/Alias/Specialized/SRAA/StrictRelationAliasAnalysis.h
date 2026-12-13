@@ -1,6 +1,8 @@
 #pragma once
 
 #include "llvm/ADT/DenseMap.h"
+#include "llvm/ADT/SmallPtrSet.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/ADT/SparseBitVector.h"
 #include "llvm/Analysis/AliasAnalysis.h"
 #include "llvm/Analysis/MemoryLocation.h"
@@ -11,12 +13,8 @@
 #include "Alias/Infrastructure/Spec/AliasSpecManager.h"
 #include "Alias/Specialized/SRAA/RangeAnalysis.h"
 
-#include <iterator>
-#include <map>
 #include <queue>
-#include <set>
 #include <unordered_map>
-#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -45,36 +43,6 @@ public:
 class WorkListEngine;
 class Constraint;
 
-void *global_variable_translator;
-
-template <class V> class BitVectorPositionTranslator {
-  // Position of every value (one hash lookup per query) and the inverse
-  // mapping as a dense vector (positions are handed out consecutively).
-  llvm::DenseMap<V, unsigned> v_to_i;
-  std::vector<V> i_to_v;
-
-public:
-  bool addValue(V v) {
-    auto r = v_to_i.try_emplace(v, (unsigned)i_to_v.size());
-    if (r.second)
-      i_to_v.push_back(v);
-    return r.second;
-  }
-
-  unsigned getPosition(V v) {
-    auto r = v_to_i.try_emplace(v, (unsigned)i_to_v.size());
-    if (r.second)
-      i_to_v.push_back(v);
-    return r.first->second;
-  }
-
-  V getValue(unsigned i) {
-    if (i < i_to_v.size())
-      return i_to_v[i];
-    return NULL;
-  }
-};
-
 class StrictRelations : public ModulePass,
                         public AAResultBase<StrictRelations> {
 
@@ -96,30 +64,26 @@ public:
   class VariableSet {
     friend class VariableSetIterator;
 
-    BitVectorPositionTranslator<Variable *> *trans;
+    std::vector<Variable *> *idToVar;
     SparseBitVector<> set;
-    unsigned int size;
 
     class VariableSetIterator {
       SparseBitVector<>::iterator it;
-      VariableSet *owner;
+      const VariableSet *owner;
 
     public:
-      // Preincrement.
       inline VariableSetIterator &operator++() {
         ++it;
         return *this;
       }
 
-      // Postincrement.
       inline VariableSetIterator operator++(int) {
         VariableSetIterator tmp = *this;
         ++*this;
         return tmp;
       }
 
-      // Return the current set bit number.
-      Variable *operator*() const { return owner->trans->getValue(*it); }
+      Variable *operator*() const { return (*owner->idToVar)[*it]; }
 
       bool operator==(const VariableSetIterator &RHS) const {
         return it == RHS.it;
@@ -131,20 +95,19 @@ public:
 
       VariableSetIterator() = delete;
 
-      VariableSetIterator(SparseBitVector<>::iterator It, VariableSet *Owner)
+      VariableSetIterator(SparseBitVector<>::iterator It,
+                          const VariableSet *Owner)
           : it(It), owner(Owner) {}
     };
 
   public:
     using iterator = VariableSetIterator;
 
-    void insert(Variable *v) { set.set(trans->getPosition(v)); }
-    int count(Variable *v) { return set.test(trans->getPosition(v)) ? 1 : 0; }
+    void insert(Variable *v);
+    int count(const Variable *v) const;
+    unsigned bitOf(const Variable *v) const;
+    Variable *fromBit(unsigned bit) const { return (*idToVar)[bit]; }
 
-    // Bit-vector helpers used by the solver to update a whole set at once
-    // instead of going through one hash lookup per element.
-    unsigned bitOf(Variable *v) { return trans->getPosition(v); }
-    Variable *fromBit(unsigned bit) { return trans->getValue(bit); }
     /// Elements of A that are not in B, as a raw bit vector.
     static SparseBitVector<> difference(const VariableSet &A,
                                         const VariableSet &B) {
@@ -154,42 +117,57 @@ public:
     }
     /// this = this ∩ Other.
     void intersectWith(const VariableSet &Other) { set &= Other.set; }
-
-    iterator begin() { return iterator(set.begin(), this); }
-
-    iterator end() { return iterator(set.end(), this); }
-
-    void erase(Variable *v) {
-      trans->addValue(v);
-      set.reset(trans->getPosition(v));
+    void intersectWithComplement(const SparseBitVector<> &Other) {
+      SparseBitVector<> Diff;
+      Diff.intersectWithComplement(set, Other);
+      set = std::move(Diff);
     }
+    const SparseBitVector<> &raw() const { return set; }
 
-    VariableSet() {
-      trans =
-          (BitVectorPositionTranslator<Variable *> *)global_variable_translator;
-    }
+    iterator begin() const { return iterator(set.begin(), this); }
+    iterator end() const { return iterator(set.end(), this); }
 
-    bool empty() { return set.empty(); }
+    void erase(const Variable *v);
 
-    bool intersects(const VariableSet &Other) {
+    VariableSet();
+
+    bool empty() const { return set.empty(); }
+
+    bool intersects(const VariableSet &Other) const {
       return set.intersects(Other.set);
     }
   };
 
   struct Variable {
     const Value *v;
+    const unsigned id;
     VariableSet LT;
     VariableSet GT;
-    std::unordered_set<Constraint *> constraints;
-    Variable(const Value *V) : v(V) {
-      mustalias = new std::unordered_set<Variable *>();
-      mustalias->insert(this);
+    llvm::SmallPtrSet<Constraint *, 4> constraints;
+
+    // Must-alias equivalence class (union-find + member list on representative).
+    Variable *mustaliasRep;
+    llvm::SmallVector<Variable *, 1> mustaliasMembers;
+
+    Variable(const Value *V, unsigned Id)
+        : v(V), id(Id), mustaliasRep(this) {
+      mustaliasMembers.push_back(this);
+    }
+
+    Variable *findMustAliasRep() {
+      Variable *R = mustaliasRep;
+      while (R->mustaliasRep != R)
+        R = R->mustaliasRep;
+      Variable *Cur = this;
+      while (Cur->mustaliasRep != R) {
+        Variable *Next = Cur->mustaliasRep;
+        Cur->mustaliasRep = R;
+        Cur = Next;
+      }
+      return R;
     }
 
     void printStrictRelations(raw_ostream &OS);
-
-    // must alias information
-    std::unordered_set<Variable *> *mustalias;
     void coalesce(Variable *);
   };
 
@@ -198,48 +176,60 @@ public:
 
   struct DepNode {
     const Value *v;
-    std::unordered_set<DepEdge *> inedges;
-    std::unordered_set<DepEdge *> outedges;
+    llvm::SmallVector<DepEdge *, 2> inedges;
+    llvm::SmallVector<DepEdge *, 2> outedges;
     // Types
-    bool arg;
-    bool unk;
-    bool global;
-    bool alloca;
-    bool call;
+    bool arg = false;
+    bool unk = false;
+    bool global = false;
+    bool alloca = false;
+    bool call = false;
+    bool in_cycle = false;
+    bool local_computed = false;
     // Allocation sites this pointer may derive from, as a bit vector indexed
     // by the allocation-site number handed out in propagateTypes().
     llvm::SparseBitVector<> locs;
-    // Epoch stamp used by propagateAlloca() to avoid per-BFS visited sets.
+    // Epoch stamp used by propagateTypes() to avoid per-BFS visited sets.
     unsigned visitStamp = 0;
 
-    DepNode(const Value *V) : v(V) {
-      arg = false;
-      unk = false;
-      global = false;
-      call = false;
-      alloca = false;
-      mustalias = new std::unordered_set<DepNode *>();
-      mustalias->insert(this);
+    // Local tree information for O(1) root check and depth-aligned LCA walk.
+    DepNode *local_root = nullptr;
+    DepNode *local_parent = nullptr;
+    Range local_edge_range;
+    int local_depth = 0;
+
+    // Must-alias union-find (zero heap allocations).
+    DepNode *mustaliasRep;
+    unsigned mustaliasSize = 1;
+
+    DepNode(const Value *V) : v(V), mustaliasRep(this) {}
+
+    DepNode *findMustAliasRep() {
+      DepNode *R = mustaliasRep;
+      while (R->mustaliasRep != R)
+        R = R->mustaliasRep;
+      DepNode *Cur = this;
+      while (Cur->mustaliasRep != R) {
+        DepNode *Next = Cur->mustaliasRep;
+        Cur->mustaliasRep = R;
+        Cur = Next;
+      }
+      return R;
     }
 
-    static void addEdge(DepNode *in, DepNode *out, Range r) {
+    static void addEdge(DepNode *in, DepNode *out, const Range &r) {
       DepEdge *e = new DepEdge(in, out, r);
-      in->inedges.insert(e);
-      out->outedges.insert(e);
+      in->inedges.push_back(e);
+      out->outedges.push_back(e);
     }
-    static void addEdge(DepNode *in, DepNode *out, Range r, const Value *o) {
+    static void addEdge(DepNode *in, DepNode *out, const Range &r,
+                        const Value *o) {
       DepEdge *e = new DepEdge(in, out, r, o);
-      in->inedges.insert(e);
-      out->outedges.insert(e);
+      in->inedges.push_back(e);
+      out->outedges.push_back(e);
     }
 
-    // function and structures for the local analysis
-    DepNode *local_root;
-    std::map<DepNode *, std::pair<int, Range>> path_to_root;
-    void getPathToRoot();
-
-    // must alias information
-    std::unordered_set<DepNode *> *mustalias;
+    void computePathToRoot();
     void coalesce(DepNode *);
   };
 
@@ -249,29 +239,37 @@ public:
     const Range range;
     const Value *const offset;
 
-    DepEdge(DepNode *In, DepNode *Out, const Range R,
+    DepEdge(DepNode *In, DepNode *Out, const Range &R,
             const Value *Offset = NULL)
         : in(In), out(Out), range(R), offset(Offset) {}
 
     static void deleteEdge(DepEdge *e) {
-      e->in->inedges.erase(e);
-      e->out->outedges.erase(e);
+      auto erasePtr = [](llvm::SmallVectorImpl<DepEdge *> &Vec, DepEdge *Target) {
+        for (size_t i = 0; i < Vec.size(); ++i) {
+          if (Vec[i] == Target) {
+            Vec[i] = Vec.back();
+            Vec.pop_back();
+            return;
+          }
+        }
+      };
+      erasePtr(e->in->inedges, e);
+      erasePtr(e->out->outedges, e);
       delete e;
     }
   };
 
   Variable *getVariable(Value *V) {
-    if (variables.count(V))
-      return variables.at(V);
-    else
-      return NULL;
+    auto It = variables.find(V);
+    return It != variables.end() ? It->second : NULL;
   }
   void printAllStrictRelations(raw_ostream &OS);
 
-  InterProceduralRACousot *RA;
-  std::unordered_map<const Value *, Variable *> variables;
-  std::unordered_map<const Value *, DepNode *> nodes;
-  WorkListEngine *wle;
+  InterProceduralRACousot *RA = nullptr;
+  llvm::DenseMap<const Value *, Variable *> variables;
+  std::vector<Variable *> idToVar;
+  llvm::DenseMap<const Value *, DepNode *> nodes;
+  WorkListEngine *wle = nullptr;
   lotus::alias::AliasSpecManager specMgr_;
 
   void getAnalysisUsage(AnalysisUsage &AU) const override;
@@ -280,9 +278,10 @@ public:
   bool runOnModule(Module &M) override;
 
 private:
-  bool aliastest1(const Value *p1, const Value *p2);
+  Variable *getOrCreateVar(const Value *V);
+  bool aliastest1(DepNode *dp1, DepNode *dp2);
   bool aliastest2(const Value *p1, const Value *p2);
-  bool aliastest3(const Value *p1, const Value *p2);
+  bool aliastest3(DepNode *dp1, DepNode *dp2);
 
   enum CompareResult { L, G, E, N };
   CompareResult compareValues(const Value *, const Value *);
@@ -290,30 +289,41 @@ private:
 
   // Phases
   Range processGEP(const Value *, const Use *, const Use *);
-  void collectConstraintsFromModule(Module &M);
-  void buildDepGraph(Module &M);
+  void collectConstraintsFromModule(
+      Module &M, llvm::DenseMap<const GetElementPtrInst *, Range> &gepRanges);
+  void buildDepGraph(
+      Module &M,
+      const llvm::DenseMap<const GetElementPtrInst *, Range> &gepRanges);
   void collectTypes();
   void propagateTypes();
-  void propagateArgs(std::set<DepNode *> &args);
-  void propagateGlobals(std::set<DepNode *> &globals);
-  void propagateUnks(std::set<DepNode *> &unks);
+  void propagateArgs(const std::vector<DepNode *> &args, unsigned stamp);
+  void propagateGlobals(const std::vector<DepNode *> &globals, unsigned stamp);
+  void propagateUnks(const std::vector<DepNode *> &unks, unsigned stamp);
   void propagateAlloca(DepNode *, unsigned allocIdx, unsigned stamp);
 
   // Times
-  float phase1;
-  float phase2;
-  float phase3;
-  float phases;
-  float test1;
-  float test2;
-  float test3;
+  float phase1 = 0;
+  float phase2 = 0;
+  float phase3 = 0;
+  float phases = 0;
+  float test1 = 0;
+  float test2 = 0;
+  float test3 = 0;
 
   static Primitives P;
 };
 ////////////////////////////////////////////////////////////////////////////////
 
-// Worklist engine declarations
-class Constraint;
+class Constraint {
+protected:
+  WorkListEngine *engine = nullptr;
+
+public:
+  mutable bool inWorklist = false;
+  virtual void resolve() const = 0;
+  virtual void print(raw_ostream &OS) const = 0;
+  virtual ~Constraint() {}
+};
 
 class WorkListEngine {
 public:
@@ -321,27 +331,17 @@ public:
   void add(const Constraint *);
   void push(const Constraint *);
   void printConstraints(raw_ostream &OS);
-  const std::unordered_map<const Constraint *, bool> &getConstraints() const {
+  const std::vector<const Constraint *> &getConstraints() const {
     return constraints;
   }
-  int getNumConstraints() { return constraints.size(); }
+  int getNumConstraints() const { return static_cast<int>(constraints.size()); }
 
   // WorkListEngine is in charge of constraint deletion
   ~WorkListEngine();
 
 private:
   std::queue<const Constraint *> worklist;
-  std::unordered_map<const Constraint *, bool> constraints;
-};
-
-class Constraint {
-protected:
-  WorkListEngine *engine;
-
-public:
-  virtual void resolve() const = 0;
-  virtual void print(raw_ostream &OS) const = 0;
-  virtual ~Constraint() {}
+  std::vector<const Constraint *> constraints;
 };
 
 ////////////////////////////////////////////////////////////////////////////////
@@ -400,12 +400,12 @@ public:
 
 class PHI : public Constraint {
   StrictRelations::Variable *const left;
-  std::unordered_set<StrictRelations::Variable *> operands;
+  llvm::SmallVector<StrictRelations::Variable *, 4> operands;
 
 public:
   PHI(WorkListEngine *W, StrictRelations::Variable *L,
-      std::unordered_set<StrictRelations::Variable *> Operands)
-      : left(L), operands(Operands) {
+      llvm::SmallVector<StrictRelations::Variable *, 4> Operands)
+      : left(L), operands(std::move(Operands)) {
     engine = W;
   };
   void resolve() const override;

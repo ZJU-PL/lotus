@@ -41,6 +41,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include <llvm/Analysis/AliasAnalysis.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
@@ -51,6 +53,10 @@ class MemorySSA;
 class DominatorTree;
 class Function;
 } // namespace llvm
+
+namespace UnderApprox {
+class EquivDB;
+} // namespace UnderApprox
 
 namespace UnderApprox {
 
@@ -218,6 +224,9 @@ private:
 
   /// Optional DominatorTree provider for single-store alloca forwarding
   DominatorTreeProvider DTProvider = nullptr;
+
+  /// Shared inter-function summary & path-interning context for this instance
+  std::shared_ptr<void> SharedSummaryCtx;
 
   /**
    * @brief Validate that two values are valid for pointer alias queries

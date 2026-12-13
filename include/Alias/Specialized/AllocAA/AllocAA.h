@@ -362,6 +362,12 @@ private:
   llvm::DenseSet<Instruction *> primitiveArrayLocals;
 
   /**
+   * @brief Memoized instructions already proven not to escape by
+   *        `doesValueNotEscape`.
+   */
+  llvm::DenseSet<Instruction *> nonEscapingInsts;
+
+  /**
    * @brief Shared library-function specification manager.
    *
    * Provides categorised information about well-known library functions

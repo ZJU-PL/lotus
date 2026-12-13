@@ -490,8 +490,9 @@ static RegisterPass<IntraProceduralRA<Cousot>>
 static RegisterPass<IntraProceduralRA<CropDFS>>
     Z("ra-intra-crop", "Range Analysis (Crop - intra)");
 template <class CGT> char InterProceduralRA<CGT>::ID = 2;
-// Explicit instantiation for Cousot to ensure ID is available
+// Explicit instantiation for Cousot and CropDFS to ensure ID is available
 template char InterProceduralRA<Cousot>::ID;
+template char InterProceduralRA<CropDFS>::ID;
 static RegisterPass<InterProceduralRA<Cousot>>
     W("ra-inter-cousot", "Range Analysis (Cousot - inter)");
 static RegisterPass<InterProceduralRA<CropDFS>>
@@ -559,9 +560,6 @@ Range Range::sub(const Range &other) const {
   const APInt &c = other.getLower();
   const APInt &d = other.getUpper();
   APInt l, u;
-
-  const APInt less = (a.slt(c)) ? a : c;
-  const APInt greater = (b.sgt(d)) ? b : d;
 
   // a-d
   if (a.eq(Min) || d.eq(Max))
@@ -780,7 +778,8 @@ Range Range::urem(const Range &other) const {
 }
 
 Range Range::srem(const Range &other) const {
-  if (other == Range(Zero, Zero) || other == Range(Min, Max, Empty))
+  if ((other.getLower().eq(Zero) && other.getUpper().eq(Zero)) ||
+      other.isEmpty())
     return Range(Min, Max, Empty);
 
   if (this->isUnknown() || other.isUnknown()) {
@@ -1476,9 +1475,9 @@ Range UnaryOp::eval() const {
   } else if (oprnd.isEmpty())
     result = Range(Min, Max, Empty);
 
-  if (!getIntersect()->getRange().isMaxRange()) {
-    Range aux(getIntersect()->getRange());
-    result = result.intersectWith(aux);
+  const Range &intersectRange = getIntersect()->getRange();
+  if (!intersectRange.isMaxRange()) {
+    result = result.intersectWith(intersectRange);
   }
 
   // To ensure that we always are dealing with the correct bit width.
@@ -1653,12 +1652,9 @@ Range BinaryOp::eval() const {
       result = Range(Min, Max);
     }
 
-    // FIXME: check if this intersection happens
-    bool test = this->getIntersect()->getRange().isMaxRange();
-
-    if (!test) {
-      Range aux = this->getIntersect()->getRange();
-      result = result.intersectWith(aux);
+    const Range &intersectRange = this->getIntersect()->getRange();
+    if (!intersectRange.isMaxRange()) {
+      result = result.intersectWith(intersectRange);
     }
   } else {
     if (op1.isEmpty() || op2.isEmpty())
@@ -1866,18 +1862,13 @@ Range ConstraintGraph::getRange(const Value *v) {
 
 /// Adds a VarNode to the graph.
 VarNode *ConstraintGraph::addVarNode(const Value *V) {
-  VarNodes::iterator vit = this->vars.find(V);
-
-  if (vit != this->vars.end()) {
-    return vit->second;
-  }
+  auto Ins = this->vars.try_emplace(V, nullptr);
+  if (!Ins.second)
+    return Ins.first->second;
 
   VarNode *node = new VarNode(V);
-  this->vars.insert(std::make_pair(V, node));
-
-  // Inserts the node in the use map list.
-  SmallPtrSet<BasicOp *, 8> useList;
-  this->useMap.insert(std::make_pair(V, useList));
+  Ins.first->second = node;
+  this->useMap.try_emplace(V);
   return node;
 }
 
@@ -2293,40 +2284,11 @@ void ConstraintGraph::buildValueBranchMap(const BranchInst *br) {
 
   if (constant) {
     // Calculate the range of values that would satisfy the comparison.
-    ConstantRange CR(constant->getValue(), constant->getValue() + 1);
     CmpInst::Predicate pred = ici->getPredicate();
     CmpInst::Predicate swappred = ici->getSwappedPredicate();
 
-    // We need a help function since ConstantRange::makeSatisfyingICmpRegion
-    // doesn't exist in LLVM 3.6.2
-    auto makeCompatibleCR = [](CmpInst::Predicate pred,
-                               const ConstantRange &CR) -> ConstantRange {
-      // This is a simple implementation that may not be as precise as
-      // the original makeSatisfyingICmpRegion, but works with LLVM 3.6.2
-      switch (pred) {
-      case CmpInst::ICMP_EQ:
-        return CR;
-      case CmpInst::ICMP_NE:
-        return CR.inverse();
-      case CmpInst::ICMP_UGT:
-      case CmpInst::ICMP_SGT:
-        return ConstantRange(CR.getUpper(), CR.getLower());
-      case CmpInst::ICMP_UGE:
-      case CmpInst::ICMP_SGE:
-        return ConstantRange(CR.getUpper(), CR.getLower() + 1);
-      case CmpInst::ICMP_ULT:
-      case CmpInst::ICMP_SLT:
-        return ConstantRange(CR.getLower(), CR.getUpper());
-      case CmpInst::ICMP_ULE:
-      case CmpInst::ICMP_SLE:
-        return ConstantRange(CR.getLower(), CR.getUpper() + 1);
-      default:
-        return ConstantRange(CR.getBitWidth(), true);
-      }
-    };
-
-    ConstantRange tmpT = (variable == Op0) ? makeCompatibleCR(pred, CR)
-                                           : makeCompatibleCR(swappred, CR);
+    ConstantRange tmpT = ConstantRange::makeExactICmpRegion(
+        (variable == Op0) ? pred : swappred, constant->getValue());
 
     APInt sigMin = tmpT.getSignedMin();
     APInt sigMax = tmpT.getSignedMax();
@@ -2675,7 +2637,8 @@ bool Meet::widen(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
   (void)constantvector;
   assert(constantvector != NULL && "Invalid pointer to constant vector");
 
-  Range oldInterval = op->getSink()->getRange();
+  const Range &curInterval = op->getSink()->getRange();
+  Range oldInterval = curInterval;
   Range newInterval = op->eval();
 
   const APInt &oldLower = oldInterval.getLower();
@@ -2687,25 +2650,19 @@ bool Meet::widen(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
   // actually widen a bound.
   if (oldInterval.isUnknown()) {
     op->getSink()->setRange(newInterval);
-  } else {
-    if (newLower.slt(oldLower) && newUpper.sgt(oldUpper)) {
-      op->getSink()->setRange(
-          Range(getFirstLessFromVector(*constantvector, newLower),
-                getFirstGreaterFromVector(*constantvector, newUpper)));
-    } else {
-      if (newLower.slt(oldLower)) {
-        op->getSink()->setRange(
-            Range(getFirstLessFromVector(*constantvector, newLower), oldUpper));
-      } else {
-        if (newUpper.sgt(oldUpper)) {
-          op->getSink()->setRange(Range(
-              oldLower, getFirstGreaterFromVector(*constantvector, newUpper)));
-        }
-      }
-    }
+  } else if (newLower.slt(oldLower) && newUpper.sgt(oldUpper)) {
+    op->getSink()->setRange(
+        Range(getFirstLessFromVector(*constantvector, newLower),
+              getFirstGreaterFromVector(*constantvector, newUpper)));
+  } else if (newLower.slt(oldLower)) {
+    op->getSink()->setRange(
+        Range(getFirstLessFromVector(*constantvector, newLower), oldUpper));
+  } else if (newUpper.sgt(oldUpper)) {
+    op->getSink()->setRange(
+        Range(oldLower, getFirstGreaterFromVector(*constantvector, newUpper)));
   }
 
-  Range sinkInterval = op->getSink()->getRange();
+  const Range &sinkInterval = op->getSink()->getRange();
   LOG_TRANSACTION("WIDEN::" << op->getSink()->getValue()->getName() << ": "
                             << oldInterval << " -> " << sinkInterval)
   return oldInterval != sinkInterval;
@@ -2723,15 +2680,16 @@ bool Meet::growth(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
     const APInt &oldUpper = oldInterval.getUpper();
     const APInt &newLower = newInterval.getLower();
     const APInt &newUpper = newInterval.getUpper();
-    if (newLower.slt(oldLower))
+    if (newLower.slt(oldLower)) {
       if (newUpper.sgt(oldUpper))
         op->getSink()->setRange(Range());
       else
         op->getSink()->setRange(Range(Min, oldUpper));
-    else if (newUpper.sgt(oldUpper))
+    } else if (newUpper.sgt(oldUpper)) {
       op->getSink()->setRange(Range(oldLower, Max));
+    }
   }
-  Range sinkInterval = op->getSink()->getRange();
+  const Range &sinkInterval = op->getSink()->getRange();
   LOG_TRANSACTION("GROWTH::" << op->getSink()->getValue()->getName() << ": "
                              << oldInterval << " -> " << sinkInterval)
   return oldInterval != sinkInterval;
@@ -2744,38 +2702,42 @@ bool Meet::growth(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
 bool Meet::narrow(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
   (void)constantvector;
 
-  APInt oLower = op->getSink()->getRange().getLower();
-  APInt oUpper = op->getSink()->getRange().getUpper();
+  const Range &curRange = op->getSink()->getRange();
+  APInt oLower = curRange.getLower();
+  APInt oUpper = curRange.getUpper();
   Range newInterval = op->eval();
 
-  APInt nLower = newInterval.getLower();
-  APInt nUpper = newInterval.getUpper();
+  const APInt &nLower = newInterval.getLower();
+  const APInt &nUpper = newInterval.getUpper();
 
+  APInt nextLower = oLower;
+  APInt nextUpper = oUpper;
   bool hasChanged = false;
 
   if (oLower.eq(Min) && nLower.ne(Min)) {
-    op->getSink()->setRange(Range(nLower, oUpper));
+    nextLower = nLower;
     hasChanged = true;
   } else {
     APInt smin = APIntOps::smin(oLower, nLower);
     if (oLower.ne(smin)) {
-      op->getSink()->setRange(Range(smin, oUpper));
+      nextLower = std::move(smin);
       hasChanged = true;
     }
   }
 
   if (oUpper.eq(Max) && nUpper.ne(Max)) {
-    op->getSink()->setRange(
-        Range(op->getSink()->getRange().getLower(), nUpper));
+    nextUpper = nUpper;
     hasChanged = true;
   } else {
     APInt smax = APIntOps::smax(oUpper, nUpper);
     if (oUpper.ne(smax)) {
-      op->getSink()->setRange(
-          Range(op->getSink()->getRange().getLower(), smax));
+      nextUpper = std::move(smax);
       hasChanged = true;
     }
   }
+
+  if (hasChanged)
+    op->getSink()->setRange(Range(std::move(nextLower), std::move(nextUpper)));
 
   LOG_TRANSACTION("NARROW::" << op->getSink()->getValue()->getName() << ": "
                              << Range(oLower, oUpper) << " -> "
@@ -2788,22 +2750,25 @@ bool Meet::crop(BasicOp *op, const SmallVector<APInt, 2> *constantvector) {
   Range oldInterval = op->getSink()->getRange();
   Range newInterval = op->eval();
 
+  APInt nextLower = oldInterval.getLower();
+  APInt nextUpper = oldInterval.getUpper();
   bool hasChanged = false;
   char abstractState = op->getSink()->getAbstractState();
 
   if ((abstractState == '-' || abstractState == '?') &&
       newInterval.getLower().sgt(oldInterval.getLower())) {
-    op->getSink()->setRange(
-        Range(newInterval.getLower(), oldInterval.getUpper()));
+    nextLower = newInterval.getLower();
     hasChanged = true;
   }
 
   if ((abstractState == '+' || abstractState == '?') &&
       newInterval.getUpper().slt(oldInterval.getUpper())) {
-    op->getSink()->setRange(
-        Range(op->getSink()->getRange().getLower(), newInterval.getUpper()));
+    nextUpper = newInterval.getUpper();
     hasChanged = true;
   }
+
+  if (hasChanged)
+    op->getSink()->setRange(Range(std::move(nextLower), std::move(nextUpper)));
 
   LOG_TRANSACTION("CROP::" << op->getSink()->getValue()->getName() << ": "
                            << oldInterval << " -> "
@@ -2847,31 +2812,30 @@ void CropDFS::posUpdate(const UseMap &compUseMap,
 }
 
 void CropDFS::crop(const UseMap &compUseMap, BasicOp *op) {
-  SmallPtrSet<BasicOp *, 8> activeOps;
+  std::deque<BasicOp *> queue;
+  SmallPtrSet<BasicOp *, 8> queued;
   SmallPtrSet<const VarNode *, 8> visitedOps;
 
-  // init the activeOps only with the op received
-  activeOps.insert(op);
+  queue.push_back(op);
+  queued.insert(op);
 
-  while (!activeOps.empty()) {
-    BasicOp *V = *activeOps.begin();
-    activeOps.erase(V);
+  while (!queue.empty()) {
+    BasicOp *V = queue.front();
+    queue.pop_front();
+    queued.erase(V);
     const VarNode *sink = V->getSink();
 
-    // if the sink has been visited go to the next activeOps
-    if (visitedOps.count(sink))
+    if (!visitedOps.insert(sink).second)
       continue;
 
     Meet::crop(V, NULL);
-    visitedOps.insert(sink);
 
-    // The use list.of sink
-    const SmallPtrSet<BasicOp *, 8> &L =
-        compUseMap.find(sink->getValue())->second;
-    SmallPtrSetIterator<BasicOp *> bgn = L.begin(), end = L.end();
-
-    for (; bgn != end; ++bgn) {
-      activeOps.insert(*bgn);
+    auto It = compUseMap.find(sink->getValue());
+    if (It == compUseMap.end())
+      continue;
+    for (BasicOp *useOp : It->second) {
+      if (queued.insert(useOp).second)
+        queue.push_back(useOp);
     }
   }
 }
@@ -2879,8 +2843,10 @@ void CropDFS::crop(const UseMap &compUseMap, BasicOp *op) {
 void ConstraintGraph::update(
     const UseMap &compUseMap, SmallPtrSet<const Value *, 6> &actv,
     bool (*meet)(BasicOp *op, const SmallVector<APInt, 2> *constantvector)) {
-  while (!actv.empty()) {
-    const Value *V = *actv.begin();
+  std::deque<const Value *> queue(actv.begin(), actv.end());
+  while (!queue.empty()) {
+    const Value *V = queue.front();
+    queue.pop_front();
     actv.erase(V);
 
 #ifdef STATS
@@ -2890,15 +2856,14 @@ void ConstraintGraph::update(
     }
 #endif
 
-    // The use list.
-    const SmallPtrSet<BasicOp *, 8> &L = compUseMap.find(V)->second;
-    SmallPtrSetIterator<BasicOp *> bgn = L.begin(), end = L.end();
-
-    for (; bgn != end; ++bgn) {
-      if (meet(*bgn, &constantvector)) {
-        // I want to use it as a set, but I also want
-        // keep an order or insertions and removals.
-        actv.insert((*bgn)->getSink()->getValue());
+    auto It = compUseMap.find(V);
+    if (It == compUseMap.end())
+      continue;
+    for (BasicOp *useOp : It->second) {
+      if (meet(useOp, &constantvector)) {
+        const Value *SinkV = useOp->getSink()->getValue();
+        if (actv.insert(SinkV).second)
+          queue.push_back(SinkV);
       }
     }
   }
@@ -2906,21 +2871,26 @@ void ConstraintGraph::update(
 
 void ConstraintGraph::update(unsigned nIterations, const UseMap &compUseMap,
                              SmallPtrSet<const Value *, 6> &actv) {
-  while (!actv.empty()) {
-    const Value *V = *actv.begin();
+  std::deque<const Value *> queue(actv.begin(), actv.end());
+  while (!queue.empty()) {
+    const Value *V = queue.front();
+    queue.pop_front();
     actv.erase(V);
-    // The use list.
-    const SmallPtrSet<BasicOp *, 8> &L = compUseMap.find(V)->second;
-    SmallPtrSetIterator<BasicOp *> bgn = L.begin(), end = L.end();
-    for (; bgn != end; ++bgn) {
+    auto It = compUseMap.find(V);
+    if (It == compUseMap.end())
+      continue;
+    for (BasicOp *useOp : It->second) {
       if (nIterations == 0) {
         actv.clear();
         return;
       } else
         --nIterations;
 
-      if (Meet::fixed(*bgn, NULL))
-        actv.insert((*bgn)->getSink()->getValue());
+      if (Meet::fixed(useOp, NULL)) {
+        const Value *SinkV = useOp->getSink()->getValue();
+        if (actv.insert(SinkV).second)
+          queue.push_back(SinkV);
+      }
     }
   }
 }
@@ -2943,10 +2913,7 @@ void ConstraintGraph::findIntervals() {
   prof.updateTime("Nuutila", elapsed);
 #endif
   // STATS
-  numSCCs += sccList.worklist.size();
-#ifdef SCC_DEBUG
-  unsigned numberOfSCCs = numSCCs;
-#endif
+  numSCCs += sccList.sccSpans.size();
 
 // For each SCC in graph, do the following
 #ifdef STATS
@@ -2955,20 +2922,22 @@ void ConstraintGraph::findIntervals() {
 
   for (Nuutila::iterator nit = sccList.begin(), nend = sccList.end();
        nit != nend; ++nit) {
-    SmallPtrSet<VarNode *, 32> &component = *sccList.components[*nit];
-#ifdef SCC_DEBUG
-    --numberOfSCCs;
-#endif
+    const Nuutila::SCCSpan &span = *nit;
 
-    if (component.size() == 1) {
+    if (span.size() == 1) {
       ++numAloneSCCs;
-      fixIntersects(component);
+      VarNode *var = sccList.sccNodes[span.Begin];
+      fixIntersectsForVar(var);
 
-      VarNode *var = *component.begin();
       if (var->getRange().isUnknown()) {
         var->setRange(Range(Min, Max));
       }
+      propagateToNextSCCForVar(var);
     } else {
+      SmallPtrSet<VarNode *, 32> component;
+      for (unsigned idx = span.Begin; idx < span.End; ++idx)
+        component.insert(sccList.sccNodes[idx]);
+
       if (component.size() > sizeMaxSCC) {
         sizeMaxSCC = component.size();
       }
@@ -2983,11 +2952,6 @@ void ConstraintGraph::findIntervals() {
       // Comment this line below to deactivate jump-set
       buildConstantVector(component, compUseMap);
 #endif
-
-      // generateEntryPoints(component, entryPoints);
-      // iterate a fixed number of time before widening
-      // update(component.size()*2 /*| NUMBER_FIXED_ITERATIONS*/, compUseMap,
-      // entryPoints);
 
 #ifdef PRINT_DEBUG
       if (func)
@@ -3011,7 +2975,6 @@ void ConstraintGraph::findIntervals() {
         }
       }
 
-// printResultIntervals();
 #ifdef PRINT_DEBUG
       if (func)
         printToFile(*func, "/tmp/" + func->getName() + "cgint.dot");
@@ -3021,17 +2984,13 @@ void ConstraintGraph::findIntervals() {
       SmallPtrSet<const Value *, 6> activeVars;
       generateActivesVars(component, activeVars);
       posUpdate(compUseMap, activeVars, &component);
+      propagateToNextSCC(component);
     }
-    propagateToNextSCC(component);
   }
 
 #ifdef STATS
   elapsed = prof.timenow() - before;
   prof.updateTime("SCCs resolution", elapsed);
-#endif
-
-#ifdef SCC_DEBUG
-  ASSERT(numberOfSCCs == 0, "Not all SCCs have been visited")
 #endif
 
 #ifdef STATS
@@ -3040,6 +2999,29 @@ void ConstraintGraph::findIntervals() {
   elapsed = prof.timenow() - before;
   prof.updateTime("ComputeStats", elapsed);
 #endif
+}
+
+void ConstraintGraph::fixIntersectsForVar(VarNode *var) {
+  const Value *V = var->getValue();
+  SymbMap::iterator sit = symbMap.find(V);
+  if (sit != symbMap.end()) {
+    for (BasicOp *op : sit->second)
+      op->fixIntersects(var);
+  }
+}
+
+void ConstraintGraph::propagateToNextSCCForVar(VarNode *var) {
+  const Value *V = var->getValue();
+  UseMap::iterator p = this->useMap.find(V);
+  if (p == this->useMap.end())
+    return;
+  for (BasicOp *op : p->second) {
+    SigmaOp *sigmaop = dyn_cast<SigmaOp>(op);
+    op->getSink()->setRange(op->eval());
+    if (sigmaop && sigmaop->getIntersect()->getRange().isUnknown()) {
+      sigmaop->markUnresolved();
+    }
+  }
 }
 
 void ConstraintGraph::generateEntryPoints(
@@ -3311,30 +3293,17 @@ void ConstraintGraph::computeStats() {
 UseMap
 ConstraintGraph::buildUseMap(const SmallPtrSet<VarNode *, 32> &component) {
   UseMap compUseMap;
+  compUseMap.reserve(component.size());
 
-  for (SmallPtrSetIterator<VarNode *> vit = component.begin(),
-                                      vend = component.end();
-       vit != vend; ++vit) {
-    const VarNode *var = *vit;
+  for (const VarNode *var : component) {
     const Value *V = var->getValue();
-
-    // Get the component's use list for V (it does not exist until we try to get
-    // it)
-    SmallPtrSet<BasicOp *, 8> &list = compUseMap[V];
-
-    // Get the use list of the variable in component
+    SmallPtrSet<BasicOp *, 4> &list = compUseMap[V];
     UseMap::iterator p = this->useMap.find(V);
-
-    // For each operation in the list, verify if its sink is in the component
-    for (SmallPtrSetIterator<BasicOp *> opit = p->second.begin(),
-                                        opend = p->second.end();
-         opit != opend; ++opit) {
-      VarNode *sink = (*opit)->getSink();
-
-      // If it is, add op to the component's use map
-      if (component.count(sink)) {
-        list.insert(*opit);
-      }
+    if (p == this->useMap.end())
+      continue;
+    for (BasicOp *op : p->second) {
+      if (component.count(op->getSink()))
+        list.insert(op);
     }
   }
 
@@ -3347,32 +3316,13 @@ ConstraintGraph::buildUseMap(const SmallPtrSet<VarNode *, 32> &component) {
  *  map<VarNode, List<Operation>>.
  */
 void ConstraintGraph::buildSymbolicIntersectMap() {
-  // Creates the symbolic intervals map
-  // FIXME: Why this map is beeing recreated?
-  symbMap = SymbMap();
+  symbMap.clear();
 
-  // Iterate over the operations set
-  for (GenOprs::iterator oit = oprs.begin(), oend = oprs.end(); oit != oend;
-       ++oit) {
-    BasicOp *op = *oit;
-
-    // If the operation is unary and its interval is symbolic
+  for (BasicOp *op : oprs) {
     UnaryOp *uop = dyn_cast<UnaryOp>(op);
-
     if (uop && isa<SymbInterval>(uop->getIntersect())) {
       SymbInterval *symbi = cast<SymbInterval>(uop->getIntersect());
-
-      const Value *V = symbi->getBound();
-      SymbMap::iterator p = symbMap.find(V);
-
-      if (p != symbMap.end()) {
-        p->second.insert(uop);
-      } else {
-        SmallPtrSet<BasicOp *, 8> l;
-
-        l.insert(uop);
-        symbMap.insert(std::make_pair(V, l));
-      }
+      symbMap[symbi->getBound()].insert(uop);
     }
   }
 }
@@ -3384,331 +3334,146 @@ void ConstraintGraph::buildSymbolicIntersectMap() {
  */
 void ConstraintGraph::propagateToNextSCC(
     const SmallPtrSet<VarNode *, 32> &component) {
-  for (SmallPtrSetIterator<VarNode *> cit = component.begin(),
-                                      cend = component.end();
-       cit != cend; ++cit) {
-    VarNode *var = *cit;
-    const Value *V = var->getValue();
-
-    UseMap::iterator p = this->useMap.find(V);
-
-    for (SmallPtrSetIterator<BasicOp *> sit = p->second.begin(),
-                                        send = p->second.end();
-         sit != send; ++sit) {
-      BasicOp *op = *sit;
-      SigmaOp *sigmaop = dyn_cast<SigmaOp>(op);
-
-      op->getSink()->setRange(op->eval());
-
-      if (sigmaop && sigmaop->getIntersect()->getRange().isUnknown()) {
-        sigmaop->markUnresolved();
-      }
-    }
-  }
+  for (VarNode *var : component)
+    propagateToNextSCCForVar(var);
 }
 
 /*
- *	Adds the edges that ensure that we solve a future before fixing its
- *  interval. I have created a new class: ControlDep edges, to represent
- *  the control dependences. In this way, in order to delete these edges,
- *  one just need to go over the map of uses removing every instance of the
- *  ControlDep class.
- */
-void Nuutila::addControlDependenceEdges(SymbMap *symbMap, UseMap *useMap,
-                                        VarNodes *vars) {
-  for (SymbMap::iterator sit = symbMap->begin(), send = symbMap->end();
-       sit != send; ++sit) {
-    for (SmallPtrSetIterator<BasicOp *> opit = sit->second.begin(),
-                                        opend = sit->second.end();
-         opit != opend; ++opit) {
-      // Cria uma operação pseudo-aresta
-      VarNodes::iterator source_value = vars->find(sit->first);
-      VarNode *source = source_value->second;
-
-      //			if (source_value != vars.end()) {
-      //				source = vars.find(sit->first)->second;
-      //			}
-
-      //			if (source == NULL) {
-      //				continue;
-      //			}
-
-      BasicOp *cdedge = new ControlDep((*opit)->getSink(), source);
-      //			BasicOp *cdedge = new
-      // ControlDep((cast<UnaryOp>(*opit))->getSource(), source);
-
-      //(*useMap)[(*opit)->getSink()->getValue()].insert(cdedge);
-      (*useMap)[sit->first].insert(cdedge);
-    }
-  }
-}
-
-/*
- *	Removes the control dependence edges from the constraint graph.
- */
-void Nuutila::delControlDependenceEdges(UseMap *useMap) {
-  for (UseMap::iterator it = useMap->begin(), end = useMap->end(); it != end;
-       ++it) {
-
-    std::deque<ControlDep *> ops;
-
-    for (SmallPtrSetIterator<BasicOp *> sit = it->second.begin(),
-                                        send = it->second.end();
-         sit != send; ++sit) {
-      ControlDep *op = NULL;
-
-      if ((op = dyn_cast<ControlDep>(*sit))) {
-        ops.push_back(op);
-      }
-    }
-
-    for (std::deque<ControlDep *>::iterator dit = ops.begin(), dend = ops.end();
-         dit != dend; ++dit) {
-      ControlDep *op = *dit;
-
-      // Add pseudo edge to the string
-      const Value *V = op->getSource()->getValue();
-      if (const ConstantInt *C = dyn_cast<ConstantInt>(V)) {
-        pseudoEdgesString << " " << C->getValue() << " -> ";
-      } else {
-        pseudoEdgesString << " " << '"';
-        printVarName(V, pseudoEdgesString);
-        pseudoEdgesString << '"' << " -> ";
-      }
-
-      const Value *VS = op->getSink()->getValue();
-      pseudoEdgesString << '"';
-      printVarName(VS, pseudoEdgesString);
-      pseudoEdgesString << '"';
-
-      pseudoEdgesString << " [style=dashed]\n";
-
-      // Remove pseudo edge from the map
-      it->second.erase(op);
-    }
-  }
-}
-
-/*
- *	Finds SCCs using Nuutila's algorithm. This algorithm is divided in
- *  two parts. The first calls the recursive visit procedure on every node
- *  in the constraint graph. The second phase revisits these nodes,
- *  grouping them in components.
- */
-void Nuutila::visit(Value *V, std::stack<Value *> &stack, UseMap *useMap) {
-  dfs[V] = index;
-  ++index;
-  root[V] = V;
-
-  // Visit every node defined in an instruction that uses V
-  SmallPtrSet<BasicOp *, 8> &Vuses = (*useMap)[V];
-  for (SmallPtrSetIterator<BasicOp *> sit = Vuses.begin(), send = Vuses.end();
-       sit != send; ++sit) {
-    BasicOp *op = *sit;
-    Value *name = const_cast<Value *>(op->getSink()->getValue());
-
-    if (dfs[name] < 0) {
-      visit(name, stack, useMap);
-    }
-
-    if ((inComponent.count(name) == false) &&
-        (dfs[root[V]] >= dfs[root[name]])) {
-      root[V] = root[name];
-    }
-  }
-
-  // The second phase of the algorithm assigns components to stacked nodes
-  if (root[V] == V) {
-    // Neither the worklist nor the map of components is part of Nuutila's
-    // original algorithm. We are using these data structures to get a
-    // topological ordering of the SCCs without having to go over the root
-    // list once more.
-    worklist.push_back(V);
-
-    SmallPtrSet<VarNode *, 32> *SCC = new SmallPtrSet<VarNode *, 32>;
-
-    SCC->insert((*variables)[V]);
-
-    inComponent.insert(V);
-
-    while (!stack.empty() && (dfs[stack.top()] > dfs[V])) {
-      Value *node = stack.top();
-      stack.pop();
-
-      inComponent.insert(node);
-
-      SCC->insert((*variables)[node]);
-    }
-
-    components[V] = SCC;
-  } else {
-    stack.push(V);
-  }
-}
-
-/*
- *	Finds the strongly connected components in the constraint graph formed
- *by
- *	Variables and UseMap. The class receives the map of futures to insert
- *the
- *  control dependence edges in the contraint graph. These edges are removed
- *  after the class is done computing the SCCs.
+ *	Finds the strongly connected components in the constraint graph formed by
+ *	Variables, UseMap, and SymbMap using iterative Tarjan SCC over dense node
+ *	indices (avoiding ControlDep edge allocations and recursion).
  */
 Nuutila::Nuutila(VarNodes *varNodes, UseMap *useMap, SymbMap *symbMap,
                  bool single) {
+  const unsigned N = static_cast<unsigned>(varNodes->size());
+  if (N == 0)
+    return;
+
+  sccNodes.reserve(N);
+
   if (single) {
-    /* FERNANDO */
-    SmallPtrSet<VarNode *, 32> *SCC = new SmallPtrSet<VarNode *, 32>;
-    for (VarNodes::iterator vit = varNodes->begin(), vend = varNodes->end();
-         vit != vend; ++vit) {
-      SCC->insert(vit->second);
-    }
-
-    for (VarNodes::iterator vit = varNodes->begin(), vend = varNodes->end();
-         vit != vend; ++vit) {
-      Value *V = const_cast<Value *>(vit->first);
-      components[V] = SCC;
-    }
-
-    if (!varNodes->empty()) {
-      this->worklist.push_back(const_cast<Value *>(varNodes->begin()->first));
-    }
-  } else {
-    // Copy structures
-    this->variables = varNodes;
-    this->index = 0;
-
-    // Iterate over all varnodes of the constraint graph
-    for (VarNodes::iterator vit = varNodes->begin(), vend = varNodes->end();
-         vit != vend; ++vit) {
-      // Initialize DFS control variable for each Value in the graph
-      Value *V = const_cast<Value *>(vit->first);
-      dfs[V] = -1;
-    }
-
-    addControlDependenceEdges(symbMap, useMap, varNodes);
-
-    // Iterate again over all varnodes of the constraint graph
-    for (VarNodes::iterator vit = varNodes->begin(), vend = varNodes->end();
-         vit != vend; ++vit) {
-      Value *V = const_cast<Value *>(vit->first);
-
-      // If the Value has not been visited yet, call visit for him
-      if (dfs[V] < 0) {
-        std::stack<Value *> pilha;
-
-        visit(V, pilha, useMap);
-      }
-    }
-
-    delControlDependenceEdges(useMap);
+    for (auto &KV : *varNodes)
+      sccNodes.push_back(KV.second);
+    sccSpans.push_back({0, N});
+    return;
   }
 
-#ifdef SCC_DEBUG
-  ASSERT(checkWorklist(), "an inconsistency in SCC worklist have been found")
-  ASSERT(checkComponents(), "a component has been used more than once")
-  ASSERT(checkTopologicalSort(useMap), "topological sort is incorrect")
+  std::vector<VarNode *> IdToVar;
+  IdToVar.reserve(N);
+  DenseMap<const Value *, unsigned> ValToId;
+  ValToId.reserve(N);
+  for (auto &KV : *varNodes) {
+    ValToId[KV.first] = static_cast<unsigned>(IdToVar.size());
+    IdToVar.push_back(KV.second);
+  }
+
+  // Build CSR adjacency list combining useMap and symbMap edges.
+  std::vector<unsigned> EdgeOffsets(N + 1, 0);
+  for (unsigned U = 0; U < N; ++U) {
+    const Value *V = IdToVar[U]->getValue();
+    unsigned Deg = 0;
+    auto UIt = useMap->find(V);
+    if (UIt != useMap->end())
+      Deg += static_cast<unsigned>(UIt->second.size());
+    auto SIt = symbMap->find(V);
+    if (SIt != symbMap->end())
+      Deg += static_cast<unsigned>(SIt->second.size());
+    EdgeOffsets[U + 1] = EdgeOffsets[U] + Deg;
+  }
+
+  std::vector<unsigned> Edges(EdgeOffsets[N]);
+  for (unsigned U = 0; U < N; ++U) {
+    const Value *V = IdToVar[U]->getValue();
+    unsigned Pos = EdgeOffsets[U];
+    auto UIt = useMap->find(V);
+    if (UIt != useMap->end()) {
+      for (BasicOp *op : UIt->second)
+        Edges[Pos++] = ValToId.lookup(op->getSink()->getValue());
+    }
+    auto SIt = symbMap->find(V);
+    if (SIt != symbMap->end()) {
+      for (BasicOp *op : SIt->second) {
+#ifdef PRINT_DEBUG
+        const Value *VS = op->getSink()->getValue();
+        if (const ConstantInt *C = dyn_cast<ConstantInt>(V)) {
+          pseudoEdgesString << " " << C->getValue() << " -> ";
+        } else {
+          pseudoEdgesString << " " << '"';
+          printVarName(V, pseudoEdgesString);
+          pseudoEdgesString << '"' << " -> ";
+        }
+        pseudoEdgesString << '"';
+        printVarName(VS, pseudoEdgesString);
+        pseudoEdgesString << "\" [style=dashed]\n";
 #endif
-}
-
-Nuutila::~Nuutila() {
-  for (DenseMap<Value *, SmallPtrSet<VarNode *, 32> *>::iterator
-           mit = components.begin(),
-           mend = components.end();
-       mit != mend; ++mit) {
-    delete mit->second;
-  }
-}
-
-#ifdef SCC_DEBUG
-bool Nuutila::checkWorklist() {
-  bool consistent = true;
-  for (Nuutila::iterator nit = this->begin(), nend = this->end(); nit != nend;
-       ++nit) {
-    Value *v = *nit;
-    for (Nuutila::iterator nit2 = this->begin(), nend2 = this->end();
-         nit2 != nend2; ++nit2) {
-      Value *v2 = *nit2;
-      if (v == v2 && nit != nit2) {
-        errs() << "[Nuutila::checkWorklist] Duplicated entry in worklist\n";
-        v->dump();
-        consistent = false;
+        Edges[Pos++] = ValToId.lookup(op->getSink()->getValue());
       }
     }
   }
-  return consistent;
-}
 
-bool Nuutila::checkComponents() {
-  bool isConsistent = true;
-  for (Nuutila::iterator nit = this->begin(), nend = this->end(); nit != nend;
-       ++nit) {
-    SmallPtrSet<VarNode *, 32> *component = this->components[*nit];
-    for (Nuutila::iterator nit2 = this->begin(), nend2 = this->end();
-         nit2 != nend2; ++nit2) {
-      SmallPtrSet<VarNode *, 32> *component2 = this->components[*nit2];
-      if (component == component2 && nit != nit2) {
-        errs() << "[Nuutila::checkComponent] Component [" << component << ", "
-               << component->size() << "]\n";
-        isConsistent = false;
-      }
-    }
-  }
-  return isConsistent;
-}
+  std::vector<int> Dfs(N, -1);
+  std::vector<unsigned> Low(N, 0);
+  std::vector<char> OnStack(N, 0);
+  std::vector<unsigned> TarjanStack;
+  TarjanStack.reserve(N);
 
-/**
- * Check if a component has an edge to another component
- */
-bool Nuutila::hasEdge(SmallPtrSet<VarNode *, 32> *componentFrom,
-                      SmallPtrSet<VarNode *, 32> *componentTo, UseMap *useMap) {
-  for (SmallPtrSetIterator<VarNode *> vit = componentFrom->begin(),
-                                      vend = componentFrom->end();
-       vit != vend; ++vit) {
-    const Value *source = (*vit)->getValue();
-    for (SmallPtrSetIterator<BasicOp *> sit = (*useMap)[source].begin(),
-                                        send = (*useMap)[source].end();
-         sit != send; ++sit) {
-      BasicOp *op = *sit;
-      if (componentTo->count(op->getSink())) {
-        return true;
-      }
-    }
-  }
-  return false;
-}
+  struct Frame {
+    unsigned U;
+    unsigned EdgeIdx;
+  };
+  std::vector<Frame> CallStack;
+  CallStack.reserve(64);
+  int NextDfs = 0;
 
-bool Nuutila::checkTopologicalSort(UseMap *useMap) {
-  bool isConsistent = true;
-  DenseMap<SmallPtrSet<VarNode *, 32> *, bool> visited;
-  for (Nuutila::iterator nit = this->begin(), nend = this->end(); nit != nend;
-       ++nit) {
-    SmallPtrSet<VarNode *, 32> *component = this->components[*nit];
-    visited[component] = false;
-  }
+  for (unsigned Start = 0; Start < N; ++Start) {
+    if (Dfs[Start] != -1)
+      continue;
 
-  for (Nuutila::iterator nit = this->begin(), nend = this->end(); nit != nend;
-       ++nit) {
-    SmallPtrSet<VarNode *, 32> *component = this->components[*nit];
+    Dfs[Start] = NextDfs;
+    Low[Start] = static_cast<unsigned>(NextDfs);
+    ++NextDfs;
+    TarjanStack.push_back(Start);
+    OnStack[Start] = 1;
+    CallStack.push_back({Start, EdgeOffsets[Start]});
 
-    if (!visited[component]) {
-      visited[component] = true;
-      // check if this component points to another component that has already
-      // been visited
-      for (Nuutila::iterator nit2 = this->begin(), nend2 = this->end();
-           nit2 != nend2; ++nit2) {
-        SmallPtrSet<VarNode *, 32> *component2 = this->components[*nit2];
-        if (nit != nit2 && visited[component2] &&
-            hasEdge(component, component2, useMap)) {
-          isConsistent = false;
+    while (!CallStack.empty()) {
+      Frame &F = CallStack.back();
+      unsigned U = F.U;
+      if (F.EdgeIdx < EdgeOffsets[U + 1]) {
+        unsigned V = Edges[F.EdgeIdx++];
+        if (Dfs[V] == -1) {
+          Dfs[V] = NextDfs;
+          Low[V] = static_cast<unsigned>(NextDfs);
+          ++NextDfs;
+          TarjanStack.push_back(V);
+          OnStack[V] = 1;
+          CallStack.push_back({V, EdgeOffsets[V]});
+        } else if (OnStack[V]) {
+          unsigned DV = static_cast<unsigned>(Dfs[V]);
+          if (DV < Low[U])
+            Low[U] = DV;
+        }
+      } else {
+        CallStack.pop_back();
+        if (!CallStack.empty()) {
+          unsigned Parent = CallStack.back().U;
+          if (Low[U] < Low[Parent])
+            Low[Parent] = Low[U];
+        }
+        if (Low[U] == static_cast<unsigned>(Dfs[U])) {
+          unsigned Begin = static_cast<unsigned>(sccNodes.size());
+          while (true) {
+            unsigned W = TarjanStack.back();
+            TarjanStack.pop_back();
+            OnStack[W] = 0;
+            sccNodes.push_back(IdToVar[W]);
+            if (W == U)
+              break;
+          }
+          unsigned End = static_cast<unsigned>(sccNodes.size());
+          sccSpans.push_back({Begin, End});
         }
       }
-    } else {
-      errs() << "[Nuutila::checkTopologicalSort] Component visited more than "
-                "once time\n";
     }
   }
-
-  return isConsistent;
 }
-#endif

@@ -3,10 +3,11 @@
 #include "Alias/Specialized/UnderApproxAA/Canonical.h"
 
 #include <algorithm>
-#include <limits>
-#include <unordered_map>
+#include <deque>
+#include <vector>
 
 #include <llvm/ADT/Hashing.h>
+#include <llvm/ADT/PostOrderIterator.h>
 #include <llvm/ADT/SmallPtrSet.h>
 #include <llvm/Analysis/MemorySSA.h>
 #include <llvm/Analysis/ValueTracking.h>
@@ -26,7 +27,7 @@ namespace {
 
 constexpr VarId kInvalidVar = static_cast<VarId>(-1);
 
-bool isPointerValue(const Value *V) {
+inline bool isPointerValue(const Value *V) {
   return V && V->getType()->isPointerTy();
 }
 
@@ -42,29 +43,64 @@ bool isFreshAllocationRoot(const Value *V) {
          CB->hasRetAttr(Attribute::NoAlias);
 }
 
-std::string pointerToString(const void *Ptr) {
-  return std::to_string(static_cast<unsigned long long>(
-      reinterpret_cast<uintptr_t>(Ptr)));
+inline bool mayWriteThroughCall(const CallBase &CB) {
+  return !CB.onlyReadsMemory() && !CB.doesNotAccessMemory();
 }
 
-std::string apIntToString(const APInt &Value) {
-  SmallString<32> Buffer;
-  Value.toString(Buffer, 10, true);
-  return Buffer.str().str();
+inline void fpMixVal(uint64_t &H, uint64_t V) {
+  H = ((H << 5) | (H >> 59)) ^ V;
+  H *= 0x517cc1b727220a95ULL;
 }
 
-bool mayWriteThroughCall(const CallBase &CB) {
-  if (CB.onlyReadsMemory() || CB.doesNotAccessMemory())
-    return false;
-  return true;
+inline uint64_t fpPtrVal(const void *P) {
+  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(P));
 }
+
 } // namespace
 
-size_t EquivDB::AccessPathHash::operator()(const AccessPath &Path) const {
-  hash_code H = hash_value(Path.Fields.size());
-  for (FieldLabel F : Path.Fields)
-    H = hash_combine(H, F);
-  return static_cast<size_t>(H);
+struct EquivDB::SharedContext {
+  DenseMap<PathAtom, FieldLabel, PathAtomInfo> PathInterner;
+  DenseMap<IndexExprNode, uint32_t, IndexExprNodeInfo> IndexNodeInterner;
+  DenseMap<const Value *, uint32_t> IndexExprCache;
+  struct CachedSummary {
+    uint64_t Fingerprint = 0;
+    std::unique_ptr<FunctionSummary> Summary;
+  };
+  DenseMap<const Function *, CachedSummary> SummaryCache;
+  FieldLabel NextFieldLabel = 1;
+};
+
+std::shared_ptr<EquivDB::SharedContext> EquivDB::createSharedContext() {
+  return std::make_shared<SharedContext>();
+}
+
+uint64_t EquivDB::computeFingerprint(const Function &F) {
+  uint64_t H0 = fpPtrVal(&F) ^ (static_cast<uint64_t>(F.arg_size()) << 32) ^
+                static_cast<uint64_t>(F.size());
+  uint64_t H1 = 0x9e3779b97f4a7c15ULL;
+
+  for (const Argument &A : F.args()) {
+    fpMixVal(H0, A.getArgNo());
+    fpMixVal(H1, fpPtrVal(A.getType()));
+  }
+
+  for (const BasicBlock &BB : F) {
+    fpMixVal(H0, BB.size());
+    for (const Instruction &I : BB) {
+      const uint64_t Meta =
+          (static_cast<uint64_t>(I.getOpcode()) << 32) | I.getNumOperands();
+      fpMixVal(H0, fpPtrVal(&I) ^ Meta);
+      fpMixVal(H1, fpPtrVal(I.getType()));
+      for (const Use &U : I.operands())
+        fpMixVal(H0, fpPtrVal(U.get()));
+    }
+  }
+
+  uint64_t H = H0 ^ ((H1 << 13) | (H1 >> 51));
+  H ^= H >> 32;
+  H *= 0x9e3779b97f4a7c15ULL;
+  H ^= H >> 29;
+  return H;
 }
 
 unsigned EquivDB::PointerKeyInfo::getHashValue(const PointerKey &Key) {
@@ -78,14 +114,21 @@ unsigned EquivDB::SlotIdInfo::getHashValue(const SlotId &Slot) {
   return static_cast<unsigned>(hash_combine(Slot.Object, Slot.ByteOffset));
 }
 
-size_t EquivDB::PathAtomHash::operator()(const PathAtom &Atom) const {
-  return static_cast<size_t>(
-      hash_combine(Atom.SourceElementType, Atom.OperandIndex, Atom.Signature));
+unsigned EquivDB::IndexExprNodeInfo::getHashValue(const IndexExprNode &N) {
+  return static_cast<unsigned>(
+      hash_combine(static_cast<unsigned>(N.Kind), N.OpOrArgNo, N.ValA, N.ValB));
 }
 
-EquivDB::EquivDB(Function &Func, MemorySSA *MemSSA, DominatorTree *DomTree)
+unsigned EquivDB::PathAtomInfo::getHashValue(const PathAtom &Atom) {
+  return static_cast<unsigned>(
+      hash_combine(Atom.SourceElementType, Atom.OperandIndex, Atom.ExprId));
+}
+
+EquivDB::EquivDB(Function &Func, MemorySSA *MemSSA, DominatorTree *DomTree,
+                 std::shared_ptr<SharedContext> Shared)
     : DL(Func.getParent()->getDataLayout()), F(Func), MSSA(MemSSA),
-      DT(DomTree) {
+      DT(DomTree),
+      SharedCtx(Shared ? std::move(Shared) : createSharedContext()) {
   if (F.empty())
     return;
 
@@ -93,19 +136,17 @@ EquivDB::EquivDB(Function &Func, MemorySSA *MemSSA, DominatorTree *DomTree)
   finalizeQueryState();
 }
 
-EquivDB::PointerRef::Kind
-EquivDB::classifyRootKind(const Value *Base) const {
+EquivDB::RefKind EquivDB::classifyRootKind(const Value *Base) const {
   if (!Base)
-    return PointerRef::Kind::Invalid;
+    return RefKind::Invalid;
   if (isa<GlobalValue>(Base) || isa<ConstantPointerNull>(Base))
-    return PointerRef::Kind::Fixed;
+    return RefKind::Fixed;
   if (isFreshAllocationRoot(Base))
-    return PointerRef::Kind::Fresh;
-  return PointerRef::Kind::Value;
+    return RefKind::Fresh;
+  return RefKind::Value;
 }
 
-EquivDB::PointerRef EquivDB::makeRootRef(PointerRef::Kind Kind,
-                                         const Value *Base) {
+EquivDB::PointerRef EquivDB::makeRootRef(RefKind Kind, const Value *Base) {
   if (!Base)
     return PointerRef{};
 
@@ -114,19 +155,16 @@ EquivDB::PointerRef EquivDB::makeRootRef(PointerRef::Kind Kind,
   Key.Base = Base;
 
   auto It = PointerInterner.find(Key);
-  if (It != PointerInterner.end()) {
-    PointerRef Ref = RefByVar.lookup(It->second);
-    Ref.Node = kNoNode;
-    return Ref;
-  }
+  if (It != PointerInterner.end())
+    return PointerRef{It->second};
 
-  PointerRef Ref;
-  Ref.K = Kind;
-  Ref.Base = Base;
-  Ref.Var = NextVarId++;
-  PointerInterner.try_emplace(std::move(Key), Ref.Var);
-  RefByVar[Ref.Var] = Ref;
-  return Ref;
+  VarId Var = static_cast<VarId>(VarTable.size());
+  VarInfo Info;
+  Info.K = Kind;
+  Info.Base = Base;
+  VarTable.push_back(std::move(Info));
+  PointerInterner.try_emplace(std::move(Key), Var);
+  return PointerRef{Var};
 }
 
 VarId EquivDB::internAccessPathVar(const PointerKey &Key) {
@@ -134,90 +172,38 @@ VarId EquivDB::internAccessPathVar(const PointerKey &Key) {
   if (It != PointerInterner.end())
     return It->second;
 
-  PointerRef Ref;
-  Ref.K = PointerRef::Kind::AccessPath;
-  Ref.Base = Key.Base;
-  Ref.Path = Key.Path;
-  Ref.Var = NextVarId++;
-  const VarId Var = Ref.Var;
+  VarId Var = static_cast<VarId>(VarTable.size());
+  VarInfo Info;
+  Info.K = RefKind::AccessPath;
+  Info.Base = Key.Base;
+  Info.Path = Key.Path;
+  VarTable.push_back(std::move(Info));
   PointerInterner.try_emplace(Key, Var);
-  RefByVar[Var] = std::move(Ref);
   return Var;
 }
 
-EquivDB::PointerRef EquivDB::rootOf(const PointerRef &Ref) const {
-  if (!Ref.valid())
-    return PointerRef{};
-
-  PointerRef::Kind RootKind = Ref.K == PointerRef::Kind::AccessPath
-                                  ? classifyRootKind(Ref.Base)
-                                  : Ref.K;
-  return const_cast<EquivDB *>(this)->makeRootRef(RootKind, Ref.Base);
-}
-
-EquivDB::PointerRef EquivDB::makeAccessPathRef(const PointerRef &BaseRef,
+EquivDB::PointerRef EquivDB::makeAccessPathRef(PointerRef BaseRef,
                                                const AccessPath &Suffix) {
   if (!BaseRef.valid())
     return PointerRef{};
 
-  PointerRef Root = rootOf(BaseRef);
+  const VarInfo &BaseInfo = VarTable[BaseRef.Var];
+  const Value *RootBase = BaseInfo.Base;
+  if (BaseInfo.Path.Fields.empty() && Suffix.Fields.empty())
+    return BaseRef;
 
   PointerKey Key;
-  Key.K = PointerRef::Kind::AccessPath;
-  Key.Base = Root.Base;
-  Key.Path.Fields.reserve(Root.Path.Fields.size() + Suffix.Fields.size());
-  if (BaseRef.K == PointerRef::Kind::AccessPath)
-    Key.Path = BaseRef.Path;
-  else
-    Key.Path = Root.Path;
+  Key.K = RefKind::AccessPath;
+  Key.Base = RootBase;
+  Key.Path.Fields.reserve(BaseInfo.Path.Fields.size() + Suffix.Fields.size());
+  if (BaseInfo.K == RefKind::AccessPath)
+    Key.Path = BaseInfo.Path;
   Key.Path.Fields.append(Suffix.Fields.begin(), Suffix.Fields.end());
 
   if (Key.Path.Fields.empty())
-    return Root;
+    return makeRootRef(classifyRootKind(RootBase), RootBase);
 
-  const VarId Var = internAccessPathVar(Key);
-  PointerRef Ref = RefByVar.lookup(Var);
-  Ref.Node = kNoNode;
-  return Ref;
-}
-
-EquivDB::PointerRef EquivDB::attachRef(MustAliasState &State,
-                                       const PointerRef &Ref) {
-  if (!Ref.valid())
-    return Ref;
-
-  PointerRef Attached = Ref;
-  State.Graph.addVariable(Attached.Var);
-
-  if (Attached.K == PointerRef::Kind::AccessPath && !Attached.Path.Fields.empty()) {
-    PointerRef Root = rootOf(Attached);
-    State.Graph.addVariable(Root.Var);
-
-    // The root is already interned, so each prefix key can be built directly
-    // (root paths are empty) without re-resolving the root every iteration.
-    PointerKey Key;
-    Key.K = PointerRef::Kind::AccessPath;
-    Key.Base = Root.Base;
-    Key.Path.Fields.reserve(Attached.Path.Fields.size());
-    VarId PrevVar = Root.Var;
-    for (FieldLabel Label : Attached.Path.Fields) {
-      Key.Path.Fields.push_back(Label);
-      const VarId NextVar = internAccessPathVar(Key);
-      State.Graph.addVariable(NextVar);
-      State.Graph.storeEdge(PrevVar, Label, NextVar);
-      PrevVar = NextVar;
-    }
-  }
-
-  Attached.Node = State.Graph.getNode(Attached.Var);
-  return Attached;
-}
-
-void EquivDB::refreshStateNodes(MustAliasState &State) {
-  for (auto &KV : State.ExprEnv)
-    KV.second = attachRef(State, KV.second);
-  for (auto &KV : State.MustStore)
-    KV.second = attachRef(State, KV.second);
+  return PointerRef{internAccessPathVar(Key)};
 }
 
 EquivDB::MustAliasState EquivDB::buildEntryState() {
@@ -225,8 +211,7 @@ EquivDB::MustAliasState EquivDB::buildEntryState() {
   for (Argument &Arg : F.args()) {
     if (!Arg.getType()->isPointerTy())
       continue;
-    PointerRef Ref = attachRef(State, makeRootRef(PointerRef::Kind::Value, &Arg));
-    State.ExprEnv[&Arg] = Ref;
+    State.ExprEnv[&Arg] = makeRootRef(RefKind::Value, &Arg);
   }
   return State;
 }
@@ -234,21 +219,36 @@ EquivDB::MustAliasState EquivDB::buildEntryState() {
 EquivDB::MustAliasState EquivDB::intersectStates(const MustAliasState &LHS,
                                                  const MustAliasState &RHS) {
   MustAliasState Result;
-  Result.Graph = AliasGraph::intersect(LHS.Graph, RHS.Graph);
 
-  for (const auto &KV : LHS.ExprEnv) {
-    auto It = RHS.ExprEnv.find(KV.first);
-    if (It != RHS.ExprEnv.end() && KV.second == It->second)
-      Result.ExprEnv[KV.first] = KV.second;
+  // Iterate the smaller map in each intersection.
+  if (!LHS.ExprEnv.empty() && !RHS.ExprEnv.empty()) {
+    const auto &SmallEnv =
+        LHS.ExprEnv.size() <= RHS.ExprEnv.size() ? LHS.ExprEnv : RHS.ExprEnv;
+    const auto &LargeEnv =
+        LHS.ExprEnv.size() <= RHS.ExprEnv.size() ? RHS.ExprEnv : LHS.ExprEnv;
+    Result.ExprEnv.reserve(SmallEnv.size());
+    for (const auto &KV : SmallEnv) {
+      auto It = LargeEnv.find(KV.first);
+      if (It != LargeEnv.end() && KV.second == It->second)
+        Result.ExprEnv[KV.first] = KV.second;
+    }
   }
 
-  for (const auto &KV : LHS.MustStore) {
-    auto It = RHS.MustStore.find(KV.first);
-    if (It != RHS.MustStore.end() && KV.second == It->second)
-      Result.MustStore.try_emplace(KV.first, KV.second);
+  if (!LHS.MustStore.empty() && !RHS.MustStore.empty()) {
+    const auto &SmallStore = LHS.MustStore.size() <= RHS.MustStore.size()
+                                 ? LHS.MustStore
+                                 : RHS.MustStore;
+    const auto &LargeStore = LHS.MustStore.size() <= RHS.MustStore.size()
+                                 ? RHS.MustStore
+                                 : LHS.MustStore;
+    Result.MustStore.reserve(SmallStore.size());
+    for (const auto &KV : SmallStore) {
+      auto It = LargeStore.find(KV.first);
+      if (It != LargeStore.end() && KV.second == It->second)
+        Result.MustStore.try_emplace(KV.first, KV.second);
+    }
   }
 
-  refreshStateNodes(Result);
   return Result;
 }
 
@@ -282,8 +282,7 @@ EquivDB::MustAliasState EquivDB::buildInState(const BasicBlock &BB) {
   if (PI == PE)
     return MustAliasState();
 
-  // Avoid copying predecessor states (OutStates.lookup returns by value).
-  const MustAliasState EmptyState;
+  static const MustAliasState EmptyState;
   auto OutOf = [&](const BasicBlock *B) -> const MustAliasState & {
     auto It = OutStates.find(B);
     return It == OutStates.end() ? EmptyState : It->second;
@@ -299,73 +298,111 @@ EquivDB::MustAliasState EquivDB::buildInState(const BasicBlock &BB) {
   return Result;
 }
 
-std::string EquivDB::normalizeIndexExpr(const Value *V, unsigned Depth) const {
-  if (!V)
-    return "null";
+uint32_t EquivDB::internIndexExprNode(const IndexExprNode &Node) const {
+  auto Ins = SharedCtx->IndexNodeInterner.try_emplace(
+      Node, static_cast<uint32_t>(SharedCtx->IndexNodeInterner.size() + 1));
+  return Ins.first->second;
+}
 
-  if (Depth > 8)
-    return "leaf:" + pointerToString(V);
+uint32_t EquivDB::normalizeIndexExpr(const Value *V, unsigned Depth) const {
+  if (!V) {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Null;
+    return internIndexExprNode(Node);
+  }
+
+  if (Depth > 8) {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Leaf;
+    Node.ValA = reinterpret_cast<uintptr_t>(V);
+    return internIndexExprNode(Node);
+  }
 
   V = stripNoopArithmetic(V);
 
-  if (const auto *CI = dyn_cast<ConstantInt>(V))
-    return "const:" + apIntToString(CI->getValue()) + ":" +
-           std::to_string(CI->getBitWidth());
+  if (const auto *CI = dyn_cast<ConstantInt>(V)) {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Const;
+    Node.ValA = reinterpret_cast<uintptr_t>(CI);
+    return internIndexExprNode(Node);
+  }
 
-  if (const auto *GV = dyn_cast<GlobalValue>(V))
-    return "global:" + GV->getName().str();
+  if (const auto *GV = dyn_cast<GlobalValue>(V)) {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Global;
+    Node.ValA = reinterpret_cast<uintptr_t>(GV);
+    return internIndexExprNode(Node);
+  }
 
-  if (const auto *Arg = dyn_cast<Argument>(V))
-    return "arg:" + std::to_string(Arg->getArgNo()) + ":" +
-           pointerToString(Arg->getType());
+  if (const auto *Arg = dyn_cast<Argument>(V)) {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Arg;
+    Node.OpOrArgNo = Arg->getArgNo();
+    Node.ValA = reinterpret_cast<uintptr_t>(Arg->getType());
+    return internIndexExprNode(Node);
+  }
 
   const auto *Op = dyn_cast<Operator>(V);
-  if (!Op || !V->getType()->isIntegerTy())
-    return "leaf:" + pointerToString(V);
-
-  auto UnarySig = [&](StringRef Name) {
-    return (Name + "(" +
-            normalizeIndexExpr(Op->getOperand(0), Depth + 1) + ")")
-        .str();
-  };
+  if (!Op || !V->getType()->isIntegerTy()) {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Leaf;
+    Node.ValA = reinterpret_cast<uintptr_t>(V);
+    return internIndexExprNode(Node);
+  }
 
   switch (Op->getOpcode()) {
   case Instruction::ZExt:
-    return UnarySig("zext");
   case Instruction::SExt:
-    return UnarySig("sext");
   case Instruction::Trunc:
-    return UnarySig("trunc");
-  case Instruction::Freeze:
-    return UnarySig("freeze");
+  case Instruction::Freeze: {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Unary;
+    Node.OpOrArgNo = Op->getOpcode();
+    Node.ValA = normalizeIndexExpr(Op->getOperand(0), Depth + 1);
+    return internIndexExprNode(Node);
+  }
   case Instruction::Add:
   case Instruction::Mul:
   case Instruction::And:
   case Instruction::Or:
   case Instruction::Xor: {
-    std::string L = normalizeIndexExpr(Op->getOperand(0), Depth + 1);
-    std::string R = normalizeIndexExpr(Op->getOperand(1), Depth + 1);
+    uint32_t L = normalizeIndexExpr(Op->getOperand(0), Depth + 1);
+    uint32_t R = normalizeIndexExpr(Op->getOperand(1), Depth + 1);
     if (L > R)
       std::swap(L, R);
-    return "bin:" + std::to_string(Op->getOpcode()) + "(" + L + "," + R +
-           ")";
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Binary;
+    Node.OpOrArgNo = Op->getOpcode();
+    Node.ValA = L;
+    Node.ValB = R;
+    return internIndexExprNode(Node);
   }
   case Instruction::Sub:
   case Instruction::Shl:
   case Instruction::AShr:
-  case Instruction::LShr:
-    return "bin:" + std::to_string(Op->getOpcode()) + "(" +
-           normalizeIndexExpr(Op->getOperand(0), Depth + 1) + "," +
-           normalizeIndexExpr(Op->getOperand(1), Depth + 1) + ")";
-  default:
-    return "leaf:" + pointerToString(V);
+  case Instruction::LShr: {
+    uint32_t L = normalizeIndexExpr(Op->getOperand(0), Depth + 1);
+    uint32_t R = normalizeIndexExpr(Op->getOperand(1), Depth + 1);
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Binary;
+    Node.OpOrArgNo = Op->getOpcode();
+    Node.ValA = L;
+    Node.ValB = R;
+    return internIndexExprNode(Node);
+  }
+  default: {
+    IndexExprNode Node;
+    Node.Kind = IndexExprNode::Tag::Leaf;
+    Node.ValA = reinterpret_cast<uintptr_t>(V);
+    return internIndexExprNode(Node);
+  }
   }
 }
 
 FieldLabel EquivDB::internPathAtom(const PathAtom &Atom) {
-  auto Ins = PathInterner.try_emplace(Atom, NextFieldLabel);
+  auto Ins = SharedCtx->PathInterner.try_emplace(Atom, SharedCtx->NextFieldLabel);
   if (Ins.second)
-    ++NextFieldLabel;
+    ++SharedCtx->NextFieldLabel;
   return Ins.first->second;
 }
 
@@ -375,14 +412,19 @@ bool EquivDB::buildGEPPath(const GEPOperator &GEP, AccessPath &Out) {
   Out.Fields.reserve(GEP.getNumOperands());
   for (unsigned I = 1, E = GEP.getNumOperands(); I < E; ++I) {
     const Value *Idx = GEP.getOperand(I);
-    auto CIt = IndexExprCache.find(Idx);
-    if (CIt == IndexExprCache.end())
-      CIt = IndexExprCache.try_emplace(Idx, normalizeIndexExpr(Idx)).first;
+    auto CIt = SharedCtx->IndexExprCache.find(Idx);
+    uint32_t ExprId;
+    if (CIt != SharedCtx->IndexExprCache.end()) {
+      ExprId = CIt->second;
+    } else {
+      ExprId = normalizeIndexExpr(Idx);
+      SharedCtx->IndexExprCache.try_emplace(Idx, ExprId);
+    }
 
     PathAtom Atom;
     Atom.SourceElementType = SourceTy;
     Atom.OperandIndex = I;
-    Atom.Signature = CIt->second;
+    Atom.ExprId = ExprId;
     Out.Fields.push_back(internPathAtom(Atom));
   }
   return true;
@@ -395,13 +437,10 @@ EquivDB::PointerRef EquivDB::lookupValueRef(const Value *V,
 
   auto It = State.ExprEnv.find(V);
   if (It != State.ExprEnv.end())
-    return attachRef(State, It->second);
+    return It->second;
 
-  if (isa<ConstantPointerNull>(V))
-    return attachRef(State, makeRootRef(PointerRef::Kind::Fixed, V));
-
-  if (isa<GlobalValue>(V))
-    return attachRef(State, makeRootRef(PointerRef::Kind::Fixed, V));
+  if (isa<ConstantPointerNull>(V) || isa<GlobalValue>(V))
+    return makeRootRef(RefKind::Fixed, V);
 
   const Value *Stripped = stripNoopCasts(V);
   if (Stripped != V)
@@ -420,23 +459,80 @@ EquivDB::PointerRef EquivDB::lookupValueRef(const Value *V,
   }
 
   if (const auto *Arg = dyn_cast<Argument>(V)) {
-    PointerRef Ref = attachRef(State, makeRootRef(PointerRef::Kind::Value, Arg));
+    PointerRef Ref = makeRootRef(RefKind::Value, Arg);
     State.ExprEnv[V] = Ref;
     return Ref;
   }
 
   if (const auto *AI = dyn_cast<AllocaInst>(V)) {
-    PointerRef Ref = attachRef(State, makeRootRef(PointerRef::Kind::Fresh, AI));
+    PointerRef Ref = makeRootRef(RefKind::Fresh, AI);
     State.ExprEnv[V] = Ref;
     return Ref;
   }
 
   if (const auto *CB = dyn_cast<CallBase>(V))
     if (CB->hasRetAttr(Attribute::NoAlias) || isAllocationCall(CB)) {
-      PointerRef Ref = attachRef(State, makeRootRef(PointerRef::Kind::Fresh, CB));
+      PointerRef Ref = makeRootRef(RefKind::Fresh, CB);
       State.ExprEnv[V] = Ref;
       return Ref;
     }
+
+  return PointerRef{};
+}
+
+EquivDB::PointerRef EquivDB::evaluateGEPReadOnly(const GEPOperator &GEP,
+                                                 const MustAliasState &State) {
+  PointerRef BaseRef = lookupValueRefReadOnly(GEP.getPointerOperand(), State);
+  if (!BaseRef.valid())
+    return PointerRef{};
+
+  if (GEP.hasAllZeroIndices())
+    return BaseRef;
+
+  AccessPath Path;
+  if (!buildGEPPath(GEP, Path))
+    return PointerRef{};
+
+  return makeAccessPathRef(BaseRef, Path);
+}
+
+EquivDB::PointerRef EquivDB::lookupValueRefReadOnly(const Value *V,
+                                                    const MustAliasState &State) {
+  if (!isPointerValue(V))
+    return PointerRef{};
+
+  auto It = State.ExprEnv.find(V);
+  if (It != State.ExprEnv.end())
+    return It->second;
+
+  if (isa<ConstantPointerNull>(V) || isa<GlobalValue>(V))
+    return makeRootRef(RefKind::Fixed, V);
+
+  const Value *Stripped = stripNoopCasts(V);
+  if (Stripped != V)
+    return lookupValueRefReadOnly(Stripped, State);
+
+  if (const auto *GEP = dyn_cast<GEPOperator>(V))
+    return evaluateGEPReadOnly(*GEP, State);
+
+  if (const auto *Op = dyn_cast<Operator>(V)) {
+    if (Op->getOpcode() == Instruction::IntToPtr) {
+      const Value *IntVal = stripNoopArithmetic(Op->getOperand(0));
+      if (const auto *PTI = dyn_cast<Operator>(IntVal))
+        if (PTI->getOpcode() == Instruction::PtrToInt)
+          return lookupValueRefReadOnly(PTI->getOperand(0), State);
+    }
+  }
+
+  if (const auto *Arg = dyn_cast<Argument>(V))
+    return makeRootRef(RefKind::Value, Arg);
+
+  if (const auto *AI = dyn_cast<AllocaInst>(V))
+    return makeRootRef(RefKind::Fresh, AI);
+
+  if (const auto *CB = dyn_cast<CallBase>(V))
+    if (CB->hasRetAttr(Attribute::NoAlias) || isAllocationCall(CB))
+      return makeRootRef(RefKind::Fresh, CB);
 
   return PointerRef{};
 }
@@ -445,6 +541,7 @@ EquivDB::PointerRef EquivDB::evaluatePHI(const PHINode &PN) {
   if (!PN.getType()->isPointerTy())
     return PointerRef{};
 
+  static const MustAliasState EmptyState;
   PointerRef Common;
   bool Seen = false;
 
@@ -452,22 +549,10 @@ EquivDB::PointerRef EquivDB::evaluatePHI(const PHINode &PN) {
     const BasicBlock *Pred = PN.getIncomingBlock(I);
     const Value *InV = PN.getIncomingValue(I);
 
-    PointerRef Incoming;
-    bool Found = false;
-    // Fast path: the value is already bound in the (fully attached) out-state
-    // of the predecessor; no need to copy the whole state.
     auto PIt = OutStates.find(Pred);
-    if (PIt != OutStates.end()) {
-      auto EIt = PIt->second.ExprEnv.find(InV);
-      if (EIt != PIt->second.ExprEnv.end()) {
-        Incoming = EIt->second;
-        Found = true;
-      }
-    }
-    if (!Found) {
-      MustAliasState PredState = OutStates.lookup(Pred);
-      Incoming = lookupValueRef(InV, PredState);
-    }
+    const MustAliasState &PredState =
+        PIt != OutStates.end() ? PIt->second : EmptyState;
+    PointerRef Incoming = lookupValueRefReadOnly(InV, PredState);
     if (!Incoming.valid())
       return PointerRef{};
 
@@ -495,8 +580,10 @@ EquivDB::PointerRef EquivDB::evaluateSelect(const SelectInst &SI,
   }
 
   PointerRef T = lookupValueRef(SI.getTrueValue(), State);
+  if (!T.valid())
+    return PointerRef{};
   PointerRef FRef = lookupValueRef(SI.getFalseValue(), State);
-  if (T.valid() && FRef.valid() && T == FRef)
+  if (FRef.valid() && T == FRef)
     return T;
   return PointerRef{};
 }
@@ -514,7 +601,7 @@ EquivDB::PointerRef EquivDB::evaluateGEP(const GEPOperator &GEP,
   if (!buildGEPPath(GEP, Path))
     return PointerRef{};
 
-  return attachRef(State, makeAccessPathRef(BaseRef, Path));
+  return makeAccessPathRef(BaseRef, Path);
 }
 
 bool EquivDB::tryGetSingletonSlot(const Value *Ptr, SlotId &Out) const {
@@ -558,7 +645,7 @@ EquivDB::PointerRef EquivDB::evaluateLoad(const LoadInst &LI,
 
   auto It = State.MustStore.find(Slot);
   if (It != State.MustStore.end())
-    return attachRef(State, It->second);
+    return It->second;
 
   PointerRef Ref = recoverLoadFromMemorySSA(LI, State);
   if (Ref.valid())
@@ -646,7 +733,7 @@ EquivDB::PointerRef EquivDB::recoverLoadFromMemorySSA(const LoadInst &LI,
     if (!(Ref == Common))
       return PointerRef{};
 
-  return attachRef(State, Common);
+  return Common;
 }
 
 void EquivDB::ensureStoreIndex() const {
@@ -701,123 +788,113 @@ EquivDB::recoverLoadFromDominatorTree(const LoadInst &LI, MustAliasState &State)
     return PointerRef{};
   }
 
-  PointerRef Stored = lookupValueRef(UniqueStore->getValueOperand(), State);
-  if (!Stored.valid())
-    return PointerRef{};
-  return attachRef(State, Stored);
-}
-
-EquivDB::SummaryRef EquivDB::summarizePointerValue(const Value *V,
-                                                   const Function *Callee,
-                                                   unsigned Depth) const {
-  SummaryRef Unknown;
-  if (!isPointerValue(V) || !Callee || Depth > 8)
-    return Unknown;
-
-  V = stripNoopCasts(V);
-
-  if (const auto *Arg = dyn_cast<Argument>(V)) {
-    if (Arg->getParent() == Callee) {
-      SummaryRef Ref;
-      Ref.K = SummaryRef::Kind::Arg;
-      Ref.ArgNo = static_cast<int>(Arg->getArgNo());
-      return Ref;
-    }
-  }
-
-  if (const auto *GEP = dyn_cast<GEPOperator>(V)) {
-    SummaryRef Base = summarizePointerValue(GEP->getPointerOperand(), Callee,
-                                            Depth + 1);
-    if (Base.K != SummaryRef::Kind::Arg && Base.K != SummaryRef::Kind::ArgPath)
-      return Unknown;
-
-    AccessPath Path = Base.Path;
-    const_cast<EquivDB *>(this)->buildGEPPath(*GEP, Path);
-
-    SummaryRef Ref;
-    Ref.K = SummaryRef::Kind::ArgPath;
-    Ref.ArgNo = Base.ArgNo;
-    Ref.Path = std::move(Path);
-    return Ref;
-  }
-
-  if (const auto *SI = dyn_cast<SelectInst>(V)) {
-    if (const auto *Cond = dyn_cast<ConstantInt>(SI->getCondition()))
-      return summarizePointerValue(Cond->isOne() ? SI->getTrueValue()
-                                                 : SI->getFalseValue(),
-                                   Callee, Depth + 1);
-
-    SummaryRef T = summarizePointerValue(SI->getTrueValue(), Callee, Depth + 1);
-    SummaryRef FRef =
-        summarizePointerValue(SI->getFalseValue(), Callee, Depth + 1);
-    return T == FRef ? T : Unknown;
-  }
-
-  if (const auto *PN = dyn_cast<PHINode>(V)) {
-    SummaryRef Common;
-    bool Seen = false;
-    for (const Value *Incoming : PN->incoming_values()) {
-      SummaryRef Cur = summarizePointerValue(Incoming, Callee, Depth + 1);
-      if (Cur.K == SummaryRef::Kind::Unknown)
-        return Unknown;
-      if (!Seen) {
-        Common = Cur;
-        Seen = true;
-      } else if (!(Common == Cur)) {
-        return Unknown;
-      }
-    }
-    return Common;
-  }
-
-  if (isa<ConstantPointerNull>(V)) {
-    SummaryRef Ref;
-    Ref.K = SummaryRef::Kind::Null;
-    Ref.Fixed = V;
-    return Ref;
-  }
-
-  if (isa<GlobalValue>(V)) {
-    SummaryRef Ref;
-    Ref.K = SummaryRef::Kind::Global;
-    Ref.Fixed = V;
-    return Ref;
-  }
-
-  if (isFreshAllocationRoot(V)) {
-    SummaryRef Ref;
-    Ref.K = SummaryRef::Kind::Fresh;
-    return Ref;
-  }
-
-  return Unknown;
+  return lookupValueRef(UniqueStore->getValueOperand(), State);
 }
 
 const EquivDB::FunctionSummary &
-EquivDB::summarizeFunction(const Function *Callee) const {
+EquivDB::summarizeFunction(const Function *Callee,
+                           unsigned *OutMinDepDepth) const {
   static const FunctionSummary EmptySummary{};
+  static constexpr unsigned kNoDep = ~0u;
   if (!Callee)
     return EmptySummary;
 
-  auto CacheIt = SummaryCache.find(Callee);
-  if (CacheIt != SummaryCache.end())
-    return CacheIt->second;
-
-  if (!SummaryInProgress.insert(Callee).second)
+  auto ActiveIt = SummaryActiveDepth.find(Callee);
+  if (ActiveIt != SummaryActiveDepth.end()) {
+    if (OutMinDepDepth && ActiveIt->second < *OutMinDepDepth)
+      *OutMinDepDepth = ActiveIt->second;
     return EmptySummary;
+  }
 
-  FunctionSummary Summary;
-  // Cache entries of std::unordered_map are reference-stable, so callers may
-  // keep the returned reference across further summarizations.
-  auto Finish = [&](FunctionSummary &Result) -> const FunctionSummary & {
-    FunctionSummary &Slot = SummaryCache[Callee];
-    Slot = std::move(Result);
-    SummaryInProgress.erase(Callee);
-    return Slot;
+  if (SummaryChecked.count(Callee)) {
+    auto CacheIt = SharedCtx->SummaryCache.find(Callee);
+    if (CacheIt != SharedCtx->SummaryCache.end())
+      return *CacheIt->second.Summary;
+  }
+
+  auto LocalIt = LocalSummaryCache.find(Callee);
+  if (LocalIt != LocalSummaryCache.end()) {
+    if (OutMinDepDepth && LocalIt->second.MinDepDepth < *OutMinDepDepth)
+      *OutMinDepDepth = LocalIt->second.MinDepDepth;
+    return *LocalIt->second.Summary;
+  }
+
+  const uint64_t FP = computeFingerprint(*Callee);
+  auto CacheIt = SharedCtx->SummaryCache.find(Callee);
+  if (CacheIt != SharedCtx->SummaryCache.end() &&
+      CacheIt->second.Fingerprint == FP) {
+    SummaryChecked.insert(Callee);
+    return *CacheIt->second.Summary;
+  }
+
+  const unsigned MyDepth = ++SummaryCurrentDepth;
+  SummaryActiveDepth[Callee] = MyDepth;
+  unsigned LocalMinDep = kNoDep;
+
+  auto SummaryPtr = std::make_unique<FunctionSummary>();
+  FunctionSummary &Summary = *SummaryPtr;
+  auto Finish = [&](std::unique_ptr<FunctionSummary> Result)
+      -> const FunctionSummary & {
+    const FunctionSummary *Raw = Result.get();
+    SummaryActiveDepth.erase(Callee);
+    --SummaryCurrentDepth;
+    if (SummaryCurrentDepth == 0) {
+      LocalSummaryCache.clear();
+    }
+    if (LocalMinDep < MyDepth) {
+      // Depended on an active ancestor strictly above MyDepth: keep local to
+      // this top-level traversal and propagate the dependency upward.
+      if (SummaryCurrentDepth > 0) {
+        auto &LSlot = LocalSummaryCache[Callee];
+        LSlot.MinDepDepth = LocalMinDep;
+        LSlot.Summary = std::move(Result);
+      } else {
+        // Should not happen (MyDepth == 1 implies LocalMinDep >= 1), keep safe.
+        LocalSummaryCache[Callee] = {LocalMinDep, std::move(Result)};
+      }
+      if (OutMinDepDepth && LocalMinDep < *OutMinDepDepth)
+        *OutMinDepDepth = LocalMinDep;
+    } else {
+      auto &Slot = SharedCtx->SummaryCache[Callee];
+      Slot.Fingerprint = FP;
+      Slot.Summary = std::move(Result);
+      SummaryChecked.insert(Callee);
+    }
+    return *Raw;
   };
 
   if (Callee->isDeclaration() || Callee->empty())
-    return Finish(Summary);
+    return Finish(std::move(SummaryPtr));
+
+  // Fast-path: if Callee does not return a pointer and contains no stores or
+  // memory-writing calls, its summary cannot produce a pointer return or store
+  // effects.
+  if (!Callee->getReturnType()->isPointerTy()) {
+    bool HasWrite = false;
+    bool SawRet = false;
+    for (const BasicBlock &BB : *Callee) {
+      if (isa<ReturnInst>(BB.getTerminator()))
+        SawRet = true;
+      for (const Instruction &I : BB) {
+        if (isa<StoreInst>(I)) {
+          HasWrite = true;
+          break;
+        }
+        if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (mayWriteThroughCall(*CB)) {
+            HasWrite = true;
+            break;
+          }
+        }
+      }
+      if (HasWrite)
+        break;
+    }
+    if (!HasWrite) {
+      Summary.StoreEffectsExact = SawRet;
+      return Finish(std::move(SummaryPtr));
+    }
+  }
 
   struct SummarySlotKey {
     int BaseArgNo = -1;
@@ -825,28 +902,40 @@ EquivDB::summarizeFunction(const Function *Callee) const {
     int64_t ByteOffset = 0;
 
     bool operator==(const SummarySlotKey &Other) const {
-      return BaseArgNo == Other.BaseArgNo && DestPath == Other.DestPath &&
-             ByteOffset == Other.ByteOffset;
+      return BaseArgNo == Other.BaseArgNo && ByteOffset == Other.ByteOffset &&
+             DestPath == Other.DestPath;
     }
   };
 
-  struct SummarySlotKeyHash {
-    size_t operator()(const SummarySlotKey &Key) const {
+  struct SummarySlotKeyInfo {
+    static SummarySlotKey getEmptyKey() {
+      SummarySlotKey K;
+      K.BaseArgNo = -2;
+      return K;
+    }
+    static SummarySlotKey getTombstoneKey() {
+      SummarySlotKey K;
+      K.BaseArgNo = -3;
+      return K;
+    }
+    static unsigned getHashValue(const SummarySlotKey &Key) {
       hash_code H = hash_combine(Key.BaseArgNo, Key.ByteOffset);
       for (FieldLabel F : Key.DestPath.Fields)
         H = hash_combine(H, F);
-      return static_cast<size_t>(H);
+      return static_cast<unsigned>(H);
+    }
+    static bool isEqual(const SummarySlotKey &LHS, const SummarySlotKey &RHS) {
+      return LHS == RHS;
     }
   };
 
   struct SummaryState {
     DenseMap<const Value *, SummaryRef> Env;
-    std::unordered_map<SummarySlotKey, SummaryRef, SummarySlotKeyHash> Stores;
+    DenseMap<SummarySlotKey, SummaryRef, SummarySlotKeyInfo> Stores;
 
-    SummaryState() : Env(0) {}
+    SummaryState() : Env(0), Stores(0) {}
   };
 
-  DenseMap<const BasicBlock *, SummaryState> SummaryIn;
   DenseMap<const BasicBlock *, SummaryState> SummaryOut;
   bool StoreEffectsExact = true;
 
@@ -873,16 +962,23 @@ EquivDB::summarizeFunction(const Function *Callee) const {
                              const SummaryState &RHS) -> SummaryState {
     SummaryState Result;
 
-    for (const auto &KV : LHS.Env) {
-      auto It = RHS.Env.find(KV.first);
-      if (It != RHS.Env.end() && KV.second == It->second)
-        Result.Env[KV.first] = KV.second;
+    if (!LHS.Env.empty() && !RHS.Env.empty()) {
+      const auto &SmallEnv =
+          LHS.Env.size() <= RHS.Env.size() ? LHS.Env : RHS.Env;
+      const auto &LargeEnv =
+          LHS.Env.size() <= RHS.Env.size() ? RHS.Env : LHS.Env;
+      Result.Env.reserve(SmallEnv.size());
+      for (const auto &KV : SmallEnv) {
+        auto It = LargeEnv.find(KV.first);
+        if (It != LargeEnv.end() && KV.second == It->second)
+          Result.Env[KV.first] = KV.second;
+      }
     }
 
     for (const auto &KV : LHS.Stores) {
       auto It = RHS.Stores.find(KV.first);
       if (It != RHS.Stores.end() && KV.second == It->second) {
-        Result.Stores.emplace(KV.first, KV.second);
+        Result.Stores.try_emplace(KV.first, KV.second);
       } else {
         StoreEffectsExact = false;
       }
@@ -908,6 +1004,8 @@ EquivDB::summarizeFunction(const Function *Callee) const {
   };
 
   std::function<SummaryRef(const Value *, SummaryState &)> lookupSummaryValue;
+  std::function<SummaryRef(const Value *, const SummaryState &)>
+      lookupSummaryValueReadOnly;
 
   auto tryGetSummarySlot = [&](const Value *Ptr, SummaryState &State,
                                SummarySlotKey &Out) -> bool {
@@ -963,7 +1061,6 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       }
     case SummaryRef::Kind::Null:
     case SummaryRef::Kind::Global:
-      return Ref;
     case SummaryRef::Kind::Fresh:
       return Ref;
     case SummaryRef::Kind::Unknown:
@@ -1011,32 +1108,40 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       return;
     }
 
+    SmallVector<SummaryRef, 4> ArgRefs;
+    bool ArgRefsBuilt = false;
+    auto getArgRefs = [&]() -> const SmallVectorImpl<SummaryRef> & {
+      if (!ArgRefsBuilt) {
+        ArgRefsBuilt = true;
+        for (const Value *Arg : CB.args()) {
+          if (!isPointerValue(Arg))
+            continue;
+          ArgRefs.push_back(lookupSummaryValue(Arg, State));
+        }
+      }
+      return ArgRefs;
+    };
+
     for (auto It = State.Stores.begin(); It != State.Stores.end();) {
+      auto Cur = It++;
       bool Reachable = false;
-      for (const Value *Arg : CB.args()) {
-        if (!isPointerValue(Arg))
-          continue;
-        SummaryRef ArgRef = lookupSummaryValue(Arg, State);
-        if (summaryArgMayReachSlot(ArgRef, It->first)) {
+      for (const SummaryRef &ArgRef : getArgRefs()) {
+        if (summaryArgMayReachSlot(ArgRef, Cur->first)) {
           Reachable = true;
           break;
         }
       }
 
       if (Reachable) {
-        It = State.Stores.erase(It);
+        State.Stores.erase(Cur);
         StoreEffectsExact = false;
-      } else {
-        ++It;
       }
     }
   };
 
-  std::function<SummaryRef(const Instruction &, SummaryState &)>
-      evaluateSummaryInstruction;
+  const SummaryState EmptySummaryState;
 
-  std::function<SummaryRef(const PHINode &)> evaluateSummaryPHI =
-      [&](const PHINode &PN) -> SummaryRef {
+  auto evaluateSummaryPHI = [&](const PHINode &PN) -> SummaryRef {
     if (!PN.getType()->isPointerTy())
       return SummaryRef{};
 
@@ -1046,22 +1151,10 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       const BasicBlock *Pred = PN.getIncomingBlock(I);
       const Value *InV = PN.getIncomingValue(I);
 
-      SummaryRef Cur;
-      bool Found = false;
-      // Fast path: value already bound in the predecessor's out-state; avoid
-      // copying the whole state.
       auto PIt = SummaryOut.find(Pred);
-      if (PIt != SummaryOut.end()) {
-        auto EIt = PIt->second.Env.find(InV);
-        if (EIt != PIt->second.Env.end()) {
-          Cur = EIt->second;
-          Found = true;
-        }
-      }
-      if (!Found) {
-        SummaryState PredState = SummaryOut.lookup(Pred);
-        Cur = lookupSummaryValue(InV, PredState);
-      }
+      const SummaryState &PredState =
+          PIt != SummaryOut.end() ? PIt->second : EmptySummaryState;
+      SummaryRef Cur = lookupSummaryValueReadOnly(InV, PredState);
       if (Cur.K == SummaryRef::Kind::Unknown)
         return SummaryRef{};
       if (!Seen) {
@@ -1085,13 +1178,19 @@ EquivDB::summarizeFunction(const Function *Callee) const {
                                 State);
 
     SummaryRef T = lookupSummaryValue(SI.getTrueValue(), State);
+    if (T.K == SummaryRef::Kind::Unknown)
+      return SummaryRef{};
     SummaryRef FRef = lookupSummaryValue(SI.getFalseValue(), State);
     return T == FRef ? T : SummaryRef{};
   };
 
   auto evaluateSummaryGEP = [&](const GEPOperator &GEP,
-                                SummaryState &State) -> SummaryRef {
-    SummaryRef Base = lookupSummaryValue(GEP.getPointerOperand(), State);
+                                const SummaryState &State,
+                                bool ReadOnly) -> SummaryRef {
+    SummaryRef Base = ReadOnly
+                          ? lookupSummaryValueReadOnly(GEP.getPointerOperand(), State)
+                          : lookupSummaryValue(GEP.getPointerOperand(),
+                                               const_cast<SummaryState &>(State));
     if (Base.K == SummaryRef::Kind::Unknown)
       return SummaryRef{};
 
@@ -1101,7 +1200,6 @@ EquivDB::summarizeFunction(const Function *Callee) const {
     if (Base.K != SummaryRef::Kind::Arg && Base.K != SummaryRef::Kind::ArgPath)
       return SummaryRef{};
 
-    AccessPath Path = Base.Path;
     AccessPath Suffix;
     if (!const_cast<EquivDB *>(this)->buildGEPPath(GEP, Suffix))
       return SummaryRef{};
@@ -1109,7 +1207,7 @@ EquivDB::summarizeFunction(const Function *Callee) const {
     SummaryRef Result;
     Result.K = SummaryRef::Kind::ArgPath;
     Result.ArgNo = Base.ArgNo;
-    Result.Path = std::move(Path);
+    Result.Path = Base.Path;
     Result.Path.Fields.append(Suffix.Fields.begin(), Suffix.Fields.end());
     return Result;
   };
@@ -1132,7 +1230,7 @@ EquivDB::summarizeFunction(const Function *Callee) const {
   auto evaluateSummaryCall = [&](const CallBase &CB,
                                  SummaryState &State) -> SummaryRef {
     const FunctionSummary &Nested =
-        summarizeFunction(CB.getCalledFunction());
+        summarizeFunction(CB.getCalledFunction(), &LocalMinDep);
 
     if (Nested.StoreEffectsExact) {
       applyLocalSummaryEffects(Nested, CB, State);
@@ -1147,6 +1245,64 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       Ret.K = SummaryRef::Kind::Fresh;
     }
     return Ret;
+  };
+
+  lookupSummaryValueReadOnly = [&](const Value *V,
+                                   const SummaryState &State) -> SummaryRef {
+    if (!isPointerValue(V))
+      return SummaryRef{};
+
+    auto It = State.Env.find(V);
+    if (It != State.Env.end())
+      return It->second;
+
+    if (isa<ConstantPointerNull>(V)) {
+      SummaryRef Ref;
+      Ref.K = SummaryRef::Kind::Null;
+      Ref.Fixed = V;
+      return Ref;
+    }
+
+    if (isa<GlobalValue>(V)) {
+      SummaryRef Ref;
+      Ref.K = SummaryRef::Kind::Global;
+      Ref.Fixed = V;
+      return Ref;
+    }
+
+    const Value *Stripped = stripNoopCasts(V);
+    if (Stripped != V)
+      return lookupSummaryValueReadOnly(Stripped, State);
+
+    if (const auto *GEP = dyn_cast<GEPOperator>(V))
+      return evaluateSummaryGEP(*GEP, State, true);
+
+    if (const auto *Op = dyn_cast<Operator>(V)) {
+      if (Op->getOpcode() == Instruction::IntToPtr) {
+        const Value *IntVal = stripNoopArithmetic(Op->getOperand(0));
+        if (const auto *PTI = dyn_cast<Operator>(IntVal))
+          if (PTI->getOpcode() == Instruction::PtrToInt)
+            return lookupSummaryValueReadOnly(PTI->getOperand(0), State);
+      }
+    }
+
+    if (const auto *Arg = dyn_cast<Argument>(V)) {
+      SummaryRef Ref;
+      Ref.K = SummaryRef::Kind::Arg;
+      Ref.ArgNo = static_cast<int>(Arg->getArgNo());
+      return Ref;
+    }
+
+    if (isa<AllocaInst>(V) ||
+        (isa<CallBase>(V) &&
+         (cast<CallBase>(V)->hasRetAttr(Attribute::NoAlias) ||
+          isAllocationCall(V)))) {
+      SummaryRef Ref;
+      Ref.K = SummaryRef::Kind::Fresh;
+      return Ref;
+    }
+
+    return SummaryRef{};
   };
 
   lookupSummaryValue = [&](const Value *V, SummaryState &State) -> SummaryRef {
@@ -1176,7 +1332,7 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       return lookupSummaryValue(Stripped, State);
 
     if (const auto *GEP = dyn_cast<GEPOperator>(V))
-      return evaluateSummaryGEP(*GEP, State);
+      return evaluateSummaryGEP(*GEP, State, false);
 
     if (const auto *Op = dyn_cast<Operator>(V)) {
       if (Op->getOpcode() == Instruction::IntToPtr) {
@@ -1208,8 +1364,8 @@ EquivDB::summarizeFunction(const Function *Callee) const {
     return SummaryRef{};
   };
 
-  evaluateSummaryInstruction = [&](const Instruction &I,
-                                   SummaryState &State) -> SummaryRef {
+  auto evaluateSummaryInstruction = [&](const Instruction &I,
+                                        SummaryState &State) -> SummaryRef {
     if (!I.getType()->isPointerTy())
       return SummaryRef{};
 
@@ -1235,7 +1391,7 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       return evaluateSummarySelect(*SI, State);
 
     if (isa<GetElementPtrInst>(I))
-      return evaluateSummaryGEP(*cast<GEPOperator>(&I), State);
+      return evaluateSummaryGEP(*cast<GEPOperator>(&I), State, false);
 
     if (const auto *LI = dyn_cast<LoadInst>(&I))
       return evaluateSummaryLoad(*LI, State);
@@ -1315,27 +1471,49 @@ EquivDB::summarizeFunction(const Function *Callee) const {
     return State;
   };
 
-  for (const BasicBlock &BB : *Callee) {
-    SummaryIn[&BB] = SummaryState();
-    SummaryOut[&BB] = SummaryState();
-  }
-
-  const SummaryState EmptySummaryState;
   auto summaryOutOf = [&](const BasicBlock *B) -> const SummaryState & {
     auto It = SummaryOut.find(B);
     return It == SummaryOut.end() ? EmptySummaryState : It->second;
   };
 
-  bool Changed = true;
-  while (Changed) {
-    Changed = false;
-    for (const BasicBlock &BB : *Callee) {
+  if (Callee->size() == 1) {
+    const BasicBlock &EntryBB = Callee->getEntryBlock();
+    SummaryOut[&EntryBB] = transferSummaryBlock(EntryBB, buildEntryState());
+  } else {
+    DenseMap<const BasicBlock *, unsigned> BBToIdx;
+    std::vector<const BasicBlock *> Blocks;
+    Blocks.reserve(Callee->size());
+    ReversePostOrderTraversal<const Function *> RPOT(Callee);
+    for (const BasicBlock *BB : RPOT) {
+      BBToIdx[BB] = static_cast<unsigned>(Blocks.size());
+      Blocks.push_back(BB);
+    }
+    if (Blocks.size() < Callee->size()) {
+      for (const BasicBlock &BB : *Callee) {
+        if (BBToIdx.try_emplace(&BB, static_cast<unsigned>(Blocks.size()))
+                .second) {
+          Blocks.push_back(&BB);
+        }
+      }
+    }
+
+    std::vector<char> InWorklist(Blocks.size(), 1);
+    std::deque<unsigned> Worklist;
+    for (unsigned I = 0; I < Blocks.size(); ++I)
+      Worklist.push_back(I);
+
+    while (!Worklist.empty()) {
+      unsigned Idx = Worklist.front();
+      Worklist.pop_front();
+      InWorklist[Idx] = 0;
+      const BasicBlock *BB = Blocks[Idx];
+
       SummaryState InState;
-      if (&BB == &Callee->getEntryBlock()) {
+      if (BB == &Callee->getEntryBlock()) {
         InState = buildEntryState();
       } else {
-        auto PI = pred_begin(&BB);
-        auto PE = pred_end(&BB);
+        auto PI = pred_begin(BB);
+        auto PE = pred_end(BB);
         if (PI != PE) {
           InState = summaryOutOf(*PI++);
           for (; PI != PE; ++PI)
@@ -1343,14 +1521,22 @@ EquivDB::summarizeFunction(const Function *Callee) const {
         }
       }
 
-      SummaryState OutState = transferSummaryBlock(BB, InState);
-      if (!statesEqual(SummaryIn.find(&BB)->second, InState)) {
-        SummaryIn[&BB] = std::move(InState);
-        Changed = true;
-      }
-      if (!statesEqual(SummaryOut.find(&BB)->second, OutState)) {
-        SummaryOut[&BB] = std::move(OutState);
-        Changed = true;
+      SummaryState OutState = transferSummaryBlock(*BB, InState);
+      auto OutIt = SummaryOut.find(BB);
+      const SummaryState &PrevOut =
+          OutIt == SummaryOut.end() ? EmptySummaryState : OutIt->second;
+      if (!statesEqual(PrevOut, OutState)) {
+        if (OutIt != SummaryOut.end())
+          OutIt->second = std::move(OutState);
+        else
+          SummaryOut.try_emplace(BB, std::move(OutState));
+        for (const BasicBlock *Succ : successors(BB)) {
+          unsigned SuccIdx = BBToIdx[Succ];
+          if (!InWorklist[SuccIdx]) {
+            InWorklist[SuccIdx] = 1;
+            Worklist.push_back(SuccIdx);
+          }
+        }
       }
     }
   }
@@ -1367,8 +1553,11 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       continue;
 
     SawReturn = true;
-    SummaryState State = SummaryOut.lookup(&BB);
-    SummaryRef Cur = lookupSummaryValue(RI->getReturnValue(), State);
+    auto OutIt = SummaryOut.find(&BB);
+    const SummaryState &State =
+        OutIt != SummaryOut.end() ? OutIt->second : EmptySummaryState;
+    SummaryRef Cur =
+        lookupSummaryValueReadOnly(RI->getReturnValue(), State);
     if (!SeenReturnRef) {
       CommonReturn = Cur;
       SeenReturnRef = true;
@@ -1390,6 +1579,7 @@ EquivDB::summarizeFunction(const Function *Callee) const {
   Summary.StoreEffectsExact = StoreEffectsExact && HaveExitStores;
 
   if (Summary.StoreEffectsExact) {
+    Summary.StrongStoreEffects.reserve(ExitStores.Stores.size());
     for (const auto &KV : ExitStores.Stores) {
       StoreEffect Effect;
       Effect.BaseArgNo = KV.first.BaseArgNo;
@@ -1397,11 +1587,11 @@ EquivDB::summarizeFunction(const Function *Callee) const {
       Effect.ByteOffset = KV.first.ByteOffset;
       Effect.HasConstantOffset = true;
       Effect.RHS = KV.second;
-      Summary.StrongStoreEffects.push_back(Effect);
+      Summary.StrongStoreEffects.push_back(std::move(Effect));
     }
   }
 
-  return Finish(Summary);
+  return Finish(std::move(SummaryPtr));
 }
 
 EquivDB::PointerRef EquivDB::instantiateSummaryRef(const SummaryRef &Ref,
@@ -1419,14 +1609,14 @@ EquivDB::PointerRef EquivDB::instantiateSummaryRef(const SummaryRef &Ref,
           lookupValueRef(CB.getArgOperand(static_cast<unsigned>(Ref.ArgNo)),
                          State);
       if (Base.valid())
-        return attachRef(State, makeAccessPathRef(Base, Ref.Path));
+        return makeAccessPathRef(Base, Ref.Path);
     }
     return PointerRef{};
   case SummaryRef::Kind::Null:
   case SummaryRef::Kind::Global:
-    return attachRef(State, makeRootRef(PointerRef::Kind::Fixed, Ref.Fixed));
+    return makeRootRef(RefKind::Fixed, Ref.Fixed);
   case SummaryRef::Kind::Fresh:
-    return attachRef(State, makeRootRef(PointerRef::Kind::Fresh, &CB));
+    return makeRootRef(RefKind::Fresh, &CB);
   case SummaryRef::Kind::Unknown:
     return PointerRef{};
   }
@@ -1452,20 +1642,19 @@ void EquivDB::applySummaryEffects(const FunctionSummary &Summary,
 
     SlotId Dest = BaseSlot;
     Dest.ByteOffset += Effect.ByteOffset;
-    State.MustStore[Dest] = attachRef(State, RHS);
+    State.MustStore[Dest] = RHS;
   }
 }
 
 bool EquivDB::slotReachableFromRefs(
-    const SlotId &Slot, const SmallVectorImpl<PointerRef> &ArgRefs,
-    MustAliasState &State) {
-  PointerRef SlotRoot = attachRef(
-      State, makeRootRef(classifyRootKind(Slot.Object), Slot.Object));
+    const SlotId &Slot, const SmallVectorImpl<PointerRef> &ArgRefs) {
+  PointerRef SlotRoot = makeRootRef(classifyRootKind(Slot.Object), Slot.Object);
   if (!SlotRoot.valid())
     return true;
+  const Value *SlotBase = VarTable[SlotRoot.Var].Base;
 
   for (const PointerRef &ArgRef : ArgRefs)
-    if (ArgRef.Base == SlotRoot.Base || ArgRef.Var == SlotRoot.Var)
+    if (ArgRef.Var == SlotRoot.Var || VarTable[ArgRef.Var].Base == SlotBase)
       return true;
 
   return false;
@@ -1491,10 +1680,8 @@ bool EquivDB::isNonEscapingLocalAlloca(const Value *Obj) const {
       continue;
 
     for (const User *U : Cur->users()) {
-      if (const auto *LI = dyn_cast<LoadInst>(U)) {
-        (void)LI;
+      if (isa<LoadInst>(U))
         continue;
-      }
 
       if (const auto *SI = dyn_cast<StoreInst>(U)) {
         if (SI->getValueOperand() == Cur)
@@ -1521,11 +1708,6 @@ bool EquivDB::isNonEscapingLocalAlloca(const Value *Obj) const {
         }
       }
 
-      if (isa<ReturnInst>(U) || isa<CallBase>(U)) {
-        Escapes = true;
-        continue;
-      }
-
       Escapes = true;
     }
   }
@@ -1538,8 +1720,9 @@ void EquivDB::killUnknownCallEffects(const CallBase &CB, MustAliasState &State) 
   if (CB.onlyReadsMemory() || CB.doesNotAccessMemory())
     return;
 
-  // Valid pointer-argument refs are identical for every slot; compute them
-  // once (lazily, only if some slot needs the reachability check).
+  if (State.MustStore.empty())
+    return;
+
   SmallVector<PointerRef, 4> ArgRefs;
   bool ArgRefsBuilt = false;
   auto getArgRefs = [&]() -> const SmallVectorImpl<PointerRef> & {
@@ -1550,7 +1733,7 @@ void EquivDB::killUnknownCallEffects(const CallBase &CB, MustAliasState &State) 
           continue;
         PointerRef ArgRef = lookupValueRef(Arg, State);
         if (ArgRef.valid())
-          ArgRefs.push_back(std::move(ArgRef));
+          ArgRefs.push_back(ArgRef);
       }
     }
     return ArgRefs;
@@ -1563,11 +1746,11 @@ void EquivDB::killUnknownCallEffects(const CallBase &CB, MustAliasState &State) 
     bool Preserve = false;
 
     if (ArgMemOnly) {
-      Preserve = !slotReachableFromRefs(Slot, getArgRefs(), State);
+      Preserve = !slotReachableFromRefs(Slot, getArgRefs());
     } else {
       Preserve = isa<AllocaInst>(Slot.Object) &&
                  isNonEscapingLocalAlloca(Slot.Object) &&
-                 !slotReachableFromRefs(Slot, getArgRefs(), State);
+                 !slotReachableFromRefs(Slot, getArgRefs());
     }
 
     if (!Preserve)
@@ -1589,7 +1772,7 @@ EquivDB::PointerRef EquivDB::evaluateCall(const CallBase &CB,
   if (!Ret.valid() &&
       (Summary.FreshReturn || isAllocationCall(&CB) ||
        CB.hasRetAttr(Attribute::NoAlias))) {
-    Ret = attachRef(State, makeRootRef(PointerRef::Kind::Fresh, &CB));
+    Ret = makeRootRef(RefKind::Fresh, &CB);
   }
 
   return Ret;
@@ -1610,7 +1793,7 @@ EquivDB::PointerRef EquivDB::evaluateInstruction(const Instruction &I,
   }
 
   if (isa<AllocaInst>(I))
-    return attachRef(State, makeRootRef(PointerRef::Kind::Fresh, &I));
+    return makeRootRef(RefKind::Fresh, &I);
 
   if (const auto *PN = dyn_cast<PHINode>(&I))
     return evaluatePHI(*PN);
@@ -1646,7 +1829,7 @@ EquivDB::MustAliasState EquivDB::transferBlock(const BasicBlock &BB,
     if (I.getType()->isPointerTy()) {
       PointerRef Ref = evaluatePHI(cast<PHINode>(I));
       if (Ref.valid())
-        State.ExprEnv[&I] = attachRef(State, Ref);
+        State.ExprEnv[&I] = Ref;
       else
         State.ExprEnv.erase(&I);
     }
@@ -1661,7 +1844,7 @@ EquivDB::MustAliasState EquivDB::transferBlock(const BasicBlock &BB,
       if (tryGetSingletonSlot(SI->getPointerOperand(), Slot)) {
         PointerRef Val = lookupValueRef(SI->getValueOperand(), State);
         if (Val.valid())
-          State.MustStore[Slot] = attachRef(State, Val);
+          State.MustStore[Slot] = Val;
         else
           State.MustStore.erase(Slot);
       }
@@ -1670,10 +1853,12 @@ EquivDB::MustAliasState EquivDB::transferBlock(const BasicBlock &BB,
 
     if (const auto *CB = dyn_cast<CallBase>(&I)) {
       PointerRef Ret = evaluateCall(*CB, State);
-      if (I.getType()->isPointerTy() && Ret.valid())
-        State.ExprEnv[&I] = attachRef(State, Ret);
-      else if (I.getType()->isPointerTy())
-        State.ExprEnv.erase(&I);
+      if (I.getType()->isPointerTy()) {
+        if (Ret.valid())
+          State.ExprEnv[&I] = Ret;
+        else
+          State.ExprEnv.erase(&I);
+      }
       continue;
     }
 
@@ -1682,51 +1867,79 @@ EquivDB::MustAliasState EquivDB::transferBlock(const BasicBlock &BB,
 
     PointerRef Ref = evaluateInstruction(I, State);
     if (Ref.valid())
-      State.ExprEnv[&I] = attachRef(State, Ref);
+      State.ExprEnv[&I] = Ref;
     else
       State.ExprEnv.erase(&I);
   }
 
-  refreshStateNodes(State);
   return State;
 }
 
 void EquivDB::runDataflow() {
-  for (const BasicBlock &BB : F) {
-    InStates[&BB] = MustAliasState();
-    OutStates[&BB] = MustAliasState();
+  if (F.size() == 1) {
+    const BasicBlock &EntryBB = F.getEntryBlock();
+    OutStates[&EntryBB] = transferBlock(EntryBB, buildEntryState());
+    return;
   }
 
-  bool Changed = true;
-  while (Changed) {
-    Changed = false;
-
+  DenseMap<const BasicBlock *, unsigned> BBToIdx;
+  std::vector<const BasicBlock *> Blocks;
+  Blocks.reserve(F.size());
+  ReversePostOrderTraversal<const Function *> RPOT(&F);
+  for (const BasicBlock *BB : RPOT) {
+    BBToIdx[BB] = static_cast<unsigned>(Blocks.size());
+    Blocks.push_back(BB);
+  }
+  if (Blocks.size() < F.size()) {
     for (const BasicBlock &BB : F) {
-      MustAliasState In = buildInState(BB);
-      MustAliasState Out = transferBlock(BB, In);
-
-      auto InIt = InStates.find(&BB);
-      if (!stateEquivalent(InIt->second, In)) {
-        InIt->second = std::move(In);
-        Changed = true;
+      if (BBToIdx.try_emplace(&BB, static_cast<unsigned>(Blocks.size()))
+              .second) {
+        Blocks.push_back(&BB);
       }
+    }
+  }
 
-      auto OutIt = OutStates.find(&BB);
-      if (!stateEquivalent(OutIt->second, Out)) {
+  static const MustAliasState EmptyState;
+  std::vector<char> InWorklist(Blocks.size(), 1);
+  std::deque<unsigned> Worklist;
+  for (unsigned I = 0; I < Blocks.size(); ++I)
+    Worklist.push_back(I);
+
+  while (!Worklist.empty()) {
+    unsigned Idx = Worklist.front();
+    Worklist.pop_front();
+    InWorklist[Idx] = 0;
+    const BasicBlock *BB = Blocks[Idx];
+
+    MustAliasState In = buildInState(*BB);
+    MustAliasState Out = transferBlock(*BB, In);
+
+    auto OutIt = OutStates.find(BB);
+    const MustAliasState &PrevOut =
+        OutIt == OutStates.end() ? EmptyState : OutIt->second;
+    if (!stateEquivalent(PrevOut, Out)) {
+      if (OutIt != OutStates.end())
         OutIt->second = std::move(Out);
-        Changed = true;
+      else
+        OutStates.try_emplace(BB, std::move(Out));
+      for (const BasicBlock *Succ : successors(BB)) {
+        unsigned SuccIdx = BBToIdx[Succ];
+        if (!InWorklist[SuccIdx]) {
+          InWorklist[SuccIdx] = 1;
+          Worklist.push_back(SuccIdx);
+        }
       }
     }
   }
 }
 
 void EquivDB::finalizeQueryState() {
-  DefinitionRefs.clear();
   QueryState = MustAliasState();
 
-  MustAliasState Entry = buildEntryState();
-  for (const auto &KV : Entry.ExprEnv)
-    DefinitionRefs[KV.first] = KV.second;
+  for (Argument &Arg : F.args()) {
+    if (Arg.getType()->isPointerTy())
+      QueryState.ExprEnv[&Arg] = makeRootRef(RefKind::Value, &Arg);
+  }
 
   for (const BasicBlock &BB : F) {
     auto OutIt = OutStates.find(&BB);
@@ -1735,23 +1948,19 @@ void EquivDB::finalizeQueryState() {
     const MustAliasState &State = OutIt->second;
     for (const auto &KV : State.ExprEnv) {
       if (isPointerValue(KV.first))
-        DefinitionRefs[KV.first] = KV.second;
+        QueryState.ExprEnv[KV.first] = KV.second;
     }
   }
 
-  for (auto &KV : DefinitionRefs)
-    QueryState.ExprEnv[KV.first] = attachRef(QueryState, KV.second);
+  OutStates.clear();
 }
 
 EquivDB::PointerRef EquivDB::lookupQueryRef(const Value *V) const {
-  MustAliasState &State = const_cast<MustAliasState &>(QueryState);
-  auto It = State.ExprEnv.find(V);
-  if (It != State.ExprEnv.end())
-    // Entries of QueryState were attached when it was finalized (or when they
-    // were added by lookupValueRef), so re-attaching would be a no-op.
+  auto It = QueryState.ExprEnv.find(V);
+  if (It != QueryState.ExprEnv.end())
     return It->second;
 
-  return const_cast<EquivDB *>(this)->lookupValueRef(V, State);
+  return const_cast<EquivDB *>(this)->lookupValueRef(V, QueryState);
 }
 
 bool EquivDB::mustAlias(const Value *A, const Value *B) const {
@@ -1759,14 +1968,8 @@ bool EquivDB::mustAlias(const Value *A, const Value *B) const {
     return false;
 
   PointerRef RefA = lookupQueryRef(A);
-  PointerRef RefB = lookupQueryRef(B);
-  if (!RefA.valid() || !RefB.valid())
+  if (!RefA.valid())
     return false;
-
-  if (RefA == RefB)
-    return true;
-
-  NodeId NodeA = QueryState.Graph.getNode(RefA.Var);
-  NodeId NodeB = QueryState.Graph.getNode(RefB.Var);
-  return NodeA != kNoNode && NodeA == NodeB;
+  PointerRef RefB = lookupQueryRef(B);
+  return RefB.valid() && RefA == RefB;
 }

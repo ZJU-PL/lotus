@@ -19,8 +19,9 @@
 
 #include "Alias/Specialized/UnderApproxAA/EquivDB.h"
 
-#include <unordered_map>
+#include <memory>
 
+#include <llvm/ADT/DenseMap.h>
 #include <llvm/ADT/Hashing.h>
 #include <llvm/Analysis/MemoryLocation.h>
 #include <llvm/IR/Constants.h>
@@ -46,10 +47,20 @@ struct CacheKey {
   }
 };
 
-/// Hash function for CacheKey
-struct CacheKeyHash {
-  size_t operator()(const CacheKey &K) const {
-    return hash_combine(K.F, K.MSSAProv, K.DTProv);
+/// DenseMapInfo for CacheKey
+struct CacheKeyInfo {
+  static CacheKey getEmptyKey() {
+    return {DenseMapInfo<const Function *>::getEmptyKey(), nullptr, nullptr};
+  }
+  static CacheKey getTombstoneKey() {
+    return {DenseMapInfo<const Function *>::getTombstoneKey(), nullptr,
+            nullptr};
+  }
+  static unsigned getHashValue(const CacheKey &K) {
+    return static_cast<unsigned>(hash_combine(K.F, K.MSSAProv, K.DTProv));
+  }
+  static bool isEqual(const CacheKey &LHS, const CacheKey &RHS) {
+    return LHS == RHS;
   }
 };
 
@@ -59,61 +70,11 @@ struct CacheEntry {
   std::unique_ptr<EquivDB> DB;
 };
 
-using CacheTy = std::unordered_map<CacheKey, CacheEntry, CacheKeyHash>;
+using CacheTy = DenseMap<CacheKey, CacheEntry, CacheKeyInfo>;
 
 /// Global per-function EquivDB cache. Entries are rebuilt lazily if the
 /// function fingerprint changes.
 static CacheTy EquivCache;
-
-/// Cheap order-sensitive 64-bit mixer (Fx-style). The fingerprint is computed
-/// on every query, so it must be much lighter than llvm::hash_combine.
-inline void fpMix(uint64_t &H, uint64_t V) {
-  H = ((H << 5) | (H >> 59)) ^ V;
-  H *= 0x517cc1b727220a95ULL;
-}
-
-inline uint64_t fpPtr(const void *P) {
-  return static_cast<uint64_t>(reinterpret_cast<uintptr_t>(P));
-}
-
-uint64_t computeFunctionFingerprint(const Function &F) {
-  uint64_t H = static_cast<uint64_t>(hash_value(F.getName()));
-  fpMix(H, F.arg_size());
-  fpMix(H, F.size());
-
-  for (const Argument &A : F.args()) {
-    fpMix(H, A.getArgNo());
-    fpMix(H, fpPtr(A.getType()));
-  }
-
-  for (const BasicBlock &BB : F) {
-    fpMix(H, BB.size());
-    fpMix(H, BB.hasName() ? static_cast<uint64_t>(hash_value(BB.getName()))
-                          : static_cast<uint64_t>(hash_value(StringRef{})));
-    for (const Instruction &I : BB) {
-      fpMix(H, I.getOpcode());
-      fpMix(H, fpPtr(I.getType()));
-      fpMix(H, I.getNumOperands());
-
-      if (const auto *GEP = dyn_cast<GetElementPtrInst>(&I))
-        fpMix(H, fpPtr(GEP->getSourceElementType()));
-      if (const auto *CB = dyn_cast<CallBase>(&I)) {
-        fpMix(H, fpPtr(CB->getCalledOperand()));
-        fpMix(H, CB->arg_size());
-      }
-      for (const Value *Op : I.operands()) {
-        fpMix(H, fpPtr(Op));
-        fpMix(H, fpPtr(Op->getType()));
-      }
-    }
-  }
-
-  // Final avalanche.
-  H ^= H >> 32;
-  H *= 0x9e3779b97f4a7c15ULL;
-  H ^= H >> 29;
-  return H;
-}
 
 /// Extract the parent function of a value
 /// @param V The value (instruction or argument) to query
@@ -138,7 +99,10 @@ const Function *getParentFunction(const Value *V) {
 // Constructor and Destructor
 // ---------------------------------------------------------------------------
 
-UnderApproxAA::UnderApproxAA(Module &M) : _module(M) {
+UnderApproxAA::UnderApproxAA(Module &M)
+    : _module(M),
+      SharedSummaryCtx(
+          std::static_pointer_cast<void>(EquivDB::createSharedContext())) {
   // Note: The EquivDB instances are created lazily on first query
   // to avoid building analysis for functions that are never queried.
 }
@@ -151,12 +115,13 @@ UnderApproxAA::~UnderApproxAA() {
 void UnderApproxAA::invalidateCache(const llvm::Function *F) {
   // Erase every cache entry whose function pointer matches F.
   // There may be multiple entries (one per provider configuration).
-  for (auto It = EquivCache.begin(); It != EquivCache.end();) {
-    if (It->first.F == F)
-      It = EquivCache.erase(It);
-    else
-      ++It;
+  SmallVector<CacheKey, 4> ToErase;
+  for (const auto &KV : EquivCache) {
+    if (KV.first.F == F)
+      ToErase.push_back(KV.first);
   }
+  for (const auto &K : ToErase)
+    EquivCache.erase(K);
 }
 
 void UnderApproxAA::invalidateAllCaches() { EquivCache.clear(); }
@@ -236,9 +201,13 @@ bool UnderApproxAA::mustAlias(const Value *V1, const Value *V2) {
 
   // Lazy initialization: build EquivDB for QueryF on first query
   // The cache ensures we only build it once per function+configuration
-  const uint64_t Fingerprint = computeFunctionFingerprint(*QueryF);
+  const uint64_t Fingerprint = EquivDB::computeFingerprint(*QueryF);
   auto &Entry = EquivCache[Key];
   if (!Entry.DB || Entry.Fingerprint != Fingerprint) {
+    if (Entry.DB && Entry.Fingerprint != Fingerprint) {
+      SharedSummaryCtx =
+          std::static_pointer_cast<void>(EquivDB::createSharedContext());
+    }
     // Optional analyses are only needed to (re)build the database, so the
     // providers are consulted lazily here rather than on every query.
     MemorySSA *MSSA = nullptr;
@@ -252,8 +221,10 @@ bool UnderApproxAA::mustAlias(const Value *V1, const Value *V2) {
     // a non-const Function&, but we only have const Function* from
     // getParentFunction. This is safe because EquivDB only reads the IR.
     try {
-      Entry.DB =
-          std::make_unique<EquivDB>(*const_cast<Function *>(QueryF), MSSA, DT);
+      auto Ctx = std::static_pointer_cast<EquivDB::SharedContext>(
+          SharedSummaryCtx);
+      Entry.DB = std::make_unique<EquivDB>(
+          *const_cast<Function *>(QueryF), MSSA, DT, std::move(Ctx));
       Entry.Fingerprint = Fingerprint;
     } catch (...) {
       // If EquivDB construction fails, return false (no must-alias)

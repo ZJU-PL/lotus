@@ -638,11 +638,11 @@ using VarNodes = DenseMap<const Value *, VarNode *>;
 using GenOprs = SmallPtrSet<BasicOp *, 32>;
 
 // A map from variables to the operations where these variables are used.
-using UseMap = DenseMap<const Value *, SmallPtrSet<BasicOp *, 8>>;
+using UseMap = DenseMap<const Value *, SmallPtrSet<BasicOp *, 4>>;
 
 // A map from variables to the operations where these
 // variables are present as bounds
-using SymbMap = DenseMap<const Value *, SmallPtrSet<BasicOp *, 8>>;
+using SymbMap = DenseMap<const Value *, SmallPtrSet<BasicOp *, 4>>;
 
 // A map from varnodes to the operation in which this variable is defined
 using DefMap = DenseMap<const Value *, BasicOp *>;
@@ -704,6 +704,8 @@ private:
                                const APInt &val);
   void buildConstantVector(const SmallPtrSet<VarNode *, 32> &component,
                            const UseMap &compusemap);
+  void fixIntersectsForVar(VarNode *var);
+  void propagateToNextSCCForVar(VarNode *var);
   // Perform the widening and narrowing operations
 
 protected:
@@ -792,32 +794,22 @@ public:
 
 class Nuutila {
 public:
-  VarNodes *variables;
-  int index;
-  DenseMap<Value *, int> dfs;
-  DenseMap<Value *, Value *> root;
-  SmallPtrSet<Value *, 32> inComponent;
-  DenseMap<Value *, SmallPtrSet<VarNode *, 32> *> components;
-  std::deque<Value *> worklist;
-#ifdef SCC_DEBUG
-  bool checkWorklist();
-  bool checkComponents();
-  bool checkTopologicalSort(UseMap *useMap);
-  bool hasEdge(SmallPtrSet<VarNode *, 32> *componentFrom,
-               SmallPtrSet<VarNode *, 32> *componentTo, UseMap *useMap);
-#endif
-public:
+  struct SCCSpan {
+    unsigned Begin;
+    unsigned End;
+    unsigned size() const { return End - Begin; }
+  };
+
+  std::vector<VarNode *> sccNodes;
+  std::vector<SCCSpan> sccSpans;
+
   Nuutila(VarNodes *varNodes, UseMap *useMap, SymbMap *symbMap,
           bool single = false);
-  ~Nuutila();
+  ~Nuutila() = default;
 
-  void addControlDependenceEdges(SymbMap *symbMap, UseMap *useMap,
-                                 VarNodes *vars);
-  void delControlDependenceEdges(UseMap *useMap);
-  void visit(Value *V, std::stack<Value *> &stack, UseMap *useMap);
-  using iterator = std::deque<Value *>::reverse_iterator;
-  iterator begin() { return worklist.rbegin(); }
-  iterator end() { return worklist.rend(); }
+  using iterator = std::vector<SCCSpan>::const_reverse_iterator;
+  iterator begin() const { return sccSpans.rbegin(); }
+  iterator end() const { return sccSpans.rend(); }
 };
 
 class Meet {
