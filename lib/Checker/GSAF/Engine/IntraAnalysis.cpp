@@ -71,11 +71,9 @@ FunctionAnalyzer::FunctionAnalyzer(GSAFChecker *P, Function *F)
       1);
   SMTTimeChecker->suspend();
 
-  initSummary();
+  Vuln = Parent->Vuln->getVulnerability(1);
 
-  // TSV is the only vulnerability
-  TSV = std::static_pointer_cast<TaintStyleVulnerability>(
-      Parent->Vuln->getVulnerability(1));
+  initSummary();
 }
 
 void FunctionAnalyzer::ensureSolver() {
@@ -109,15 +107,16 @@ void FunctionAnalyzer::buildRelevantNodes() {
     return;
   RelevantNodesBuilt = true;
 
-  CommonArgCanInlineInputSmry = false;
-  auto TaintV = std::static_pointer_cast<TaintExtras>(TSV);
-  for (auto ArgIt = Graph->arg_begin(), E = Graph->arg_end(); ArgIt != E;
-       ++ArgIt) {
-    if (nodeOfKind<GuardedValueFlowNode::Kind::CommonArgument,
-                   GuardedValueFlowNode>(*ArgIt) &&
-        !TaintV->isSinkFunction(Graph, *ArgIt)) {
-      CommonArgCanInlineInputSmry = true;
-      break;
+  CommonArgCanInlineInputSmry = !isTaintStyle();
+  if (auto TaintV = asTaintStyle()) {
+    for (auto ArgIt = Graph->arg_begin(), E = Graph->arg_end(); ArgIt != E;
+         ++ArgIt) {
+      if (nodeOfKind<GuardedValueFlowNode::Kind::CommonArgument,
+                     GuardedValueFlowNode>(*ArgIt) &&
+          !TaintV->isSinkFunction(Graph, *ArgIt)) {
+        CommonArgCanInlineInputSmry = true;
+        break;
+      }
     }
   }
 
@@ -148,17 +147,19 @@ void FunctionAnalyzer::buildRelevantNodes() {
       }
       if (auto *CS = dyn_cast<GuardedValueFlowCallSite>(Site)) {
         if (CS->getCalledFunction() != F) {
-          auto SrcIt = Sources.find(CS);
-          if (SrcIt != Sources.end() && SrcIt->second.count(Node)) {
-            IsCommonArgRelevant = true;
-            IsAnyRelevant = true;
-          }
-          auto SWIt = SourceWrapperSmryMap.find(CS);
-          if (SWIt != SourceWrapperSmryMap.end()) {
-            auto NodeIt = SWIt->second.find(Node);
-            if (NodeIt != SWIt->second.end() && !NodeIt->second.empty()) {
+          if (isTaintStyle()) {
+            auto SrcIt = Sources.find(CS);
+            if (SrcIt != Sources.end() && SrcIt->second.count(Node)) {
               IsCommonArgRelevant = true;
               IsAnyRelevant = true;
+            }
+            auto SWIt = SourceWrapperSmryMap.find(CS);
+            if (SWIt != SourceWrapperSmryMap.end()) {
+              auto NodeIt = SWIt->second.find(Node);
+              if (NodeIt != SWIt->second.end() && !NodeIt->second.empty()) {
+                IsCommonArgRelevant = true;
+                IsAnyRelevant = true;
+              }
             }
           }
           auto InIt = InputSmryMap.find(std::make_pair(Node, CS));
@@ -182,19 +183,19 @@ void FunctionAnalyzer::buildRelevantNodes() {
             }
           }
         }
-        if (TSV->isPotentialCommonArgSinkCallSite(CS, Node)) {
+        if (Vuln->isPotentialCommonArgSinkCallSite(CS, Node)) {
           IsCommonArgRelevant = true;
           IsAnyRelevant = true;
         }
-        if (TSV->isPotentialSinkCallSite(CS, Node)) {
+        if (Vuln->isPotentialSinkCallSite(CS, Node)) {
           IsAnyRelevant = true;
         }
       } else {
-        if (TSV->isPotentialCommonArgNonCallSite(Site, Node)) {
+        if (Vuln->isPotentialCommonArgNonCallSite(Site, Node)) {
           IsCommonArgRelevant = true;
           IsAnyRelevant = true;
         }
-        if (TSV->isPotentialNonCallRelevantSite(Site, Node)) {
+        if (Vuln->isPotentialNonCallRelevantSite(Site, Node)) {
           IsAnyRelevant = true;
         }
       }
@@ -381,7 +382,7 @@ void FunctionAnalyzer::initSrcGoalTracking(
           continue;
         if (SrcInst && !Parent->isReachable(SrcInst, CS->getInstruction()))
           continue;
-        if (TSV->isPotentialSinkCallSite(CS, Cur)) {
+        if (Vuln->isPotentialSinkCallSite(CS, Cur)) {
           ExpectedDirectSinks.emplace(Cur, CS);
         } else {
           auto InIt = InputSmryMap.find(std::make_pair(Cur, CS));
@@ -395,7 +396,7 @@ void FunctionAnalyzer::initSrcGoalTracking(
       } else {
         if (UseSite == SrcSite)
           continue;
-        if (!TSV->isPotentialNonCallRelevantSite(UseSite, Cur))
+        if (!Vuln->isPotentialNonCallRelevantSite(UseSite, Cur))
           continue;
         if (SrcInst && !Parent->isReachable(SrcInst, UseSite->getInstruction()))
           continue;
@@ -458,13 +459,15 @@ void FunctionAnalyzer::run() {
                   dbgs() << "\nFunction Name: " << F->getName() << "\n");
 
   std::vector<Vulnerability::ValueSitePairType> SrcVec;
-  TSV->setSources(Graph, SrcVec);
+  Vuln->setSources(Graph, SrcVec);
 
-  for (auto &SrcIt : SrcVec) {
-    const auto *SrcNode = SrcIt.first;
-    const auto *SrcSite = SrcIt.second;
+  if (isTaintStyle()) {
+    for (auto &SrcIt : SrcVec) {
+      const auto *SrcNode = SrcIt.first;
+      const auto *SrcSite = SrcIt.second;
 
-    Sources[SrcSite].insert(SrcNode);
+      Sources[SrcSite].insert(SrcNode);
+    }
   }
 
   DEBUG_Graph(
@@ -489,16 +492,22 @@ void FunctionAnalyzer::run() {
     const auto *SrcNode = SrcIt.first;
     const auto *SrcSite = SrcIt.second;
 
-    assert(SrcNode && SrcSite);
+    assert(SrcNode);
+    if (isTaintStyle())
+      assert(SrcSite);
 
     DEBUG_TRACE(
         dbgs() << "\t [Search from vulnerability-specified sources (node) -> "
                << *SrcNode << "]\n");
     DEBUG_TRACE(
-        dbgs() << "\t [Search from vulnerability-specified sources (site) -> "
-               << *SrcSite << "]\n");
+        if (SrcSite) dbgs()
+            << "\t [Search from vulnerability-specified sources (site) -> "
+            << *SrcSite << "]\n";
+        else dbgs()
+            << "\t [Search from vulnerability-specified sources (site) -> "
+               "null]\n";);
 
-    if (TSV->checkNode(SrcNode, TraceBuilder)) {
+    if (Vuln->checkNode(SrcNode, TraceBuilder)) {
       DEBUG_TRACE(dbgs() << "\t " << SKIP_STR << *SrcNode << "...\n");
       continue;
     }
@@ -513,15 +522,29 @@ void FunctionAnalyzer::run() {
     Solver->addAll(Solver->getCtrlDeps(SrcNode));
 
     TraceBuilder.add(SrcNode);
-    if (SrcNode->getParentBasicBlock() != SrcSite->getParentBasicBlock())
+    if (SrcSite &&
+        SrcNode->getParentBasicBlock() != SrcSite->getParentBasicBlock())
       Solver->addAll(
           Solver->getCtrlDeps(SrcSite->getParentBasicBlock(), Graph));
 
     TraceBuilder.add(SrcSite);
 
-    initSrcGoalTracking(SrcNode, SrcSite, /*IncludeBackwardSearch=*/true);
-    runForwardSearch(SrcNode, std::make_pair(SrcNode, SrcSite), 0);
-    clearSrcGoalTracking();
+    if (isTaintStyle()) {
+      initSrcGoalTracking(SrcNode, SrcSite, /*IncludeBackwardSearch=*/true);
+      runForwardSearch(SrcNode, std::make_pair(SrcNode, SrcSite), 0);
+      clearSrcGoalTracking();
+    } else if (!isa<GuardedValueFlowReturnNode>(SrcNode)) {
+      initSrcGoalTracking(SrcNode, SrcSite, /*IncludeBackwardSearch=*/false);
+      pushState();
+      TraceBuilder.push();
+      Solver->push();
+      bottomUpDepthFirstSearch(SrcNode, nullptr,
+                               std::make_pair(SrcNode, SrcSite), 0);
+      Solver->pop();
+      TraceBuilder.pop();
+      popState();
+      clearSrcGoalTracking();
+    }
 
     Solver->pop();
     TraceBuilder.pop();
@@ -543,7 +566,7 @@ void FunctionAnalyzer::run() {
       DEBUG_TRACE(dbgs() << "\t [Search from taint-function wrapper (site) -> "
                          << *SrcSite << "]\n");
 
-      if (TSV->checkNode(SrcNode, TraceBuilder)) {
+      if (Vuln->checkNode(SrcNode, TraceBuilder)) {
         DEBUG_TRACE(dbgs() << "\t " << SKIP_STR << *SrcNode << "...\n");
         continue;
       }
@@ -602,7 +625,7 @@ void FunctionAnalyzer::run() {
       DEBUG_TRACE(dbgs() << "\t [Search from arguments -> " << *ArgNode
                          << "]\n");
 
-      if (TSV->checkNode(ArgNode, TraceBuilder)) {
+      if (Vuln->checkNode(ArgNode, TraceBuilder)) {
         DEBUG_TRACE(dbgs() << "\t " << SKIP_STR << *ArgNode << "...\n");
         continue;
       }
@@ -747,9 +770,10 @@ bool FunctionAnalyzer::summarizeArgumentDAG(
       Targets.push_back(DagTarget{Kind, NIdx, Site, InSmry});
   };
 
+  auto TaintV = asTaintStyle();
   const bool IsSinkFunc =
-      std::static_pointer_cast<TaintExtras>(TSV)->isSinkFunction(
-          Graph, dyn_cast<GuardedValueFlowArgumentNode>(ArgNode));
+      TaintV && TaintV->isSinkFunction(
+                    Graph, dyn_cast<GuardedValueFlowArgumentNode>(ArgNode));
 
   getOrAddNode(ArgNode);
   for (size_t QueueIdx = 0; QueueIdx < Nodes.size(); ++QueueIdx) {
@@ -771,7 +795,7 @@ bool FunctionAnalyzer::summarizeArgumentDAG(
           continue;
       }
 
-      auto UTy = TSV->checkSite(UseSite, TraceBuilder);
+      auto UTy = Vuln->checkSite(UseSite, TraceBuilder);
       if (UTy == Vulnerability::ST_Others)
         continue;
       if (UTy == Vulnerability::ST_Call &&
@@ -795,19 +819,21 @@ bool FunctionAnalyzer::summarizeArgumentDAG(
             }
           }
         }
-        auto SWIt = SourceWrapperSmryMap.find(GraphCS);
-        if (SWIt != SourceWrapperSmryMap.end()) {
-          auto NodeIt = SWIt->second.find(U);
-          if (NodeIt != SWIt->second.end()) {
-            for (InputSummary *WrapSmry : NodeIt->second) {
-              if (WrapSmry->getInlineDepth() < GSAFOptions::InlineDepth)
-                addTarget(TK_SourceWrapper, QueueIdx, GraphCS, WrapSmry);
+        if (isTaintStyle()) {
+          auto SWIt = SourceWrapperSmryMap.find(GraphCS);
+          if (SWIt != SourceWrapperSmryMap.end()) {
+            auto NodeIt = SWIt->second.find(U);
+            if (NodeIt != SWIt->second.end()) {
+              for (InputSummary *WrapSmry : NodeIt->second) {
+                if (WrapSmry->getInlineDepth() < GSAFOptions::InlineDepth)
+                  addTarget(TK_SourceWrapper, QueueIdx, GraphCS, WrapSmry);
+              }
             }
           }
+          auto SrcIt = Sources.find(GraphCS);
+          if (SrcIt != Sources.end() && SrcIt->second.count(U))
+            addTarget(TK_DirectSource, QueueIdx, GraphCS);
         }
-        auto SrcIt = Sources.find(GraphCS);
-        if (SrcIt != Sources.end() && SrcIt->second.count(U))
-          addTarget(TK_DirectSource, QueueIdx, GraphCS);
 
         for (Function *Callee : GraphCS->getCallees()) {
           for (const GuardedValueFlowCallOutputNode *OutputNode :
@@ -821,7 +847,7 @@ bool FunctionAnalyzer::summarizeArgumentDAG(
             for (OutputSummary *OutSmry : OutIt->second) {
               if (OutSmry->getInlineDepth() >= GSAFOptions::InlineDepth)
                 continue;
-              if (TSV->checkNode(OutputNode, TraceBuilder))
+              if (Vuln->checkNode(OutputNode, TraceBuilder))
                 continue;
               size_t ToIdx = getOrAddNode(OutputNode);
               addEdge(QueueIdx, ToIdx, GraphCS, OutSmry);
@@ -837,7 +863,7 @@ bool FunctionAnalyzer::summarizeArgumentDAG(
         continue;
       if (RelevantNodesBuilt && !ReachSet.count(P))
         continue;
-      if (TSV->checkNode(P, TraceBuilder))
+      if (Vuln->checkNode(P, TraceBuilder))
         continue;
       size_t ToIdx = getOrAddNode(P);
       addEdge(QueueIdx, ToIdx, nullptr, nullptr);
@@ -1185,7 +1211,7 @@ bool FunctionAnalyzer::summarizeArgumentDAG(
           if (TraceBuilder.recentObj() != U)
             TraceBuilder.add(U);
           SMTExprVec CallPrereq = Fctry->createEmptySMTExprVec();
-          TSV->setPrerequisites(Solver, E.CS, TraceBuilder, CallPrereq);
+          Vuln->setPrerequisites(Solver, E.CS, TraceBuilder, CallPrereq);
           TraceBuilder.pop();
           for (unsigned I = 0; I < CallPrereq.size(); ++I)
             EdgeConj.push_back(CallPrereq[I]);
@@ -1244,7 +1270,7 @@ bool FunctionAnalyzer::summarizeArgumentDAG(
     if (TraceBuilder.recentObj() != TargetNode)
       TraceBuilder.add(TargetNode);
     SMTExprVec Prereq = Fctry->createEmptySMTExprVec();
-    TSV->setPrerequisites(Solver, T.Site, TraceBuilder, Prereq);
+    Vuln->setPrerequisites(Solver, T.Site, TraceBuilder, Prereq);
     TraceBuilder.pop();
     Solver->addAll(Prereq);
 
@@ -1545,7 +1571,7 @@ void FunctionAnalyzer::search(const GuardedValueFlowNode *Node,
       make_scope_exit([&] { ActiveForwardSearch.erase(key); });
 
   DEBUG_TRACE(dbgs() << "\t >Visiting[dw]: " << *Node << "...\n");
-  if (TSV->checkNode(Node, TraceBuilder)) {
+  if (Vuln->checkNode(Node, TraceBuilder)) {
     DEBUG_TRACE(dbgs() << "\t " << SKIP_STR << *Node
                        << " by filtering nodes...\n");
     return;
@@ -1802,7 +1828,7 @@ void FunctionAnalyzer::bottomUpDepthFirstSearch(
     DEBUG_TRACE(dbgs() << "\t\t >Detected User: " << *UseSite << "\n");
 
     // test use site type
-    auto UTy = TSV->checkSite(UseSite, TraceBuilder);
+    auto UTy = Vuln->checkSite(UseSite, TraceBuilder);
 
     if (UTy == Vulnerability::ST_Others) {
       DEBUG_TRACE(dbgs() << "\t\t\t >Insensitive!\n");
@@ -1937,7 +1963,7 @@ void FunctionAnalyzer::bottomUpDepthFirstSearch(
       continue;
     }
 
-    if (TSV->checkNode(ParentNode, TraceBuilder)) {
+    if (Vuln->checkNode(ParentNode, TraceBuilder)) {
       DEBUG_TRACE(dbgs() << "\t " << SKIP_STR << *ParentNode
                          << " by filtering nodes...\n");
       continue;
@@ -2006,7 +2032,7 @@ int FunctionAnalyzer::checkUseSite(
     Solver->push();
 
     SMTExprVec Prereq = Solver->getSMTFactory().createEmptySMTExprVec();
-    TSV->setPrerequisites(Solver, UseSite, TraceBuilder, Prereq);
+    Vuln->setPrerequisites(Solver, UseSite, TraceBuilder, Prereq);
     const bool HasPrereq = !Prereq.empty();
     Solver->addAll(Prereq);
     auto CheckRes = Solver->check();
@@ -2134,7 +2160,9 @@ void FunctionAnalyzer::processUseSite(
     }
 
     // input summary of the instruction from Node
-    if (!std::static_pointer_cast<TaintExtras>(TSV)->isSinkFunction(
+    auto TaintV = asTaintStyle();
+    if (!TaintV ||
+        !TaintV->isSinkFunction(
             Graph, dyn_cast<GuardedValueFlowArgumentNode>(SrcNode))) {
       if (!SrcSite || Parent->isReachable(SrcSite->getInstruction(),
                                           UseSite->getInstruction())) {
@@ -2157,7 +2185,8 @@ void FunctionAnalyzer::processUseSite(
     }
 
     // if Node + UseSite -> taint site : produce a new kind of output summary
-    if (isa<GuardedValueFlowArgumentNode>(SrcNode) && !SrcSite) {
+    if (isTaintStyle() && isa<GuardedValueFlowArgumentNode>(SrcNode) &&
+        !SrcSite) {
       auto SourceWrapperIt = SourceWrapperSmryMap.find(GraphCS);
       if (SourceWrapperIt != SourceWrapperSmryMap.end()) {
         auto SmryIt = SourceWrapperIt->second.find(Node);

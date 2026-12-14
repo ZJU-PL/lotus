@@ -78,7 +78,20 @@ bool GSAFModels::runOnModule(llvm::Module &) {
 }
 
 const FunctionSpec *GSAFModels::spec(const Function *function) const {
-  return function ? API.get(function->getName().str()) : nullptr;
+  if (!function)
+    return nullptr;
+  if (const auto *exact = API.get(function->getName().str()))
+    return exact;
+  if (function->isIntrinsic()) {
+    StringRef name = function->getName();
+    size_t first = name.find('.');
+    if (first != StringRef::npos) {
+      size_t second = name.find('.', first + 1);
+      if (second != StringRef::npos)
+        return API.get(name.take_front(second).str());
+    }
+  }
+  return nullptr;
 }
 Function *GSAFModels::callee(Value *value) {
   auto *call = dyn_cast_or_null<CallBase>(value);
@@ -208,6 +221,21 @@ int GSAFModels::getBufferAccessPattern(Function *f) const {
 bool GSAFModels::isPotentialSrcFunction(Function *f) const {
   auto *s = spec(f);
   return s && s->mayReturnNegative;
+}
+bool GSAFModels::mayReturnNull(const Function *f) const {
+  auto *s = spec(f);
+  return s && s->mayReturnNull.value_or(false);
+}
+const std::vector<unsigned> *
+GSAFModels::getDereferencedArguments(const Function *f) const {
+  auto *s = spec(f);
+  return (s && !s->dereferencedArguments.empty()) ? &s->dereferencedArguments
+                                                  : nullptr;
+}
+bool GSAFModels::isArgumentDereferenced(const Function *f,
+                                        unsigned index) const {
+  const auto *args = getDereferencedArguments(f);
+  return args && std::find(args->begin(), args->end(), index) != args->end();
 }
 
 bool GSAFModels::isFunctionRetAsSource(const Function *f) const {

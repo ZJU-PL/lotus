@@ -110,9 +110,11 @@ bool GSAFChecker::runOnModule(llvm::Module &module) {
   if (GSAFOptions::InlineDepth == UINT_MAX)
     GSAFOptions::InlineDepth = 6;
   if (Vuln->size() != 1 ||
-      Vuln->getVulnerability(1)->getCategoryType() != Vulnerability::VCT_Taint)
-    report_fatal_error(
-        "GSAF requires one taint-style vulnerability per analysis pass");
+      (Vuln->getVulnerability(1)->getCategoryType() != Vulnerability::VCT_Taint &&
+       Vuln->getVulnerability(1)->getCategoryType() !=
+           Vulnerability::VCT_SinkMustNotReach))
+    report_fatal_error("GSAF requires one taint-style or sink-must-not-reach "
+                       "vulnerability per analysis pass");
   Module = &module;
   GraphBuilder = &getAnalysis<gvfg::GuardedValueFlowGraphBuilderPass>();
   DL = std::make_unique<PackedTypeLayout>(module.getDataLayout());

@@ -4,13 +4,19 @@
 #include "Checker/GSAF/Engine/Solver.h"
 #include "Checker/GSAF/Engine/Summaries.h"
 #include "Checker/GSAF/Support/MaskMap.h"
+#include "Checker/GSAF/Support/NormalizeIR.h"
+#include "Checker/GSAF/Support/Options.h"
 #include "IR/GSA/GSA.h"
 #include "IR/GVFG/GuardedValueFlowTrace.h"
 #include "TestUtils/LLVMHelpers.h"
 
 #include <set>
 
+#include <llvm/ADT/ScopeExit.h>
+#include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Instructions.h>
 #include <llvm/IR/LegacyPassManager.h>
+#include <llvm/IR/Verifier.h>
 #include <llvm/InitializePasses.h>
 #include <llvm/PassRegistry.h>
 #include <gtest/gtest.h>
@@ -24,16 +30,19 @@ namespace {
 
 class GSAFTest : public LlvmModuleTest {
 protected:
+  void SetUp() override {
+    auto &registry = *PassRegistry::getPassRegistry();
+    initializeCore(registry);
+    initializeAnalysis(registry);
+    initializeTransformUtils(registry);
+  }
+
   struct Pipeline {
     std::unique_ptr<legacy::PassManager> manager;
     GuardedValueFlowGraphBuilderPass *builder;
   };
 
   Pipeline build(Module &module) {
-    auto &registry = *PassRegistry::getPassRegistry();
-    initializeCore(registry);
-    initializeAnalysis(registry);
-    initializeTransformUtils(registry);
     Pipeline result{std::make_unique<legacy::PassManager>(),
                     new GuardedValueFlowGraphBuilderPass};
     result.manager->add(new gsa::ControlDependenceAnalysisPass);
@@ -588,6 +597,299 @@ TEST_F(GSAFTest, CyclicArgumentSummaryWithDirectUseAndDominatedDeadBranch) {
   pm.add(checker);
   pm.run(*module);
   EXPECT_FALSE(checker->traces(uaf).empty());
+}
+
+TEST_F(GSAFTest, NullPointerDereferenceIntraproceduralAndModelSinks) {
+  auto module = parseModule(R"(
+    declare i8* @fgets(i8*, i32, i8*)
+    declare i8* @memset(i8*, i32, i64)
+
+    define void @direct_null_deref() {
+    entry:
+      store i32 42, i32* null
+      ret void
+    }
+
+    define i32 @conditional_select_null_deref(i1 %flag) {
+    entry:
+      %slot = alloca i32
+      store i32 7, i32* %slot
+      %ptr = select i1 %flag, i32* null, i32* %slot
+      %v = load i32, i32* %ptr
+      ret i32 %v
+    }
+
+    define i8 @guarded_nullable_lib_safe(i8* %buf, i8* %stream) {
+    entry:
+      %res = call i8* @fgets(i8* %buf, i32 8, i8* %stream)
+      %ok = icmp ne i8* %res, null
+      br i1 %ok, label %use, label %exit
+    use:
+      %ch = load i8, i8* %res
+      ret i8 %ch
+    exit:
+      ret i8 0
+    }
+
+    define i8 @unguarded_nullable_lib_deref(i8* %buf, i8* %stream) {
+    entry:
+      %res = call i8* @fgets(i8* %buf, i32 8, i8* %stream)
+      %ch = load i8, i8* %res
+      ret i8 %ch
+    }
+
+    define void @deref_lib_argument() {
+    entry:
+      %p = call i8* @memset(i8* null, i32 0, i64 4)
+      ret void
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  initializeBuiltinVulnerabilities();
+  std::shared_ptr<Vulnerability> npd;
+  for (auto *info : registeredVulnerabilities())
+    if (info->id() == "gsaf.null-deref")
+      npd = info->getVulnerability();
+  ASSERT_NE(npd, nullptr);
+  EXPECT_EQ(npd->getCategoryType(), Vulnerability::VCT_SinkMustNotReach);
+
+  auto wrapper = std::make_shared<VulnerabilityWrapper>();
+  wrapper->addVulnerability(npd);
+  legacy::PassManager pm;
+  auto *checker = new GSAFChecker(wrapper);
+  pm.add(checker);
+  pm.run(*module);
+
+  std::set<StringRef> hitFunctions;
+  for (const auto &trace : checker->traces(npd)) {
+    ASSERT_NE(trace, nullptr);
+    ASSERT_NE(trace->tail(), nullptr);
+    if (auto *fn = trace->tail()->getParentFunction())
+      hitFunctions.insert(fn->getName());
+  }
+
+  EXPECT_TRUE(hitFunctions.count("direct_null_deref"));
+  EXPECT_TRUE(hitFunctions.count("conditional_select_null_deref"));
+  EXPECT_FALSE(hitFunctions.count("guarded_nullable_lib_safe"));
+  EXPECT_TRUE(hitFunctions.count("unguarded_nullable_lib_deref"));
+  EXPECT_TRUE(hitFunctions.count("deref_lib_argument"));
+}
+
+TEST_F(GSAFTest, NullPointerDereferenceInterproceduralArgAndReturn) {
+  auto module = parseModule(R"(
+    define i32 @deref_param(i32* %p) {
+    entry:
+      %v = load i32, i32* %p
+      ret i32 %v
+    }
+
+    define i32 @caller_passes_null() {
+    entry:
+      %r = call i32 @deref_param(i32* null)
+      ret i32 %r
+    }
+
+    define i32 @caller_passes_stack() {
+    entry:
+      %x = alloca i32
+      store i32 1, i32* %x
+      %r = call i32 @deref_param(i32* %x)
+      ret i32 %r
+    }
+
+    define i32* @returns_null() {
+    entry:
+      ret i32* null
+    }
+
+    define i32 @caller_uses_returned_null() {
+    entry:
+      %q = call i32* @returns_null()
+      %v = load i32, i32* %q
+      ret i32 %v
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  initializeBuiltinVulnerabilities();
+  std::shared_ptr<Vulnerability> npd;
+  for (auto *info : registeredVulnerabilities())
+    if (info->id() == "gsaf.null-deref")
+      npd = info->getVulnerability();
+  ASSERT_NE(npd, nullptr);
+
+  auto wrapper = std::make_shared<VulnerabilityWrapper>();
+  wrapper->addVulnerability(npd);
+  legacy::PassManager pm;
+  auto *checker = new GSAFChecker(wrapper);
+  pm.add(checker);
+  pm.run(*module);
+
+  std::set<std::pair<std::string, std::string>> traceEndpoints;
+  for (const auto &trace : checker->traces(npd)) {
+    ASSERT_NE(trace, nullptr);
+    ASSERT_NE(trace->head(), nullptr);
+    ASSERT_NE(trace->tail(), nullptr);
+    auto *headFn = trace->head()->getParentFunction();
+    auto *tailFn = trace->tail()->getParentFunction();
+    if (headFn && tailFn)
+      traceEndpoints.emplace(headFn->getName().str(),
+                             tailFn->getName().str());
+  }
+
+  EXPECT_TRUE(traceEndpoints.count({"caller_passes_null", "deref_param"}));
+  EXPECT_FALSE(traceEndpoints.count({"caller_passes_stack", "deref_param"}));
+  EXPECT_TRUE(
+      traceEndpoints.count({"returns_null", "caller_uses_returned_null"}));
+}
+
+TEST_F(GSAFTest, NullPointerDereferenceHeapAllocFailureOption) {
+  const char *IR = R"(
+    declare i8* @malloc(i64)
+
+    define void @unchecked_malloc() {
+    entry:
+      %p = call i8* @malloc(i64 8)
+      store i8 1, i8* %p
+      ret void
+    }
+  )";
+
+  initializeBuiltinVulnerabilities();
+  std::shared_ptr<Vulnerability> npd;
+  for (auto *info : registeredVulnerabilities())
+    if (info->id() == "gsaf.null-deref")
+      npd = info->getVulnerability();
+  ASSERT_NE(npd, nullptr);
+
+  const bool SavedHeapFailure = GSAFOptions::EnableHeapAllocFailure;
+  auto restore = make_scope_exit([&] {
+    GSAFOptions::EnableHeapAllocFailure = SavedHeapFailure;
+  });
+
+  {
+    GSAFOptions::EnableHeapAllocFailure = false;
+    auto module = parseModule(IR);
+    ASSERT_NE(module, nullptr);
+    auto wrapper = std::make_shared<VulnerabilityWrapper>();
+    wrapper->addVulnerability(npd);
+    legacy::PassManager pm;
+    auto *checker = new GSAFChecker(wrapper);
+    pm.add(checker);
+    pm.run(*module);
+    EXPECT_TRUE(checker->traces(npd).empty());
+  }
+
+  {
+    GSAFOptions::EnableHeapAllocFailure = true;
+    auto module = parseModule(IR);
+    ASSERT_NE(module, nullptr);
+    auto wrapper = std::make_shared<VulnerabilityWrapper>();
+    wrapper->addVulnerability(npd);
+    legacy::PassManager pm;
+    auto *checker = new GSAFChecker(wrapper);
+    pm.add(checker);
+    pm.run(*module);
+    EXPECT_FALSE(checker->traces(npd).empty());
+  }
+}
+
+TEST_F(GSAFTest, NormalizeModuleLowersUnsupportedConstructsBeforeAnalysis) {
+  auto module = parseModule(R"(
+    @g_arr = global [4 x i32] [i32 1, i32 2, i32 3, i32 4]
+
+    declare i32 @__gxx_personality_v0(...)
+    declare void @external_thrower()
+    declare i8* @fgets(i8*, i32, i8*)
+
+    define i32 @normalized_pipeline(i32 %sel_cond, i1 %flag, i32* %atomic_ptr,
+                                    <2 x i32>* %vec_ptr, i8* %buf,
+                                    i8* %stream) #0
+        personality i8* bitcast (i32 (...)* @__gxx_personality_v0 to i8*) {
+    entry:
+      %slot = alloca i32
+      %ptr_slot = alloca i32*
+      store i32 10, i32* %slot
+      store i32* null, i32** %ptr_slot
+      invoke void @external_thrower() to label %cont unwind label %lpad
+
+    cont:
+      %old = atomicrmw add i32* %atomic_ptr, i32 1 seq_cst
+      fence seq_cst
+      %picked = select i1 %flag, i32 %old, i32 5
+      %agg0 = insertvalue { i32, i32 } undef, i32 %picked, 0
+      %ext = extractvalue { i32, i32 } %agg0, 0
+      %vec = load <2 x i32>, <2 x i32>* %vec_ptr, align 8
+      %lane = extractelement <2 x i32> %vec, i32 0
+      switch i32 %sel_cond, label %default_case [
+        i32 0, label %null_case
+        i32 1, label %safe_case
+      ]
+
+    null_case:
+      %raw = call i8* @fgets(i8* %buf, i32 8, i8* %stream)
+      %ch = load i8, i8* %raw
+      %ch32 = zext i8 %ch to i32
+      %bad_ptr = load i32*, i32** %ptr_slot
+      store i32 %ext, i32* %bad_ptr
+      %ret0 = add i32 %ch32, %lane
+      ret i32 %ret0
+
+    safe_case:
+      %gep_elem = load i32, i32* getelementptr inbounds ([4 x i32], [4 x i32]* @g_arr, i64 0, i64 1)
+      %slot_val = load i32, i32* %slot
+      %sum = add i32 %gep_elem, %slot_val
+      ret i32 %sum
+
+    default_case:
+      ret i32 0
+
+    lpad:
+      %lp = landingpad { i8*, i32 } cleanup
+      resume { i8*, i32 } %lp
+    }
+
+    attributes #0 = { noinline optnone }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  EXPECT_TRUE(normalizeModuleForGSAF(*module));
+  EXPECT_FALSE(verifyModule(*module, &errs()));
+
+  Function *F = module->getFunction("normalized_pipeline");
+  ASSERT_NE(F, nullptr);
+  EXPECT_FALSE(F->hasFnAttribute(Attribute::OptimizeNone));
+
+  for (Instruction &I : instructions(*F)) {
+    EXPECT_FALSE(isa<InvokeInst>(&I));
+    EXPECT_FALSE(isa<AtomicRMWInst>(&I));
+    EXPECT_FALSE(isa<FenceInst>(&I));
+    EXPECT_FALSE(isa<SwitchInst>(&I));
+    EXPECT_FALSE(isa<LandingPadInst>(&I));
+    EXPECT_FALSE(isa<ResumeInst>(&I));
+    EXPECT_FALSE(isa<ExtractValueInst>(&I));
+    if (auto *SI = dyn_cast<SelectInst>(&I))
+      EXPECT_TRUE(SI->getType()->isPointerTy());
+    for (const Use &U : I.operands())
+      EXPECT_FALSE(isa<ConstantExpr>(U.get()));
+  }
+
+  initializeBuiltinVulnerabilities();
+  std::shared_ptr<Vulnerability> npd;
+  for (auto *info : registeredVulnerabilities())
+    if (info->id() == "gsaf.null-deref")
+      npd = info->getVulnerability();
+  ASSERT_NE(npd, nullptr);
+
+  auto wrapper = std::make_shared<VulnerabilityWrapper>();
+  wrapper->addVulnerability(npd);
+  legacy::PassManager pm;
+  auto *checker = new GSAFChecker(wrapper);
+  pm.add(checker);
+  pm.run(*module);
+
+  EXPECT_FALSE(checker->traces(npd).empty());
 }
 
 } // namespace

@@ -132,7 +132,16 @@ private:
   /// @}
 
   /// The vulnerability instance
-  std::shared_ptr<TaintStyleVulnerability> TSV;
+  std::shared_ptr<Vulnerability> Vuln;
+
+  bool isTaintStyle() const {
+    return Vuln && Vuln->getCategoryType() == Vulnerability::VCT_Taint;
+  }
+  std::shared_ptr<TaintStyleVulnerability> asTaintStyle() const {
+    return isTaintStyle()
+               ? std::static_pointer_cast<TaintStyleVulnerability>(Vuln)
+               : nullptr;
+  }
 
   /// Exact backward reachability sets of nodes that can reach a potentially
   /// relevant use site along valueFlowParents() and OutputSummary edges.

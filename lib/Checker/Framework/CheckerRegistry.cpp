@@ -9,6 +9,7 @@ namespace lotus::checker {
 namespace {
 
 constexpr NativeCheckDescriptor GSAF_CHECKS[] = {
+    {"null-deref", "Null pointer dereference", true},
     {"use-after-free", "Use after free", true},
     {"taint", "Path-sensitive taint", false},
 };

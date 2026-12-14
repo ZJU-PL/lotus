@@ -1,6 +1,7 @@
 #include "Checker/Framework/Subcommands.h"
 #include "Checker/GSAF/API/VulnerabilityRegistry.h"
 #include "Checker/GSAF/Engine/Checker.h"
+#include "Checker/GSAF/Support/NormalizeIR.h"
 #include "Checker/Tooling/CheckerOptions.h"
 #include "Checker/Tooling/CheckerReport.h"
 
@@ -17,6 +18,10 @@ static cl::opt<std::string> InputFilename(cl::Positional,
                                           cl::desc("<input bitcode file>"),
                                           cl::Required,
                                           cl::sub(tooling::gsafSubCommand()));
+static cl::opt<bool> NormalizeIR(
+    "gsaf.normalize",
+    cl::desc("Run IR normalization and lowering passes before GSAF analysis"),
+    cl::init(true), cl::sub(tooling::gsafSubCommand()));
 
 int runGSAFCheckerTool(const char *argv0) {
   sys::PrintStackTraceOnErrorSignal(argv0);
@@ -36,6 +41,8 @@ int runGSAFCheckerTool(const char *argv0) {
   initializeCore(registry);
   initializeAnalysis(registry);
   initializeTransformUtils(registry);
+  if (NormalizeIR)
+    normalizeModuleForGSAF(*module);
   auto &manager = BugReportMgr::get_instance();
   tooling::AnalysisStatsRecorder stats("gsaf", *module, manager);
   legacy::PassManager passes;

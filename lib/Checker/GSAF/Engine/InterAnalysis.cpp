@@ -866,7 +866,7 @@ void FunctionAnalyzer::inlineCalleeInSummary(
   Solver->addAll(CtrlConds.getCacheVector());
   SMTExprVec Prereq = Solver->getSMTFactory().createEmptySMTExprVec();
   if (ActualNode) {
-    TSV->setPrerequisites(Solver, CS, TraceBuilder, Prereq);
+    Vuln->setPrerequisites(Solver, CS, TraceBuilder, Prereq);
     Solver->addAll(Prereq);
   }
   if (!HasCachedResult) {
@@ -975,7 +975,7 @@ void FunctionAnalyzer::inlineCalleeOutSummary(
   }
 
   TraceBuilder.add(OutSmry->getTrace());
-  if (Case == 0 && TSV->checkNode(CallSiteOutput, TraceBuilder)) {
+  if (Case == 0 && Vuln->checkNode(CallSiteOutput, TraceBuilder)) {
     DEBUG_TRACE(dbgs() << "\t " << SKIP_STR << *CallSiteOutput << "...\n");
     TraceBuilder.pop();
     return;

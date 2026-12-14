@@ -61,6 +61,11 @@ public:
   bool isBufferAccessFunc(llvm::Function *function) const;
   int getBufferAccessPattern(llvm::Function *function) const;
   bool isPotentialSrcFunction(llvm::Function *function) const;
+  bool mayReturnNull(const llvm::Function *function) const;
+  const std::vector<unsigned> *
+  getDereferencedArguments(const llvm::Function *function) const;
+  bool isArgumentDereferenced(const llvm::Function *function,
+                              unsigned index) const;
 
   bool isFunctionRetAsSource(const llvm::Function *function) const;
   bool isFunctionArgAsSource(const llvm::Function *function) const;
