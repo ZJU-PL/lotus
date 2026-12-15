@@ -1,10 +1,12 @@
 #include "Solvers/SeparationLogic/SepSolver.h"
 #include "Solvers/SeparationLogic/SepZ3Bridge.h"
+#include "SepConvolution.h"
 
 #include "z3++.h"
 
 #include <algorithm>
 #include <cctype>
+#include <charconv>
 #include <cstdint>
 #include <functional>
 #include <map>
@@ -1860,6 +1862,7 @@ struct Solver::Impl {
   bool sepPreSkolemEmpOpt = false;
   bool produceModelsOpt = false;
   bool incrementalOpt = false;
+  detail::ConvolutionOptions convolution;
   std::unordered_map<std::string, std::string> options;
 
   bool hasHeap = false;
@@ -1907,7 +1910,6 @@ void Solver::setOption(const std::string &option, const std::string &value) {
   std::string key = option;
   if (!key.empty() && key[0] == ':')
     key = key.substr(1);
-  d_impl->options[key] = value;
 
   auto asBool = [&](const std::string &v) {
     if (v == "true" || v == "1")
@@ -1917,7 +1919,24 @@ void Solver::setOption(const std::string &option, const std::string &value) {
     throw SepException("Expected Boolean value for option " + key + ": " + v);
   };
 
-  if (key == "produce-models")
+  if (key == "sep-engine") {
+    if (value != "cegar" && value != "convolution" && value != "auto")
+      throw SepException("Expected cegar, convolution or auto for sep-engine");
+  } else if (key == "sep-convolution-method") {
+    if (value != "dense" && value != "sparse")
+      throw SepException("Expected dense or sparse for sep-convolution-method");
+    d_impl->convolution.sparse = value == "sparse";
+  } else if (key == "sep-convolution-singleton") {
+    d_impl->convolution.singleton = asBool(value);
+  } else if (key == "sep-convolution-max-states") {
+    size_t limit = 0;
+    const char *end = value.data() + value.size();
+    auto parsed = std::from_chars(value.data(), end, limit);
+    if (parsed.ec != std::errc{} || parsed.ptr != end || !limit ||
+        limit > detail::MaxHeapStates)
+      throw SepException("Expected 1..1048576 for sep-convolution-max-states");
+    d_impl->convolution.maxStates = limit;
+  } else if (key == "produce-models")
     d_impl->produceModelsOpt = asBool(value);
   else if (key == "incremental") {
     bool inc = asBool(value);
@@ -1931,6 +1950,7 @@ void Solver::setOption(const std::string &option, const std::string &value) {
     d_impl->sepMinRefineOpt = asBool(value);
   else if (key == "sep-pre-skolem-emp")
     d_impl->sepPreSkolemEmpOpt = asBool(value);
+  d_impl->options[key] = value;
 }
 
 std::string Solver::getOption(const std::string &option) const {
@@ -1940,6 +1960,14 @@ std::string Solver::getOption(const std::string &option) const {
   auto it = d_impl->options.find(key);
   if (it != d_impl->options.end())
     return it->second;
+  if (key == "sep-engine")
+    return "cegar";
+  if (key == "sep-convolution-method")
+    return d_impl->convolution.sparse ? "sparse" : "dense";
+  if (key == "sep-convolution-singleton")
+    return d_impl->convolution.singleton ? "true" : "false";
+  if (key == "sep-convolution-max-states")
+    return std::to_string(d_impl->convolution.maxStates);
   if (key == "produce-models")
     return d_impl->produceModelsOpt ? "true" : "false";
   if (key == "incremental")
@@ -2092,6 +2120,42 @@ Result Solver::checkSat() {
     return d_impl->lastResult;
   }
 
+  auto saveHeap = [&](const detail::HeapEntries &cells) {
+    std::vector<Term> ptos;
+    for (const auto &[loc, data] : cells) {
+      Term l = tr.valueFromZ3(loc, d_impl->locSort);
+      Term d = tr.valueFromZ3(data, d_impl->dataSort);
+      ptos.push_back(d_tm.mkTerm(Kind::SEP_PTO, {l, d}));
+    }
+    if (ptos.empty())
+      d_impl->lastHeapModel = d_tm.mkSepEmp();
+    else if (ptos.size() == 1)
+      d_impl->lastHeapModel = ptos[0];
+    else
+      d_impl->lastHeapModel = d_tm.mkTerm(Kind::SEP_STAR, ptos);
+    auto nil = tr.getNilConst(d_impl->locSort);
+    auto val = d_impl->lastModel->eval(nil, true);
+    d_impl->lastNilModel = d_tm.mkTerm(
+        Kind::EQUAL, {d_tm.mkSepNil(d_impl->locSort),
+                      tr.valueFromZ3(val, d_impl->locSort)});
+    d_impl->hasHeapModel = true;
+  };
+
+  const auto engine = getOption("sep-engine");
+  if (engine != "cegar") {
+    detail::HeapEntries heap;
+    Result result = detail::solveConvolution(
+        tr, d_impl->locSort, d_impl->dataSort, d_impl->assertions,
+        d_impl->convolution, d_impl->produceModelsOpt,
+        d_impl->lastModel, heap);
+    if (engine != "auto" || !result.isUnknown()) {
+      d_impl->lastResult = result;
+      if (result.isSat() && d_impl->produceModelsOpt)
+        saveHeap(heap);
+      return result;
+    }
+  }
+
   std::vector<Term> proc;
   proc.reserve(d_impl->assertions.size());
   std::map<std::pair<bool, uint64_t>, Term> skolemEmpCache;
@@ -2165,25 +2229,11 @@ Result Solver::checkSat() {
     d_impl->lastModel.emplace(std::move(*finalModel));
     std::vector<z3::expr> heapVals;
     if (eng.extractHeapValues(*d_impl->lastModel, Lbase, heapVals)) {
-      std::vector<Term> ptos;
+      detail::HeapEntries cells;
       for (const auto &lv : heapVals) {
-        z3::expr dv = d_impl->lastModel->eval(Mbase(lv), true);
-        Term locTerm = tr.valueFromZ3(lv, d_impl->locSort);
-        Term dataTerm = tr.valueFromZ3(dv, d_impl->dataSort);
-        ptos.push_back(d_tm.mkTerm(Kind::SEP_PTO, {locTerm, dataTerm}));
+        cells.emplace_back(lv, d_impl->lastModel->eval(Mbase(lv), true));
       }
-      if (ptos.empty())
-        d_impl->lastHeapModel = d_tm.mkSepEmp();
-      else if (ptos.size() == 1)
-        d_impl->lastHeapModel = ptos[0];
-      else
-        d_impl->lastHeapModel = d_tm.mkTerm(Kind::SEP_STAR, ptos);
-
-      z3::expr nilValZ3 = d_impl->lastModel->eval(eng.nilZ3, true);
-      Term nilVal = tr.valueFromZ3(nilValZ3, d_impl->locSort);
-      d_impl->lastNilModel =
-          d_tm.mkTerm(Kind::EQUAL, {d_tm.mkSepNil(d_impl->locSort), nilVal});
-      d_impl->hasHeapModel = true;
+      saveHeap(cells);
     }
   }
   return res;

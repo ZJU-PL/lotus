@@ -10,21 +10,27 @@
 namespace {
 
 void printUsage(const char *prog) {
-  std::cout << "Lotus Separation Logic Solver (cvc5-compatible)\n"
-            << "Usage: " << prog << " [OPTIONS] [<file.smt2>]\n\n"
-            << "Options:\n"
-            << "  --produce-models       Enable model generation\n"
-            << "  --sep                  Enable separation logic (default)\n"
-            << "  --no-sep               Disable separation logic\n"
-            << "  --sep-min-refine       Only refine innermost assertions\n"
-            << "  --sep-pre-skolem-emp   Skolemize negative emp at preprocess\n"
-            << "  --incremental          Enable incremental solving\n"
-            << "  --help, -h             Show this help message\n";
+  std::cout
+      << "Lotus Separation Logic Solver (cvc5-compatible)\n"
+      << "Usage: " << prog << " [OPTIONS] [<file.smt2>]\n\n"
+      << "Options:\n"
+      << "  --produce-models       Enable model generation\n"
+      << "  --sep                  Enable separation logic (default)\n"
+      << "  --no-sep               Disable separation logic\n"
+      << "  --sep-engine=ENGINE    cegar (default), convolution, or auto\n"
+      << "  --sep-convolution-method=METHOD  dense (default) or sparse\n"
+      << "  --[no-]sep-convolution-singleton  Direct singleton joins (default "
+         "on)\n"
+      << "  --sep-convolution-max-states=N  Heap state budget (default 65536)\n"
+      << "  --sep-min-refine       Only refine innermost assertions\n"
+      << "  --sep-pre-skolem-emp   Skolemize negative emp at preprocess\n"
+      << "  --incremental          Enable incremental solving\n"
+      << "  --help, -h             Show this help message\n";
 }
 
 } // namespace
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv) try {
   lotus::sep::TermManager tm;
   lotus::sep::Solver solver(tm);
 
@@ -40,6 +46,19 @@ int main(int argc, char **argv) {
       solver.setOption("sep", "true");
     } else if (arg == "--no-sep") {
       solver.setOption("sep", "false");
+    } else if (arg == "--sep-convolution-singleton" ||
+               arg == "--no-sep-convolution-singleton") {
+      solver.setOption("sep-convolution-singleton",
+                       arg == "--sep-convolution-singleton" ? "true" : "false");
+    } else if (arg.substr(0, arg.find('=')) == "--sep-engine" ||
+               arg.substr(0, arg.find('=')) == "--sep-convolution-method" ||
+               arg.substr(0, arg.find('=')) == "--sep-convolution-max-states") {
+      auto pos = arg.find('=');
+      if (pos == std::string::npos && i + 1 == argc)
+        throw lotus::sep::SepException("Missing value for " + arg);
+      solver.setOption(arg.substr(2, pos - 2), pos == std::string::npos
+                                                   ? argv[++i]
+                                                   : arg.substr(pos + 1));
     } else if (arg == "--sep-min-refine") {
       solver.setOption("sep-min-refine", "true");
     } else if (arg == "--sep-pre-skolem-emp") {
@@ -64,4 +83,7 @@ int main(int argc, char **argv) {
     return runner.runString(ss.str());
   }
   return runner.runFile(inputFile);
+} catch (const lotus::sep::SepException &error) {
+  std::cerr << error.what() << '\n';
+  return 1;
 }

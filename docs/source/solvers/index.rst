@@ -15,6 +15,7 @@ SMTSampler).
    cudd
    automata
    smt
+   separation_logic
    wpds
    smtsampler
    smtstabilizer

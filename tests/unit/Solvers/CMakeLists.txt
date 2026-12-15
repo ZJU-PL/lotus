@@ -2,7 +2,8 @@ add_subdirectory(EGraph)
 add_subdirectory(Datalog)
 add_subdirectory(Automata)
 
-set(LOTUS_SOLVER_SMT_TEST_SOURCES SymAbsTest.cpp SMTSamplerTest.cpp SMTSolverTest.cpp SeparationLogicTest.cpp)
+set(LOTUS_SOLVER_SMT_TEST_SOURCES SymAbsTest.cpp SMTSamplerTest.cpp SMTSolverTest.cpp
+    SeparationLogicTest.cpp SepConvolutionTest.cpp)
 set(LOTUS_SOLVER_SMT_TEST_LIBS SMTSampler SymAbs CanarySMT ${Z3_LIBRARIES})
 set(LOTUS_SOLVER_SMT_TEST_DEFINITIONS)
 
@@ -29,6 +30,7 @@ if(LOTUS_ENABLE_SMT_STABILIZER)
 endif()
 
 add_lotus_collected_test_suite(solvers_tests
+  INCLUDE_DIRS ${PROJECT_SOURCE_DIR}/lib/Solvers/SeparationLogic
   LINK_LIBS ${LOTUS_SOLVERS_TEST_LIBS}
   COMPILE_DEFINITIONS ${LOTUS_SOLVER_SMT_TEST_DEFINITIONS})
 
