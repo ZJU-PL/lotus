@@ -4,6 +4,7 @@
 #include "Solvers/SeparationLogic/SepTypes.h"
 
 #include <iostream>
+#include <memory>
 #include <string>
 
 namespace lotus::sep {

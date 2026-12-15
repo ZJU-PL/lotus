@@ -2,8 +2,13 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <memory>
 #include <sstream>
+#include <string>
+#include <unordered_map>
 #include <unordered_set>
+#include <utility>
+#include <vector>
 
 namespace lotus::sep {
 
@@ -1360,7 +1365,7 @@ struct Z3Bridge::Impl {
       auto rIt = recognizerToCtorName.find(recAstId);
       if (rIt != recognizerToCtorName.end()) {
         cname = rIt->second;
-      } else if (decl.num_parameters() > 0 &&
+      } else if (Z3_get_decl_num_parameters(ctx, decl) > 0 &&
                  Z3_get_decl_parameter_kind(ctx, decl, 0) ==
                      Z3_PARAMETER_FUNC_DECL) {
         z3::func_decl cdecl(ctx, Z3_get_decl_func_decl_parameter(ctx, decl, 0));

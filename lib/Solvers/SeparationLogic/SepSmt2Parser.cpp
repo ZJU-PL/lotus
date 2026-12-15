@@ -1,10 +1,13 @@
 #include "Solvers/SeparationLogic/SepSmt2Parser.h"
 
 #include <cctype>
+#include <cstdint>
+#include <exception>
 #include <fstream>
 #include <sstream>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 
 namespace lotus::sep {
 

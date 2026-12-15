@@ -1,8 +1,12 @@
 #include "Solvers/SeparationLogic/SeparationLogic.h"
 
+#include <cstddef>
+#include <cstdint>
+#include <functional>
 #include <map>
 #include <set>
 #include <unordered_map>
+#include <utility>
 
 namespace lotus::sl {
 namespace {
