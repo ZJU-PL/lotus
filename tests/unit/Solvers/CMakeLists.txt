@@ -2,7 +2,7 @@ add_subdirectory(EGraph)
 add_subdirectory(Datalog)
 add_subdirectory(Automata)
 
-set(LOTUS_SOLVER_SMT_TEST_SOURCES SymAbsTest.cpp SMTSamplerTest.cpp SMTSolverTest.cpp)
+set(LOTUS_SOLVER_SMT_TEST_SOURCES SymAbsTest.cpp SMTSamplerTest.cpp SMTSolverTest.cpp SeparationLogicTest.cpp)
 set(LOTUS_SOLVER_SMT_TEST_LIBS SMTSampler SymAbs CanarySMT ${Z3_LIBRARIES})
 set(LOTUS_SOLVER_SMT_TEST_DEFINITIONS)
 
@@ -20,6 +20,7 @@ set(LOTUS_SOLVERS_TEST_LIBS
     SMTSampler
     SymAbs
     CanarySMT
+    LotusSeparationLogic
     LotusDatalogFrontend
     LotusEGraph
     ${Z3_LIBRARIES})

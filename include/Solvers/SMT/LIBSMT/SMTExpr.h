@@ -178,6 +178,8 @@ public:
 
   z3::expr &getZ3Expr() { return Expr; }
 
+  const z3::expr &getZ3Expr() const { return Expr; }
+
   unsigned getAstId() const { return Z3_get_ast_id(Expr.ctx(), Expr); }
 
   SMTExpr substitute(SMTExprVec &From, SMTExprVec &To);

@@ -64,6 +64,8 @@ public:
 
   SMTExpr createRealConst(const std::string &Name);
 
+  SMTExpr createIntConst(const std::string &Name);
+
   SMTExpr createRealVal(const std::string &ValStr);
 
   SMTExpr createBitVecConst(const std::string &Name, uint64_t Sz);
@@ -120,6 +122,12 @@ public:
   std::mutex &getFactoryLock() { return FactoryLock; }
 
   z3::context &getZ3Ctx() { return Ctx; }
+
+  /// Wrap or translate a raw z3::expr into an SMTExpr owned by this factory.
+  SMTExpr createSMTExprFromZ3(const z3::expr &Expr);
+
+  /// Wrap or translate a z3::expr_vector into an SMTExprVec owned by this factory.
+  SMTExprVec createSMTExprVecFromZ3(const z3::expr_vector &Vec);
 
   SMTExpr createSMTExprFromStream(std::string &ExprStr);
 

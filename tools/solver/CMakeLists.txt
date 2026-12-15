@@ -1,5 +1,9 @@
 add_subdirectory(datalog)
 
+add_executable(lotus-solver-sep lotus-solver-sep.cpp)
+target_link_libraries(lotus-solver-sep PRIVATE LotusSeparationLogic)
+install(TARGETS lotus-solver-sep RUNTIME DESTINATION bin)
+
 if(LOTUS_ENABLE_OWL)
   set(LLVM_LINK_COMPONENTS
       LLVMSupport)

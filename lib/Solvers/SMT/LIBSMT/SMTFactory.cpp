@@ -335,6 +335,25 @@ SMTExpr SMTFactory::createRealConst(const std::string &Name) {
   return SMTExpr(this, Ctx.real_const(Name.c_str()));
 }
 
+SMTExpr SMTFactory::createIntConst(const std::string &Name) {
+  return SMTExpr(this, Ctx.int_const(Name.c_str()));
+}
+
+SMTExpr SMTFactory::createSMTExprFromZ3(const z3::expr &Expr) {
+  if (!static_cast<Z3_ast>(Expr))
+    return createEmptySMTExpr();
+  if (&Expr.ctx() == &Ctx)
+    return SMTExpr(this, Expr);
+  return SMTExpr(this, z3::expr(Ctx, Z3_translate(Expr.ctx(), Expr, Ctx)));
+}
+
+SMTExprVec SMTFactory::createSMTExprVecFromZ3(const z3::expr_vector &Vec) {
+  SMTExprVec Ret = createEmptySMTExprVec();
+  for (unsigned I = 0; I < Vec.size(); ++I)
+    Ret.push_back(createSMTExprFromZ3(Vec[I]), true);
+  return Ret;
+}
+
 SMTExpr SMTFactory::createRealVal(const std::string &ValStr) {
   return SMTExpr(this, Ctx.real_val(ValStr.c_str()));
 }
