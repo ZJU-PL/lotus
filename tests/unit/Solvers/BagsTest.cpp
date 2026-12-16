@@ -113,6 +113,23 @@ TEST(BagsTest, ProjectionAddsMultiplicities) {
             "unsat\n");
 }
 
+TEST(BagsTest, NullableTupleModel) {
+  EXPECT_EQ(run(R"(
+    (set-logic HO_ALL)
+    (set-option :produce-models true)
+    (define-fun inc ((x Int)) Int (+ x 1))
+    (define-fun row () (Tuple (Nullable Int) (Nullable Int))
+      (tuple (nullable.lift inc (nullable.some 4))
+             (nullable.lift inc (as nullable.null (Nullable Int)))))
+    (assert (nullable.is_null ((_ tuple.select 1) row)))
+    (assert (= (nullable.val ((_ tuple.select 0) row)) 5))
+    (check-sat)
+    (get-value (row))
+  )"),
+            "sat\n((row (tuple (nullable.some 5) (as nullable.null (Nullable "
+            "Int)))))\n");
+}
+
 TEST(BagsTest, CardinalityCoversDistinctMembers) {
   EXPECT_EQ(run(R"(
     (set-logic ALL)

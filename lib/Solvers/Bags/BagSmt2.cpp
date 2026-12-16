@@ -21,6 +21,22 @@ void require(bool ok, const string &message) {
     throw std::invalid_argument(message);
 }
 
+// Z3 4.8 exposes datatype introspection through the C API only.
+func_decl constructor(const sort &ty, unsigned index) {
+  return to_func_decl(ty.ctx(),
+                      Z3_get_datatype_sort_constructor(ty.ctx(), ty, index));
+}
+
+func_decl recognizer(const sort &ty, unsigned index) {
+  return to_func_decl(ty.ctx(),
+                      Z3_get_datatype_sort_recognizer(ty.ctx(), ty, index));
+}
+
+func_decl accessor(const sort &ty, unsigned ctor, unsigned field) {
+  return to_func_decl(ty.ctx(), Z3_get_datatype_sort_constructor_accessor(
+                                    ty.ctx(), ty, ctor, field));
+}
+
 // Keep the original spelling of literals (including unbounded integers).
 struct Node {
   string atom;
@@ -212,16 +228,17 @@ expr Encoder::tuple(const Args &args) {
   std::vector<sort> ts;
   for (auto x : args)
     ts.push_back(x.get_sort());
-  return record(ts).constructors()[0](args.size(), args.data());
+  return constructor(record(ts), 0)(args.size(), args.data());
 }
 
 Args Encoder::fields(expr e) {
   require(e.is_datatype() && typeName(e.get_sort()).find("(Tuple") == 0,
           "expected tuple");
   Args values;
-  auto accessors = e.get_sort().constructors()[0].accessors();
-  for (auto f : accessors)
-    values.push_back(f(e).simplify());
+  auto ty = e.get_sort();
+  unsigned arity = constructor(ty, 0).arity();
+  for (unsigned i = 0; i < arity; ++i)
+    values.push_back(accessor(ty, 0, i)(e).simplify());
   return values;
 }
 
@@ -323,7 +340,7 @@ expr Encoder::term(const Node &n, const Env &env) {
     if (n[1].atom == "bag.empty" && ty.is_array())
       return t.empty(ty.array_domain());
     if (n[1].atom == "nullable.null" && n[2].head() == "Nullable")
-      return ty.constructors()[0]();
+      return constructor(ty, 0)();
     throw std::invalid_argument("invalid ascription " + n.str());
   }
   if (op == "_" && n[1].atom.rfind("bv", 0) == 0)
@@ -446,7 +463,7 @@ expr Encoder::term(const Node &n, const Env &env) {
     return tuple(args);
   if (op == "nullable.some") {
     arity(1);
-    return record({args[0].get_sort()}, true).constructors()[1](args[0]);
+    return constructor(record({args[0].get_sort()}, true), 1)(args[0]);
   }
   if (op.rfind("nullable.", 0) == 0) {
     expr ok = c.bool_val(true);
@@ -455,14 +472,13 @@ expr Encoder::term(const Node &n, const Env &env) {
       auto ty = x.get_sort();
       require(ty.is_datatype() && typeName(ty).find("(Nullable") == 0,
               "expected Nullable");
-      ok = ok && ty.recognizers()[1](x);
-      values.push_back(ty.constructors()[1].accessors()[0](x));
+      ok = ok && recognizer(ty, 1)(x);
+      values.push_back(accessor(ty, 1, 0)(x));
     }
     if (op == "nullable.lift") {
       auto v = call(n[1], values, env);
       auto ty = record({v.get_sort()}, true);
-      return ite(ok, ty.constructors()[1](v), ty.constructors()[0]())
-          .simplify();
+      return ite(ok, constructor(ty, 1)(v), constructor(ty, 0)()).simplify();
     }
     arity(1);
     if (op == "nullable.is_some")
@@ -740,11 +756,10 @@ string Encoder::show(expr e, const model &m) {
     return result.empty() ? "(as bag.empty " + typeName(ty) + ")" : result;
   }
   if (ty.is_datatype()) {
-    if (ty.constructors().size() == 2) {
-      if (m.eval(ty.recognizers()[0](e), true).is_true())
+    if (Z3_get_datatype_sort_num_constructors(c, ty) == 2) {
+      if (m.eval(recognizer(ty, 0)(e), true).is_true())
         return "(as nullable.null " + typeName(ty) + ")";
-      return "(nullable.some " +
-             show(ty.constructors()[1].accessors()[0](e), m) + ")";
+      return "(nullable.some " + show(accessor(ty, 1, 0)(e), m) + ")";
     }
     string r = "(tuple";
     for (auto field : fields(e))
