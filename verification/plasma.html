@@ -1,0 +1,363 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PLASMA &mdash; Lotus Documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=411a527d"></script>
+      <script src="../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+      <script async="async" src="https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="Seal — Symbolic Automata for Stateful Systems" href="seal.html" />
+    <link rel="prev" title="SMACK Verification Frontend" href="smack.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Lotus
+              <img src="../_static/logo.svg" class="logo" alt="Logo"/>
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">User Guide</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/architecture.html">Architecture &amp; Major Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/quickstart.html">Getting Started</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/major_components.html">Major Components Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/installation.html">Installation Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/tutorials.html">Tutorials and Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/bug_detection.html">Bug Detection with Lotus</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/pdg_query_language.html">PDG Query Language (Cypher)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/property_based_slicing.html">Property-Based Slicing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/verification_backends.html">Verification Driver Abstraction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/instrumentation_passes.html">Instrumentation Passes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/troubleshooting.html">Troubleshooting and FAQ</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../tools/index.html">Command-Line Tools Reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Core Components</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../alias/index.html">Alias Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../analysis/index.html">Analysis Framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../annotation/index.html">Annotations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../apps/index.html">Applications</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../cfl/index.html">Context-Free Language Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concurrency/index.html">Concurrency Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../dataflow/index.html">Data Flow Analysis Frameworks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../optimization/index.html">Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../security/index.html">Security Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../solvers/index.html">Solvers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../symbolic_execution/index.html">Symbolic Execution</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../transform/index.html">Transforms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../utils/index.html">Utilities</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="index.html">Verification</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="analysis.html">Verification Support Analyses</a></li>
+<li class="toctree-l2"><a class="reference internal" href="backend.html">Verification Backend API</a></li>
+<li class="toctree-l2"><a class="reference internal" href="crab.html">CRAB - Abstract Interpretation Library</a></li>
+<li class="toctree-l2"><a class="reference internal" href="clam.html">CLAM – Abstract Interpretation Framework</a></li>
+<li class="toctree-l2"><a class="reference internal" href="mosaic.html">Mosaic</a></li>
+<li class="toctree-l2"><a class="reference internal" href="smack.html">SMACK Verification Frontend</a></li>
+<li class="toctree-l2 current"><a class="current reference internal" href="#">PLASMA</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#overview">Overview</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#comparing-the-two-modes">Comparing the Two Modes</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#fixpoint-engines-and-interprocedural-summarization">Fixpoint Engines and Interprocedural Summarization</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#main-codebase-components">Main Codebase Components</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#native-abstract-domains">Native Abstract Domains</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#typical-cli-usage">Typical CLI Usage</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#selecting-an-abstraction">Selecting an Abstraction</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#c-library-usage">C++ Library Usage</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#property-checking-and-refinement">Property Checking and Refinement</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#native-soundness-and-representation-contract">Native Soundness and Representation Contract</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#validation">Validation</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#see-also">See Also</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="seal.html">Seal — Symbolic Automata for Stateful Systems</a></li>
+<li class="toctree-l2"><a class="reference internal" href="symabs-ai.html">SymAbsAI – Symbolic Abstraction + Abstract Interpretation</a></li>
+<li class="toctree-l2"><a class="reference internal" href="seahorn.html">SeaHorn Verification Framework</a></li>
+<li class="toctree-l2"><a class="reference internal" href="failure_directed_trimming.html">Failure-Directed Trimming</a></li>
+<li class="toctree-l2"><a class="reference internal" href="frontend.html">Verification Frontend</a></li>
+<li class="toctree-l2"><a class="reference internal" href="transforms.html">Verification Transformation Passes</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../checker/index.html">Checker Framework</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../developer/api_reference.html">API Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer/developer_guide.html">Developer Guide</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Lotus</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="index.html">Verification</a></li>
+      <li class="breadcrumb-item active">PLASMA</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../_sources/verification/plasma.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="plasma">
+<h1>PLASMA<a class="headerlink" href="#plasma" title="Link to this heading"></a></h1>
+<p><strong>PLASMA</strong> (<em>Path-expression LLVM Abstract Static Machine</em>) is an abstract interpretation and property-checking framework for LLVM IR.</p>
+<p><strong>Headers</strong>: <code class="docutils literal notranslate"><span class="pre">include/Verification/Plasma/</span></code></p>
+<p><strong>Implementation</strong>: <code class="docutils literal notranslate"><span class="pre">lib/Verification/Plasma/</span></code></p>
+<p><strong>Tool</strong>: <code class="docutils literal notranslate"><span class="pre">lotus-verify-plasma</span></code> in <code class="docutils literal notranslate"><span class="pre">tools/verifier/plasma/lotus-verify-plasma.cpp</span></code></p>
+<section id="overview">
+<h2>Overview<a class="headerlink" href="#overview" title="Link to this heading"></a></h2>
+<p>PLASMA decouples fixpoint traversal and call summarization from the underlying abstract transfer semantics, and supports <strong>two analysis modes</strong>:</p>
+<ol class="arabic simple">
+<li><p><strong>Native statement/instruction-wise abstract interpretation (default)</strong> — Executes instruction-by-instruction transitions directly over custom C++ abstract domains without any SMT solver.</p></li>
+<li><p><strong>SymAbsAI SMT-backed symbolic abstraction (``–symabs``)</strong> — Delegates whole-block / acyclic-fragment abstraction to <code class="docutils literal notranslate"><span class="pre">Verification/SymAbsAI</span></code> using Z3.</p></li>
+</ol>
+</section>
+<section id="comparing-the-two-modes">
+<h2>Comparing the Two Modes<a class="headerlink" href="#comparing-the-two-modes" title="Link to this heading"></a></h2>
+<table class="docutils align-default">
+<colgroup>
+<col style="width: 20.0%" />
+<col style="width: 40.0%" />
+<col style="width: 40.0%" />
+</colgroup>
+<thead>
+<tr class="row-odd"><th class="head"><p>Aspect</p></th>
+<th class="head"><p>Native Mode (Default)</p></th>
+<th class="head"><p>SymAbs Mode (<code class="docutils literal notranslate"><span class="pre">--symabs</span></code>)</p></th>
+</tr>
+</thead>
+<tbody>
+<tr class="row-even"><td><p>Transfer granularity</p></td>
+<td><p>Statement / instruction-by-instruction (<code class="docutils literal notranslate"><span class="pre">Transition</span></code>) with optional per-block havoc (<code class="docutils literal notranslate"><span class="pre">BlockTransferPolicy</span></code>)</p></td>
+<td><p>Acyclic CFG fragments (<code class="docutils literal notranslate"><span class="pre">FragmentDecomposition</span></code>) via strongest-consequence SMT synthesis</p></td>
+</tr>
+<tr class="row-odd"><td><p>Solver dependency</p></td>
+<td><p>None (pure C++ lattice, DBM, bitmask, congruence, and pointer transfers)</p></td>
+<td><p>Z3 SMT queries (bounded by <code class="docutils literal notranslate"><span class="pre">--symabs-timeout</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p>Domains</p></td>
+<td><p>40+ native domains: <code class="docutils literal notranslate"><span class="pre">Interval</span></code>, <code class="docutils literal notranslate"><span class="pre">Zone</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedZone</span></code>, <code class="docutils literal notranslate"><span class="pre">Octagon</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedOctagon</span></code>, <code class="docutils literal notranslate"><span class="pre">SplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">KnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">Congruence</span></code>, <code class="docutils literal notranslate"><span class="pre">Gauge</span></code>, reduced products, <code class="docutils literal notranslate"><span class="pre">MemoryPackedZone</span></code>, <code class="docutils literal notranslate"><span class="pre">MemoryPackedOctagon</span></code>, etc.</p></td>
+<td><p>Registered <code class="docutils literal notranslate"><span class="pre">SymAbsAI</span></code> domains: <code class="docutils literal notranslate"><span class="pre">Interval</span></code>, <code class="docutils literal notranslate"><span class="pre">Zones</span></code>, <code class="docutils literal notranslate"><span class="pre">NumRels</span></code>, <code class="docutils literal notranslate"><span class="pre">Congruence</span></code>, <code class="docutils literal notranslate"><span class="pre">Equality</span></code>, <code class="docutils literal notranslate"><span class="pre">BitMask/Single</span></code>, <code class="docutils literal notranslate"><span class="pre">RegionValues</span></code>, <code class="docutils literal notranslate"><span class="pre">MemRange</span></code>, <code class="docutils literal notranslate"><span class="pre">ValidRegion</span></code>, etc.</p></td>
+</tr>
+<tr class="row-odd"><td><p>Memory &amp; aliasing</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">RegionMemoryMap</span></code> + <code class="docutils literal notranslate"><span class="pre">PointerAbstractValue</span></code> + <code class="docutils literal notranslate"><span class="pre">HeapRegionOracle</span></code> (<code class="docutils literal notranslate"><span class="pre">lib/Alias</span></code>), plus relational cell lifting in <code class="docutils literal notranslate"><span class="pre">MemoryValueDomain</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">RegionModel</span></code> (via <code class="docutils literal notranslate"><span class="pre">HeapRegionOracle</span></code>) or <code class="docutils literal notranslate"><span class="pre">BlockModel</span></code> (<code class="docutils literal notranslate"><span class="pre">ValidRegion</span></code>, <code class="docutils literal notranslate"><span class="pre">ConstRegion</span></code>, <code class="docutils literal notranslate"><span class="pre">VarRegion</span></code>, <code class="docutils literal notranslate"><span class="pre">MemRegion</span></code>, <code class="docutils literal notranslate"><span class="pre">NoAlias</span></code>)</p></td>
+</tr>
+<tr class="row-even"><td><p>Best suited for</p></td>
+<td><p>Fast whole-program scans, scalable interprocedural safety checks, low-latency invariant inference</p></td>
+<td><p>High per-fragment bitvector / algebraic precision where SMT query cost is acceptable</p></td>
+</tr>
+<tr class="row-odd"><td><p>Public C++ headers</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">Plasma.h</span></code>, <code class="docutils literal notranslate"><span class="pre">PropertyChecker.h</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">PlasmaSymAbs.h</span></code>, <code class="docutils literal notranslate"><span class="pre">SymAbs/PlasmaSymAbsOptions.h</span></code></p></td>
+</tr>
+</tbody>
+</table>
+</section>
+<section id="fixpoint-engines-and-interprocedural-summarization">
+<h2>Fixpoint Engines and Interprocedural Summarization<a class="headerlink" href="#fixpoint-engines-and-interprocedural-summarization" title="Link to this heading"></a></h2>
+<p>PLASMA provides two explicit fixpoint engines selectable via <code class="docutils literal notranslate"><span class="pre">PlasmaEngineKind</span></code> (CLI <code class="docutils literal notranslate"><span class="pre">--engine=regex|wto</span></code>):</p>
+<ul class="simple">
+<li><p><strong>RegexDAG engine (default, ``PlasmaEngineKind::Regex``)</strong>: Inspired by algebraic program analysis and logical interpretation (cf. <em>Ultimate Taipan</em>, TACAS 2020), <code class="docutils literal notranslate"><span class="pre">ProcedureResources</span></code> constructs a <code class="docutils literal notranslate"><span class="pre">ProcedureGraph</span></code> and compresses Tarjan path expressions to Locations of Interest (LOIs) into a <code class="docutils literal notranslate"><span class="pre">RegexDAG</span></code>. <code class="docutils literal notranslate"><span class="pre">DagInterpreter</span></code> evaluates the DAG in topological order, resolving <code class="docutils literal notranslate"><span class="pre">Kleene</span> <span class="pre">star</span></code> loops via <code class="docutils literal notranslate"><span class="pre">FixpointLoopSummarizer</span></code> and controlling abstraction points with pluggable <code class="docutils literal notranslate"><span class="pre">IFluid</span></code> policies (e.g., <code class="docutils literal notranslate"><span class="pre">NeverFluid</span></code>, <code class="docutils literal notranslate"><span class="pre">SizeLimitFluid</span></code>).</p></li>
+<li><p><strong>Bourdoncle WTO engine (``PlasmaEngineKind::Wto``)</strong>: <code class="docutils literal notranslate"><span class="pre">WtoInterpreter</span></code> and <code class="docutils literal notranslate"><span class="pre">WtoIcfgInterpreter</span></code> iterate over weak topological orderings of the CFG and ICFG without building regex DAGs.</p></li>
+</ul>
+<p>Both engines share:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">LoopFixpointOptions</span></code>: configurable widening delay (<code class="docutils literal notranslate"><span class="pre">--loop-widen-delay</span></code>), static integer thresholds collected from <code class="docutils literal notranslate"><span class="pre">ICmp</span></code> and <code class="docutils literal notranslate"><span class="pre">Switch</span></code> instructions (<code class="docutils literal notranslate"><span class="pre">--no-thresholds</span></code>), bounded descending narrowing (<code class="docutils literal notranslate"><span class="pre">--narrowing-iterations</span></code>), and a default ascending cap of 256 iterations (exhaustion falls back cleanly to top and increments <code class="docutils literal notranslate"><span class="pre">LOOP_WIDENING_TOP_FALLBACKS</span></code>).</p></li>
+<li><p>Interprocedural summarization (<code class="docutils literal notranslate"><span class="pre">InterpretCallSummarizer</span></code> / <code class="docutils literal notranslate"><span class="pre">SymAbsContextCallSummarizer</span></code>): context-sensitive functional summary caches bounded by <code class="docutils literal notranslate"><span class="pre">maxCallCacheEntries</span></code>, with opt-in recursive SCC summarization (<code class="docutils literal notranslate"><span class="pre">--interprocedural-recursive</span></code>).</p></li>
+<li><p>Module-wide LOI gathering and demand-driven error/warning diagnosis.</p></li>
+</ul>
+</section>
+<section id="main-codebase-components">
+<h2>Main Codebase Components<a class="headerlink" href="#main-codebase-components" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">Procedure/</span></code> — Builds procedure graphs and LOI overlays.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Cfg/Transition</span></code> — Models intraprocedural, return, summary, and enter-call transitions.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">RegexDag/</span></code> — Path-expression to DAG construction and compression.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Interpreter/</span></code> — <code class="docutils literal notranslate"><span class="pre">DagInterpreter</span></code>, <code class="docutils literal notranslate"><span class="pre">IcfgInterpreter</span></code>, <code class="docutils literal notranslate"><span class="pre">RegexInterpreter</span></code>, and <code class="docutils literal notranslate"><span class="pre">WtoInterpreter</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Summarizers/</span></code> — Loop and functional call summarizers, plus static loop threshold extraction.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Domain/Core/</span></code> — <code class="docutils literal notranslate"><span class="pre">AbstractDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">NumericDomain</span></code> adapter, <code class="docutils literal notranslate"><span class="pre">MemoryValueDomain</span></code> relational memory functor, <code class="docutils literal notranslate"><span class="pre">ReducedProductDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">VarPackingDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">PartitioningDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">BackwardTransfer</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Domain/Numeric/</span></code> — <code class="docutils literal notranslate"><span class="pre">IntervalDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">ZoneDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedZoneDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">OctagonDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedOctagonDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">WrappedIntervalDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">SplitWrappedIntervalDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">KnownBitsDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">CongruenceDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">GaugeDomain</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Domain/Symbolic/</span></code> — <code class="docutils literal notranslate"><span class="pre">EqDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">ExplicitValueDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">SignDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">TermNumericDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">NonZeroDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">LifetimeDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">UninitializedDomain</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Domain/Primitives/</span></code> — <code class="docutils literal notranslate"><span class="pre">MachineInteger</span></code>, <code class="docutils literal notranslate"><span class="pre">LinearConstraints</span></code>, <code class="docutils literal notranslate"><span class="pre">ZoneMatrix</span></code>, <code class="docutils literal notranslate"><span class="pre">OctagonMatrix</span></code>, <code class="docutils literal notranslate"><span class="pre">PointerAbstractValue</span></code>, <code class="docutils literal notranslate"><span class="pre">MemoryEffects</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">SymAbs/</span></code> — <code class="docutils literal notranslate"><span class="pre">PlasmaSymAbsDomain</span></code> and <code class="docutils literal notranslate"><span class="pre">SymAbsCallSummarizer</span></code> bridging to <code class="docutils literal notranslate"><span class="pre">Verification/SymAbsAI</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">Checker/</span></code> — <code class="docutils literal notranslate"><span class="pre">PropertyChecker</span></code>, <code class="docutils literal notranslate"><span class="pre">BackwardWarningRefiner</span></code>, and <code class="docutils literal notranslate"><span class="pre">ContextDiagnosis</span></code>.</p></li>
+</ul>
+</section>
+<section id="native-abstract-domains">
+<h2>Native Abstract Domains<a class="headerlink" href="#native-abstract-domains" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">lotus-verify-plasma</span> <span class="pre">--list-domains</span></code> prints every available Native and SymAbsAI domain. Key native categories include:</p>
+<ul class="simple">
+<li><p><strong>Non-relational &amp; bit-level</strong>: <code class="docutils literal notranslate"><span class="pre">Interval</span></code>, <code class="docutils literal notranslate"><span class="pre">Wrapped</span></code> (<code class="docutils literal notranslate"><span class="pre">WrappedInterval</span></code>), <code class="docutils literal notranslate"><span class="pre">SplitWrapped</span></code> (<code class="docutils literal notranslate"><span class="pre">SplitWrappedInterval</span></code>), <code class="docutils literal notranslate"><span class="pre">KnownBits</span></code> (<code class="docutils literal notranslate"><span class="pre">TNum</span></code>), <code class="docutils literal notranslate"><span class="pre">Congruence</span></code>, <code class="docutils literal notranslate"><span class="pre">Gauge</span></code>.</p></li>
+<li><p><strong>Relational numeric</strong>: <code class="docutils literal notranslate"><span class="pre">Zone</span></code> and <code class="docutils literal notranslate"><span class="pre">PackedZone</span></code> (Split-DBM difference constraints <span class="math notranslate nohighlight">\(v_j - v_i \le c\)</span> plus unary bounds backed by <code class="docutils literal notranslate"><span class="pre">ZoneMatrix</span></code> with copy-on-write storage and chromatic-Dijkstra / incremental closure), and <code class="docutils literal notranslate"><span class="pre">Octagon</span></code> and <code class="docutils literal notranslate"><span class="pre">PackedOctagon</span></code> (unit two-variable inequalities <span class="math notranslate nohighlight">\(\pm v_i \pm v_j \le c\)</span> with quadratic incremental closure).</p></li>
+<li><p><strong>Reduced products &amp; term domains</strong>: <code class="docutils literal notranslate"><span class="pre">IntervalCongruence</span></code>, <code class="docutils literal notranslate"><span class="pre">WrappedCongruence</span></code>, <code class="docutils literal notranslate"><span class="pre">SplitWrappedCongruence</span></code>, <code class="docutils literal notranslate"><span class="pre">SplitWrappedKnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">GaugeCongruence</span></code>, <code class="docutils literal notranslate"><span class="pre">GaugeSplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">ZoneCongruence</span></code>, <code class="docutils literal notranslate"><span class="pre">ZoneSplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedZoneSplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">ZoneSplitWrappedKnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedZoneSplitWrappedKnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">OctagonCongruence</span></code>, <code class="docutils literal notranslate"><span class="pre">OctagonSplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedOctagonSplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">OctagonSplitWrappedKnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedOctagonSplitWrappedKnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">TermSplitWrapped</span></code>.</p></li>
+<li><p><strong>Relational memory &amp; partitioning</strong>: <code class="docutils literal notranslate"><span class="pre">MemoryPackedZone</span></code> and <code class="docutils literal notranslate"><span class="pre">MemoryPackedOctagon</span></code> (lifting singleton typed memory cells into relational DBM dimensions via <code class="docutils literal notranslate"><span class="pre">MemoryValueDomain</span></code>), plus <code class="docutils literal notranslate"><span class="pre">PartitionedInterval</span></code> and <code class="docutils literal notranslate"><span class="pre">PartitionedSplitWrapped</span></code>.</p></li>
+<li><p><strong>Symbolic &amp; companion domains</strong>: <code class="docutils literal notranslate"><span class="pre">Eq</span></code>, <code class="docutils literal notranslate"><span class="pre">ExplicitValue</span></code>, <code class="docutils literal notranslate"><span class="pre">Sign</span></code>, <code class="docutils literal notranslate"><span class="pre">SignExplicitValue</span></code>, <code class="docutils literal notranslate"><span class="pre">NonZero</span></code>, <code class="docutils literal notranslate"><span class="pre">Uninitialized</span></code>, <code class="docutils literal notranslate"><span class="pre">Lifetime</span></code>, and <code class="docutils literal notranslate"><span class="pre">Reachability</span></code>.</p></li>
+</ul>
+</section>
+<section id="typical-cli-usage">
+<h2>Typical CLI Usage<a class="headerlink" href="#typical-cli-usage" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># List all native and SymAbsAI domains</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>--list-domains
+
+<span class="c1"># Mode 1 (Native statement-wise): single function / block, no SMT</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>program.bc<span class="w"> </span>--function<span class="o">=</span>foo<span class="w"> </span>--block<span class="o">=</span>loop.header<span class="w"> </span>--abstract-domain<span class="o">=</span>Zone
+
+<span class="c1"># Mode 1 (Native): interprocedural property checking with SeaDSA region memory and backward refinement</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>program.bc<span class="w"> </span>--interprocedural<span class="w"> </span>--abstract-domain<span class="o">=</span>PackedZone<span class="w"> </span>--alias-analysis<span class="o">=</span>seadsa-ci<span class="w"> </span>--check<span class="o">=</span>memsafety<span class="w"> </span>--backward-refinement
+
+<span class="c1"># Switch fixpoint engine to Bourdoncle WTO</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>program.bc<span class="w"> </span>--engine<span class="o">=</span>wto<span class="w"> </span>--abstract-domain<span class="o">=</span>PackedOctagon
+
+<span class="c1"># Mode 2 (SymAbsAI / Z3 SMT): fragment-based symbolic abstraction</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>program.bc<span class="w"> </span>--symabs<span class="w"> </span>--abstract-domain<span class="o">=</span><span class="s2">"Interval, Zones"</span><span class="w"> </span>--widening-delay<span class="o">=</span><span class="m">20</span><span class="w"> </span>--symabs-timeout<span class="o">=</span><span class="m">1000</span>
+
+<span class="c1"># Pure reachability</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>program.bc<span class="w"> </span>--reachability
+</pre></div>
+</div>
+</section>
+<section id="selecting-an-abstraction">
+<h2>Selecting an Abstraction<a class="headerlink" href="#selecting-an-abstraction" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p>Use <code class="docutils literal notranslate"><span class="pre">Interval</span></code> or <code class="docutils literal notranslate"><span class="pre">SplitWrapped</span></code> for fast scalar bounds; add <code class="docutils literal notranslate"><span class="pre">KnownBits</span></code> or <code class="docutils literal notranslate"><span class="pre">Congruence</span></code> when bitmasks, alignments, or strided loops matter.</p></li>
+<li><p>Use <code class="docutils literal notranslate"><span class="pre">Zone</span></code> / <code class="docutils literal notranslate"><span class="pre">PackedZone</span></code> when proofs depend on index differences (<span class="math notranslate nohighlight">\(i &lt; n\)</span>, <span class="math notranslate nohighlight">\(j - i \le k\)</span>), or <code class="docutils literal notranslate"><span class="pre">Octagon</span></code> / <code class="docutils literal notranslate"><span class="pre">PackedOctagon</span></code> when sum constraints (<span class="math notranslate nohighlight">\(i + j \le c\)</span>) are needed.</p></li>
+<li><p>Use <code class="docutils literal notranslate"><span class="pre">MemoryPackedZone</span></code> / <code class="docutils literal notranslate"><span class="pre">MemoryPackedOctagon</span></code> with an alias backend (<code class="docutils literal notranslate"><span class="pre">--alias-analysis=seadsa-ci</span></code> or <code class="docutils literal notranslate"><span class="pre">sparrow</span></code>) when scalar-to-memory relationships cross loads and stores.</p></li>
+<li><p>Use <code class="docutils literal notranslate"><span class="pre">--symabs</span></code> with <code class="docutils literal notranslate"><span class="pre">Interval</span></code>, <code class="docutils literal notranslate"><span class="pre">Zones</span></code>, <code class="docutils literal notranslate"><span class="pre">NumRels</span></code>, or <code class="docutils literal notranslate"><span class="pre">RegionValues</span></code> when exact per-fragment bitvector semantics outweigh SMT latency.</p></li>
+</ul>
+</section>
+<section id="c-library-usage">
+<h2>C++ Library Usage<a class="headerlink" href="#c-library-usage" title="Link to this heading"></a></h2>
+<p>Native Mode (<code class="docutils literal notranslate"><span class="pre">include/Verification/Plasma/Plasma.h</span></code>):</p>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">"Verification/Plasma/Plasma.h"</span>
+<span class="cp">#include</span><span class="w"> </span><span class="cpf">"Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"</span>
+
+<span class="k">auto</span><span class="w"> </span><span class="n">aa</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">lotus</span><span class="o">::</span><span class="n">AliasAnalysisFactory</span><span class="o">::</span><span class="n">create</span><span class="p">(</span><span class="n">M</span><span class="p">,</span><span class="w"> </span><span class="n">lotus</span><span class="o">::</span><span class="n">AAConfig</span><span class="o">::</span><span class="n">SeaDsa_CI</span><span class="p">());</span>
+<span class="n">lotus</span><span class="o">::</span><span class="n">plasma</span><span class="o">::</span><span class="n">PlasmaOptions</span><span class="w"> </span><span class="n">opts</span><span class="p">;</span>
+<span class="n">opts</span><span class="p">.</span><span class="n">aliasAnalysis</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">aa</span><span class="p">.</span><span class="n">get</span><span class="p">();</span>
+<span class="n">opts</span><span class="p">.</span><span class="n">engine</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">lotus</span><span class="o">::</span><span class="n">plasma</span><span class="o">::</span><span class="n">PlasmaEngineKind</span><span class="o">::</span><span class="n">Regex</span><span class="p">;</span>
+
+<span class="k">auto</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">lotus</span><span class="o">::</span><span class="n">plasma</span><span class="o">::</span><span class="n">analyzeToWithZoneDomain</span><span class="p">(</span>
+<span class="w">    </span><span class="n">F</span><span class="p">,</span><span class="w"> </span><span class="n">targetBB</span><span class="p">,</span><span class="w"> </span><span class="n">lotus</span><span class="o">::</span><span class="n">plasma</span><span class="o">::</span><span class="n">ZoneState</span><span class="p">(</span><span class="nb">false</span><span class="p">),</span><span class="w"> </span><span class="n">opts</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>SymAbsAI Mode (<code class="docutils literal notranslate"><span class="pre">include/Verification/Plasma/PlasmaSymAbs.h</span></code>):</p>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="cp">#include</span><span class="w"> </span><span class="cpf">"Verification/Plasma/PlasmaSymAbs.h"</span>
+
+<span class="n">lotus</span><span class="o">::</span><span class="n">plasma</span><span class="o">::</span><span class="n">PlasmaSymAbsOptions</span><span class="w"> </span><span class="n">opts</span><span class="p">;</span>
+<span class="n">opts</span><span class="p">.</span><span class="n">abstractDomain</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="s">"Interval, Zones"</span><span class="p">;</span>
+<span class="n">opts</span><span class="p">.</span><span class="n">representAllInstructions</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="nb">true</span><span class="p">;</span>
+<span class="n">opts</span><span class="p">.</span><span class="n">wideningDelay</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="mi">20</span><span class="p">;</span>
+
+<span class="k">auto</span><span class="w"> </span><span class="n">state</span><span class="w"> </span><span class="o">=</span><span class="w"> </span><span class="n">lotus</span><span class="o">::</span><span class="n">plasma</span><span class="o">::</span><span class="n">analyzeSymAbsInterproceduralToReturn</span><span class="p">(</span>
+<span class="w">    </span><span class="n">M</span><span class="p">,</span><span class="w"> </span><span class="p">{</span><span class="n">entryFn</span><span class="p">},</span><span class="w"> </span><span class="n">targetFn</span><span class="p">,</span><span class="w"> </span><span class="n">opts</span><span class="p">);</span>
+</pre></div>
+</div>
+</section>
+<section id="property-checking-and-refinement">
+<h2>Property Checking and Refinement<a class="headerlink" href="#property-checking-and-refinement" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">PropertyChecker.h</span></code> runs intraprocedural or interprocedural fixpoint analysis in either Native or SymAbs mode over check sites (<code class="docutils literal notranslate"><span class="pre">assert</span></code>, <code class="docutils literal notranslate"><span class="pre">divzero</span></code>, <code class="docutils literal notranslate"><span class="pre">shift</span></code>, <code class="docutils literal notranslate"><span class="pre">overflow</span></code>, <code class="docutils literal notranslate"><span class="pre">uoverflow</span></code>, <code class="docutils literal notranslate"><span class="pre">null</span></code>, <code class="docutils literal notranslate"><span class="pre">bof</span></code>, <code class="docutils literal notranslate"><span class="pre">uaf</span></code>, <code class="docutils literal notranslate"><span class="pre">double-free</span></code>, <code class="docutils literal notranslate"><span class="pre">uninitialized-read</span></code>, <code class="docutils literal notranslate"><span class="pre">alignment</span></code>, <code class="docutils literal notranslate"><span class="pre">ptrcompare</span></code>, or bundles <code class="docutils literal notranslate"><span class="pre">memsafety</span></code>, <code class="docutils literal notranslate"><span class="pre">memory-all</span></code>, <code class="docutils literal notranslate"><span class="pre">runtime</span></code>, <code class="docutils literal notranslate"><span class="pre">all</span></code>).</p>
+<ul class="simple">
+<li><p>Check blocks are stepped linearly from their incoming fixpoint states so check instrumentation does not inflate the <code class="docutils literal notranslate"><span class="pre">RegexDAG</span></code>.</p></li>
+<li><p>Native memory checks compose companion <code class="docutils literal notranslate"><span class="pre">NonZeroDomain</span></code>, <code class="docutils literal notranslate"><span class="pre">LifetimeDomain</span></code>, and <code class="docutils literal notranslate"><span class="pre">UninitializedDomain</span></code> states with the chosen numerical/memory domain.</p></li>
+<li><p>Optional post-fixpoint passes include <strong>forward-backward warning refinement</strong> (<code class="docutils literal notranslate"><span class="pre">--backward-refinement</span></code>, bounded by <code class="docutils literal notranslate"><span class="pre">--backward-refinement-depth</span></code>) and <strong>demand-driven calling-context diagnosis</strong> (<code class="docutils literal notranslate"><span class="pre">--context-diagnosis</span></code>).</p></li>
+</ul>
+</section>
+<section id="native-soundness-and-representation-contract">
+<h2>Native Soundness and Representation Contract<a class="headerlink" href="#native-soundness-and-representation-contract" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><strong>Bitvector semantics</strong>: Scalar integers cover widths <code class="docutils literal notranslate"><span class="pre">2..64</span></code> plus <code class="docutils literal notranslate"><span class="pre">i1</span></code> on <code class="docutils literal notranslate"><span class="pre">[0,</span> <span class="pre">1]</span></code> using LLVM <code class="docutils literal notranslate"><span class="pre">ConstantRange</span></code> semantics in <code class="docutils literal notranslate"><span class="pre">MachineInteger.h</span></code>; wider integers degrade conservatively to unknown. Unsigned instructions reinterpret the same bit patterns. Poison values are not pruned; <code class="docutils literal notranslate"><span class="pre">nsw</span></code> constraints are applied only where defined executions allow. Floating-point and vector values degrade to top in native domains.</p></li>
+<li><p><strong>Matrix &amp; coefficient precision</strong>: <code class="docutils literal notranslate"><span class="pre">CongruenceDomain</span></code>, CRT intermediates, and <code class="docutils literal notranslate"><span class="pre">LinearConstraints.h</span></code> use arbitrary-precision LLVM integers. <code class="docutils literal notranslate"><span class="pre">ZoneMatrix</span></code> and <code class="docutils literal notranslate"><span class="pre">OctagonMatrix</span></code> use finite 64-bit weights; unrepresentable bounds are omitted conservatively and closure caches are invalidated on updates.</p></li>
+<li><p><strong>Reduced products</strong>: Product domains exchange scalar bounds, bitmasks, congruences, and typed memory facts through a bounded reduction worklist without feeding reductions back into component widenings, preserving termination. Domains whose meets are incomplete (such as <code class="docutils literal notranslate"><span class="pre">Gauge</span></code> or disconnected circular arcs) accurately report <code class="docutils literal notranslate"><span class="pre">supportsMeet()</span> <span class="pre">==</span> <span class="pre">false</span></code>.</p></li>
+<li><p><strong>Memory &amp; pointers</strong>: <code class="docutils literal notranslate"><span class="pre">PointerAbstractValue</span></code> separates <code class="docutils literal notranslate"><span class="pre">null</span></code> from non-null <code class="docutils literal notranslate"><span class="pre">(base,</span> <span class="pre">offset,</span> <span class="pre">size)</span></code> tuples, honors target pointer-index bitwidths in GEP arithmetic, and respects explicit alignment attributes without assuming fixed allocator alignment. Unsupported memory writers (including <code class="docutils literal notranslate"><span class="pre">atomicrmw</span></code> and <code class="docutils literal notranslate"><span class="pre">cmpxchg</span></code>) invalidate targeted regions (or the whole memory state if no oracle is attached) while preserving unrelated stack/global facts when an oracle disambiguates targets.</p></li>
+</ul>
+</section>
+<section id="validation">
+<h2>Validation<a class="headerlink" href="#validation" title="Link to this heading"></a></h2>
+<p>Unit suites under <code class="docutils literal notranslate"><span class="pre">tests/unit/Verification/Plasma/</span></code> cover differential bitvector checks, lattice laws, closure/projection invariants, memory-effect invalidation, backward refinement, property checking, and interprocedural Regex/WTO parity:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span>cmake<span class="w"> </span>--build<span class="w"> </span>build<span class="w"> </span>--target<span class="w"> </span>verification_tests<span class="w"> </span>-j8
+./build/bin/tests/verification_tests<span class="w"> </span>--gtest_filter<span class="o">=</span><span class="s1">'Plasma*.*'</span>
+</pre></div>
+</div>
+</section>
+<section id="see-also">
+<h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><a class="reference internal" href="symabs-ai.html"><span class="doc">SymAbsAI – Symbolic Abstraction + Abstract Interpretation</span></a> for details on the <code class="docutils literal notranslate"><span class="pre">SymAbsAI</span></code> fragment-abstraction framework used in <code class="docutils literal notranslate"><span class="pre">--symabs</span></code> mode.</p></li>
+<li><p><a class="reference internal" href="../tools/verifier/plasma/index.html"><span class="doc">PLASMA Tool</span></a> for the full <code class="docutils literal notranslate"><span class="pre">lotus-verify-plasma</span></code> CLI reference.</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="smack.html" class="btn btn-neutral float-left" title="SMACK Verification Frontend" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="seal.html" class="btn btn-neutral float-right" title="Seal — Symbolic Automata for Stateful Systems" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2024-2026, ZJU Programming Languages and Automated Reasoning Group.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

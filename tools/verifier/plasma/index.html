@@ -1,0 +1,260 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../../../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PLASMA Tool &mdash; Lotus Documentation</title>
+      <link rel="stylesheet" type="text/css" href="../../../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../../../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../../../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../../../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../../../_static/documentation_options.js?v=411a527d"></script>
+      <script src="../../../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../../../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../../../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../../../genindex.html" />
+    <link rel="search" title="Search" href="../../../search.html" />
+    <link rel="next" title="SymAbsAI – Symbolic Abstraction + Abstract Interpretation" href="../symabs-ai/index.html" />
+    <link rel="prev" title="CLAM – Numerical Abstract Interpretation" href="../clam/index.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../../../index.html" class="icon icon-home">
+            Lotus
+              <img src="../../../_static/logo.svg" class="logo" alt="Logo"/>
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../../../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">User Guide</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/architecture.html">Architecture &amp; Major Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/quickstart.html">Getting Started</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/major_components.html">Major Components Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/installation.html">Installation Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/tutorials.html">Tutorials and Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/bug_detection.html">Bug Detection with Lotus</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/pdg_query_language.html">PDG Query Language (Cypher)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/property_based_slicing.html">Property-Based Slicing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/verification_backends.html">Verification Driver Abstraction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/instrumentation_passes.html">Instrumentation Passes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../user_guide/troubleshooting.html">Troubleshooting and FAQ</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="../../index.html">Command-Line Tools Reference</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="../../index.html#tools-by-subdirectory">Tools by Subdirectory</a></li>
+<li class="toctree-l2"><a class="reference internal" href="../../index.html#common-configuration-options">Common Configuration Options</a></li>
+<li class="toctree-l2 current"><a class="reference internal" href="../../index.html#detailed-tool-subsections">Detailed Tool Subsections</a><ul class="current">
+<li class="toctree-l3"><a class="reference internal" href="../../alias/index.html">Alias Analysis Tools</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../cfl/index.html">CFL Tools</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../checker/index.html">Checker Tools</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../dataflow/index.html">Dataflow Tools</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../ir/index.html">IR Tools</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../optimization/index.html">Optimization Tools</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../solver/index.html">Solver Tools</a></li>
+<li class="toctree-l3 current"><a class="reference internal" href="../index.html">Verifier Tools</a><ul class="current">
+<li class="toctree-l4"><a class="reference internal" href="../index.html#clam-numerical-abstract-interpretation">CLAM – Numerical Abstract Interpretation</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../index.html#symabsai-symbolic-abstraction-abstract-interpretation">SymAbsAI – Symbolic Abstraction + Abstract Interpretation</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../index.html#plasma-path-expression-llvm-abstract-static-machine">Plasma – Path-expression LLVM Abstract Static Machine</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../index.html#seahorn-verification-framework">SeaHorn – Verification Framework</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../index.html#smack-llvm-to-boogie-verification">SMACK – LLVM-to-Boogie Verification</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../index.html#mosaic-theory-modular-chc-solving">Mosaic – Theory-Modular CHC Solving</a></li>
+<li class="toctree-l4 current"><a class="reference internal" href="../index.html#horn-ice-chc-verification-with-learning">Horn-ICE – CHC Verification with Learning</a></li>
+</ul>
+</li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="../../index.html#scripting-tools">Scripting Tools</a></li>
+</ul>
+</li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Core Components</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../alias/index.html">Alias Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../analysis/index.html">Analysis Framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../annotation/index.html">Annotations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../apps/index.html">Applications</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../cfl/index.html">Context-Free Language Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../concurrency/index.html">Concurrency Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../dataflow/index.html">Data Flow Analysis Frameworks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../optimization/index.html">Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../security/index.html">Security Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../solvers/index.html">Solvers</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../symbolic_execution/index.html">Symbolic Execution</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../transform/index.html">Transforms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../utils/index.html">Utilities</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../verification/index.html">Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../checker/index.html">Checker Framework</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer/api_reference.html">API Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../../../developer/developer_guide.html">Developer Guide</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../../../index.html">Lotus</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../../../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="../../index.html">Command-Line Tools Reference</a></li>
+          <li class="breadcrumb-item"><a href="../index.html">Verifier Tools</a></li>
+      <li class="breadcrumb-item active">PLASMA Tool</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../../../_sources/tools/verifier/plasma/index.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="plasma-tool">
+<h1>PLASMA Tool<a class="headerlink" href="#plasma-tool" title="Link to this heading"></a></h1>
+<p>This page documents the <code class="docutils literal notranslate"><span class="pre">lotus-verify-plasma</span></code> verifier front-end in <code class="docutils literal notranslate"><span class="pre">tools/verifier/plasma/</span></code>.</p>
+<p><strong>Binary</strong>: <code class="docutils literal notranslate"><span class="pre">lotus-verify-plasma</span></code></p>
+<p><strong>Source</strong>: <code class="docutils literal notranslate"><span class="pre">tools/verifier/plasma/lotus-verify-plasma.cpp</span></code></p>
+<section id="analysis-modes">
+<h2>Analysis Modes<a class="headerlink" href="#analysis-modes" title="Link to this heading"></a></h2>
+<p><code class="docutils literal notranslate"><span class="pre">lotus-verify-plasma</span></code> supports two main analysis modes (plus pure reachability via <code class="docutils literal notranslate"><span class="pre">--reachability</span></code>):</p>
+<ol class="arabic simple">
+<li><p><strong>Native statement/instruction-wise mode (default)</strong>: Executes instruction-level transfers directly over C++ abstract domains (<code class="docutils literal notranslate"><span class="pre">Interval</span></code>, <code class="docutils literal notranslate"><span class="pre">Zone</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedZone</span></code>, <code class="docutils literal notranslate"><span class="pre">Octagon</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedOctagon</span></code>, <code class="docutils literal notranslate"><span class="pre">SplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">KnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">Congruence</span></code>, <code class="docutils literal notranslate"><span class="pre">Gauge</span></code>, reduced products, <code class="docutils literal notranslate"><span class="pre">MemoryPackedZone</span></code>, <code class="docutils literal notranslate"><span class="pre">MemoryPackedOctagon</span></code>, etc.) with <strong>no SMT solver</strong>. Fast and scalable across large interprocedural modules.</p></li>
+<li><p><strong>SymAbsAI SMT mode (``–symabs``)</strong>: Delegates whole-block / acyclic-fragment abstraction to <code class="docutils literal notranslate"><span class="pre">Verification/SymAbsAI</span></code> backed by Z3 (domains such as <code class="docutils literal notranslate"><span class="pre">Interval</span></code>, <code class="docutils literal notranslate"><span class="pre">Zones</span></code>, <code class="docutils literal notranslate"><span class="pre">NumRels</span></code>, <code class="docutils literal notranslate"><span class="pre">Congruence</span></code>, <code class="docutils literal notranslate"><span class="pre">Equality</span></code>, <code class="docutils literal notranslate"><span class="pre">BitMask/Single</span></code>, <code class="docutils literal notranslate"><span class="pre">RegionValues</span></code>, <code class="docutils literal notranslate"><span class="pre">MemRange</span></code>, <code class="docutils literal notranslate"><span class="pre">ValidRegion</span></code>). More expensive per query, often tighter inside complex bitvector fragments.</p></li>
+</ol>
+</section>
+<section id="basic-usage">
+<h2>Basic Usage<a class="headerlink" href="#basic-usage" title="Link to this heading"></a></h2>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># List every available Native and SymAbsAI domain</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>--list-domains
+
+<span class="c1"># Mode 1 (Native statement-wise, default)</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>input.bc<span class="w"> </span>--function<span class="o">=</span>foo<span class="w"> </span>--abstract-domain<span class="o">=</span>Zone
+./build/bin/lotus-verify-plasma<span class="w"> </span>input.bc<span class="w"> </span>--function<span class="o">=</span>foo<span class="w"> </span>--block<span class="o">=</span>loop.header<span class="w"> </span>--abstract-domain<span class="o">=</span>PackedOctagon
+
+<span class="c1"># Mode 1 (Native): interprocedural property checking with SeaDSA + backward refinement</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>input.bc<span class="w"> </span>--interprocedural<span class="w"> </span>--abstract-domain<span class="o">=</span>PackedZone<span class="w"> </span>--alias-analysis<span class="o">=</span>seadsa-ci<span class="w"> </span>--check<span class="o">=</span>memsafety<span class="w"> </span>--backward-refinement
+
+<span class="c1"># Switch fixpoint engine to Bourdoncle WTO</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>input.bc<span class="w"> </span>--engine<span class="o">=</span>wto<span class="w"> </span>--abstract-domain<span class="o">=</span>ZoneSplitWrapped
+
+<span class="c1"># Mode 2 (SymAbsAI / Z3 SMT)</span>
+./build/bin/lotus-verify-plasma<span class="w"> </span>input.bc<span class="w"> </span>--symabs<span class="w"> </span>--abstract-domain<span class="o">=</span><span class="s2">"Interval, Zones"</span><span class="w"> </span>--widening-delay<span class="o">=</span><span class="m">20</span><span class="w"> </span>--symabs-timeout<span class="o">=</span><span class="m">1000</span>
+</pre></div>
+</div>
+</section>
+<section id="important-options">
+<h2>Important Options<a class="headerlink" href="#important-options" title="Link to this heading"></a></h2>
+<section id="target-inspection">
+<h3>Target &amp; Inspection<a class="headerlink" href="#target-inspection" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">--function=&lt;name&gt;</span></code> selects the target function (default: <code class="docutils literal notranslate"><span class="pre">main</span></code> when present, otherwise the first defined function).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--block=&lt;label&gt;</span></code> analyzes paths to a named block (or <code class="docutils literal notranslate"><span class="pre">[idx]</span></code> / <code class="docutils literal notranslate"><span class="pre">#idx</span></code>) instead of function exit.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--interprocedural</span></code> traverses calls from <code class="docutils literal notranslate"><span class="pre">--entry</span></code> (default: <code class="docutils literal notranslate"><span class="pre">--function</span></code> / <code class="docutils literal notranslate"><span class="pre">main</span></code>); use <code class="docutils literal notranslate"><span class="pre">--entry=&lt;name[,name...]&gt;</span></code> for multiple entries.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--error-locations</span></code> (with <code class="docutils literal notranslate"><span class="pre">--interprocedural</span></code>) checks all module error sites (<code class="docutils literal notranslate"><span class="pre">__VERIFIER_error</span></code>, <code class="docutils literal notranslate"><span class="pre">abort</span></code>, <code class="docutils literal notranslate"><span class="pre">__assert_fail</span></code>, <code class="docutils literal notranslate"><span class="pre">llvm.trap</span></code>, etc.).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--list-functions</span></code>, <code class="docutils literal notranslate"><span class="pre">--list-blocks</span></code>, and <code class="docutils literal notranslate"><span class="pre">--list-domains</span></code> inspect available functions, blocks, and registered domains.</p></li>
+</ul>
+</section>
+<section id="mode-domain-engine">
+<h3>Mode, Domain &amp; Engine<a class="headerlink" href="#mode-domain-engine" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">--symabs</span></code> enables SMT-backed <code class="docutils literal notranslate"><span class="pre">SymAbsAI</span></code> mode (omit for Native statement-wise mode).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--abstract-domain=&lt;spec&gt;</span></code> chooses a Native domain (default <code class="docutils literal notranslate"><span class="pre">Interval</span></code>; e.g. <code class="docutils literal notranslate"><span class="pre">Zone</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedZone</span></code>, <code class="docutils literal notranslate"><span class="pre">Octagon</span></code>, <code class="docutils literal notranslate"><span class="pre">PackedOctagon</span></code>, <code class="docutils literal notranslate"><span class="pre">SplitWrapped</span></code>, <code class="docutils literal notranslate"><span class="pre">KnownBits</span></code>, <code class="docutils literal notranslate"><span class="pre">Congruence</span></code>, <code class="docutils literal notranslate"><span class="pre">Gauge</span></code>, <code class="docutils literal notranslate"><span class="pre">MemoryPackedZone</span></code>, <code class="docutils literal notranslate"><span class="pre">MemoryPackedOctagon</span></code>, <code class="docutils literal notranslate"><span class="pre">both</span></code>) or comma-separated <code class="docutils literal notranslate"><span class="pre">SymAbsAI</span></code> domains when <code class="docutils literal notranslate"><span class="pre">--symabs</span></code> is passed.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--reachability</span></code> reports reachability only.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--engine=regex|wto</span></code> chooses between the <code class="docutils literal notranslate"><span class="pre">RegexDAG</span></code> path-expression engine (default) and Bourdoncle WTO iteration.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--loop-widen-delay=&lt;N&gt;</span></code>, <code class="docutils literal notranslate"><span class="pre">--no-narrowing</span></code>, <code class="docutils literal notranslate"><span class="pre">--narrowing-iterations=&lt;N&gt;</span></code>, and <code class="docutils literal notranslate"><span class="pre">--no-thresholds</span></code> configure native loop fixpoint iteration.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--max-call-cache=&lt;N&gt;</span></code> bounds functional call summaries cached per callee; <code class="docutils literal notranslate"><span class="pre">--interprocedural-recursive</span></code> enables precise recursive SCC summarization.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--max-relational-vars=&lt;N&gt;</span></code> (default <code class="docutils literal notranslate"><span class="pre">512</span></code>), <code class="docutils literal notranslate"><span class="pre">--max-pack-size=&lt;N&gt;</span></code> (default <code class="docutils literal notranslate"><span class="pre">128</span></code>), <code class="docutils literal notranslate"><span class="pre">--max-partitions=&lt;N&gt;</span></code> (default <code class="docutils literal notranslate"><span class="pre">32</span></code>), and <code class="docutils literal notranslate"><span class="pre">--max-partition-key-vars=&lt;N&gt;</span></code> (default <code class="docutils literal notranslate"><span class="pre">8</span></code>) tune native domain capacity caps.</p></li>
+</ul>
+</section>
+<section id="preprocessing-memory-checking">
+<h3>Preprocessing, Memory &amp; Checking<a class="headerlink" href="#preprocessing-memory-checking" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">--preprocess</span></code> / <code class="docutils literal notranslate"><span class="pre">--no-preprocess</span></code> controls <code class="docutils literal notranslate"><span class="pre">VerificationPreprocess</span></code> passes before analysis (default: on), alongside <code class="docutils literal notranslate"><span class="pre">--devirt</span></code>, <code class="docutils literal notranslate"><span class="pre">--peel-loops</span></code>, and <code class="docutils literal notranslate"><span class="pre">--lower-unsigned-icmp</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--alias-analysis=&lt;variant&gt;</span></code> selects the alias backend for region memory: <code class="docutils literal notranslate"><span class="pre">seadsa-ci</span></code> (default), <code class="docutils literal notranslate"><span class="pre">seadsa</span></code>, <code class="docutils literal notranslate"><span class="pre">sparrow</span></code>, <code class="docutils literal notranslate"><span class="pre">sparrow-1cfa</span></code>, <code class="docutils literal notranslate"><span class="pre">sparrow-2cfa</span></code>, <code class="docutils literal notranslate"><span class="pre">dyck</span></code>, or <code class="docutils literal notranslate"><span class="pre">off</span></code>.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--check=&lt;spec&gt;</span></code> checks <code class="docutils literal notranslate"><span class="pre">assert</span></code>, <code class="docutils literal notranslate"><span class="pre">divzero</span></code>, <code class="docutils literal notranslate"><span class="pre">shift</span></code>, <code class="docutils literal notranslate"><span class="pre">overflow</span></code>, <code class="docutils literal notranslate"><span class="pre">uoverflow</span></code>, <code class="docutils literal notranslate"><span class="pre">null</span></code>, <code class="docutils literal notranslate"><span class="pre">bof</span></code>, <code class="docutils literal notranslate"><span class="pre">uaf</span></code>, <code class="docutils literal notranslate"><span class="pre">double-free</span></code>, <code class="docutils literal notranslate"><span class="pre">uninitialized-read</span></code>, <code class="docutils literal notranslate"><span class="pre">alignment</span></code>, <code class="docutils literal notranslate"><span class="pre">ptrcompare</span></code>, <code class="docutils literal notranslate"><span class="pre">memsafety</span></code>, <code class="docutils literal notranslate"><span class="pre">memory-all</span></code>, <code class="docutils literal notranslate"><span class="pre">runtime</span></code>, or <code class="docutils literal notranslate"><span class="pre">all</span></code>; <code class="docutils literal notranslate"><span class="pre">--check-verbose</span></code> prints <code class="docutils literal notranslate"><span class="pre">Safe</span></code> and <code class="docutils literal notranslate"><span class="pre">Unreachable</span></code> sites too.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--backward-refinement</span></code> (with <code class="docutils literal notranslate"><span class="pre">--backward-refinement-depth=&lt;N&gt;</span></code>) refines candidate warnings backwards along CFG predecessors.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--context-diagnosis</span></code> performs demand-driven calling-context diagnosis on interprocedural warning/error sites.</p></li>
+</ul>
+</section>
+<section id="symabs-specific-options">
+<h3>SymAbs-Specific Options<a class="headerlink" href="#symabs-specific-options" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">--represent-all</span></code> includes unnamed SSA instructions in the tracked state (enabled by default under <code class="docutils literal notranslate"><span class="pre">--check</span> <span class="pre">--symabs</span></code>).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--widening-delay=&lt;N&gt;</span></code> (default <code class="docutils literal notranslate"><span class="pre">20</span></code> in CLI <code class="docutils literal notranslate"><span class="pre">--symabs</span></code>) and <code class="docutils literal notranslate"><span class="pre">--widening-frequency=&lt;N&gt;</span></code> tune SMT widening.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--symabs-timeout=&lt;ms&gt;</span></code> sets the per-query Z3 timeout in milliseconds (default <code class="docutils literal notranslate"><span class="pre">1000</span></code>, <code class="docutils literal notranslate"><span class="pre">0</span></code> = unlimited).</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--no-validate-subset</span></code> disables strict LLVM subset checking in <code class="docutils literal notranslate"><span class="pre">--symabs</span></code> mode.</p></li>
+</ul>
+</section>
+<section id="diagnostics">
+<h3>Diagnostics<a class="headerlink" href="#diagnostics" title="Link to this heading"></a></h3>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">--log-level=none|error|warning|info|progress|debug|trace</span></code> and <code class="docutils literal notranslate"><span class="pre">--verbose</span></code> control logging and pretty-printed invariant output.</p></li>
+</ul>
+</section>
+</section>
+<section id="see-also">
+<h2>See Also<a class="headerlink" href="#see-also" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><a class="reference internal" href="../../../verification/plasma.html"><span class="doc">PLASMA</span></a> for the framework architecture, domain families, and C++ APIs.</p></li>
+<li><p><a class="reference internal" href="../symabs-ai/index.html"><span class="doc">SymAbsAI – Symbolic Abstraction + Abstract Interpretation</span></a> for <code class="docutils literal notranslate"><span class="pre">lotus-verify-symabs-ai</span></code>.</p></li>
+</ul>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="../clam/index.html" class="btn btn-neutral float-left" title="CLAM – Numerical Abstract Interpretation" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="../symabs-ai/index.html" class="btn btn-neutral float-right" title="SymAbsAI – Symbolic Abstraction + Abstract Interpretation" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2024-2026, ZJU Programming Languages and Automated Reasoning Group.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>

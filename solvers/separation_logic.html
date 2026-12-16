@@ -1,0 +1,295 @@
+
+
+<!DOCTYPE html>
+<html class="writer-html5" lang="en" data-content_root="../">
+<head>
+  <meta charset="utf-8" /><meta name="viewport" content="width=device-width, initial-scale=1" />
+
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Separation logic &mdash; Lotus Documentation</title>
+      <link rel="stylesheet" type="text/css" href="../_static/pygments.css?v=b86133f3" />
+      <link rel="stylesheet" type="text/css" href="../_static/css/theme.css?v=9edc463e" />
+
+  
+      <script src="../_static/jquery.js?v=5d32c60e"></script>
+      <script src="../_static/_sphinx_javascript_frameworks_compat.js?v=2cd50e6c"></script>
+      <script src="../_static/documentation_options.js?v=411a527d"></script>
+      <script src="../_static/doctools.js?v=9bcbadda"></script>
+      <script src="../_static/sphinx_highlight.js?v=dc90522c"></script>
+    <script src="../_static/js/theme.js"></script>
+    <link rel="index" title="Index" href="../genindex.html" />
+    <link rel="search" title="Search" href="../search.html" />
+    <link rel="next" title="WPDS (Weighted Pushdown Systems)" href="wpds.html" />
+    <link rel="prev" title="SMT (Satisfiability Modulo Theories)" href="smt.html" /> 
+</head>
+
+<body class="wy-body-for-nav"> 
+  <div class="wy-grid-for-nav">
+    <nav data-toggle="wy-nav-shift" class="wy-nav-side">
+      <div class="wy-side-scroll">
+        <div class="wy-side-nav-search" >
+
+          
+          
+          <a href="../index.html" class="icon icon-home">
+            Lotus
+              <img src="../_static/logo.svg" class="logo" alt="Logo"/>
+          </a>
+<div role="search">
+  <form id="rtd-search-form" class="wy-form" action="../search.html" method="get">
+    <input type="text" name="q" placeholder="Search docs" aria-label="Search docs" />
+    <input type="hidden" name="check_keywords" value="yes" />
+    <input type="hidden" name="area" value="default" />
+  </form>
+</div>
+        </div><div class="wy-menu wy-menu-vertical" data-spy="affix" role="navigation" aria-label="Navigation menu">
+              <p class="caption" role="heading"><span class="caption-text">User Guide</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/architecture.html">Architecture &amp; Major Components</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/quickstart.html">Getting Started</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/major_components.html">Major Components Overview</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/installation.html">Installation Guide</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/tutorials.html">Tutorials and Examples</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/bug_detection.html">Bug Detection with Lotus</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/pdg_query_language.html">PDG Query Language (Cypher)</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/property_based_slicing.html">Property-Based Slicing</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/verification_backends.html">Verification Driver Abstraction</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/instrumentation_passes.html">Instrumentation Passes</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../user_guide/troubleshooting.html">Troubleshooting and FAQ</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../tools/index.html">Command-Line Tools Reference</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Core Components</span></p>
+<ul class="current">
+<li class="toctree-l1"><a class="reference internal" href="../alias/index.html">Alias Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../analysis/index.html">Analysis Framework</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../annotation/index.html">Annotations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../apps/index.html">Applications</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../cfl/index.html">Context-Free Language Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../concurrency/index.html">Concurrency Analysis</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../dataflow/index.html">Data Flow Analysis Frameworks</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../ir/index.html">Intermediate Representations</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../optimization/index.html">Optimization</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../security/index.html">Security Components</a></li>
+<li class="toctree-l1 current"><a class="reference internal" href="index.html">Solvers</a><ul class="current">
+<li class="toctree-l2"><a class="reference internal" href="cudd.html">CUDD (Binary Decision Diagrams)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="automata.html">Nested Word Automata</a></li>
+<li class="toctree-l2"><a class="reference internal" href="smt.html">SMT (Satisfiability Modulo Theories)</a></li>
+<li class="toctree-l2 current"><a class="current reference internal" href="#">Separation logic</a><ul>
+<li class="toctree-l3"><a class="reference internal" href="#engine-selection">Engine selection</a></li>
+<li class="toctree-l3"><a class="reference internal" href="#how-the-convolution-engine-works">How the convolution engine works</a></li>
+</ul>
+</li>
+<li class="toctree-l2"><a class="reference internal" href="wpds.html">WPDS (Weighted Pushdown Systems)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="smtsampler.html">SMT Samplers</a></li>
+<li class="toctree-l2"><a class="reference internal" href="smtstabilizer.html">SMTStabilizer: SMT-LIB2 Normalization Library</a></li>
+<li class="toctree-l2"><a class="reference internal" href="symabs.html">SMT Formula Abstraction (SymAbs)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="staub.html">SMT Theory Arbitrage (STAUB)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="tuna.html">TUNA</a></li>
+<li class="toctree-l2"><a class="reference internal" href="stingx.html">Stingx — String Constraint Solver</a></li>
+<li class="toctree-l2"><a class="reference internal" href="egraph.html">Lotus EGraph: Equality Saturation Engine</a></li>
+<li class="toctree-l2"><a class="reference internal" href="egraphs_simp.html">E-Graph Quantifier Simplification (EGraphsSimp)</a></li>
+<li class="toctree-l2"><a class="reference internal" href="fpsolve.html">FPsolve — Fixed-Point Equation Solver</a></li>
+<li class="toctree-l2"><a class="reference internal" href="libsmt.html">LIBSMT — SMT Solver Abstraction Layer</a></li>
+<li class="toctree-l2"><a class="reference internal" href="datalog.html">Native C++ Datalog</a></li>
+<li class="toctree-l2"><a class="reference internal" href="index.html#third-party-libraries">Third-Party Libraries</a></li>
+</ul>
+</li>
+<li class="toctree-l1"><a class="reference internal" href="../symbolic_execution/index.html">Symbolic Execution</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../transform/index.html">Transforms</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../utils/index.html">Utilities</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../verification/index.html">Verification</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../checker/index.html">Checker Framework</a></li>
+</ul>
+<p class="caption" role="heading"><span class="caption-text">Developer Documentation</span></p>
+<ul>
+<li class="toctree-l1"><a class="reference internal" href="../developer/api_reference.html">API Reference</a></li>
+<li class="toctree-l1"><a class="reference internal" href="../developer/developer_guide.html">Developer Guide</a></li>
+</ul>
+
+        </div>
+      </div>
+    </nav>
+
+    <section data-toggle="wy-nav-shift" class="wy-nav-content-wrap"><nav class="wy-nav-top" aria-label="Mobile navigation menu" >
+          <i data-toggle="wy-nav-top" class="fa fa-bars"></i>
+          <a href="../index.html">Lotus</a>
+      </nav>
+
+      <div class="wy-nav-content">
+        <div class="rst-content">
+          <div role="navigation" aria-label="Page navigation">
+  <ul class="wy-breadcrumbs">
+      <li><a href="../index.html" class="icon icon-home" aria-label="Home"></a></li>
+          <li class="breadcrumb-item"><a href="index.html">Solvers</a></li>
+      <li class="breadcrumb-item active">Separation logic</li>
+      <li class="wy-breadcrumbs-aside">
+            <a href="../_sources/solvers/separation_logic.rst.txt" rel="nofollow"> View page source</a>
+      </li>
+  </ul>
+  <hr/>
+</div>
+          <div role="main" class="document" itemscope="itemscope" itemtype="http://schema.org/Article">
+           <div itemprop="articleBody">
+             
+  <section id="separation-logic">
+<h1>Separation logic<a class="headerlink" href="#separation-logic" title="Link to this heading"></a></h1>
+<p>Build the command-line solver with
+<code class="docutils literal notranslate"><span class="pre">cmake</span> <span class="pre">--build</span> <span class="pre">build</span> <span class="pre">--target</span> <span class="pre">lotus-solver-sep</span></code>. It reads SMT-LIB from a
+file or standard input. For example:</p>
+<div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="gp">$ </span>build/bin/lotus-solver-sep<span class="w"> </span>--sep-engine<span class="o">=</span>convolution<span class="w"> </span>--produce-models<span class="w"> </span>example.smt2
+</pre></div>
+</div>
+<div class="highlight-smtlib notranslate"><div class="highlight"><pre><span></span>(set-logic QF_ALL)
+(declare-heap (Int Int))
+(declare-const x Int)
+(declare-const y Int)
+(assert (sep (pto x 10) (pto y 20)))
+(assert (wand (pto x 42) false))
+(check-sat)
+(get-model)
+</pre></div>
+</div>
+<p>This is satisfiable: the heap already owns <code class="docutils literal notranslate"><span class="pre">x</span></code>, so no disjoint extension
+can contain the requested cell. Adding <code class="docutils literal notranslate"><span class="pre">(assert</span> <span class="pre">(=</span> <span class="pre">x</span> <span class="pre">y))</span></code> before the check
+makes the separating conjunction impossible.</p>
+<section id="engine-selection">
+<h2>Engine selection<a class="headerlink" href="#engine-selection" title="Link to this heading"></a></h2>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">--sep-engine=cegar</span></code> (default): Z3 heap labels and counterexample-guided
+refinement. The options <code class="docutils literal notranslate"><span class="pre">--sep-min-refine</span></code> and <code class="docutils literal notranslate"><span class="pre">--sep-pre-skolem-emp</span></code>
+belong to this path.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--sep-engine=convolution</span></code>: use heap convolution for quantifier-free
+formulas, including arbitrary nesting of Boolean connectives, <code class="docutils literal notranslate"><span class="pre">sep</span></code> and
+<code class="docutils literal notranslate"><span class="pre">wand</span></code>. Explicit quantifiers and unsupported spatial contexts return
+<code class="docutils literal notranslate"><span class="pre">unknown</span></code>. There is no implicit switch to the other algorithm.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--sep-engine=auto</span></code>: try convolution and retry the original problem with
+CEGAR on <code class="docutils literal notranslate"><span class="pre">unknown</span></code>. Pure queries with no declared heap use Z3 directly.</p></li>
+</ul>
+<p>Choose a convolution method explicitly. There is no density threshold
+or automatic change of method, even with <code class="docutils literal notranslate"><span class="pre">--sep-engine=auto</span></code>.</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">--sep-convolution-method=dense</span></code> (default) computes a truth table over
+the entire abstract heap space using ranked transforms.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--sep-convolution-method=sparse</span></code> computes unions of products of allowed
+digits and anonymous count intervals. It works well when a few such
+products describe the satisfying heaps or their complement.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">--sep-convolution-singleton</span></code> (default on) keeps exact heaps such as
+<code class="docutils literal notranslate"><span class="pre">emp</span></code>, points-to and their separating products as digit vectors.
+Joining two of them needs no table, even if the mixed-radix index
+would overflow. Dense star with one fixed operand and dense wand with
+a fixed antecedent use direct shifts. Use <code class="docutils literal notranslate"><span class="pre">--no-sep-convolution-singleton</span></code>
+to measure either method without the shortcut.</p></li>
+</ul>
+<div class="highlight-console notranslate"><div class="highlight"><pre><span></span><span class="gp">$ </span>build/bin/lotus-solver-sep<span class="w"> </span>--sep-engine<span class="o">=</span>convolution<span class="w"> </span>--sep-convolution-method<span class="o">=</span>sparse<span class="w"> </span>example.smt2
+<span class="gp">$ </span>build/bin/lotus-solver-sep<span class="w"> </span>--sep-engine<span class="o">=</span>convolution<span class="w"> </span>--sep-convolution-method<span class="o">=</span>dense<span class="w"> </span>--no-sep-convolution-singleton<span class="w"> </span>example.smt2
+</pre></div>
+</div>
+<p>The same options work in SMT-LIB and through <code class="docutils literal notranslate"><span class="pre">lotus::sep::Solver</span></code>,
+<code class="docutils literal notranslate"><span class="pre">Z3SepSolver</span></code> and the LIBSMT bridge. Set them before checking:</p>
+<div class="highlight-smtlib notranslate"><div class="highlight"><pre><span></span>(set-option :sep-engine convolution)
+(set-option :sep-convolution-method sparse)
+(set-option :sep-convolution-singleton true)
+(set-option :sep-convolution-max-states 65536)
+</pre></div>
+</div>
+<div class="highlight-cpp notranslate"><div class="highlight"><pre><span></span><span class="n">solver</span><span class="p">.</span><span class="n">setOption</span><span class="p">(</span><span class="s">"sep-engine"</span><span class="p">,</span><span class="w"> </span><span class="s">"convolution"</span><span class="p">);</span>
+<span class="n">solver</span><span class="p">.</span><span class="n">setOption</span><span class="p">(</span><span class="s">"sep-convolution-method"</span><span class="p">,</span><span class="w"> </span><span class="s">"sparse"</span><span class="p">);</span>
+<span class="n">solver</span><span class="p">.</span><span class="n">setOption</span><span class="p">(</span><span class="s">"sep-convolution-singleton"</span><span class="p">,</span><span class="w"> </span><span class="s">"true"</span><span class="p">);</span>
+<span class="n">solver</span><span class="p">.</span><span class="n">setOption</span><span class="p">(</span><span class="s">"sep-convolution-max-states"</span><span class="p">,</span><span class="w"> </span><span class="s">"65536"</span><span class="p">);</span>
+<span class="n">solver</span><span class="p">.</span><span class="n">setOption</span><span class="p">(</span><span class="s">"produce-models"</span><span class="p">,</span><span class="w"> </span><span class="s">"true"</span><span class="p">);</span>
+</pre></div>
+</div>
+<p>The budget ranges from 1 to 1,048,576 (default 65,536). It limits states
+per materialized dense table or boxes per intermediate sparse union.
+It does not limit the implicit number of heaps covered by a sparse box.
+The solver also limits anonymous counts to 4,096, shared table caching to
+64 MiB, and background candidates to 4,096. Materializing a model with more
+than 4,096 anonymous cells is unsupported. Exhausting a limit returns
+<code class="docutils literal notranslate"><span class="pre">unknown</span></code>; use <code class="docutils literal notranslate"><span class="pre">Result::getUnknownExplanation()</span></code> for details.</p>
+</section>
+<section id="how-the-convolution-engine-works">
+<h2>How the convolution engine works<a class="headerlink" href="#how-the-convolution-engine-works" title="Link to this heading"></a></h2>
+<p>Z3 solves the required pure conjuncts and proposes an interpretation.
+Location terms are grouped by equality, excluding the distinguished nil
+value. Each address has one digit: absent, a data value tested there, or
+an untested value if the sort admits one. Thus repeated addresses share
+both ownership and data. If no heap works, Lotus blocks the observed
+pure truth values, nil tests, address partition and per-address data
+equalities together, rather than excluding only concrete numerals.
+On success it can ask Z3 for witnesses under the same observations.</p>
+<p>Anonymous locations have no individually observable content. Let <em>k</em> be
+one for an empty-heap or points-to test, zero for pure atoms, the maximum
+of child bounds for Boolean operators, and their sum for spatial operators.
+Only allocated and free anonymous counts up to <em>k</em> can be distinguished:
+a split divides allocated cells, while an extension divides free cells.
+When dividing a count above the sum of the child thresholds, one can
+preserve all counts below their thresholds and assign the surplus to a
+saturated part. This works in either direction. Consequently an infinite
+domain uses saturating addition at <em>k</em>. A finite domain with <em>a</em> anonymous
+slots uses a representative capacity of min(<em>a</em>, 2*k*), with ordinary
+addition and no overflow. This preserves both nearly empty and nearly full
+heaps. Uninterpreted sorts use the extensible-domain convention for
+quantifier-free problems; Boolean and bit-vector sorts have fixed capacity.</p>
+<p>For each named heap, the forward transform sums over its subheaps, grouped
+by rank (number of allocated named addresses). Multiplying and inverting
+these sums selects pairs with exactly that union. Retaining only the
+union’s rank excludes overlaps. With the left operand fixed, call this
+integer linear map C. Star tests whether C applied to the right operand
+is positive. Wand applies the transpose of C to the complement of the
+right operand and tests for zero: every counted pair is a disjoint
+extension violating the consequent. Only the arithmetic part of the
+circuit is transposed.</p>
+<p>With <em>r</em> named addresses, <em>b</em> anonymous count states and <em>N</em> total heap
+states, a dense binary spatial operator takes O((r+1)² b N) arithmetic operations
+and O((r+1) N) temporary words. This bound is per Z3 interpretation,
+not for the full symbolic search. Counts use unsigned modular arithmetic:
+a fixed heap has at most N violating extensions. A star result has at
+most 2^r named splits and b(b+1)/2 anonymous splits. Since 2^r b ≤ N,
+the final count fits in 32 bits at the hard limits N ≤ 2²⁰ and b ≤ 4097.
+Intermediate unsigned wraparound preserves that final count.</p>
+<p>Sparse negation toggles a complement flag. When positive boxes are
+needed, subtraction splits a box along the first coordinate outside
+the excluded region. Star enumerates compatible pairs of boxes and
+computes their disjoint unions coordinate by coordinate. Wand pairs
+the antecedent with the <em>complement</em> of the consequent, computes the
+inverse images of these unions, and complements the resulting set of
+counterexamples. For example, <code class="docutils literal notranslate"><span class="pre">(sep</span> <span class="pre">(pto</span> <span class="pre">x</span> <span class="pre">1)</span> <span class="pre">true)</span></code> constrains only
+the digit at x. All other digits remain free in one box. Pair products
+cost O(p q D) for p and q explicit boxes and D the sum of named radices
+plus one. Complement expansion and intermediate unions can still grow
+exponentially.</p>
+</section>
+</section>
+
+
+           </div>
+          </div>
+          <footer><div class="rst-footer-buttons" role="navigation" aria-label="Footer">
+        <a href="smt.html" class="btn btn-neutral float-left" title="SMT (Satisfiability Modulo Theories)" accesskey="p" rel="prev"><span class="fa fa-arrow-circle-left" aria-hidden="true"></span> Previous</a>
+        <a href="wpds.html" class="btn btn-neutral float-right" title="WPDS (Weighted Pushdown Systems)" accesskey="n" rel="next">Next <span class="fa fa-arrow-circle-right" aria-hidden="true"></span></a>
+    </div>
+
+  <hr/>
+
+  <div role="contentinfo">
+    <p>&#169; Copyright 2024-2026, ZJU Programming Languages and Automated Reasoning Group.</p>
+  </div>
+
+  Built with <a href="https://www.sphinx-doc.org/">Sphinx</a> using a
+    <a href="https://github.com/readthedocs/sphinx_rtd_theme">theme</a>
+    provided by <a href="https://readthedocs.org">Read the Docs</a>.
+   
+
+</footer>
+        </div>
+      </div>
+    </section>
+  </div>
+  <script>
+      jQuery(function () {
+          SphinxRtdTheme.Navigation.enable(true);
+      });
+  </script> 
+
+</body>
+</html>
