@@ -1,13 +1,12 @@
 #pragma once
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
-#include "Concurrency/API/ThreadAPI.h"
 #include "Concurrency/CUDA/CUDAAbstractState.h"
 #include "Concurrency/CUDA/CUDAMemoryModel.h"
 #include "Concurrency/CUDA/CUDASymbolicModel.h"
 
 #include <array>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -15,7 +14,16 @@
 
 #include <llvm/ADT/SmallVector.h>
 #include <llvm/IR/Instructions.h>
-#include <llvm/IR/Module.h>
+
+class ThreadAPI;
+
+namespace llvm {
+class Module;
+} // namespace llvm
+
+namespace lotus {
+class AliasAnalysisWrapper;
+} // namespace lotus
 
 namespace concurrency::cuda {
 
@@ -345,6 +353,8 @@ public:
                         DeviceConfig config = DeviceConfig{});
   explicit CUDAAnalysis(llvm::Module &module,
                         DeviceConfig config = DeviceConfig{});
+  CUDAAnalysis(CUDAAnalysis &&) noexcept;
+  ~CUDAAnalysis();
 
   void runAnalysis();
 

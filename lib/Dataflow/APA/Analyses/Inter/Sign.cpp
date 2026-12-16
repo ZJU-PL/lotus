@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/Sign.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallPtrSet.h"
 #include "llvm/ADT/SmallVector.h"
@@ -16,7 +18,6 @@
 #include "Dataflow/APA/LLVM/AliasClobberCache.h"
 #include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
-#include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include <limits>
 #include <memory>
@@ -922,8 +923,8 @@ runInterSummaryElimSign(llvm::Function *Entry, const AliasOracle &Alias,
     ICF = OwnedICF.get();
   }
   InterSignProblem Problem(Entry, Alias, ICF);
-  ForwardInterSummarySolver<InterSignAnalysisTypes,
-                            kDefaultInterElimSignCallStringLength>
+  InstructionSummarySolver<InterSignAnalysisTypes,
+                           kDefaultInterElimSignCallStringLength>
       Solver(Problem, Options);
   auto Status = Solver.solve();
   if (const auto *Result = Solver.getResults())

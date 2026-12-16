@@ -6,7 +6,7 @@
 
 #pragma once
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AAConfig.h"
 
 #include <cstdint>
 

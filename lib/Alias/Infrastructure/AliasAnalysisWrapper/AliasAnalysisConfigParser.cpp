@@ -7,7 +7,7 @@
  * for command-line tools and configuration files.
  */
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AAConfig.h"
 
 #include <algorithm>
 #include <cctype>

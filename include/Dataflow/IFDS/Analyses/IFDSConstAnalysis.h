@@ -8,7 +8,6 @@
 
 #pragma once
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Dataflow/IFDS/Core/IFDSFramework.h"
 
 #include <set>

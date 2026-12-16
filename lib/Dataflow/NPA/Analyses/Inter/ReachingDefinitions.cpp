@@ -10,6 +10,8 @@
 
 namespace npa {
 
+extern template struct NPASolver<GenKillTransformer>;
+
 // Analysis Policy for Reaching Definitions (Gen/Kill)
 class RDAnalysis {
 public:

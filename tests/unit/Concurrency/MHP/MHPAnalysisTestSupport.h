@@ -12,7 +12,7 @@
 
 using namespace llvm;
 using namespace mhp;
-using namespace lotus;
+using lotus::HappensBeforeAnalysis;
 using namespace lotus::unittest;
 
 class MHPAnalysisTest : public lotus::unittest::LlvmModuleTest {};

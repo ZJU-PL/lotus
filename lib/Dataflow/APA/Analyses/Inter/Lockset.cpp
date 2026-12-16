@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/Lockset.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"
@@ -7,7 +9,6 @@
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
 #include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
-#include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include <limits>
 
@@ -247,8 +248,8 @@ runInterSummaryElimLockset(llvm::Function *Entry,
   }
 
   InterElimLocksetProblem Problem(Entry, ICF);
-  ForwardInterSummarySolver<InterLocksetAnalysisTypes,
-                            kDefaultInterElimLocksetCallStringLength>
+  InstructionSummarySolver<InterLocksetAnalysisTypes,
+                           kDefaultInterElimLocksetCallStringLength>
       Solver(Problem, Options);
   auto Status = Solver.solve();
   if (const auto *Res = Solver.getResults()) {

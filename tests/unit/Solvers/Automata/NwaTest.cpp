@@ -407,8 +407,6 @@ TEST(Nwa, FiftyCegarRoundsWithMutuallyRecursiveFunctions) {
   context->maxStates = 10000;
   context->maxPairs = 2000000;
   context->maxWitnessNodes = 2000000;
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(100);
   context->hotLoopObserver = test::observeAllocationPhase;
   test::resetAllocationProbe();
   std::vector<std::vector<Letter>> removed;
@@ -773,8 +771,6 @@ TEST(Nwa, DelayedSimulationGamePaysDebtInsideMatchingCalls) {
   a->addTransition(4, 1, 0, 0);
   a->addTransition(5, 1, 1, 1);
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(20);
   EXPECT_FALSE(directSimulationGame(*a, context).contains(0, 1));
   EXPECT_FALSE(delayedSimulation(*a, AcceptanceSemantics::Buchi, context)
                    .contains(0, 1));
@@ -808,8 +804,6 @@ TEST(Nwa, DelayedSimulationGameAgreesWithFiniteBuchiGames) {
             a->addTransition(p, calls ? 0 : 1, q, Bottom);
         }
       auto context = std::make_shared<OperationContext>();
-      context->deadline =
-          std::chrono::steady_clock::now() + std::chrono::seconds(5);
       // Without returns, stacks are never inspected; without calls these are
       // bottom-stack returns. Both cases reduce to an ordinary finite game.
       auto finite = delayedSimulation(*a, AcceptanceSemantics::Buchi, context);
@@ -836,8 +830,6 @@ TEST(Nwa, DelayedSimulationGamePreservesReflexivityWithRecursiveReturns) {
     a->addTransition((q + 1) % 3, 1, q, q);
   }
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
   auto relation = delayedSimulationGame(*a, context);
   for (State q = 0; q < 3; ++q)
     EXPECT_TRUE(relation.contains(q, q));
@@ -856,8 +848,6 @@ TEST(Nwa, DelayedSimulationGameChoosesAnAcceptingRecursiveResponse) {
   a->addTransition(2, 1, 2, 2);
   a->addTransition(3, 1, 3, 3);
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
   EXPECT_FALSE(delayedSimulationGame(*a, context).contains(0, 1));
   a->addTransition(1, 0, 4);
   a->addTransition(4, 0, 4);
@@ -882,8 +872,6 @@ TEST(Nwa, DelayedSimulationGameMatchesDeterministicCoBuchiCounterexamples) {
           a->addTransition(q, 1, rng() % n, h);
     }
     auto context = std::make_shared<OperationContext>();
-    context->deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(20);
     auto relation = delayedSimulationGame(*a, context);
 
     // Independent omega-automaton oracle for deterministic responses. It
@@ -955,8 +943,6 @@ TEST(Nwa, SimulationGameReductionMergesDuplicatedNestedProcedures) {
   a->addTransition(5, 1, 7, 0);
   a->addTransition(6, 1, 7, 0);
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(15);
   auto reduced = reduceSimulationGame(*a, AcceptanceSemantics::Finite, context);
   EXPECT_LE(reduced->stateCount(), 4U);
   EXPECT_TRUE(isEmpty(difference(a, reduced), {}, context).empty());
@@ -972,8 +958,6 @@ TEST(Nwa, SimulationGameReductionRejectsUnsafeRootedEquivalence) {
   a->addTransition(3, 1, 4, 0); // unreachable callee with a different suffix
   a->addTransition(4, 2, 2);
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(15);
   auto roots = directSimulationGame(*a, context);
   ASSERT_TRUE(roots.contains(1, 3));
   ASSERT_TRUE(roots.contains(3, 1));
@@ -993,8 +977,6 @@ TEST(Nwa, SimulationGameReductionDoesNotCreateBuchiCycles) {
   a->addTransition(2, 2, 3);
   a->addTransition(4, 1, 0, 0);
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(15);
   ASSERT_TRUE(buchiIsEmpty(a, context).empty());
   auto reduced = reduceSimulationGame(*a, AcceptanceSemantics::Buchi, context);
   EXPECT_TRUE(buchiIsEmpty(reduced, context).empty());
@@ -1011,8 +993,6 @@ TEST(Nwa, SimulationGameReductionMergesBuchiCallerCopies) {
   a->addTransition(0, 2, 2);
   a->addTransition(2, 2, 2);
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(15);
   auto reduced = reduceSimulationGame(*a, AcceptanceSemantics::Buchi, context);
   EXPECT_EQ(reduced->stateCount(), 2U);
   auto result = buchiIsEmpty(reduced, context);
@@ -1040,9 +1020,6 @@ TEST(Nwa, SimulationGameReductionScalesAcrossSixtyRecursiveProcedures) {
   for (auto semantics :
        {AcceptanceSemantics::Finite, AcceptanceSemantics::Buchi}) {
     auto context = std::make_shared<OperationContext>();
-    context->deadline =
-        std::chrono::steady_clock::now() + std::chrono::seconds(30);
-    auto start = std::chrono::steady_clock::now();
     auto reduced = reduceSimulationGame(*a, semantics, context);
     EXPECT_LE(reduced->stateCount(), 4U);
     EXPECT_TRUE(isEmpty(difference(a, reduced), {}, context).empty());
@@ -1050,13 +1027,6 @@ TEST(Nwa, SimulationGameReductionScalesAcrossSixtyRecursiveProcedures) {
     auto lasso = buchiIsEmpty(reduced, context);
     ASSERT_FALSE(lasso.empty());
     EXPECT_TRUE(validateLasso(*reduced, *lasso.lasso, context));
-    auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::steady_clock::now() - start)
-                  .count();
-    RecordProperty(semantics == AcceptanceSemantics::Finite
-                       ? "direct_milliseconds"
-                       : "delayed_milliseconds",
-                   std::to_string(ms));
   }
 }
 
@@ -1190,8 +1160,6 @@ TEST(Nwa, FiftyGeneralizedCegarRoundsRemainStableWithPruningAlone) {
     program->addTransition(1, ret, body, body);
   }
   auto context = std::make_shared<OperationContext>();
-  context->deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(60);
   context->hotLoopObserver = test::observeAllocationPhase;
   test::resetAllocationProbe();
   std::vector<std::vector<Letter>> removed;

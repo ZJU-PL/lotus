@@ -421,7 +421,7 @@ private:
   IFDSIDESolverConfig m_config;
   IFDSIDESolverStatistics m_statistics;
   SolverGraphContext<Fact, Problem> m_graph_context;
-  std::unique_ptr<lotus::AliasAnalysisWrapper> m_owned_alias_analysis;
+  detail::OwnedAliasAnalysis m_owned_alias_analysis;
   bool m_injected_alias_analysis = false;
 
   // Bounded solver state (0 = unbounded)

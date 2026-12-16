@@ -1,6 +1,6 @@
 #pragma once
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AAConfig.h"
 #include "Analysis/CFG/SparseControlFlow.h"
 #include "Analysis/CallGraph/CallGraph.h"
 #include "Annotation/Taint/TaintConfigParser.h"
@@ -9,6 +9,7 @@
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/IR/InstrTypes.h>
 
 #include <functional>
 #include <memory>
@@ -17,11 +18,27 @@
 #include <vector>
 
 namespace lotus {
+class AliasAnalysisWrapper;
 class DIBasedTypeHierarchy;
 class LLVMVFTableProvider;
 } // namespace lotus
 
 namespace ifds {
+
+// Keep wrapper construction, destruction and queries out of the solver
+// templates. Both session-backed and standalone solvers use this interface.
+namespace detail {
+struct AliasDeleter {
+  void operator()(lotus::AliasAnalysisWrapper *aa) const noexcept;
+};
+using OwnedAliasAnalysis =
+    std::unique_ptr<lotus::AliasAnalysisWrapper, AliasDeleter>;
+OwnedAliasAnalysis make_alias_analysis(const llvm::Module &module,
+                                       const lotus::AAConfig &config);
+bool alias_initialized(const lotus::AliasAnalysisWrapper *aa);
+bool may_alias(lotus::AliasAnalysisWrapper &aa, const llvm::Value *a,
+               const llvm::Value *b);
+} // namespace detail
 
 struct CalleeTargets {
   std::vector<const llvm::Function *> functions;

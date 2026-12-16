@@ -16,6 +16,8 @@
 
 namespace npa {
 
+extern template struct NPASolver<TaintTransformer>;
+
 namespace {
 
 class UninitializedInfo {

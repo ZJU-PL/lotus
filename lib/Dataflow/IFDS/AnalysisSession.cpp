@@ -1,5 +1,6 @@
 #include "Dataflow/IFDS/Core/AnalysisSession.h"
 
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Analysis/CFG/ExternCallbackModel.h"
 #include "Analysis/CFG/GlobalCtorsDtorsModel.h"
 #include "Analysis/CallGraph/CallGraphBuilder.h"
@@ -15,6 +16,27 @@
 #include <unordered_set>
 
 namespace ifds {
+namespace detail {
+void AliasDeleter::operator()(lotus::AliasAnalysisWrapper *aa) const noexcept {
+  delete aa;
+}
+
+OwnedAliasAnalysis make_alias_analysis(const llvm::Module &module,
+                                       const lotus::AAConfig &config) {
+  return OwnedAliasAnalysis(new lotus::AliasAnalysisWrapper(
+      const_cast<llvm::Module &>(module), config));
+}
+
+bool alias_initialized(const lotus::AliasAnalysisWrapper *aa) {
+  return aa && aa->isInitialized();
+}
+
+bool may_alias(lotus::AliasAnalysisWrapper &aa, const llvm::Value *a,
+               const llvm::Value *b) {
+  return aa.mayAlias(a, b);
+}
+} // namespace detail
+
 namespace {
 AnalysisSession::Options prepare(llvm::Module &module,
                                  AnalysisSession::Options options) {

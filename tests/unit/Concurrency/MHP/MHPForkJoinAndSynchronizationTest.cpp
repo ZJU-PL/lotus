@@ -4,6 +4,8 @@
  */
 #include "MHPAnalysisTestSupport.h"
 
+#include "Concurrency/LockSet/LockSetAnalysis.h"
+
 TEST_F(MHPAnalysisTest, ForkJoinOrdering) {
   const char *source = R"(
     declare i32 @pthread_create(i8*, i8*, i8* (i8*)*, i8*)

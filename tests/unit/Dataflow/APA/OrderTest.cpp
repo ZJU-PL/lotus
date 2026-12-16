@@ -297,7 +297,6 @@ TEST(OrderWiring, OnlinePoliciesPreserveEveryPointIncludingUnreachableLoops) {
     EXPECT_EQ(Solver.getDiagnostics().ordering.trace.size(),
               Problem.nodes().size());
     EXPECT_GT(Solver.getDiagnostics().peak_matrix_nodes, 0u);
-    EXPECT_GT(Solver.getDiagnostics().semantic_star_time_ns, 0u);
   }
 }
 

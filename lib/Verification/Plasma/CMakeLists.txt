@@ -53,6 +53,7 @@ set(PLASMA_SOURCES
   SymAbs/SymAbsCallSummarizer.cpp
   SymAbs/PlasmaSymAbsDomain.cpp
   # Checker (type-erased block checker, SymAbs checker, split domain TUs)
+  Checker/ContextDiagnosis.cpp
   Checker/NativeBlockChecker.cpp
   Checker/SymAbsPropertyChecker.cpp
   Checker/PropertyCheckerBasicDomains.cpp

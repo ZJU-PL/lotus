@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Intra/Reachability.h"
 
+#include "../SolverKernels.h"
+
 #include "Dataflow/APA/Baseline/TranslAPA/Driver.h"
 
 namespace elimination {

@@ -21,27 +21,11 @@
 
 namespace elimination {
 
-// Forward context-sensitive interprocedural solver based on one global graph of
-// path-summary equations. Nodes are instruction/context pairs. Edges are
-// first-class interprocedural transfer atoms, so calls are represented as:
-//
-//   callsite --RawNormal.CallEntry--> callee entry
-//   callsite --RawNormal.CallToRet--> return site
-//   callee exit --RawNormal.ReturnExit--> return site
-//
-// The resulting equation graph is solved with PathSummaryEquationSolver, which
-// closes recursive SCCs with Star expressions and evaluates SCCs in dependency
-// order.
-template <typename AnalysisTypesT, unsigned K>
-class ForwardInterSummarySolver final {
-public:
-  using ProblemTy = InterEliminationProblem<AnalysisTypesT>;
-  using fact_t = typename AnalysisTypesT::fact_t;
-  using n_t = typename AnalysisTypesT::n_t;
-  using f_t = typename AnalysisTypesT::f_t;
-  using transfer_t = typename AnalysisTypesT::transfer_t;
-  using i_t = typename AnalysisTypesT::i_t;
-  using result_t = InterDataFlowResultT<K, fact_t, transfer_t, n_t>;
+namespace detail {
+// Identical node and context types can share the equation graph regardless of
+// which facts the client will eventually compute from its path expressions.
+template <typename NodeT, unsigned K> struct SummaryContext {
+  using n_t = NodeT;
   using Context = mono::CallStringCTX<n_t, K>;
 
   struct ContextKey final {
@@ -68,8 +52,36 @@ public:
       return H;
     }
   };
+};
+} // namespace detail
 
-  using atom_t = InterSummaryTransferAtom<AnalysisTypesT>;
+// Forward context-sensitive interprocedural solver based on one global graph of
+// path-summary equations. Nodes are instruction/context pairs. Edges are
+// first-class interprocedural transfer atoms, so calls are represented as:
+//
+//   callsite --RawNormal.CallEntry--> callee entry
+//   callsite --RawNormal.CallToRet--> return site
+//   callee exit --RawNormal.ReturnExit--> return site
+//
+// The resulting equation graph is solved with PathSummaryEquationSolver, which
+// closes recursive SCCs with Star expressions and evaluates SCCs in dependency
+// order.
+template <typename AnalysisTypesT, unsigned K,
+          typename AtomT = InterSummaryTransferAtom<AnalysisTypesT>>
+class ForwardInterSummarySolver final {
+public:
+  using ProblemTy = InterEliminationProblem<AnalysisTypesT>;
+  using fact_t = typename AnalysisTypesT::fact_t;
+  using n_t = typename AnalysisTypesT::n_t;
+  using f_t = typename AnalysisTypesT::f_t;
+  using transfer_t = typename AnalysisTypesT::transfer_t;
+  using i_t = typename AnalysisTypesT::i_t;
+  using result_t = InterDataFlowResultT<K, fact_t, transfer_t, n_t>;
+  using Context = mono::CallStringCTX<n_t, K>;
+  using ContextKey = typename detail::SummaryContext<n_t, K>::ContextKey;
+  using ContextKeyHash = typename detail::SummaryContext<n_t, K>::ContextKeyHash;
+
+  using atom_t = AtomT;
   using summary_graph_t = PathSummaryEquationGraph<ContextKey, atom_t>;
   using expr_ref_t = typename summary_graph_t::expr_ref_t;
 
@@ -378,7 +390,7 @@ private:
     }
 
     for (const auto &Entry : Summary.summaries()) {
-      InterSummaryTransferEvaluator<AnalysisTypesT, K> Evaluator(
+      InterSummaryTransferEvaluator<AnalysisTypesT, K, atom_t> Evaluator(
           Problem, *ICF, Result, Entry.first.Ctx, nullptr, effectiveContextK());
       auto In = Evaluator.evaluateExpr(Entry.second, InitialFact);
       DiagnosticsValue.semantic_star_time_ns += Evaluator.semanticStarTimeNs();

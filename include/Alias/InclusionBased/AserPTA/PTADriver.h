@@ -21,7 +21,22 @@
 #include <llvm/IR/Module.h>
 #include <llvm/Pass.h>
 
+#include <type_traits>
+
 namespace aser {
+
+namespace detail {
+// SolverBase supplies a shared query interface. Keep supporting custom
+// solvers that provide the queries directly.
+template <typename Solver, typename = void> struct DriverModRefInput {
+  using type = Solver;
+};
+
+template <typename Solver>
+struct DriverModRefInput<Solver, std::void_t<typename Solver::SolverResultTy>> {
+  using type = typename Solver::SolverResultTy;
+};
+} // namespace detail
 
 /// @brief LLVM module pass that drives pointer analysis execution.
 /// @tparam PTASolver The pointer analysis solver type to use.
@@ -54,7 +69,8 @@ public:
     ptaPass.analyze(&M, "main", options);
 
     if (dumpModRef) {
-      ModRefAnalysis<PTASolver> modRef(*ptaPass.getPTA(), specMgr);
+      using Input = typename detail::DriverModRefInput<PTASolver>::type;
+      ModRefAnalysis<Input> modRef(*ptaPass.getPTA(), specMgr);
       modRef.dump(llvm::outs());
     }
 

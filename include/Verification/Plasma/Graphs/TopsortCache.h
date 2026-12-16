@@ -7,6 +7,7 @@
 #pragma once
 
 #include "Verification/Plasma/Graphs/RegexDag/RegexDag.h"
+#include "Verification/Plasma/Support/Transition.h"
 
 #include <cstdint>
 #include <queue>
@@ -109,6 +110,8 @@ TopsortCache<L>::compute(const Dag &dag) {
   }
   return out;
 }
+
+extern template class TopsortCache<Transition>;
 
 } // namespace plasma
 } // namespace lotus

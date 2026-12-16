@@ -3,6 +3,8 @@
 #include "Dataflow/NPA/LLVM/ForwardInterEngine.h"
 
 namespace npa {
+
+extern template struct NPASolver<GenKillTransformer>;
 namespace {
 
 class ReachableBlocksAnalysis {

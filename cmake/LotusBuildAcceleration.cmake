@@ -52,6 +52,37 @@ function(lotus_apply_build_acceleration)
     endforeach()
   endif()
 
+  set(test_suites "")
+  if(LOTUS_PCH_TARGETS STREQUAL "auto")
+    get_property(test_suites GLOBAL PROPERTY LOTUS_UNIT_TEST_EXECUTABLES)
+    # These targets repeatedly parse LLVM IR. Don't make unrelated suites
+    # (notably CFL and solvers) pay for or implicitly include LLVM.
+    set(llvm_targets
+      APADataFlow AserPTA CanaryCallGraph CanaryDebugInfo CanaryLoopAnalysis
+      CanaryPDGQuery CanaryPE CanarySymbolicExecution CanaryTransform
+      Concurrency ConcurrencyChecker FiTxChecker GSAF IFDS LotusAA
+      MONODataFlow NPADataFlow PlasmaAnalysis PulseChecker SVFG SeaDsaAnalysis
+      SymAbsAIAnalysis TPATaint VerificationTransform WPDSDataFlow lotus-check
+      alias_tests analysis_tests checker_tests concurrency_tests dataflow_tests
+      ir_tests verification_tests)
+    # Resolve the shorthand locally, leaving the user's cache entry intact.
+    set(LOTUS_PCH_TARGETS "")
+    foreach(target IN LISTS owned_targets)
+      if(target IN_LIST llvm_targets OR target IN_LIST test_suites)
+        # A narrowly selected test group may only have one or two sources.
+        get_target_property(sources ${target} SOURCES)
+        list(FILTER sources INCLUDE REGEX "[.](cc|cpp|cxx)$")
+        list(LENGTH sources count)
+        if(count GREATER_EQUAL 10)
+          list(APPEND LOTUS_PCH_TARGETS ${target})
+        endif()
+      endif()
+    endforeach()
+    message(STATUS "Auto-selected PCH targets: ${LOTUS_PCH_TARGETS}")
+  else()
+    set(llvm_targets ${LOTUS_PCH_TARGETS})
+  endif()
+
   foreach(option_name LOTUS_PCH_TARGETS LOTUS_UNITY_TARGETS)
     foreach(target IN LISTS ${option_name})
       if(NOT target IN_LIST owned_targets)
@@ -65,6 +96,13 @@ function(lotus_apply_build_acceleration)
   endforeach()
 
   foreach(target IN LISTS LOTUS_PCH_TARGETS)
+    if(target IN_LIST test_suites)
+      target_precompile_headers(${target} PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:<gtest/gtest.h$<ANGLE-R>>")
+    endif()
+    if(NOT target IN_LIST llvm_targets)
+      continue()
+    endif()
     # Stable external headers only: changing Lotus headers should not invalidate
     # a large shared PCH. Each target owns its PCH and its exact compiler flags.
     target_precompile_headers(${target} PRIVATE

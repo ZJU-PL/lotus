@@ -1,3 +1,4 @@
+#include "llvm/Analysis/MemoryDependenceAnalysis.h"
 #include "llvm/IR/InstIterator.h"
 #include "llvm/Support/CommandLine.h"
 
@@ -116,6 +117,9 @@ buildAliasWrapper(llvm::Module &M, const std::string &userChoice,
 } // namespace
 
 char pdg::DataDependencyGraph::ID = 0;
+
+pdg::DataDependencyGraph::DataDependencyGraph() : llvm::ModulePass(ID) {}
+pdg::DataDependencyGraph::~DataDependencyGraph() = default;
 
 using namespace llvm;
 

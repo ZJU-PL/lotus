@@ -23,3 +23,7 @@ endif()
 set_property(SOURCE ${certificate_test_sources}
   DIRECTORY "${PROJECT_SOURCE_DIR}/tests/unit/CFL"
   APPEND PROPERTY COMPILE_OPTIONS ${certificate_assert_option})
+# The suite's Release PCH is built with NDEBUG, unlike these sources.
+set_property(SOURCE ${certificate_test_sources}
+  DIRECTORY "${PROJECT_SOURCE_DIR}/tests/unit/CFL"
+  PROPERTY SKIP_PRECOMPILE_HEADERS ON)

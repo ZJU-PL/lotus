@@ -1,8 +1,10 @@
 #pragma once
 
+#include "Concurrency/API/ThreadAPI.h"
 #include "Concurrency/CUDA/CUDAAnalysis.h"
 
 #include <llvm/ADT/DenseMap.h>
+#include <llvm/Analysis/AliasAnalysis.h>
 
 namespace concurrency::cuda::detail {
 

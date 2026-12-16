@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Intra/Lockset.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/ValueTracking.h"
 #include "llvm/IR/Instructions.h"

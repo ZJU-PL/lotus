@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/AvailableExpressions.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/ValueTracking.h"
@@ -9,7 +11,6 @@
 
 #include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
-#include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include <memory>
 #include <utility>
@@ -350,7 +351,7 @@ InterAvailableExpressionsResult runInterSummaryElimAvailableExpressions(
     ICF = OwnedICF.get();
   }
   InterAvailableExpressionsProblem Problem(Entry, Alias, ICF);
-  ForwardInterSummarySolver<
+  InstructionSummarySolver<
       InterAvailableExpressionsAnalysisTypes,
       kDefaultInterElimAvailableExpressionsCallStringLength>
       Solver(Problem, Options);

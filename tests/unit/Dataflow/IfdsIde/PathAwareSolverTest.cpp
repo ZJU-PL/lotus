@@ -2,6 +2,7 @@
 #include <llvm/IR/LLVMContext.h>
 #include <llvm/IR/Module.h>
 #include <gtest/gtest.h>
+#include <Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h>
 #include <Dataflow/IFDS/Analyses/IFDSTaintAnalysis.h>
 #include <Dataflow/IFDS/Solver/IFDSSolver.h>
 #include <Dataflow/IFDS/Solver/PathAwareIFDSSolver.h>

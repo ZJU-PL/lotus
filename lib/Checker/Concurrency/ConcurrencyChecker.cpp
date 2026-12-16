@@ -2,7 +2,6 @@
 
 #include "Checker/Concurrency/ConcurrencyChecker.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Alias/UnificationBased/seadsa/DsaAnalysis.hh"
 #include "Alias/UnificationBased/seadsa/InitializePasses.hh"
 #include "Checker/Concurrency/ConcurrencyAnalysisDumper.h"

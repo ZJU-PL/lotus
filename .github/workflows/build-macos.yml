@@ -9,6 +9,11 @@ jobs:
     strategy:
       matrix:
         build-type: [Release, Debug]
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.cache/ccache
+      CCACHE_BASEDIR: ${{ github.workspace }}
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 2GiB
 
     steps:
       - name: Checkout
@@ -16,7 +21,15 @@ jobs:
       - name: Install dependencies
         run: |
           brew update
-          brew install cmake llvm@14 z3 boost googletest
+          brew install cmake llvm@14 z3 boost googletest ccache
+      - name: Cache compiler results
+        uses: actions/cache@v6
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          # Restore the latest compatible cache and save new objects after each commit.
+          key: ${{ runner.os }}-${{ runner.arch }}-${{ matrix.build-type }}-ccache-v1-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-${{ runner.arch }}-${{ matrix.build-type }}-ccache-v1-
       - name: Setup LLVM paths
         run: |
           echo "/opt/homebrew/opt/llvm@14/bin" >> $GITHUB_PATH
@@ -26,11 +39,15 @@ jobs:
           echo "CPPFLAGS=$CPPFLAGS" >> $GITHUB_ENV
       - name: Compile Lotus
         run: |
+          ccache --zero-stats
+          trap 'ccache --show-stats' EXIT
           mkdir -p build
           cd build
           cmake \
             -DCMAKE_INSTALL_PREFIX="$HOME/lotus" \
             -DCMAKE_BUILD_TYPE="${{ matrix.build-type }}" \
+            -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+            -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -DCMAKE_OSX_SYSROOT="$(xcrun --sdk macosx --show-sdk-path)" \
             -DLLVM_BUILD_PATH="/opt/homebrew/opt/llvm@14/lib/cmake/llvm" \
             -DZ3_DIR="/usr/local" \

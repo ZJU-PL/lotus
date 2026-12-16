@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/UninitializedVariables.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/MemoryLocation.h"
@@ -12,7 +14,6 @@
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
 #include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
-#include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include <limits>
 #include <memory>
@@ -696,7 +697,7 @@ InterUninitializedVariablesResult runInterSummaryElimUninitializedVariables(
   }
 
   InterElimUninitializedVariablesProblem Problem(Entry, Alias, AC, DT, ICF);
-  ForwardInterSummarySolver<
+  InstructionSummarySolver<
       InterUninitializedVariablesAnalysisTypes,
       kDefaultInterElimUninitializedVariablesCallStringLength>
       Solver(Problem, Options);

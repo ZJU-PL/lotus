@@ -20,43 +20,32 @@
 
 #pragma once
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
-#include "Concurrency/API/CppAtomics.h"
-#include "Concurrency/API/ThreadAPI.h"
-#include "Concurrency/Core/ConcurrencyContext.h"
 #include "Concurrency/Core/ThreadFlowGraph.h"
-#include "Concurrency/LockSet/LockSetAnalysis.h"
 #include "Concurrency/MHP/IMHPAnalysis.h"
-#include "Concurrency/MHP/ThreadRegionAnalysis.h"
-#include "Concurrency/OpenMP/OpenMPSemantics.h"
-#include "Concurrency/Thread/Join/JoinTargetAnalysis.h"
-#include "Concurrency/Thread/ThreadMultiplicity.h"
 
-namespace ThreadLocal {
-class ThreadLocalAnalysis;
-} // namespace ThreadLocal
-
-#include <bitset>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <optional>
 #include <set>
+#include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
-#include <llvm/ADT/BitVector.h>
-#include <llvm/ADT/DenseMap.h>
-#include <llvm/ADT/DenseSet.h>
-#include <llvm/ADT/SmallVector.h>
-#include <llvm/Analysis/PostDominators.h>
-#include <llvm/IR/BasicBlock.h>
-#include <llvm/IR/Dominators.h>
-#include <llvm/IR/Function.h>
-#include <llvm/IR/Instruction.h>
-#include <llvm/IR/Instructions.h>
-#include <llvm/IR/Module.h>
-#include <llvm/Support/raw_ostream.h>
+class ThreadAPI;
+
+namespace concurrency {
+class ConcurrencyContext;
+class ThreadMultiplicityAnalysis;
+} // namespace concurrency
+
+namespace llvm {
+class CallGraph;
+class DominatorTree;
+class Module;
+} // namespace llvm
 
 namespace mhp {
 
@@ -64,9 +53,8 @@ namespace mhp {
 // Forward Declarations
 // ============================================================================
 
-class ThreadFlowGraph;
-class SyncNode;
-class MHPAnalysis;
+class JoinTargetAnalysis;
+class LockSetAnalysis;
 class ThreadRegionAnalysis;
 
 // ============================================================================
@@ -211,10 +199,7 @@ public:
   bool joinEdgeMustOrderTarget(const SyncNode *join_node,
                                const SyncNode *target_node) const override;
   bool instructionMayExecuteMultipleTimes(
-      const llvm::Instruction *inst) const override {
-    return !m_thread_multiplicity ||
-           m_thread_multiplicity->instructionMayExecuteMultipleTimes(inst);
-  }
+      const llvm::Instruction *inst) const override;
   bool isDetachedThread(ThreadID tid) const {
     return m_detached_threads.count(tid) != 0;
   }

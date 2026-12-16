@@ -1,5 +1,6 @@
 #include "Concurrency/CUDA/CUDAAnalysis.h"
 
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Concurrency/CUDA/CUDAAnalysisHelpers.h"
 #include "Concurrency/CUDA/CUDAParticipantAnalysis.h"
 

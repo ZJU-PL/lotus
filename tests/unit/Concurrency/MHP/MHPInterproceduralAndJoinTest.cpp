@@ -1,6 +1,7 @@
 #include "MHPAnalysisTestSupport.h"
 
 #include "Concurrency/MHP/StaticVectorClockMHP.h"
+#include "Concurrency/MHP/ThreadRegionAnalysis.h"
 
 TEST_F(MHPAnalysisTest, DetachResolutionIsIndependentOfBlockStorageOrder) {
   const char *source = R"(

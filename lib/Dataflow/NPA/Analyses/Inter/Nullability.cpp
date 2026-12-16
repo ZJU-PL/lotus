@@ -28,6 +28,8 @@
 
 namespace npa {
 
+extern template struct NPASolver<TaintTransformer>;
+
 namespace {
 
 struct MemKey {

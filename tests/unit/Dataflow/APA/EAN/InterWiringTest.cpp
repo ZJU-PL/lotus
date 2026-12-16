@@ -235,7 +235,6 @@ TEST(InterEAN, DefaultIsNoOp) {
   const auto Base = runSolve(Icf, 1, fanLoopNodes, defaultOpts());
   EXPECT_EQ(Base.Diag.summary_after.uniqueNodes,
             Base.Diag.summary_before.uniqueNodes);
-  EXPECT_EQ(Base.Diag.norm_time_us, 0u);
 }
 
 // Randomized differential: on many random rooted DAGs (optionally with

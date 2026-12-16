@@ -1,0 +1,23 @@
+{
+  "version": 2,
+  "configurePresets": [
+    {
+      "name": "release-fast",
+      "displayName": "Release with tests and targeted precompiled headers",
+      "generator": "Ninja",
+      "binaryDir": "${sourceDir}/build-release-fast",
+      "cacheVariables": {
+        "CMAKE_BUILD_TYPE": "Release",
+        "CMAKE_EXPORT_COMPILE_COMMANDS": "ON",
+        "LOTUS_BUILD_TESTS": "ON",
+        "LOTUS_PCH_TARGETS": "auto"
+      }
+    }
+  ],
+  "buildPresets": [
+    {
+      "name": "release-fast",
+      "configurePreset": "release-fast"
+    }
+  ]
+}

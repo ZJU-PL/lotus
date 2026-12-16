@@ -23,10 +23,20 @@
 
 #include "Concurrency/MHP/MHPAnalysis.h"
 
-#include <algorithm>
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "Concurrency/API/ThreadAPI.h"
+#include "Concurrency/Core/ConcurrencyContext.h"
+#include "Concurrency/LockSet/LockSetAnalysis.h"
+#include "Concurrency/MHP/ThreadRegionAnalysis.h"
+#include "Concurrency/OpenMP/OpenMPSemantics.h"
+#include "Concurrency/Thread/Join/JoinTargetAnalysis.h"
+#include "Concurrency/Thread/ThreadMultiplicity.h"
 
+#include <algorithm>
 #include <deque>
 
+#include <llvm/ADT/DenseMap.h>
+#include <llvm/ADT/SmallVector.h>
 #include <llvm/Analysis/CFG.h>
 #include <llvm/Analysis/CallGraph.h>
 #include <llvm/Analysis/LoopInfo.h>
@@ -34,6 +44,7 @@
 #include <llvm/IR/Dominators.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/Instructions.h>
+#include <llvm/IR/Module.h>
 #include <llvm/Support/FileSystem.h>
 #include <llvm/Support/raw_ostream.h>
 
@@ -144,6 +155,12 @@ bool isLikelyThreadEntryCandidate(const Function &func,
 } // namespace
 
 MHPAnalysis::~MHPAnalysis() = default;
+
+bool MHPAnalysis::instructionMayExecuteMultipleTimes(
+    const Instruction *inst) const {
+  return !m_thread_multiplicity ||
+         m_thread_multiplicity->instructionMayExecuteMultipleTimes(inst);
+}
 
 void MHPAnalysis::analyze() {
   errs() << "Starting MHP Analysis...\n";

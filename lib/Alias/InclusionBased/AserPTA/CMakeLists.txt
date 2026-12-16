@@ -6,6 +6,7 @@ add_library(AserPTA STATIC
     PointerAnalysis/Models/MemoryModel/FieldSensitive/Layout/FSLayouts.cpp
     PointerAnalysis/Models/MemoryModel/MemModels.cpp
     PointerAnalysis/Program/Program.cpp
+    PointerAnalysis/Solver/PointsToCache.cpp
     PointerAnalysis/Solver/PointsToSet.cpp
     PreProcessing/IRPreProcessor.cpp
     PreProcessing/Passes/CanonicalizeGEPPass.cpp

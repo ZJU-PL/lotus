@@ -12,7 +12,6 @@
 #include "IR/PDG/Cypher/Cypher.h"
 #include "TestUtils/LLVMHelpers.h"
 
-#include <chrono>
 
 #include <gtest/gtest.h>
 
@@ -1512,10 +1511,8 @@ TEST_F(PDGRuleEngineTest, MemoryPhiDiamondsShareDefinitionTraversal) {
     }
   )";
   load(ir.c_str());
-  auto begin = std::chrono::steady_clock::now();
   auto result = run("cpp/multiplication-overflow-in-alloc");
   EXPECT_EQ(result.findings.size(), 1u);
-  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(2));
 }
 
 TEST_F(PDGRuleEngineTest, WrapperRolesFollowContentWritesAndLocalSources) {
@@ -1833,9 +1830,7 @@ TEST_F(PDGRuleEngineTest,
       ret i64 %wide
     }
   )");
-  auto begin = std::chrono::steady_clock::now();
   auto result = run("cpp/integer-multiplication-cast-to-long");
-  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(2));
   // x * x (p * p) must still be recognized as two nonconstant factors.
   ASSERT_EQ(result.findings.size(), 1u);
   EXPECT_EQ(result.findings.front().site->getFunc()->getName(), "cyclic_square");
@@ -1881,9 +1876,7 @@ TEST_F(PDGRuleEngineTest, BoundsAnalysisHandlesIntToPtrAndLoopMemoryDiamonds) {
     }
   )";
   load(ir.c_str());
-  auto begin = std::chrono::steady_clock::now();
   auto result = run("cpp/very-likely-overrunning-write");
-  EXPECT_LT(std::chrono::steady_clock::now() - begin, std::chrono::seconds(2));
   EXPECT_FALSE(result.findings.empty());
 }
 

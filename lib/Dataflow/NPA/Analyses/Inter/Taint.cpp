@@ -31,6 +31,8 @@
 
 namespace npa {
 
+extern template struct NPASolver<TaintTransformer>;
+
 struct MemKey {
   const llvm::Value *base = nullptr;
   const llvm::Value *ptr = nullptr;

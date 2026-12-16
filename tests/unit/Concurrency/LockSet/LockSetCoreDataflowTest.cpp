@@ -1,5 +1,7 @@
 #include "LockSetAnalysisTestSupport.h"
 
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+
 TEST_F(LockSetAnalysisTest, BlockHeadMustReadLockSetUsesPredecessorMeet) {
   const char *source = R"(
     declare i32 @pthread_rwlock_rdlock(i8*)

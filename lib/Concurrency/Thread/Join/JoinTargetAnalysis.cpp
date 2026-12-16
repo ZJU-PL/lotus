@@ -5,8 +5,6 @@
 
 #include "Concurrency/Thread/Join/JoinTargetAnalysis.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
-
 #include <llvm/IR/InstIterator.h>
 #include <algorithm>
 

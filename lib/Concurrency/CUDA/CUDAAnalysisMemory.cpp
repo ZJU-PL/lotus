@@ -1,9 +1,12 @@
 #include "Concurrency/CUDA/CUDAAnalysis.h"
+
+#include "Concurrency/API/ThreadAPI.h"
 #include "Concurrency/CUDA/CUDASemantics.h"
 
 #include <limits>
 
 #include <llvm/IR/InstIterator.h>
+#include <llvm/IR/Module.h>
 
 using namespace llvm;
 

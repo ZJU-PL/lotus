@@ -2,6 +2,7 @@
 #include "Concurrency/Core/ConcurrencyContext.h"
 #include "Concurrency/LockSet/LockSetAnalysis.h"
 #include "Concurrency/MHP/MHPAnalysis.h"
+#include "Concurrency/MHP/ThreadRegionAnalysis.h"
 #include "Concurrency/Thread/Sharing/EscapeAnalysis.h"
 #include "TestUtils/LLVMHelpers.h"
 

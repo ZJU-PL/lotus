@@ -2,7 +2,6 @@
 #include "CFL/DynamicDyck/PrimaryComponent/PrimaryConnectivity.h"
 #include "TestSupport.h"
 
-#include <chrono>
 #include <iostream>
 #include <limits>
 #include <numeric>
@@ -676,7 +675,6 @@ int runPrimaryComponentTests(int argc, const char *const *argv) {
                       ? "hdt"
                       : "deterministic")
               << '\n';
-    const auto start = std::chrono::steady_clock::now();
     bool selected = false;
     auto run = [&](const char *name, auto function) {
       if (suite == "all" || suite == name) {
@@ -695,12 +693,8 @@ int runPrimaryComponentTests(int argc, const char *const *argv) {
     run("scaling", scaling);
     if (!selected)
       throw std::invalid_argument("unknown test suite: " + suite);
-    const auto seconds =
-        std::chrono::duration<double>(std::chrono::steady_clock::now() - start)
-            .count();
     std::cout << "checks=" << checks << " semantic_states=" << semantic_states
-              << " checked_ordered_pairs=" << checked_pairs
-              << " seconds=" << seconds << '\n';
+              << " checked_ordered_pairs=" << checked_pairs << '\n';
     return 0;
   } catch (const std::exception &error) {
     std::cerr << "FAIL: " << error.what() << '\n';

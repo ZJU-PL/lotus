@@ -1,4 +1,6 @@
 #include "Concurrency/CUDA/CUDAAnalysis.h"
+
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Concurrency/CUDA/CUDAAnalysisHelpers.h"
 #include "Concurrency/CUDA/CUDAFunctionSummary.h"
 #include "Concurrency/CUDA/CUDAKernelProtocolAnalysis.h"
@@ -891,6 +893,9 @@ CUDAAnalysis::CUDAAnalysis(Module &module,
 
 CUDAAnalysis::CUDAAnalysis(Module &module, DeviceConfig config)
     : CUDAAnalysis(module, nullptr, config) {}
+
+CUDAAnalysis::CUDAAnalysis(CUDAAnalysis &&) noexcept = default;
+CUDAAnalysis::~CUDAAnalysis() = default;
 
 namespace {
 

@@ -9,7 +9,7 @@ set(LOTUS_TEST_SUBSYSTEMS "all" CACHE STRING
     "Semicolon-separated test subsystems or groups, e.g. concurrency/cuda;dataflow/vasco;analysis/cfg; all selects everything")
 option(LOTUS_ENABLE_TIME_TRACE "Emit Clang compilation time traces for Lotus C++ targets" OFF)
 set(LOTUS_PCH_TARGETS "" CACHE STRING
-    "Semicolon-separated Lotus targets using private LLVM/STL precompiled headers")
+    "Use auto for large LLVM and GoogleTest targets, or list Lotus targets separated by semicolons")
 set(LOTUS_UNITY_TARGETS "" CACHE STRING
     "Semicolon-separated Lotus targets using experimental unity builds")
 set(LOTUS_UNITY_BATCH_SIZE 4 CACHE STRING "Maximum sources per selected unity batch")

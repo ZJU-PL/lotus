@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Intra/ReachingDefinitions.h"
 
+#include "../SolverKernels.h"
+
 #include "Dataflow/APA/Baseline/TranslAPA/AtomTranslator.h"
 #include "Dataflow/APA/Baseline/TranslAPA/Driver.h"
 

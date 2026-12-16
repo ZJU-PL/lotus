@@ -25,6 +25,27 @@ ctest --test-dir build --output-on-failure
 
 If LLVM is in a custom path, pass `-DLLVM_BUILD_PATH=/path/to/llvm/lib/cmake/llvm`.
 
+### Faster Release builds with tests
+
+With Ninja and CMake 3.20 or newer, configure once and reuse the same build
+directory. The preset keeps the normal Release flags and builds all configured
+libraries, tools, and test suites. It precompiles common external headers for
+large targets.
+
+```bash
+cmake --preset release-fast
+cmake --build --preset release-fast --parallel 16
+
+# After editing a solver, rebuild just its test binary and dependencies.
+cmake --build --preset release-fast --target solvers_tests --parallel 16
+ctest --test-dir build-release-fast -R '^solvers_tests\.' --output-on-failure
+```
+
+Adjust the job count for available memory and cores. With CMake 3.18–3.19,
+use the regular Release configuration above with `-DLOTUS_BUILD_TESTS=ON`
+and `-DLOTUS_PCH_TARGETS=auto`. Pass `-DLOTUS_PCH_TARGETS=` for a build
+without precompiled headers, for example to check include dependencies.
+
 ### Using Docker
 
 Lotus can also be built inside a Docker container configured with LLVM 14 and required tooling. See the repository's top-level `Dockerfile`.

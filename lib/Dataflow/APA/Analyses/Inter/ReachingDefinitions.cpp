@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/ReachingDefinitions.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/MemorySSA.h"
@@ -8,7 +10,6 @@
 #include "Dataflow/APA/Analyses/Inter/FlowHelpers.h"
 #include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
-#include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include <memory>
 #include <utility>
@@ -357,7 +358,7 @@ InterReachingDefinitionsResult runInterSummaryElimReachingDefinitions(
   }
 
   InterElimReachingDefinitionsProblem Problem(Entry, Alias, MSSA, ICF);
-  ForwardInterSummarySolver<
+  InstructionSummarySolver<
       InterReachingDefinitionsAnalysisTypes,
       kDefaultInterElimReachingDefinitionsCallStringLength>
       Solver(Problem, Options);

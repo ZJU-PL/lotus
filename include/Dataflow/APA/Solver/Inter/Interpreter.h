@@ -4,7 +4,8 @@
 
 namespace elimination {
 
-template <typename AnalysisTypesT, unsigned K>
+template <typename AnalysisTypesT, unsigned K,
+          typename AtomT = InterSummaryTransferAtom<AnalysisTypesT>>
 class InterSummaryTransferEvaluator final {
 public:
   using ProblemTy = InterEliminationProblem<AnalysisTypesT>;
@@ -15,7 +16,7 @@ public:
   using i_t = typename AnalysisTypesT::i_t;
   using result_t = InterDataFlowResultT<K, fact_t, transfer_t, n_t>;
   using Context = mono::CallStringCTX<n_t, K>;
-  using atom_t = InterSummaryTransferAtom<AnalysisTypesT>;
+  using atom_t = AtomT;
   using expr_factory_t = PathExprFactory<atom_t>;
   using expr_ref_t = typename expr_factory_t::Ref;
 

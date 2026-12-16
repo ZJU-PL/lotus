@@ -11,6 +11,8 @@
 
 #include <gtest/gtest.h>
 
+extern template struct npa::NPASolver<npa::GenKillTransformer>;
+
 namespace {
 
 struct BoolSemiring {

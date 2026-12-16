@@ -288,6 +288,7 @@ public:
     return model->indexObject(objNode, gep);
   }
 
+  template <typename L> friend class SolverResult;
   template <typename L, typename S> friend class SolverBase; // every SolverBase
 };
 

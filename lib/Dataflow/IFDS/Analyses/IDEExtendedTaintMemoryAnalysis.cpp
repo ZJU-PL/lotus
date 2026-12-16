@@ -1,5 +1,7 @@
 #include "Dataflow/IFDS/Analyses/IDEExtendedTaintAnalysis.h"
 
+#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+
 #include <algorithm>
 #include <iterator>
 

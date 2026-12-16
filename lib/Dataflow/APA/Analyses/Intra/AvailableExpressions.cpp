@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Intra/AvailableExpressions.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/Analysis/MemoryLocation.h"
 #include "llvm/Analysis/MemorySSA.h"

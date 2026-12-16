@@ -318,7 +318,7 @@ private:
 
   Problem &m_problem;
   IFDSIDESolverConfig m_config;
-  std::unique_ptr<lotus::AliasAnalysisWrapper> m_owned_alias_analysis;
+  detail::OwnedAliasAnalysis m_owned_alias_analysis;
   bool m_injected_alias_analysis = false;
 
   // Bounded solver state (0 = unbounded)

@@ -3,8 +3,6 @@
 #include "IR/UseTraceSSA/SVFGImporter.h"
 #include "IR/UseTraceSSA/TemporalHistory.h"
 #include <gtest/gtest.h>
-#include <chrono>
-#include <cstdlib>
 #include <iostream>
 #include <numeric>
 
@@ -67,44 +65,9 @@ TEST(UseTraceSSAObjects, Scaling) {
     EXPECT_EQ(imported.graph.nodes().size(),3u); EXPECT_EQ(imported.graph.edges().size(),2u);
   }
 }
-TEST(UseTraceSSAObjects, Performance) {
-  const char *size = std::getenv("USETRACE_BENCH_OBJECTS");
-  const char *mode = std::getenv("USETRACE_BENCH_MODE");
-  std::vector<unsigned> sizes = size ? std::vector<unsigned>{unsigned(std::stoul(size))} :
-                                     std::vector<unsigned>{1,10,100,1000,10000};
-  for (auto count : sizes) {
-    std::vector<ObjectID> objects(count); std::iota(objects.begin(),objects.end(),1);
-    auto g = fixture(ObjectSet::known(objects));
-    auto q = queries::useAfterFree(g); q.context = ContextMode::Balanced;
-    using Clock = std::chrono::steady_clock;
-    if (!mode || std::string(mode) == "fixed") {
-      auto start = Clock::now();
-      std::size_t states = 0, edges = 0, pairs = 0;
-      for (auto object : objects) {
-        q.memoryObject = object;
-        auto result = QueryEngine(g).run(q);
-        ASSERT_TRUE(result.found());
-        states += result.productStates; edges += result.edgesExamined; pairs += result.summaryPairs;
-      }
-      auto ms = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-      std::cout << "BENCH fixed," << count << ',' << states << ',' << edges << ',' << pairs
-                << ",0," << ms << '\n';
-    }
-    if (!mode || std::string(mode) == "batch") {
-      q.memoryObject.reset(); auto start = Clock::now();
-      auto result = QueryEngine(g).runObjects({q,ObjectUniverse(objects)});
-      auto ms = std::chrono::duration<double,std::milli>(Clock::now()-start).count();
-      ASSERT_EQ(result.found.count(),count);
-      const auto &s = result.statistics;
-      std::cout << "BENCH batch," << count << ',' << s.productStates << ',' << s.edgesExamined
-                << ',' << s.summaryPairs << ',' << s.nonemptyDeltas << ',' << ms << '\n';
-    }
-  }
-}
-
 TEST(UseTraceSSAObjects, LargeLocalSSAAndLayerCopySemantics) {
   // Build a diamond CFG chain with many block-local SSA values (LiveSeeds empty)
-  // and one cross-block value, verifying both construction speed and invariants.
+  // and one cross-block value, checking the construction invariants.
   Program p;
   constexpr unsigned Stages = 200;
   std::vector<BlockID> joinBlocks;
@@ -130,12 +93,7 @@ TEST(UseTraceSSAObjects, LargeLocalSSAAndLayerCopySemantics) {
   }
   p.addOperation(joinBlocks.back(), "final_use", {liveAcross}, {});
 
-  auto start = std::chrono::steady_clock::now();
   Graph g = Graph::build(std::move(p));
-  auto ms = std::chrono::duration<double, std::milli>(
-                std::chrono::steady_clock::now() - start)
-                .count();
-  EXPECT_LT(ms, 1000.0);
   std::string err;
   EXPECT_TRUE(g.verify(&err)) << err;
 

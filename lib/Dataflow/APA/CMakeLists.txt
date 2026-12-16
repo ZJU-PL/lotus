@@ -4,6 +4,7 @@
 # APADataFlow contains compiled domains, LLVM analyses, and pass wrappers.
 
 set(APA_SOURCES
+  Analyses/SolverKernels.cpp
   LLVM/AliasSupport.cpp
   Domains/AffineRelationDomain.cpp
   Domains/AffineTransfer.cpp

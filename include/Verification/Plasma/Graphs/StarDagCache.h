@@ -13,6 +13,7 @@
 #include "Verification/Plasma/Graphs/RegexDag/RegexDagUtils.h"
 #include "Verification/Plasma/Graphs/RegexDag/RegexToDag.h"
 #include "Verification/Plasma/Support/PlasmaStats.h"
+#include "Verification/Plasma/Support/Transition.h"
 
 #include <cstdint>
 #include <unordered_map>
@@ -70,6 +71,8 @@ StarDagCache<L>::computeDagOf(const RegexRef &regex) {
   (void)stats_;
   return dag;
 }
+
+extern template class StarDagCache<Transition>;
 
 } // namespace plasma
 } // namespace lotus

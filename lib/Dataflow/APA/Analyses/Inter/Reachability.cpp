@@ -1,8 +1,9 @@
 #include "Dataflow/APA/Analyses/Inter/Reachability.h"
 
+#include "../SolverKernels.h"
+
 #include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
-#include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 namespace elimination {
 namespace {
@@ -96,8 +97,8 @@ runInterSummaryElimReachability(llvm::Function *Entry,
   }
 
   InterElimReachableProblem Problem(Entry, ICF);
-  ForwardInterSummarySolver<InterReachabilityAnalysisTypes,
-                            kDefaultInterElimReachabilityCallStringLength>
+  InstructionSummarySolver<InterReachabilityAnalysisTypes,
+                           kDefaultInterElimReachabilityCallStringLength>
       Solver(Problem, Options);
   auto Status = Solver.solve();
   if (const auto *Res = Solver.getResults()) {

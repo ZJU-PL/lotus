@@ -7,7 +7,7 @@
 #include "llvm/IR/DataLayout.h"
 #include "llvm/IR/Instructions.h"
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+#include "../AliasHelpers.h"
 #include "../InternalHelpers.h"
 #include "Dataflow/Mono/LLVM/Problem.h"
 #include "Dataflow/Mono/Solver/IntraSolver.h"

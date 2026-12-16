@@ -1,5 +1,4 @@
 #include "Concurrency/Thread/Sharing/EscapeAnalysis.h"
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Concurrency/API/ThreadAPI.h"
 #include "Concurrency/Core/ConcurrencyContext.h"
 

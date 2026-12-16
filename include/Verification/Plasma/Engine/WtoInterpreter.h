@@ -27,19 +27,18 @@
 #include "Verification/Plasma/Domain/Core/AbstractDomain.h"
 #include "Verification/Plasma/Engine/EnterCallRegistrar.h"
 #include "Verification/Plasma/Engine/Fluid.h"
+#include "Verification/Plasma/Engine/IcfgWorklist.h"
 #include "Verification/Plasma/Engine/LoiStorage.h"
 #include "Verification/Plasma/Engine/Summarizers/FixpointLoopSummarizer.h"
 #include "Verification/Plasma/Engine/Summarizers/ICallSummarizer.h"
 #include "Verification/Plasma/Engine/Summarizers/InterpretCallSummarizer.h"
 #include "Verification/Plasma/Engine/Summarizers/LoopThresholds.h"
-#include "Verification/Plasma/Engine/Worklist.h"
 #include "Verification/Plasma/Graphs/CallGraph.h"
 #include "Verification/Plasma/Support/PlasmaStats.h"
 #include "Verification/Plasma/Support/Transition.h"
 
 #include <algorithm>
 #include <functional>
-#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <unordered_map>
@@ -770,7 +769,6 @@ public:
 
     WtoIpr wtoIpr(stats_, domain_, fluid_, loopFixpointOptions_);
 
-    const auto &procs = cg_.relevantProceduresTopsorted();
     std::unique_ptr<CallSummarizer> callSum;
     if (callSummarizerFactory_) {
       callSum = callSummarizerFactory_(wtoIpr);
@@ -784,44 +782,9 @@ public:
           callSummarizerOptions_);
     }
 
-    std::vector<const llvm::Function *> order(procs.begin(), procs.end());
-    PriorityWorklist<const llvm::Function *, StateT> worklist(
-        order,
-        [&](const StateT &a, const StateT &b) { return domain_.join(a, b); });
-    std::unordered_map<const llvm::Function *, StateT> committedInput;
-    std::unordered_map<const llvm::Function *, unsigned> visitCount;
-    std::unordered_map<const llvm::BasicBlock *, StateT> accumulatedStorage;
-    EnterCallRegistrar enterCallRegistrar(&M_, &worklist, &domain_,
-                                          &committedInput, &visitCount);
-
-    for (const llvm::Function *proc : cg_.initialProceduresOfInterest())
-      worklist.add(proc, initialState_);
-
-    constexpr unsigned kMaxProcVisits = std::numeric_limits<unsigned>::max();
-    while (worklist.advance()) {
-      const llvm::Function *F = worklist.getWork();
-      StateT input = worklist.getInput();
-      if (domain_.isBottom(input))
-        continue;
-
-      auto cIt = committedInput.find(F);
-      if (cIt != committedInput.end()) {
-        if (domain_.leq(input, cIt->second))
-          continue;
-        unsigned &visits = visitCount[F];
-        if (visits >= kMaxProcVisits)
-          continue;
-        ++visits;
-        const StateT joined = domain_.join(cIt->second, input);
-        input = (visits >= 2) ? domain_.widen(cIt->second, joined) : joined;
-        if (domain_.leq(input, cIt->second))
-          continue;
-        cIt->second = input;
-      } else {
-        committedInput.emplace(F, input);
-        visitCount.emplace(F, 1u);
-      }
-
+    detail::IcfgWorklist<StateT> worklist(M_, cg_, domain_, initialState_);
+    while (const StateT *input = worklist.advance()) {
+      const llvm::Function *F = worklist.procedure();
       stats_.increment(PlasmaStats::Key::ICFG_INTERPRETER_ENTERED_PROCEDURES);
 
       const auto procLoisVec = cg_.locationsOfInterest(*F);
@@ -832,83 +795,17 @@ public:
           enterSuccsVec.begin(), enterSuccsVec.end());
 
       MapBasedStorage<const llvm::BasicBlock *, StateT> procStorage;
-      wtoIpr.interpretProcedure(*F, input, procLois, enterSuccs, procStorage,
-                                enterCallRegistrar, callSum.get());
-      for (const auto &kv : procStorage.getMap()) {
-        auto accIt = accumulatedStorage.find(kv.first);
-        if (accIt == accumulatedStorage.end())
-          accumulatedStorage.emplace(kv.first, kv.second);
-        else
-          accIt->second = domain_.join(accIt->second, kv.second);
-      }
+      wtoIpr.interpretProcedure(*F, *input, procLois, enterSuccs, procStorage,
+                                worklist, callSum.get());
+      worklist.accumulate(procStorage);
     }
-
-    for (const auto &kv : accumulatedStorage)
-      storage.store(kv.first, kv.second);
-
-    std::vector<const llvm::BasicBlock *> loiBlocks;
-    loiBlocks.reserve(lois_.size());
-    for (const LOI &loi : lois_) {
-      if (loi.second)
-        loiBlocks.push_back(loi.second);
-    }
-    storage.addDefaultsAndGetMap(loiBlocks, domain_.bottom());
+    worklist.finish(storage, lois_);
 
     stats_.stop(PlasmaStats::Key::OVERALL_TIME);
     onFinishedWithSummarizer(wtoIpr, callSum.get(), storage);
   }
 
 private:
-  class EnterCallRegistrar final : public IEnterCallRegistrar<StateT> {
-  public:
-    static constexpr unsigned kMaxQueuedProcVisits =
-        std::numeric_limits<unsigned>::max();
-
-    EnterCallRegistrar(
-        const llvm::Module *M,
-        PriorityWorklist<const llvm::Function *, StateT> *wl,
-        const Domain *domain,
-        const std::unordered_map<const llvm::Function *, StateT>
-            *committedInput,
-        const std::unordered_map<const llvm::Function *, unsigned> *visitCount)
-        : M_(M), worklist_(wl), domain_(domain),
-          committedInput_(committedInput), visitCount_(visitCount) {}
-
-    void registerEnterCall(const std::string &calleeName,
-                           const StateT &calleeInput) override {
-      if (!worklist_ || !M_)
-        return;
-      if (domain_ && domain_->isBottom(calleeInput))
-        return;
-      const llvm::Function *callee = M_->getFunction(calleeName);
-      if (callee && !callee->isDeclaration()) {
-        if (committedInput_ && domain_) {
-          auto cIt = committedInput_->find(callee);
-          if (cIt != committedInput_->end()) {
-            if (domain_->leq(calleeInput, cIt->second))
-              return;
-            if (visitCount_) {
-              auto vIt = visitCount_->find(callee);
-              if (vIt != visitCount_->end() &&
-                  vIt->second >= kMaxQueuedProcVisits)
-                return;
-            }
-          }
-        }
-        worklist_->add(callee, calleeInput);
-      }
-    }
-
-  private:
-    const llvm::Module *M_ = nullptr;
-    PriorityWorklist<const llvm::Function *, StateT> *worklist_ = nullptr;
-    const Domain *domain_ = nullptr;
-    const std::unordered_map<const llvm::Function *, StateT>
-        *committedInput_ = nullptr;
-    const std::unordered_map<const llvm::Function *, unsigned> *visitCount_ =
-        nullptr;
-  };
-
   const llvm::Module &M_;
   std::vector<LOI> lois_;
   PlasmaStats &stats_;

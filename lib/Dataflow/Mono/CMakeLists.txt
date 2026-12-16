@@ -2,6 +2,7 @@
 # MONODataFlow contains the compiled concrete analyses.
 
 set(MONO_SOURCES
+  Analyses/AliasHelpers.cpp
   Analyses/Intra/AvailableExpressions.cpp
   Analyses/Intra/ConstantPropagation.cpp
   Analyses/Intra/FullConstantPropagation.cpp

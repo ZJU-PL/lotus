@@ -1,8 +1,8 @@
 add_subdirectory(datalog)
 
-add_executable(lotus-solver-bags lotus-solver-bags.cpp)
-target_link_libraries(lotus-solver-bags PRIVATE LotusBags)
-install(TARGETS lotus-solver-bags RUNTIME DESTINATION bin)
+# add_executable(lotus-solver-bags lotus-solver-bags.cpp)
+# target_link_libraries(lotus-solver-bags PRIVATE LotusBags)
+# install(TARGETS lotus-solver-bags RUNTIME DESTINATION bin)
 
 add_executable(lotus-solver-sep lotus-solver-sep.cpp)
 target_link_libraries(lotus-solver-sep PRIVATE LotusSeparationLogic)

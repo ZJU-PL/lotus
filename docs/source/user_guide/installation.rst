@@ -236,8 +236,22 @@ them in a trace viewer to distinguish header parsing and template instantiation
 from code generation. This option applies to Lotus C++ targets, not vendored
 libraries, and rejects unsupported compilers.
 
-If repeated header parsing dominates, select individual targets for private
-PCHs of stable LLVM/STL headers:
+For a full Release build with tests, the ``release-fast`` preset uses Ninja
+and ``LOTUS_PCH_TARGETS=auto`` (CMake 3.20 or newer):
+
+.. code-block:: bash
+
+   cmake --preset release-fast
+   cmake --build --preset release-fast --parallel 8
+
+The same ``-DLOTUS_PCH_TARGETS=auto`` option works without presets. It selects
+frequent LLVM IR users and GoogleTest suites with at least ten C++ sources.
+Suites such as CFL and solvers precompile just GoogleTest. Sources that
+require different assertion flags skip the suite PCH. This changes neither
+the optimization level nor the set of targets.
+
+Alternatively, select individual targets for private PCHs of stable LLVM/STL
+headers:
 
 .. code-block:: bash
 

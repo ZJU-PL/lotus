@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Intra/UninitializedVariables.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/AssumptionCache.h"

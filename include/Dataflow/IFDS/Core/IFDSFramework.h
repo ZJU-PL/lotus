@@ -6,7 +6,6 @@
 
 #pragma once
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
 #include "Dataflow/IFDS/Core/AnalysisSession.h"
 #include "Dataflow/IFDS/Support/EdgeFunctionUtils.h"
 #include "Utils/Parallel/ThreadSafe.h"
@@ -20,8 +19,6 @@
 
 #include <llvm/ADT/ArrayRef.h>
 #include <llvm/ADT/DenseMap.h>
-#include <llvm/Analysis/AliasAnalysis.h>
-#include <llvm/Analysis/CallGraph.h>
 #include <llvm/IR/BasicBlock.h>
 #include <llvm/IR/Constants.h>
 #include <llvm/IR/Function.h>
@@ -29,11 +26,6 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/Module.h>
 #include <llvm/IR/Value.h>
-
-// Forward declaration
-namespace lotus {
-class AliasAnalysisWrapper;
-} // namespace lotus
 
 namespace ifds {
 
@@ -325,8 +317,7 @@ public:
 
 protected:
   bool has_alias_analysis() const {
-    auto *aa = this->alias_analysis();
-    return aa && aa->isInitialized();
+    return detail::alias_initialized(this->alias_analysis());
   }
 
   // IFDS/IDE default alias-aware modeling is intentionally pairwise only.
@@ -425,8 +416,7 @@ template <typename Fact, typename Value>
 class DefaultAliasAwareIDEProblem : public IDEProblem<Fact, Value> {
 protected:
   bool has_alias_analysis() const {
-    auto *aa = this->alias_analysis();
-    return aa && aa->isInitialized();
+    return detail::alias_initialized(this->alias_analysis());
   }
 
   // IFDS/IDE default alias-aware modeling is intentionally pairwise only.
@@ -582,7 +572,7 @@ inline bool IFDSProblem<Fact>::may_alias(const llvm::Value *v1,
   auto it = m_may_alias_cache.find(key);
   if (it != m_may_alias_cache.end())
     return it->second;
-  bool res = aa->mayAlias(v1, v2);
+  bool res = detail::may_alias(*aa, v1, v2);
   m_may_alias_cache.try_emplace(key, res);
   return res;
 }

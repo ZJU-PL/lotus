@@ -8,6 +8,7 @@
 #include "Alias/InclusionBased/AserPTA/PointerAnalysis/Graph/ConstraintGraph/ConstraintGraph.h"
 #include "Alias/InclusionBased/AserPTA/PointerAnalysis/Models/MemoryModel/MemModelTrait.h"
 #include "Alias/InclusionBased/AserPTA/PointerAnalysis/Solver/PointsTo/PointsToSelector.h"
+#include "Alias/InclusionBased/AserPTA/PointerAnalysis/Solver/PointsToCache.h"
 #include "Alias/InclusionBased/AserPTA/Util/Log.h"
 #include "Alias/InclusionBased/AserPTA/Util/Statistics.h"
 
@@ -32,13 +33,50 @@ namespace aser {
 
 template <typename ctx> class CallGraph;
 
-template <typename LangModel, typename SubClass> class SolverBase {
+/// Queries on a solved language model do not depend on the propagation
+/// algorithm. Keep them on one base per model so clients such as Mod/Ref
+/// can specialize on the model alone.
+template <typename LangModel> class SolverResult {
+protected:
+  std::unique_ptr<LangModel> langModel;
+  ~SolverResult() = default;
+
+public:
+  using LMT = LangModelTrait<LangModel>;
+  using MemModel = typename LMT::MemModelTy;
+  using MMT = MemModelTrait<MemModel>;
+  using ctx = typename LMT::CtxTy;
+  using CT = CtxTrait<ctx>;
+  using ObjTy = typename MMT::ObjectTy;
+  using PtsTy = typename LMT::PointsToTy;
+
+  NodeID getSuperNodeIDForValue(const ctx *context, const llvm::Value *V) const {
+    if (!V || !V->getType()->isPointerTy() || !langModel)
+      return INVALID_NODE_ID;
+    return LMT::getSuperNodeIDForValue(langModel.get(), context, V);
+  }
+
+  [[nodiscard]] ConstraintGraph<ctx> *getConsGraph() const {
+    return LMT::getConsGraph(langModel.get());
+  }
+
+  [[nodiscard]] const CallGraph<ctx> *getCallGraph() const {
+    return LMT::getCallGraph(langModel.get());
+  }
+
+  [[nodiscard]] const llvm::Module *getLLVMModule() const {
+    return LMT::getLLVMModule(langModel.get());
+  }
+};
+
+template <typename LangModel, typename SubClass>
+class SolverBase : public SolverResult<LangModel> {
 private:
   struct Noop {
     template <typename... Args>
     __attribute__((always_inline)) void operator()(Args &&...) {}
   };
-  std::unique_ptr<LangModel> langModel;
+  using SolverResult<LangModel>::langModel;
 
   LOCAL_STATISTIC(ProcessedCopy, "Number of Processed Copy Edges");
   LOCAL_STATISTIC(ProcessedLoad, "Number of Processed Load Edges");
@@ -50,25 +88,19 @@ private:
   LOCAL_STATISTIC(EffectiveStore, "Number of Effective Store Edges");
   LOCAL_STATISTIC(EffectiveOffset, "Number of Effective Offset Edges");
 
-  static constexpr const char *PointsToCacheMagic = "LOTUS_ASER_PTS";
-  static constexpr unsigned PointsToCacheVersion = 1;
-
-  struct PointsToCache {
-    std::size_t nodeCount = 0;
-    std::uint64_t layoutHash = 0;
-    std::vector<std::vector<NodeID>> pointsTo;
-  };
+  using PointsToCache = detail::PointsToCache;
 
 public:
-  using LMT = LangModelTrait<LangModel>;
-  using MemModel = typename LMT::MemModelTy;
-  using MMT = MemModelTrait<MemModel>;
-  using ctx = typename LangModelTrait<LangModel>::CtxTy;
-  using CT = CtxTrait<ctx>;
-  using ObjTy = typename MMT::ObjectTy;
+  using SolverResultTy = SolverResult<LangModel>;
+  using typename SolverResultTy::LMT;
+  using typename SolverResultTy::MemModel;
+  using typename SolverResultTy::MMT;
+  using typename SolverResultTy::ctx;
+  using typename SolverResultTy::CT;
+  using typename SolverResultTy::ObjTy;
 
 protected:
-  using PtsTy = typename LMT::PointsToTy;
+  using typename SolverResultTy::PtsTy;
   using PT = PTSTrait<PtsTy>;
 
   using CallGraphTy = CallGraph<ctx>;
@@ -140,74 +172,6 @@ protected:
     return hash;
   }
 
-  PointsToCache readPointsToCache(const std::string &path) const {
-    std::ifstream input(path);
-    if (!input)
-      throw std::runtime_error("cannot open AserPTA points-to cache '" + path +
-                               "' for reading");
-
-    std::string magic;
-    unsigned version = 0;
-    PointsToCache cache;
-    std::string line;
-    if (!(input >> magic >> version) || magic != PointsToCacheMagic ||
-        version != PointsToCacheVersion)
-      throw std::runtime_error("unsupported AserPTA points-to cache header in '" +
-                               path + "'");
-    std::string layoutText;
-    if (!(input >> line >> cache.nodeCount) || line != "node_count" ||
-        !(input >> line >> layoutText) || line != "layout_hash" ||
-        !(input >> line) || line != "data")
-      throw std::runtime_error("malformed AserPTA points-to cache metadata in '" +
-                               path + "'");
-    try {
-      cache.layoutHash = std::stoull(layoutText, nullptr, 0);
-    } catch (const std::exception &) {
-      throw std::runtime_error("invalid AserPTA cache layout hash '" +
-                               layoutText + "' in '" + path + "'");
-    }
-
-    cache.pointsTo.resize(cache.nodeCount);
-    for (NodeID id = 0; id < cache.nodeCount; ++id) {
-      NodeID parsedId = 0;
-      if (!(input >> parsedId) || parsedId != id)
-        throw std::runtime_error("non-contiguous AserPTA cache node ID in '" +
-                                 path + "'");
-      std::string targetText;
-      if (!(input >> targetText))
-        throw std::runtime_error("truncated AserPTA points-to cache '" + path +
-                                 "'");
-      if (targetText != "-") {
-        std::istringstream targets(targetText);
-        std::string item;
-        while (std::getline(targets, item, ',')) {
-          if (item.empty())
-            throw std::runtime_error("empty points-to target in AserPTA cache '" +
-                                     path + "'");
-          try {
-            const NodeID target = std::stoull(item);
-            if (target >= cache.nodeCount)
-              throw std::runtime_error(
-                  "out-of-range points-to target " + item +
-                  " for node " + std::to_string(id) + " in '" + path + "'");
-            cache.pointsTo[id].push_back(target);
-          } catch (const std::invalid_argument &) {
-            throw std::runtime_error("invalid points-to target '" + item +
-                                     "' in AserPTA cache '" + path + "'");
-          } catch (const std::out_of_range &) {
-            throw std::runtime_error("points-to target is too large in AserPTA "
-                                     "cache '" +
-                                     path + "'");
-          }
-        }
-      }
-    }
-    if (!(input >> line) || line != "end")
-      throw std::runtime_error("missing end marker in AserPTA cache '" + path +
-                               "'");
-    return cache;
-  }
-
   void validatePointsToCache(const PointsToCache &cache,
                              const std::string &context) const {
     const std::size_t actualNodes = consGraph->getNodeNum();
@@ -256,7 +220,7 @@ protected:
     if (!output)
       throw std::runtime_error("cannot open AserPTA points-to cache '" + path +
                                "' for writing");
-    output << PointsToCacheMagic << ' ' << PointsToCacheVersion << '\n'
+    output << PointsToCache::Magic << ' ' << PointsToCache::Version << '\n'
            << "node_count " << consGraph->getNodeNum() << '\n'
            << "layout_hash 0x" << std::hex << pointsToCacheLayoutHash()
            << std::dec << "\ndata\n";
@@ -613,7 +577,7 @@ public:
     PointsToCache cachedPointsTo;
     const bool haveCachedPointsTo = !options.readPointsToPath.empty();
     if (haveCachedPointsTo)
-      cachedPointsTo = readPointsToCache(options.readPointsToPath);
+      cachedPointsTo = PointsToCache::read(options.readPointsToPath);
 
     // using language model to construct language model
     langModel.reset(LMT::buildInitModel(module, entry));
@@ -752,14 +716,6 @@ public:
     return (*consGraph)[id];
   }
 
-  NodeID getSuperNodeIDForValue(const ctx *context,
-                                const llvm::Value *V) const {
-    if (!V || !V->getType()->isPointerTy() || !langModel) {
-      return INVALID_NODE_ID;
-    }
-    return LMT::getSuperNodeIDForValue(langModel.get(), context, V);
-  }
-
   void getPointsTo(const ctx *context, const llvm::Value *V,
                    std::vector<const ObjTy *> &result) const {
     assert(V->getType()->isPointerTy());
@@ -846,25 +802,9 @@ public:
     return PT::contains(n1, n2);
   }
 
-  // Delegator of the language model
-  __attribute__((warn_unused_result))
-  inline ConsGraphTy *getConsGraph() const {
-    return LMT::getConsGraph(langModel.get());
-  }
-
-  __attribute__((warn_unused_result))
-  inline const CallGraphTy *getCallGraph() const {
-    return LMT::getCallGraph(langModel.get());
-  }
-
   __attribute__((warn_unused_result))
   inline llvm::StringRef getEntryName() const {
     return LMT::getEntryName(this->getLangModel());
-  }
-
-  __attribute__((warn_unused_result))
-  inline const llvm::Module *getLLVMModule() const {
-    return LMT::getLLVMModule(this->getLangModel());
   }
 
   __attribute__((warn_unused_result))

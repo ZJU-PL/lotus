@@ -54,8 +54,8 @@ public:
     release_alias();
     if (m_config.auto_inject_alias_analysis() &&
         !m_problem.has_alias_analysis_configured()) {
-      m_owned_alias = std::make_unique<lotus::AliasAnalysisWrapper>(
-          const_cast<llvm::Module &>(module), m_config.alias_analysis_config());
+      m_owned_alias =
+          detail::make_alias_analysis(module, m_config.alias_analysis_config());
       m_problem.set_alias_analysis(m_owned_alias.get());
     }
     if (session && !m_icfg && !m_provider) {
@@ -68,7 +68,7 @@ public:
           const_cast<llvm::Module &>(module), m_icfg, m_provider,
           aa ? lotus::SparseLLVMControlFlow::AliasCheckFn(
                    [aa](const llvm::Value *a, const llvm::Value *b) {
-                     return aa->mayAlias(a, b);
+                     return detail::may_alias(*aa, a, b);
                    })
              : lotus::SparseLLVMControlFlow::AliasCheckFn{});
       m_functions = std::make_shared<FunctionIndex>(module);
@@ -323,7 +323,7 @@ private:
   bool m_complete = false;
   DFIStatistics m_statistics;
   size_t m_sparse_transfers = 0;
-  std::unique_ptr<lotus::AliasAnalysisWrapper> m_owned_alias;
+  detail::OwnedAliasAnalysis m_owned_alias;
   std::shared_ptr<dataflow::controlflow::InterCFG> m_icfg;
   CalleeProvider m_provider;
   std::shared_ptr<const AnalysisGraph> m_snapshot;

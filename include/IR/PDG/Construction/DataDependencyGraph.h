@@ -1,18 +1,25 @@
 #pragma once
-#include "llvm/Analysis/AliasAnalysis.h"
-#include "llvm/Analysis/MemoryDependenceAnalysis.h"
-#include "llvm/Analysis/MemoryLocation.h"
-
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
-#include "IR/PDG/Core/Graph.h"
+#include "llvm/Pass.h"
 
 #include <memory>
+
+namespace llvm {
+class AliasResult;
+class Instruction;
+class MemoryDependenceResults;
+class Value;
+} // namespace llvm
+
+namespace lotus {
+class AliasAnalysisWrapper;
+} // namespace lotus
 
 namespace pdg {
 class DataDependencyGraph : public llvm::ModulePass {
 public:
   static char ID;
-  DataDependencyGraph() : llvm::ModulePass(ID) {};
+  DataDependencyGraph();
+  ~DataDependencyGraph() override;
   void getAnalysisUsage(llvm::AnalysisUsage &AU) const override;
   llvm::StringRef getPassName() const override {
     return "Data Dependency Graph";

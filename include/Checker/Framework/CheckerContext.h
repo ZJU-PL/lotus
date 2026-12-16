@@ -1,9 +1,13 @@
 /** @file CheckerContext.h @brief Per-module checker context providing analysis-wide dependencies. */
 #pragma once
 
-#include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
+namespace llvm {
+class Module;
+} // namespace llvm
 
-#include <llvm/IR/Module.h>
+namespace lotus {
+class AliasAnalysisWrapper;
+} // namespace lotus
 
 namespace lotus::checker {
 

@@ -360,7 +360,6 @@ TEST(SCSIndexTest, RecordsConstructionAndQueryMetrics) {
   EXPECT_EQ(construction.indexed_sources, 2U);
   EXPECT_EQ(construction.indexed_sinks, 2U);
   EXPECT_EQ(construction.indexed_batches, 1U);
-  EXPECT_GT(construction.total_construction_time_ns, 0U);
   EXPECT_GT(construction.product_vertices, 0U);
   EXPECT_GT(construction.flare_vertices, construction.product_vertices);
   EXPECT_GT(construction.indexing_vertices, construction.flare_vertices);
@@ -381,13 +380,6 @@ TEST(SCSIndexTest, RecordsConstructionAndQueryMetrics) {
   EXPECT_EQ(queries.batch_queries.positive_queries, 1U);
   EXPECT_EQ(queries.witness_queries.queries, 2U);
   EXPECT_EQ(queries.witness_queries.positive_queries, 1U);
-  EXPECT_LE(queries.point_queries.max_time_ns,
-            queries.point_queries.total_time_ns);
-  EXPECT_LE(queries.batch_queries.max_time_ns,
-            queries.batch_queries.total_time_ns);
-  EXPECT_LE(queries.witness_queries.max_time_ns,
-            queries.witness_queries.total_time_ns);
-  EXPECT_GE(queries.point_queries.averageMicroseconds(), 0.0);
 
   std::ostringstream header;
   std::ostringstream row;

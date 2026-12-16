@@ -28,7 +28,7 @@ public:
       if (session) {
         may_alias = [session](const llvm::Value *left,
                               const llvm::Value *right) {
-          return session->alias_analysis()->mayAlias(left, right);
+          return detail::may_alias(*session->alias_analysis(), left, right);
         };
       }
       m_graph = std::make_shared<AnalysisGraph>(

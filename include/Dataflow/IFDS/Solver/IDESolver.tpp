@@ -307,8 +307,8 @@ void IDESolver<Problem>::solve(const llvm::Module &module) {
   }
   if (m_config.auto_inject_alias_analysis() &&
       !m_problem.has_alias_analysis_configured()) {
-    m_owned_alias_analysis = std::make_unique<lotus::AliasAnalysisWrapper>(
-        const_cast<llvm::Module &>(module), m_config.alias_analysis_config());
+    m_owned_alias_analysis =
+        detail::make_alias_analysis(module, m_config.alias_analysis_config());
     m_problem.set_alias_analysis(m_owned_alias_analysis.get());
     m_injected_alias_analysis = true;
   }

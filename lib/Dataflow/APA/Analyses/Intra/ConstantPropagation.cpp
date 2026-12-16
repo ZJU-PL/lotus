@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Intra/ConstantPropagation.h"
 
+#include "../SolverKernels.h"
+
 #include "Dataflow/APA/LLVM/AliasClobberCache.h"
 
 #include "llvm/ADT/DenseMap.h"

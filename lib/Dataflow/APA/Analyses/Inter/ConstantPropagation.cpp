@@ -1,5 +1,7 @@
 #include "Dataflow/APA/Analyses/Inter/ConstantPropagation.h"
 
+#include "../SolverKernels.h"
+
 #include "llvm/ADT/DenseMap.h"
 #include "llvm/ADT/SmallVector.h"
 #include "llvm/Analysis/ConstantFolding.h"
@@ -16,7 +18,6 @@
 #include "Dataflow/APA/LLVM/AliasClobberCache.h"
 #include "Dataflow/APA/LLVM/AliasSupport.h"
 #include "Dataflow/APA/LLVM/InterProblem.h"
-#include "Dataflow/APA/Solver/Inter/ExpandedSolver.h"
 
 #include "llvm/IR/IntrinsicInst.h"
 
@@ -931,7 +932,7 @@ InterConstantPropagationResult runInterSummaryElimConstantPropagation(
   }
 
   InterElimConstantPropagationProblem Problem(Entry, Alias, AC, DT, TLI, ICF);
-  ForwardInterSummarySolver<
+  InstructionSummarySolver<
       InterConstantPropagationAnalysisTypes,
       kDefaultInterElimConstantPropagationCallStringLength>
       Solver(Problem, Options);

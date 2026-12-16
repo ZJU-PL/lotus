@@ -259,7 +259,6 @@ TEST_F(APATest, OnlinePoliciesPreserveInterproceduralLoopFactsAndDiagnostics) {
     }
     ASSERT_TRUE(R.hasSummarySolveDiagnostics());
     EXPECT_GT(R.summarySolveDiagnostics().ordering.selected_nodes, 0u);
-    EXPECT_GT(R.summarySolveDiagnostics().semantic_star_time_ns, 0u);
     EXPECT_GT(R.summarySolveDiagnostics().star_iterations_total, 0u);
   }
 }

@@ -3,11 +3,15 @@
  * Author: rainoftime
  */
 #include "Dataflow/NPA/Domains/TaintDomain.h"
+#include "Dataflow/NPA/Solver/NPASolver.h"
 
 #include <utility>
 #include <vector>
 
 namespace npa {
+
+// Share the Newton solver across all clients of this transformer.
+template struct NPASolver<TaintTransformer>;
 
 TaintTransformer::value_type TaintTransformer::zero() { return {}; }
 

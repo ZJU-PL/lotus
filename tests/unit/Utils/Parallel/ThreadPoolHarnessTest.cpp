@@ -1,7 +1,6 @@
 #include "Utils/Parallel/ThreadPool.h"
 
 #include <atomic>
-#include <chrono>
 #include <future>
 #include <map>
 #include <memory>
@@ -71,22 +70,18 @@ TEST(ThreadPoolHarnessTest, TaskGroupWaitIsScopedToItsOwnTasks) {
 
   std::promise<void> release;
   auto gate = release.get_future().share();
-  std::atomic<bool> blocker_started(false);
+  std::promise<void> blocker_started;
   std::atomic<bool> blocker_finished(false);
   std::atomic<bool> fast_finished(false);
 
   auto blocker_group = pool->makeTaskGroup();
   blocker_group.async([&]() {
-    blocker_started.store(true, std::memory_order_release);
+    blocker_started.set_value();
     gate.wait();
     blocker_finished.store(true, std::memory_order_release);
   });
 
-  for (int spin = 0; spin < 100 && !blocker_started.load(std::memory_order_acquire);
-       ++spin) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(5));
-  }
-  ASSERT_TRUE(blocker_started.load(std::memory_order_acquire));
+  blocker_started.get_future().wait();
 
   auto fast_group = pool->makeTaskGroup();
   fast_group.async([&]() { fast_finished.store(true, std::memory_order_release); });
@@ -274,24 +269,26 @@ TEST(ThreadPoolHarnessTest,
   lotus::CancellationSource cancel;
   auto group = pool->makeTaskGroup();
 
-  std::promise<void> entered_user_code;
-  auto entered_future = entered_user_code.get_future();
-  std::atomic<bool> user_code_ran(false);
+  // Keep the cancellable task queued until cancellation has been processed.
+  std::promise<void> release;
+  auto gate = release.get_future().share();
+  auto blockers = pool->makeTaskGroup();
+  for (unsigned i = 0; i < pool->workerCount(); ++i)
+    blockers.run([gate] { gate.wait(); });
 
+  std::atomic<bool> user_code_ran(false);
   auto future = group.async(cancel.token(), [&]() -> int {
     user_code_ran.store(true, std::memory_order_release);
-    entered_user_code.set_value();
     return 7;
   });
 
   cancel.cancel();
   pool->cancelPendingTasks();
-
-  EXPECT_EQ(entered_future.wait_for(std::chrono::milliseconds(50)),
-            std::future_status::timeout);
-  EXPECT_FALSE(user_code_ran.load(std::memory_order_acquire));
+  release.set_value();
+  blockers.wait();
   EXPECT_THROW(future.get(), lotus::TaskCancelledError);
   EXPECT_THROW(group.wait(), lotus::TaskCancelledError);
+  EXPECT_FALSE(user_code_ran.load(std::memory_order_acquire));
 }
 
 TEST(ThreadPoolHarnessTest,
