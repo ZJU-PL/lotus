@@ -3,7 +3,7 @@ add_subdirectory(Datalog)
 add_subdirectory(Automata)
 
 set(LOTUS_SOLVER_SMT_TEST_SOURCES SymAbsTest.cpp SMTSamplerTest.cpp SMTSolverTest.cpp
-    SeparationLogicTest.cpp SepConvolutionTest.cpp)
+    SeparationLogicTest.cpp SepConvolutionTest.cpp BagsTest.cpp)
 set(LOTUS_SOLVER_SMT_TEST_LIBS SMTSampler SymAbs CanarySMT ${Z3_LIBRARIES})
 set(LOTUS_SOLVER_SMT_TEST_DEFINITIONS)
 
@@ -22,6 +22,7 @@ set(LOTUS_SOLVERS_TEST_LIBS
     SymAbs
     CanarySMT
     LotusSeparationLogic
+    LotusBags
     LotusDatalogFrontend
     LotusEGraph
     ${Z3_LIBRARIES})

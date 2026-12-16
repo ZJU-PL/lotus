@@ -19,6 +19,7 @@ in the tree as an experimental tool and is not wired into the default build yet.
 
 | Tool | Status | Purpose |
 | --- | --- | --- |
+| [`lotus-solver-bags`](../../lib/Solvers/Bags/README.md) | built by default | Checks SMT-LIB finite bag and table formulas using Z3. |
 | `lotus-solver-datalog` | built by default | Solves Datalog/lattice programs via the native, JSON, and Z3 fixedpoint frontends. |
 | `lotus-solver-owl` | built only when `LOTUS_ENABLE_OWL=ON` | Solves CNF and SMT-LIB2 inputs via the LIBSMT-based frontend. |
 | `lotus-solver-smt-stabilizer` | built only when `LOTUS_ENABLE_SMT_STABILIZER=ON` | Normalizes SMT-LIB2 inputs to reduce syntactic-mutation variance. |

@@ -15,6 +15,8 @@ Constraint, logic, and SMT solver integrations for Lotus.
 
 SMT solver wrappers and utilities:
 
+- [Bags](Bags/README.md) – finite multisets and tables using Z3, with a
+  C++ interface and an SMT-LIB frontend
 - **LIBSMT** – Z3 API wrapper with factory pattern
 - **QuantSimp** – Quantifier simplification using E-graphs
 - **SMTSampler** – SMT model sampling
