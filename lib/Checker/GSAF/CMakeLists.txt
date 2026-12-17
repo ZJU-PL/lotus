@@ -16,6 +16,7 @@ add_library(GSAF STATIC
   Checkers/NullPointerDereference.cpp
   Checkers/Taint.cpp
   Checkers/UseAfterFree.cpp
+  Checkers/UseOfUninitializedVariable.cpp
 
   # Report
   Report/ReportDecorator.cpp

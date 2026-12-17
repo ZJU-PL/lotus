@@ -11,6 +11,7 @@ namespace {
 constexpr NativeCheckDescriptor GSAF_CHECKS[] = {
     {"null-deref", "Null pointer dereference", true},
     {"use-after-free", "Use after free", true},
+    {"uninitialized-read", "Uninitialized read", false},
     {"taint", "Path-sensitive taint", false},
 };
 

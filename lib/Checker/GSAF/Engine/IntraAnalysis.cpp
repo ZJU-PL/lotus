@@ -362,6 +362,8 @@ void FunctionAnalyzer::initSrcGoalTracking(
       if (isa<GuardedValueFlowReturnSite>(UseSite)) {
         if (HasCaller)
           SrcCanReachReturn = true;
+        if (Vuln->isPotentialNonCallRelevantSite(UseSite, Cur))
+          ExpectedDirectSinks.emplace(Cur, UseSite);
         continue;
       }
       if (const auto *CS = dyn_cast<GuardedValueFlowCallSite>(UseSite)) {

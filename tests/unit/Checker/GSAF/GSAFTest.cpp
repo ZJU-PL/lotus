@@ -892,4 +892,218 @@ TEST_F(GSAFTest, NormalizeModuleLowersUnsupportedConstructsBeforeAnalysis) {
   EXPECT_FALSE(checker->traces(npd).empty());
 }
 
+TEST_F(GSAFTest, UninitializedReadIntraproceduralAndNormalizedCases) {
+  auto module = parseModule(R"(
+    declare void @consume(i32)
+
+    define i32 @ret_uninit() {
+    entry:
+      %x = alloca i32
+      %v = load i32, i32* %x
+      ret i32 %v
+    }
+
+    define void @conditional_phi_uninit(i1 %cond) {
+    entry:
+      br i1 %cond, label %then, label %join
+    then:
+      br label %join
+    join:
+      %v = phi i32 [ 7, %then ], [ undef, %entry ]
+      call void @consume(i32 %v)
+      ret void
+    }
+
+    define void @guarded_phi_safe(i1 %cond) {
+    entry:
+      br i1 %cond, label %then, label %join
+    then:
+      br label %join
+    join:
+      %v = phi i32 [ 7, %then ], [ undef, %entry ]
+      %ok = phi i1 [ true, %then ], [ false, %entry ]
+      br i1 %ok, label %use, label %exit
+    use:
+      call void @consume(i32 %v)
+      br label %exit
+    exit:
+      ret void
+    }
+
+    define i1 @uninit_compare() {
+    entry:
+      %c = icmp eq i32 undef, 0
+      ret i1 %c
+    }
+
+    define i32 @uninit_div() {
+    entry:
+      %d = sdiv i32 10, undef
+      ret i32 %d
+    }
+
+    define i8* @_ZN3FooD1Ev(i8* %this) {
+    entry:
+      ret i8* undef
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  EXPECT_TRUE(normalizeModuleForGSAF(*module));
+  EXPECT_FALSE(verifyModule(*module, &errs()));
+
+  initializeBuiltinVulnerabilities();
+  std::shared_ptr<Vulnerability> uuv;
+  for (auto *info : registeredVulnerabilities())
+    if (info->id() == "gsaf.uninitialized-read")
+      uuv = info->getVulnerability();
+  ASSERT_NE(uuv, nullptr);
+  EXPECT_EQ(uuv->getCategoryType(), Vulnerability::VCT_SinkMustNotReach);
+
+  auto wrapper = std::make_shared<VulnerabilityWrapper>();
+  wrapper->addVulnerability(uuv);
+  legacy::PassManager pm;
+  auto *checker = new GSAFChecker(wrapper);
+  pm.add(checker);
+  pm.run(*module);
+
+  std::set<StringRef> hitFunctions;
+  for (const auto &trace : checker->traces(uuv)) {
+    ASSERT_NE(trace, nullptr);
+    ASSERT_NE(trace->tail(), nullptr);
+    if (auto *fn = trace->tail()->getParentFunction())
+      hitFunctions.insert(fn->getName());
+  }
+
+  EXPECT_TRUE(hitFunctions.count("ret_uninit"));
+  EXPECT_TRUE(hitFunctions.count("conditional_phi_uninit"));
+  EXPECT_FALSE(hitFunctions.count("guarded_phi_safe"));
+  EXPECT_TRUE(hitFunctions.count("uninit_compare"));
+  EXPECT_TRUE(hitFunctions.count("uninit_div"));
+  EXPECT_FALSE(hitFunctions.count("_ZN3FooD1Ev"));
+}
+
+TEST_F(GSAFTest, UninitializedReadMemoryUndefAndInterproceduralCases) {
+  auto module = parseModule(R"(
+    declare void @consume(i32)
+
+    define i32 @uninit_struct_field() {
+    entry:
+      %s = alloca { i32, i32 }
+      %p0 = getelementptr { i32, i32 }, { i32, i32 }* %s, i32 0, i32 0
+      store i32 42, i32* %p0
+      %p1 = getelementptr { i32, i32 }, { i32, i32 }* %s, i32 0, i32 1
+      %v = load i32, i32* %p1
+      ret i32 %v
+    }
+
+    define i32 @safe_initialized_branches(i1 %c) {
+    entry:
+      %x = alloca i32
+      br i1 %c, label %then, label %else
+    then:
+      store i32 1, i32* %x
+      br label %join
+    else:
+      store i32 2, i32* %x
+      br label %join
+    join:
+      %v = load i32, i32* %x
+      ret i32 %v
+    }
+
+    define void @read_ptr(i32* %p) {
+    entry:
+      %v = load i32, i32* %p
+      call void @consume(i32 %v)
+      ret void
+    }
+
+    define void @caller_uninit() {
+    entry:
+      %x = alloca i32
+      call void @read_ptr(i32* %x)
+      ret void
+    }
+
+    define void @caller_init() {
+    entry:
+      %x = alloca i32
+      store i32 5, i32* %x
+      call void @read_ptr(i32* %x)
+      ret void
+    }
+
+    define void @write_maybe(i32* %p, i1 %c) {
+    entry:
+      br i1 %c, label %then, label %exit
+    then:
+      store i32 9, i32* %p
+      br label %exit
+    exit:
+      ret void
+    }
+
+    define i32 @caller_conditional_out(i1 %c) {
+    entry:
+      %x = alloca i32
+      call void @write_maybe(i32* %x, i1 %c)
+      %v = load i32, i32* %x
+      ret i32 %v
+    }
+
+    define i32 @caller_always_init_out() {
+    entry:
+      %x = alloca i32
+      call void @write_maybe(i32* %x, i1 true)
+      %v = load i32, i32* %x
+      ret i32 %v
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+
+  initializeBuiltinVulnerabilities();
+  std::shared_ptr<Vulnerability> uuv;
+  for (auto *info : registeredVulnerabilities())
+    if (info->id() == "gsaf.uninitialized-read")
+      uuv = info->getVulnerability();
+  ASSERT_NE(uuv, nullptr);
+
+  const bool SavedSideEffectSource = GSAFOptions::EnableSideEffectSource;
+  auto restore = make_scope_exit([&] {
+    GSAFOptions::EnableSideEffectSource = SavedSideEffectSource;
+  });
+  GSAFOptions::EnableSideEffectSource = true;
+
+  auto wrapper = std::make_shared<VulnerabilityWrapper>();
+  wrapper->addVulnerability(uuv);
+  legacy::PassManager pm;
+  auto *checker = new GSAFChecker(wrapper);
+  pm.add(checker);
+  pm.run(*module);
+
+  std::set<std::pair<std::string, std::string>> traceEndpoints;
+  for (const auto &trace : checker->traces(uuv)) {
+    ASSERT_NE(trace, nullptr);
+    ASSERT_NE(trace->head(), nullptr);
+    ASSERT_NE(trace->tail(), nullptr);
+    auto *headFn = trace->head()->getParentFunction();
+    auto *tailFn = trace->tail()->getParentFunction();
+    if (headFn && tailFn)
+      traceEndpoints.emplace(headFn->getName().str(),
+                             tailFn->getName().str());
+  }
+
+  EXPECT_TRUE(
+      traceEndpoints.count({"uninit_struct_field", "uninit_struct_field"}));
+  EXPECT_FALSE(traceEndpoints.count(
+      {"safe_initialized_branches", "safe_initialized_branches"}));
+  EXPECT_TRUE(traceEndpoints.count({"caller_uninit", "read_ptr"}));
+  EXPECT_FALSE(traceEndpoints.count({"caller_init", "read_ptr"}));
+  EXPECT_TRUE(traceEndpoints.count(
+      {"caller_conditional_out", "caller_conditional_out"}));
+  EXPECT_FALSE(traceEndpoints.count(
+      {"caller_always_init_out", "caller_always_init_out"}));
+}
+
 } // namespace
