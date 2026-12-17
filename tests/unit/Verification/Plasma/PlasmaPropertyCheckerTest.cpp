@@ -396,6 +396,86 @@ TEST(PlasmaPropertyChecker, ShiftOutOfBoundsAndSignedOverflowAndSdivMin) {
   EXPECT_EQ(natRep.byProperty.at(PropertyKind::SignedIntOverflow).error, 0u);
 }
 
+TEST(PlasmaPropertyChecker, LeftShiftWrapContractsAreIndependent) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"IR(
+    define i8 @shifts(i8 %x, i8 %count) {
+    entry:
+      %plain = shl i8 64, 1
+      %negative = shl nsw i8 -64, 1
+      %identity = shl nuw nsw i8 %x, 0
+      %unknown = shl nuw nsw i8 %x, %count
+      %sign = shl nuw nsw i8 64, 1
+      %high = shl nuw nsw i8 -1, 1
+      ret i8 %unknown
+    }
+  )IR", "ShiftWrap");
+  auto *F = getFunctionChecked(*M, "shifts");
+  const auto signedKind = PropertyKind::SignedIntOverflow;
+  const auto unsignedKind = PropertyKind::UnsignedIntOverflow;
+  const PropertyKind props[] = {signedKind, unsignedKind};
+  auto check = [&](const PropertyCheckReport &report) {
+    // No ShiftOutOfBounds check requested: these sites must be discovered
+    // solely from the wrap flags. The unflagged shift is not an overflow site.
+    ASSERT_EQ(report.findings.size(), 9u);
+    for (const auto &finding : report.findings) {
+      const auto name = finding.instruction->getName();
+      SCOPED_TRACE(name.str());
+      EXPECT_NE(name, "plain");
+      auto expected = PropertyVerdict::Safe;
+      if (name == "unknown")
+        expected = PropertyVerdict::Warning;
+      if ((name == "sign" && finding.kind == signedKind) ||
+          (name == "high" && finding.kind == unsignedKind))
+        expected = PropertyVerdict::Error;
+      EXPECT_EQ(finding.verdict, expected);
+    }
+    EXPECT_EQ(report.byProperty.at(signedKind).error, 1u);
+    EXPECT_EQ(report.byProperty.at(unsignedKind).error, 1u);
+  };
+  PlasmaPropertyOptions opts;
+  opts.abstractDomain = "Interval";
+  check(analyzeFunctionProperties(*M, *F, props, opts));
+  opts.useSymAbs = true;
+  check(analyzeFunctionProperties(*M, *F, props, opts));
+  check(runDirectSymAbsChecks(*M, *F, props));
+}
+
+TEST(PlasmaPropertyChecker, ShiftCountAndUnreachableWrapSites) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"IR(
+    declare void @__VERIFIER_assert(i32)
+    define void @shifts(i64 %x) {
+    entry:
+      %boundary = shl nsw i64 -1, 63
+      %bad_count = shl nuw nsw i64 1, 64
+      call void @__VERIFIER_assert(i32 0)
+      %dead = shl nuw nsw i64 %x, 63
+      ret void
+    }
+  )IR", "ShiftCount");
+  auto *F = getFunctionChecked(*M, "shifts");
+  const PropertyKind props[] = {PropertyKind::Assertion,
+                                PropertyKind::ShiftOutOfBounds,
+                                PropertyKind::SignedIntOverflow,
+                                PropertyKind::UnsignedIntOverflow};
+  auto check = [](const PropertyCheckReport &report) {
+    const auto &counts = report.byProperty.at(PropertyKind::ShiftOutOfBounds);
+    EXPECT_EQ(counts.error, 1u);
+    EXPECT_EQ(counts.unreachable, 1u);
+    for (auto kind : {PropertyKind::SignedIntOverflow,
+                      PropertyKind::UnsignedIntOverflow}) {
+      const auto &wrap = report.byProperty.at(kind);
+      EXPECT_EQ(wrap.unreachable, 1u);
+      EXPECT_EQ(wrap.potentialViolations(), 0u);
+    }
+  };
+  PlasmaPropertyOptions opts;
+  opts.abstractDomain = "Interval";
+  check(analyzeFunctionProperties(*M, *F, props, opts));
+  check(runDirectSymAbsChecks(*M, *F, props));
+}
+
 TEST(PlasmaPropertyChecker, NullDereferenceAndBufferOverflowIncludingLoops) {
   const char *ir = R"IR(
     %struct.S = type { i32, i32 }

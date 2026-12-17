@@ -108,6 +108,22 @@ Native domains track pointers via `PointerAbstractValue` (separating null, non-n
 | **Relational Memory** | Relational domains attach to disambiguated scalar ghost variables | `MemoryPackedZone` / `MemoryPackedOctagon` lift singleton cells into synthetic DBM vertices so constraints like `mem[p] <= len` survive stores & loads |
 | **Unknown Writes & Atomics** | Conservative region havoc | Targeted invalidation (`getTargetedAtomicWrite`) preserves unrelated regions; read-only calls preserve memory |
 
+For native interprocedural checks from `main`, `HeapRegionOracle` computes
+CLAM-style scalar inputs and outputs for non-escaping integer globals and
+constant-offset struct fields. Interval, KnownBits, SplitWrapped, Zone and
+Octagon (including their packed variants) pass read-only fields as inputs,
+take modified fields from the callee, and restore untouched fields from the
+caller. An entry initializer is reusable at a load only when the field has
+no possible writer in the entry's call closure. Escapes, overlapping fields,
+opaque calls and unresolved targets prevent these refinements where relevant.
+
+Bounds checks keep the allocation size and displacement together along each
+supported `select`, PHI and constant GEP path. For internal functions whose
+uses are all direct calls, the check can follow the actual arguments as well.
+The minimum remaining byte count across all paths or SeaDSA allocation sites
+is a lower bound: it can prove a small access fits but cannot by itself prove
+a larger access fails, or that the pointer is non-null or live.
+
 ---
 
 ## Mode 2: SymAbsAI SMT-Backed Mode (`--symabs`)

@@ -6,6 +6,7 @@
 
 #include "Verification/Plasma/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 
 #include "llvm/IR/GlobalVariable.h"
 #include "llvm/IR/IntrinsicInst.h"
@@ -14,6 +15,8 @@
 #include "llvm/IR/Operator.h"
 #include "llvm/Support/Casting.h"
 
+#include <algorithm>
+#include <iterator>
 #include <limits>
 #include <set>
 #include <utility>
@@ -107,6 +110,39 @@ Interval constantAllocSizeInterval(const HeapRegionOracle *oracle,
   return Interval::top();
 }
 
+// A SeaDSA equivalence class is a may-alias relation, not a proof that a
+// particular dynamic object was freed. Fields with the same base already
+// share its lifetime, irrespective of their byte offsets. Propagate only
+// weak effects to other region names for that object, including recent ones.
+void updateLifetime(LifetimeState &state, const HeapRegionOracle *oracle,
+                    uint32_t id, LifetimeValue value, bool strong) {
+  if (strong)
+    state.setRegionLifetime(id, value);
+  else
+    state.weakUpdateRegionLifetime(id, value);
+  if (!oracle)
+    return;
+  const auto *regions = oracle->seaDsaRegions();
+  if (!regions)
+    return;
+  const uint32_t canonical = oracle->canonicalizeRegionId(id);
+  for (uint32_t peer : regions->equivalentRegions(canonical)) {
+    if (!peer || peer == canonical)
+      continue;
+    state.weakUpdateRegionLifetime(peer, value);
+    if (auto recent = oracle->findRecentRegion(peer))
+      state.weakUpdateRegionLifetime(*recent, value);
+  }
+}
+
+std::set<uint32_t> commonGenerations(const std::set<uint32_t> &a,
+                                     const std::set<uint32_t> &b) {
+  std::set<uint32_t> common;
+  std::set_intersection(a.begin(), a.end(), b.begin(), b.end(),
+                        std::inserter(common, common.end()));
+  return common;
+}
+
 } // namespace
 
 //===----------------------------------------------------------------------===//
@@ -116,6 +152,7 @@ Interval constantAllocSizeInterval(const HeapRegionOracle *oracle,
 void LifetimeState::setBottom(bool b) {
   isBottom_ = b;
   if (b) {
+    unchangedRecent_.clear();
     regionLifetimes_ = LifetimeMap();
     pointers_ = PointerMap();
     pointerRegionMemory_.clear();
@@ -191,6 +228,7 @@ bool LifetimeState::operator==(const LifetimeState &other) const {
   if (isBottom_ || other.isBottom_)
     return isBottom_ == other.isBottom_;
   return regionLifetimes_ == other.regionLifetimes_ &&
+         unchangedRecent_ == other.unchangedRecent_ &&
          pointers_ == other.pointers_ &&
          pointerRegionMemory_ == other.pointerRegionMemory_;
 }
@@ -199,6 +237,10 @@ bool LifetimeState::leq(const LifetimeState &other) const {
   if (isBottom_)
     return true;
   if (other.isBottom_)
+    return false;
+  if (!std::includes(unchangedRecent_.begin(), unchangedRecent_.end(),
+                     other.unchangedRecent_.begin(),
+                     other.unchangedRecent_.end()))
     return false;
   if (!regionLifetimes_.leq(
           other.regionLifetimes_,
@@ -220,6 +262,8 @@ LifetimeState LifetimeState::join(const LifetimeState &other) const {
   if (other.isBottom_)
     return *this;
   LifetimeState out(false);
+  out.unchangedRecent_ =
+      commonGenerations(unchangedRecent_, other.unchangedRecent_);
   out.regionLifetimes_ = regionLifetimes_.intersectKeys(
       other.regionLifetimes_,
       [](LifetimeValue a, LifetimeValue b) -> std::optional<LifetimeValue> {
@@ -245,6 +289,8 @@ LifetimeState LifetimeState::widen(const LifetimeState &other) const {
   if (isBottom_)
     return other;
   LifetimeState out(false);
+  out.unchangedRecent_ =
+      commonGenerations(unchangedRecent_, other.unchangedRecent_);
   // LifetimeValue has finite height (2), so join terminates immediately.
   out.regionLifetimes_ = regionLifetimes_.intersectKeys(
       other.regionLifetimes_,
@@ -270,6 +316,9 @@ LifetimeState LifetimeState::meet(const LifetimeState &other) const {
     return LifetimeState::bottom();
   bool conflict = false;
   LifetimeState out(false);
+  out.unchangedRecent_ = unchangedRecent_;
+  out.unchangedRecent_.insert(other.unchangedRecent_.begin(),
+                              other.unchangedRecent_.end());
   out.regionLifetimes_ = regionLifetimes_.unionKeys(
       other.regionLifetimes_,
       [&](LifetimeValue a, LifetimeValue b) -> std::optional<LifetimeValue> {
@@ -484,8 +533,13 @@ PointerAbstractValue LifetimeDomain::resolvePointerValue(
             oracle->getPointerObjectFacts(*ctxF, ptr);
         pv.mayBeNull = facts.mayBeNull;
         for (const RegionKey &rk : ra.targets) {
-          if (rk.isValid())
+          if (rk.isValid()) {
             pv.regionIds.insert(rk.regionId);
+            // An untracked pointer resolved statically may denote either the
+            // most recent heap object or a previous allocation at that site.
+            if (auto recent = oracle->findRecentRegion(rk.regionId))
+              pv.regionIds.insert(*recent);
+          }
         }
         if (pv.regionIds.size() > PointerAbstractValue::kMaxTrackedBases) {
           pv.kind = PointerAbstractValue::BaseKind::Unknown;
@@ -535,7 +589,8 @@ LifetimeDomain::queryPointerLifetime(const State &s, const llvm::Value *ptr,
     LifetimeValue lv = s.getRegionLifetime(rid);
     if (lv.isTop() && oracle) {
       if (const RegionMeta *meta = oracle->getRegionMeta(rid)) {
-        if (meta->isGlobal)
+        // A merged heap/global node is not a proof of permanent lifetime.
+        if (llvm::isa_and_nonnull<llvm::GlobalVariable>(meta->canonicalAlloc))
           lv = LifetimeValue::allocated();
       }
     }
@@ -821,7 +876,7 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
       bool canStrong = false;
       if (pv.regionIds.size() == 1 && O) {
         const uint32_t rid = *pv.regionIds.begin();
-        if (O->isSingleLiveObjectRegion(rid)) {
+        if (O->isSingleLiveObjectRegion(rid) && !O->findRecentRegion(rid)) {
           if (!pv.mayBeNull) {
             canStrong = true;
           } else if (const RegionMeta *meta = O->getRegionMeta(rid)) {
@@ -836,11 +891,12 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
         }
       }
       if (canStrong) {
-        out.setRegionLifetime(*pv.regionIds.begin(),
-                              LifetimeValue::deallocated());
+        updateLifetime(out, O, *pv.regionIds.begin(),
+                       LifetimeValue::deallocated(), /*strong=*/true);
       } else {
         for (uint32_t rid : pv.regionIds)
-          out.weakUpdateRegionLifetime(rid, LifetimeValue::deallocated());
+          updateLifetime(out, O, rid, LifetimeValue::deallocated(),
+                         /*strong=*/false);
       }
       return;
     }
@@ -864,16 +920,106 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
       }
     });
     for (uint32_t rid : affected)
-      out.weakUpdateRegionLifetime(rid, LifetimeValue::deallocated());
+      updateLifetime(out, O, rid, LifetimeValue::deallocated(),
+                     /*strong=*/false);
   };
 
-  auto markAllocatedRegion = [&](uint32_t rid) {
+  auto markAllocatedRegion = [&](uint32_t rid, bool definite) {
     if (!O || !rid)
       return;
-    if (O->isSingleLiveObjectRegion(rid))
-      out.setRegionLifetime(rid, LifetimeValue::allocated());
-    else
-      out.weakUpdateRegionLifetime(rid, LifetimeValue::allocated());
+    updateLifetime(out, O, rid, LifetimeValue::allocated(),
+                   definite && O->isSingleLiveObjectRegion(rid));
+  };
+
+  // A new generation of a heap site must not resurrect a previously freed
+  // object. Retire old aliases in registers and in stored pointer fields.
+  auto freshHeapObject = [&](uint32_t summary) {
+    const auto *meta = O->getRegionMeta(summary);
+    if (!meta || !meta->isHeap || meta->isGlobal) {
+      out.weakUpdateRegionLifetime(summary, LifetimeValue::allocated());
+      return summary;
+    }
+    const uint32_t recent = O->getOrCreateRecentRegion(summary);
+    if (!recent || recent == summary) {
+      out.weakUpdateRegionLifetime(summary, LifetimeValue::allocated());
+      return summary;
+    }
+    out.unchangedRecent_.erase(recent);
+    out.weakUpdateRegionLifetime(summary, out.getRegionLifetime(recent));
+    out.pointerRegionMemory().foldRecentToSummary(recent, summary);
+    const auto before = out.pointers();
+    before.forEach([&](const llvm::Value *v, PointerAbstractValue pv) {
+      if (pv.regionIds.count(recent)) {
+        pv.replaceRegionId(recent, summary);
+        out.setPointer(v, std::move(pv));
+      }
+    });
+    out.pointerRegionMemory().transformValues([&](PointerAbstractValue &pv) {
+      pv.replaceRegionId(recent, summary);
+    });
+    out.setRegionLifetime(recent, LifetimeValue::allocated());
+    return recent;
+  };
+
+  // Resolve memory containing a pointer separately from its stored value.
+  // RegionMemoryMap::copyRange snapshots the source and supports overlap.
+  auto access = [&](const llvm::Instruction &inst, const llvm::Value *ptr,
+                    uint64_t bytes, llvm::Type *ty = nullptr) {
+    auto ra = O->resolveAccess(F, &inst, ptr, bytes, ty);
+    recoverExactAccessOffsets(ra, ptr, O, dl);
+    if (ra.kind != AccessResolutionKind::ExactTargets)
+      return ra;
+    const auto pv = resolvePointerValue(out, ptr, O, &dl, &F);
+    for (auto &key : ra.targets) {
+      if (auto recent = O->findRecentRegion(key.regionId)) {
+        if (pv.regionIds.size() == 1 && pv.regionIds.count(*recent)) {
+          key.regionId = *recent;
+          if (pv.offset.isPoint() && *pv.offset.lo >= 0)
+            key.offset = *pv.offset.lo;
+          key.isSummary = key.isWholeObject();
+        } else if (!pv.regionIds.count(key.regionId) ||
+                   pv.regionIds.count(*recent)) {
+          // A static summary cannot select between the two generations.
+          return ResolvedAccess{};
+        }
+      }
+    }
+    return ra;
+  };
+
+  auto copyPointers = [&](const llvm::Instruction &inst, const llvm::Value *dst,
+                          const llvm::Value *src, const llvm::Value *length,
+                          bool isVolatile) {
+    const auto *count = llvm::dyn_cast<llvm::ConstantInt>(length);
+    if (count && count->isZero())
+      return;
+    if (!O) {
+      out.pointerRegionMemory().clear();
+      return;
+    }
+    const uint64_t bytes = count ? count->getLimitedValue() : 0;
+    const auto dstRa = access(inst, dst, bytes);
+    if (dstRa.kind != AccessResolutionKind::ExactTargets) {
+      havocNonStrictlyLocalPtrMem();
+      return;
+    }
+    if (bytes && count->getValue().getActiveBits() <= 64 && !isVolatile &&
+        dstRa.targets.size() == 1) {
+      const auto srcRa = access(inst, src, bytes);
+      if (srcRa.kind == AccessResolutionKind::ExactTargets &&
+          srcRa.targets.size() == 1) {
+        const auto &d = dstRa.targets.front();
+        const auto &s = srcRa.targets.front();
+        if (d.isValid() && s.isValid() && !d.isWholeObject() &&
+            !s.isWholeObject()) {
+          out.pointerRegionMemory().copyRange(
+              d.regionId, d.offset, s.regionId, s.offset, bytes,
+              dstRa.canStrongUpdate());
+          return;
+        }
+      }
+    }
+    out.pointerRegionMemory().havocRegions(dstRa.targets);
   };
 
   auto it = segmentStart ? segmentStart->getIterator() : bb->begin();
@@ -888,7 +1034,7 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
     if (const auto *AI = llvm::dyn_cast<llvm::AllocaInst>(&I)) {
       if (O) {
         if (auto rid = O->getCanonicalAllocationRegionId(F, *AI)) {
-          markAllocatedRegion(*rid);
+          markAllocatedRegion(*rid, /*definite=*/true);
           out.setPointer(
               AI, PointerAbstractValue::singleton(
                       *rid, Interval::point(0),
@@ -967,8 +1113,8 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
         havocNonStrictlyLocalPtrMem();
         continue;
       }
-      const ResolvedAccess ra = O->resolveAccess(
-          F, SI, SI->getPointerOperand(), ts.getFixedSize(), valTy);
+      const auto ra = access(*SI, SI->getPointerOperand(), ts.getFixedSize(),
+                             valTy);
       if (ra.kind == AccessResolutionKind::ExactTargets) {
         if (!SI->isVolatile() && valTy->isPointerTy()) {
           const PointerAbstractValue pvStore =
@@ -995,8 +1141,8 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
         out.forgetPointer(LI);
         continue;
       }
-      const ResolvedAccess ra = O->resolveAccess(
-          F, LI, LI->getPointerOperand(), ts.getFixedSize(), LI->getType());
+      const auto ra = access(*LI, LI->getPointerOperand(), ts.getFixedSize(),
+                             LI->getType());
       if (ra.kind == AccessResolutionKind::ExactTargets &&
           !ra.targets.empty()) {
         PointerAbstractValue loaded = out.pointerRegionMemory().load(ra.targets);
@@ -1022,8 +1168,7 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
         out.pointerRegionMemory().clear();
         continue;
       }
-      const ResolvedAccess ra =
-          O->resolveAccess(F, MSI, MSI->getRawDest(), 0, nullptr);
+      const auto ra = access(*MSI, MSI->getRawDest(), 0);
       if (ra.kind != AccessResolutionKind::ExactTargets) {
         havocNonStrictlyLocalPtrMem();
       } else {
@@ -1034,18 +1179,8 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
     }
 
     if (const auto *MTI = llvm::dyn_cast<llvm::MemTransferInst>(&I)) {
-      if (!O) {
-        out.pointerRegionMemory().clear();
-        continue;
-      }
-      const ResolvedAccess dstRa =
-          O->resolveAccess(F, MTI, MTI->getRawDest(), 0, nullptr);
-      if (dstRa.kind != AccessResolutionKind::ExactTargets) {
-        havocNonStrictlyLocalPtrMem();
-      } else {
-        for (const RegionKey &rk : dstRa.targets)
-          out.pointerRegionMemory().havocRegionId(rk.regionId);
-      }
+      copyPointers(*MTI, MTI->getRawDest(), MTI->getRawSource(),
+                   MTI->getLength(), MTI->isVolatile());
       continue;
     }
 
@@ -1078,7 +1213,7 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
                 resolvePointerValue(out, CB->getArgOperand(1), O, &dl, &F);
             if (pv.kind == PointerAbstractValue::BaseKind::KnownSet) {
               for (uint32_t rid : pv.regionIds)
-                markAllocatedRegion(rid);
+                markAllocatedRegion(rid, pv.singleKnownRegionId().has_value());
             }
           }
           continue;
@@ -1096,6 +1231,18 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
         continue;
       }
 
+      if (callee && callee->isDeclaration() &&
+          (cname == "memcpy" || cname == "memmove") && CB->arg_size() == 3 &&
+          CB->getArgOperand(0)->getType()->isPointerTy() &&
+          CB->getArgOperand(1)->getType()->isPointerTy()) {
+        copyPointers(I, CB->getArgOperand(0), CB->getArgOperand(1),
+                     CB->getArgOperand(2), /*isVolatile=*/false);
+        if (CB->getType()->isPointerTy())
+          out.setPointer(CB, resolvePointerValue(out, CB->getArgOperand(0), O,
+                                                &dl, &F));
+        continue;
+      }
+
       if (isReallocName(cname)) {
         PointerAbstractValue oldPv = PointerAbstractValue::top();
         if (CB->arg_size() >= 1) {
@@ -1106,7 +1253,8 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
             // failure / in-place resize -> weak-join Deallocated.
             if (oldPv.kind == PointerAbstractValue::BaseKind::KnownSet) {
               for (uint32_t rid : oldPv.regionIds)
-                out.weakUpdateRegionLifetime(rid, LifetimeValue::deallocated());
+                updateLifetime(out, O, rid, LifetimeValue::deallocated(),
+                               /*strong=*/false);
             } else {
               deallocatePointer(oldPtr, /*isHeapFree=*/true);
             }
@@ -1115,17 +1263,10 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
         if (CB->getType()->isPointerTy()) {
           if (O) {
             if (auto newRid = O->getCanonicalAllocationRegionId(F, *CB)) {
-              const bool aliasesOld =
-                  oldPv.kind == PointerAbstractValue::BaseKind::KnownSet &&
-                  oldPv.regionIds.count(*newRid) != 0;
-              if (!aliasesOld && O->isSingleLiveObjectRegion(*newRid))
-                out.setRegionLifetime(*newRid, LifetimeValue::allocated());
-              else
-                out.weakUpdateRegionLifetime(*newRid,
-                                             LifetimeValue::allocated());
+              const auto live = freshHeapObject(*newRid);
               out.setPointer(
                   CB, PointerAbstractValue::singleton(
-                          *newRid, Interval::point(0),
+                          live, Interval::point(0),
                           constantAllocSizeInterval(O, *newRid), true));
             } else {
               out.forgetPointer(CB);
@@ -1151,12 +1292,15 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
       const CallModRefEffect eff = O->resolveModRef(*CB);
       if (eff.returnsFreshAllocation || isAllocatorName(cname)) {
         if (CB->getType()->isPointerTy()) {
-          const bool nullable = !isThrowingNewName(cname);
+          const bool nullable = !isThrowingNewName(cname) &&
+                                !CB->hasRetAttr(llvm::Attribute::NonNull) &&
+                                !(callee && callee->hasRetAttribute(
+                                                llvm::Attribute::NonNull));
           if (auto rid = O->getCanonicalAllocationRegionId(F, *CB)) {
-            markAllocatedRegion(*rid);
+            const auto live = freshHeapObject(*rid);
             out.setPointer(
                 CB, PointerAbstractValue::singleton(
-                        *rid, Interval::point(0),
+                        live, Interval::point(0),
                         constantAllocSizeInterval(O, *rid), nullable));
           } else {
             PointerAbstractValue pv = PointerAbstractValue::top();
@@ -1170,17 +1314,27 @@ LifetimeDomain::State LifetimeDomain::applyBlockTransfer(
       // General external / unmodeled call.
       if (eff.modifiesUnknownMemory) {
         havocNonStrictlyLocalPtrMem();
-        // Unknown calls may free heap objects they can reach.
+        // An opaque write does not imply deallocation if the callee promises
+        // not to free. Otherwise lose lifetime facts for all heap aliases.
         std::vector<uint32_t> heapRids;
         out.regionLifetimes().forEach([&](uint32_t rid, LifetimeValue) {
           const RegionMeta *meta = O->getRegionMeta(rid);
           if (!meta || meta->isHeap)
             heapRids.push_back(rid);
         });
-        for (uint32_t rid : heapRids)
-          out.forgetRegionLifetime(rid);
+        if (!CB->hasFnAttr(llvm::Attribute::NoFree))
+          for (uint32_t rid : heapRids)
+            updateLifetime(out, O, rid, LifetimeValue::deallocated(),
+                           /*strong=*/false);
       } else {
-        out.pointerRegionMemory().havocRegions(eff.modifiedRegions);
+        auto modified = eff.modifiedRegions;
+        for (auto key : eff.modifiedRegions) {
+          if (auto recent = O->findRecentRegion(key.regionId)) {
+            key.regionId = *recent;
+            modified.push_back(key);
+          }
+        }
+        out.pointerRegionMemory().havocRegions(modified);
         if (eff.modifiesEscapedOrGlobals)
           havocNonStackConfinedPtrMem();
       }
@@ -1247,19 +1401,34 @@ LifetimeDomain::postCall(const Transition &t, const State &callerState) const {
   const HeapRegionOracle *O = resolveOracle(M);
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
 
-  projected.regionLifetimes() = callerState.regionLifetimes();
+  const RegionCallFrame frame(O, t);
+  callerState.regionLifetimes().forEach(
+      [&](uint32_t rid, LifetimeValue lv) {
+        if (O && caller && O->isStrictlyLocalTo(rid, *caller))
+          return;
+        auto mapped = frame.calleeId(rid);
+        // Never let one representative of an ambiguous mapping overwrite
+        // another. Missing entries denote top, not "still allocated".
+        if (!mapped || frame.callerId(*mapped) != rid)
+          return;
+        projected.setRegionLifetime(*mapped, lv);
+        if (O && O->canonicalizeRegionId(*mapped) != *mapped)
+          projected.unchangedRecent_.insert(*mapped);
+      });
 
   callerState.pointers().forEach(
       [&](const llvm::Value *v, const PointerAbstractValue &pv) {
-        if (!isFunctionLocalValue(caller, v) && !isFunctionLocalValue(callee, v))
-          projected.setPointer(v, pv);
+        if (isFunctionLocalValue(caller, v) ||
+            isFunctionLocalValue(callee, v))
+          return;
+        projected.setPointer(v, frame.toCallee(pv));
       });
 
-  projected.pointerRegionMemory() = callerState.pointerRegionMemory();
-  if (O && caller) {
-    projected.pointerRegionMemory().eraseIf(
-        [&](const RegionKey &k) { return O->isStrictlyLocalTo(k.regionId, *caller); });
-  }
+  if (O && callee)
+    frame.project(callerState.pointerRegionMemory(),
+                  projected.pointerRegionMemory());
+  else
+    projected.pointerRegionMemory() = callerState.pointerRegionMemory();
 
   if (callee && t.call) {
     unsigned idx = 0;
@@ -1268,8 +1437,8 @@ LifetimeDomain::postCall(const Transition &t, const State &callerState) const {
         break;
       if (arg.getType()->isPointerTy()) {
         projected.setPointer(
-            &arg, resolvePointerValue(callerState, t.call->getArgOperand(idx),
-                                      O, dl, caller));
+            &arg, frame.toCallee(resolvePointerValue(
+                        callerState, t.call->getArgOperand(idx), O, dl, caller)));
       }
       ++idx;
     }
@@ -1291,46 +1460,67 @@ LifetimeDomain::postReturn(const Transition &t, const State &callerState,
   const HeapRegionOracle *O = resolveOracle(M);
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
 
+  const RegionCallFrame frame(O, t);
+  // A callee may have executed the allocation site again. Existing aliases
+  // then refer to an older object, not just the current recent generation.
+  // At a control-flow join either generation can be feasible.
+  if (O) {
+    auto unchanged = [&](uint32_t id) {
+      auto mapped = frame.calleeId(id);
+      return mapped && frame.callerId(*mapped) == id &&
+             calleeSummary.unchangedRecent_.count(*mapped);
+    };
+    auto preserveGenerations = [&](PointerAbstractValue &pv) {
+      const auto ids = pv.regionIds;
+      for (uint32_t id : ids) {
+        const auto canonical = O->canonicalizeRegionId(id);
+        if (canonical != id && !unchanged(id))
+          pv.includeRegionId(id, canonical);
+      }
+    };
+    callerState.pointers().forEach(
+        [&](const llvm::Value *v, PointerAbstractValue pv) {
+          const auto before = pv.regionIds.size();
+          preserveGenerations(pv);
+          if (pv.regionIds.size() != before)
+            out.setPointer(v, std::move(pv));
+        });
+    out.pointerRegionMemory().transformValues(preserveGenerations);
+    for (uint32_t id : callerState.unchangedRecent_)
+      if (!unchanged(id))
+        out.unchangedRecent_.erase(id);
+  }
   // Merge non-local pointers from callee summary.
   calleeSummary.pointers().forEach(
       [&](const llvm::Value *v, const PointerAbstractValue &pv) {
         if (!isFunctionLocalValue(callee, v))
-          out.setPointer(v, pv);
+          out.setPointer(v, frame.toCaller(pv));
       });
 
   // Take post-call region lifetimes from callee summary, preserving caller's
   // strictly-local stack alloca lifetimes.
-  out.regionLifetimes() = calleeSummary.regionLifetimes();
-  if (O && caller) {
-    callerState.regionLifetimes().forEach([&](uint32_t rid, LifetimeValue lv) {
-      if (O->isStrictlyLocalTo(rid, *caller))
-        out.setRegionLifetime(rid, lv);
-    });
-  }
+  out.regionLifetimes() = LifetimeState::LifetimeMap();
+  calleeSummary.regionLifetimes().forEach(
+      [&](uint32_t rid, LifetimeValue lv) {
+        auto mapped = frame.callerId(rid);
+        if (mapped && frame.calleeId(*mapped) == rid)
+          out.setRegionLifetime(*mapped, lv);
+      });
+  // A read-only *memory* input can be deallocated: free need not store
+  // through the argument. Only strictly private frames bypass the summary.
+  callerState.regionLifetimes().forEach([&](uint32_t rid, LifetimeValue lv) {
+    if (O && caller && O->isStrictlyLocalTo(rid, *caller))
+      out.setRegionLifetime(rid, lv);
+  });
 
   // Merge pointer region memory, discarding callee-local frames and restoring
   // caller-strictly-local frames.
-  out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
-  if (O) {
-    out.pointerRegionMemory().eraseIf([&](const RegionKey &k) {
-      return (callee && O->isLocalAllocaOf(k.regionId, *callee)) ||
-             (caller && O->isStrictlyLocalTo(k.regionId, *caller));
-    });
-    if (caller) {
-      std::set<uint32_t> privateRegions;
-      for (const auto &kv : callerState.pointerRegionMemory().entries()) {
-        if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-          privateRegions.insert(kv.first.regionId);
-      }
-      for (const auto &kv : callerState.pointerRegionMemory().smashedEntries()) {
-        if (O->isStrictlyLocalTo(kv.first, *caller))
-          privateRegions.insert(kv.first);
-      }
-      for (uint32_t rid : privateRegions) {
-        out.pointerRegionMemory().copyRegionFrom(
-            callerState.pointerRegionMemory(), rid);
-      }
-    }
+  if (O && callee) {
+    auto saved = std::move(out.pointerRegionMemory());
+    frame.merge(saved, calleeSummary.pointerRegionMemory(),
+                out.pointerRegionMemory());
+  } else {
+    out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
   }
 
   // Mark ALL callee-local AllocaInst regions as Deallocated so escaping stack
@@ -1359,7 +1549,9 @@ LifetimeDomain::postReturn(const Transition &t, const State &callerState,
 
   // Propagate returned pointer value to call result.
   if (t.call && t.call->getType()->isPointerTy() && callee) {
-    out.setPointer(t.call, returnedPointer(*callee, calleeSummary, O, dl));
+    out.setPointer(t.call,
+                   frame.toCaller(returnedPointer(*callee, calleeSummary, O,
+                                                  dl)));
   }
 
   return out;

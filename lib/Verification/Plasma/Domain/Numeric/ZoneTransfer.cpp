@@ -20,6 +20,8 @@
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Memory/RegionMemory.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include <algorithm>
 #include <limits>
@@ -1835,6 +1837,10 @@ void applyBlockTransferInto(ZoneTransferEnv &out, llvm::BasicBlock *bb,
           out.forgetVar(res);
         continue;
       }
+      if (auto value = invariantScalar(O, *LI)) {
+        out.assignInterval(res, Interval::point(*value));
+        continue;
+      }
       if (!O || LI->isVolatile() || ts.isScalable()) {
         out.forgetVar(res);
         continue;
@@ -1884,6 +1890,14 @@ void applyBlockTransferInto(ZoneTransferEnv &out, llvm::BasicBlock *bb,
         if (out.isBottom)
           return;
         out.onLoadScalarSingleton(res, k, lv);
+        if (const auto *name = singletonLoadSource(O, *LI)) {
+          if (auto value = getConstant(name))
+            out.tightenInterval(res, Interval::point(*value));
+          else {
+            out.addDifferenceConstraint(res, name, 0);
+            out.addDifferenceConstraint(name, res, 0);
+          }
+        }
       } else {
         Interval loadVal = Interval::bottom();
         bool hasFirst = false;

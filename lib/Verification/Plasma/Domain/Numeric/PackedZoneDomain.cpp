@@ -9,6 +9,7 @@
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
 
 #include "Verification/Plasma/Domain/Numeric/ZoneTransfer.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 
 #include "llvm/Support/raw_ostream.h"
 
@@ -2071,7 +2072,9 @@ PackedZoneState projectCallState(const Transition &t,
     return callerState;
 
   WorkingPackedZone projected(PackedZoneState(false), maxPackSize);
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const RegionCallFrame frame(oracle, t);
+  const llvm::Function *caller =
+      t.source ? t.source->getParent() : (t.call ? t.call->getFunction() : nullptr);
 
   auto isLocalToEither = [&](const llvm::Value *v) {
     return zone_detail::isFunctionLocalValue(caller, v) ||
@@ -2086,41 +2089,13 @@ PackedZoneState projectCallState(const Transition &t,
   callerState.pointers().forEach(
       [&](const llvm::Value *v, const PointerAbstractValue &pv) {
         if (!isLocalToEither(v) && !pv.isTop())
-          projected.pointers = projected.pointers.set(v, pv);
+          projected.pointers = projected.pointers.set(v, frame.toCallee(pv));
       });
 
-  projected.regionMemory = callerState.regionMemory();
-  projected.pointerRegionMemory = callerState.pointerRegionMemory();
-  projected.zeroInitRegions = callerState.zeroInitRegions();
-  if (oracle) {
-    const symabs_ai::FunctionMemoryFootprint *fp =
-        t.callee ? &oracle->getTransitiveFunctionFootprint(*t.callee) : nullptr;
-    const bool filterByFootprint =
-        fp && !fp->readsUnknownMemory && !fp->modifiesUnknownMemory;
-    auto shouldDropRegionId = [&](uint32_t rid) {
-      if ((caller && oracle->isStrictlyLocalTo(rid, *caller)) ||
-          oracle->isLocalAllocaOf(rid, *t.callee))
-        return true;
-      if (filterByFootprint) {
-        const uint32_t canon = oracle->canonicalizeRegionId(rid);
-        return fp->readRegions.count(canon) == 0 &&
-               fp->modifiedRegions.count(canon) == 0;
-      }
-      return false;
-    };
-    auto shouldDrop = [&](const RegionKey &k) {
-      return shouldDropRegionId(k.regionId);
-    };
-    projected.regionMemory.eraseIf(shouldDrop);
-    projected.pointerRegionMemory.eraseIf(shouldDrop);
-    for (auto zit = projected.zeroInitRegions.begin();
-         zit != projected.zeroInitRegions.end();) {
-      if (shouldDropRegionId(*zit))
-        zit = projected.zeroInitRegions.erase(zit);
-      else
-        ++zit;
-    }
-  }
+  frame.project(callerState.regionMemory(), projected.regionMemory);
+  frame.project(callerState.pointerRegionMemory(),
+                projected.pointerRegionMemory);
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions);
 
   struct FormalBinding {
     const llvm::Value *formal;
@@ -2141,7 +2116,7 @@ PackedZoneState projectCallState(const Transition &t,
             return PackedZoneDomain::queryInterval(callerState, v);
           },
           [](const llvm::Value *, PointerAbstractValue &) {});
-      projected.setPointerValue(&formal, pv);
+      projected.setPointerValue(&formal, frame.toCallee(pv));
       if (pv.isDefinitelyNull())
         projected.assignConstant(&formal, 0);
     } else {
@@ -2264,7 +2239,7 @@ PackedZoneState mergeReturnState(const Transition &t,
     return PackedZoneState(true);
 
   WorkingPackedZone out(callerState, maxPackSize);
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const RegionCallFrame frame(oracle, t);
   const llvm::Function *callee = t.callee;
 
   for (const llvm::Value *v : calleeSummary.packs().trackedVariables()) {
@@ -2274,79 +2249,23 @@ PackedZoneState mergeReturnState(const Transition &t,
   calleeSummary.pointers().forEach(
       [&](const llvm::Value *v, const PointerAbstractValue &pv) {
         if (!zone_detail::isFunctionLocalValue(callee, v))
-          out.setPointerValue(v, pv);
+          out.setPointerValue(v, frame.toCaller(pv));
       });
 
-  const symabs_ai::FunctionMemoryFootprint *fp =
-      (oracle && callee) ? &oracle->getTransitiveFunctionFootprint(*callee)
-                         : nullptr;
-  auto isPreservedFromCaller = [&](uint32_t regionId) {
-    if (!oracle)
-      return false;
-    if (caller && oracle->isStrictlyLocalTo(regionId, *caller))
-      return true;
-    if (callee && oracle->isLocalAllocaOf(regionId, *callee))
-      return false;
-    if (fp && !fp->modifiesUnknownMemory) {
-      const uint32_t canon = oracle->canonicalizeRegionId(regionId);
-      return fp->modifiedRegions.count(canon) == 0;
-    }
-    return false;
-  };
-  std::set<uint32_t> preservedRegions;
-  if (oracle) {
-    for (const auto &kv : callerState.regionMemory().entries()) {
-      if (isPreservedFromCaller(kv.first.regionId))
-        preservedRegions.insert(kv.first.regionId);
-    }
-    for (const auto &kv : callerState.regionMemory().smashedEntries()) {
-      if (isPreservedFromCaller(kv.first))
-        preservedRegions.insert(kv.first);
-    }
-    for (const auto &kv : callerState.pointerRegionMemory().entries()) {
-      if (isPreservedFromCaller(kv.first.regionId))
-        preservedRegions.insert(kv.first.regionId);
-    }
-    for (const auto &kv : callerState.pointerRegionMemory().smashedEntries()) {
-      if (isPreservedFromCaller(kv.first))
-        preservedRegions.insert(kv.first);
-    }
-    for (uint32_t zid : callerState.zeroInitRegions()) {
-      if (isPreservedFromCaller(zid))
-        preservedRegions.insert(zid);
-    }
-  }
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory);
+  frame.merge(callerState.pointerRegionMemory(), calleeSummary.pointerRegionMemory(),
+              out.pointerRegionMemory);
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions);
 
-  out.regionMemory = calleeSummary.regionMemory();
-  out.pointerRegionMemory = calleeSummary.pointerRegionMemory();
-  out.zeroInitRegions = calleeSummary.zeroInitRegions();
-  if (oracle) {
-    auto isPrivateFrameRegion = [&](uint32_t regionId) {
-      return (callee && oracle->isLocalAllocaOf(regionId, *callee)) ||
-             isPreservedFromCaller(regionId);
-    };
-    auto isPrivateFrameMemory = [&](const RegionKey &key) {
-      return isPrivateFrameRegion(key.regionId);
-    };
-    out.regionMemory.eraseIf(isPrivateFrameMemory);
-    out.pointerRegionMemory.eraseIf(isPrivateFrameMemory);
-    for (auto zit = out.zeroInitRegions.begin();
-         zit != out.zeroInitRegions.end();) {
-      if (isPrivateFrameRegion(*zit))
-        zit = out.zeroInitRegions.erase(zit);
-      else
-        ++zit;
-    }
+  // Generation tokens live in the same namespace as the cells they
+  // invalidate. Rebase them before widening aliases held by the caller.
+  std::set<uint32_t> calleeFolded;
+  for (uint32_t id : calleeSummary.foldedRecentRegions()) {
+    if (auto actual = frame.callerId(id))
+      calleeFolded.insert(*actual);
   }
-  for (uint32_t regionId : preservedRegions) {
-    out.regionMemory.copyRegionFrom(callerState.regionMemory(), regionId);
-    out.pointerRegionMemory.copyRegionFrom(callerState.pointerRegionMemory(),
-                                           regionId);
-    out.zeroInitRegions.erase(regionId);
-    if (callerState.zeroInitRegions().count(regionId))
-      out.zeroInitRegions.insert(regionId);
-  }
-  const auto &calleeFolded = calleeSummary.foldedRecentRegions();
   if (!calleeFolded.empty()) {
     out.foldedRecentRegions.insert(calleeFolded.begin(), calleeFolded.end());
     if (oracle) {
@@ -2381,7 +2300,7 @@ PackedZoneState mergeReturnState(const Transition &t,
   if (t.call && !t.call->getType()->isVoidTy() && callee) {
     if (t.call->getType()->isPointerTy()) {
       const PointerAbstractValue rp =
-          returnedPointer(*callee, calleeSummary, oracle, dl);
+          frame.toCaller(returnedPointer(*callee, calleeSummary, oracle, dl));
       out.setPointerValue(t.call, rp);
       if (rp.isDefinitelyNull())
         out.assignConstant(t.call, 0);

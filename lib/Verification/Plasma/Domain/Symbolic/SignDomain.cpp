@@ -6,6 +6,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Symbolic/SignDomain.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include "llvm/IR/Function.h"
 #include "llvm/IR/GlobalValue.h"
@@ -1828,6 +1830,8 @@ SignDomain::State SignDomain::post(const Transition &t, const State &in) const {
             }
           }
         }
+        if (const auto *name = singletonLoadSource(O, *LI))
+          loaded = loaded.meet(querySign(out, name));
         out.set(&I, loaded);
       } else {
         out.set(&I, transferInstruction(I, out));
@@ -1855,22 +1859,10 @@ SignDomain::State SignDomain::postCall(const Transition &t,
     if (!isFunctionLocalValue(caller, v))
       projected.set(v, sv);
   });
-  projected.regionMemory() = callerState.regionMemory();
-  projected.zeroInitRegions() = callerState.zeroInitRegions();
-  if (O) {
-    projected.regionMemory().eraseIf([&](const RegionKey &k) {
-      return (caller && O->isStrictlyLocalTo(k.regionId, *caller)) ||
-             O->isLocalAllocaOf(k.regionId, *t.callee);
-    });
-    for (auto zit = projected.zeroInitRegions().begin();
-         zit != projected.zeroInitRegions().end();) {
-      if ((caller && O->isStrictlyLocalTo(*zit, *caller)) ||
-          O->isLocalAllocaOf(*zit, *t.callee))
-        zit = projected.zeroInitRegions().erase(zit);
-      else
-        ++zit;
-    }
-  }
+  const RegionCallFrame frame(O, t);
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions());
+
   unsigned actualIdx = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (actualIdx >= t.call->arg_size())
@@ -1894,7 +1886,6 @@ SignDomain::State SignDomain::postReturn(const Transition &t,
   if (callerState.isBottom() || calleeSummary.isBottom())
     return bottom();
   State out = callerState;
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
   const llvm::Function *callee = t.callee;
   const HeapRegionOracle *O =
       callee ? resolveOracle(callee->getParent()) : oracle_;
@@ -1903,42 +1894,12 @@ SignDomain::State SignDomain::postReturn(const Transition &t,
         if (!isFunctionLocalValue(callee, v))
           out.set(v, sv);
       });
-  out.regionMemory() = calleeSummary.regionMemory();
-  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
-  if (O) {
-    auto privateFrame = [&](uint32_t id) {
-      return (callee && O->isLocalAllocaOf(id, *callee)) ||
-             (caller && O->isStrictlyLocalTo(id, *caller));
-    };
-    out.regionMemory().eraseIf(
-        [&](const RegionKey &k) { return privateFrame(k.regionId); });
-    for (auto zit = out.zeroInitRegions().begin();
-         zit != out.zeroInitRegions().end();) {
-      if (privateFrame(*zit))
-        zit = out.zeroInitRegions().erase(zit);
-      else
-        ++zit;
-    }
-  }
-  if (O && caller) {
-    std::set<uint32_t> privateRegions;
-    for (const auto &kv : callerState.regionMemory().entries()) {
-      if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-        privateRegions.insert(kv.first.regionId);
-    }
-    for (const auto &kv : callerState.regionMemory().smashedEntries()) {
-      if (O->isStrictlyLocalTo(kv.first, *caller))
-        privateRegions.insert(kv.first);
-    }
-    for (uint32_t zid : callerState.zeroInitRegions()) {
-      if (O->isStrictlyLocalTo(zid, *caller)) {
-        privateRegions.insert(zid);
-        out.zeroInitRegions().insert(zid);
-      }
-    }
-    for (uint32_t region : privateRegions)
-      out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
-  }
+  const RegionCallFrame frame(O, t);
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory());
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions());
+
   if (t.call && !t.call->getType()->isVoidTy() && callee) {
     out.set(t.call, returnedSign(*callee, calleeSummary));
   }

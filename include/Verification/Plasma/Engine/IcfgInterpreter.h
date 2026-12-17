@@ -96,6 +96,7 @@ public:
   void setCallSummarizerFactory(CallSummarizerFactory factory) {
     callSummarizerFactory_ = std::move(factory);
   }
+  void setProgramEntry(const llvm::Function *entry) { programEntry_ = entry; }
   void setLoopFixpointOptions(LoopFixpointOptions opts) {
     loopFixpointOptions_ = std::move(opts);
     resetSummarizerFactories();
@@ -143,7 +144,8 @@ public:
       dagInterpreter.setCallSummarizer(callSum.get());
     }
 
-    detail::IcfgWorklist<StateT> worklist(M_, cg_, domain_, initialState_);
+    detail::IcfgWorklist<StateT> worklist(M_, cg_, domain_, initialState_,
+                                          programEntry_);
     dagInterpreter.setEnterCallRegistrar(&worklist);
     while (const StateT *input = worklist.advance()) {
       const llvm::Function *F = worklist.procedure();
@@ -193,6 +195,7 @@ private:
   const Domain &domain_;
   const IFluid<StateT> &fluid_;
   StateT initialState_;
+  const llvm::Function *programEntry_ = nullptr;
   LoopSummarizerFactory loopSummarizerFactory_;
   CallSummarizerFactory callSummarizerFactory_;
   LoopFixpointOptions loopFixpointOptions_;

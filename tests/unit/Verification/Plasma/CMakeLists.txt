@@ -15,6 +15,12 @@ lotus_collect_test_sources(verification_tests
   PlasmaZoneDomainTest.cpp
   PlasmaProductReductionParityTest.cpp
   PlasmaRegionMemoryParityTest.cpp
+  PlasmaSeaDsaRegionsTest.cpp
+  PlasmaSingletonScalarsTest.cpp
+  PlasmaReferenceBoundsTest.cpp
+  PlasmaRegionLifetimeTest.cpp
+  PlasmaRegionCallFrameTest.cpp
+  PlasmaRegionFootprintTest.cpp
   PlasmaDomainSoundnessTest.cpp
   PlasmaReachabilityTest.cpp
   PlasmaInterproceduralReachabilityTest.cpp

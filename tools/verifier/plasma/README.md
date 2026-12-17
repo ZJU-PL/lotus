@@ -86,6 +86,7 @@ cmake --build build --target lotus-verify-plasma -j8
 
 ### Property Checking & Warning Refinement
 - `--check=<spec>` — Comma-separated checks: `assert`, `divzero`, `shift`, `overflow`, `uoverflow`, `null`, `bof`, `uaf`, `double-free`, `uninitialized-read`, `alignment`, `ptrcompare`, `memsafety`, `memory-all`, `runtime`, `all`.
+- For LLVM shifts, `shift` checks the count. For valid counts, `overflow` checks `shl nsw` and `uoverflow` checks `shl nuw`. Both checks apply when both flags are present. An unflagged `shl` carries no source-level signedness, so these checks cannot rule out C signed left-shift overflow.
 - `--check-verbose` — Include `[SAFE]` and `[UNREACHABLE]` sites in output.
 - `--backward-refinement` — Enable forward-backward warning refinement over candidate warning sites.
 - `--backward-refinement-depth=<N>` — Predecessor CFG hops for backward refinement (default: `4`).

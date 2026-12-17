@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cstdint>
 #include <iterator>
 #include <limits>
@@ -152,6 +153,46 @@ public:
         map_.emplace(entry);
     auto range = source.smashed_.equal_range(regionId);
     smashed_.insert(range.first, range.second);
+  }
+
+  /// Copy a set of simultaneous constraints, not a sequence of stores. A
+  /// missing mapping drops the fact; callers must discard ambiguous mappings
+  /// (including alternatives whose source is implicitly top). A repeated
+  /// destination can only retain the join of its contributing values.
+  template <typename Rename, typename Convert>
+  void copyMappedFrom(const RegionMemoryMap &source, Rename rename,
+                      Convert convert) {
+    assert(this != &source);
+    for (const auto &[key, value] : source.map_) {
+      if (auto dst = rename(key)) {
+        auto translated = convert(value);
+        auto inserted = map_.try_emplace(*dst, translated);
+        if (!inserted.second)
+          inserted.first->second = OpsT::join(inserted.first->second, translated);
+      }
+    }
+    for (const auto &[id, entry] : source.smashed_) {
+      if (auto dst = rename(RegionKey{id, -1, entry.elemBytes, true})) {
+        auto translated = convert(entry.val);
+        auto prev = findSmashed(dst->regionId, entry.elemBytes);
+        if (prev != smashed_.end())
+          prev->second.val = OpsT::join(prev->second.val, translated);
+        else
+          smashed_.emplace(dst->regionId,
+                           SmashedEntry{translated, entry.elemBytes});
+      }
+    }
+    for (auto it = map_.begin(); it != map_.end();)
+      if (OpsT::isTop(it->second))
+        it = map_.erase(it);
+      else
+        ++it;
+    for (auto it = smashed_.begin(); it != smashed_.end();)
+      if (OpsT::isTop(it->second.val))
+        it = smashed_.erase(it);
+      else
+        ++it;
+    enforceCap();
   }
 
   void updateSmashedOnWrite(uint32_t regionId, const ValT &val,

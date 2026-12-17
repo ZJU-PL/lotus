@@ -14,8 +14,10 @@
 #include "Verification/Plasma/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
 #include "Verification/Plasma/Engine/Summarizers/LoopThresholds.h"
+#include "Verification/Plasma/Memory/ReferenceBounds.h"
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
 #include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
+#include "Verification/SymAbsAI/Core/Integration/OverflowSites.h"
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/CFG.h"
@@ -93,17 +95,9 @@ bool blockContainsCheckSite(const llvm::BasicBlock &BB,
                       I.getOpcode() == llvm::Instruction::AShr)) {
       return true;
     }
-    if (wantOverflow) {
-      if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
-        const unsigned op = BO->getOpcode();
-        if (((op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-              op == llvm::Instruction::Mul) &&
-             BO->hasNoSignedWrap()) ||
-            op == llvm::Instruction::SDiv || op == llvm::Instruction::SRem) {
-          return true;
-        }
-      }
-    }
+    if ((wantOverflow && symabs_ai::isSignedOverflowSite(I)) ||
+        (wantUnsignedOverflow && symabs_ai::isUnsignedOverflowSite(I)))
+      return true;
     if ((wantNull || wantBof) &&
         (llvm::isa<llvm::LoadInst>(&I) || llvm::isa<llvm::StoreInst>(&I) ||
          llvm::isa<llvm::AtomicRMWInst>(&I) ||
@@ -126,13 +120,6 @@ bool blockContainsCheckSite(const llvm::BasicBlock &BB,
         if (BO->getOpcode() == llvm::Instruction::Sub &&
             llvm::isa<llvm::PtrToIntInst>(BO->getOperand(0)) &&
             llvm::isa<llvm::PtrToIntInst>(BO->getOperand(1)))
-          return true;
-    }
-    if (wantUnsignedOverflow) {
-      if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I))
-        if (BO->getOpcode() == llvm::Instruction::Add ||
-            BO->getOpcode() == llvm::Instruction::Sub ||
-            BO->getOpcode() == llvm::Instruction::Mul)
           return true;
     }
     if (const auto *CB = llvm::dyn_cast<llvm::CallBase>(&I)) {
@@ -226,6 +213,7 @@ std::unique_ptr<CompanionAnalysis<CompanionDomT>> runCompanionDomainAnalysis(
     WtoIcfgInterpreter<State> wtoIcfg(M, icfgEntries, lois, comp->stats,
                                       comp->domain, comp->fluid, initialState,
                                       oracle, loopOpts, callOpts);
+    wtoIcfg.setProgramEntry(singleEntryFn);
     wtoIcfg.interpret(comp->storage);
     comp->wtoIpr = std::make_unique<WtoInterpreter<State>>(
         comp->stats, comp->domain, comp->fluid, loopOpts);
@@ -242,6 +230,7 @@ std::unique_ptr<CompanionAnalysis<CompanionDomT>> runCompanionDomainAnalysis(
     comp->icfg = std::make_unique<IcfgInterpreter<State>>(
         M, icfgEntries, lois, comp->stats, comp->domain, comp->fluid,
         initialState, oracle);
+    comp->icfg->setProgramEntry(singleEntryFn);
     comp->icfg->setLoopFixpointOptions(loopOpts);
     comp->icfg->setCallSummarizerOptions(callOpts);
     comp->icfg->interpret(comp->storage);
@@ -525,6 +514,7 @@ void seedNonZeroEntryGlobals(
 }
 
 struct NativeCheckContextImpl {
+  ReferenceBounds referenceBounds;
   std::unordered_map<
       const llvm::Function *,
       std::map<const llvm::BasicBlock *, symabs_ai::MemorySafetyState>>
@@ -542,6 +532,10 @@ NativeCheckContext::operator=(NativeCheckContext &&) noexcept = default;
 
 bool NativeCheckContext::isMustReachable(const llvm::BasicBlock *bb) const {
   return impl && impl->mustBlocks.count(bb) > 0;
+}
+
+ReferenceBounds &NativeCheckContext::referenceBounds() const {
+  return impl->referenceBounds;
 }
 
 const symabs_ai::MemorySafetyState *
@@ -804,18 +798,20 @@ NativeCheckContext prepareNativeCheckContext(
         trimThresholdsCentered(std::move(modThresholds), 16);
   }
 
+  const auto *programEntry =
+      entryFunctions.size() == 1 ? entryFunctions.front() : nullptr;
   if (wantLifetimeCompanion) {
     LifetimeState lifeInit = LifetimeState::top();
     LifetimeDomain::seedGlobals(lifeInit, M, oracle);
     ctx.impl->lifeComp = runCompanionDomainAnalysis<LifetimeDomain>(
-        M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, nullptr,
+        M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, programEntry,
         lifeInit, ctx.engine, companionLoopOpts, companionCallOpts, oracle);
   }
   if (wantUninitCompanion) {
     UninitializedState uninitInit = UninitializedState::top();
     UninitializedDomain::seedGlobalInitializers(uninitInit, M, oracle);
     ctx.impl->uninitComp = runCompanionDomainAnalysis<UninitializedDomain>(
-        M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, nullptr,
+        M, ctx.lois, /*interprocedural=*/true, ctx.icfgEntries, programEntry,
         uninitInit, ctx.engine, companionLoopOpts, companionCallOpts, oracle);
   }
   return ctx;
@@ -891,6 +887,8 @@ PropertyCheckReport lotus::plasma::analyzeInterproceduralProperties(
              : symabs_ai::createVerificationAliasAnalysis(
                    const_cast<llvm::Module &>(M), ipOpts.aliasAnalysis);
     oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
+    if (entryFunctions.size() == 1 && entryFunctions.front())
+      oracle->prepareGlobalScalars(*entryFunctions.front());
   }
 
   return dispatchNativePropertyChecks(M, entryFunctions, filterFunction,

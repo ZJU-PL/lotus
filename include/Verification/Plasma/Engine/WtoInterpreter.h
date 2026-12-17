@@ -753,6 +753,7 @@ public:
   void setCallSummarizerFactory(CallSummarizerFactory factory) {
     callSummarizerFactory_ = std::move(factory);
   }
+  void setProgramEntry(const llvm::Function *entry) { programEntry_ = entry; }
 
   const CallGraph &callGraph() const { return cg_; }
 
@@ -782,7 +783,8 @@ public:
           callSummarizerOptions_);
     }
 
-    detail::IcfgWorklist<StateT> worklist(M_, cg_, domain_, initialState_);
+    detail::IcfgWorklist<StateT> worklist(M_, cg_, domain_, initialState_,
+                                          programEntry_);
     while (const StateT *input = worklist.advance()) {
       const llvm::Function *F = worklist.procedure();
       stats_.increment(PlasmaStats::Key::ICFG_INTERPRETER_ENTERED_PROCEDURES);
@@ -812,6 +814,7 @@ private:
   const Domain &domain_;
   const IFluid<StateT> &fluid_;
   StateT initialState_;
+  const llvm::Function *programEntry_ = nullptr;
   LoopFixpointOptions loopFixpointOptions_;
   CallSummarizerOptions callSummarizerOptions_;
   CallSummarizerFactory callSummarizerFactory_;

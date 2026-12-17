@@ -9,6 +9,7 @@
 #include "Verification/Plasma/Engine/DagInterpreter.h"
 #include "Verification/Plasma/Engine/EnterCallRegistrar.h"
 #include "Verification/Plasma/Engine/WtoInterpreter.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 #include "Verification/Plasma/Support/Transition.h"
 #include "Verification/SymAbsAI/Core/Foundation/ConcreteState.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
@@ -102,7 +103,7 @@ SymAbsState SymAbsContextCallSummarizer::makeTokenForSummary(
     return symDom_.bottom();
   SymAbsState token = symDom_.makeTopAt(
       &const_cast<llvm::Function &>(callee).getEntryBlock(), /*after=*/false);
-  tokenMap_.emplace(token.get(), std::move(summary));
+  tokenMap_.insert_or_assign(token.get(), TokenEntry{token, std::move(summary)});
   return token;
 }
 
@@ -337,10 +338,11 @@ std::optional<z3::expr> SymAbsContextCallSummarizer::resolveReturnConstraint(
   if (!callee || !summaryToken)
     return std::nullopt;
   auto tIt = tokenMap_.find(summaryToken);
-  if (tIt == tokenMap_.end() || !tIt->second)
+  if (tIt == tokenMap_.end() || tIt->second.token.expired() ||
+      tIt->second.summary->callee != callee)
     return std::nullopt;
 
-  const CalleeExitSummary &summary = *tIt->second;
+  const CalleeExitSummary &summary = *tIt->second.summary;
   z3::context &z3 = callerFctx.getZ3();
   if (summary.branches.empty())
     return z3.bool_val(false);
@@ -373,6 +375,12 @@ std::optional<z3::expr> SymAbsContextCallSummarizer::resolveReturnConstraint(
   };
 
   z3::expr disj = z3.bool_val(false);
+  const auto *oracle = callerFctx.getModuleContext().getHeapRegionOracle();
+  const auto *rm = dynamic_cast<const symabs_ai::memory::RegionModel *>(
+      &callerFctx.getMemoryModel());
+  const auto returnEdge = Transition::makeReturnSummary(
+      0, call.getParent(), call.getParent(), 0, 0, callee, &call);
+  const RegionCallFrame frame(rm ? oracle : nullptr, returnEdge);
   bool addedBranch = false;
   for (std::size_t bIdx = 0; bIdx < summary.branches.size(); ++bIdx) {
     const CalleeReturnBranch &br = summary.branches[bIdx];
@@ -391,31 +399,25 @@ std::optional<z3::expr> SymAbsContextCallSummarizer::resolveReturnConstraint(
     z3::expr branchCond =
         renameAllConstants(br.stateBeforeRet->toFormula(vmRet, z3), branchPrefix);
 
-    std::vector<const symabs_ai::AbstractValue *> retComps;
-    br.stateBeforeRet->gatherFlattenedSubcomponents(&retComps);
-    const symabs_ai::HeapRegionOracle *oracle =
-        callerFctx.getModuleContext().getHeapRegionOracle();
-    for (const symabs_ai::AbstractValue *comp : retComps) {
-      if (!comp || comp->isTop() || comp->isBottom())
-        continue;
-      if (const auto *rsi =
-              dynamic_cast<const symabs_ai::domains::RegionSlotInterval *>(
-                  comp)) {
-        if (oracle &&
-            oracle->isLocalAllocaOf(rsi->slotInfo().key.regionId, *callee))
+    // The branch formula already contains the callee's region constraints.
+    // Connect only its mapped outputs to the caller, using the same renamed
+    // memory as that formula. A missing input/output slot remains unconstrained.
+    if (rm && oracle) {
+      const auto exitMem = renameAllConstants(vmRet.memory(), branchPrefix);
+      const auto callerMem = vmCallAfter.memory();
+      for (const auto &src : calleeFctx.regionSlots()) {
+        auto key = frame.outputKey(src.key);
+        const auto *dst = key ? callerFctx.findRegionSlot(*key) : nullptr;
+        if (!dst || dst->isPointer != src.isPointer || dst->intBits != src.intBits)
           continue;
-        if (callerFctx.findRegionSlot(rsi->slotInfo().key)) {
-          branchCond = branchCond && rsi->toFormula(vmCallAfter, z3);
-        }
-      } else if (const auto *rsn =
-                     dynamic_cast<const symabs_ai::domains::RegionSlotNonNull *>(
-                         comp)) {
-        if (oracle &&
-            oracle->isLocalAllocaOf(rsn->slotInfo().key.regionId, *callee))
-          continue;
-        if (callerFctx.findRegionSlot(rsn->slotInfo().key)) {
-          branchCond = branchCond && rsn->toFormula(vmCallAfter, z3);
-        }
+        if (src.isPointer)
+          branchCond = branchCond &&
+                       (rm->slotPtrExpr(exitMem, src.slotId) ==
+                        rm->slotPtrExpr(callerMem, dst->slotId));
+        else
+          branchCond = branchCond &&
+                       (rm->slotIntExpr(exitMem, src.slotId, src.intBits) ==
+                        rm->slotIntExpr(callerMem, dst->slotId, dst->intBits));
       }
     }
 

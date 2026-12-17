@@ -7,6 +7,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Numeric/WrappedIntervalDomain.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
 
@@ -27,6 +28,7 @@
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include <algorithm>
 #include <deque>
@@ -919,23 +921,6 @@ WrappedInterval loadWrappedRegion(const WrappedIntervalState &state,
   for (std::size_t i = 1; i < targets.size() && !res.isTop(); ++i)
     res = res.join(lookupOne(targets[i]));
   return res;
-}
-
-void copyWrappedRegionFrom(WrappedIntervalState &dst,
-                           const WrappedIntervalState &src,
-                           uint32_t regionId) {
-  if (regionId == 0 || &dst == &src)
-    return;
-  havocWrappedRegionId(dst, regionId);
-  const auto &srcWm = src.wrappedRegionMemoryRead();
-  if (srcWm.empty())
-    return;
-  auto it = srcWm.lower_bound(RegionKey{regionId, -1, 0, false});
-  if (it == srcWm.end() || it->first.regionId != regionId)
-    return;
-  auto &dstWm = dst.wrappedRegionMemory();
-  for (; it != srcWm.end() && it->first.regionId == regionId; ++it)
-    dstWm.emplace(*it);
 }
 
 WrappedInterval wrappedFromSignedInterval(const Interval &iv, unsigned bw) {
@@ -3300,6 +3285,8 @@ WrappedIntervalState WrappedIntervalDomain::post(const Transition &t,
               }
             }
           }
+          if (const auto *name = singletonLoadSource(O, *LI))
+            wLoaded = wLoaded.meet(getWrappedValue(out, name));
           out.set(&I, wLoaded);
         }
       } else if (I.getType()->isPointerTy()) {
@@ -3526,67 +3513,25 @@ WrappedIntervalDomain::postCall(const Transition &t,
     if (pv.empty())
       projected.values_.clear();
   }
+  const RegionCallFrame frame(O, t);
   if (!callerState.pointers().empty()) {
     auto &pp = projected.pointers();
     pp.reserve(callerState.pointers().size() + t.callee->arg_size());
     for (const auto &kv : callerState.pointers()) {
       if (!isFunctionLocalValue(caller, kv.first))
-        pp.try_emplace(kv.first, kv.second);
+        pp.try_emplace(kv.first, frame.toCallee(kv.second));
     }
     if (pp.empty())
       projected.pointers_.clear();
   }
-  projected.regionMemory_ = callerState.regionMemory_;
-  projected.wrappedRegionMemory_ = callerState.wrappedRegionMemory_;
-  projected.pointerRegionMemory_ = callerState.pointerRegionMemory_;
-  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
-  if (O) {
-    auto inaccessible = [&](uint32_t id) {
-      return (caller && O->isStrictlyLocalTo(id, *caller)) ||
-             O->isLocalAllocaOf(id, *t.callee);
-    };
-    auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
-    if (!projected.regionMemoryRead().empty())
-      projected.regionMemory().eraseIf(drop);
-    if (!projected.wrappedRegionMemoryRead().empty()) {
-      bool any = false;
-      for (const auto &kv : projected.wrappedRegionMemoryRead()) {
-        if (drop(kv.first)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &wm = projected.wrappedRegionMemory();
-        for (auto wit = wm.begin(); wit != wm.end();) {
-          if (drop(wit->first))
-            wit = wm.erase(wit);
-          else
-            ++wit;
-        }
-      }
-    }
-    if (!projected.pointerRegionMemoryRead().empty())
-      projected.pointerRegionMemory().eraseIf(drop);
-    if (!projected.zeroInitRegionsRead().empty()) {
-      bool any = false;
-      for (uint32_t z : projected.zeroInitRegionsRead()) {
-        if (inaccessible(z)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &zr = projected.zeroInitRegions();
-        for (auto it = zr.begin(); it != zr.end();) {
-          if (inaccessible(*it))
-            it = zr.erase(it);
-          else
-            ++it;
-        }
-      }
-    }
-  }
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+  frame.project(callerState.pointerRegionMemory(),
+                projected.pointerRegionMemory());
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions());
+  for (const auto &[key, value] : callerState.wrappedRegionMemory())
+    if (auto mapped = frame.inputKey(key))
+      projected.wrappedRegionMemory().emplace(*mapped, value);
+
   unsigned actualIdx = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (actualIdx >= t.call->arg_size())
@@ -3594,7 +3539,7 @@ WrappedIntervalDomain::postCall(const Transition &t,
     const llvm::Value *actual = t.call->getArgOperand(actualIdx);
     if (formal.getType()->isPointerTy()) {
       projected.setPointer(
-          &formal, resolvePointerValue(callerState, actual, O, dl, caller));
+          &formal, frame.toCallee(resolvePointerValue(callerState, actual, O, dl, caller)));
     } else if (formal.getType()->isIntegerTy() &&
                formal.getType()->getIntegerBitWidth() <= 64) {
       projected.set(&formal, getWrappedValue(callerState, actual));
@@ -3621,106 +3566,27 @@ WrappedIntervalDomain::postReturn(const Transition &t, const State &callerState,
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
 
-  out.regionMemory_ = calleeSummary.regionMemory_;
-  out.wrappedRegionMemory_ = calleeSummary.wrappedRegionMemory_;
-  out.pointerRegionMemory_ = calleeSummary.pointerRegionMemory_;
-  out.zeroInitRegions_ = calleeSummary.zeroInitRegions_;
-  if (O) {
-    auto inaccessible = [&](uint32_t id) {
-      return (callee && O->isLocalAllocaOf(id, *callee)) ||
-             (caller && O->isStrictlyLocalTo(id, *caller));
-    };
-    auto drop = [&](const RegionKey &key) {
-      return inaccessible(key.regionId);
-    };
-    if (!out.regionMemoryRead().empty())
-      out.regionMemory().eraseIf(drop);
-    if (!out.wrappedRegionMemoryRead().empty()) {
-      bool any = false;
-      for (const auto &kv : out.wrappedRegionMemoryRead()) {
-        if (drop(kv.first)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &wm = out.wrappedRegionMemory();
-        for (auto wit = wm.begin(); wit != wm.end();) {
-          if (drop(wit->first))
-            wit = wm.erase(wit);
-          else
-            ++wit;
-        }
-      }
-    }
-    if (!out.pointerRegionMemoryRead().empty())
-      out.pointerRegionMemory().eraseIf(drop);
-    if (!out.zeroInitRegionsRead().empty()) {
-      bool any = false;
-      for (uint32_t z : out.zeroInitRegionsRead()) {
-        if (inaccessible(z)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &zr = out.zeroInitRegions();
-        for (auto it = zr.begin(); it != zr.end();) {
-          if (inaccessible(*it))
-            it = zr.erase(it);
-          else
-            ++it;
-        }
-      }
-    }
-  }
-  if (O && caller) {
-    llvm::SmallVector<uint32_t, 8> privateRegions;
-    auto addPrivate = [&](uint32_t id) {
-      if (std::find(privateRegions.begin(), privateRegions.end(), id) ==
-          privateRegions.end())
-        privateRegions.push_back(id);
-    };
-    auto collect = [&](const auto &memory) {
-      for (const auto &kv : memory.entries())
-        if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-          addPrivate(kv.first.regionId);
-      for (const auto &kv : memory.smashedEntries())
-        if (O->isStrictlyLocalTo(kv.first, *caller))
-          addPrivate(kv.first);
-    };
-    if (!callerState.regionMemoryRead().empty())
-      collect(callerState.regionMemory());
-    if (!callerState.pointerRegionMemoryRead().empty())
-      collect(callerState.pointerRegionMemory());
-    if (!callerState.wrappedRegionMemoryRead().empty()) {
-      for (const auto &kv : callerState.wrappedRegionMemory())
-        if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-          addPrivate(kv.first.regionId);
-    }
-    if (!callerState.zeroInitRegionsRead().empty()) {
-      for (uint32_t region : callerState.zeroInitRegions()) {
-        if (O->isStrictlyLocalTo(region, *caller)) {
-          addPrivate(region);
-          out.zeroInitRegions().insert(region);
-        }
-      }
-    }
-    for (uint32_t region : privateRegions) {
-      if (!callerState.regionMemoryRead().empty())
-        out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
-      copyWrappedRegionFrom(out, callerState, region);
-      if (!callerState.pointerRegionMemoryRead().empty())
-        out.pointerRegionMemory().copyRegionFrom(
-            callerState.pointerRegionMemory(), region);
-    }
-  }
+  const RegionCallFrame frame(O, t);
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory());
+  frame.merge(callerState.pointerRegionMemory(), calleeSummary.pointerRegionMemory(),
+              out.pointerRegionMemory());
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions());
+  out.wrappedRegionMemory().clear();
+  for (const auto &[key, value] : calleeSummary.wrappedRegionMemory())
+    if (auto mapped = frame.outputKey(key))
+      out.wrappedRegionMemory().emplace(*mapped, value);
+  for (const auto &[key, value] : callerState.wrappedRegionMemory())
+    if (frame.preserved(key))
+      out.wrappedRegionMemory().emplace(key, value);
+
   if (t.call && !t.call->getType()->isVoidTy() && callee) {
     if (t.call->getType()->isPointerTy()) {
       if (!callee->empty()) {
         if (const auto retSlot =
                 calleeSummary.getPointer(&callee->getEntryBlock())) {
-          out.setPointer(t.call, *retSlot);
+          out.setPointer(t.call, frame.toCaller(*retSlot));
           return out;
         }
       }
@@ -3735,7 +3601,7 @@ WrappedIntervalDomain::postReturn(const Transition &t, const State &callerState,
         }
       }
       out.setPointer(t.call,
-                     acc.isBottom() ? PointerAbstractValue::top() : acc);
+                     acc.isBottom() ? PointerAbstractValue::top() : frame.toCaller(acc));
     } else if (t.call->getType()->isIntegerTy() &&
                t.call->getType()->getIntegerBitWidth() <= 64) {
       if (!callee->empty()) {

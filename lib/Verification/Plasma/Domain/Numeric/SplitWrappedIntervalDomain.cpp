@@ -27,6 +27,8 @@
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include <algorithm>
 #include <limits>
@@ -3110,6 +3112,10 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
         } else if (LI->getType()->isIntegerTy() &&
                    LI->getType()->getIntegerBitWidth() <= 64) {
           const unsigned bw = swBitWidth(&I);
+          if (const auto *init = O ? O->invariantGlobalLoad(*LI) : nullptr) {
+            out.set(&I, SplitWrappedInterval::point(init->getZExtValue(), bw));
+            continue;
+          }
           SplitWrappedInterval loaded = SplitWrappedInterval::top(bw);
           if (O && dl && !LI->isVolatile()) {
             const auto ts = dl->getTypeStoreSize(LI->getType());
@@ -3137,6 +3143,8 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::post(
               }
             }
           }
+          if (const auto *name = singletonLoadSource(O, *LI))
+            loaded = loaded.meet(getSplitWrapped(out, name));
           out.set(&I, loaded);
         }
       } else if (I.getType()->isPointerTy()) {
@@ -3434,59 +3442,22 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postCall(
     if (pv.empty())
       projected.values_.clear();
   }
+  const RegionCallFrame frame(O, t);
   if (!callerState.pointers().empty()) {
     auto &pp = projected.pointers_.write();
     pp.reserve(callerState.pointers().size() + t.callee->arg_size());
     for (const auto &kv : callerState.pointers()) {
       if (!isSWFunctionLocalValue(caller, kv.first))
-        pp.try_emplace(kv.first, kv.second);
+        pp.try_emplace(kv.first, frame.toCallee(kv.second));
     }
     if (pp.empty())
       projected.pointers_.clear();
   }
-  projected.regionMemory_ = callerState.regionMemory_;
-  projected.pointerRegionMemory_ = callerState.pointerRegionMemory_;
-  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
-  if (O) {
-    const symabs_ai::FunctionMemoryFootprint *fp =
-        t.callee ? &O->getTransitiveFunctionFootprint(*t.callee) : nullptr;
-    const bool filterByFootprint =
-        fp && !fp->readsUnknownMemory && !fp->modifiesUnknownMemory;
-    auto inaccessible = [&](uint32_t id) {
-      if ((caller && O->isStrictlyLocalTo(id, *caller)) ||
-          O->isLocalAllocaOf(id, *t.callee))
-        return true;
-      if (filterByFootprint) {
-        const uint32_t canon = O->canonicalizeRegionId(id);
-        return fp->readRegions.count(canon) == 0 &&
-               fp->modifiedRegions.count(canon) == 0;
-      }
-      return false;
-    };
-    auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
-    if (!projected.regionMemoryRead().empty())
-      projected.regionMemory().eraseIf(drop);
-    if (!projected.pointerRegionMemoryRead().empty())
-      projected.pointerRegionMemory().eraseIf(drop);
-    if (!projected.zeroInitRegionsRead().empty()) {
-      bool any = false;
-      for (uint32_t z : projected.zeroInitRegionsRead()) {
-        if (inaccessible(z)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &zr = projected.zeroInitRegions();
-        for (auto it = zr.begin(); it != zr.end();) {
-          if (inaccessible(*it))
-            it = zr.erase(it);
-          else
-            ++it;
-        }
-      }
-    }
-  }
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+  frame.project(callerState.pointerRegionMemory(),
+                projected.pointerRegionMemory());
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions());
+
   unsigned actualIdx = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (actualIdx >= t.call->arg_size())
@@ -3494,7 +3465,7 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postCall(
     const llvm::Value *actual = t.call->getArgOperand(actualIdx);
     if (formal.getType()->isPointerTy()) {
       projected.setPointer(
-          &formal, resolveSWPointerValue(callerState, actual, O, dl, caller));
+          &formal, frame.toCallee(resolveSWPointerValue(callerState, actual, O, dl, caller)));
     } else if (formal.getType()->isIntegerTy() &&
                formal.getType()->getIntegerBitWidth() <= 64) {
       projected.set(&formal, getSplitWrapped(callerState, actual));
@@ -3519,90 +3490,20 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postReturn(
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
 
-  out.regionMemory_ = calleeSummary.regionMemory_;
-  out.pointerRegionMemory_ = calleeSummary.pointerRegionMemory_;
-  out.zeroInitRegions_ = calleeSummary.zeroInitRegions_;
-  const symabs_ai::FunctionMemoryFootprint *fp =
-      (O && callee) ? &O->getTransitiveFunctionFootprint(*callee) : nullptr;
-  auto isPreservedFromCaller = [&](uint32_t id) {
-    if (!O)
-      return false;
-    if (caller && O->isStrictlyLocalTo(id, *caller))
-      return true;
-    if (callee && O->isLocalAllocaOf(id, *callee))
-      return false;
-    if (fp && !fp->modifiesUnknownMemory) {
-      const uint32_t canon = O->canonicalizeRegionId(id);
-      return fp->modifiedRegions.count(canon) == 0;
-    }
-    return false;
-  };
-  if (O) {
-    auto inaccessible = [&](uint32_t id) {
-      return (callee && O->isLocalAllocaOf(id, *callee)) ||
-             isPreservedFromCaller(id);
-    };
-    auto drop = [&](const RegionKey &k) { return inaccessible(k.regionId); };
-    if (!out.regionMemoryRead().empty())
-      out.regionMemory().eraseIf(drop);
-    if (!out.pointerRegionMemoryRead().empty())
-      out.pointerRegionMemory().eraseIf(drop);
-    if (!out.zeroInitRegionsRead().empty()) {
-      bool any = false;
-      for (uint32_t z : out.zeroInitRegionsRead()) {
-        if (inaccessible(z)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &zr = out.zeroInitRegions();
-        for (auto it = zr.begin(); it != zr.end();) {
-          if (inaccessible(*it))
-            it = zr.erase(it);
-          else
-            ++it;
-        }
-      }
-    }
-  }
-  if (O &&
-      (!callerState.regionMemoryRead().empty() ||
-       !callerState.pointerRegionMemoryRead().empty() ||
-       !callerState.zeroInitRegionsRead().empty())) {
-    std::set<uint32_t> preservedRegions;
-    auto collect = [&](const auto &memory) {
-      for (const auto &kv : memory.entries())
-        if (isPreservedFromCaller(kv.first.regionId))
-          preservedRegions.insert(kv.first.regionId);
-      for (const auto &kv : memory.smashedEntries())
-        if (isPreservedFromCaller(kv.first))
-          preservedRegions.insert(kv.first);
-    };
-    collect(callerState.regionMemoryRead());
-    collect(callerState.pointerRegionMemoryRead());
-    for (uint32_t region : callerState.zeroInitRegionsRead()) {
-      if (isPreservedFromCaller(region)) {
-        preservedRegions.insert(region);
-        out.zeroInitRegions().insert(region);
-      }
-    }
-    for (uint32_t region : preservedRegions) {
-      if (!callerState.regionMemoryRead().empty())
-        out.regionMemory().copyRegionFrom(callerState.regionMemoryRead(),
-                                          region);
-      if (!callerState.pointerRegionMemoryRead().empty())
-        out.pointerRegionMemory().copyRegionFrom(
-            callerState.pointerRegionMemoryRead(), region);
-    }
-  }
+  const RegionCallFrame frame(O, t);
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory());
+  frame.merge(callerState.pointerRegionMemory(), calleeSummary.pointerRegionMemory(),
+              out.pointerRegionMemory());
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions());
 
   if (t.call && !t.call->getType()->isVoidTy() && callee) {
     if (t.call->getType()->isPointerTy()) {
       if (!callee->empty()) {
         if (const auto retSlot =
                 calleeSummary.getPointer(&callee->getEntryBlock())) {
-          out.setPointer(t.call, *retSlot);
+          out.setPointer(t.call, frame.toCaller(*retSlot));
           return out;
         }
       }
@@ -3617,7 +3518,7 @@ SplitWrappedIntervalState SplitWrappedIntervalDomain::postReturn(
         }
       }
       out.setPointer(t.call,
-                     acc.isBottom() ? PointerAbstractValue::top() : acc);
+                     acc.isBottom() ? PointerAbstractValue::top() : frame.toCaller(acc));
     } else if (t.call->getType()->isIntegerTy() &&
                t.call->getType()->getIntegerBitWidth() <= 64) {
       const unsigned bw = swBitWidth(t.call);

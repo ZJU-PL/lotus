@@ -1545,6 +1545,161 @@ TEST(PlasmaMemorySafetyAndRefinement,
 }
 
 TEST(PlasmaMemorySafetyAndRefinement,
+     SingletonGlobalFieldsRespectTransitiveWritesAndCallerInputs) {
+  LLVMContext ctx;
+  auto M = parseModule(ctx, R"(
+    @state = internal global {i32, i32} zeroinitializer
+    @flag = global i32 0
+    declare void @__VERIFIER_assert(i1)
+    define void @unused() {
+      store i32 1, i32* @flag
+      ret void
+    }
+    define internal void @update() {
+      %a = load i32, i32* getelementptr ({i32, i32}, {i32, i32}* @state, i32 0, i32 0)
+      store i32 %a, i32* getelementptr ({i32, i32}, {i32, i32}* @state, i32 0, i32 1)
+      ret void
+    }
+    define internal void @wrapper() {
+      call void @update()
+      ret void
+    }
+    define i32 @main() {
+      store i32 7, i32* getelementptr ({i32, i32}, {i32, i32}* @state, i32 0, i32 0)
+      call void @wrapper()
+      %x = load i32, i32* getelementptr ({i32, i32}, {i32, i32}* @state, i32 0, i32 0)
+      %y = load i32, i32* getelementptr ({i32, i32}, {i32, i32}* @state, i32 0, i32 1)
+      %z = load i32, i32* @flag
+      %same = icmp eq i32 %x, 7
+      %copy = icmp eq i32 %y, 7
+      %initial = icmp eq i32 %z, 0
+      call void @__VERIFIER_assert(i1 %same)
+      call void @__VERIFIER_assert(i1 %copy)
+      call void @__VERIFIER_assert(i1 %initial)
+      ret i32 0
+    }
+  )");
+  ASSERT_TRUE(M);
+  auto *main = M->getFunction("main");
+  auto *wrapper = M->getFunction("wrapper");
+  HeapRegionOracle oracle(*M);
+  oracle.prepareGlobalScalars(*main);
+  auto effect = [&](StringRef name) {
+    const auto *load = cast<LoadInst>(findInstByName(*main, name));
+    auto ra = oracle.resolveAccess(*main, load, load->getPointerOperand(), 4);
+    EXPECT_TRUE(ra.canStrongUpdate());
+    return oracle.scalarEffect(*wrapper, ra.targets.at(0));
+  };
+  EXPECT_EQ(effect("x"), HeapRegionOracle::ScalarEffect::ReadOnly);
+  EXPECT_EQ(effect("y"), HeapRegionOracle::ScalarEffect::Modified);
+  EXPECT_EQ(effect("z"), HeapRegionOracle::ScalarEffect::Unused);
+  for (const char *domain : {"Interval", "KnownBits", "SplitWrappedKnownBits",
+                             "Zone", "PackedZone", "Octagon", "PackedOctagon"}) {
+    PlasmaPropertyOptions opts;
+    opts.abstractDomain = domain;
+    auto rep = analyzeInterproceduralProperties(
+        *M, {main}, {PropertyKind::Assertion}, opts);
+    EXPECT_EQ(rep.totals.safe, 3u) << domain;
+  }
+}
+
+TEST(PlasmaMemorySafetyAndRefinement, OpaqueAndEscapedWritesAreNotFramed) {
+  LLVMContext ctx;
+  auto M = parseModule(ctx, R"(
+    @external_state = global i32 0
+    @private_state = internal global i32 0
+    declare void @opaque(i32*)
+    declare void @__VERIFIER_assert(i1)
+    define i32 @main() {
+      call void @opaque(i32* @private_state)
+      %a = load i32, i32* @external_state
+      %b = load i32, i32* @private_state
+      %x = icmp eq i32 %a, 0
+      %y = icmp eq i32 %b, 0
+      call void @__VERIFIER_assert(i1 %x)
+      call void @__VERIFIER_assert(i1 %y)
+      ret i32 0
+    }
+  )");
+  ASSERT_TRUE(M);
+  auto rep = analyzeInterproceduralProperties(
+      *M, {M->getFunction("main")}, {PropertyKind::Assertion}, {});
+  EXPECT_EQ(rep.totals.warning, 2u);
+}
+
+TEST(PlasmaMemorySafetyAndRefinement, PairedBoundsAcrossSelectAndCalls) {
+  LLVMContext ctx;
+  auto M = parseModule(ctx, R"(
+    define internal void @read(i8* %p) {
+      %addr = bitcast i8* %p to i32*
+      %v = load i32, i32* %addr, align 1
+      ret void
+    }
+    define i32 @main(i1 %c) {
+      %a = alloca i8, i64 8
+      %b = alloca i8, i64 64
+      %p = getelementptr i8, i8* %a, i64 4
+      %q = getelementptr i8, i8* %b, i64 60
+      %both = select i1 %c, i8* %p, i8* %q
+      call void @read(i8* %both)
+      call void @read(i8* %b)
+      %one_short = getelementptr i8, i8* %both, i64 1
+      %addr = bitcast i8* %one_short to i32*
+      %v = load i32, i32* %addr, align 1
+      ret i32 %v
+    }
+  )");
+  ASSERT_TRUE(M);
+  auto *main = M->getFunction("main");
+  auto *read = M->getFunction("read");
+  HeapRegionOracle oracle(*M);
+  oracle.prepareGlobalScalars(*main);
+  auto input = oracle.getPointerObjectFacts(*read, read->getArg(0));
+  EXPECT_EQ(input.minRemainingBytes, 4u);
+  EXPECT_FALSE(input.exactRemainingBytes);
+  auto bad = oracle.getPointerObjectFacts(*main, findInstByName(*main, "addr"));
+  EXPECT_EQ(bad.minRemainingBytes, 3u);
+  auto rep = analyzeInterproceduralProperties(
+      *M, {main}, {PropertyKind::BufferOverflow}, {});
+  EXPECT_EQ(rep.totals.safe, 1u);
+  EXPECT_EQ(rep.totals.potentialViolations(), 1u);
+}
+
+TEST(PlasmaMemorySafetyAndRefinement, UnknownPointerArmsBlockSizeProofs) {
+  LLVMContext ctx;
+  auto M = parseModule(ctx, R"(
+    define internal void @take(i8* %ptr) {
+      ret void
+    }
+    define i32 @main(i1 %c, i8* %unknown) {
+    entry:
+      %a = alloca i8, i64 16
+      call void @take(i8* %a)
+      call void @take(i8* %unknown)
+      br i1 %c, label %left, label %join
+    left:
+      %end = getelementptr i8, i8* %a, i64 14
+      br label %join
+    join:
+      %p = phi i8* [ %a, %entry ], [ %end, %left ]
+      %q = select i1 %c, i8* %p, i8* %unknown
+      ret i32 0
+    }
+  )");
+  ASSERT_TRUE(M);
+  auto *main = M->getFunction("main");
+  auto *take = M->getFunction("take");
+  HeapRegionOracle oracle(*M);
+  oracle.prepareGlobalScalars(*main);
+  EXPECT_EQ(oracle.getPointerObjectFacts(*main, findInstByName(*main, "p"))
+                .minRemainingBytes, 2u);
+  EXPECT_FALSE(oracle.getPointerObjectFacts(*main, findInstByName(*main, "q"))
+                   .minRemainingBytes);
+  EXPECT_FALSE(oracle.getPointerObjectFacts(*take, take->getArg(0))
+                   .minRemainingBytes);
+}
+
+TEST(PlasmaMemorySafetyAndRefinement,
      ModRefFramingAndWrapperExemptionPreserveUnmodifiedGlobalsAndAllocs) {
   const char *ir = R"(
     @g1 = global i32 0, align 4

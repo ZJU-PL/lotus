@@ -9,10 +9,13 @@
 
 #include "Verification/Plasma/Checker/NativePropertyRunner.h"
 
+#include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Symbolic/LifetimeDomain.h"
 #include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
+#include "Verification/Plasma/Memory/ReferenceBounds.h"
 #include "Verification/SymAbsAI/Core/Integration/Checks.h"
 #include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
+#include "Verification/SymAbsAI/Core/Integration/OverflowSites.h"
 
 #include "llvm/IR/BasicBlock.h"
 #include "llvm/IR/Constants.h"
@@ -43,6 +46,38 @@ using lotus::plasma::detail::isErrorTrapCall;
 using lotus::plasma::detail::isPredicateAssertName;
 using lotus::plasma::detail::wantsProp;
 using symabs_ai::getDirectCalledFunction;
+
+PropertyVerdict checkShlOverflow(const detail::INativeBlockStateStepper &stepper,
+                                 const llvm::Instruction &I,
+                                 unsigned noWrapKind) {
+  if (!I.getType()->isIntegerTy() || I.getType()->getIntegerBitWidth() > 64)
+    return PropertyVerdict::Warning;
+  const unsigned bits = I.getType()->getIntegerBitWidth();
+  auto operandRange = [&](unsigned index) {
+    return machine_integer::toRange(stepper.queryInterval(I.getOperand(index)),
+                                    bits);
+  };
+  const auto lhs = operandRange(0);
+  const auto rhs = operandRange(1);
+  if (lhs.isEmptySet() || rhs.isEmptySet())
+    return PropertyVerdict::Warning;
+
+  // LLVM excludes invalid shift counts here; ShiftOutOfBounds checks those.
+  const auto safe = llvm::ConstantRange::makeGuaranteedNoWrapRegion(
+      llvm::Instruction::Shl, rhs, noWrapKind);
+  if (safe.contains(lhs))
+    return PropertyVerdict::Safe;
+
+  // The no-wrap region shrinks as the count increases. If even the smallest
+  // count always loses significant bits, every in-range shift overflows.
+  if (rhs.getUnsignedMax().ult(bits)) {
+    const auto widest = llvm::ConstantRange::makeExactNoWrapRegion(
+        llvm::Instruction::Shl, rhs.getUnsignedMin(), noWrapKind);
+    if (widest.intersectWith(lhs).isEmptySet())
+      return PropertyVerdict::Error;
+  }
+  return PropertyVerdict::Warning;
+}
 
 bool isGuaranteedNonNullValue(const llvm::Value *V) {
   if (!V || !V->getType()->isPointerTy())
@@ -153,7 +188,10 @@ resolveStaticTargetInterval(const detail::INativeBlockStateStepper &stepper,
                             const llvm::DataLayout &DL) {
   if (!ptr || !ptr->getType()->isPointerTy())
     return std::nullopt;
-  const unsigned ptrBits = std::max(1u, DL.getPointerSizeInBits(0));
+  const unsigned indexWidth = DL.getIndexSizeInBits(0);
+  if (indexWidth == 0 || indexWidth > 64 ||
+      ptr->getType()->getPointerAddressSpace() != 0)
+    return std::nullopt;
   Bounds128 totalOffset = Bounds128::point(0);
   const llvm::Value *cur = ptr;
   std::unordered_set<const llvm::Value *> visited;
@@ -165,26 +203,19 @@ resolveStaticTargetInterval(const detail::INativeBlockStateStepper &stepper,
     }
     const unsigned iw = idxVal->getType()->getIntegerBitWidth();
     if (const auto *CI = llvm::dyn_cast<llvm::ConstantInt>(idxVal)) {
-      return Bounds128::point(static_cast<__int128>(CI->getSExtValue()));
+      return Bounds128::point(
+          CI->getValue().sextOrTrunc(indexWidth).getSExtValue());
     }
     Interval iv = stepper.queryInterval(idxVal);
     if (iv.isBottom())
       return Bounds128{true, std::nullopt, std::nullopt};
     // Canonicalize i1 true -> -1 if signed-extended, or 1 if ptr index (GEP
     // indices sign-extend narrower types).
-    if (iw == 1 && iv.isPoint() && iv.lo) {
-      return Bounds128::point((*iv.lo & 1) ? __int128{-1} : __int128{0});
-    }
-    if (iw < 64) {
-      const __int128 minS = -(static_cast<__int128>(1) << (iw - 1));
-      const __int128 maxS = (static_cast<__int128>(1) << (iw - 1)) - 1;
-      if (iv.lo && iv.hi && *iv.lo >= minS && *iv.hi <= maxS)
-        return Bounds128::fromInterval(iv);
-      // Could wrap in sign-extended range if unsigned; fall back to [minS, maxS]
-      return Bounds128{false, minS, maxS};
-    }
-    (void)ptrBits;
-    return Bounds128::fromInterval(iv);
+    auto bits = machine_integer::toRange(iv, iw).sextOrTrunc(indexWidth);
+    if (bits.isEmptySet())
+      return Bounds128{};
+    return Bounds128{false, bits.getSignedMin().getSExtValue(),
+                     bits.getSignedMax().getSExtValue()};
   };
 
   while (cur && visited.insert(cur).second) {
@@ -248,6 +279,14 @@ resolveStaticTargetInterval(const detail::INativeBlockStateStepper &stepper,
         }
       }
       totalOffset = gepOff.add(totalOffset);
+      const auto indexMin =
+          llvm::APInt::getSignedMinValue(indexWidth).getSExtValue();
+      const auto indexMax =
+          llvm::APInt::getSignedMaxValue(indexWidth).getSExtValue();
+      if (!gepOff.lo || !gepOff.hi || *gepOff.lo < indexMin ||
+          *gepOff.hi > indexMax || !totalOffset.lo || !totalOffset.hi ||
+          *totalOffset.lo < indexMin || *totalOffset.hi > indexMax)
+        return std::nullopt;
       cur = GEP->getPointerOperand();
       continue;
     }
@@ -468,29 +507,14 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
                            PropertyVerdict::Unreachable, &F, bb, &I,
                            I.getOpcodeName()});
       }
-      if (wantOverflow) {
-        if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
-          const unsigned op = BO->getOpcode();
-          if (((op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-                op == llvm::Instruction::Mul) &&
-               BO->hasNoSignedWrap()) ||
-              op == llvm::Instruction::SDiv || op == llvm::Instruction::SRem) {
-            report.addFinding({PropertyKind::SignedIntOverflow,
-                               PropertyVerdict::Unreachable, &F, bb, &I,
-                               I.getOpcodeName()});
-          }
-        }
-      }
-      if (wantUnsignedOverflow) {
-        if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
-          const unsigned op = BO->getOpcode();
-          if (op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-              op == llvm::Instruction::Mul)
-            report.addFinding({PropertyKind::UnsignedIntOverflow,
-                               PropertyVerdict::Unreachable, &F, bb, &I,
-                               I.getOpcodeName()});
-        }
-      }
+      if (wantOverflow && symabs_ai::isSignedOverflowSite(I))
+        report.addFinding({PropertyKind::SignedIntOverflow,
+                           PropertyVerdict::Unreachable, &F, bb, &I,
+                           I.getOpcodeName()});
+      if (wantUnsignedOverflow && symabs_ai::isUnsignedOverflowSite(I))
+        report.addFinding({PropertyKind::UnsignedIntOverflow,
+                           PropertyVerdict::Unreachable, &F, bb, &I,
+                           I.getOpcodeName()});
       if (wantPtrCompare) {
         if (const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
           if (IC->getOperand(0)->getType()->isPointerTy() && IC->isRelational())
@@ -648,6 +672,11 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
 
   auto memoryLifetimeVerdict = [&](const llvm::Instruction &I,
                                    const llvm::Value *ptr) {
+    // Like is_unfreed_or_null, this property asks only whether storage was
+    // released. NullDereference remains a separate check on the same access.
+    if (llvm::isa<llvm::ConstantPointerNull>(ptr) ||
+        stepper.queryZeroFact(ptr) == NonZeroFact::Zero)
+      return PropertyVerdict::Safe;
     if (useLifetimeDomain) {
       if (curLifetime.isBottom())
         return PropertyVerdict::Unreachable;
@@ -909,6 +938,18 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
     const PointerAbstractValue ptrPv = stepper.queryPointer(ptr, oracle);
     const Interval ptrRem = stepper.queryPtrRemainingBytes(ptr, oracle);
     const bool nonEmptyAccess = !accessBytes.lo || *accessBytes.lo > 0;
+    // Do not overwrite definite failures. Only refine a check whose
+    // independent size and offset intervals did not suffice.
+    auto unresolved = [&](const char *reason = "") {
+      const bool proved = ctx.impl && !ptrPv.isDefinitelyNull() &&
+                          ctx.referenceBounds().provesInBounds(
+                              I, ptr, fixedBytes, dynLenVal, stepper,
+                              ctx.icfgEntries);
+      recordFinding(PropertyKind::BufferOverflow,
+                    proved ? PropertyVerdict::Safe : PropertyVerdict::Warning,
+                    I, std::string(role) +
+                           (proved ? " (relational reference bounds)" : reason));
+    };
     auto tryPointerDomainBounds = [&]() -> std::optional<PropertyVerdict> {
       if (ptrPv.isBottom() || ptrPv.isDefinitelyNull())
         return std::nullopt;
@@ -955,8 +996,7 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
                           I, role);
             return;
           }
-          report.addFinding({PropertyKind::BufferOverflow,
-                             PropertyVerdict::Warning, &F, bb, &I, role});
+          unresolved();
           return;
         }
         if (facts.minRemainingBytes.has_value()) {
@@ -967,14 +1007,11 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
                  &I, std::string(role) + " (oracle min-bounds)"});
             return;
           }
-          report.addFinding({PropertyKind::BufferOverflow,
-                             PropertyVerdict::Warning, &F, bb, &I, role});
+          unresolved();
           return;
         }
       }
-      report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
-                         &F, bb, &I,
-                         std::string(role) + " (unknown object size)"});
+      unresolved(" (unknown object size)");
       return;
     }
 
@@ -1006,8 +1043,7 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
         }
         return;
       }
-      report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
-                         &F, bb, &I, role});
+      unresolved();
       return;
     }
 
@@ -1028,8 +1064,7 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
         }
         return;
       }
-      report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
-                         &F, bb, &I, role});
+      unresolved();
       return;
     }
 
@@ -1043,8 +1078,7 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
       }
       return;
     }
-    report.addFinding({PropertyKind::BufferOverflow, PropertyVerdict::Warning,
-                       &F, bb, &I, role});
+    unresolved();
   };
 
   for (auto it = bb->begin(), end = bb->end(); it != end; ++it) {
@@ -1176,16 +1210,13 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
     if (wantOverflow) {
       if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
         const unsigned op = BO->getOpcode();
-        const bool isSignedArith =
-            ((op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-              op == llvm::Instruction::Mul) &&
-             BO->hasNoSignedWrap()) ||
-            op == llvm::Instruction::SDiv || op == llvm::Instruction::SRem;
-        if (isSignedArith) {
+        if (symabs_ai::isSignedOverflowSite(I)) {
           PropertyVerdict v = PropertyVerdict::Warning;
-          if (BO->getType()->isIntegerTy() &&
-              BO->getType()->getIntegerBitWidth() >= 1 &&
-              BO->getType()->getIntegerBitWidth() <= 64) {
+          if (op == llvm::Instruction::Shl) {
+            v = checkShlOverflow(stepper, I,
+                                 llvm::OverflowingBinaryOperator::NoSignedWrap);
+          } else if (BO->getType()->isIntegerTy() &&
+                     BO->getType()->getIntegerBitWidth() <= 64) {
             const unsigned bw = BO->getType()->getIntegerBitWidth();
             const __int128 minS = -(static_cast<__int128>(1) << (bw - 1));
             const __int128 maxS = (static_cast<__int128>(1) << (bw - 1)) - 1;
@@ -1266,11 +1297,13 @@ void checkBlockNativeErased(const llvm::Module &M, const llvm::Function &F,
     if (wantUnsignedOverflow) {
       if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
         const unsigned op = BO->getOpcode();
-        if (op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-            op == llvm::Instruction::Mul) {
+        if (symabs_ai::isUnsignedOverflowSite(I)) {
           PropertyVerdict v = PropertyVerdict::Warning;
-          if (BO->getType()->isIntegerTy() &&
-              BO->getType()->getIntegerBitWidth() <= 64) {
+          if (op == llvm::Instruction::Shl) {
+            v = checkShlOverflow(
+                stepper, I, llvm::OverflowingBinaryOperator::NoUnsignedWrap);
+          } else if (BO->getType()->isIntegerTy() &&
+                     BO->getType()->getIntegerBitWidth() <= 64) {
             const unsigned bw = BO->getType()->getIntegerBitWidth();
             const __int128 maxU = (static_cast<__int128>(1) << bw) - 1;
             auto unsignedInterval = [&](const llvm::Value *val) {

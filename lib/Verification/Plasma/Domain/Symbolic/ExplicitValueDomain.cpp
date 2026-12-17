@@ -5,6 +5,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Symbolic/ExplicitValueDomain.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include "llvm/IR/IntrinsicInst.h"
 
@@ -905,6 +907,8 @@ ExplicitValueDomain::State ExplicitValueDomain::post(const Transition &t, const 
             }
           }
         }
+        if (const auto *name = singletonLoadSource(O, *LI))
+          res = res.meet(getConst(out, name));
       } else if (O && llvm::isa<llvm::GetElementPtrInst>(&I)) {
         res = ExplicitValue::top();
       } else {
@@ -933,22 +937,10 @@ ExplicitValueDomain::State ExplicitValueDomain::postCall(const Transition &t, co
       projected.set(kv.first, kv.second);
   }
   projected.memory_ = callerState.memory_;
-  projected.regionMemory_ = callerState.regionMemory_;
-  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
-  if (O) {
-    projected.regionMemory().eraseIf([&](const RegionKey &k) {
-      return (caller && O->isStrictlyLocalTo(k.regionId, *caller)) ||
-             O->isLocalAllocaOf(k.regionId, *t.callee);
-    });
-    for (auto zit = projected.zeroInitRegions().begin();
-         zit != projected.zeroInitRegions().end();) {
-      if ((caller && O->isStrictlyLocalTo(*zit, *caller)) ||
-          O->isLocalAllocaOf(*zit, *t.callee))
-        zit = projected.zeroInitRegions().erase(zit);
-      else
-        ++zit;
-    }
-  }
+  const RegionCallFrame frame(O, t);
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions());
+
   unsigned actualIndex = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (actualIndex >= t.call->arg_size())
@@ -965,7 +957,6 @@ ExplicitValueDomain::State ExplicitValueDomain::postReturn(const Transition &t, 
   if (callerState.isBottom() || calleeSummary.isBottom())
     return bottom();
   State out = callerState;
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
   const llvm::Function *callee = t.callee;
   const HeapRegionOracle *O =
       callee ? resolveOracle(callee->getParent()) : oracle_;
@@ -978,43 +969,12 @@ ExplicitValueDomain::State ExplicitValueDomain::postReturn(const Transition &t, 
     if (!isFunctionLocalValue(callee, kv.first))
       out.setMemory(kv.first, kv.second);
   }
-  out.regionMemory_ = calleeSummary.regionMemory_;
-  out.zeroInitRegions_ = calleeSummary.zeroInitRegions_;
-  if (O) {
-    auto privateFrame = [&](uint32_t id) {
-      return (callee && O->isLocalAllocaOf(id, *callee)) ||
-             (caller && O->isStrictlyLocalTo(id, *caller));
-    };
-    out.regionMemory().eraseIf(
-        [&](const RegionKey &k) { return privateFrame(k.regionId); });
-    for (auto zit = out.zeroInitRegions().begin();
-         zit != out.zeroInitRegions().end();) {
-      if (privateFrame(*zit))
-        zit = out.zeroInitRegions().erase(zit);
-      else
-        ++zit;
-    }
-  }
-  if (O && caller) {
-    std::set<uint32_t> privateRegions;
-    for (const auto &kv : callerState.regionMemory().entries()) {
-      if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-        privateRegions.insert(kv.first.regionId);
-    }
-    for (const auto &kv : callerState.regionMemory().smashedEntries())
-      if (O->isStrictlyLocalTo(kv.first, *caller))
-        privateRegions.insert(kv.first);
-    for (uint32_t zid : callerState.zeroInitRegions()) {
-      if (O->isStrictlyLocalTo(zid, *caller)) {
-        privateRegions.insert(zid);
-        out.zeroInitRegions().insert(zid);
-      }
-    }
-    // Frame restoration copies constraints, including overlapping cells and
-    // all access-width summaries; it does not perform memory writes.
-    for (uint32_t region : privateRegions)
-      out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
-  }
+  const RegionCallFrame frame(O, t);
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory());
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions());
+
   if (t.call && !t.call->getType()->isVoidTy())
     out.set(t.call, returnedValue(*callee, calleeSummary));
   return out;

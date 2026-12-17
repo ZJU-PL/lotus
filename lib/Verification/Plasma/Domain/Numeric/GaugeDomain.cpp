@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 #include "Verification/Plasma/Domain/Core/DomainTransform.h"
 
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
@@ -22,6 +23,7 @@
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -2994,6 +2996,18 @@ GaugeDomain::widenWithThresholds(const State &previous, const State &next,
   return r;
 }
 
+// Refinement can call setBottom(), which clears *all* copy-on-write maps.
+// Keep the receiver alive until meetWithFn has finished normalizing the
+// intersection, including when a scalar counter contradicts a memory cell.
+template <typename Map, typename Meet>
+static void meetGaugeMemory(GaugeState &state, Map &destination,
+                            const Map &other, Meet meet) {
+  Map work = std::move(destination);
+  work.meetWithFn(other, meet);
+  if (!state.isBottom())
+    destination = std::move(work);
+}
+
 GaugeState GaugeDomain::meet(const State &a, const State &b) const {
   if (a.isBottom() || b.isBottom())
     return bottom();
@@ -3103,7 +3117,7 @@ GaugeState GaugeDomain::meet(const State &a, const State &b) const {
       return bottom();
     r.setPointer(entry.first, pointer);
   }
-  r.pointerRegionMemory().meetWithFn(
+  meetGaugeMemory(r, r.pointerRegionMemory(),
       bUse.pointerRegionMemory(),
       [&](const PointerAbstractValue &pa, const PointerAbstractValue &pb) {
         auto pointer = pa.narrow(pb);
@@ -3291,7 +3305,7 @@ GaugeState GaugeDomain::meet(const State &a, const State &b) const {
       return bottom();
     r.setPointerGaugeOffset(entry.first, std::move(met));
   }
-  r.regionMemory().meetWithFn(
+  meetGaugeMemory(r, r.regionMemory(),
       bUse.regionMemory(), [&](const GaugeValue &ga, const GaugeValue &gb) {
         return meetGaugePair(r, ga, gb);
       });
@@ -3530,7 +3544,7 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
       return bottom();
     r.setPointer(entry.first, pointer);
   }
-  r.pointerRegionMemory().meetWithFn(
+  meetGaugeMemory(r, r.pointerRegionMemory(),
       next.pointerRegionMemory(),
       [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
         auto pointer = a.narrow(b);
@@ -3561,7 +3575,7 @@ GaugeState GaugeDomain::narrow(const State &previous, const State &next) const {
         return bottom();
       r.setPointerGaugeOffset(entry.first, std::move(refined));
     }
-    r.regionMemory().meetWithFn(
+    meetGaugeMemory(r, r.regionMemory(),
         projectedMemory, [&](const GaugeValue &a, const GaugeValue &b) {
           auto interval = a.toInterval(r.counterBounds())
                               .intersect(b.toInterval(r.counterBounds()));
@@ -3727,7 +3741,7 @@ GaugeState GaugeDomain::narrowDescending(const State &prev,
   projectedMemory.transformValues([&](GaugeValue &value) {
     value = GaugeValue::fromInterval(value.toInterval(next.counterBounds()));
   });
-  r.regionMemory().meetWithFn(
+  meetGaugeMemory(r, r.regionMemory(),
       projectedMemory, [&](const GaugeValue &a, const GaugeValue &b) {
         if (a.lb.finite && a.ub.finite)
           return a;
@@ -3770,7 +3784,7 @@ GaugeState GaugeDomain::narrowDescending(const State &prev,
       return bottom();
     r.setPointer(entry.first, pointer);
   }
-  r.pointerRegionMemory().meetWithFn(
+  meetGaugeMemory(r, r.pointerRegionMemory(),
       next.pointerRegionMemory(),
       [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
         auto pointer = narrowPtrDescending(a, b);
@@ -3910,7 +3924,7 @@ GaugeState GaugeDomain::narrowWithThresholds(
       return bottom();
     r.setPointer(entry.first, pointer);
   }
-  r.pointerRegionMemory().meetWithFn(
+  meetGaugeMemory(r, r.pointerRegionMemory(),
       next.pointerRegionMemory(),
       [&](const PointerAbstractValue &a, const PointerAbstractValue &b) {
         auto pointer = a.narrow(b);
@@ -3956,7 +3970,7 @@ GaugeState GaugeDomain::narrowWithThresholds(
   projectedMemory.transformValues([&](GaugeValue &value) {
     value = GaugeValue::fromInterval(value.toInterval(next.counterBounds()));
   });
-  r.regionMemory().meetWithFn(
+  meetGaugeMemory(r, r.regionMemory(),
       projectedMemory, [&](const GaugeValue &a, const GaugeValue &b) {
         const Interval curIv = a.toInterval(r.counterBounds());
         const Interval nextIv = b.toInterval(r.counterBounds());
@@ -4669,6 +4683,11 @@ GaugeState GaugeDomain::post(const Transition &t, const State &in) const {
             }
           }
         }
+        if (const auto *name = singletonLoadSource(O, *LI)) {
+          const auto forwarded = queryGauge(out, name);
+          if (!forwarded.isTop())
+            gv = forwarded;
+        }
       } else if (const auto *CI = llvm::dyn_cast<llvm::CastInst>(&I)) {
         if (CI->getSrcTy()->isIntegerTy() &&
             CI->getSrcTy()->getIntegerBitWidth() <= 64) {
@@ -4903,13 +4922,14 @@ GaugeState GaugeDomain::postCall(const Transition &t,
     if (pv.empty())
       projected.values_.clear();
   }
+  const RegionCallFrame frame(O, t);
   if (!callerState.pointers().empty()) {
     auto &pp = projected.pointers();
     pp.reserve(callerState.pointers().size() + t.callee->arg_size());
     for (const auto &kv : callerState.pointers()) {
       if (!isFunctionLocalValue(caller, kv.first) &&
           !isFunctionLocalValue(t.callee, kv.first))
-        pp.try_emplace(kv.first, kv.second);
+        pp.try_emplace(kv.first, frame.toCallee(kv.second));
     }
     if (pp.empty())
       projected.pointers_.clear();
@@ -4927,45 +4947,18 @@ GaugeState GaugeDomain::postCall(const Transition &t,
   }
   projected.counterBounds_ = callerState.counterBounds_;
   projected.sections_ = callerState.sections_;
-  projected.regionMemory_ = callerState.regionMemory_;
-  projected.pointerRegionMemory_ = callerState.pointerRegionMemory_;
-  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
-  if (O) {
-    auto inaccessible = [&](uint32_t id) {
-      return (caller && O->isStrictlyLocalTo(id, *caller)) ||
-             O->isLocalAllocaOf(id, *t.callee);
-    };
-    auto drop = [&](const RegionKey &key) { return inaccessible(key.regionId); };
-    if (!projected.regionMemoryRead().empty())
-      projected.regionMemory().eraseIf(drop);
-    if (!projected.pointerRegionMemoryRead().empty())
-      projected.pointerRegionMemory().eraseIf(drop);
-    if (!projected.zeroInitRegionsRead().empty()) {
-      bool any = false;
-      for (uint32_t z : projected.zeroInitRegionsRead()) {
-        if (inaccessible(z)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &zr = projected.zeroInitRegions();
-        for (auto it = zr.begin(); it != zr.end();) {
-          if (inaccessible(*it))
-            it = zr.erase(it);
-          else
-            ++it;
-        }
-      }
-    }
-  }
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+  frame.project(callerState.pointerRegionMemory(),
+                projected.pointerRegionMemory());
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions());
+
   unsigned ai = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (ai >= t.call->arg_size())
       break;
     const llvm::Value *actual = t.call->getArgOperand(ai);
     if (formal.getType()->isPointerTy()) {
-      const auto pointer = resolvePointerValue(callerState, actual, O, dl, caller);
+      const auto pointer = frame.toCallee(resolvePointerValue(callerState, actual, O, dl, caller));
       const auto symOff =
           resolvePointerGaugeOffset(callerState, actual, pointer, O, dl, caller);
       projected.setPointer(&formal, pointer);
@@ -5028,6 +5021,7 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
   }
   // Save caller-private gauges after eliminating colliding counters. Copying
   // their original expressions would reinterpret them as callee counters.
+  const RegionCallFrame frame(O, t);
   const auto callerMemory = out.regionMemory();
   const auto callerPointerMemory = out.pointerRegionMemory();
   for (const auto &entry : calleeSummary.values()) {
@@ -5036,53 +5030,19 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
   }
   for (const auto &entry : calleeSummary.pointers()) {
     if (!isFunctionLocalValue(callee, entry.first))
-      out.setPointer(entry.first, entry.second);
+      out.setPointer(entry.first, frame.toCaller(entry.second));
   }
   for (const auto &entry : calleeSummary.pointerGaugeOffsets()) {
     if (!isFunctionLocalValue(callee, entry.first))
       out.setPointerGaugeOffset(entry.first, entry.second);
   }
-  out.regionMemory() = calleeSummary.regionMemory();
-  out.pointerRegionMemory() = calleeSummary.pointerRegionMemory();
-  out.zeroInitRegions() = calleeSummary.zeroInitRegions();
-  if (O) {
-    auto dropRegion = [&](uint32_t id) {
-      return (callee && O->isLocalAllocaOf(id, *callee)) ||
-             (caller && O->isStrictlyLocalTo(id, *caller));
-    };
-    auto drop = [&](const RegionKey &key) { return dropRegion(key.regionId); };
-    out.regionMemory().eraseIf(drop);
-    out.pointerRegionMemory().eraseIf(drop);
-    for (auto it = out.zeroInitRegions().begin();
-         it != out.zeroInitRegions().end();) {
-      if (dropRegion(*it))
-        it = out.zeroInitRegions().erase(it);
-      else
-        ++it;
-    }
-    if (caller) {
-      std::set<uint32_t> privateRegions;
-      auto collectPrivate = [&](uint32_t id) {
-        if (O->isStrictlyLocalTo(id, *caller))
-          privateRegions.insert(id);
-      };
-      for (const auto &entry : callerMemory.entries())
-        collectPrivate(entry.first.regionId);
-      for (const auto &entry : callerMemory.smashedEntries())
-        collectPrivate(entry.first);
-      for (const auto &entry : callerPointerMemory.entries())
-        collectPrivate(entry.first.regionId);
-      for (const auto &entry : callerPointerMemory.smashedEntries())
-        collectPrivate(entry.first);
-      for (uint32_t id : privateRegions) {
-        out.regionMemory().copyRegionFrom(callerMemory, id);
-        out.pointerRegionMemory().copyRegionFrom(callerPointerMemory, id);
-      }
-      for (uint32_t id : callerState.zeroInitRegions())
-        if (O->isStrictlyLocalTo(id, *caller))
-          out.zeroInitRegions().insert(id);
-    }
-  }
+  frame.merge(callerMemory, calleeSummary.regionMemory(),
+              out.regionMemory());
+  frame.merge(callerPointerMemory, calleeSummary.pointerRegionMemory(),
+              out.pointerRegionMemory());
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions());
+
   if (t.call) {
     // Repeated visits to a call must replace every representation of its old
     // result, even when the new summary has no supported return fact.
@@ -5105,7 +5065,7 @@ GaugeState GaugeDomain::postReturn(const Transition &t,
         }
         result = acc.isBottom() ? PointerAbstractValue::top() : acc;
       }
-      out.setPointer(t.call, *result);
+      out.setPointer(t.call, frame.toCaller(*result));
       if (result->isDefinitelyNull()) {
         out.set(t.call, GaugeValue::point(0));
         out.setPointerGaugeOffset(t.call, GaugeValue::top());

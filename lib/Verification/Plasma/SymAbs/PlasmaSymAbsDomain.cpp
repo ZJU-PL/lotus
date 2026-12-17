@@ -6,6 +6,7 @@
 #include "llvm/IR/Instructions.h"
 
 #include "Verification/Plasma/Support/PlasmaLogger.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 #include "Verification/SymAbsAI/Core/Foundation/FloatingPointModel.h"
 #include "Verification/SymAbsAI/Core/Foundation/FragmentDecomposition.h"
 #include "Verification/SymAbsAI/Core/Foundation/InstructionSemantics.h"
@@ -436,7 +437,38 @@ SymAbsState PlasmaSymAbsDomain::projectEnterCallTarget(
                                                        calleeEntryFrag);
 
   z3::expr phi = callerState->toFormula(callerVm, callerFctx.getZ3());
-  phi = phi && (callerVm.memory() == calleeVm.memory());
+  const auto *oracle = callerFctx.getModuleContext().getHeapRegionOracle();
+  const auto *rm = dynamic_cast<const symabs_ai::memory::RegionModel *>(
+      &callerFctx.getMemoryModel());
+  if (oracle && rm && oracle->hasSeaDsa()) {
+    const auto enter = Transition::makeEnterCall(0, callerBB, calleeEntry, 0, 0,
+                                                 callee, call);
+    const RegionCallFrame frame(oracle, enter);
+    // SSA memory names are local to a function. Two entry blocks can both be
+    // named "entry": explicitly separate the states before the parallel copy.
+    auto &z = callerFctx.getZ3();
+    const z3::expr before(z, Z3_mk_fresh_const(z, "call_memory", rm->sort()));
+    z3::expr_vector from(z), to(z);
+    from.push_back(callerVm.memory());
+    to.push_back(before);
+    phi = phi.substitute(from, to);
+    const z3::expr after = calleeVm.memory();
+    phi = phi && rm->sameAllocationState(before, after);
+    for (const auto &src : callerFctx.regionSlots()) {
+      const auto key = frame.inputKey(src.key);
+      const auto *dst = key ? calleeFctx.findRegionSlot(*key) : nullptr;
+      if (!dst || dst->isPointer != src.isPointer || dst->intBits != src.intBits)
+        continue;
+      if (src.isPointer)
+        phi = phi && (rm->slotPtrExpr(before, src.slotId) ==
+                      rm->slotPtrExpr(after, dst->slotId));
+      else
+        phi = phi && (rm->slotIntExpr(before, src.slotId, src.intBits) ==
+                      rm->slotIntExpr(after, dst->slotId, dst->intBits));
+    }
+  } else {
+    phi = phi && (callerVm.memory() == calleeVm.memory());
+  }
 
   unsigned actualIndex = 0;
   for (const auto &formal : callee->args()) {

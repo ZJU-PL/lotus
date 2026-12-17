@@ -107,7 +107,7 @@ StrippedOffsetPtr unwrapPtrAndConstOffset(const Value *v,
     return out;
   }
   if (const auto *GEP = dyn_cast<GEPOperator>(cur)) {
-    APInt off(dl.getPointerSizeInBits(0), 0);
+    APInt off(dl.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
     if (GEP->accumulateConstantOffset(dl, off) && off.isSignedIntN(63)) {
       out.base = GEP->getPointerOperand()->stripPointerCasts();
       out.extraOffset = off.getSExtValue();

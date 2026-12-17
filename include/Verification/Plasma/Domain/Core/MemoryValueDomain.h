@@ -44,6 +44,7 @@
 #include "Verification/Plasma/Domain/Primitives/PointerAbstractValue.h"
 #include "Verification/Plasma/Memory/HeapRegionOracle.h"
 #include "Verification/Plasma/Memory/RegionMemoryMap.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 
 #include <algorithm>
 #include <cstdint>
@@ -1495,41 +1496,23 @@ public:
                  : (callerFn ? callerFn->getParent() : nullptr);
     const HeapRegionOracle *O = resolveOracle(M);
 
-    // Forget caller-private synthetic cells from a temporary copy of base
-    // before projecting via baseDomain_.postCall so caller-private cells do
-    // not leak into the callee.
-    State projected = callerState;
-    if (!projected.cellPool)
-      projected.cellPool = cellPool_;
-
+    const RegionCallFrame frame(O, t);
+    State projected(callerState.base,
+                    callerState.cellPool ? callerState.cellPool : cellPool_);
     if (O && callerFn) {
-      auto isPrivate = [&](uint32_t rid) {
-        return O->isStrictlyLocalTo(rid, *callerFn);
-      };
-      projected.intervalMemory.eraseIf(
-          [&](const RegionKey &k) { return isPrivate(k.regionId); });
-      projected.pointerMemory.eraseIf(
-          [&](const RegionKey &k) { return isPrivate(k.regionId); });
-      projected.pointerSets.eraseIf(isPrivate);
-      for (auto it = projected.zeroInitRegions.begin();
-           it != projected.zeroInitRegions.end();) {
-        if (isPrivate(*it))
-          it = projected.zeroInitRegions.erase(it);
-        else
-          ++it;
+      frame.project(callerState.intervalMemory, projected.intervalMemory);
+      frame.project(callerState.pointerMemory, projected.pointerMemory);
+      frame.projectZeros(callerState.zeroInitRegions, projected.zeroInitRegions);
+      for (const auto &[id, value] : callerState.pointerSets.entries()) {
+        if (auto key = frame.inputKey({id, -1, 0, true}))
+          projected.pointerSets.initializeRegion(key->regionId,
+                                                  frame.toCallee(value));
       }
-      for (auto it = projected.activeCells.begin();
-           it != projected.activeCells.end();) {
-        if (isPrivate(it->first.region.regionId)) {
-          memory_value_detail::forgetScalarInState(projected.base, it->second);
-          it = projected.activeCells.erase(it);
-        } else {
-          ++it;
-        }
-      }
-    } else {
-      havocAllMemory(projected);
     }
+    mapFrameCells(callerState, projected.base, *projected.cellPool,
+                  projected.activeCells, [&](RegionKey key) {
+                    return O && callerFn ? frame.inputKey(key) : std::nullopt;
+                  });
 
     projected.base = base_->postCall(t, projected.base);
     if (base_->isBottom(projected.base))
@@ -1544,7 +1527,7 @@ public:
           break;
         if (arg.getType()->isPointerTy()) {
           const llvm::Value *actual = t.call->getArgOperand(argIdx);
-          PointerAbstractValue pv = queryPointer(callerState, actual, O);
+          PointerAbstractValue pv = frame.toCallee(queryPointer(callerState, actual, O));
           if (!pv.isTop()) {
             calleePtrs.emplace(&arg, pv);
             memory_value_detail::setPointerInState(projected.base, &arg, pv);
@@ -1571,102 +1554,45 @@ public:
                  : (callerFn ? callerFn->getParent() : nullptr);
     const HeapRegionOracle *O = resolveOracle(M);
 
-    // Strip non-strictly-local synthetic cells from callerBase (so stale
-    // pre-call global/escaped facts do not override or conflict with callee
-    // updates), and strip callee-local allocas from calleeBase (so callee
-    // locals never leak into caller).
+    const RegionCallFrame frame(O, t);
     BaseState cleanCallerBase = callerState.base;
     BaseState cleanCalleeBase = calleeSummary.base;
-
+    auto pool = pickPool(callerState, calleeSummary);
     std::map<MemoryCellKey, const llvm::Value *> mergedCells;
-    if (O && callerFn) {
-      for (const auto &kv : callerState.activeCells) {
-        if (O->isStrictlyLocalTo(kv.first.region.regionId, *callerFn)) {
-          mergedCells.emplace(kv.first, kv.second);
-        } else {
-          memory_value_detail::forgetScalarInState(cleanCallerBase, kv.second);
-        }
-      }
-      for (const auto &kv : calleeSummary.activeCells) {
-        const uint32_t rid = kv.first.region.regionId;
-        const bool isCalleeLocal =
-            calleeFn && O->isLocalAllocaOf(rid, *calleeFn);
-        const bool isCallerPrivate = O->isStrictlyLocalTo(rid, *callerFn);
-        if (isCalleeLocal || isCallerPrivate) {
-          memory_value_detail::forgetScalarInState(cleanCalleeBase, kv.second);
-        } else {
-          mergedCells.emplace(kv.first, kv.second);
-        }
-      }
-    } else {
-      for (const auto &kv : callerState.activeCells)
-        memory_value_detail::forgetScalarInState(cleanCallerBase, kv.second);
-      for (const auto &kv : calleeSummary.activeCells)
-        memory_value_detail::forgetScalarInState(cleanCalleeBase, kv.second);
-    }
+    mapFrameCells(callerState, cleanCallerBase, *pool, mergedCells,
+                  [&](RegionKey key) -> std::optional<RegionKey> {
+                    if (O && callerFn && frame.preserved(key))
+                      return key;
+                    return std::nullopt;
+                  });
+    mapFrameCells(calleeSummary, cleanCalleeBase, *pool, mergedCells,
+                  [&](RegionKey key) {
+                    return O && callerFn ? frame.outputKey(key) : std::nullopt;
+                  });
 
     BaseState mergedBase =
         base_->postReturn(t, cleanCallerBase, cleanCalleeBase);
     if (base_->isBottom(mergedBase))
       return bottom();
 
-    State out(std::move(mergedBase), pickPool(callerState, calleeSummary));
+    State out(std::move(mergedBase), std::move(pool));
     out.activeCells = std::move(mergedCells);
     out.pointers = callerState.pointers;
 
-    // Combine memory maps: calleeSummary provides shared/escaped/global memory,
-    // minus callee-local allocas, plus caller-strictly-local regions restored
-    // verbatim from callerState.
     if (O && callerFn) {
-      out.intervalMemory = calleeSummary.intervalMemory;
-      out.pointerMemory = calleeSummary.pointerMemory;
-      out.pointerSets = calleeSummary.pointerSets;
-      out.zeroInitRegions = calleeSummary.zeroInitRegions;
-
-      auto dropFromCallee = [&](uint32_t rid) {
-        return (calleeFn && O->isLocalAllocaOf(rid, *calleeFn)) ||
-               O->isStrictlyLocalTo(rid, *callerFn);
-      };
-      out.intervalMemory.eraseIf(
-          [&](const RegionKey &k) { return dropFromCallee(k.regionId); });
-      out.pointerMemory.eraseIf(
-          [&](const RegionKey &k) { return dropFromCallee(k.regionId); });
-      out.pointerSets.eraseIf(dropFromCallee);
-      for (auto it = out.zeroInitRegions.begin();
-           it != out.zeroInitRegions.end();) {
-        if (dropFromCallee(*it))
-          it = out.zeroInitRegions.erase(it);
-        else
-          ++it;
+      frame.merge(callerState.intervalMemory, calleeSummary.intervalMemory,
+                  out.intervalMemory);
+      frame.merge(callerState.pointerMemory, calleeSummary.pointerMemory,
+                  out.pointerMemory);
+      frame.mergeZeros(callerState.zeroInitRegions, calleeSummary.zeroInitRegions,
+                       out.zeroInitRegions);
+      for (const auto &[id, value] : calleeSummary.pointerSets.entries()) {
+        if (auto key = frame.outputKey({id, -1, 0, true}))
+          out.pointerSets.initializeRegion(key->regionId, frame.toCaller(value));
       }
-
-      std::set<uint32_t> privateRegions;
-      for (const auto &kv : callerState.intervalMemory.entries())
-        if (O->isStrictlyLocalTo(kv.first.regionId, *callerFn))
-          privateRegions.insert(kv.first.regionId);
-      for (const auto &kv : callerState.intervalMemory.smashedEntries())
-        if (O->isStrictlyLocalTo(kv.first, *callerFn))
-          privateRegions.insert(kv.first);
-      for (const auto &kv : callerState.pointerMemory.entries())
-        if (O->isStrictlyLocalTo(kv.first.regionId, *callerFn))
-          privateRegions.insert(kv.first.regionId);
-      for (const auto &kv : callerState.pointerMemory.smashedEntries())
-        if (O->isStrictlyLocalTo(kv.first, *callerFn))
-          privateRegions.insert(kv.first);
-      for (const auto &kv : callerState.pointerSets.entries())
-        if (O->isStrictlyLocalTo(kv.first, *callerFn))
-          privateRegions.insert(kv.first);
-      for (uint32_t z : callerState.zeroInitRegions)
-        if (O->isStrictlyLocalTo(z, *callerFn))
-          privateRegions.insert(z);
-
-      for (uint32_t rid : privateRegions) {
-        out.intervalMemory.copyRegionFrom(callerState.intervalMemory, rid);
-        out.pointerMemory.copyRegionFrom(callerState.pointerMemory, rid);
-        out.pointerSets.copyRegionFrom(callerState.pointerSets, rid);
-        if (callerState.zeroInitRegions.count(rid))
-          out.zeroInitRegions.insert(rid);
-      }
+      for (const auto &[id, value] : callerState.pointerSets.entries())
+        if (frame.preserved({id, -1, 0, true}))
+          out.pointerSets.initializeRegion(id, value);
     }
 
     // Bind returned pointer value at the call site if applicable.
@@ -1685,6 +1611,7 @@ public:
           }
         }
         if (sawRet && !retPtr.isBottom()) {
+          retPtr = frame.toCaller(retPtr);
           out.setPointer(t.call, retPtr);
           memory_value_detail::setPointerInState(out.base, t.call, retPtr);
         }
@@ -2052,6 +1979,37 @@ public:
   }
 
 private:
+  // The synthetic tokens and the region map must cross the same boundary.
+  // Rename them in parallel so that swaps cannot destroy a source token.
+  template <typename MapKey>
+  void mapFrameCells(const State &source, BaseState &base,
+                     SyntheticCellPool &pool,
+                     std::map<MemoryCellKey, const llvm::Value *> &cells,
+                     MapKey mapKey) const {
+    std::map<const llvm::Value *, const llvm::Value *> renaming;
+    for (const auto &[cell, token] : source.activeCells) {
+      auto mapped = mapKey(cell.region);
+      if (mapped && mapped->isSingletonScalar()) {
+        const auto *target = pool.getOrCreate(*mapped, cell.type);
+        if (target == token) {
+          cells.emplace(cell, token);
+          continue;
+        }
+        if constexpr (domain_transform::HasRename<BaseDomainT>::value) {
+          if (target) {
+            renaming.emplace(token, target);
+            cells.emplace(MemoryCellKey{*mapped, cell.type}, target);
+            continue;
+          }
+        }
+      }
+      memory_value_detail::forgetScalarInState(base, token);
+    }
+    if constexpr (domain_transform::HasRename<BaseDomainT>::value)
+      if (!renaming.empty())
+        base = base_->rename(std::move(base), renaming);
+  }
+
   std::shared_ptr<SyntheticCellPool> pickPool(const State &a,
                                               const State &b) const {
     if (a.cellPool)

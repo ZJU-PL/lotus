@@ -23,6 +23,7 @@
 #include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
 #include "Verification/SymAbsAI/Core/Integration/MemorySafetyTracker.h"
 #include "Verification/SymAbsAI/Core/Integration/ModuleContext.h"
+#include "Verification/SymAbsAI/Core/Integration/OverflowSites.h"
 #include "Verification/SymAbsAI/Utils/Config.h"
 #include "Verification/SymAbsAI/Utils/PrettyPrinter.h"
 #include "Verification/SymAbsAI/Utils/Z3APIExtension.h"
@@ -340,6 +341,17 @@ void injectIntrinsicNonNullFacts(const FunctionContext &fctx,
     solver.add(!bm->is_null_block(e));
   else
     solver.add(e != fctx.getMemoryModel().make_nullptr());
+}
+
+// For a legal shift count, reversing the shift must recover the operand.
+// Out-of-range counts are checked separately by ShiftOutOfBounds.
+z3::expr shlNoWrap(const z3::expr &lhs, const z3::expr &rhs, bool isSigned) {
+  const unsigned bits = lhs.get_sort().bv_size();
+  const auto shifted = z3_ext::shl(lhs, rhs);
+  const auto restored = isSigned ? z3_ext::ashr(shifted, rhs)
+                                 : z3_ext::lshr(shifted, rhs);
+  return z3::implies(z3::ult(rhs, rhs.ctx().bv_val(bits, bits)),
+                     restored == lhs);
 }
 
 PropertyVerdict evaluateSafeExpr(z3::solver &solver, const z3::expr &safeExpr) {
@@ -1535,27 +1547,12 @@ void checkBlockWithSymAbsState(
         recordUnreachableSite(PropertyKind::ShiftOutOfBounds, &I,
                               I.getOpcodeName());
       }
-      if (wantOverflow) {
-        if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
-          const unsigned op = BO->getOpcode();
-          if (((op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-                op == llvm::Instruction::Mul) &&
-               BO->hasNoSignedWrap()) ||
-              op == llvm::Instruction::SDiv || op == llvm::Instruction::SRem) {
-            recordUnreachableSite(PropertyKind::SignedIntOverflow, &I,
-                                  I.getOpcodeName());
-          }
-        }
-      }
-      if (wantUnsignedOverflow) {
-        if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
-          const unsigned op = BO->getOpcode();
-          if (op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-              op == llvm::Instruction::Mul)
-            recordUnreachableSite(PropertyKind::UnsignedIntOverflow, &I,
-                                  I.getOpcodeName());
-        }
-      }
+      if (wantOverflow && isSignedOverflowSite(I))
+        recordUnreachableSite(PropertyKind::SignedIntOverflow, &I,
+                              I.getOpcodeName());
+      if (wantUnsignedOverflow && isUnsignedOverflowSite(I))
+        recordUnreachableSite(PropertyKind::UnsignedIntOverflow, &I,
+                              I.getOpcodeName());
       if (wantPtrCompare) {
         if (const auto *IC = llvm::dyn_cast<llvm::ICmpInst>(&I)) {
           if (IC->getOperand(0)->getType()->isPointerTy() && IC->isRelational())
@@ -2136,12 +2133,7 @@ void checkBlockWithSymAbsState(
     if (wantOverflow) {
       if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
         const unsigned op = BO->getOpcode();
-        const bool isSignedArith =
-            ((op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-              op == llvm::Instruction::Mul) &&
-             BO->hasNoSignedWrap()) ||
-            op == llvm::Instruction::SDiv || op == llvm::Instruction::SRem;
-        if (isSignedArith) {
+        if (isSignedOverflowSite(I)) {
           if (!isSupportedScalarIntType(BO->getType())) {
             report.addFinding({PropertyKind::SignedIntOverflow,
                                PropertyVerdict::Warning, F, bb, &I,
@@ -2161,6 +2153,8 @@ void checkBlockWithSymAbsState(
             else if (op == llvm::Instruction::Mul)
               noOvf = z3_ext::mul_nof(lhs, rhs, true) &&
                       z3_ext::mul_nuf(lhs, rhs);
+            else if (op == llvm::Instruction::Shl)
+              noOvf = shlNoWrap(lhs, rhs, /*isSigned=*/true);
             else
               noOvf = z3_ext::sdiv_nof(lhs, rhs);
             const PropertyVerdict v = evaluateSafeExpr(solver, noOvf);
@@ -2178,12 +2172,10 @@ void checkBlockWithSymAbsState(
     // 4b. Optional unsigned overflow. LLVM's nuw flag is the precise
     // contract for unsigned arithmetic; the explicit checker is also useful
     // for source-level C arithmetic, so it checks add/sub/mul sites directly.
-    if (wantUnsignedOverflow) {
+    if (wantUnsignedOverflow && isUnsignedOverflowSite(I)) {
       if (const auto *BO = llvm::dyn_cast<llvm::BinaryOperator>(&I)) {
         const unsigned op = BO->getOpcode();
-        if ((op == llvm::Instruction::Add || op == llvm::Instruction::Sub ||
-             op == llvm::Instruction::Mul) &&
-            isSupportedScalarIntType(BO->getType())) {
+        if (isSupportedScalarIntType(BO->getType())) {
           z3::expr lhs = instSem.evaluateAt(BO->getOperand(0), &I);
           solver.add(instSem.takeAssumptions());
           z3::expr rhs = instSem.evaluateAt(BO->getOperand(1), &I);
@@ -2195,15 +2187,14 @@ void checkBlockWithSymAbsState(
           else if (op == llvm::Instruction::Sub)
             noOvf = z3_ext::sub_nof(lhs, rhs) &&
                     z3_ext::sub_nuf(lhs, rhs, false);
+          else if (op == llvm::Instruction::Shl)
+            noOvf = shlNoWrap(lhs, rhs, /*isSigned=*/false);
           else
             noOvf = z3_ext::mul_nof(lhs, rhs, false) &&
                     z3_ext::mul_nuf(lhs, rhs);
           recordFinding(PropertyKind::UnsignedIntOverflow,
                         evaluateSafeExpr(solver, noOvf), I, I.getOpcodeName());
-        } else if ((op == llvm::Instruction::Add ||
-                    op == llvm::Instruction::Sub ||
-                    op == llvm::Instruction::Mul) &&
-                   !isSupportedScalarIntType(BO->getType())) {
+        } else {
           recordFinding(PropertyKind::UnsignedIntOverflow,
                         PropertyVerdict::Warning, I, I.getOpcodeName());
         }

@@ -9,6 +9,7 @@
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
 
 #include "Verification/Plasma/Domain/Numeric/ZoneTransfer.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 
 #include "llvm/Support/raw_ostream.h"
 
@@ -2255,7 +2256,9 @@ ZoneState projectCallState(const Transition &t, const ZoneState &callerState,
                : callerState;
 
   WorkingZone projected{ZoneState(false), maxRelationalVars};
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const RegionCallFrame frame(oracle, t);
+  const llvm::Function *caller =
+      t.source ? t.source->getParent() : (t.call ? t.call->getFunction() : nullptr);
   const ZoneMatrix &callerClosed = callerState.closedMatrix();
 
   auto isLocalToEither = [&](const llvm::Value *v) {
@@ -2279,11 +2282,10 @@ ZoneState projectCallState(const Transition &t, const ZoneState &callerState,
       projected.overflowIntervals[kv.first] = kv.second;
   }
   for (const auto &kv : callerState.regionToIndex()) {
-    if (oracle &&
-        ((caller && oracle->isStrictlyLocalTo(kv.first.regionId, *caller)) ||
-         oracle->isLocalAllocaOf(kv.first.regionId, *t.callee)))
+    auto key = frame.inputKey(kv.first);
+    if (!key)
       continue;
-    if (auto dst = projected.ensureRegionVar(kv.first))
+    if (auto dst = projected.ensureRegionVar(*key))
       copiedPairs.emplace_back(kv.second, *dst);
   }
   for (const auto &kv : callerState.ptrOffsetToIndex()) {
@@ -2303,40 +2305,12 @@ ZoneState projectCallState(const Transition &t, const ZoneState &callerState,
     projected.memory[kv.first] = kv.second;
   for (const auto &kv : callerState.pointers()) {
     if (!isLocalToEither(kv.first))
-      projected.pointers[kv.first] = kv.second;
+      projected.pointers[kv.first] = frame.toCallee(kv.second);
   }
-  projected.regionMemory = callerState.regionMemory();
-  projected.pointerRegionMemory = callerState.pointerRegionMemory();
-  projected.zeroInitRegions = callerState.zeroInitRegions();
-  if (oracle) {
-    const symabs_ai::FunctionMemoryFootprint *fp =
-        t.callee ? &oracle->getTransitiveFunctionFootprint(*t.callee) : nullptr;
-    const bool filterByFootprint =
-        fp && !fp->readsUnknownMemory && !fp->modifiesUnknownMemory;
-    auto shouldDropRegionId = [&](uint32_t rid) {
-      if ((caller && oracle->isStrictlyLocalTo(rid, *caller)) ||
-          oracle->isLocalAllocaOf(rid, *t.callee))
-        return true;
-      if (filterByFootprint) {
-        const uint32_t canon = oracle->canonicalizeRegionId(rid);
-        return fp->readRegions.count(canon) == 0 &&
-               fp->modifiedRegions.count(canon) == 0;
-      }
-      return false;
-    };
-    auto shouldDrop = [&](const RegionKey &k) {
-      return shouldDropRegionId(k.regionId);
-    };
-    projected.regionMemory.eraseIf(shouldDrop);
-    projected.pointerRegionMemory.eraseIf(shouldDrop);
-    for (auto zit = projected.zeroInitRegions.begin();
-         zit != projected.zeroInitRegions.end();) {
-      if (shouldDropRegionId(*zit))
-        zit = projected.zeroInitRegions.erase(zit);
-      else
-        ++zit;
-    }
-  }
+  frame.project(callerState.regionMemory(), projected.regionMemory);
+  frame.project(callerState.pointerRegionMemory(),
+                projected.pointerRegionMemory);
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions);
 
   std::vector<std::pair<std::size_t, Interval>> postTighten;
   unsigned actualIndex = 0;
@@ -2346,7 +2320,7 @@ ZoneState projectCallState(const Transition &t, const ZoneState &callerState,
     const llvm::Value *actual = t.call->getArgOperand(actualIndex);
     if (formal.getType()->isPointerTy()) {
       const PointerAbstractValue pv =
-          resolveStatePointerValue(callerState, actual, oracle, dl, caller);
+          frame.toCallee(resolveStatePointerValue(callerState, actual, oracle, dl, caller));
       if (pv.isTop())
         projected.pointers.erase(&formal);
       else
@@ -2509,7 +2483,7 @@ ZoneState mergeReturnState(const Transition &t, const ZoneState &callerState,
   if (out.isBottom)
     return ZoneState(true);
 
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const RegionCallFrame frame(oracle, t);
   const llvm::Function *callee = t.callee;
   for (const auto &kv : calleeSummary.varToIndex()) {
     if (!zone_detail::isFunctionLocalValue(callee, kv.first))
@@ -2522,8 +2496,8 @@ ZoneState mergeReturnState(const Transition &t, const ZoneState &callerState,
   }
   for (const auto &kv : calleeSummary.pointers()) {
     if (!zone_detail::isFunctionLocalValue(callee, kv.first)) {
-      const PointerAbstractValue pv = resolveStatePointerValue(
-          calleeSummary, kv.first, oracle, dl, callee);
+      const PointerAbstractValue pv = frame.toCaller(resolveStatePointerValue(
+          calleeSummary, kv.first, oracle, dl, callee));
       out.onPtrCopy(kv.first, nullptr, pv);
     }
   }
@@ -2534,81 +2508,24 @@ ZoneState mergeReturnState(const Transition &t, const ZoneState &callerState,
       out.memory[kv.first] = kv.second;
   }
 
-  const symabs_ai::FunctionMemoryFootprint *fp =
-      (oracle && callee) ? &oracle->getTransitiveFunctionFootprint(*callee)
-                         : nullptr;
-  auto isPreservedFromCaller = [&](uint32_t regionId) {
-    if (!oracle)
-      return false;
-    if (caller && oracle->isStrictlyLocalTo(regionId, *caller))
-      return true;
-    if (callee && oracle->isLocalAllocaOf(regionId, *callee))
-      return false;
-    if (fp && !fp->modifiesUnknownMemory) {
-      const uint32_t canon = oracle->canonicalizeRegionId(regionId);
-      return fp->modifiedRegions.count(canon) == 0;
-    }
-    return false;
-  };
-  std::set<uint32_t> strictlyLocalRegions;
-  if (oracle) {
-    for (const auto &kv : callerState.regionMemory().entries()) {
-      if (isPreservedFromCaller(kv.first.regionId))
-        strictlyLocalRegions.insert(kv.first.regionId);
-    }
-    for (const auto &kv : callerState.regionMemory().smashedEntries()) {
-      if (isPreservedFromCaller(kv.first))
-        strictlyLocalRegions.insert(kv.first);
-    }
-    for (const auto &kv : callerState.pointerRegionMemory().entries()) {
-      if (isPreservedFromCaller(kv.first.regionId))
-        strictlyLocalRegions.insert(kv.first.regionId);
-    }
-    for (const auto &kv : callerState.pointerRegionMemory().smashedEntries()) {
-      if (isPreservedFromCaller(kv.first))
-        strictlyLocalRegions.insert(kv.first);
-    }
-    for (uint32_t zid : callerState.zeroInitRegions()) {
-      if (isPreservedFromCaller(zid))
-        strictlyLocalRegions.insert(zid);
-    }
-  }
-
   for (const auto &kv : out.regionToIndex) {
-    if (!isPreservedFromCaller(kv.first.regionId))
+    if (!frame.preserved(kv.first))
       out.matrix.relaxVarInPlace(kv.second);
   }
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory);
+  frame.merge(callerState.pointerRegionMemory(), calleeSummary.pointerRegionMemory(),
+              out.pointerRegionMemory);
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions);
 
-  out.regionMemory = calleeSummary.regionMemory();
-  out.pointerRegionMemory = calleeSummary.pointerRegionMemory();
-  out.zeroInitRegions = calleeSummary.zeroInitRegions();
-  if (oracle) {
-    auto isPrivateFrameRegion = [&](uint32_t regionId) {
-      return (callee && oracle->isLocalAllocaOf(regionId, *callee)) ||
-             isPreservedFromCaller(regionId);
-    };
-    auto isPrivateFrameMemory = [&](const RegionKey &key) {
-      return isPrivateFrameRegion(key.regionId);
-    };
-    out.regionMemory.eraseIf(isPrivateFrameMemory);
-    out.pointerRegionMemory.eraseIf(isPrivateFrameMemory);
-    for (auto zit = out.zeroInitRegions.begin();
-         zit != out.zeroInitRegions.end();) {
-      if (isPrivateFrameRegion(*zit))
-        zit = out.zeroInitRegions.erase(zit);
-      else
-        ++zit;
-    }
+  // Generation tokens live in the same namespace as the cells they
+  // invalidate. Rebase them before widening aliases held by the caller.
+  std::set<uint32_t> calleeFolded;
+  for (uint32_t id : calleeSummary.foldedRecentRegions()) {
+    if (auto actual = frame.callerId(id))
+      calleeFolded.insert(*actual);
   }
-  for (uint32_t regionId : strictlyLocalRegions) {
-    out.regionMemory.copyRegionFrom(callerState.regionMemory(), regionId);
-    out.pointerRegionMemory.copyRegionFrom(callerState.pointerRegionMemory(),
-                                           regionId);
-    out.zeroInitRegions.erase(regionId);
-    if (callerState.zeroInitRegions().count(regionId))
-      out.zeroInitRegions.insert(regionId);
-  }
-  const auto &calleeFolded = calleeSummary.foldedRecentRegions();
   if (!calleeFolded.empty()) {
     out.foldedRecentRegions.insert(calleeFolded.begin(), calleeFolded.end());
     if (oracle) {
@@ -2637,12 +2554,10 @@ ZoneState mergeReturnState(const Transition &t, const ZoneState &callerState,
   const ZoneMatrix &sumClosed = calleeSummary.closedMatrix();
   std::vector<std::pair<std::size_t, std::size_t>> importedPairs;
   for (const auto &kv : calleeSummary.regionToIndex()) {
-    if (oracle && callee && oracle->isLocalAllocaOf(kv.first.regionId, *callee))
+    auto key = frame.outputKey(kv.first);
+    if (!key)
       continue;
-    if (oracle && caller &&
-        oracle->isStrictlyLocalTo(kv.first.regionId, *caller))
-      continue;
-    if (auto dstIdx = out.ensureRegionVar(kv.first)) {
+    if (auto dstIdx = out.ensureRegionVar(*key)) {
       out.setIndexInterval(*dstIdx,
                            intervalForZoneMatrixVar(sumClosed, kv.second));
       importedPairs.emplace_back(kv.second, *dstIdx);
@@ -2662,7 +2577,7 @@ ZoneState mergeReturnState(const Transition &t, const ZoneState &callerState,
   if (t.call && !t.call->getType()->isVoidTy() && callee) {
     if (t.call->getType()->isPointerTy()) {
       const PointerAbstractValue rp =
-          returnedPointer(*callee, calleeSummary, oracle, dl);
+          frame.toCaller(returnedPointer(*callee, calleeSummary, oracle, dl));
       out.onPtrCopy(t.call, nullptr, rp);
       if (rp.isDefinitelyNull())
         out.assignConstant(t.call, 0);

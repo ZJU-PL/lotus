@@ -47,6 +47,12 @@ set(PLASMA_SOURCES
   Domain/Symbolic/NonZeroDomain.cpp
   Domain/Symbolic/SignDomain.cpp
   Domain/Symbolic/UninitializedDomain.cpp
+  # Native, independent region analysis and reference checks.
+  Memory/ReferenceBounds.cpp
+  Memory/RegionModel.cpp
+  Memory/ScalarFrame.cpp
+  Memory/SeaDsaRegions.cpp
+  Memory/SingletonScalars.cpp
   # Engine (WTO interpreter + explicit interpreter/fluid/storage/worklist/summarizer instantiations)
   Engine/WtoInterpreter.cpp
   # SymAbs (domain implementations)

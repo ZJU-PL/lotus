@@ -138,9 +138,13 @@ private:
   std::unordered_map<const llvm::Function *, std::vector<CachedEntry>>
       resultCache_;
   std::unordered_map<const llvm::Function *, CachedEntry> topSummaryCache_;
-  std::unordered_map<const symabs_ai::AbstractValue *,
-                     std::shared_ptr<const CalleeExitSummary>>
-      tokenMap_;
+  // Recursion replaces its guess on each iteration. A later token (even
+  // an unregistered top fallback) can reuse an expired guess's address.
+  struct TokenEntry {
+    std::weak_ptr<symabs_ai::AbstractValue> token;
+    std::shared_ptr<const CalleeExitSummary> summary;
+  };
+  std::unordered_map<const symabs_ai::AbstractValue *, TokenEntry> tokenMap_;
   std::unordered_map<const llvm::Function *, std::unique_ptr<CalleeResources>>
       procResMap_;
 };

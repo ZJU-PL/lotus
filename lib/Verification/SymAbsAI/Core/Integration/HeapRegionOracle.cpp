@@ -1,6 +1,7 @@
 //===-- HeapRegionOracle.cpp - Unified pointer/heap region oracle ---------===//
 
 #include "Verification/SymAbsAI/Core/Integration/HeapRegionOracle.h"
+#include "Verification/SymAbsAI/Core/Integration/SeaDsaMapping.h"
 
 #include "Alias/InclusionBased/SparrowAA/AndersenAA.h"
 #include "Alias/Infrastructure/AliasAnalysisWrapper/AliasAnalysisWrapper.h"
@@ -40,6 +41,15 @@ using namespace llvm;
 
 bool intersectHalfOpen(uint64_t a0, uint64_t a1, uint64_t b0, uint64_t b1) {
   return a0 < b1 && b0 < a1;
+}
+
+// Keep exact ranges for fixed lengths and use a whole-object key for a
+// variable length. A zero-length intrinsic cannot touch either operand.
+std::optional<uint64_t> memoryLength(const MemIntrinsic &mem) {
+  if (const auto *n = dyn_cast<ConstantInt>(mem.getLength()))
+    if (n->getValue().getActiveBits() <= 63)
+      return n->getZExtValue();
+  return std::nullopt;
 }
 
 std::optional<uint64_t> uniformSetSize(const seadsa::Graph::Set &types,
@@ -114,7 +124,7 @@ RootedPointer peelPointerRoot(const Value *v, const DataLayout &dl) {
       continue;
     }
     if (const auto *GEP = dyn_cast<GEPOperator>(cur)) {
-      APInt off(dl.getPointerSizeInBits(0), 0);
+      APInt off(dl.getIndexSizeInBits(GEP->getPointerAddressSpace()), 0);
       if (res.hasConstOffset && GEP->accumulateConstantOffset(dl, off) &&
           off.isSignedIntN(63)) {
         const __int128 sum = static_cast<__int128>(res.offset) +
@@ -205,24 +215,51 @@ bool hasOnlyDirectLoadStoreUses(const Value *V) {
   return true;
 }
 
+// SeaDSA can unify the *containers* of two pointers on a byte copy. A stack
+// slot used only through direct accesses and memory intrinsics nevertheless
+// has its own storage. Do not split nodes if even one access can come through
+// a merged pointer (PHI/select), an escaping address, or a dynamic offset.
+bool isIsolatedCopySlot(const AllocaInst &slot) {
+  if (!slot.isStaticAlloca() || !slot.getAllocatedType()->isPointerTy() ||
+      slot.isArrayAllocation())
+    return false;
+  SmallVector<const Value *, 8> todo{&slot};
+  bool copied = false;
+  while (!todo.empty()) {
+    const auto *ptr = todo.pop_back_val();
+    for (const auto *user : ptr->users()) {
+      if (isa<BitCastInst>(user)) {
+        todo.push_back(user);
+      } else if (const auto *gep = dyn_cast<GetElementPtrInst>(user)) {
+        if (!gep->hasAllZeroIndices())
+          return false;
+        todo.push_back(user);
+      } else if (const auto *store = dyn_cast<StoreInst>(user)) {
+        if (store->getValueOperand() == ptr || !store->isSimple())
+          return false;
+      } else if (const auto *load = dyn_cast<LoadInst>(user)) {
+        if (!load->isSimple())
+          return false;
+      } else if (isa<MemIntrinsic>(user)) {
+        copied = true;
+      } else if (!isa<Instruction>(user) ||
+                 !isLifetimeOrDbgIntrinsic(cast<Instruction>(user))) {
+        return false;
+      }
+    }
+  }
+  return copied;
+}
+
 std::optional<int64_t>
 getUniqueSiteOffsetInGraph(seadsa::Graph &G, const Value *site,
                            const seadsa::Node *expectedNode) {
   if (!site || !expectedNode)
     return std::nullopt;
-  seadsa::Cell sc;
-  if (isa<GlobalValue>(site)) {
-    if (!G.hasScalarCell(*site))
-      return std::nullopt;
-    sc = G.getCell(*site);
-  } else {
-    if (!G.hasCell(*site))
-      return std::nullopt;
-    sc = G.getCell(*site);
-  }
-  if (sc.isNull() || sc.getNode() != expectedNode)
+  const auto *sc = G.findCell(*site);
+  if (!sc || sc->isNull() || sc->getNode() != expectedNode)
     return std::nullopt;
-  return static_cast<int64_t>(sc.getOffset());
+  return static_cast<int64_t>(sc->getOffset());
 }
 
 std::optional<uint64_t>
@@ -1688,6 +1725,124 @@ uint32_t HeapRegionOracle::getOrCreateNodeRegion(const seadsa::Node *node,
   return id;
 }
 
+std::optional<uint32_t>
+HeapRegionOracle::getSeaDsaRegionId(const Function &fn,
+                                    const seadsa::Node &node) const {
+  std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+  const auto &sites = node.getAllocSites();
+  const Value *site = sites.size() == 1 ? *sites.begin() : nullptr;
+  const auto *gv = dyn_cast_or_null<GlobalVariable>(site);
+  if (node.isUnknown() || node.isIntToPtr() || node.isPtrToInt() ||
+      ((node.isExternal() || node.isIncomplete()) &&
+       !(gv && isKnownPosixExternalGlobal(gv->getName()))))
+    return std::nullopt;
+  if (gv)
+    return getOrCreateValueRegion(gv, nullptr, false);
+  if (const auto *ai = dyn_cast_or_null<AllocaInst>(site)) {
+    const auto nt = node.getNodeType();
+    const bool confined = ai->getFunction() == &fn && !nt.global && !nt.externGlobal;
+    return getOrCreateValueRegion(ai, ai->getFunction(), confined);
+  }
+  return getOrCreateNodeRegion(&node, &fn, site, false);
+}
+
+std::optional<int64_t>
+HeapRegionOracle::getSeaDsaObjectOrigin(const Function &fn,
+                                       const seadsa::Node &node) const {
+  std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
+  if (!seadsa_ || !seadsa_->hasGraph(fn) || node.isArray() ||
+      node.isOffsetCollapsed() || node.getAllocSites().size() != 1)
+    return std::nullopt;
+  // Insert a conservative sentinel before following actuals. A recursive
+  // origin without an independently known base must not prove a displacement.
+  const auto [it, inserted] = siteOrigins_.try_emplace(&node, std::nullopt);
+  if (!inserted)
+    return it->second;
+  auto &graph = const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(fn);
+  const Value *site = *node.getAllocSites().begin();
+  auto result = getUniqueSiteOffsetInGraph(graph, site, &node);
+  if (result)
+    return it->second = result;
+
+  // The inverse case: the caller only sees the returned pointer. Align the
+  // allocation in the callee graph with the returned cell, not with offset
+  // zero. A factory may legitimately return a pointer into an object.
+  if (const auto *allocation = dyn_cast<CallBase>(site)) {
+    const Function *factory = allocation->getFunction();
+    if (factory != &fn && !isFunctionRecursive(factory) &&
+        seadsa_->hasGraph(*factory)) {
+      const auto &source = seadsa_->getGraph(*factory);
+      const auto *base = source.findCell(*allocation);
+      if (base && !base->isNull() && source.hasRetCell(*factory)) {
+        const auto &ret = source.getRetCell(*factory);
+        const auto *object = base->getNode();
+        if (ret.getNode() == object && !object->isArray() &&
+            !object->isOffsetCollapsed() && object->getAllocSites().size() == 1) {
+          for (const User *user : factory->users()) {
+            auto *call = dyn_cast<CallBase>(user);
+            if (!call || call->getFunction() != &fn ||
+                call->getCalledFunction() != factory)
+              continue;
+            const auto *value = graph.findCell(*call);
+            if (!value || value->getNode() != &node)
+              continue;
+            const int64_t candidate = int64_t(value->getOffset()) +
+                                      base->getOffset() - ret.getOffset();
+            if (result && *result != candidate)
+              return std::nullopt;
+            result = candidate;
+          }
+          if (result)
+            return it->second = result;
+        }
+      }
+    }
+  }
+
+  // CS callee graphs often omit the caller's SSA allocation. If every use
+  // is a direct call, align the callee and caller coordinates at the formal.
+  // An allocation site alone cannot tell us which subobject a call passes.
+  if (!fn.hasLocalLinkage() || fn.use_empty() || isFunctionRecursive(&fn) ||
+      seadsa_->kind() == seadsa::GlobalAnalysisKind::CONTEXT_INSENSITIVE)
+    return std::nullopt;
+  for (const Argument &arg : fn.args()) {
+    if (!arg.getType()->isPointerTy() || !graph.hasCell(arg))
+      continue;
+    const auto &formal = graph.getCell(arg);
+    if (formal.getNode() != &node)
+      continue;
+    if (arg.hasByValAttr())
+      return std::nullopt;
+    for (const Use &use : fn.uses()) {
+      const auto *cb = dyn_cast<CallBase>(use.getUser());
+      if (!cb || !cb->isCallee(&use) || cb->getCalledFunction() != &fn ||
+          arg.getArgNo() >= cb->arg_size() || !seadsa_->hasGraph(*cb->getFunction()))
+        return std::nullopt;
+      auto &caller = const_cast<seadsa::GlobalAnalysis *>(seadsa_)
+                         ->getGraph(*cb->getFunction());
+      const Value *ptr = cb->getArgOperand(arg.getArgNo())->stripPointerCasts();
+      const auto *actual = caller.findCell(*ptr);
+      if (!actual)
+        return std::nullopt;
+      const auto *target = actual->getNode();
+      if (!target || target->getAllocSites().size() != 1 ||
+          *target->getAllocSites().begin() != site)
+        return std::nullopt;
+      auto base = getSeaDsaObjectOrigin(*cb->getFunction(), *target);
+      if (!base)
+        return std::nullopt;
+      const __int128 origin = static_cast<__int128>(*base) +
+                              formal.getOffset() - actual->getOffset();
+      if (origin < INT64_MIN || origin > INT64_MAX ||
+          (result && *result != origin))
+        return std::nullopt;
+      result = static_cast<int64_t>(origin);
+    }
+  }
+  siteOrigins_[&node] = result;
+  return result;
+}
+
 const RegionMeta *HeapRegionOracle::getRegionMeta(uint32_t regionId) const {
   auto it = regionMeta_.find(regionId);
   return (it != regionMeta_.end()) ? &it->second : nullptr;
@@ -1924,37 +2079,33 @@ ResolvedAccess HeapRegionOracle::resolveAccessUncached(const Function &F,
   if (isa<UndefValue>(stripped))
     return out;
 
+  if (const auto *slot = dyn_cast<AllocaInst>(stripped)) {
+    if (slot->getFunction() == &F && !isFunctionRecursive(&F) &&
+        isIsolatedCopySlot(*slot)) {
+      const auto id = getOrCreateValueRegion(slot, &F, true);
+      out.kind = AccessResolutionKind::ExactTargets;
+      out.targets.push_back({id, 0, accessBytes, accessBytes == 0});
+      return out;
+    }
+  }
+
   if (seadsa_ && seadsa_->hasGraph(F)) {
     seadsa::Graph &G = const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(F);
-    bool haveCell = false;
-    seadsa::Cell cell;
     int64_t extraOffset = 0;
     bool validExtraOffset = true;
-
     const Value *cellBaseVal = stripped;
-    if (isa<GlobalValue>(stripped)) {
-      if (G.hasScalarCell(*stripped)) {
-        cell = G.getCell(*stripped);
-        haveCell = !cell.isNull();
-      }
-    } else if (G.hasCell(*stripped)) {
-      cell = G.getCell(*stripped);
-      haveCell = !cell.isNull();
-    } else {
+    const auto *found = G.findCell(*stripped);
+    if (!found) {
       const RootedPointer rp = peelPointerRoot(stripped, dl_);
       if (rp.base) {
-        if (isa<GlobalValue>(rp.base) ? G.hasScalarCell(*rp.base)
-                                      : G.hasCell(*rp.base)) {
-          cell = G.getCell(*rp.base);
-          haveCell = !cell.isNull();
-          extraOffset = rp.offset;
-          validExtraOffset = rp.hasConstOffset;
-          cellBaseVal = rp.base;
-        }
+        found = G.findCell(*rp.base);
+        extraOffset = rp.offset;
+        validExtraOffset = rp.hasConstOffset;
+        cellBaseVal = rp.base;
       }
     }
-
-    if (haveCell && cell.getNode()) {
+    if (found && !found->isNull()) {
+      const auto &cell = *found;
       const seadsa::Node *n = cell.getNode();
       const auto &allocSites = n->getAllocSites();
       const Value *uniqueSite =
@@ -2038,22 +2189,15 @@ ResolvedAccess HeapRegionOracle::resolveAccessUncached(const Function &F,
 
       const bool ntGlobal =
           n->getNodeType().global || n->getNodeType().externGlobal;
-      const bool stackConfined =
-          isa_and_nonnull<AllocaInst>(uniqueSite) &&
-          cast<AllocaInst>(uniqueSite)->getFunction() == &F &&
-          !ntGlobal && !n->isExternal() && !n->isIncomplete() &&
-          !n->isUnknown() && !n->isIntToPtr() && !n->isPtrToInt();
-
-      uint32_t regionId = 0;
-      if (isa_and_nonnull<GlobalVariable>(uniqueSite)) {
-        regionId = getOrCreateValueRegion(uniqueSite, nullptr, false);
-      } else if (isa_and_nonnull<AllocaInst>(uniqueSite)) {
-        const auto *AI = cast<AllocaInst>(uniqueSite);
-        regionId =
-            getOrCreateValueRegion(AI, AI->getFunction(), stackConfined);
-      } else {
-        regionId = getOrCreateNodeRegion(n, &F, uniqueSite, false);
-      }
+      // A wrapper may name a unique caller allocation even when its node
+      // contains the complete allocator chain.
+      const auto id = uniqueSite && allocSites.size() != 1
+                          ? std::optional<uint32_t>(getOrCreateNodeRegion(
+                                n, &F, uniqueSite, false))
+                          : getSeaDsaRegionId(F, *n);
+      if (!id)
+        return out;
+      const uint32_t regionId = *id;
 
       int64_t objOff = effOff;
       bool validSiteOffset = true;
@@ -2070,8 +2214,11 @@ ResolvedAccess HeapRegionOracle::resolveAccessUncached(const Function &F,
             objOff = -1;
           }
         } else {
-          auto siteOff = getUniqueSiteOffsetInGraph(G, uniqueSite, n);
-          if (!siteOff.has_value() || effOff < *siteOff) {
+          auto siteOff = allocSites.size() == 1
+                             ? getSeaDsaObjectOrigin(F, *n)
+                             : getUniqueSiteOffsetInGraph(G, uniqueSite, n);
+          if (!siteOff || effOff < 0 || effOff < *siteOff ||
+              static_cast<__int128>(effOff) - *siteOff > INT64_MAX) {
             validSiteOffset = false;
             objOff = -1;
           } else {
@@ -2356,6 +2503,143 @@ ResolvedAccess HeapRegionOracle::resolveAccessUncached(const Function &F,
   return out;
 }
 
+namespace {
+using Fields = FunctionMemoryFootprint::Fields;
+using Ids = std::unordered_set<uint32_t>;
+
+bool touchesField(const RegionKey &key, bool unknown, const Ids &regions,
+                  const Fields &spans) {
+  if (unknown || !key.isValid())
+    return true;
+  if (!regions.count(key.regionId))
+    return false;
+  auto it = spans.find(key.regionId);
+  if (it == spans.end())
+    return true;
+  return llvm::any_of(it->second,
+                      [&](const RegionKey &field) { return field.overlaps(key); });
+}
+
+// The absence of a span list on a tracked object denotes a whole-object
+// effect. Once widened, never reconstruct precise spans from a later edge.
+bool addSpan(Ids &regions, Fields &spans, bool &unknown, RegionKey key) {
+  if (unknown)
+    return false;
+  if (!key.isValid() || (!regions.count(key.regionId) && regions.size() >= 256)) {
+    unknown = true;
+    regions.clear();
+    spans.clear();
+    return true;
+  }
+  const bool inserted = regions.insert(key.regionId).second;
+  if (key.isWholeObject())
+    return spans.erase(key.regionId) || inserted;
+  if (!inserted && !spans.count(key.regionId))
+    return false;
+  auto &fields = spans[key.regionId];
+  // Strength is a property of a store, not of its possible write extent.
+  key.isSummary = true;
+  if (llvm::is_contained(fields, key))
+    return false;
+  if (fields.size() == 64)
+    spans.erase(key.regionId);
+  else
+    fields.push_back(key);
+  return true;
+}
+
+struct ObjectMapping {
+  uint32_t actual;
+  std::optional<int64_t> shift;
+};
+
+// Rebase a callee's byte spans at one callsite. In CI mode all graphs use
+// the same nodes. CS uses different node IDs, and a formal may start at an
+// interior field of its actual object.
+struct FootprintEdge {
+  const Function *caller;
+  bool identity = true;
+  bool complete = true;
+  std::unordered_map<uint32_t, ObjectMapping> mapping;
+
+  FootprintEdge(const HeapRegionOracle &oracle, const CallBase &call,
+                const Function &callee)
+      : caller(call.getFunction()) {
+    auto *aa = oracle.getAliasAnalysis();
+    auto *dsa = aa ? aa->getSeaDsaGlobalAnalysis() : nullptr;
+    if (!dsa || dsa->kind() == seadsa::GlobalAnalysisKind::CONTEXT_INSENSITIVE)
+      return;
+    identity = false;
+    if (!dsa->hasGraph(callee) || !dsa->hasGraph(*caller)) {
+      complete = false;
+      return;
+    }
+    auto &from = dsa->getGraph(callee);
+    auto &to = dsa->getGraph(*caller);
+    seadsa::SimulationMapper mapper;
+    if (!mapCallCells(call, callee, from, to, mapper)) {
+      complete = false;
+      return;
+    }
+    auto origin = [&](const Function &fn, const seadsa::Node &node)
+        -> std::optional<int64_t> {
+      if (node.isOffsetCollapsed() || node.isArray())
+        return std::nullopt;
+      if (node.getAllocSites().size() != 1)
+        return 0;
+      return oracle.getSeaDsaObjectOrigin(fn, node);
+    };
+    for (const auto &node : from) {
+      if (node.isForwarding())
+        continue;
+      auto cell = mapper.get(node);
+      if (cell.isNull())
+        continue;
+      const auto formal = oracle.getSeaDsaRegionId(callee, node);
+      const auto actual = oracle.getSeaDsaRegionId(*caller, *cell.getNode());
+      if (!formal || !actual)
+        continue;
+      auto base = origin(callee, node);
+      auto dest = origin(*caller, *cell.getNode());
+      ObjectMapping m{*actual, std::nullopt};
+      if (base && dest) {
+        const __int128 shift = static_cast<__int128>(*base) + cell.getOffset() - *dest;
+        if (shift >= INT64_MIN && shift <= INT64_MAX)
+          m.shift = static_cast<int64_t>(shift);
+      }
+      auto [it, added] = mapping.emplace(*formal, m);
+      if (!added && (it->second.actual != m.actual || it->second.shift != m.shift))
+        complete = false;
+    }
+  }
+
+  std::optional<RegionKey> translate(RegionKey key) const {
+    if (!complete)
+      return std::nullopt;
+    if (identity)
+      return key;
+    auto it = mapping.find(key.regionId);
+    if (it == mapping.end())
+      return std::nullopt;
+    const auto &mapped = it->second;
+    key.regionId = mapped.actual;
+    const __int128 off = static_cast<__int128>(key.offset) + mapped.shift.value_or(0);
+    if (key.isWholeObject() || !mapped.shift || off < 0 || off > INT64_MAX)
+      return RegionKey{key.regionId, -1, 0, true};
+    key.offset = static_cast<int64_t>(off);
+    return key;
+  }
+};
+} // namespace
+
+bool FunctionMemoryFootprint::mayRead(const RegionKey &key) const {
+  return touchesField(key, readsUnknownMemory, readRegions, readFields);
+}
+
+bool FunctionMemoryFootprint::mayModify(const RegionKey &key) const {
+  return touchesField(key, modifiesUnknownMemory, modifiedRegions, modifiedFields);
+}
+
 CallModRefEffect HeapRegionOracle::resolveModRef(const CallBase &CB) const {
   {
     std::lock_guard<std::recursive_mutex> lk(cacheMutex_);
@@ -2435,42 +2719,16 @@ HeapRegionOracle::resolveModRefUncached(const CallBase &CB) const {
     return eff;
   }
 
-  if (const auto *MSI = dyn_cast<MemSetInst>(&CB)) {
-    uint64_t lenBytes = 0;
-    if (const auto *lenC = dyn_cast<ConstantInt>(MSI->getLength())) {
-      if (lenC->getValue().isNonNegative() &&
-          lenC->getValue().getActiveBits() <= 63)
-        lenBytes = lenC->getZExtValue();
+  if (const auto *mem = dyn_cast<MemIntrinsic>(&CB)) {
+    const auto bytes = memoryLength(*mem);
+    if (bytes == 0) {
+      eff.modifiesUnknownMemory = false;
+      return eff;
     }
-    auto ra = resolveAccess(*caller, &CB, MSI->getDest(), lenBytes);
+    auto ra = resolveAccess(*caller, &CB, mem->getRawDest(), bytes.value_or(0));
     if (ra.kind == AccessResolutionKind::ExactTargets) {
       eff.modifiesUnknownMemory = false;
-      for (const RegionKey &k : ra.targets) {
-        RegionKey whole = k;
-        whole.offset = -1;
-        whole.size = 0;
-        eff.modifiedRegions.push_back(whole);
-      }
-    }
-    return eff;
-  }
-
-  if (const auto *MTI = dyn_cast<MemTransferInst>(&CB)) {
-    uint64_t lenBytes = 0;
-    if (const auto *lenC = dyn_cast<ConstantInt>(MTI->getLength())) {
-      if (lenC->getValue().isNonNegative() &&
-          lenC->getValue().getActiveBits() <= 63)
-        lenBytes = lenC->getZExtValue();
-    }
-    auto ra = resolveAccess(*caller, &CB, MTI->getDest(), lenBytes);
-    if (ra.kind == AccessResolutionKind::ExactTargets) {
-      eff.modifiesUnknownMemory = false;
-      for (const RegionKey &k : ra.targets) {
-        RegionKey whole = k;
-        whole.offset = -1;
-        whole.size = 0;
-        eff.modifiedRegions.push_back(whole);
-      }
+      eff.modifiedRegions = std::move(ra.targets);
     }
     return eff;
   }
@@ -2874,78 +3132,37 @@ HeapRegionOracle::resolveModRefUncached(const CallBase &CB) const {
 
     if (seadsa_ && seadsa_->hasGraph(*caller) && seadsa_->hasGraph(*callee) &&
         !calleeMayExecuteOpaqueCalls(callee)) {
-      seadsa::Graph &callerG =
-          const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(*caller);
-      seadsa::Graph &calleeG =
-          const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(*callee);
-
-      seadsa::SimulationMapper sm;
-      seadsa::DsaCallSite cs(CB, *callee);
-      if (seadsa::Graph::computeCalleeCallerMapping(cs, calleeG, callerG, sm,
-                                                    false)) {
-        SmallPtrSet<const seadsa::Node *, 16> visited;
-        SmallVector<const seadsa::Node *, 16> work;
-        auto pushCell = [&](const seadsa::Cell &c) {
-          if (!c.isNull() && c.getNode() && visited.insert(c.getNode()).second)
-            work.push_back(c.getNode());
+      const auto &fp = getTransitiveFunctionFootprint(*callee);
+      const FootprintEdge edge(*this, CB, *callee);
+      if (edge.complete && !fp.modifiesUnknownMemory) {
+        auto append = [&](RegionKey key) {
+          const auto actual = edge.translate(key);
+          if (!actual)
+            return false;
+          eff.modifiedRegions.push_back(*actual);
+          return true;
         };
-        for (auto &kv : calleeG.formals())
-          pushCell(*kv.second);
-        for (auto &kv : calleeG.globals())
-          pushCell(*kv.second);
-        if (calleeG.hasRetCell(*callee))
-          pushCell(calleeG.getRetCell(*callee));
-
-        while (!work.empty()) {
-          const seadsa::Node *n = work.pop_back_val();
-          for (const auto &link : n->links())
-            pushCell(*link.second);
-        }
-
-        bool safe = true;
-        for (const seadsa::Node *n : visited) {
-          if (!n->isModified())
+        for (uint32_t id : fp.modifiedRegions) {
+          if (isLocalAllocaOf(id, *callee))
             continue;
-          seadsa::Cell callerC = sm.get(seadsa::Cell(const_cast<seadsa::Node *>(n), 0));
-          const seadsa::Node *cn = callerC.getNode();
-          if (callerC.isNull() || !cn || cn->isExternal() ||
-              cn->isIncomplete() || cn->isUnknown() || cn->isIntToPtr() ||
-              cn->isPtrToInt()) {
-            safe = false;
-            break;
+          const auto it = fp.modifiedFields.find(id);
+          if (it == fp.modifiedFields.end()) {
+            if (!append({id, -1, 0, true}))
+              return CallModRefEffect{};
+          } else if (!llvm::all_of(it->second, append)) {
+            return CallModRefEffect{};
           }
-          const auto &allocs = cn->getAllocSites();
-          const Value *uniqueSite =
-              (allocs.size() == 1) ? *allocs.begin() : nullptr;
-          uint32_t rid = 0;
-          if (isa_and_nonnull<GlobalVariable>(uniqueSite)) {
-            rid = getOrCreateValueRegion(uniqueSite, nullptr, false);
-          } else if (isa_and_nonnull<AllocaInst>(uniqueSite)) {
-            const auto *AI = cast<AllocaInst>(uniqueSite);
-            const bool ntGlobal =
-                cn->getNodeType().global || cn->getNodeType().externGlobal;
-            rid = getOrCreateValueRegion(
-                AI, AI->getFunction(),
-                AI->getFunction() == caller && !ntGlobal);
-          } else {
-            rid = getOrCreateNodeRegion(cn, caller, uniqueSite, false);
-          }
-          eff.modifiedRegions.push_back(RegionKey{rid, -1, 0, true});
         }
-
-        if (safe) {
-          eff.modifiesUnknownMemory = false;
-          if (CB.getType()->isPointerTy() &&
-              functionMayAllocateExternally(callee, awi, specs_)) {
-            eff.returnsFreshAllocation = true;
-            eff.returnsZeroInitialized =
-                calleeIsCallocLike(callee, CB, tli, specs_);
-            eff.freshAllocSizeBytes =
-                getConstantAllocationSize(&CB, dl_, tli, specs_, awi);
-          }
-          return eff;
+        eff.modifiesUnknownMemory = false;
+        if (CB.getType()->isPointerTy() &&
+            functionMayAllocateExternally(callee, awi, specs_)) {
+          eff.returnsFreshAllocation = true;
+          eff.returnsZeroInitialized =
+              calleeIsCallocLike(callee, CB, tli, specs_);
+          eff.freshAllocSizeBytes =
+              getConstantAllocationSize(&CB, dl_, tli, specs_, awi);
         }
-        eff.modifiedRegions.clear();
+        return eff;
       }
     } else if (const AndersenAAResult *andersenAA =
                    (aa_ && aa_->isInitialized()) ? aa_->getAndersenAA()
@@ -3354,6 +3571,73 @@ HeapRegionOracle::getPointerObjectFacts(const Function &F,
   return facts;
 }
 
+namespace {
+// Keep (allocation size, byte offset) paired until after a pointer merge.
+// Joining them independently loses, for example, the four remaining bytes
+// common to select(a + 4, b + 60) for objects of size 8 and 64.
+std::optional<uint64_t> mergedRemainingBytes(
+    const Value *ptr, const DataLayout &dl, const TargetLibraryInfo *tli,
+    const lotus::alias::AliasSpecManager *specs, const seadsa::AllocWrapInfo *awi,
+    bool followFormals) {
+  SmallVector<std::pair<const Value *, uint64_t>, 8> work{{ptr, 0}};
+  std::optional<uint64_t> minimum;
+  // Bound both fanout and cycles. An incomplete traversal proves nothing.
+  unsigned budget = 64;
+  while (!work.empty()) {
+    if (work.size() > budget)
+      return std::nullopt;
+    --budget;
+    auto [value, offset] = work.pop_back_val();
+    if (!value->getType()->isPointerTy() ||
+        value->getType()->getPointerAddressSpace() != 0)
+      return std::nullopt;
+    if (const auto *cast = dyn_cast<BitCastOperator>(value)) {
+      work.emplace_back(cast->getOperand(0), offset);
+    } else if (const auto *gep = dyn_cast<GEPOperator>(value)) {
+      APInt delta(dl.getIndexTypeSizeInBits(gep->getPointerOperandType()), 0);
+      if (!gep->accumulateConstantOffset(dl, delta) || delta.isNegative() ||
+          delta.getActiveBits() > 63 ||
+          delta.getZExtValue() > UINT64_MAX - offset)
+        return std::nullopt;
+      work.emplace_back(gep->getPointerOperand(), offset + delta.getZExtValue());
+    } else if (const auto *sel = dyn_cast<SelectInst>(value)) {
+      work.emplace_back(sel->getTrueValue(), offset);
+      work.emplace_back(sel->getFalseValue(), offset);
+    } else if (const auto *phi = dyn_cast<PHINode>(value)) {
+      if (phi->getNumIncomingValues() > budget)
+        return std::nullopt;
+      for (const Value *incoming : phi->incoming_values())
+        work.emplace_back(incoming, offset);
+    } else if (const auto *arg = dyn_cast<Argument>(value)) {
+      // A local function with exclusively direct uses has a closed set of
+      // actual arguments. Never infer bounds from just one observed caller.
+      const Function *fn = arg->getParent();
+      if (!followFormals || !fn->hasLocalLinkage() || fn->use_empty() ||
+          arg->hasByValAttr())
+        return std::nullopt;
+      for (const Use &use : fn->uses()) {
+        const auto *cb = dyn_cast<CallBase>(use.getUser());
+        if (!cb || !cb->isCallee(&use) || cb->getCalledFunction() != fn ||
+            arg->getArgNo() >= cb->arg_size() || work.size() >= budget)
+          return std::nullopt;
+        work.emplace_back(cb->getArgOperand(arg->getArgNo()), offset);
+      }
+    } else {
+      if (const auto *gv = dyn_cast<GlobalVariable>(value))
+        if (gv->isInterposable() || gv->hasExternalWeakLinkage())
+          return std::nullopt;
+      auto bytes = getConstantAllocationSize(value, dl, tli, specs, awi);
+      if (!bytes || *bytes < offset)
+        return std::nullopt;
+      const uint64_t remaining = *bytes - offset;
+      if (!minimum || remaining < *minimum)
+        minimum = remaining;
+    }
+  }
+  return minimum;
+}
+} // namespace
+
 PointerObjectFacts
 HeapRegionOracle::getPointerObjectFactsUncached(const Function &F,
                                                 const Value *ptr) const {
@@ -3423,57 +3707,56 @@ HeapRegionOracle::getPointerObjectFactsUncached(const Function &F,
     }
   }
 
+  if (isa_and_nonnull<SelectInst>(rp.base) ||
+      isa_and_nonnull<PHINode>(rp.base) || isa_and_nonnull<Argument>(rp.base)) {
+    facts.minRemainingBytes = mergedRemainingBytes(
+        ptr, dl_, tli, specs_, awi, scalarFunctions_.count(&F));
+  }
+
   if (seadsa_ && seadsa_->hasGraph(F)) {
     seadsa::Graph &G =
         const_cast<seadsa::GlobalAnalysis *>(seadsa_)->getGraph(F);
-    bool haveCell = false;
-    seadsa::Cell c;
     int64_t extra = 0;
     bool validExtra = true;
-    if (isa<GlobalValue>(stripped)) {
-      if (G.hasScalarCell(*stripped)) {
-        c = G.getCell(*stripped);
-        haveCell = !c.isNull();
-      }
-    } else if (G.hasCell(*stripped)) {
-      c = G.getCell(*stripped);
-      haveCell = !c.isNull();
-    } else if (rp.base) {
-      if (isa<GlobalValue>(rp.base) ? G.hasScalarCell(*rp.base)
-                                    : G.hasCell(*rp.base)) {
-        c = G.getCell(*rp.base);
-        haveCell = !c.isNull();
-        extra = rp.offset;
-        validExtra = rp.hasConstOffset;
-      }
+    const auto *found = G.findCell(*stripped);
+    if (!found && rp.base) {
+      found = G.findCell(*rp.base);
+      extra = rp.offset;
+      validExtra = rp.hasConstOffset;
     }
-
-    if (haveCell && c.getNode()) {
+    if (found && !found->isNull()) {
+      const auto &c = *found;
       const seadsa::Node *n = c.getNode();
       const auto &allocSites = n->getAllocSites();
-      if (!n->isArray() && !n->isOffsetCollapsed() && !n->isExternal() &&
-          !n->isIncomplete() && !n->isUnknown() && !n->isIntToPtr() &&
-          !n->isPtrToInt() && allocSites.size() == 1 && validExtra) {
-        const Value *site = *allocSites.begin();
-        auto siteSz = getConstantAllocationSize(site, dl_, tli, specs_, awi);
-        auto siteOff = getUniqueSiteOffsetInGraph(G, site, n);
-        const int64_t totalOff = static_cast<int64_t>(c.getOffset()) + extra;
-        // Require the site's base offset in G so negative GEPs (which left-shift
-        // the SeaDsa node) compute canonical object-relative bounds accurately.
-        if (siteSz.has_value() && siteOff.has_value() &&
-            n->size() <= static_cast<uint64_t>(*siteOff) + *siteSz &&
-            totalOff >= *siteOff) {
-          const uint64_t objOff = static_cast<uint64_t>(totalOff - *siteOff);
-          if (objOff <= *siteSz) {
-            const uint64_t rem = *siteSz - objOff;
-            facts.minRemainingBytes = rem;
-            facts.exactRemainingBytes = rem;
-            if (isa<AllocaInst>(site) && !isa<LoadInst>(stripped) &&
-                !isa<PHINode>(stripped) && !isa<SelectInst>(stripped)) {
-              facts.mayBeNull = false;
-              facts.knownValidObject = (rem > 0);
-            }
-          }
+      if (n->isArray() || n->isOffsetCollapsed() || n->isExternal() ||
+          n->isIncomplete() || n->isUnknown() || n->isIntToPtr() ||
+          n->isPtrToInt() || allocSites.empty() || !validExtra)
+        return facts;
+
+      // A common *lower* bound does not require a singleton. Account for
+      // each site's base in the graph (negative GEPs may shift a node).
+      // Never infer an exact size or non-nullness from a multi-site node.
+      const __int128 totalOff = static_cast<__int128>(c.getOffset()) + extra;
+      uint64_t minimum = UINT64_MAX;
+      for (const Value *site : allocSites) {
+        const auto siteOff = allocSites.size() == 1
+                                 ? getSeaDsaObjectOrigin(F, *n)
+                                 : getUniqueSiteOffsetInGraph(G, site, n);
+        const auto size = getConstantAllocationSize(site, dl_, tli, specs_, awi);
+        if (!siteOff || !size || totalOff < *siteOff ||
+            totalOff - *siteOff > *size ||
+            n->size() > static_cast<__int128>(*siteOff) + *size)
+          return facts;
+        minimum = std::min(minimum,
+                           *size - static_cast<uint64_t>(totalOff - *siteOff));
+      }
+      facts.minRemainingBytes = minimum;
+      if (allocSites.size() == 1) {
+        facts.exactRemainingBytes = minimum;
+        if (isa<AllocaInst>(*allocSites.begin()) && !isa<LoadInst>(stripped) &&
+            !isa<PHINode>(stripped) && !isa<SelectInst>(stripped)) {
+          facts.mayBeNull = false;
+          facts.knownValidObject = minimum > 0;
         }
       }
     }
@@ -3635,8 +3918,16 @@ HeapRegionOracle::collectEntryGlobalInitializers(
     if (ts.isScalable() || ts.getFixedSize() == 0)
       return;
 
-    const RootedPointer rp = peelPointerRoot(ptr->stripPointerCasts(), dl_);
-    const auto *GV = dyn_cast_or_null<GlobalVariable>(rp.base);
+    // A field may only be read through a formal or a reloaded pointer. Its
+    // initial value belongs to the unique storage cell, not to the SSA name.
+    const ResolvedAccess ra =
+        resolveAccess(F, &I, ptr, ts.getFixedSize(), valTy);
+    if (!ra.canStrongUpdate())
+      return;
+    const RegionKey &rk = ra.targets.front();
+    const auto *meta = getRegionMeta(rk.regionId);
+    const auto *GV = meta ? dyn_cast_or_null<GlobalVariable>(meta->canonicalAlloc)
+                          : nullptr;
     if (!GV || GV->isDeclaration() || !GV->hasInitializer() ||
         GV->isConstant() || GV->isExternallyInitialized() ||
         GV->isInterposable() || GV->hasExternalWeakLinkage()) {
@@ -3650,11 +3941,6 @@ HeapRegionOracle::collectEntryGlobalInitializers(
     if (!isPtr && !isInt)
       return;
 
-    const ResolvedAccess ra =
-        resolveAccess(F, &I, ptr, ts.getFixedSize(), valTy);
-    if (!ra.canStrongUpdate())
-      return;
-    const RegionKey &rk = ra.targets.front();
     const unsigned intBits = isInt ? valTy->getIntegerBitWidth() : 0;
 
     auto it = obsMap.find(rk);
@@ -3691,14 +3977,8 @@ HeapRegionOracle::collectEntryGlobalInitializers(
           inspectGlobalAccess(F, I, SI->getPointerOperand(),
                               SI->getValueOperand()->getType());
         }
-        if (obsMap.size() >= maxSlots * 2)
-          break;
       }
-      if (obsMap.size() >= maxSlots * 2)
-        break;
     }
-    if (obsMap.size() >= maxSlots * 2)
-      break;
   }
 
   for (const auto &kv : obsMap) {
@@ -3781,6 +4061,178 @@ createVerificationAliasAnalysis(Module &M, StringRef variant) {
   return tryCreate(lotus::AAConfig::SeaDsa_CI());
 }
 
+void HeapRegionOracle::prepareGlobalScalars(const Function &entry) {
+  // This is called once, before dispatching the native analysis. Bounds of
+  // local formals also depend on the selected entry and its call closure.
+  pointerFactsCache_.clear();
+  singletonScalars_.reset();
+  globalScalars_.clear();
+  invariantLoads_.clear();
+  scalarFunctions_.clear();
+  if (entry.getName() != "main" || !module_.isMaterialized() ||
+      hasGlobalCtors_ || !module_.getModuleInlineAsm().empty())
+    return;
+
+  // Build the inverse of the entry's call graph. Propagating uses up this
+  // graph also handles recursive SCCs. A call with unknown effects must not
+  // be treated like an unrelated store: it can access exported symbols or
+  // call back into code that writes a private global.
+  using Functions = std::unordered_set<const Function *>;
+  std::unordered_map<const Function *, Functions> callers;
+  Functions opaque;
+  auto &reachable = scalarFunctions_;
+  reachable.insert(&entry);
+  SmallVector<const Function *, 32> work{&entry};
+  while (!work.empty()) {
+    const Function *fn = work.pop_back_val();
+    for (const Instruction &I : instructions(*fn)) {
+      const auto *cb = dyn_cast<CallBase>(&I);
+      // A memcpy/memset destination pointing into the global is rejected by
+      // the use walk below, just like any other escaping address.
+      if (!cb || isa<MemIntrinsic>(cb) || isLifetimeOrDbgIntrinsic(cb))
+        continue;
+      const auto targets = resolveCallTargets(*cb);
+      if (cb->isInlineAsm() || !targets.isClosed || targets.targets.empty()) {
+        opaque.insert(fn);
+        continue;
+      }
+      for (const Function *callee : targets.targets) {
+        if (callee->isDeclaration()) {
+          if (cb->doesNotAccessMemory())
+            continue;
+          const auto effect = resolveModRef(*cb);
+          if (effect.modifiesUnknownMemory || effect.modifiesEscapedOrGlobals ||
+              effect.updatesOptind || !effect.modifiedRegions.empty())
+            opaque.insert(fn);
+          continue;
+        }
+        callers[callee].insert(fn);
+        if (reachable.insert(callee).second)
+          work.push_back(callee);
+      }
+    }
+  }
+  auto propagate = [&](Functions &functions) {
+    work.append(functions.begin(), functions.end());
+    while (!work.empty()) {
+      const Function *fn = work.pop_back_val();
+      for (const Function *caller : callers[fn])
+        if (functions.insert(caller).second)
+          work.push_back(caller);
+    }
+  };
+  propagate(opaque);
+
+  // CLAM-style singleton regions. Require both a unique, non-overlapping
+  // cell and a closed use list. A unique allocation *site* alone does not
+  // rule out aliases. Keep the ordinary memory model for escaped addresses,
+  // type punning, variable indices and atomic/volatile accesses.
+  struct Slot {
+    Type *type = nullptr;
+    GlobalScalar effects;
+    SmallVector<const LoadInst *, 4> loads;
+  };
+  for (const GlobalVariable &gv : module_.globals()) {
+    if (gv.isDeclaration() || gv.isConstant() || gv.isThreadLocal() ||
+        gv.isExternallyInitialized() || gv.isInterposable() ||
+        gv.hasExternalWeakLinkage() || gv.getAddressSpace() != 0 ||
+        (!gv.hasLocalLinkage() && !opaque.empty()) ||
+        !(gv.getValueType()->isIntegerTy() || gv.getValueType()->isStructTy()))
+      continue;
+    std::map<RegionKey, Slot> slots;
+    auto collect = [&]() {
+      SmallVector<const Value *, 8> pointers{&gv};
+      while (!pointers.empty()) {
+        const Value *ptr = pointers.pop_back_val();
+        for (const User *user : ptr->users()) {
+          if (const auto *gep = dyn_cast<GEPOperator>(user)) {
+            if (!gep->hasAllConstantIndices())
+              return false;
+            pointers.push_back(user);
+            continue;
+          }
+          const auto *load = dyn_cast<LoadInst>(user);
+          const auto *store = dyn_cast<StoreInst>(user);
+          if (!(load && load->isSimple()) &&
+              !(store && store->isSimple() && store->getPointerOperand() == ptr))
+            return false;
+          const auto *inst = cast<Instruction>(user);
+          Type *ty = load ? load->getType() : store->getValueOperand()->getType();
+          if (!ty->isIntegerTy() || ty->getIntegerBitWidth() > 64)
+            return false;
+          const Function *fn = inst->getFunction();
+          if (!reachable.count(fn))
+            continue;
+          const auto bytes = dl_.getTypeStoreSize(ty).getFixedSize();
+          const auto access = resolveAccess(*fn, inst, ptr, bytes, ty);
+          if (!access.canStrongUpdate())
+            return false;
+          const RegionKey &key = access.targets.front();
+          const auto *meta = getRegionMeta(key.regionId);
+          if (!meta || meta->canonicalAlloc != &gv)
+            return false;
+          auto &slot = slots[key];
+          if (slot.type && slot.type != ty)
+            return false;
+          slot.type = ty;
+          if (load) {
+            slot.effects.readers.insert(fn);
+            slot.loads.push_back(load);
+          } else {
+            slot.effects.writers.insert(fn);
+          }
+        }
+      }
+      return true;
+    };
+    if (!collect())
+      continue;
+    // A constant GEP can still overlap a differently sized field. Reject
+    // such layouts even when the AA backend doesn't report type overlaps.
+    bool overlaps = false;
+    for (auto it = slots.begin(); it != slots.end(); ++it) {
+      auto next = std::next(it);
+      if (next != slots.end() && it->first.overlaps(next->first)) {
+        overlaps = true;
+        break;
+      }
+    }
+    if (overlaps)
+      continue;
+    for (auto &[key, slot] : slots) {
+      if (slot.loads.empty())
+        continue;
+      auto &effects = slot.effects;
+      effects.writers.insert(opaque.begin(), opaque.end());
+      propagate(effects.readers);
+      propagate(effects.writers);
+      if (effects.writers.empty()) {
+        if (auto init = lookupEntryGlobalValue(&gv, key.offset, key.size,
+                                               slot.type))
+          for (const LoadInst *load : slot.loads)
+            invariantLoads_.emplace(load, init->intVal);
+      }
+      globalScalars_.emplace(key, std::move(effects));
+    }
+  }
+}
+
+HeapRegionOracle::ScalarEffect
+HeapRegionOracle::scalarEffect(const Function &callee, const RegionKey &key) const {
+  auto it = globalScalars_.find(key);
+  if (it == globalScalars_.end() || !scalarFunctions_.count(&callee))
+    return ScalarEffect::Untracked;
+  if (it->second.writers.count(&callee))
+    return ScalarEffect::Modified;
+  return it->second.readers.count(&callee) ? ScalarEffect::ReadOnly
+                                          : ScalarEffect::Unused;
+}
+
+const APInt *HeapRegionOracle::invariantGlobalLoad(const LoadInst &load) const {
+  auto it = invariantLoads_.find(&load);
+  return it == invariantLoads_.end() ? nullptr : &it->second;
+}
+
 uint32_t HeapRegionOracle::canonicalizeRegionId(uint32_t regionId) const {
   if (regionId == 0)
     return 0;
@@ -3799,21 +4251,7 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
   unknownFootprint_.readsUnknownMemory = true;
   unknownFootprint_.modifiesUnknownMemory = true;
 
-  constexpr std::size_t kMaxFootprintRegions = 256;
-  auto addRegion = [](std::unordered_set<uint32_t> &set, bool &unknownFlag,
-                      uint32_t rid) -> bool {
-    if (unknownFlag || rid == 0)
-      return false;
-    if (set.size() >= kMaxFootprintRegions) {
-      unknownFlag = true;
-      set.clear();
-      return true;
-    }
-    return set.insert(rid).second;
-  };
-
-  std::unordered_map<const Function *, std::vector<const Function *>> callersOf;
-  std::unordered_map<const Function *, std::vector<const Function *>> calleesOf;
+  std::unordered_map<const Function *, std::vector<FootprintEdge>> callersOf;
   std::vector<const Function *> definedFns;
 
   for (const Function &F : module_) {
@@ -3823,6 +4261,14 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
     FunctionMemoryFootprint fp;
     fp.readsUnknownMemory = false;
     fp.modifiesUnknownMemory = false;
+    auto recordKey = [&](RegionKey key, bool read, bool write) {
+      key.regionId = canonicalizeRegionId(key.regionId);
+      if (read)
+        addSpan(fp.readRegions, fp.readFields, fp.readsUnknownMemory, key);
+      if (write)
+        addSpan(fp.modifiedRegions, fp.modifiedFields, fp.modifiesUnknownMemory,
+                key);
+    };
 
     auto recordAccess = [&](const Instruction *ctx, const Value *ptr,
                             uint64_t bytes, bool isRead, bool isWrite) {
@@ -3830,26 +4276,21 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
         return;
       const ResolvedAccess ra = resolveAccess(F, ctx, ptr, bytes);
       if (ra.kind == AccessResolutionKind::ExactTargets) {
-        for (const RegionKey &rk : ra.targets) {
-          const uint32_t cid = canonicalizeRegionId(rk.regionId);
-          if (isRead)
-            addRegion(fp.readRegions, fp.readsUnknownMemory, cid);
-          if (isWrite)
-            addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory, cid);
-        }
+        for (const RegionKey &rk : ra.targets)
+          recordKey(rk, isRead, isWrite);
       } else if (ra.kind == AccessResolutionKind::Unknown) {
-        if (isRead) {
-          fp.readsUnknownMemory = true;
-          fp.readRegions.clear();
-        }
-        if (isWrite) {
-          fp.modifiesUnknownMemory = true;
-          fp.modifiedRegions.clear();
-        }
+        recordKey({}, isRead, isWrite);
       }
     };
 
-    std::unordered_set<const Function *> localCallees;
+    std::unordered_set<const Function *> sharedEdges;
+    auto addEdge = [&](const CallBase &cb, const Function &callee) {
+      if ((!seadsa_ || seadsa_->kind() ==
+                           seadsa::GlobalAnalysisKind::CONTEXT_INSENSITIVE) &&
+          !sharedEdges.insert(&callee).second)
+        return;
+      callersOf[&callee].emplace_back(*this, cb, callee);
+    };
     for (const BasicBlock &BB : F) {
       for (const Instruction &I : BB) {
         if (const auto *LI = dyn_cast<LoadInst>(&I)) {
@@ -3870,19 +4311,24 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
               dl_.getTypeStoreSize(CX->getNewValOperand()->getType());
           recordAccess(&I, CX->getPointerOperand(),
                        ts.isScalable() ? 0 : ts.getFixedSize(), true, true);
-        } else if (const auto *MSI = dyn_cast<MemSetInst>(&I)) {
-          recordAccess(&I, MSI->getRawDest(), 0, false, true);
-        } else if (const auto *MTI = dyn_cast<MemTransferInst>(&I)) {
-          recordAccess(&I, MTI->getRawDest(), 0, false, true);
-          recordAccess(&I, MTI->getRawSource(), 0, true, false);
+        } else if (const auto *mem = dyn_cast<MemIntrinsic>(&I)) {
+          const auto bytes = memoryLength(*mem);
+          if (bytes == 0)
+            continue;
+          recordAccess(&I, mem->getRawDest(), bytes.value_or(0), false, true);
+          if (const auto *copy = dyn_cast<MemTransferInst>(mem))
+            recordAccess(&I, copy->getRawSource(), bytes.value_or(0), true, false);
         } else if (const auto *CB = dyn_cast<CallBase>(&I)) {
+          if (CB->getIntrinsicID() == Intrinsic::lifetime_start ||
+              CB->getIntrinsicID() == Intrinsic::lifetime_end) {
+            // Both markers reset initialization of the referenced storage.
+            recordAccess(CB, CB->getArgOperand(1), 0, false, true);
+            continue;
+          }
           if (isLifetimeOrDbgIntrinsic(CB) || CB->doesNotAccessMemory())
             continue;
           if (CB->isInlineAsm()) {
-            fp.readsUnknownMemory = true;
-            fp.modifiesUnknownMemory = true;
-            fp.readRegions.clear();
-            fp.modifiedRegions.clear();
+            recordKey({}, true, true);
             continue;
           }
           const Value *calledOp =
@@ -3892,7 +4338,7 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
           const Function *directCallee = dyn_cast_or_null<Function>(calledOp);
           if (directCallee && !directCallee->isDeclaration() &&
               !directCallee->empty()) {
-            localCallees.insert(directCallee);
+            addEdge(*CB, *directCallee);
             continue;
           }
           const ResolvedCallTargets rct = resolveCallTargets(*CB);
@@ -3907,37 +4353,27 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
           }
           if (allDefined) {
             for (const Function *t : rct.targets)
-              localCallees.insert(t);
+              addEdge(*CB, *t);
             continue;
           }
           const CallModRefEffect eff = resolveModRef(*CB);
           if (eff.modifiesUnknownMemory) {
-            fp.modifiesUnknownMemory = true;
-            fp.readsUnknownMemory = true;
-            fp.modifiedRegions.clear();
-            fp.readRegions.clear();
+            recordKey({}, true, true);
           } else {
-            for (const RegionKey &mk : eff.modifiedRegions) {
-              addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory,
-                        canonicalizeRegionId(mk.regionId));
-            }
+            for (const RegionKey &mk : eff.modifiedRegions)
+              recordKey(mk, false, true);
             if (eff.returnsFreshAllocation) {
               if (auto allocId = getCanonicalAllocationRegionId(F, *CB)) {
-                addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory,
-                          canonicalizeRegionId(*allocId));
+                recordKey({*allocId, -1, 0, true}, false, true);
               }
               recordAccess(CB, CB, 0, false, true);
             }
             if (eff.updatesOptind && eff.optindRegion) {
-              const uint32_t cid =
-                  canonicalizeRegionId(eff.optindRegion->regionId);
-              addRegion(fp.modifiedRegions, fp.modifiesUnknownMemory, cid);
-              addRegion(fp.readRegions, fp.readsUnknownMemory, cid);
+              recordKey(*eff.optindRegion, true, true);
             }
             if (!eff.returnsFreshAllocation) {
               if (eff.modifiesEscapedOrGlobals) {
-                fp.readsUnknownMemory = true;
-                fp.readRegions.clear();
+                recordKey({}, true, false);
               } else {
                 for (const Value *arg : CB->args()) {
                   if (arg && arg->getType()->isPointerTy())
@@ -3950,10 +4386,6 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
       }
     }
 
-    for (const Function *callee : localCallees) {
-      calleesOf[&F].push_back(callee);
-      callersOf[callee].push_back(&F);
-    }
     transitiveFootprints_.emplace(&F, std::move(fp));
   }
 
@@ -3972,39 +4404,42 @@ void HeapRegionOracle::computeTransitiveFootprintsLocked() const {
     if (cIt == callersOf.end())
       continue;
     const FunctionMemoryFootprint &src = transitiveFootprints_.at(callee);
-    for (const Function *caller : cIt->second) {
-      FunctionMemoryFootprint &dst = transitiveFootprints_.at(caller);
-      bool changed = false;
-      if (src.readsUnknownMemory) {
-        if (!dst.readsUnknownMemory) {
-          dst.readsUnknownMemory = true;
-          dst.readRegions.clear();
-          changed = true;
+    for (const auto &edge : cIt->second) {
+      auto &dst = transitiveFootprints_.at(edge.caller);
+      if (&dst == &src && edge.identity)
+        continue;
+      auto merge = [&](const Ids &ids, const Fields &fields, bool unknown,
+                       Ids &outIds, Fields &outFields, bool &outUnknown) {
+        if (outUnknown)
+          return false;
+        if (unknown || !edge.complete)
+          return addSpan(outIds, outFields, outUnknown, {});
+        // Stage the translations: a recursive call can write into the same
+        // map as its input (including widening a span to a whole object).
+        SmallVector<RegionKey, 16> updates;
+        for (uint32_t id : ids) {
+          if (isLocalAllocaOf(id, *callee))
+            continue;
+          auto it = fields.find(id);
+          if (it == fields.end()) {
+            updates.push_back(edge.translate({id, -1, 0, true}).value_or(RegionKey{}));
+          } else {
+            for (const RegionKey &key : it->second)
+              updates.push_back(edge.translate(key).value_or(RegionKey{}));
+          }
         }
-      } else if (!dst.readsUnknownMemory) {
-        for (uint32_t rid : src.readRegions) {
-          if (addRegion(dst.readRegions, dst.readsUnknownMemory, rid))
-            changed = true;
-          if (dst.readsUnknownMemory)
-            break;
-        }
-      }
-      if (src.modifiesUnknownMemory) {
-        if (!dst.modifiesUnknownMemory) {
-          dst.modifiesUnknownMemory = true;
-          dst.modifiedRegions.clear();
-          changed = true;
-        }
-      } else if (!dst.modifiesUnknownMemory) {
-        for (uint32_t rid : src.modifiedRegions) {
-          if (addRegion(dst.modifiedRegions, dst.modifiesUnknownMemory, rid))
-            changed = true;
-          if (dst.modifiesUnknownMemory)
-            break;
-        }
-      }
-      if (changed && inWl.insert(caller).second)
-        wl.push_back(caller);
+        bool changed = false;
+        for (const auto &key : updates)
+          changed |= addSpan(outIds, outFields, outUnknown, key);
+        return changed;
+      };
+      bool changed = merge(src.readRegions, src.readFields, src.readsUnknownMemory,
+                           dst.readRegions, dst.readFields, dst.readsUnknownMemory);
+      changed |= merge(src.modifiedRegions, src.modifiedFields,
+                       src.modifiesUnknownMemory, dst.modifiedRegions,
+                       dst.modifiedFields, dst.modifiesUnknownMemory);
+      if (changed && inWl.insert(edge.caller).second)
+        wl.push_back(edge.caller);
     }
   }
 }

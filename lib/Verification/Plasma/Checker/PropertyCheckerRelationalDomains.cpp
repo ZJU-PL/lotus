@@ -7,6 +7,7 @@
 
 #include "Verification/Plasma/Checker/BackwardWarningRefiner.h"
 #include "Verification/Plasma/Checker/NativePropertyRunner.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include "Verification/Plasma/Domain/Core/MemoryValueDomain.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
@@ -214,7 +215,7 @@ void NativeEntryGlobalSeeder<OctagonState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+          eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
     } else if (eg.isPointer) {
       if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
         st.pointerRegionMemory().strongUpdate(eg.key,
@@ -239,7 +240,7 @@ void NativeEntryGlobalSeeder<PackedOctagonState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+          eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
     } else if (eg.isPointer) {
       if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
         st.pointerRegionMemory().strongUpdate(eg.key,
@@ -265,7 +266,7 @@ void NativeEntryGlobalSeeder<ZoneState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+          eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
     } else if (eg.isPointer) {
       if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
         st.pointerRegionMemory().strongUpdate(eg.key,
@@ -290,7 +291,7 @@ void NativeEntryGlobalSeeder<PackedZoneState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+          eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
     } else if (eg.isPointer) {
       if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
         st.pointerRegionMemory().strongUpdate(eg.key,
@@ -316,7 +317,7 @@ void NativeEntryGlobalSeeder<GaugeState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+          eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
     } else if (eg.isPointer) {
       if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
         st.pointerRegionMemory().strongUpdate(eg.key,
@@ -345,7 +346,7 @@ struct NativeEntryGlobalSeeder<MemoryValueState<BaseState>> {
           eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
           eg.intBits >= 1 && eg.intBits <= 64) {
         st.intervalMemory.strongUpdate(
-            eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+            eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
       } else if (eg.isPointer) {
         if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
           st.pointerMemory.strongUpdate(eg.key,

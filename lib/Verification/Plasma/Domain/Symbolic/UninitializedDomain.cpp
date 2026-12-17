@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Symbolic/UninitializedDomain.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 
 #include "llvm/IR/GlobalVariable.h"
@@ -1351,6 +1352,29 @@ UninitializedDomain::State UninitializedDomain::post(const Transition &t,
   return applyIncomingPhis(t, std::move(out));
 }
 
+namespace {
+// Only an identity mapping can inherit a whole-object default. Slice facts
+// can additionally cross call boundaries through exact field translations.
+template <typename Rename>
+void copyInitRegions(const ByteRangeInitMap &source, ByteRangeInitMap &dest,
+                     Rename rename) {
+  source.regions().forEach([&](uint32_t id, const RegionInitState &region) {
+    auto whole = rename(RegionKey{id, -1, 0, true});
+    if (whole && whole->regionId == id) {
+      dest.copyRegionFrom(source, id);
+      return;
+    }
+    for (const auto &slice : region.slices) {
+      const auto width = static_cast<uint64_t>(slice.hi - slice.lo);
+      auto dst = rename(RegionKey{id, slice.lo, width, false});
+      if (dst)
+        dest.writeRange(dst->regionId, dst->offset, width, slice.val,
+                        /*mustAlias=*/true);
+    }
+  });
+}
+} // namespace
+
 UninitializedDomain::State
 UninitializedDomain::postCall(const Transition &t,
                               const State &callerState) const {
@@ -1369,11 +1393,9 @@ UninitializedDomain::postCall(const Transition &t,
           projected.setScalar(v, val);
       });
 
-  projected.memory() = callerState.memory();
-  if (O && caller) {
-    projected.memory().eraseIf(
-        [&](uint32_t rid) { return O->isStrictlyLocalTo(rid, *caller); });
-  }
+  const RegionCallFrame frame(O, t);
+  copyInitRegions(callerState.memory(), projected.memory(),
+                  [&](RegionKey key) { return frame.inputKey(key); });
 
   if (callee && t.call) {
     unsigned idx = 0;
@@ -1407,23 +1429,15 @@ UninitializedDomain::postReturn(const Transition &t, const State &callerState,
           out.setScalar(v, val);
       });
 
-  out.memory() = calleeSummary.memory();
-  if (O) {
-    out.memory().eraseIf([&](uint32_t rid) {
-      return (callee && O->isLocalAllocaOf(rid, *callee)) ||
-             (caller && O->isStrictlyLocalTo(rid, *caller));
-    });
-    if (caller) {
-      std::vector<uint32_t> privateRegions;
-      callerState.memory().regions().forEach(
-          [&](uint32_t rid, const RegionInitState &) {
-            if (O->isStrictlyLocalTo(rid, *caller))
-              privateRegions.push_back(rid);
-          });
-      for (uint32_t rid : privateRegions)
-        out.memory().copyRegionFrom(callerState.memory(), rid);
-    }
-  }
+  const RegionCallFrame frame(O, t);
+  out.memory().clear();
+  copyInitRegions(calleeSummary.memory(), out.memory(),
+                  [&](RegionKey key) { return frame.outputKey(key); });
+  copyInitRegions(callerState.memory(), out.memory(),
+                  [&](RegionKey key) -> std::optional<RegionKey> {
+                    return frame.preserved(key) ? std::optional<RegionKey>(key)
+                                                : std::nullopt;
+                  });
 
   if (t.call && !t.call->getType()->isVoidTy() && callee)
     out.setScalar(t.call, returnedValue(*callee, calleeSummary));

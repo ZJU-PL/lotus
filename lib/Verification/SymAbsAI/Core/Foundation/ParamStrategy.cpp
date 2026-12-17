@@ -160,14 +160,14 @@ ParamStrategy ParamStrategy::ConstOffsets(bool symmetric) {
           bits = fctx.getPointerSize();
 
         llvm::DataLayout DL(fctx.getFunction()->getParent());
-        llvm::APInt gep_offset(bits, 0);
+        llvm::APInt gep_offset(DL.getIndexSizeInBits(gep->getPointerAddressSpace()), 0);
         bool succ = gep->accumulateConstantOffset(DL, gep_offset);
 
         if (!succ)
           continue;
 
-        offset =
-            fctx.getZ3().bv_val((uint64_t)gep_offset.getLimitedValue(), bits);
+        offset = fctx.getZ3().bv_val(
+            gep_offset.sextOrTrunc(bits).getLimitedValue(), bits);
 
       } else {
         continue;

@@ -5,6 +5,7 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
 
 #include "llvm/IR/Constants.h"
 #include "llvm/IR/GlobalVariable.h"
@@ -20,6 +21,7 @@
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include <algorithm>
 #include <array>
@@ -1964,6 +1966,8 @@ CongruenceState CongruenceDomain::post(const Transition &t,
             }
           }
         }
+        if (const auto *name = singletonLoadSource(O, *LI))
+          c = c.meet(queryScalar(out, name));
         break;
       }
       case llvm::Instruction::Select: {
@@ -2157,13 +2161,9 @@ CongruenceState CongruenceDomain::postCall(const Transition &t,
     if (pp.empty())
       projected.ptrAligns_.clear();
   }
-  projected.regionMemory_ = callerState.regionMemory_;
-  if (O && !projected.regionMemory_.empty()) {
-    projected.regionMemory().eraseIf([&](const RegionKey &k) {
-      return (caller && O->isStrictlyLocalTo(k.regionId, *caller)) ||
-             O->isLocalAllocaOf(k.regionId, *t.callee);
-    });
-  }
+  const RegionCallFrame frame(O, t);
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+
   unsigned ai = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (ai >= t.call->arg_size())
@@ -2194,23 +2194,10 @@ CongruenceState CongruenceDomain::postReturn(const Transition &t,
       callee ? callee->getParent() : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
   const llvm::DataLayout *dl = M ? &M->getDataLayout() : nullptr;
-  out.regionMemory_ = calleeSummary.regionMemory_;
-  if (O)
-    out.regionMemory().eraseIf([&](const RegionKey &key) {
-      return (callee && O->isLocalAllocaOf(key.regionId, *callee)) ||
-             (caller && O->isStrictlyLocalTo(key.regionId, *caller));
-    });
-  if (O && caller) {
-    std::set<uint32_t> privateRegions;
-    for (const auto &kv : callerState.regionMemory().entries())
-      if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-        privateRegions.insert(kv.first.regionId);
-    for (const auto &kv : callerState.regionMemory().smashedEntries())
-      if (O->isStrictlyLocalTo(kv.first, *caller))
-        privateRegions.insert(kv.first);
-    for (uint32_t region : privateRegions)
-      out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
-  }
+  const RegionCallFrame frame(O, t);
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory());
+
   if (t.call) {
     out.set(t.call, Congruence::top());
     out.setPtrAlignment(t.call, Congruence::top());

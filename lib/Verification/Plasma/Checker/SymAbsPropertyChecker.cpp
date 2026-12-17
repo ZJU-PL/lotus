@@ -129,6 +129,9 @@ PropertyCheckReport runSymAbsPropertyChecks(
                           const_cast<llvm::Module &>(M),
                           options.aliasAnalysis));
     oracle = std::make_unique<symabs_ai::HeapRegionOracle>(M, aa.get());
+    if (options.interprocedural && entryFunctions.size() == 1 &&
+        entryFunctions.front())
+      oracle->prepareGlobalScalars(*entryFunctions.front());
   }
 
   ReachableFunctions reachableFns;

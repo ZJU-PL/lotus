@@ -6,6 +6,7 @@
 
 #include "Verification/Plasma/Checker/BackwardWarningRefiner.h"
 #include "Verification/Plasma/Checker/NativePropertyRunner.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
 #include "Verification/Plasma/Domain/Numeric/IntervalDomain.h"
@@ -361,7 +362,7 @@ void NativeEntryGlobalSeeder<IntervalState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+          eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
     } else if (eg.isPointer) {
       if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
         st.pointerRegionMemory().strongUpdate(eg.key,
@@ -386,7 +387,7 @@ void NativeEntryGlobalSeeder<ExplicitValueState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, ExplicitValue::constant(eg.value.intVal.getSExtValue()));
+          eg.key, ExplicitValue::constant(eg.value.intVal));
     }
   }
 }
@@ -426,7 +427,7 @@ void NativeEntryGlobalSeeder<WrappedIntervalState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Interval::point(eg.value.intVal.getSExtValue()));
+          eg.key, Interval::point(nativeScalarValue(eg.value.intVal)));
     } else if (eg.isPointer) {
       if (eg.value.kind == symabs_ai::ConstantScalarInit::Kind::NullPointer) {
         st.pointerRegionMemory().strongUpdate(eg.key,
@@ -452,7 +453,7 @@ void NativeEntryGlobalSeeder<CongruenceState>::seed(
         eg.value.kind == symabs_ai::ConstantScalarInit::Kind::Integer &&
         eg.intBits >= 1 && eg.intBits <= 64) {
       st.regionMemory().strongUpdate(
-          eg.key, Congruence::constant(eg.value.intVal.getSExtValue()));
+          eg.key, Congruence::constant(nativeScalarValue(eg.value.intVal)));
     }
   }
 }

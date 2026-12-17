@@ -12,6 +12,7 @@
 #include "Verification/SymAbsAI/Core/Integration/RegionMemoryMap.h"
 
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -37,6 +38,10 @@ class Value;
 
 namespace lotus {
 class AliasAnalysisWrapper;
+namespace plasma {
+class SeaDsaRegions;
+class SingletonScalars;
+} // namespace plasma
 namespace alias {
 class AliasSpecManager;
 } // namespace alias
@@ -89,6 +94,13 @@ struct FunctionMemoryFootprint {
   bool modifiesUnknownMemory = true;
   std::unordered_set<uint32_t> readRegions;
   std::unordered_set<uint32_t> modifiedRegions;
+
+  // Preserve the byte spans alongside the whole-object index used by older
+  // clients. Missing detail for a present object means the whole object.
+  using Fields = std::unordered_map<uint32_t, std::vector<RegionKey>>;
+  Fields readFields, modifiedFields;
+  bool mayRead(const RegionKey &canonicalKey) const;
+  bool mayModify(const RegionKey &canonicalKey) const;
 };
 
 struct ResolvedCallTargets {
@@ -141,6 +153,18 @@ public:
   const llvm::DataLayout &getDataLayout() const { return dl_; }
   lotus::AliasAnalysisWrapper *getAliasAnalysis() const { return aa_; }
   bool hasSeaDsa() const { return seadsa_ != nullptr; }
+  /// Canonical object identity shared by access resolution and call mappings.
+  std::optional<uint32_t> getSeaDsaRegionId(const llvm::Function &fn,
+                                           const seadsa::Node &node) const;
+  /// Byte coordinate of the allocation base in this graph; it can be
+  /// negative when the formal denotes a suffix of a caller object.
+  std::optional<int64_t> getSeaDsaObjectOrigin(const llvm::Function &fn,
+                                              const seadsa::Node &node) const;
+
+  // Native PLASMA views, created lazily by PlasmaAnalysis. Standalone
+  // SymAbsAI users do not need to construct or link either analysis.
+  const lotus::plasma::SeaDsaRegions *seaDsaRegions() const;
+  const lotus::plasma::SingletonScalars *singletonScalars() const;
 
   /// Resolve memory access target(s) for \p ptr inside \p F.
   ResolvedAccess resolveAccess(const llvm::Function &F,
@@ -160,6 +184,15 @@ public:
   /// framing).
   const FunctionMemoryFootprint &
   getTransitiveFunctionFootprint(const llvm::Function &F) const;
+
+  /// For whole-program checks, lift non-escaping integer fields to scalar
+  /// inputs/outputs. Unclassified accesses always use the ordinary heap model.
+  enum class ScalarEffect { Untracked, Unused, ReadOnly, Modified };
+  void prepareGlobalScalars(const llvm::Function &entry);
+  bool hasGlobalScalars() const { return !globalScalars_.empty(); }
+  ScalarEffect scalarEffect(const llvm::Function &callee,
+                            const RegionKey &key) const;
+  const llvm::APInt *invariantGlobalLoad(const llvm::LoadInst &load) const;
 
   /// Resolve possible indirect call targets for \p CB.
   ResolvedCallTargets resolveCallTargets(const llvm::CallBase &CB) const;
@@ -281,9 +314,13 @@ private:
   std::unordered_map<const llvm::BasicBlock *, bool> loopBlocks_;
 
   mutable std::recursive_mutex cacheMutex_;
+  mutable std::shared_ptr<const lotus::plasma::SeaDsaRegions> seaDsaRegions_;
+  mutable std::shared_ptr<const lotus::plasma::SingletonScalars> singletonScalars_;
   mutable uint32_t nextRegionId_ = 1;
   mutable std::unordered_map<const llvm::Value *, uint32_t> valRegionIds_;
   mutable std::unordered_map<const seadsa::Node *, uint32_t> nodeRegionIds_;
+  mutable std::unordered_map<const seadsa::Node *, std::optional<int64_t>>
+      siteOrigins_;
   mutable std::unordered_map<uint32_t, RegionMeta> regionMeta_;
   mutable std::unordered_map<uint32_t, uint32_t> summaryToRecent_;
   mutable std::unordered_map<const llvm::Function *,
@@ -348,6 +385,13 @@ private:
   mutable std::unordered_map<const llvm::Function *, FunctionMemoryFootprint>
       transitiveFootprints_;
   mutable FunctionMemoryFootprint unknownFootprint_;
+
+  struct GlobalScalar {
+    std::unordered_set<const llvm::Function *> readers, writers;
+  };
+  std::map<RegionKey, GlobalScalar> globalScalars_;
+  std::unordered_set<const llvm::Function *> scalarFunctions_;
+  std::unordered_map<const llvm::LoadInst *, llvm::APInt> invariantLoads_;
 
   mutable std::unordered_map<const llvm::Function *, SparrowEmptyArgState>
       sparrowEmptyArgs_;

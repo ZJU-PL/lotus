@@ -255,6 +255,8 @@ public:
 
   /// return a cell for the value
   virtual const Cell &getCell(const llvm::Value &v);
+  /// Inspect an existing cell without materializing an implicit global.
+  const Cell *findCell(const llvm::Value &v) const;
 
   /// return true iff the value has a cell
   virtual bool hasCell(const llvm::Value &v) const;

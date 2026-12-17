@@ -19,6 +19,8 @@
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include <algorithm>
 #include <limits>
@@ -1886,6 +1888,10 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
       if (const auto *LI = llvm::dyn_cast<llvm::LoadInst>(&I)) {
         if (LI->getType()->isIntegerTy()) {
           const unsigned bw = kbBitWidth(&I);
+          if (const auto *init = O ? O->invariantGlobalLoad(*LI) : nullptr) {
+            out.set(&I, KnownBitsValue::constant(*init));
+            continue;
+          }
           KnownBitsValue loaded = KnownBitsValue::top(bw);
           if (O && dl && !LI->isVolatile() &&
               (!out.regionMemory_.empty() || !out.zeroInitRegions_.empty())) {
@@ -1914,6 +1920,8 @@ KnownBitsState KnownBitsDomain::post(const Transition &t,
               }
             }
           }
+          if (const auto *name = singletonLoadSource(O, *LI))
+            loaded = loaded.meet(getKnownBits(out, name));
           out.set(&I, loaded);
         }
         continue;
@@ -2029,36 +2037,10 @@ KnownBitsState KnownBitsDomain::postCall(const Transition &t,
     if (pv.empty())
       projected.values_.clear();
   }
-  projected.regionMemory_ = callerState.regionMemory_;
-  projected.zeroInitRegions_ = callerState.zeroInitRegions_;
-  if (O) {
-    auto inaccessible = [&](uint32_t id) {
-      return (caller && O->isStrictlyLocalTo(id, *caller)) ||
-             O->isLocalAllocaOf(id, *t.callee);
-    };
-    if (!projected.regionMemory_.empty()) {
-      projected.regionMemory().eraseIf(
-          [&](const RegionKey &k) { return inaccessible(k.regionId); });
-    }
-    if (!projected.zeroInitRegions_.empty()) {
-      bool any = false;
-      for (uint32_t z : projected.zeroInitRegionsRead()) {
-        if (inaccessible(z)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &zr = projected.zeroInitRegions();
-        for (auto it = zr.begin(); it != zr.end();) {
-          if (inaccessible(*it))
-            it = zr.erase(it);
-          else
-            ++it;
-        }
-      }
-    }
-  }
+  const RegionCallFrame frame(O, t);
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions());
+
   unsigned actualIdx = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
     if (actualIdx >= t.call->arg_size())
@@ -2085,61 +2067,11 @@ KnownBitsState KnownBitsDomain::postReturn(const Transition &t,
       callee ? callee->getParent() : (caller ? caller->getParent() : nullptr);
   const HeapRegionOracle *O = M ? resolveOracle(M) : oracle_;
 
-  out.regionMemory_ = calleeSummary.regionMemory_;
-  out.zeroInitRegions_ = calleeSummary.zeroInitRegions_;
-  if (O) {
-    auto inaccessible = [&](uint32_t id) {
-      return (callee && O->isLocalAllocaOf(id, *callee)) ||
-             (caller && O->isStrictlyLocalTo(id, *caller));
-    };
-    if (!out.regionMemory_.empty()) {
-      out.regionMemory().eraseIf(
-          [&](const RegionKey &k) { return inaccessible(k.regionId); });
-    }
-    if (!out.zeroInitRegions_.empty()) {
-      bool any = false;
-      for (uint32_t z : out.zeroInitRegionsRead()) {
-        if (inaccessible(z)) {
-          any = true;
-          break;
-        }
-      }
-      if (any) {
-        auto &zr = out.zeroInitRegions();
-        for (auto it = zr.begin(); it != zr.end();) {
-          if (inaccessible(*it))
-            it = zr.erase(it);
-          else
-            ++it;
-        }
-      }
-    }
-  }
-  if (O && caller &&
-      (!callerState.regionMemory_.empty() ||
-       !callerState.zeroInitRegions_.empty())) {
-    llvm::SmallVector<uint32_t, 8> privateRegions;
-    auto addPrivate = [&](uint32_t id) {
-      if (llvm::find(privateRegions, id) == privateRegions.end())
-        privateRegions.push_back(id);
-    };
-    for (const auto &kv : callerState.regionMemory().entries()) {
-      if (O->isStrictlyLocalTo(kv.first.regionId, *caller))
-        addPrivate(kv.first.regionId);
-    }
-    for (const auto &kv : callerState.regionMemory().smashedEntries()) {
-      if (O->isStrictlyLocalTo(kv.first, *caller))
-        addPrivate(kv.first);
-    }
-    for (uint32_t region : callerState.zeroInitRegions()) {
-      if (O->isStrictlyLocalTo(region, *caller)) {
-        addPrivate(region);
-        out.zeroInitRegions().insert(region);
-      }
-    }
-    for (uint32_t region : privateRegions)
-      out.regionMemory().copyRegionFrom(callerState.regionMemory(), region);
-  }
+  const RegionCallFrame frame(O, t);
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory());
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions());
 
   if (t.call && t.call->getType()->isIntegerTy() && callee) {
     const unsigned bw = kbBitWidth(t.call);

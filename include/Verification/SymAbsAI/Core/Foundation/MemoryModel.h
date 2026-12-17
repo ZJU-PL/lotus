@@ -221,6 +221,13 @@ public:
   z3::expr slotIntExpr(z3::expr mem, uint32_t slotId, unsigned bits) const;
   z3::expr slotPtrExpr(z3::expr mem, uint32_t slotId) const;
 
+  // A call changes the namespace of field slots, not the identity or sizes
+  // of allocations that are live on entry.
+  z3::expr sameAllocationState(z3::expr before, z3::expr after) const {
+    return (nextAllocOf(before) == nextAllocOf(after)) &&
+           (sizeMapOf(before) == sizeMapOf(after));
+  }
+
   /// Seed program-entry initializers (including non-const globals when safe).
   z3::expr entryInitMemory(z3::expr mem) const;
 };

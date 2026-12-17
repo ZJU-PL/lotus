@@ -26,6 +26,8 @@
 #include "Verification/Plasma/Domain/Primitives/MachineInteger.h"
 #include "Verification/Plasma/Domain/Primitives/MemoryEffects.h"
 #include "Verification/Plasma/Memory/HeapRegionOracle.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 #include "Verification/Plasma/Memory/RegionMemory.h"
 
 #include <algorithm>
@@ -1076,7 +1078,9 @@ IntervalState projectCallState(const Transition &t,
     return callerState;
 
   IntervalState projected(false);
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const RegionCallFrame frame(oracle, t);
+  const llvm::Function *caller =
+      t.source ? t.source->getParent() : (t.call ? t.call->getFunction() : nullptr);
   {
     const auto &ci = callerState.intervals();
     if (!ci.empty()) {
@@ -1100,42 +1104,16 @@ IntervalState projectCallState(const Transition &t,
             pp = &projected.pointers();
             pp->reserve(cp.size());
           }
-          pp->try_emplace(kv.first, kv.second);
+          pp->try_emplace(kv.first, frame.toCallee(kv.second));
         }
       }
     }
   }
   projected.shareMemoryFrom(callerState);
-  projected.shareRegionStateFrom(callerState);
-  if (oracle) {
-    const symabs_ai::FunctionMemoryFootprint *fp =
-        t.callee ? &oracle->getTransitiveFunctionFootprint(*t.callee) : nullptr;
-    const bool filterByFootprint =
-        fp && !fp->readsUnknownMemory && !fp->modifiesUnknownMemory;
-    auto shouldDropRegionId = [&](uint32_t rid) {
-      if ((caller && oracle->isStrictlyLocalTo(rid, *caller)) ||
-          oracle->isLocalAllocaOf(rid, *t.callee))
-        return true;
-      if (filterByFootprint) {
-        const uint32_t canon = oracle->canonicalizeRegionId(rid);
-        return fp->readRegions.count(canon) == 0 &&
-               fp->modifiedRegions.count(canon) == 0;
-      }
-      return false;
-    };
-    auto shouldDrop = [&](const RegionKey &k) {
-      return shouldDropRegionId(k.regionId);
-    };
-    projected.regionMemory().eraseIf(shouldDrop);
-    projected.pointerRegionMemory().eraseIf(shouldDrop);
-    for (auto zit = projected.zeroInitRegions().begin();
-         zit != projected.zeroInitRegions().end();) {
-      if (shouldDropRegionId(*zit))
-        zit = projected.zeroInitRegions().erase(zit);
-      else
-        ++zit;
-    }
-  }
+  frame.project(callerState.regionMemory(), projected.regionMemory());
+  frame.project(callerState.pointerRegionMemory(),
+                projected.pointerRegionMemory());
+  frame.projectZeros(callerState.zeroInitRegions(), projected.zeroInitRegions());
 
   unsigned actualIndex = 0;
   for (const llvm::Argument &formal : t.callee->args()) {
@@ -1143,8 +1121,8 @@ IntervalState projectCallState(const Transition &t,
       break;
     const llvm::Value *actual = t.call->getArgOperand(actualIndex);
     if (formal.getType()->isPointerTy()) {
-      projected.setPointer(&formal, resolvePointerValue(callerState, actual,
-                                                        oracle, dl, caller));
+      projected.setPointer(&formal, frame.toCallee(resolvePointerValue(callerState, actual,
+                                                        oracle, dl, caller)));
       const Interval iv = getInterval(callerState, actual);
       if (iv.isPoint() && iv.lo && *iv.lo == 0)
         projected.set(&formal, iv);
@@ -1208,7 +1186,7 @@ IntervalState mergeReturnState(const Transition &t,
   if (callerState.isBottom() || calleeSummary.isBottom())
     return bottomState();
   IntervalState out = callerState;
-  const llvm::Function *caller = t.source ? t.source->getParent() : nullptr;
+  const RegionCallFrame frame(oracle, t);
   const llvm::Function *callee = t.callee;
   for (const auto &kv : calleeSummary.intervals()) {
     if (!isFunctionLocalValue(callee, kv.first))
@@ -1216,7 +1194,7 @@ IntervalState mergeReturnState(const Transition &t,
   }
   for (const auto &kv : calleeSummary.pointers()) {
     if (!isFunctionLocalValue(callee, kv.first))
-      out.setPointer(kv.first, kv.second);
+      out.setPointer(kv.first, frame.toCaller(kv.second));
   }
   // postCall passed callerState.memory() into callee, so calleeSummary.memory()
   // captures all surviving (non-top) memory facts after the call.
@@ -1225,60 +1203,20 @@ IntervalState mergeReturnState(const Transition &t,
     if (!isFunctionLocalValue(callee, kv.first))
       out.setMemory(kv.first, kv.second);
   }
-  out.shareRegionStateFrom(calleeSummary);
-  const symabs_ai::FunctionMemoryFootprint *fp =
-      (oracle && callee) ? &oracle->getTransitiveFunctionFootprint(*callee)
-                         : nullptr;
-  auto isPreservedFromCaller = [&](uint32_t id) {
-    if (!oracle)
-      return false;
-    if (caller && oracle->isStrictlyLocalTo(id, *caller))
-      return true;
-    if (callee && oracle->isLocalAllocaOf(id, *callee))
-      return false;
-    if (fp && !fp->modifiesUnknownMemory) {
-      const uint32_t canon = oracle->canonicalizeRegionId(id);
-      return fp->modifiedRegions.count(canon) == 0;
-    }
-    return false;
-  };
-  if (oracle) {
-    auto dropFromCallee = [&](uint32_t id) {
-      return (callee && oracle->isLocalAllocaOf(id, *callee)) ||
-             isPreservedFromCaller(id);
-    };
-    auto dropKey = [&](const RegionKey &k) {
-      return dropFromCallee(k.regionId);
-    };
-    out.regionMemory().eraseIf(dropKey);
-    out.pointerRegionMemory().eraseIf(dropKey);
-    for (auto zit = out.zeroInitRegions().begin();
-         zit != out.zeroInitRegions().end();) {
-      if (dropFromCallee(*zit))
-        zit = out.zeroInitRegions().erase(zit);
-      else
-        ++zit;
-    }
+  frame.merge(callerState.regionMemory(), calleeSummary.regionMemory(),
+              out.regionMemory());
+  frame.merge(callerState.pointerRegionMemory(), calleeSummary.pointerRegionMemory(),
+              out.pointerRegionMemory());
+  frame.mergeZeros(callerState.zeroInitRegions(), calleeSummary.zeroInitRegions(),
+                   out.zeroInitRegions());
+
+  // Generation tokens live in the same namespace as the cells they
+  // invalidate. Rebase them before widening aliases held by the caller.
+  std::set<uint32_t> calleeFolded;
+  for (uint32_t id : calleeSummary.foldedRecentRegions()) {
+    if (auto actual = frame.callerId(id))
+      calleeFolded.insert(*actual);
   }
-  if (oracle) {
-    auto restoreFramed = [&](auto &destination, const auto &source) {
-      std::set<uint32_t> regions;
-      for (const auto &entry : source.entries())
-        regions.insert(entry.first.regionId);
-      for (const auto &entry : source.smashedEntries())
-        regions.insert(entry.first);
-      for (uint32_t region : regions)
-        if (isPreservedFromCaller(region))
-          destination.copyRegionFrom(source, region);
-    };
-    restoreFramed(out.regionMemory(), callerState.regionMemory());
-    restoreFramed(out.pointerRegionMemory(), callerState.pointerRegionMemory());
-    for (uint32_t zid : callerState.zeroInitRegions()) {
-      if (isPreservedFromCaller(zid))
-        out.zeroInitRegions().insert(zid);
-    }
-  }
-  const auto &calleeFolded = calleeSummary.foldedRecentRegions();
   if (!calleeFolded.empty()) {
     out.foldedRecentRegions().insert(calleeFolded.begin(), calleeFolded.end());
     if (oracle) {
@@ -1306,7 +1244,7 @@ IntervalState mergeReturnState(const Transition &t,
   if (t.call && !t.call->getType()->isVoidTy() && callee) {
     if (t.call->getType()->isPointerTy()) {
       PointerAbstractValue rp =
-          returnedPointer(*callee, calleeSummary, oracle, dl);
+          frame.toCaller(returnedPointer(*callee, calleeSummary, oracle, dl));
       out.setPointer(t.call, rp);
       out.set(t.call,
               rp.isDefinitelyNull() ? Interval::point(0) : Interval::top());
@@ -2313,6 +2251,10 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
         res = Interval::top();
       } else if (llvm::isa<llvm::LoadInst>(&I)) {
         const auto *LI = llvm::cast<llvm::LoadInst>(&I);
+        if (auto value = invariantScalar(O, *LI)) {
+          out.set(&I, Interval::point(*value));
+          continue;
+        }
         const auto ts = dl.getTypeStoreSize(LI->getType());
         if (LI->getType()->isPointerTy()) {
           PointerAbstractValue ptrLoaded = PointerAbstractValue::top();
@@ -2404,6 +2346,8 @@ IntervalDomain::applyBlockTransfer(llvm::BasicBlock *bb,
               }
             }
           }
+          if (const auto *name = singletonLoadSource(O, *LI))
+            res = res.intersect(getInterval(out, name));
         }
       } else if (const auto *GEP =
                      llvm::dyn_cast<llvm::GetElementPtrInst>(&I)) {

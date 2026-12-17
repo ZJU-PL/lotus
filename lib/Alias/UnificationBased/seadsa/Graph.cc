@@ -1114,6 +1114,16 @@ const Cell &Graph::getRetCell(const llvm::Function &fn) const {
   return *(it->second);
 }
 
+const Cell *Graph::findCell(const llvm::Value &u) const {
+  const auto *v = u.stripPointerCasts();
+  if (const auto *arg = dyn_cast<llvm::Argument>(v)) {
+    auto it = m_formals.find(arg);
+    return it == m_formals.end() ? nullptr : it->second.get();
+  }
+  auto it = m_values.find(v);
+  return it == m_values.end() ? nullptr : it->second.get();
+}
+
 const Cell &Graph::getCell(const llvm::Value &u) {
   const llvm::Value &v = *(u.stripPointerCasts());
   // -- try m_formals first

@@ -37,14 +37,18 @@ class IcfgWorklist final : public IEnterCallRegistrar<StateT> {
 
 public:
   IcfgWorklist(const llvm::Module &module, const CallGraph &cg,
-               const Domain &domain, const StateT &initial)
+               const Domain &domain, const StateT &initial,
+               const llvm::Function *programEntry = nullptr)
       : module_(module), domain_(domain),
         pending_(cg.relevantProceduresTopsorted(),
                  [&domain](const StateT &a, const StateT &b) {
                    return domain.join(a, b);
                  }) {
+    // Additional roots (e.g. an opaque callback) may run after arbitrary
+    // stores. Do not replay the program's global initializers at their entry.
     for (const llvm::Function *proc : cg.initialProceduresOfInterest())
-      pending_.add(proc, initial);
+      pending_.add(proc, programEntry && proc != programEntry ? domain.top()
+                                                              : initial);
   }
 
   void registerEnterCall(const std::string &calleeName,

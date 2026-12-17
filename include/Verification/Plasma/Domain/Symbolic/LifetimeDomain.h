@@ -3,7 +3,7 @@
 // 4-element Lifetime abstract domain for detecting Use-After-Free (UAF),
 // Double-Free, and Use-After-Return (escaping callee stack allocas).
 //
-// Lattice per memory region:
+// Lattice per allocated object (all of its field offsets share a lifetime):
 //   Bottom (0) < { Allocated (1), Deallocated (2) } < Top (3)
 //
 //===----------------------------------------------------------------------===//
@@ -152,7 +152,7 @@ public:
   bool isBottom() const noexcept { return isBottom_; }
   bool isTop() const noexcept {
     return !isBottom_ && regionLifetimes_.empty() && pointers_.empty() &&
-           pointerRegionMemory_.empty();
+           pointerRegionMemory_.empty() && unchangedRecent_.empty();
   }
   void setBottom(bool b);
 
@@ -194,6 +194,11 @@ public:
   void print(llvm::raw_ostream &os) const;
 
 private:
+  friend class LifetimeDomain;
+  // Must facts, local to a call frame. An id is present only if the most
+  // recent allocation at entry is still the same generation at this point.
+  // A missing fact on return prevents rebinding old aliases to a new object.
+  std::set<uint32_t> unchangedRecent_;
   bool isBottom_ = false;
   LifetimeMap regionLifetimes_;
   PointerMap pointers_;

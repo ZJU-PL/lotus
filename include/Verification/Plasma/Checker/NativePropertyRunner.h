@@ -152,6 +152,7 @@ public:
 //===----------------------------------------------------------------------===//
 
 struct NativeCheckContextImpl;
+class ReferenceBounds;
 
 struct NativeCheckContext {
   bool empty = true;
@@ -177,6 +178,7 @@ struct NativeCheckContext {
   NativeCheckContext &operator=(NativeCheckContext &&) noexcept;
 
   bool isMustReachable(const llvm::BasicBlock *bb) const;
+  ReferenceBounds &referenceBounds() const;
   const symabs_ai::MemorySafetyState *
   memoryStateFor(const llvm::Function *F, const llvm::BasicBlock *bb) const;
   const LifetimeDomain *lifetimeDomain() const;
@@ -880,6 +882,8 @@ PropertyCheckReport runNativePropertyChecks(
     WtoIcfgInterpreter<ProductState> icfg(
         M, ctx.icfgEntries, ctx.interpretLois, stats, compoundDomain, fluid,
         entryInit, oracle, ctx.loopOpts, ctx.callOpts);
+    if (entryFunctions.size() == 1)
+      icfg.setProgramEntry(entryFunctions.front());
     icfg.interpret(
         storage,
         [&](WtoInterpreter<ProductState> &,
@@ -890,6 +894,8 @@ PropertyCheckReport runNativePropertyChecks(
     IcfgInterpreter<ProductState> icfg(M, ctx.icfgEntries, ctx.interpretLois,
                                        stats, compoundDomain, fluid, entryInit,
                                        oracle);
+    if (entryFunctions.size() == 1)
+      icfg.setProgramEntry(entryFunctions.front());
     icfg.setLoopFixpointOptions(ctx.loopOpts);
     icfg.setCallSummarizerOptions(ctx.callOpts);
     icfg.interpret(

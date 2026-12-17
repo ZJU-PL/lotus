@@ -5,6 +5,8 @@
 //===----------------------------------------------------------------------===//
 
 #include "Verification/Plasma/Domain/Symbolic/EqDomain.h"
+#include "Verification/Plasma/Memory/ScalarFrame.h"
+#include "Verification/Plasma/Memory/SingletonScalars.h"
 #include "Verification/Plasma/Domain/Core/DomainTransform.h"
 
 #include "llvm/ADT/SmallPtrSet.h"
@@ -1398,6 +1400,10 @@ EqState EqDomain::post(const Transition &t, const EqState &in) const {
           out.ensure(agreedRep);
           out.unite(&I, agreedRep);
         }
+        if (const auto *name = singletonLoadSource(O, *LI)) {
+          out.ensure(name);
+          out.unite(&I, name);
+        }
         if (!out.isBottom() && !LI->isVolatile() && !isUndefOrPoison(ptr)) {
           const unsigned bw = I.getType()->isIntegerTy()
                                   ? I.getType()->getIntegerBitWidth()
@@ -1872,10 +1878,11 @@ EqState EqDomain::postCall(const Transition &t,
   const HeapRegionOracle *O =
       t.callee ? resolveOracle(t.callee->getParent())
                : (caller ? resolveOracle(caller->getParent()) : oracle_);
+  const RegionCallFrame frame(O, t);
   for (const auto &kv : callerState.regionMemory()) {
     bindNonLocal(kv.second);
-    if (O && ((caller && O->isStrictlyLocalTo(kv.first.regionId, *caller)) ||
-              O->isLocalAllocaOf(kv.first.regionId, *t.callee)))
+    auto key = frame.inputKey(kv.first);
+    if (!key)
       continue;
     const llvm::Value *root = callerState.find(kv.second);
     auto it = canonByRoot.find(root);
@@ -1885,7 +1892,7 @@ EqState EqDomain::postCall(const Transition &t,
             : (!isFunctionLocalValue(caller, root) ? root : nullptr);
     if (rep) {
       projected.ensure(rep);
-      projected.constrainRegionMemory(kv.first, rep);
+      projected.constrainRegionMemory(*key, rep);
       canonByRoot.try_emplace(root, rep);
     }
   }
@@ -2022,9 +2029,10 @@ EqState EqDomain::postReturn(const Transition &t, const EqState &callerState,
   out.clearRegionMemory();
   const HeapRegionOracle *O =
       callee ? resolveOracle(callee->getParent()) : oracle_;
+  const RegionCallFrame frame(O, t);
   for (const auto &kv : calleeSummary.regionMemory()) {
-    if (O && ((callee && O->isLocalAllocaOf(kv.first.regionId, *callee)) ||
-              (caller && O->isStrictlyLocalTo(kv.first.regionId, *caller))))
+    auto key = frame.outputKey(kv.first);
+    if (!key)
       continue;
     const llvm::Value *root = calleeSummary.find(kv.second);
     auto it = canonByRoot.find(root);
@@ -2034,12 +2042,12 @@ EqState EqDomain::postReturn(const Transition &t, const EqState &callerState,
             : (!isFunctionLocalValue(callee, root) ? root : nullptr);
     if (rep) {
       out.ensure(rep);
-      out.constrainRegionMemory(kv.first, rep);
+      out.constrainRegionMemory(*key, rep);
     }
   }
   if (O && caller) {
     for (const auto &kv : callerState.regionMemory()) {
-      if (O->isStrictlyLocalTo(kv.first.regionId, *caller)) {
+      if (frame.preserved(kv.first)) {
         const llvm::Value *rep = callerState.find(kv.second);
         if (rep) {
           out.ensure(rep);
