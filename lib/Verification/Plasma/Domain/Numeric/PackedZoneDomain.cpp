@@ -556,6 +556,105 @@ Interval queryStateVarIntervalUnclosed(const PackedZoneState &s,
   return Interval::top();
 }
 
+/// Adds every variable of \p vars that is not yet tracked by \p pack but
+/// carries a finite unary bound in \p side (i.e. is unpacked there) as an
+/// isolated, binary-edge-free variable of \p pack. Returns the number of added
+/// variables.
+///
+/// Packed join/widen only relates variables shared by both operand packs, yet
+/// in Split-DBM form unary bounds implicitly encode differences
+/// (`v - u <= ub(v) - lb(u)`). Without this lifting, a relation present in one
+/// operand and implied by plain intervals in the other would be dropped,
+/// making PackedZone strictly less precise than the monolithic Zone domain.
+std::size_t liftUnaryVars(ZonePack &pack,
+                          llvm::ArrayRef<const llvm::Value *> vars,
+                          const PackedZoneState &side, bool preserveClosure) {
+  llvm::SmallVector<std::pair<const llvm::Value *, Interval>, 8> extraVars;
+  for (const llvm::Value *v : vars) {
+    if (!v || pack.varToIndex.count(v) != 0)
+      continue;
+    const Interval *iv = side.packs().findUnary(v);
+    if (!iv || iv->isTop() || iv->isBottom())
+      continue;
+    extraVars.emplace_back(v, *iv);
+  }
+  if (extraVars.empty())
+    return 0;
+
+  ZonePack extra(extraVars.size());
+  for (std::size_t k = 0; k < extraVars.size(); ++k) {
+    extra.varToIndex[extraVars[k].first] = k;
+    extra.indexToVar[k] = extraVars[k].first;
+    extra.matrix.setIsolatedUnaryClosed(k, extraVars[k].second.lo,
+                                        extraVars[k].second.hi);
+  }
+  extra.isClosed = true;
+  pack = pack.empty() ? std::move(extra)
+                      : ZonePack::mergeDisjoint(pack, extra, preserveClosure);
+  return extraVars.size();
+}
+
+std::size_t extendPackWithUnaryBounds(ZonePack &pack, const ZonePack &otherPack,
+                                      const PackedZoneState &side,
+                                      bool preserveClosure) {
+  return liftUnaryVars(pack, otherPack.indexToVar, side, preserveClosure);
+}
+
+/// Relation recovery between variables that are unary (unpacked) in BOTH join
+/// operands. Their bounds may move in opposite directions (e.g. `i = j = 0`
+/// joined with `i = j = 1`), in which case the Split-DBM join yields a
+/// difference strictly tighter than the joined intervals (`i - j <= 0`). The
+/// monolithic `ZoneMatrix::fusedJoin` recovers these anti-correlated edges;
+/// here the candidates are lifted into temporary packs, joined with the same
+/// operator, and only components that gain a binary edge become new packs.
+/// The candidate set is capped to keep the cost (and pack sizes) bounded.
+void recoverUnaryUnaryRelations(const PackedZoneState &a,
+                                const PackedZoneState &b,
+                                PackedZoneState &out) {
+  const auto &ua = a.packs().unaryMap();
+  const auto &ub = b.packs().unaryMap();
+  if (ua.sameRoot(ub))
+    return;
+  constexpr std::size_t kMaxCandidates = PackedZoneDomain::kDefaultMaxPackSize;
+  llvm::SmallVector<const llvm::Value *, 16> cands;
+  bool overflow = false;
+  ua.forEachDiff(
+      ub, [](const llvm::Value *, const Interval &) {},
+      [](const llvm::Value *, const Interval &) {},
+      [&](const llvm::Value *v, const Interval &x, const Interval &y) {
+        if (overflow || x.isBottom() || y.isBottom() ||
+            out.packs().containsPackedVar(v))
+          return;
+        // Only a strictly differing finite bound can take part in an
+        // anti-correlated pair.
+        const bool hiDiff = x.hi && y.hi && *x.hi != *y.hi;
+        const bool loDiff = x.lo && y.lo && *x.lo != *y.lo;
+        if (!hiDiff && !loDiff)
+          return;
+        if (cands.size() >= kMaxCandidates) {
+          overflow = true;
+          return;
+        }
+        cands.push_back(v);
+      });
+  if (overflow || cands.size() < 2)
+    return;
+
+  ZonePack pa, pb;
+  liftUnaryVars(pa, cands, a, /*preserveClosure=*/true);
+  liftUnaryVars(pb, cands, b, /*preserveClosure=*/true);
+  ZonePack res = ZonePack::join(pa, pb);
+  std::vector<
+      std::pair<std::vector<const llvm::Value *>, PackedZoneState::PackPtr>>
+      relPacks;
+  std::vector<std::pair<const llvm::Value *, Interval>> demoted;
+  splitPackIntoComponents(std::move(res), /*checkInfeasible=*/false, relPacks,
+                          demoted);
+  // Demoted singletons already carry the joined interval in the unary map.
+  for (auto &rp : relPacks)
+    out.packs().createPack(std::move(rp.first), std::move(rp.second));
+}
+
 enum class UnionKind { Join, Widen, WidenThresholds };
 
 PackedZoneState packedUnionOp(const PackedZoneState &a,
@@ -657,10 +756,44 @@ PackedZoneState packedUnionOp(const PackedZoneState &a,
       comps[findRoot(nA + j)].ib.push_back(j);
 
     std::vector<std::pair<const llvm::Value *, Interval>> allDemoted;
+    const bool preserve = (kind == UnionKind::Join);
+    auto mergeSide = [&](const PackedZoneState &s,
+                         const std::vector<PackedZoneState::PackId> &ids,
+                         const llvm::SmallVectorImpl<std::size_t> &idx) {
+      ZonePack merged;
+      for (std::size_t k : idx) {
+        const ZonePack &p = *s.packs().getPack(ids[k]);
+        merged = merged.empty() ? p : ZonePack::mergeDisjoint(merged, p, preserve);
+      }
+      return merged;
+    };
     for (const auto &kv : comps) {
       const Comp &c = kv.second;
-      if (c.ia.empty() || c.ib.empty())
+      if (c.ia.empty() || c.ib.empty()) {
+        // Pack present on one side only. Its relations can survive the
+        // join/widen only where the other side's unary bounds imply them,
+        // which requires at least two bounded variables there.
+        const bool onlyA = c.ib.empty();
+        ZonePack packed = onlyA ? mergeSide(a, diffA, c.ia)
+                                : mergeSide(b, diffB, c.ib);
+        ZonePack lifted;
+        if (extendPackWithUnaryBounds(lifted, packed, onlyA ? b : a,
+                                      preserve) < 2)
+          continue;
+        ZonePack res = onlyA ? combinePack(packed, lifted)
+                             : combinePack(lifted, packed);
+        std::vector<std::pair<std::vector<const llvm::Value *>,
+                              PackedZoneState::PackPtr>>
+            relPacks;
+        std::vector<std::pair<const llvm::Value *, Interval>> demoted;
+        splitPackIntoComponents(std::move(res), /*checkInfeasible=*/false,
+                                relPacks, demoted);
+        for (auto &rp : relPacks)
+          out.packs().createPack(std::move(rp.first), std::move(rp.second));
+        for (auto &du : demoted)
+          allDemoted.push_back(std::move(du));
         continue;
+      }
       if (c.ia.size() == 1 && c.ib.size() == 1) {
         auto ptrA = a.packs().getPack(diffA[c.ia[0]]);
         auto ptrB = b.packs().getPack(diffB[c.ib[0]]);
@@ -671,24 +804,15 @@ PackedZoneState packedUnionOp(const PackedZoneState &a,
           continue;
         }
       }
-      ZonePack res;
-      if (c.ia.size() == 1 && c.ib.size() == 1) {
-        res = combinePack(*a.packs().getPack(diffA[c.ia[0]]),
-                          *b.packs().getPack(diffB[c.ib[0]]));
-      } else {
-        const bool preserve = (kind == UnionKind::Join);
-        ZonePack mergedA = *a.packs().getPack(diffA[c.ia[0]]);
-        for (std::size_t k = 1; k < c.ia.size(); ++k)
-          mergedA = ZonePack::mergeDisjoint(
-              mergedA, *a.packs().getPack(diffA[c.ia[k]]), preserve);
-
-        ZonePack mergedB = *b.packs().getPack(diffB[c.ib[0]]);
-        for (std::size_t k = 1; k < c.ib.size(); ++k)
-          mergedB = ZonePack::mergeDisjoint(
-              mergedB, *b.packs().getPack(diffB[c.ib[k]]), preserve);
-
-        res = combinePack(mergedA, mergedB);
-      }
+      ZonePack mergedA = mergeSide(a, diffA, c.ia);
+      ZonePack mergedB = mergeSide(b, diffB, c.ib);
+      // Variables packed on one side only are lifted into the other side's
+      // pack with their unary bounds, so implied differences are joined too.
+      // (Lifting B-only vars into `mergedA` first is harmless for the second
+      // call: those vars are already tracked by `mergedB` and are skipped.)
+      extendPackWithUnaryBounds(mergedA, mergedB, a, preserve);
+      extendPackWithUnaryBounds(mergedB, mergedA, b, preserve);
+      ZonePack res = combinePack(mergedA, mergedB);
       std::vector<
           std::pair<std::vector<const llvm::Value *>, PackedZoneState::PackPtr>>
           relPacks;
@@ -756,6 +880,9 @@ PackedZoneState packedUnionOp(const PackedZoneState &a,
           return r.isTop() ? std::nullopt : std::optional<Interval>(r);
         });
   }
+
+  if (kind == UnionKind::Join)
+    recoverUnaryUnaryRelations(a, b, out);
 
   out.regionMemory() = a.regionMemory();
   out.pointerRegionMemory() = a.pointerRegionMemory();

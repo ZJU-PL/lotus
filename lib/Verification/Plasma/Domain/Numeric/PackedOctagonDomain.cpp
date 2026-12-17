@@ -814,6 +814,110 @@ Interval queryStateVarIntervalUnclosed(const PackedOctagonState &s,
   return Interval::top();
 }
 
+/// Adds every variable of \p vars that is not yet tracked by \p pack but
+/// carries a finite unary bound in \p side (i.e. is unpacked there) as an
+/// isolated, binary-edge-free variable of \p pack. Returns the number of added
+/// variables.
+///
+/// Packed join/widen only relates variables shared by both operand packs, yet
+/// unary bounds implicitly encode octagonal constraints through strengthening
+/// (`+-u +-v <= (bound(+-2u) + bound(+-2v)) / 2`). Without this lifting, a
+/// relation present in one operand and implied by plain intervals in the other
+/// would be dropped, making PackedOctagon less precise than Octagon.
+std::size_t liftUnaryVars(OctagonPack &pack,
+                          llvm::ArrayRef<const llvm::Value *> vars,
+                          const PackedOctagonState &side,
+                          bool preserveClosure) {
+  llvm::SmallVector<std::pair<const llvm::Value *, Interval>, 8> extraVars;
+  for (const llvm::Value *v : vars) {
+    if (!v || pack.varToIndex.count(v) != 0)
+      continue;
+    const Interval *iv = side.packs().findUnary(v);
+    if (!iv || iv->isTop() || iv->isBottom())
+      continue;
+    extraVars.emplace_back(v, *iv);
+  }
+  if (extraVars.empty())
+    return 0;
+
+  OctagonPack extra(extraVars.size());
+  extra.matrix.initializeEmptyClosed();
+  extra.isClosed = true;
+  bool bottom = false;
+  for (std::size_t k = 0; k < extraVars.size(); ++k) {
+    extra.varToIndex[extraVars[k].first] = k;
+    extra.indexToVar[k] = extraVars[k].first;
+    tightenMatrixVarInterval(extra.matrix, extra.isClosed, k,
+                             extraVars[k].second, bottom);
+  }
+  if (bottom)
+    return 0; // Non-bottom unary entries never yield bottom; stay sound.
+  pack = pack.empty() ? std::move(extra)
+                      : OctagonPack::mergeDisjoint(pack, extra, preserveClosure);
+  return extraVars.size();
+}
+
+std::size_t extendPackWithUnaryBounds(OctagonPack &pack,
+                                      const OctagonPack &otherPack,
+                                      const PackedOctagonState &side,
+                                      bool preserveClosure) {
+  return liftUnaryVars(pack, otherPack.indexToVar, side, preserveClosure);
+}
+
+/// Relation recovery between variables that are unary (unpacked) in BOTH join
+/// operands. When their bounds move in different directions (e.g. `i = j = 0`
+/// joined with `i = j = 1`), the octagon join yields constraints strictly
+/// tighter than the joined intervals (`i - j <= 0`). The monolithic
+/// `OctagonMatrix::fusedJoin` recovers these anti-correlated edges; here the
+/// candidates are lifted into temporary packs, joined with the same operator,
+/// and only components that gain a binary edge become new packs. The candidate
+/// set is capped to keep the cost (and pack sizes) bounded.
+void recoverUnaryUnaryRelations(const PackedOctagonState &a,
+                                const PackedOctagonState &b,
+                                PackedOctagonState &out) {
+  const auto &ua = a.packs().unaryMap();
+  const auto &ub = b.packs().unaryMap();
+  if (ua.sameRoot(ub))
+    return;
+  constexpr std::size_t kMaxCandidates =
+      PackedOctagonDomain::kDefaultMaxPackSize;
+  llvm::SmallVector<const llvm::Value *, 16> cands;
+  bool overflow = false;
+  ua.forEachDiff(
+      ub, [](const llvm::Value *, const Interval &) {},
+      [](const llvm::Value *, const Interval &) {},
+      [&](const llvm::Value *v, const Interval &x, const Interval &y) {
+        if (overflow || x.isBottom() || y.isBottom() ||
+            out.packs().containsPackedVar(v))
+          return;
+        const bool hiDiff = x.hi && y.hi && *x.hi != *y.hi;
+        const bool loDiff = x.lo && y.lo && *x.lo != *y.lo;
+        if (!hiDiff && !loDiff)
+          return;
+        if (cands.size() >= kMaxCandidates) {
+          overflow = true;
+          return;
+        }
+        cands.push_back(v);
+      });
+  if (overflow || cands.size() < 2)
+    return;
+
+  OctagonPack pa, pb;
+  liftUnaryVars(pa, cands, a, /*preserveClosure=*/true);
+  liftUnaryVars(pb, cands, b, /*preserveClosure=*/true);
+  OctagonPack res = OctagonPack::join(pa, pb);
+  std::vector<std::pair<std::vector<const llvm::Value *>,
+                        PackedOctagonState::PackPtr>>
+      relPacks;
+  std::vector<std::pair<const llvm::Value *, Interval>> demoted;
+  splitPackIntoComponents(std::move(res), /*checkNegativeLoops=*/false,
+                          relPacks, demoted);
+  // Demoted singletons already carry the joined interval in the unary map.
+  for (auto &rp : relPacks)
+    out.packs().createPack(std::move(rp.first), std::move(rp.second));
+}
+
 enum class UnionKind { Join, Widen, WidenThresholds };
 
 PackedOctagonState
@@ -920,10 +1024,45 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
       comps[findRoot(nA + j)].ib.push_back(j);
 
     std::vector<std::pair<const llvm::Value *, Interval>> allDemoted;
+    const bool preserve = (kind == UnionKind::Join);
+    auto mergeSide = [&](const PackedOctagonState &s,
+                         const std::vector<PackedOctagonState::PackId> &ids,
+                         const llvm::SmallVectorImpl<std::size_t> &idx) {
+      OctagonPack merged;
+      for (std::size_t k : idx) {
+        const OctagonPack &p = *s.packs().getPack(ids[k]);
+        merged =
+            merged.empty() ? p : OctagonPack::mergeDisjoint(merged, p, preserve);
+      }
+      return merged;
+    };
     for (const auto &kv : comps) {
       const Comp &c = kv.second;
-      if (c.ia.empty() || c.ib.empty())
+      if (c.ia.empty() || c.ib.empty()) {
+        // Pack present on one side only. Its relations can survive the
+        // join/widen only where the other side's unary bounds imply them,
+        // which requires at least two bounded variables there.
+        const bool onlyA = c.ib.empty();
+        OctagonPack packed = onlyA ? mergeSide(a, diffA, c.ia)
+                                   : mergeSide(b, diffB, c.ib);
+        OctagonPack lifted;
+        if (extendPackWithUnaryBounds(lifted, packed, onlyA ? b : a,
+                                      preserve) < 2)
+          continue;
+        OctagonPack res = onlyA ? combinePack(packed, lifted)
+                                : combinePack(lifted, packed);
+        std::vector<std::pair<std::vector<const llvm::Value *>,
+                              PackedOctagonState::PackPtr>>
+            relPacks;
+        std::vector<std::pair<const llvm::Value *, Interval>> demoted;
+        splitPackIntoComponents(std::move(res), /*checkNegativeLoops=*/false,
+                                relPacks, demoted);
+        for (auto &rp : relPacks)
+          out.packs().createPack(std::move(rp.first), std::move(rp.second));
+        for (auto &du : demoted)
+          allDemoted.push_back(std::move(du));
         continue;
+      }
       if (c.ia.size() == 1 && c.ib.size() == 1) {
         auto ptrA = a.packs().getPack(diffA[c.ia[0]]);
         auto ptrB = b.packs().getPack(diffB[c.ib[0]]);
@@ -934,24 +1073,15 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
           continue;
         }
       }
-      OctagonPack res;
-      if (c.ia.size() == 1 && c.ib.size() == 1) {
-        res = combinePack(*a.packs().getPack(diffA[c.ia[0]]),
-                          *b.packs().getPack(diffB[c.ib[0]]));
-      } else {
-        const bool preserve = (kind == UnionKind::Join);
-        OctagonPack mergedA = *a.packs().getPack(diffA[c.ia[0]]);
-        for (std::size_t k = 1; k < c.ia.size(); ++k)
-          mergedA = OctagonPack::mergeDisjoint(
-              mergedA, *a.packs().getPack(diffA[c.ia[k]]), preserve);
-
-        OctagonPack mergedB = *b.packs().getPack(diffB[c.ib[0]]);
-        for (std::size_t k = 1; k < c.ib.size(); ++k)
-          mergedB = OctagonPack::mergeDisjoint(
-              mergedB, *b.packs().getPack(diffB[c.ib[k]]), preserve);
-
-        res = combinePack(mergedA, mergedB);
-      }
+      OctagonPack mergedA = mergeSide(a, diffA, c.ia);
+      OctagonPack mergedB = mergeSide(b, diffB, c.ib);
+      // Variables packed on one side only are lifted into the other side's
+      // pack with their unary bounds, so implied relations are joined too.
+      // (Lifting B-only vars into `mergedA` first is harmless for the second
+      // call: those vars are already tracked by `mergedB` and are skipped.)
+      extendPackWithUnaryBounds(mergedA, mergedB, a, preserve);
+      extendPackWithUnaryBounds(mergedB, mergedA, b, preserve);
+      OctagonPack res = combinePack(mergedA, mergedB);
       std::vector<std::pair<std::vector<const llvm::Value *>,
                             PackedOctagonState::PackPtr>>
           relPacks;
@@ -1026,6 +1156,9 @@ packedUnionOp(const PackedOctagonState &a, const PackedOctagonState &b,
           return r.isTop() ? std::nullopt : std::optional<Interval>(r);
         });
   }
+
+  if (kind == UnionKind::Join)
+    recoverUnaryUnaryRelations(a, b, out);
 
   // 3) Memory, pointers, zero-init regions.
   out.regionMemory() = a.regionMemory();

@@ -814,6 +814,124 @@ TEST(PlasmaZoneDomainTest, NumericDomainRelationalAPIForZoneAndPackedDomains) {
   runChecks(podom);
 }
 
+// Joining a relational pack on one side with unary-only (unpacked) bounds on
+// the other side must keep the relation implied by those unary bounds, exactly
+// like the monolithic Split-DBM join (`y - x == 1` holds in both inputs).
+TEST(PlasmaZoneDomainTest, PackedJoinKeepsRelationAgainstUnaryOnlySide) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @f(i32 %x, i32 %y, i32 %z) {
+    entry:
+      ret void
+    }
+  )",
+                              "PackedJoinUnaryOnlySide");
+  auto *F = M->getFunction("f");
+  Value *x = F->getArg(0), *y = F->getArg(1), *z = F->getArg(2);
+
+  auto makeDiff = [](Value *lhs, Value *rhs, int64_t bound) {
+    LinearConstraint lc; // lhs - rhs <= bound
+    lc.expression.terms[lhs] = 1;
+    lc.expression.terms[rhs] = -1;
+    lc.expression.constant = -Integer(bound);
+    lc.relation = LinearRelation::LessEqual;
+    return lc;
+  };
+
+  auto runChecks = [&](auto &dom, const char *name) {
+    using Dom = std::decay_t<decltype(dom)>;
+    SCOPED_TRACE(name);
+    // A: x in [0, 100], y == x + 1 (relational pack {x, y}).
+    auto relational = dom.top();
+    Dom::refineInterval(relational, x, {0, 100, false});
+    Dom::addConstraints(relational, {makeDiff(y, x, 1), makeDiff(x, y, -1)});
+    // B: x == 5, y == 6 (unary-only, no pack).
+    auto unary = dom.top();
+    Dom::refineInterval(unary, x, {5, 5, false});
+    Dom::refineInterval(unary, y, {6, 6, false});
+
+    for (const auto &joined :
+         {dom.join(relational, unary), dom.join(unary, relational)}) {
+      EXPECT_EQ(Dom::queryDiffBound(joined, y, x), std::optional<int64_t>(1));
+      EXPECT_EQ(Dom::queryDiffBound(joined, x, y), std::optional<int64_t>(-1));
+      EXPECT_EQ(Dom::queryInterval(joined, x), (Interval{0, 100, false}));
+    }
+
+    // Relational pack against a side where `y` is unconstrained: nothing
+    // relational survives, but the shared `x` bound must.
+    auto onlyX = dom.top();
+    Dom::refineInterval(onlyX, x, {200, 300, false});
+    Dom::refineInterval(onlyX, z, {1, 1, false});
+    auto joined = dom.join(relational, onlyX);
+    EXPECT_EQ(Dom::queryDiffBound(joined, y, x), std::nullopt);
+    EXPECT_EQ(Dom::queryInterval(joined, x), (Interval{0, 300, false}));
+    EXPECT_TRUE(Dom::queryInterval(joined, z).isTop());
+
+    // Widening a relational state by a unary-only state that satisfies the
+    // same relation must keep that stable relation.
+    auto stableNext = dom.top();
+    Dom::refineInterval(stableNext, x, {7, 7, false});
+    Dom::refineInterval(stableNext, y, {8, 8, false});
+    auto widened = dom.widen(dom.join(relational, unary), stableNext);
+    EXPECT_EQ(Dom::queryDiffBound(widened, y, x), std::optional<int64_t>(1));
+    EXPECT_EQ(Dom::queryDiffBound(widened, x, y), std::optional<int64_t>(-1));
+    EXPECT_EQ(Dom::queryInterval(widened, x), (Interval{0, 100, false}));
+  };
+
+  ZoneDomain zdom;
+  PackedZoneDomain pzdom;
+  PackedOctagonDomain podom;
+  runChecks(zdom, "Zone");
+  runChecks(pzdom, "PackedZone");
+  runChecks(podom, "PackedOctagon");
+}
+
+// Joining two unary-only states whose bounds move together (x == y on both
+// sides) must keep the implied relation, as the monolithic Split-DBM join does
+// via its anti-correlated implicit-edge recovery (`i = j = 0` join
+// `i = j = 1` must give `i == j`, the classic loop-head pattern).
+TEST(PlasmaZoneDomainTest, PackedJoinRecoversRelationBetweenUnaryOnlyStates) {
+  LLVMContext ctx;
+  auto M = parseModuleChecked(ctx, R"(
+    define void @f(i32 %x, i32 %y, i32 %z) {
+    entry:
+      ret void
+    }
+  )",
+                              "PackedJoinUnaryUnary");
+  auto *F = M->getFunction("f");
+  Value *x = F->getArg(0), *y = F->getArg(1), *z = F->getArg(2);
+
+  auto runChecks = [&](auto &dom, const char *name) {
+    using Dom = std::decay_t<decltype(dom)>;
+    SCOPED_TRACE(name);
+    auto s0 = dom.top();
+    Dom::refineInterval(s0, x, {0, 0, false});
+    Dom::refineInterval(s0, y, {0, 0, false});
+    Dom::refineInterval(s0, z, {5, 5, false});
+    auto s1 = dom.top();
+    Dom::refineInterval(s1, x, {1, 1, false});
+    Dom::refineInterval(s1, y, {1, 1, false});
+    Dom::refineInterval(s1, z, {5, 5, false});
+
+    for (const auto &joined : {dom.join(s0, s1), dom.join(s1, s0)}) {
+      EXPECT_EQ(Dom::queryDiffBound(joined, x, y), std::optional<int64_t>(0));
+      EXPECT_EQ(Dom::queryDiffBound(joined, y, x), std::optional<int64_t>(0));
+      EXPECT_EQ(Dom::queryInterval(joined, x), (Interval{0, 1, false}));
+      // `z` is unchanged: no relation is needed (still exact via intervals).
+      EXPECT_EQ(Dom::queryInterval(joined, z), (Interval{5, 5, false}));
+      EXPECT_EQ(Dom::queryDiffBound(joined, z, x), std::optional<int64_t>(5));
+    }
+  };
+
+  ZoneDomain zdom;
+  PackedZoneDomain pzdom;
+  PackedOctagonDomain podom;
+  runChecks(zdom, "Zone");
+  runChecks(pzdom, "PackedZone");
+  runChecks(podom, "PackedOctagon");
+}
+
 TEST(PlasmaZoneDomainTest,
      RelationalTransformsForgetProjectRenameExpandMinimize) {
   LLVMContext ctx;
