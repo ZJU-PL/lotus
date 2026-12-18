@@ -44,243 +44,7 @@ bool isGuaranteedNonNullValue(const Value *V) {
   return false;
 }
 
-bool isNullText(const std::string &Text) {
-  return Text == "null" ||
-         Text == reporting::ReportDecorator::decorator_emph_str("null");
-}
-
 } // namespace
-
-RegisterDecoratorEventWithOneArgument(GSAFNPDValueMaybeNull,
-                                      " ($(1) can be null)", "");
-RegisterDecoratorEventWithNoArgument(GSAFNPDReturnMaybeNull,
-                                     " (The return value can be null)", "");
-RegisterDecoratorEventWithFiveArguments(
-    GSAFNPDCallSitePseudoRetOnCommonArg,
-    "Function $(2) modifies the value $(1) to null, where $(3) is used as the "
-    "$(4) parameter ($(5))",
-    "");
-RegisterDecoratorEventWithThreeArguments(
-    GSAFNPDCallSitePseudoRetOnGlobal,
-    "Function $(2) modifies the value $(1) to null, where $(3) is a global "
-    "variable",
-    "");
-RegisterDecoratorEventWithThreeArguments(
-    GSAFNPDCallSitePseudoRetOnCommonRet,
-    "Function $(2) modifies the value $(1) to null, where $(3) gets the return "
-    "value",
-    "");
-RegisterDecoratorEventWithTwoArguments(
-    GSAFNPDCallSitePseudoRetOnCommonRetRightValue,
-    "Function $(2) modifies the value $(1) to null", "");
-RegisterDecoratorEventWithTwoArguments(
-    GSAFNPDCallSitePseudoRetOnUnknownSource,
-    "Function $(2) modifies the value $(1) to null", "");
-RegisterDecoratorEventWithNoArgument(
-    GSAFNPDFunctionUndefRet,
-    "Return an undefined value to its caller, which can be null", "");
-RegisterDecoratorEventWithOneArgument(
-    GSAFNPDFunctionCommonRet, "Return $(1) to caller, which can be null", "");
-RegisterDecoratorEventWithThreeArguments(
-    GSAFNPDFunctionPseudoRetOnCommonArg,
-    "Program reaches the return point, modifying the value $(1) to null, where "
-    "$(2) is used as the $(3) parameter",
-    "");
-RegisterDecoratorEventWithTwoArguments(
-    GSAFNPDFunctionPseudoRetOnGlobal,
-    "Program reaches the return point, modifying the value $(1) to null, where "
-    "$(2) is a global variable",
-    "");
-RegisterDecoratorEventWithTwoArguments(
-    GSAFNPDFunctionPseudoRetOnCommonRet,
-    "Program reaches the return point, modifying the value $(1) to null, where "
-    "$(2) is the return value",
-    "");
-RegisterDecoratorEventWithOneArgument(
-    GSAFNPDFunctionPseudoRetOnUnknownSource,
-    "Program reaches the return point, modifying the value $(1) to null", "");
-RegisterVulnerabilityDescriptionEvent(GSAFNPDDesc, "Null Pointer Dereference",
-                                      "CWE-476, CWE-690");
-
-/// Report decorator for path-sensitive null pointer dereference traces.
-class GSAFNPDReportDecorator : public GSAFReportDecorator {
-protected:
-  void procGlobalVariable(const DiagnosticLocation &DbgLoc, GlobalVariable *GV,
-                          Value *Val) override {
-    GSAFReportDecorator::procGlobalVariable(DbgLoc, GV, Val);
-    if (!isa<ConstantPointerNull>(Val)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDValueMaybeNullEvent(getValueEvent(GV)));
-    }
-  }
-
-  void procReturnInst(const DiagnosticLocation &DbgLoc, ReturnInst *RI,
-                      Value *Val) override {
-    GSAFReportDecorator::procReturnInst(DbgLoc, RI, Val);
-    if (!isNullText(getValueEvent(Val).makeTip())) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDReturnMaybeNullEvent());
-    }
-  }
-
-  void procDivisionInst(const DiagnosticLocation &, Instruction *,
-                        Value *) override {}
-
-  void pushCallsiteCommonArgEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &ArgName, int ArgIdx,
-                                  const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteCommonArgEvent(DbgLoc, ArgName, ArgIdx,
-                                                    FuncName);
-    if (!isNullText(ArgName)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDValueMaybeNullEvent(ArgName));
-    }
-  }
-
-  void pushCallsiteCommonArgEvent(const DiagnosticLocation &DbgLoc,
-                                  const DiagnosticText &ArgName, int ArgIdx,
-                                  const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteCommonArgEvent(DbgLoc, ArgName, ArgIdx,
-                                                    FuncName);
-    if (!isNullText(ArgName.makeTip())) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDValueMaybeNullEvent(ArgName));
-    }
-  }
-
-  void pushCallsitePseudoArgEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &FullAccessPath,
-                                  const std::string &FuncName,
-                                  const std::string &ArgName,
-                                  int ArgIdx) override {
-    GSAFReportDecorator::pushCallsitePseudoArgEvent(DbgLoc, FullAccessPath,
-                                                    FuncName, ArgName, ArgIdx);
-    if (!isNullText(FullAccessPath)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDValueMaybeNullEvent(FullAccessPath));
-    }
-  }
-
-  void pushCallsiteVaArgEvent(const DiagnosticLocation &DbgLoc,
-                              const std::string &ArgName,
-                              const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteVaArgEvent(DbgLoc, ArgName, FuncName);
-    if (!isNullText(ArgName)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDValueMaybeNullEvent(ArgName));
-    }
-  }
-
-  void pushCallsiteVaArgEvent(const DiagnosticLocation &DbgLoc,
-                              const DiagnosticText &ArgName,
-                              const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteVaArgEvent(DbgLoc, ArgName, FuncName);
-    if (!isNullText(ArgName.makeTip())) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDValueMaybeNullEvent(ArgName));
-    }
-  }
-
-  void pushCallsiteCommonRetEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &RetValName,
-                                  const std::string &FuncName,
-                                  bool IsLeftValueCallExpr = true) override {
-    GSAFReportDecorator::pushCallsiteCommonRetEvent(
-        DbgLoc, RetValName, FuncName, IsLeftValueCallExpr);
-    if (!isNullText(RetValName)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFNPDValueMaybeNullEvent(RetValName));
-    }
-  }
-
-  void pushCallsitePseudoRetEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &FullAccessPath,
-                                  const std::string &FuncName,
-                                  const std::string &ArgName, int ArgIdx,
-                                  const std::string &FormalArgName,
-                                  bool IsLeftValueCallExpr = true) override {
-    if (isNullText(FullAccessPath)) {
-      GSAFReportDecorator::pushCallsitePseudoRetEvent(
-          DbgLoc, FullAccessPath, FuncName, ArgName, ArgIdx, FormalArgName,
-          IsLeftValueCallExpr);
-      return;
-    }
-    if (ArgIdx > 0) {
-      pushDecoratorEvent(DbgLoc, GSAFNPDCallSitePseudoRetOnCommonArg,
-                         FullAccessPath, FuncName, ArgName,
-                         getOrdinalEventDescription(ArgIdx + 1), FormalArgName);
-      return;
-    }
-    switch (ArgIdx) {
-    case DefaultReportDecorator::ARG_IDX_GLOBAL:
-      pushDecoratorEvent(DbgLoc, GSAFNPDCallSitePseudoRetOnGlobal,
-                         FullAccessPath, FuncName, ArgName);
-      break;
-    case DefaultReportDecorator::ARG_IDX_RETURN:
-      if (IsLeftValueCallExpr) {
-        pushDecoratorEvent(DbgLoc, GSAFNPDCallSitePseudoRetOnCommonRet,
-                           FullAccessPath, FuncName, ArgName);
-      } else {
-        pushDecoratorEvent(DbgLoc,
-                           GSAFNPDCallSitePseudoRetOnCommonRetRightValue,
-                           FullAccessPath, FuncName);
-      }
-      break;
-    default:
-      pushDecoratorEvent(DbgLoc, GSAFNPDCallSitePseudoRetOnUnknownSource,
-                         FullAccessPath, FuncName);
-      break;
-    }
-  }
-
-  void pushFunctionCommonRetEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &RetValName) override {
-    if (isNullText(RetValName)) {
-      GSAFReportDecorator::pushFunctionCommonRetEvent(DbgLoc, RetValName);
-    } else if (RetValName == "undef" ||
-               RetValName ==
-                   reporting::ReportDecorator::decorator_emph_str("undef")) {
-      pushReportDecoratorEventWithNoArg(DbgLoc, GSAFNPDFunctionUndefRet);
-    } else {
-      pushDecoratorEvent(DbgLoc, GSAFNPDFunctionCommonRet, RetValName);
-    }
-  }
-
-  void pushFunctionPseudoRetEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &FullAccessPath,
-                                  const std::string &ArgName,
-                                  int ArgIdx) override {
-    if (isNullText(FullAccessPath)) {
-      GSAFReportDecorator::pushFunctionPseudoRetEvent(DbgLoc, FullAccessPath,
-                                                      ArgName, ArgIdx);
-      return;
-    }
-    if (ArgIdx > 0) {
-      pushDecoratorEvent(DbgLoc, GSAFNPDFunctionPseudoRetOnCommonArg,
-                         FullAccessPath, ArgName,
-                         getOrdinalEventDescription(ArgIdx + 1));
-      return;
-    }
-    switch (ArgIdx) {
-    case DefaultReportDecorator::ARG_IDX_GLOBAL:
-      pushDecoratorEvent(DbgLoc, GSAFNPDFunctionPseudoRetOnGlobal,
-                         FullAccessPath, ArgName);
-      break;
-    case DefaultReportDecorator::ARG_IDX_RETURN:
-      pushDecoratorEvent(DbgLoc, GSAFNPDFunctionPseudoRetOnCommonRet,
-                         FullAccessPath, ArgName);
-      break;
-    default:
-      pushDecoratorEvent(DbgLoc, GSAFNPDFunctionPseudoRetOnUnknownSource,
-                         FullAccessPath);
-      break;
-    }
-  }
-
-  void postProcess() override {
-    appendLastStepDescription(ReportDecorator::getGSAFNPDDescEvent());
-  }
-};
 
 /// Path-sensitive null pointer dereference checker (`gsaf.null-deref`).
 class NullPointerDereference : public SinkMustNotReachVulnerability {
@@ -319,8 +83,21 @@ public:
     return DS && DS->getPointerOperand() == Node;
   }
 
-  GSAFReportDecorator *allocNewDecorator() override {
-    return new GSAFNPDReportDecorator;
+  const ReportTemplate *getReportTemplate() const override {
+    static const ReportTemplate Template = [] {
+      ReportTemplate T;
+      T.BugTitle = "Null Pointer Dereference";
+      T.CWE = "CWE-476, CWE-690";
+      T.ValueCondition = "can be null";
+      T.ReturnClause = "which can be null";
+      T.PseudoAssignPhrase = "to null";
+      T.SkipLiteralValueText = "null";
+      T.SkipConstantPointerNull = true;
+      T.SkipReturnQualifierIfLiteral = true;
+      T.OmitDivisionInst = true;
+      return T;
+    }();
+    return &Template;
   }
 
   void getAnalysisUsage(AnalysisUsage &AU) override {

@@ -183,7 +183,6 @@ class DiagnosticTransformations;
 class DiagnosticBuilder {
 public:
   typedef std::list<DiagnosticEvent *>::iterator iterator;
-  static DebugInfoAnalysis *DIA;
 
 private:
   DiagnosticTransformations *transformation_rules;

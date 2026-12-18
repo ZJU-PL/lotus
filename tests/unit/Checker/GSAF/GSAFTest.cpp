@@ -1,8 +1,10 @@
 #include "Checker/GSAF/API/Trace.h"
 #include "Checker/GSAF/API/VulnerabilityRegistry.h"
+#include "Checker/GSAF/API/VulnerabilityWrapper.h"
 #include "Checker/GSAF/Engine/Checker.h"
 #include "Checker/GSAF/Engine/Solver.h"
 #include "Checker/GSAF/Engine/Summaries.h"
+#include "Checker/GSAF/Report/ReportDecorator.h"
 #include "Checker/GSAF/Support/MaskMap.h"
 #include "Checker/GSAF/Support/NormalizeIR.h"
 #include "Checker/GSAF/Support/Options.h"
@@ -1104,6 +1106,131 @@ TEST_F(GSAFTest, UninitializedReadMemoryUndefAndInterproceduralCases) {
       {"caller_conditional_out", "caller_conditional_out"}));
   EXPECT_FALSE(traceEndpoints.count(
       {"caller_always_init_out", "caller_always_init_out"}));
+}
+
+TEST_F(GSAFTest, TemplatedReportContextRendersWithoutStaticState) {
+  auto module = parseModule(R"(
+    declare void @sink(i32)
+    declare void @ptr_sink(i8*)
+
+    define void @caller(i32 %x, i8* %p) {
+    entry:
+      call void @sink(i32 %x)
+      call void @ptr_sink(i8* %p)
+      ret void
+    }
+  )");
+  ASSERT_NE(module, nullptr);
+  auto pipeline = build(*module);
+  auto *F = module->getFunction("caller");
+  ASSERT_NE(F, nullptr);
+  auto &graph = pipeline.builder->getGraph(*F);
+
+  auto *argX = graph.getCommonArgument(0);
+  auto *argP = graph.getCommonArgument(1);
+  ASSERT_NE(argX, nullptr);
+  ASSERT_NE(argP, nullptr);
+
+  GuardedValueFlowCallSite *callSinkX = nullptr;
+  GuardedValueFlowCallSite *callSinkP = nullptr;
+  for (const auto &site : graph.sites()) {
+    if (auto *cs = dyn_cast<GuardedValueFlowCallSite>(site.get())) {
+      if (cs->getCalledFunction() && cs->getCalledFunction()->getName() == "sink")
+        callSinkX = cs;
+      else if (cs->getCalledFunction() &&
+               cs->getCalledFunction()->getName() == "ptr_sink")
+        callSinkP = cs;
+    }
+  }
+  ASSERT_NE(callSinkX, nullptr);
+  ASSERT_NE(callSinkP, nullptr);
+
+  DebugInfoAnalysis dia;
+  dia.collectMetadata(F);
+  lotus::PackedTypeLayout layout(module->getDataLayout());
+  lotus::ir_expression::IRExpressionRenderer renderer(layout, dia);
+  const ReportContext ctx(&dia, &renderer, nullptr, nullptr);
+
+  initializeBuiltinVulnerabilities();
+
+  class CustomTemplatedVuln final : public SinkMustNotReachVulnerability {
+  public:
+    CustomTemplatedVuln()
+        : SinkMustNotReachVulnerability("Custom Division By Zero",
+                                        BugDescription::BI_HIGH,
+                                        BugDescription::BC_ERROR, "CWE-369") {}
+    void setSources(const GuardedValueFlowGraph *,
+                    std::vector<ValueSitePairType> &) override {}
+    void setPrerequisites(GuardedValueFlowSolver *,
+                          const GuardedValueFlowSite *,
+                          const VulnerabilityTraceBuilder &,
+                          SMTExprVec &) override {}
+    SiteType checkSite(const GuardedValueFlowSite *,
+                       const VulnerabilityTraceBuilder &) override {
+      return ST_Others;
+    }
+    const ReportTemplate *getReportTemplate() const override {
+      static const ReportTemplate Tpl = [] {
+        ReportTemplate T;
+        T.BugTitle = "Custom Division By Zero";
+        T.CWE = "CWE-369";
+        T.ValueCondition = "can be zero";
+        return T;
+      }();
+      return &Tpl;
+    }
+  };
+
+  {
+    auto custom = std::make_shared<CustomTemplatedVuln>();
+    custom->setParasitical(false);
+    VulnerabilityWrapper wrapper;
+    wrapper.addVulnerability(custom);
+    auto trace = std::make_shared<VulnerabilityTrace>(argX, callSinkX);
+    std::unique_ptr<BugReport> report(wrapper.buildReport(trace, ctx, 1));
+    ASSERT_NE(report, nullptr);
+    ASSERT_FALSE(report->get_steps().empty());
+    const std::string &tip = report->get_steps().back()->tip;
+    EXPECT_NE(tip.find("can be zero"), std::string::npos);
+    EXPECT_NE(tip.find("Custom Division By Zero, CWE-369"), std::string::npos);
+  }
+
+  std::shared_ptr<Vulnerability> npd;
+  std::shared_ptr<Vulnerability> uuv;
+  for (auto *info : registeredVulnerabilities()) {
+    if (info->id() == "gsaf.null-deref")
+      npd = info->getVulnerability();
+    else if (info->id() == "gsaf.uninitialized-read")
+      uuv = info->getVulnerability();
+  }
+  ASSERT_NE(npd, nullptr);
+  ASSERT_NE(uuv, nullptr);
+
+  {
+    VulnerabilityWrapper wrapper;
+    wrapper.addVulnerability(npd);
+    auto trace = std::make_shared<VulnerabilityTrace>(argP, callSinkP);
+    std::unique_ptr<BugReport> report(wrapper.buildReport(trace, ctx, 1));
+    ASSERT_NE(report, nullptr);
+    ASSERT_FALSE(report->get_steps().empty());
+    const std::string &tip = report->get_steps().back()->tip;
+    EXPECT_NE(tip.find("can be null"), std::string::npos);
+    EXPECT_NE(tip.find("Null Pointer Dereference, CWE-476, CWE-690"),
+              std::string::npos);
+  }
+
+  {
+    VulnerabilityWrapper wrapper;
+    wrapper.addVulnerability(uuv);
+    auto trace = std::make_shared<VulnerabilityTrace>(argX, callSinkX);
+    std::unique_ptr<BugReport> report(wrapper.buildReport(trace, ctx, 1));
+    ASSERT_NE(report, nullptr);
+    ASSERT_FALSE(report->get_steps().empty());
+    const std::string &tip = report->get_steps().back()->tip;
+    EXPECT_NE(tip.find("is undefined"), std::string::npos);
+    EXPECT_NE(tip.find("Use of Uninitialized Variable, CWE-457"),
+              std::string::npos);
+  }
 }
 
 } // namespace

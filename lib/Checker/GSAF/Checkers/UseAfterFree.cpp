@@ -27,16 +27,7 @@ static cl::opt<bool>
                                     "to exclude must-not-heap pointers."),
                            cl::Hidden, cl::init(false));
 
-// Customized report Decorator
-
-RegisterVulnerabilityDescriptionEvent(GSAFUAFDesc, "Use After Free",
-                                      "CWE-415, CWE-416");
-class GSAFUAFReportDecorator : public GSAFTaintReportDecorator {
-protected:
-  virtual void postProcess() override {
-    appendLastStepDescription(ReportDecorator::getGSAFUAFDescEvent());
-  }
-};
+// Report template configuration for Use After Free.
 
 class UseAfterFree : public TaintStyleVulnerability {
 private:
@@ -101,8 +92,15 @@ public:
            G == Arg->getGraph();
   }
 
-  virtual GSAFReportDecorator *allocNewDecorator() override {
-    return new GSAFUAFReportDecorator;
+  const ReportTemplate *getReportTemplate() const override {
+    static const ReportTemplate Template = [] {
+      ReportTemplate T;
+      T.BugTitle = "Use After Free";
+      T.CWE = "CWE-415, CWE-416";
+      T.UseTaintTraceLayout = true;
+      return T;
+    }();
+    return &Template;
   }
 };
 

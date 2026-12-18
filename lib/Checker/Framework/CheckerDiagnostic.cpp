@@ -172,8 +172,6 @@ using namespace std;
 
 using namespace std;
 
-DebugInfoAnalysis *DiagnosticBuilder::DIA = nullptr;
-
 DiagnosticBuilder::DiagnosticBuilder(
     DiagnosticTransformations *transformation_rules)
     : transformation_rules(transformation_rules) {

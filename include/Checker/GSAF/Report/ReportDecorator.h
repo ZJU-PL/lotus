@@ -21,9 +21,45 @@ using namespace lotus::reporting;
 using namespace llvm;
 using namespace std;
 
-using namespace llvm;
+/// Read-only services required to render GSAF diagnostic traces.
+struct ReportContext {
+  DebugInfoAnalysis *DebugInfo = nullptr;
+  ir_expression::IRExpressionRenderer *Renderer = nullptr;
+  gsa::ControlDependenceAnalysisPass *CDGs = nullptr;
+  const lotus::APISpec *MemorySpec = nullptr;
+
+  ReportContext() = default;
+  ReportContext(DebugInfoAnalysis *debug_info,
+                ir_expression::IRExpressionRenderer *renderer,
+                gsa::ControlDependenceAnalysisPass *cdgs,
+                const lotus::APISpec *memory_spec)
+      : DebugInfo(debug_info), Renderer(renderer), CDGs(cdgs),
+        MemorySpec(memory_spec) {}
+};
+
+/// Declarative template controlling per-step qualifiers and summary wording
+/// for a GSAF checker's diagnostic reports.
+struct ReportTemplate {
+  std::string BugTitle;
+  std::string CWE;
+  std::string ValueCondition;
+  std::string ReturnCondition;
+  std::string ReturnClause;
+  std::string PseudoAssignPhrase;
+  std::string SkipLiteralValueText;
+  bool SkipUndefDesc = false;
+  bool SkipConstantPointerNull = false;
+  bool SkipReturnQualifierIfLiteral = false;
+  bool QualifyPhiSteps = false;
+  bool OmitDivisionInst = false;
+  bool FallbackOnCompareOrEmpty = false;
+  bool UseTaintTraceLayout = false;
+};
 
 class DefaultReportDecorator : public DiagnosticBuilder {
+private:
+  const ReportContext Context;
+
 protected:
   // some primarily defined indices special arguments
   // use as the arg_idx parameter in corresponding functions if the argument to
@@ -33,8 +69,17 @@ protected:
   static const int ARG_IDX_UNCLASSIFIED = -3;
   static const int ARG_IDX_THIS_POINTER = -4;
 
+  const ReportContext &reportContext() const { return Context; }
+  DebugInfoAnalysis *debugInfo() const { return Context.DebugInfo; }
+  ir_expression::IRExpressionRenderer *renderer() const {
+    return Context.Renderer;
+  }
+  gsa::ControlDependenceAnalysisPass *cdgs() const { return Context.CDGs; }
+  const lotus::APISpec *memorySpec() const { return Context.MemorySpec; }
+
 public:
-  DefaultReportDecorator(
+  explicit DefaultReportDecorator(
+      const ReportContext &context,
       DiagnosticTransformations *transformation_rules = nullptr);
   ~DefaultReportDecorator();
 
@@ -187,13 +232,8 @@ protected:
   std::unordered_map<Value *, Value *> phi_select_record;
 
 public:
-  static ir_expression::IRExpressionRenderer *inst_resolver;
-  static gsa::ControlDependenceAnalysisPass *CDGs;
-  static const lotus::APISpec *memory_spec;
-  //  static DebugInfoAnalysis *DIA;
-
-public:
-  LLVMValueReportDecorator(
+  explicit LLVMValueReportDecorator(
+      const ReportContext &context,
       DiagnosticTransformations *transformation_rules = nullptr);
   virtual ~LLVMValueReportDecorator();
 
@@ -273,9 +313,17 @@ class Vulnerability;
 class GSAFReportDecorator : public LLVMValueReportDecorator {
 protected:
   int report_decorator_var_setting;
+  const ReportTemplate Template;
+  const VulnerabilityTrace *ActiveTrace = nullptr;
+
+  bool shouldSkipQualifier(const std::string &Text) const;
+  void appendValueQualifier(const std::string &Text);
+  void appendValueQualifier(const DiagnosticText &Text);
+  void pushUsedValueFallback(const DiagnosticLocation &DbgLoc, Value *Val);
 
 public:
-  GSAFReportDecorator();
+  explicit GSAFReportDecorator(const ReportContext &context,
+                               ReportTemplate report_template = {});
   virtual ~GSAFReportDecorator();
 
   // Build report from GSAFTrace Trace.
@@ -285,6 +333,51 @@ public:
 
 protected:
   virtual bool hasDebugInfo(const GuardedValueFlowObject *Obj);
+
+  void procInstruction(const DiagnosticLocation &DbgLoc, Instruction *Inst,
+                       Value *Val) override;
+  void procGlobalVariable(const DiagnosticLocation &DbgLoc, GlobalVariable *GV,
+                          Value *Val) override;
+  void procReturnInst(const DiagnosticLocation &DbgLoc, ReturnInst *RI,
+                      Value *Val) override;
+  void procPhiInst(const DiagnosticLocation &DbgLoc, PHINode *Phi,
+                   Value *Val) override;
+  void procDivisionInst(const DiagnosticLocation &DbgLoc, Instruction *Inst,
+                        Value *Val) override;
+
+  void pushCallsiteCommonArgEvent(const DiagnosticLocation &DbgLoc,
+                                  const std::string &ArgName, int ArgIdx,
+                                  const std::string &FuncName) override;
+  void pushCallsiteCommonArgEvent(const DiagnosticLocation &DbgLoc,
+                                  const DiagnosticText &ArgName, int ArgIdx,
+                                  const std::string &FuncName) override;
+  void pushCallsitePseudoArgEvent(const DiagnosticLocation &DbgLoc,
+                                  const std::string &FullAccessPath,
+                                  const std::string &FuncName,
+                                  const std::string &ArgName,
+                                  int ArgIdx) override;
+  void pushCallsiteVaArgEvent(const DiagnosticLocation &DbgLoc,
+                              const std::string &ArgName,
+                              const std::string &FuncName) override;
+  void pushCallsiteVaArgEvent(const DiagnosticLocation &DbgLoc,
+                              const DiagnosticText &ArgName,
+                              const std::string &FuncName) override;
+  void pushCallsiteCommonRetEvent(const DiagnosticLocation &DbgLoc,
+                                  const std::string &RetValName,
+                                  const std::string &FuncName,
+                                  bool IsLeftValueCallExpr = true) override;
+  void pushCallsitePseudoRetEvent(const DiagnosticLocation &DbgLoc,
+                                  const std::string &FullAccessPath,
+                                  const std::string &FuncName,
+                                  const std::string &ArgName, int ArgIdx,
+                                  const std::string &FormalArgName,
+                                  bool IsLeftValueCallExpr = true) override;
+  void pushFunctionCommonRetEvent(const DiagnosticLocation &DbgLoc,
+                                  const std::string &RetValName) override;
+  void pushFunctionPseudoRetEvent(const DiagnosticLocation &DbgLoc,
+                                  const std::string &FullAccessPath,
+                                  const std::string &ArgName,
+                                  int ArgIdx) override;
 
   // build bug report for the value flow from an operand node to a use site
   virtual void procNodeSitePair(const DiagnosticLocation &DbgLoc,
@@ -322,19 +415,16 @@ protected:
   virtual void postProcess();
 };
 
-using namespace llvm;
-using namespace std;
-using namespace lotus::reporting;
-
 class GSAFTaintReportDecorator : public GSAFReportDecorator {
 public:
-  GSAFTaintReportDecorator();
+  explicit GSAFTaintReportDecorator(const ReportContext &context,
+                                    ReportTemplate report_template = {});
   virtual ~GSAFTaintReportDecorator();
 
   // Build report from GSAFTrace Trace.
   // If IsFinalize is true, we invoke postProcess function.
   virtual void buildFromTrace(std::shared_ptr<VulnerabilityTrace> &Trace,
-                              bool IsFinalize) override;
+                              bool IsFinalize = true) override;
 };
 
 } // namespace lotus::gsaf

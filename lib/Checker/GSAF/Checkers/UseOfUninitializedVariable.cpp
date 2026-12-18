@@ -23,13 +23,6 @@ static cl::opt<bool> EnableUndefNode(
 
 namespace {
 
-bool isUndefText(const std::string &Text) {
-  return Text == "undef" || Text == ReportDecorator::UNDEF_DESC ||
-         Text == reporting::ReportDecorator::decorator_emph_str("undef") ||
-         Text == reporting::ReportDecorator::decorator_emph_str(
-                     ReportDecorator::UNDEF_DESC);
-}
-
 bool isDirectCalleeOperand(const GuardedValueFlowCallSite *CS,
                            const GuardedValueFlowNode *Node) {
   if (!CS || !Node)
@@ -40,196 +33,6 @@ bool isDirectCalleeOperand(const GuardedValueFlowCallSite *CS,
 }
 
 } // namespace
-
-RegisterDecoratorEventWithOneArgument(GSAFUUVValueMaybeUndefined,
-                                      " ($(1) is undefined)", "");
-RegisterDecoratorEventWithNoArgument(GSAFUUVReturnMaybeUndefined,
-                                     " (The return value is undefined)", "");
-RegisterVulnerabilityDescriptionEvent(GSAFUUVDesc,
-                                      "Use of Uninitialized Variable",
-                                      "CWE-457");
-
-/// Report decorator for path-sensitive uninitialized-value traces.
-class GSAFUUVReportDecorator : public GSAFReportDecorator {
-private:
-  const VulnerabilityTrace *ActiveTrace = nullptr;
-
-  void pushUsedValueFallback(const DiagnosticLocation &DbgLoc, Value *Val) {
-    if (Val && !isa<UndefValue>(Val)) {
-      pushGeneralValueUsedEvent(DbgLoc,
-                                getValueEvent(Val, &DbgLoc).makeTip());
-    } else {
-      pushGeneralValueUsedEvent(
-          DbgLoc, reporting::ReportDecorator::decorator_emph_str(
-                      ReportDecorator::UNDEF_DESC));
-    }
-  }
-
-public:
-  void buildFromTrace(std::shared_ptr<VulnerabilityTrace> &Trace,
-                      bool IsFinalize = true) override {
-    ActiveTrace = Trace.get();
-    GSAFReportDecorator::buildFromTrace(Trace, IsFinalize);
-    ActiveTrace = nullptr;
-  }
-
-protected:
-  void procInstruction(const DiagnosticLocation &DbgLoc, Instruction *Inst,
-                       Value *Val) override {
-    if (!Inst)
-      return;
-    const int Before = size();
-    GSAFReportDecorator::procInstruction(DbgLoc, Inst, Val);
-    if (size() == Before && isa<CmpInst>(Inst)) {
-      pushUsedValueFallback(DbgLoc, Val);
-    }
-  }
-  void procGlobalVariable(const DiagnosticLocation &DbgLoc, GlobalVariable *GV,
-                          Value *Val) override {
-    if (!GV || !GV->hasInitializer())
-      return;
-    GSAFReportDecorator::procGlobalVariable(DbgLoc, GV, Val);
-    if (!Val || !isa<ConstantPointerNull>(Val)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(
-              getValueEvent(GV)));
-    }
-  }
-
-  void procReturnInst(const DiagnosticLocation &DbgLoc, ReturnInst *RI,
-                      Value *Val) override {
-    GSAFReportDecorator::procReturnInst(DbgLoc, RI, Val);
-    if (!Val || !isa<ConstantPointerNull>(Val)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVReturnMaybeUndefinedEvent());
-    }
-  }
-
-  void procPhiInst(const DiagnosticLocation &DbgLoc, PHINode *Phi,
-                   Value *Val) override {
-    GSAFReportDecorator::procPhiInst(DbgLoc, Phi, Val);
-    DiagnosticEvent *LastEvent = empty() ? nullptr : back();
-    if (LastEvent && LastEvent->getIRSource() == Phi && Val) {
-      const DiagnosticText &Desc = getValueEvent(Val);
-      const std::string Tip = Desc.makeTip();
-      if (!isUndefText(Tip)) {
-        appendLastStepDescription(
-            ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(
-                getValueEvent(Val)));
-      }
-    }
-  }
-
-  void pushCallsiteCommonArgEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &ArgName, int ArgIdx,
-                                  const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteCommonArgEvent(DbgLoc, ArgName, ArgIdx,
-                                                    FuncName);
-    if (!isUndefText(ArgName)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(ArgName));
-    }
-  }
-
-  void pushCallsiteCommonArgEvent(const DiagnosticLocation &DbgLoc,
-                                  const DiagnosticText &ArgName, int ArgIdx,
-                                  const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteCommonArgEvent(DbgLoc, ArgName, ArgIdx,
-                                                    FuncName);
-    if (!isUndefText(ArgName.makeTip())) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(ArgName));
-    }
-  }
-
-  void pushCallsitePseudoArgEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &FullAccessPath,
-                                  const std::string &FuncName,
-                                  const std::string &ArgName,
-                                  int ArgIdx) override {
-    GSAFReportDecorator::pushCallsitePseudoArgEvent(DbgLoc, FullAccessPath,
-                                                    FuncName, ArgName, ArgIdx);
-    if (!isUndefText(FullAccessPath)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(FullAccessPath));
-    }
-  }
-
-  void pushCallsiteVaArgEvent(const DiagnosticLocation &DbgLoc,
-                              const std::string &ArgName,
-                              const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteVaArgEvent(DbgLoc, ArgName, FuncName);
-    if (!isUndefText(ArgName)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(ArgName));
-    }
-  }
-
-  void pushCallsiteVaArgEvent(const DiagnosticLocation &DbgLoc,
-                              const DiagnosticText &ArgName,
-                              const std::string &FuncName) override {
-    GSAFReportDecorator::pushCallsiteVaArgEvent(DbgLoc, ArgName, FuncName);
-    if (!isUndefText(ArgName.makeTip())) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(ArgName));
-    }
-  }
-
-  void pushCallsiteCommonRetEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &RetValName,
-                                  const std::string &FuncName,
-                                  bool IsLeftValueCallExpr = true) override {
-    GSAFReportDecorator::pushCallsiteCommonRetEvent(
-        DbgLoc, RetValName, FuncName, IsLeftValueCallExpr);
-    if (!isUndefText(RetValName)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(RetValName));
-    }
-  }
-
-  void pushCallsitePseudoRetEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &FullAccessPath,
-                                  const std::string &FuncName,
-                                  const std::string &ArgName, int ArgIdx,
-                                  const std::string &FormalArgName,
-                                  bool IsLeftValueCallExpr = true) override {
-    GSAFReportDecorator::pushCallsitePseudoRetEvent(
-        DbgLoc, FullAccessPath, FuncName, ArgName, ArgIdx, FormalArgName,
-        IsLeftValueCallExpr);
-    if (!isUndefText(FullAccessPath)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(FullAccessPath));
-    }
-  }
-
-  void pushFunctionPseudoRetEvent(const DiagnosticLocation &DbgLoc,
-                                  const std::string &FullAccessPath,
-                                  const std::string &ArgName,
-                                  int ArgIdx) override {
-    GSAFReportDecorator::pushFunctionPseudoRetEvent(DbgLoc, FullAccessPath,
-                                                    ArgName, ArgIdx);
-    if (!isUndefText(FullAccessPath)) {
-      appendLastStepDescription(
-          ReportDecorator::getGSAFUUVValueMaybeUndefinedEvent(FullAccessPath));
-    }
-  }
-
-  void postProcess() override {
-    if (empty() && ActiveTrace && ActiveTrace->tail()) {
-      if (Instruction *TailInst = ActiveTrace->tail()->getDebugInstruction()) {
-        DiagnosticLocation DbgLoc(TailInst, *DIA);
-        const GuardedValueFlowNode *TailNode =
-            ActiveTrace->get_length() >= 2
-                ? dyn_cast_or_null<GuardedValueFlowNode>(
-                      ActiveTrace->at(ActiveTrace->get_length() - 2))
-                : nullptr;
-        pushUsedValueFallback(DbgLoc,
-                              TailNode ? TailNode->getLLVMValue() : nullptr);
-      }
-    }
-    appendLastStepDescription(ReportDecorator::getGSAFUUVDescEvent());
-  }
-};
 
 /// Path-sensitive use-of-uninitialized-variable checker
 /// (`gsaf.uninitialized-read`).
@@ -271,8 +74,20 @@ public:
            Site->getKind() != GuardedValueFlowSite::Kind::Unknown;
   }
 
-  GSAFReportDecorator *allocNewDecorator() override {
-    return new GSAFUUVReportDecorator;
+  const ReportTemplate *getReportTemplate() const override {
+    static const ReportTemplate Template = [] {
+      ReportTemplate T;
+      T.BugTitle = "Use of Uninitialized Variable";
+      T.CWE = "CWE-457";
+      T.ValueCondition = "is undefined";
+      T.SkipLiteralValueText = "undef";
+      T.SkipUndefDesc = true;
+      T.SkipConstantPointerNull = true;
+      T.QualifyPhiSteps = true;
+      T.FallbackOnCompareOrEmpty = true;
+      return T;
+    }();
+    return &Template;
   }
 };
 

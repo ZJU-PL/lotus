@@ -24,16 +24,7 @@ static cl::opt<bool> EnableExceptionChecking(
         "Enable to check if a source-sink pair is excluded as an exception."),
     cl::Hidden, cl::init(true));
 
-RegisterVulnerabilityDescriptionEvent(
-    GSAFTaintDesc, "Taint-Style Vulnerability",
-    "CWE-15, CWE-23, CWE-78, CWE-90, CWE-123, CWE-256, CWE-319, CWE-426, "
-    "CWE-427, CWE-591");
-class GSAFTaintBugReportDecorator : public GSAFTaintReportDecorator {
-protected:
-  virtual void postProcess() override {
-    appendLastStepDescription(ReportDecorator::getGSAFTaintDescEvent());
-  }
-};
+// Report template configuration for Taint-Style Vulnerability.
 
 class TaintAnalysis : public TaintStyleVulnerability {
 private:
@@ -153,8 +144,16 @@ public:
     return isSinkFunction(F);
   }
 
-  virtual GSAFReportDecorator *allocNewDecorator() override {
-    return new GSAFTaintBugReportDecorator;
+  const ReportTemplate *getReportTemplate() const override {
+    static const ReportTemplate Template = [] {
+      ReportTemplate T;
+      T.BugTitle = "Taint-Style Vulnerability";
+      T.CWE = "CWE-15, CWE-23, CWE-78, CWE-90, CWE-123, CWE-256, CWE-319, "
+              "CWE-426, CWE-427, CWE-591";
+      T.UseTaintTraceLayout = true;
+      return T;
+    }();
+    return &Template;
   }
 
 private:

@@ -188,10 +188,10 @@ bool GSAFChecker::runOnModule(llvm::Module &module) {
     if (auto error = writeGraphStatistics(module, *GraphBuilder,
                                           GSAFOptions::CollectGVFGData))
       logAllUnhandledErrors(std::move(error), errs(), "GSAF statistics: ");
-  LLVMValueReportDecorator::inst_resolver = Renderer.get();
-  LLVMValueReportDecorator::CDGs =
-      &getAnalysis<gsa::ControlDependenceAnalysisPass>();
-  LLVMValueReportDecorator::memory_spec = &Models->api();
+  const ReportContext ReportCtx(
+      &DebugInfo, Renderer.get(),
+      &getAnalysis<gsa::ControlDependenceAnalysisPass>(),
+      Models ? &Models->api() : nullptr);
   auto &manager = BugReportMgr::get_instance();
   std::map<int, std::vector<std::shared_ptr<VulnerabilityTrace>>> tracesByMask;
   for (const auto &entry : FuncTraceMap)
@@ -206,17 +206,13 @@ bool GSAFChecker::runOnModule(llvm::Module &module) {
       trace->set_bug_type_importance(100);
       trace->set_score(100);
       trace->set_trace_type(lotus::trace::TraceType::SOURCE_SINK);
-      auto *report = Vuln->buildReport(trace, &DebugInfo, entry.first);
+      auto *report = Vuln->buildReport(trace, ReportCtx, entry.first);
       report->set_conf_score(trace->get_score());
       report->set_dominated(false);
       report->set_valid(true);
       manager.insert_report(report->get_bug_type_id(), report, true);
     }
   }
-  LLVMValueReportDecorator::inst_resolver = nullptr;
-  LLVMValueReportDecorator::CDGs = nullptr;
-  LLVMValueReportDecorator::memory_spec = nullptr;
-  reporting::DiagnosticBuilder::DIA = nullptr;
   return false;
 }
 
