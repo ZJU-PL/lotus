@@ -13,8 +13,9 @@ Public headers mirror this directory under `include/Checker/GSAF`.
 `API/Trace` contains the analysis trace and its scope-aware builder. It is
 shared by the engine and reporting. `Support` provides `GraphQueries` (query helpers and object ordering),
 `CheckerServices` (analysis pass initialization and instruction helpers), `Options`, and `MaskMap`. The engine contains the module driver (`Checker`), the solver wrapper (`Solver`),
-summary representations (`Summaries`), and function analysis split across intra-procedural traversal (`IntraAnalysis.cpp`)
-and inter-procedural summary inlining (`InterAnalysis.cpp`), defined by `FunctionAnalyzer.h`. Small graph-statistics and composite-orchestration
+summary representations (`Summaries`), and function analysis decomposed across
+`FunctionAnalysisContext`, `Traversal` (`Traversal.cpp`), and inter-procedural
+summary encoding/inlining (`SummaryInliner.cpp`), composed by `FunctionAnalyzer.h`. Small graph-statistics and composite-orchestration
 helpers share the module-pass implementation; symbolic and trace summaries
 share one summary header.
 

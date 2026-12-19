@@ -7,10 +7,12 @@ add_library(GSAF STATIC
 
   # Engine
   Engine/Checker.cpp
+  Engine/FunctionAnalysisContext.cpp
+  Engine/FunctionAnalyzer.cpp
   Engine/Solver.cpp
   Engine/Summaries.cpp
-  Engine/IntraAnalysis.cpp
-  Engine/InterAnalysis.cpp
+  Engine/SummaryInliner.cpp
+  Engine/Traversal.cpp
 
   # Built-in checkers
   Checkers/NullPointerDereference.cpp

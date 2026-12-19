@@ -49,6 +49,9 @@ public:
 };
 
 class GSAFChecker : public llvm::ModulePass {
+  friend class FunctionAnalysisContext;
+  friend class SummaryInliner;
+  friend class Traversal;
   friend class FunctionAnalyzer;
 
   struct FunctionInfo {
