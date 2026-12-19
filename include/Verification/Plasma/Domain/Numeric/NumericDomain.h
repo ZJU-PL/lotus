@@ -3,6 +3,7 @@
 #include "Verification/Plasma/Domain/Core/BackwardTransfer.h"
 #include "Verification/Plasma/Domain/Core/DomainTransform.h"
 #include "Verification/Plasma/Domain/Numeric/CongruenceDomain.h"
+#include "Verification/Plasma/Domain/Numeric/BitVector/BitVectorDomains.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Plasma/Domain/Numeric/KnownBitsDomain.h"
 #include "Verification/Plasma/Domain/Numeric/OctagonDomain.h"

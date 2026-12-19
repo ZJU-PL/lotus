@@ -78,6 +78,10 @@ static cl::opt<std::string>
                        "PackedOctagonSplitWrapped, "
                        "OctagonSplitWrappedKnownBits, "
                        "PackedOctagonSplitWrappedKnownBits, "
+                       "BVSOctagon, BVSFD2Octagon, BVSFD4Octagon, "
+                       "BVSFD8Octagon, BVS, BVSFD2, BVSFD4, BVSFD8, "
+                       "BVSZone, BVSFD2Zone, BVSFD4Zone, "
+                       "BVME, BVI, BVMI, "
                        "ZoneCongruence, ZoneSplitWrapped, "
                        "PackedZoneSplitWrapped, ZoneSplitWrappedKnownBits, "
                        "PackedZoneSplitWrappedKnownBits, "
@@ -434,6 +438,24 @@ static bool isKnownNativeDomain(StringRef domSpec) {
          domSpec.equals_insensitive("PackedOctagonSplitWrapped") ||
          domSpec.equals_insensitive("OctagonSplitWrappedKnownBits") ||
          domSpec.equals_insensitive("PackedOctagonSplitWrappedKnownBits") ||
+         domSpec.equals_insensitive("BVSOctagon") ||
+         domSpec.equals_insensitive("BVS") ||
+         domSpec.equals_insensitive("BVS(OCT)") ||
+         domSpec.equals_insensitive("BVSFD2Octagon") ||
+         domSpec.equals_insensitive("BVSFD4Octagon") ||
+         domSpec.equals_insensitive("BVSFD8Octagon") ||
+         domSpec.equals_insensitive("BVSFD2") ||
+         domSpec.equals_insensitive("BVSFD4") ||
+         domSpec.equals_insensitive("BVSFD8") ||
+         domSpec.equals_insensitive("BVSFD2(OCT)") ||
+         domSpec.equals_insensitive("BVSFD4(OCT)") ||
+         domSpec.equals_insensitive("BVSFD8(OCT)") ||
+         domSpec.equals_insensitive("BVSZone") ||
+         domSpec.equals_insensitive("BVSFD2Zone") ||
+         domSpec.equals_insensitive("BVSFD4Zone") ||
+         domSpec.equals_insensitive("BVME") ||
+         domSpec.equals_insensitive("BVI") ||
+         domSpec.equals_insensitive("BVMI") ||
          domSpec.equals_insensitive("ZoneCongruence") ||
          domSpec.equals_insensitive("ZoneSplitWrapped") ||
          domSpec.equals_insensitive("PackedZoneSplitWrapped") ||
@@ -511,6 +533,19 @@ int main(int argc, char **argv) {
            << "  PackedOctagonSplitWrapped\n"
            << "  OctagonSplitWrappedKnownBits\n"
            << "  PackedOctagonSplitWrappedKnownBits\n"
+           << "  BVSOctagon\n"
+           << "  BVS (alias: BVSOctagon)\n"
+           << "  BVSFD2Octagon\n"
+           << "  BVSFD4Octagon\n"
+           << "  BVSFD8Octagon\n"
+           << "  BVSFD2 / BVSFD4 / BVSFD8 (Octagon aliases)\n"
+           << "  BVS(OCT), BVSFD2(OCT), BVSFD4(OCT), BVSFD8(OCT)\n"
+           << "  BVSZone\n"
+           << "  BVSFD2Zone\n"
+           << "  BVSFD4Zone\n"
+           << "  BVME (bit-vector memory + equality)\n"
+           << "  BVI (bit-vector inequality)\n"
+           << "  BVMI (bit-vector memory + inequality)\n"
            << "  ZoneCongruence\n"
            << "  ZoneSplitWrapped\n"
            << "  PackedZoneSplitWrapped\n"

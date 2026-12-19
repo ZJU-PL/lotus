@@ -30,6 +30,8 @@ set(PLASMA_SOURCES
   Domain/Primitives/PointerAbstractValue.cpp
   Domain/Primitives/ZoneMatrix.cpp
   Domain/Numeric/CongruenceDomain.cpp
+  Domain/Numeric/BitVector/BitVectorSmithNormalForm.cpp
+  Domain/Numeric/BitVector/BitVectorSymbolicAbstraction.cpp
   Domain/Numeric/GaugeDomain.cpp
   Domain/Numeric/IntervalDomain.cpp
   Domain/Numeric/KnownBitsDomain.cpp
@@ -75,3 +77,8 @@ add_library(PlasmaAnalysis STATIC ${PLASMA_SOURCES})
 target_link_libraries(PlasmaAnalysis PUBLIC SymAbsAIAnalysis VerificationPreprocessLib)
 
 install(TARGETS PlasmaAnalysis DESTINATION lib)
+
+# Plasma exposes public domain headers, including the bit-vector domain family
+# added here. Keep the installed include tree usable for downstream clients.
+install(DIRECTORY ${PROJECT_SOURCE_DIR}/include/Verification/Plasma
+        DESTINATION include/Verification)

@@ -340,6 +340,8 @@ PropertyCheckReport dispatchNativePropertyChecks(
   throw std::invalid_argument(
       "Unsupported native domain for property checking: '" + domSpec.str() +
       "'. Supported: Interval, Octagon, PackedOctagon, Zone, PackedZone, "
+      "BVSOctagon, BVSFD2Octagon, BVSFD4Octagon, BVSFD8Octagon, "
+      "BVSZone, BVSFD2Zone, BVSFD4Zone, BVME, BVI, BVMI, "
       "Wrapped, SplitWrapped, SplitWrappedInterval, KnownBits, TNum, "
       "SplitWrappedKnownBits, SplitWrappedCongruence, Congruence, Gauge, "
       "GaugeCongruence, GaugeSplitWrapped, IntervalCongruence, "

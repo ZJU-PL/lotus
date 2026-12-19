@@ -10,6 +10,7 @@
 #include "Verification/Plasma/Memory/SingletonScalars.h"
 
 #include "Verification/Plasma/Domain/Core/MemoryValueDomain.h"
+#include "Verification/Plasma/Domain/Numeric/BitVector/BitVectorDomains.h"
 #include "Verification/Plasma/Domain/Numeric/GaugeDomain.h"
 #include "Verification/Plasma/Domain/Numeric/OctagonDomain.h"
 #include "Verification/Plasma/Domain/Numeric/PackedOctagonDomain.h"
@@ -22,6 +23,240 @@
 namespace lotus {
 namespace plasma {
 namespace detail {
+
+template <typename BaseDomain>
+struct NativeQueryTraits<BitVectorSoundDomain<BaseDomain>> {
+  using State = typename BaseDomain::State;
+  static Interval queryInterval(const State &state, const llvm::Value *value) {
+    return BitVectorSoundDomain<BaseDomain>::queryInterval(state, value);
+  }
+  static PointerAbstractValue queryPointer(
+      const State &state, const llvm::Value *value,
+      const symabs_ai::HeapRegionOracle *oracle) {
+    return NativeQueryTraits<BaseDomain>::queryPointer(state, value, oracle);
+  }
+  static Interval queryPtrRemainingBytes(
+      const State &state, const llvm::Value *value,
+      const symabs_ai::HeapRegionOracle *oracle) {
+    return NativeQueryTraits<BaseDomain>::queryPtrRemainingBytes(state, value,
+                                                                 oracle);
+  }
+  static NonZeroFact queryZeroFact(const State &state,
+                                   const llvm::Value *value) {
+    if (!value)
+      return NonZeroFact::Top;
+    if (value->getType()->isPointerTy()) {
+      const PointerAbstractValue pv = queryPointer(state, value, nullptr);
+      if (pv.isBottom())
+        return NonZeroFact::Top;
+      if (pv.isDefinitelyNull())
+        return NonZeroFact::Zero;
+      if (pv.isDefinitelyNonNull())
+        return NonZeroFact::NonZero;
+      return NonZeroFact::Top;
+    }
+    const Interval iv = queryInterval(state, value);
+    if (iv.isBottom())
+      return NonZeroFact::Top;
+    if (iv.isPoint() && iv.lo && *iv.lo == 0)
+      return NonZeroFact::Zero;
+    if (!iv.containsZero())
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+};
+
+template <typename BaseDomain, std::size_t K>
+struct NativeQueryTraits<BitVectorSoundFiniteDisjunctiveDomain<BaseDomain, K>> {
+  using Domain = BitVectorSoundFiniteDisjunctiveDomain<BaseDomain, K>;
+  using State = typename Domain::State;
+  static Interval queryInterval(const State &state, const llvm::Value *value) {
+    return Domain::queryInterval(state, value);
+  }
+  static PointerAbstractValue queryPointer(
+      const State &state, const llvm::Value *value,
+      const symabs_ai::HeapRegionOracle *oracle) {
+    if (state.disjuncts.empty())
+      return PointerAbstractValue::bottom();
+    PointerAbstractValue acc = PointerAbstractValue::bottom();
+    for (const auto &part : state.disjuncts) {
+      const PointerAbstractValue pv =
+          NativeQueryTraits<BaseDomain>::queryPointer(part, value, oracle);
+      acc = acc.isBottom() ? pv : acc.join(pv);
+    }
+    return acc;
+  }
+  static Interval queryPtrRemainingBytes(
+      const State &state, const llvm::Value *value,
+      const symabs_ai::HeapRegionOracle *oracle) {
+    if (state.disjuncts.empty())
+      return Interval::bottom();
+    Interval acc = Interval::bottom();
+    for (const auto &part : state.disjuncts) {
+      const Interval rem =
+          NativeQueryTraits<BaseDomain>::queryPtrRemainingBytes(part, value,
+                                                                oracle);
+      acc = acc.isBottom() ? rem : acc.join(rem);
+    }
+    return acc;
+  }
+  static NonZeroFact queryZeroFact(const State &state,
+                                   const llvm::Value *value) {
+    if (!value || state.disjuncts.empty())
+      return NonZeroFact::Top;
+    bool sawZero = false;
+    bool sawNonZero = false;
+    for (const auto &part : state.disjuncts) {
+      const NonZeroFact partFact =
+          NativeQueryTraits<BitVectorSoundDomain<BaseDomain>>::queryZeroFact(
+              part, value);
+      if (partFact == NonZeroFact::Top)
+        return NonZeroFact::Top;
+      if (partFact == NonZeroFact::Zero)
+        sawZero = true;
+      else if (partFact == NonZeroFact::NonZero)
+        sawNonZero = true;
+      if (sawZero && sawNonZero)
+        return NonZeroFact::Top;
+    }
+    if (sawZero)
+      return NonZeroFact::Zero;
+    if (sawNonZero)
+      return NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+};
+
+template <typename BaseState>
+struct NativeEntryGlobalSeeder<FiniteDisjunctiveState<BaseState>> {
+  using State = FiniteDisjunctiveState<BaseState>;
+  static void seed(
+      State &state,
+      const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit>
+          &inits,
+      const symabs_ai::HeapRegionOracle *oracle) {
+    for (BaseState &part : state.disjuncts)
+      NativeEntryGlobalSeeder<BaseState>::seed(part, inits, oracle);
+  }
+};
+
+template <typename Domain>
+struct NativeQueryTraitsNoMemory {
+  using State = typename Domain::State;
+  static PointerAbstractValue queryPointer(
+      const State &, const llvm::Value *,
+      const symabs_ai::HeapRegionOracle *) {
+    return PointerAbstractValue::top();
+  }
+  static Interval queryPtrRemainingBytes(
+      const State &, const llvm::Value *,
+      const symabs_ai::HeapRegionOracle *) {
+    return Interval::top();
+  }
+  static NonZeroFact queryZeroFact(const State &, const llvm::Value *) {
+    return NonZeroFact::Top;
+  }
+};
+
+inline Interval signedNativeIntervalFromBVRange(
+    const BitVectorIntervalState &ivState, const llvm::Value *value) {
+  if (ivState.isBottom())
+    return Interval::bottom();
+  if (!value || !value->getType()->isIntegerTy() ||
+      value->getType()->getIntegerBitWidth() > 64)
+    return Interval::top();
+  return machine_integer::fromRange(ivState.getRange(value));
+}
+
+inline NonZeroFact zeroFactFromBVRange(const BitVectorIntervalState &ivState,
+                                       const llvm::Value *value) {
+  if (ivState.isBottom() || !value || !value->getType()->isIntegerTy() ||
+      value->getType()->getIntegerBitWidth() > 64)
+    return NonZeroFact::Top;
+  const llvm::ConstantRange range = ivState.getRange(value);
+  if (range.isEmptySet())
+    return NonZeroFact::Top;
+  if (range.isSingleElement() && range.getSingleElement()->isZero())
+    return NonZeroFact::Zero;
+  if (!range.contains(llvm::APInt::getNullValue(range.getBitWidth())))
+    return NonZeroFact::NonZero;
+  return NonZeroFact::Top;
+}
+
+template <> struct NativeQueryTraits<BitVectorInequalityDomain>
+    : NativeQueryTraitsNoMemory<BitVectorInequalityDomain> {
+  static Interval queryInterval(const State &state, const llvm::Value *value) {
+    if (state.first.isBottom() || state.second.isBottom())
+      return Interval::bottom();
+    return signedNativeIntervalFromBVRange(state.second, value);
+  }
+  static NonZeroFact queryZeroFact(const State &state,
+                                   const llvm::Value *value) {
+    if (state.first.isBottom() || state.second.isBottom())
+      return NonZeroFact::Top;
+    return zeroFactFromBVRange(state.second, value);
+  }
+};
+
+template <> struct NativeQueryTraits<BitVectorMemoryInequalityDomain>
+    : NativeQueryTraitsNoMemory<BitVectorMemoryInequalityDomain> {
+  static Interval queryInterval(const State &state, const llvm::Value *value) {
+    if (state.first.first.isBottom() || state.first.second.isBottom() ||
+        state.second.isBottom())
+      return Interval::bottom();
+    return signedNativeIntervalFromBVRange(state.second, value);
+  }
+  static NonZeroFact queryZeroFact(const State &state,
+                                   const llvm::Value *value) {
+    if (state.first.first.isBottom() || state.first.second.isBottom() ||
+        state.second.isBottom())
+      return NonZeroFact::Top;
+    return zeroFactFromBVRange(state.second, value);
+  }
+};
+
+template <> struct NativeQueryTraits<BitVectorMemoryEqualityDomain>
+    : NativeQueryTraitsNoMemory<BitVectorMemoryEqualityDomain> {
+  static Interval queryInterval(const State &state, const llvm::Value *value) {
+    if (state.first.isBottom() || state.second.isBottom())
+      return Interval::bottom();
+    if (!value || !value->getType()->isIntegerTy() ||
+        value->getType()->getIntegerBitWidth() > 64)
+      return Interval::top();
+    const unsigned w = value->getType()->getIntegerBitWidth();
+    if (auto c = BitVectorEqualityDomain::constantValue(state.second, value, w))
+      return machine_integer::fromRange(
+          llvm::ConstantRange(llvm::APInt(w, *c)));
+    return machine_integer::range(w);
+  }
+  static NonZeroFact queryZeroFact(const State &state,
+                                   const llvm::Value *value) {
+    if (state.first.isBottom() || state.second.isBottom() || !value ||
+        !value->getType()->isIntegerTy() ||
+        value->getType()->getIntegerBitWidth() > 64)
+      return NonZeroFact::Top;
+    const unsigned w = value->getType()->getIntegerBitWidth();
+    if (auto c = BitVectorEqualityDomain::constantValue(state.second, value, w))
+      return *c == 0 ? NonZeroFact::Zero : NonZeroFact::NonZero;
+    return NonZeroFact::Top;
+  }
+};
+
+template <typename Domain>
+struct NativeEntryGlobalSeederNoop {
+  using State = typename Domain::State;
+  static void seed(
+      State &,
+      const std::vector<symabs_ai::HeapRegionOracle::EntryGlobalSlotInit> &,
+      const symabs_ai::HeapRegionOracle *) {}
+};
+
+template <> struct NativeEntryGlobalSeeder<BitVectorInequalityDomain::State>
+    : NativeEntryGlobalSeederNoop<BitVectorInequalityDomain> {};
+template <> struct NativeEntryGlobalSeeder<BitVectorMemoryInequalityDomain::State>
+    : NativeEntryGlobalSeederNoop<BitVectorMemoryInequalityDomain> {};
+template <> struct NativeEntryGlobalSeeder<BitVectorMemoryEqualityDomain::State>
+    : NativeEntryGlobalSeederNoop<BitVectorMemoryEqualityDomain> {};
 
 //===----------------------------------------------------------------------===//
 // NativeQueryTraits definitions (Relational Domains)
@@ -424,6 +659,97 @@ std::optional<PropertyCheckReport> dispatchRelationalNativePropertyChecks(
     llvm::ArrayRef<PropertyKind> properties, bool interprocedural,
     lotus::AliasAnalysisWrapper *aa, const symabs_ai::HeapRegionOracle *oracle,
     const PlasmaPropertyOptions &options, llvm::StringRef domSpec) {
+  if (domSpec.equals_insensitive("BVSOctagon") ||
+      domSpec.equals_insensitive("BVS") ||
+      domSpec.equals_insensitive("BVS(OCT)")) {
+    OctagonDomain base(nullptr, aa, oracle);
+    base.setMaxRelationalVars(options.maxRelationalVars);
+    BitVectorSoundDomain<OctagonDomain> dom(std::move(base));
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("BVSFD2Octagon") ||
+      domSpec.equals_insensitive("BVSFD4Octagon") ||
+      domSpec.equals_insensitive("BVSFD8Octagon") ||
+      domSpec.equals_insensitive("BVSFD2") ||
+      domSpec.equals_insensitive("BVSFD4") ||
+      domSpec.equals_insensitive("BVSFD8") ||
+      domSpec.equals_insensitive("BVSFD2(OCT)") ||
+      domSpec.equals_insensitive("BVSFD4(OCT)") ||
+      domSpec.equals_insensitive("BVSFD8(OCT)")) {
+    OctagonDomain base(nullptr, aa, oracle);
+    base.setMaxRelationalVars(options.maxRelationalVars);
+    if (domSpec.equals_insensitive("BVSFD4Octagon") ||
+        domSpec.equals_insensitive("BVSFD4") ||
+        domSpec.equals_insensitive("BVSFD4(OCT)")) {
+      BitVectorSoundFiniteDisjunctiveDomain<OctagonDomain, 4> dom(
+          std::move(base));
+      return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                     properties, interprocedural, oracle,
+                                     &options);
+    }
+    if (domSpec.equals_insensitive("BVSFD8Octagon") ||
+        domSpec.equals_insensitive("BVSFD8") ||
+        domSpec.equals_insensitive("BVSFD8(OCT)")) {
+      BitVectorSoundFiniteDisjunctiveDomain<OctagonDomain, 8> dom(
+          std::move(base));
+      return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                     properties, interprocedural, oracle,
+                                     &options);
+    }
+    BitVectorSoundFiniteDisjunctiveDomain<OctagonDomain, 2> dom(std::move(base));
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("BVSZone")) {
+    ZoneDomain base(nullptr, aa, oracle);
+    base.setMaxRelationalVars(options.maxRelationalVars);
+    BitVectorSoundDomain<ZoneDomain> dom(std::move(base));
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("BVSFD2Zone") ||
+      domSpec.equals_insensitive("BVSFD4Zone")) {
+    ZoneDomain base(nullptr, aa, oracle);
+    base.setMaxRelationalVars(options.maxRelationalVars);
+    if (domSpec.equals_insensitive("BVSFD4Zone")) {
+      BitVectorSoundFiniteDisjunctiveDomain<ZoneDomain, 4> dom(std::move(base));
+      return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                     properties, interprocedural, oracle,
+                                     &options);
+    }
+    BitVectorSoundFiniteDisjunctiveDomain<ZoneDomain, 2> dom(std::move(base));
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("BVME")) {
+    const auto endian = M.getDataLayout().isBigEndian()
+                            ? BitVectorMemoryEndianness::Big
+                            : BitVectorMemoryEndianness::Little;
+    BitVectorMemoryEqualityDomain dom(endian);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("BVI")) {
+    BitVectorInequalityDomain dom;
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
+  if (domSpec.equals_insensitive("BVMI")) {
+    const auto endian = M.getDataLayout().isBigEndian()
+                            ? BitVectorMemoryEndianness::Big
+                            : BitVectorMemoryEndianness::Little;
+    BitVectorMemoryInequalityDomain dom(endian);
+    return runNativePropertyChecks(M, entryFunctions, filterFunction, dom,
+                                   properties, interprocedural, oracle,
+                                   &options);
+  }
   if (domSpec.equals_insensitive("Octagon")) {
     OctagonDomain dom(nullptr, aa, oracle);
     dom.setMaxRelationalVars(options.maxRelationalVars);

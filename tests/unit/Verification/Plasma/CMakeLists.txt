@@ -22,6 +22,10 @@ lotus_collect_test_sources(verification_tests
   PlasmaRegionCallFrameTest.cpp
   PlasmaRegionFootprintTest.cpp
   PlasmaDomainSoundnessTest.cpp
+  PlasmaBitVectorConstructorsTest.cpp
+  PlasmaBitVectorBaseDomainTest.cpp
+  PlasmaBitVectorSmithNormalFormTest.cpp
+  PlasmaBitVectorExhaustiveSoundnessTest.cpp
   PlasmaReachabilityTest.cpp
   PlasmaInterproceduralReachabilityTest.cpp
   PlasmaPropertyCheckerTest.cpp

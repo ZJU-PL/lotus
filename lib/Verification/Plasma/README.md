@@ -72,6 +72,43 @@ Native mode applies sound, instruction-level abstract transformers directly on L
 
 #### Relational Memory & Symbolic / Companion Domains
 - **`MemoryPackedZone`**, **`MemoryPackedOctagon`**: `MemoryValueDomain<Base>` functor lifting exact singleton typed memory cells `(regionId, offset, size, type)` directly into relational `PackedZone` / `PackedOctagon` variables alongside `RegionMemoryMap`, range copy/fill (`memcpy`/`memset`), and adaptive smashing.
+
+#### Bit-vector sound and view-product domains
+
+The numerical layer also provides the two bit-vector domain families from
+TR-1789 (*An Abstract Domain for Bit-Vector Inequalities*) and VMCAI'17
+(*Sound Bit-Precise Numerical Domains*):
+
+- **`BVS<Base>`**, **`FD<Base>`**, and **`BVSFD<Base, K>`** implement the
+  VMCAI'17 bit-vector-sound finite-disjunctive framework:
+  - Algorithm 1 (`WRAP`) with unwrapped mathematical-integer displacement
+    (`shiftVar`) across `Octagon`, `Zone`, `PackedOctagon`, `PackedZone`, and
+    `Interval`,
+  - `FD_k` with omega-reduction (subsumption elimination), box-distance merging
+    `D(a1, a2)`, `!=` disjunctive splitting, and terminating distance-matched
+    powerset widening,
+  - `BitVectorReinterpreter<Base, K>` implementing all 22 rules of Figure 5
+    (`BVSFD_k[A[V; V']]`, `BVSFD_k^{INT}[A[t; V]]`, `DependentVoc_t`,
+    `LazyWrap^{type}`, and lazy/eager relational composition), plus lazy
+    unwrapped LLVM instruction transfers in `BVS::post` / `BVSFD::post`.
+- **`M`**, **`E`**, **`I`**, and the view-product combinator **`V`**
+  (`ViewProductDomain`) implement the TR-1789 domain hierarchy:
+  - `E` uses canonical **Howell Normal Form** over `Z/(2^w)` (alongside
+    Smith Normal Form with `2^v | c_i` consistency) for exact polynomial-time
+    join (affine hull), meet, entailment, and existential projection.
+  - `V` enforces explicit view-variable vocabularies `V2`, domain modulo
+    view-constraint `C` (`A1|_C`), Principle 2 checks (`C ↓_{V1} = ⊤`), and
+    Section 7's signedness view-selection heuristic (`s1 = r, s2 = r + 2^(w-1)`).
+  - `BVME`, `BVI`, and `BVMI` compose `V` with EUF + endian-aware byte-overlap
+    reduction (Alg. 1 + Example 6) and projected modular `ConstantRange`
+    reduction (Alg. 2 + Example 7).
+  - `BitVectorSymbolicAbstraction` provides Z3-backed symbolic concretization
+    (`gammaHat*`) and exact best symbolic abstraction (`alphaHat*`) / semantic
+    reduction (TR-1789 Section 6).
+
+The command-line names `BVSOctagon`, `BVSFD2Octagon`, `BVSFD4Octagon`,
+`BVSFD8Octagon`, `BVSZone`, `BVSFD2Zone`, `BVSFD4Zone`, `BVME`, `BVI`, and
+`BVMI` expose the domains through `lotus-verify-plasma`.
 - **`Eq`** (`EqState`): equality equivalence classes.
 - **`ExplicitValue`** (`ExplicitValueState`), **`Sign`**, **`SignExplicitValue`**: constant and sign propagation.
 - **`NonZero`**, **`Uninitialized`**, **`Lifetime`**: lightweight safety companion domains (used automatically or standalone for null, uninitialized-read, use-after-free, and double-free checks).
