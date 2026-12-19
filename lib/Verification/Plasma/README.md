@@ -108,7 +108,9 @@ TR-1789 (*An Abstract Domain for Bit-Vector Inequalities*) and VMCAI'17
 
 The command-line names `BVSOctagon`, `BVSFD2Octagon`, `BVSFD4Octagon`,
 `BVSFD8Octagon`, `BVSZone`, `BVSFD2Zone`, `BVSFD4Zone`, `BVME`, `BVI`, and
-`BVMI` expose the domains through `lotus-verify-plasma`.
+`BVMI` expose the domains through `lotus-verify-plasma`. See
+`lib/Verification/Plasma/Domain/Numeric/BitVector/README.md` for module layout,
+structural limitations, and design trade-offs.
 - **`Eq`** (`EqState`): equality equivalence classes.
 - **`ExplicitValue`** (`ExplicitValueState`), **`Sign`**, **`SignExplicitValue`**: constant and sign propagation.
 - **`NonZero`**, **`Uninitialized`**, **`Lifetime`**: lightweight safety companion domains (used automatically or standalone for null, uninitialized-read, use-after-free, and double-free checks).
